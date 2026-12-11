@@ -317,7 +317,9 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
                                                        is ignored. On Windows the
                                                        window is shown only when
                                                        driver_connect made no
-                                                       attempt; elsewhere the
+                                                       attempt, and the sign-in has
+                                                       to finish within the time
+                                                       limit (-l); elsewhere the
                                                        operating-system identity
                                                        signs in, as in the ODBC
                                                        driver */

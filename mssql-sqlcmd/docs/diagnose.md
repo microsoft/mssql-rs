@@ -84,7 +84,7 @@ Entra on an encrypted connection) and for the methods a data source's
 | `ActiveDirectoryServicePrincipal` | `UID` is the application's client id, `PWD` the client secret | the Azure SDK, with that identity |
 | `ActiveDirectoryManagedIdentity` (`ActiveDirectoryMsi`) | `UID`, when there is one, is the client id of a user-assigned identity | the Azure SDK, from the identity of the Azure host diagnose runs on |
 | `ActiveDirectoryIntegrated` | none | Windows: `mssql-auth.dll`, as the logged-on account; elsewhere: the Kerberos ticket of the user (`kinit`) exchanged through the tenant's ADFS |
-| `ActiveDirectoryInteractive` | `UID`, when there is one, starts the sign-in window | Windows: `mssql-auth.dll`'s sign-in window; elsewhere, as in the ODBC driver, as `ActiveDirectoryIntegrated` |
+| `ActiveDirectoryInteractive` | `UID`, when there is one, starts the sign-in window | Windows: `mssql-auth.dll`'s sign-in window, which has to be completed within the time limit (`-l`, 8 seconds unless given); elsewhere, as in the ODBC driver, as `ActiveDirectoryIntegrated` |
 
 The credential providers are the ones `mssql-tds` shares behind its
 `azure-authentication` feature, which `mssql-sqlcmd` enables: there is no
@@ -93,8 +93,10 @@ token is requested only when the server asks for one during login. On Windows
 the integrated and interactive methods need `mssql-auth.dll` in `System32`,
 which the library does not install; managed identity works only where the
 host has one. When sqlcmd's own driver made a connection attempt, the
-interactive sign-in is not shown a second time as evidence after the driver's
-failure; the other methods acquire a token again for that evidence login.
+interactive sign-in window (Windows only) is not shown a second time as evidence
+after the driver's failure; the other methods acquire a token again for that
+evidence login. A token the provider cannot give ends the login there: the
+client does not go on to the next transport with it, which would ask again.
 
 A login ends on the client when the provider cannot give the token: the
 connection attempt is `diagnosed` with `security.authentication.entra`

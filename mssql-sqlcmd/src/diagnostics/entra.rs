@@ -173,7 +173,8 @@ impl TokenAcquisition {
 }
 
 /// A credential provider that acquires the token, with a note of whether it
-/// failed to. The error goes on to the client unchanged.
+/// failed to. A failure ends the login there (see the implementation) and is
+/// reported without the provider's own error.
 pub struct Acquiring {
     acquisition: TokenAcquisition,
     provider: Box<dyn CloneableEntraIdTokenFactory>,
@@ -215,11 +216,23 @@ impl EntraIdTokenFactory for Acquiring {
         sts_url: String,
         auth_method: TdsAuthenticationMethod,
     ) -> TdsResult<Vec<u8>> {
-        let token = self.provider.create_token(spn, sts_url, auth_method).await;
-        if token.is_err() {
-            self.acquisition.0.store(true, Ordering::SeqCst);
+        match self.provider.create_token(spn, sts_url, auth_method).await {
+            Ok(token) => Ok(token),
+            Err(_) => {
+                self.acquisition.0.store(true, Ordering::SeqCst);
+                // A token the provider cannot give would not come on another
+                // transport either, and the client tries the next one after
+                // any transient error (a `ConnectionError`, which is how the
+                // providers report most failures): it would ask again, and
+                // show an interactive sign-in a second time, and the error
+                // the attempt ends on would be the last transport's. This one
+                // ends it. The provider's own error, which can name the
+                // tenant, the application or the account, goes no further.
+                Err(Error::UsageError(
+                    "the credential provider did not give a Microsoft Entra token".to_string(),
+                ))
+            }
         }
-        token
     }
 }
 
@@ -442,5 +455,68 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(request.made());
+    }
+
+    /// A provider that gives a token, or fails with an error that names the
+    /// tenant.
+    #[derive(Clone)]
+    struct Provider(Result<&'static str, &'static str>);
+
+    #[async_trait]
+    impl EntraIdTokenFactory for Provider {
+        async fn create_token(
+            &self,
+            _spn: String,
+            _sts_url: String,
+            _auth_method: TdsAuthenticationMethod,
+        ) -> TdsResult<Vec<u8>> {
+            match self.0 {
+                Ok(token) => Ok(testing::utf16le(token)),
+                Err(text) => Err(Error::ConnectionError(text.to_string())),
+            }
+        }
+    }
+
+    async fn ask(provider: &Acquiring) -> TdsResult<Vec<u8>> {
+        let factory: &dyn EntraIdTokenFactory = provider;
+        factory
+            .create_token(
+                "https://database.windows.net/".to_string(),
+                "https://login.microsoftonline.com/tenant/".to_string(),
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_token_the_provider_gives_goes_to_the_client_and_is_not_a_failure() {
+        let acquisition = TokenAcquisition::default();
+        let provider = Acquiring::new(acquisition.clone(), Box::new(Provider(Ok("token"))));
+        assert_eq!(ask(&provider).await.unwrap(), testing::utf16le("token"));
+        assert!(!acquisition.failed());
+    }
+
+    /// The client tries the next transport after a transient error (a
+    /// `ConnectionError`, how the providers report most failures), which would
+    /// ask the provider again, show an interactive window a second time and end
+    /// the attempt on the last transport's error. A failure is therefore
+    /// another kind of error, which ends the login, and it carries nothing of
+    /// the provider's.
+    #[tokio::test]
+    async fn a_provider_that_fails_ends_the_login_and_its_error_goes_no_further() {
+        let acquisition = TokenAcquisition::default();
+        let provider = Acquiring::new(
+            acquisition.clone(),
+            Box::new(Provider(Err("AADSTS7000215 for tenant sentinel-tenant"))),
+        );
+        let error = ask(&provider).await.unwrap_err();
+        assert!(acquisition.failed());
+        assert!(matches!(error, Error::UsageError(_)), "{error:?}");
+        assert!(!error.to_string().contains("sentinel-tenant"), "{error}");
+        assert!(!error.to_string().contains("AADSTS"), "{error}");
+        // A clone, as the client holds, shares the note.
+        let held = provider.clone();
+        assert!(ask(&held).await.is_err());
+        assert!(acquisition.failed());
     }
 }

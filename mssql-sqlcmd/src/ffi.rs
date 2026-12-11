@@ -863,8 +863,9 @@ pub const MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY: i32 = 7;
 /// `Authentication=ActiveDirectoryInteractive` (`-D`): `user` is its `UID`, the
 /// account the sign-in window starts with, and may be null or empty;
 /// `password` is ignored. On Windows diagnose shows the sign-in window only
-/// when sqlcmd's own driver made no connection attempt; elsewhere, as in the
-/// ODBC driver, it signs in as the operating-system identity.
+/// when sqlcmd's own driver made no connection attempt, and the sign-in has to
+/// finish within the time limit (`-l`); elsewhere, as in the ODBC driver, it signs
+/// in as the operating-system identity.
 pub const MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE: i32 = 8;
 /// A login method from outside the ones above, which today only a data source
 /// can give (`-D`, Linux and macOS: its `Authentication` keyword, e.g.

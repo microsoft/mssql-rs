@@ -635,10 +635,13 @@ impl Request {
     }
 
     /// Whether a second token acquisition would show the user a second
-    /// sign-in window: the interactive sign-in is not repeated for evidence
-    /// after sqlcmd's own driver already showed one.
+    /// sign-in window: on Windows the interactive sign-in is not repeated for
+    /// evidence after sqlcmd's own driver already showed one. Elsewhere an
+    /// interactive request signs in as the operating-system identity, which
+    /// shows no window.
     fn would_prompt_again(&self) -> bool {
-        matches!(self.authentication, Authentication::EntraInteractive { .. })
+        cfg!(windows)
+            && matches!(self.authentication, Authentication::EntraInteractive { .. })
             && self.driver.is_some()
     }
 
@@ -24894,7 +24897,8 @@ pub(crate) mod tests {
     #[test]
     fn the_evidence_login_does_not_sign_in_interactively_a_second_time() {
         for (authentication, _) in acquiring_methods() {
-            let interactive = matches!(authentication, Authentication::EntraInteractive { .. });
+            let interactive =
+                cfg!(windows) && matches!(authentication, Authentication::EntraInteractive { .. });
             let method = authentication.name().to_string();
             let Some((server, encrypt)) = server_asking_for_a_token(&authentication) else {
                 continue;
