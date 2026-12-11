@@ -4287,7 +4287,7 @@ impl TdsRequest {
         }
     }
 
-    /// Returns the database collation active for this request.
+    /// Returns the database collation active for this request (batch-local while open, or connection default).
     pub fn get_collation(&self) -> SqlCollation {
         if let Some(ref c) = self.inner {
             c.get_collation()
@@ -6325,6 +6325,18 @@ mod tests {
         token
     }
 
+    fn tds_envchange_collation(new_coll: [u8; 5], old_coll: [u8; 5]) -> Vec<u8> {
+        let mut token = Vec::with_capacity(16);
+        token.push(0xE3);
+        token.extend_from_slice(&13u16.to_le_bytes());
+        token.push(7); // SqlCollation
+        token.push(5);
+        token.extend_from_slice(&new_coll);
+        token.push(5);
+        token.extend_from_slice(&old_coll);
+        token
+    }
+
     fn tds_env_probe_tokens(database: &str, language: &str, collation: [u8; 5]) -> Vec<u8> {
         let mut tokens = Vec::new();
         // COLMETADATA: 3 NVarchar columns (0xE7, max_len=256, collation).
@@ -6756,5 +6768,211 @@ mod tests {
 
         client.close_connection().await.unwrap();
         peer.abort();
+    }
+
+    /// While a `TdsRequest`, `MarsSessionLease`, or admitted primary client has
+    /// rows open, `get_collation()` and `collation_code_page()` return that
+    /// session's batch-local collation (matching `database()`, `language()`, and
+    /// `char_set()`), isolated from a sibling's completed `USE` and reflecting
+    /// this session's own uncommitted `USE`. Once idle, `TdsRequest` and the
+    /// primary client return the connection's published collation.
+    #[tokio::test]
+    async fn batch_local_collation_is_isolated_from_sibling_use_across_request_lease_and_primary() {
+        // SQL_Latin1_General_CP1_CI_AS (CP 1252) vs Japanese_CI_AS (CP 932).
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE_BYTES: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        let latin1 = SqlCollation::try_from(&LATIN1_BYTES[..]).unwrap();
+        let japanese = SqlCollation::try_from(&JAPANESE_BYTES[..]).unwrap();
+        assert_eq!(latin1.code_page(), Some(1252));
+        assert_eq!(japanese.code_page(), Some(932));
+        assert_ne!(latin1, japanese);
+
+        let start_with_latin1 = || {
+            let (mut client, mars, peer) =
+                start_mars_duplex(move |_sid, _pkt_type, sql| match sql {
+                    "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                    "USE DB2" => {
+                        let mut tokens = tds_envchange_str(1, "DB2", "master");
+                        tokens.extend_from_slice(&tds_envchange_collation(
+                            JAPANESE_BYTES,
+                            LATIN1_BYTES,
+                        ));
+                        tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                        DuplexReply::Tokens(tokens)
+                    }
+                    "USE DB2; SELECT 1" => {
+                        let mut tokens = tds_envchange_str(1, "DB2", "master");
+                        tokens.extend_from_slice(&tds_envchange_collation(
+                            JAPANESE_BYTES,
+                            LATIN1_BYTES,
+                        ));
+                        tokens.extend_from_slice(&tds_int_row_tokens(1));
+                        DuplexReply::Tokens(tokens)
+                    }
+                    other => panic!("unexpected SQL {other:?}"),
+                });
+            // Seed both shared_env and primary negotiated_settings with explicit LATIN1.
+            mars.shared_env.lock().unwrap().database_collation = latin1;
+            mars.shared_env.lock().unwrap().login_database_collation = latin1;
+            mars.negotiated_template.lock().unwrap().database_collation = latin1;
+            client.negotiated_settings.database_collation = latin1;
+            (client, mars, peer)
+        };
+
+        // 1. TdsRequest with open rows isolated from sibling USE, then idle reads published.
+        {
+            let (mut client, _mars, peer) = start_with_latin1();
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            let mut sib = client.create_request().unwrap();
+            sib.execute("USE DB2".to_string(), ()).await.unwrap();
+            sib.close_query().await.unwrap();
+
+            assert_eq!(req.database(), "master");
+            assert_eq!(
+                req.get_collation(),
+                latin1,
+                "open TdsRequest must keep its batch-local collation"
+            );
+            assert_eq!(
+                client.get_collation(),
+                japanese,
+                "idle primary must reflect published collation"
+            );
+            assert_eq!(client.collation_code_page(), Some(932));
+
+            req.close_query().await.unwrap();
+            assert_eq!(req.database(), "DB2");
+            assert_eq!(
+                req.get_collation(),
+                japanese,
+                "idle TdsRequest falls back to published collation"
+            );
+            drop(req);
+            drop(sib);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2. MarsSessionLease with open rows isolated from sibling USE.
+        {
+            let (mut client, _mars, peer) = start_with_latin1();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            let mut sib = client.create_request().unwrap();
+            sib.execute("USE DB2".to_string(), ()).await.unwrap();
+            sib.close_query().await.unwrap();
+
+            assert_eq!(lease.database(), "master");
+            assert_eq!(
+                lease.get_collation(),
+                latin1,
+                "open MarsSessionLease must keep its batch-local collation"
+            );
+            assert_eq!(lease.collation_code_page(), Some(1252));
+
+            lease.close_query().await.unwrap();
+            lease.release();
+            drop(sib);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Admitted primary with open rows isolated from sibling USE; idle returns published.
+        {
+            let (mut client, _mars, peer) = start_with_latin1();
+            assert_eq!(
+                client.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            let mut sib = client.create_request().unwrap();
+            sib.execute("USE DB2".to_string(), ()).await.unwrap();
+            sib.close_query().await.unwrap();
+
+            assert_eq!(client.database(), "master");
+            assert_eq!(client.current_database(), "DB2");
+            assert_eq!(
+                client.get_collation(),
+                latin1,
+                "admitted primary must keep its batch-local collation while rows are open"
+            );
+            assert_eq!(client.collation_code_page(), Some(1252));
+
+            client.close_query().await.unwrap();
+            assert_eq!(
+                client.get_collation(),
+                japanese,
+                "idle primary returns published collation after close_query"
+            );
+            assert_eq!(client.collation_code_page(), Some(932));
+            drop(sib);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. Uncommitted own USE DB2; SELECT 1 visible immediately on request, lease, and primary.
+        for carrier in ["request", "lease", "primary"] {
+            let (mut client, mars, peer) = start_with_latin1();
+            match carrier {
+                "request" => {
+                    let mut req = client.create_request().unwrap();
+                    assert_eq!(
+                        req.execute("USE DB2; SELECT 1".to_string(), ())
+                            .await
+                            .unwrap(),
+                        StatementResult::Rows
+                    );
+                    assert_eq!(mars.with_env(|e| e.database_collation), latin1);
+                    assert_eq!(req.database(), "DB2", "{carrier}");
+                    assert_eq!(
+                        req.get_collation(),
+                        japanese,
+                        "{carrier}: own uncommitted USE must update local collation"
+                    );
+                    req.close_query().await.unwrap();
+                }
+                "lease" => {
+                    let handle = client.mars_handle().unwrap();
+                    let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                    assert_eq!(
+                        lease
+                            .execute("USE DB2; SELECT 1".to_string(), ())
+                            .await
+                            .unwrap(),
+                        StatementResult::Rows
+                    );
+                    assert_eq!(mars.with_env(|e| e.database_collation), latin1);
+                    assert_eq!(lease.database(), "DB2", "{carrier}");
+                    assert_eq!(lease.get_collation(), japanese, "{carrier}");
+                    assert_eq!(lease.collation_code_page(), Some(932), "{carrier}");
+                    lease.close_query().await.unwrap();
+                    lease.release();
+                }
+                "primary" => {
+                    assert_eq!(
+                        client
+                            .execute("USE DB2; SELECT 1".to_string(), ())
+                            .await
+                            .unwrap(),
+                        StatementResult::Rows
+                    );
+                    assert_eq!(mars.with_env(|e| e.database_collation), latin1);
+                    assert_eq!(client.database(), "DB2", "{carrier}");
+                    assert_eq!(client.get_collation(), japanese, "{carrier}");
+                    assert_eq!(client.collation_code_page(), Some(932), "{carrier}");
+                    client.close_query().await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
     }
 }

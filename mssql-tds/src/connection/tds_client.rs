@@ -3023,12 +3023,19 @@ impl TdsClient {
         error
     }
 
-    /// Returns the current database collation.
+    /// Returns the database collation active for this client.
     ///
     /// If the collation changed after login (via an ENVCHANGE token), the
     /// updated value is returned; otherwise the collation negotiated at login.
+    /// On a MARS connection, a session client (`MarsSessionLease` or an attached
+    /// `TdsRequest`) and an admitted primary return their own batch-local
+    /// collation (matching [`database`](Self::database),
+    /// [`language`](Self::language), and [`char_set`](Self::char_set)), while an
+    /// idle primary returns the connection's published collation.
     pub fn get_collation(&self) -> SqlCollation {
-        if let Some(mars) = &self.mars {
+        if let Some(mars) = &self.mars
+            && self.mars_primary_idle()
+        {
             mars.with_env(|env| env.database_collation)
         } else {
             self.negotiated_settings.database_collation

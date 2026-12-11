@@ -68,6 +68,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   before starting the work that can fire them. Test recovery triggered by the call, recovery by a
   sibling between check and admit (checking idle primary getters, traces, and connection-affinity
   rejection without sending), and a failure before the hook would exist.
+- Keep batch-local environment getters isolated from concurrent siblings under MARS. While a
+  request, session lease, or admitted primary holds an open batch, its environment getters
+  (database, language, character set, collation, and derived code page) must read the session's
+  own copy rather than the connection's published environment; only an idle handle falls back to
+  the published default. Test every getter on every handle against both a sibling's completed
+  environment switch and this session's own uncommitted switch.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
