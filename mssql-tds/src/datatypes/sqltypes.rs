@@ -1700,6 +1700,17 @@ impl SqlType {
         Ok(())
     }
 
+    fn json_plp_chunk_lengths(mut remaining: usize) -> impl Iterator<Item = u32> {
+        std::iter::from_fn(move || {
+            if remaining == 0 {
+                return None;
+            }
+            let length = u32::try_from(remaining).unwrap_or(u32::MAX);
+            remaining -= length as usize;
+            Some(length)
+        })
+    }
+
     async fn serialize_json(
         &self,
         packet_writer: &mut PacketWriter<'_>,
@@ -1714,17 +1725,16 @@ impl SqlType {
 
         match optional_sqljson {
             Some(sqljson) => {
-                let data = &sqljson.bytes;
+                let mut data = sqljson.bytes.as_slice();
 
                 // Write unknown length for PLP.
                 packet_writer.write_u64_async(PLP_UNKNOWN_LENGTH).await?;
 
-                let data_len = data.len();
-
-                // A zero-length chunk is already the PLP terminator.
-                if data_len != 0 {
-                    packet_writer.write_u32_async(data_len as u32).await?;
-                    packet_writer.write_async(data).await?;
+                for length in Self::json_plp_chunk_lengths(data.len()) {
+                    let (chunk, rest) = data.split_at(length as usize);
+                    packet_writer.write_u32_async(length).await?;
+                    packet_writer.write_async(chunk).await?;
+                    data = rest;
                 }
 
                 // Write a zero-length PLP chunk terminator to signal the end of the PLP stream.
@@ -2002,6 +2012,27 @@ mod json_tests {
         io::packet_writer::{PacketWriter, TdsPacketWriter, tests::MockNetworkWriter},
         message::messages::PacketType,
     };
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn json_plp_chunk_lengths_do_not_truncate_large_payloads() {
+        let maximum = u32::MAX as usize;
+        for (length, expected) in [
+            (0, vec![]),
+            (1, vec![1]),
+            (maximum - 1, vec![u32::MAX - 1]),
+            (maximum, vec![u32::MAX]),
+            (maximum + 1, vec![u32::MAX, 1]),
+            (maximum * 2, vec![u32::MAX, u32::MAX]),
+            (maximum * 2 + 1, vec![u32::MAX, u32::MAX, 1]),
+        ] {
+            assert_eq!(
+                SqlType::json_plp_chunk_lengths(length).collect::<Vec<_>>(),
+                expected,
+                "payload length {length}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_write_json() {
