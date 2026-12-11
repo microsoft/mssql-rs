@@ -404,23 +404,25 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   source crossed with each path that carries it, such as each kind of session a request
   runs on, and with each clock start (before the wait, after it, none), asserting the
   request ends at the one deadline; a double-charge mutant must fail.
-- **A test server must be a strict oracle in both directions.** A mock that accepts a
-  peer's protocol violation without recording it, or sends what the real server never
-  would — such as a packet longer than the negotiated size or an out-of-order response —
-  lets every client test above it pass against forbidden behavior. For
-  each rule the spec puts on the peer, check the mock checks it, records it in one place
-  and, where the spec names the server's reaction, follows it: it closes the connection
-  or rejects the request as required, and only a rule whose reaction is unverified is
-  recorded and answered as before. For each site that writes a packet or frame, timers
-  and background tasks included, check it stays conformant in every state and under
-  every hold, stall and delay option. Every check that expects success asserts that no
-  violation was recorded: tests, and also fuzz fixtures, smoke runs and benchmark
-  harnesses that read the mock's telemetry as evidence. A binding that exposes that
-  telemetry exposes the violation list with it. Read every parser the mock applies to
-  peer input: an error arm that only
-  answers, or a fallback such as `unwrap_or(default)` that reads a malformed field as a
-  valid value, hides a malformed message unless it records it. The message grammar is
-  part of the rules.
+- **A test server must be a strict oracle by default in both directions.** A mock that
+  silently accepts a peer's protocol violation without recording it, or accidentally sends
+  what a real server never would — such as a packet longer than the negotiated size or an
+  out-of-order response — lets every client test above it pass against forbidden behavior.
+  Deliberately non-conformant or adversarial server responses are valid when testing that a
+  client rejects broken or malicious servers, provided they are explicitly opted into per
+  test or fault-injection knob rather than emitted by default. For each rule the spec puts
+  on the peer, check the mock checks it, records it in one place and, where the spec names
+  the server's reaction, follows it: it closes the connection or rejects the request as
+  required, and only a rule whose reaction is unverified is recorded and answered as
+  before. For each normal emitting site — timers and background tasks included — check it
+  stays conformant in every state and under every hold, stall and delay option unless an
+  explicit server-fault knob overrides it. Every check that expects a conformant client to
+  succeed asserts that no violation was recorded: tests, and also fuzz fixtures, smoke runs
+  and benchmark harnesses that read the mock's telemetry as evidence. A binding that
+  exposes that telemetry exposes the violation list with it. Read every parser the mock
+  applies to peer input: an error arm that only answers, or a fallback such as
+  `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
+  message unless it records it. The message grammar is part of the rules.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
