@@ -287,6 +287,22 @@ function Assert-DriverRegistration {
     }
 }
 
+function Find-MicrosoftReference {
+    # The Microsoft driver the x64 harness would load, if it is the pinned version.
+    param([Parameter(Mandatory)][version]$Version)
+
+    $path = Get-OdbcDriverPath -Name $script:MicrosoftDriverName
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return $null
+    }
+    $product = (Get-Item -LiteralPath $path).VersionInfo.ProductVersion -replace '\s*,\s*', '.'
+    $found = $null
+    if ([version]::TryParse($product, [ref]$found) -and $found -eq $Version) {
+        return $path
+    }
+    return $null
+}
+
 function Find-CMake {
     # Hosted Windows agents do not consistently expose Visual Studio's CMake on PATH.
     $command = Get-Command cmake -ErrorAction SilentlyContinue
@@ -730,17 +746,12 @@ if ($env:ODBC_BENCH_REFERENCE -and $env:ODBC_BENCH_REFERENCE -notin 'off', 'auto
 if ($env:ODBC_BENCH_REFERENCE -eq 'off') {
     $script:ReferenceStatus = 'not compared: disabled'
 } else {
-    $path = Get-ItemPropertyValue -LiteralPath "$script:OdbcInstRoot\$script:MicrosoftDriverName" `
-        -Name Driver -ErrorAction SilentlyContinue
-    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-        $product = (Get-Item -LiteralPath $path).VersionInfo.ProductVersion -replace '\s*,\s*', '.'
-        $version = $null
-        if ([version]::TryParse($product, [ref]$version) -and $version -eq [version]$MicrosoftVersion) {
-            $MicrosoftDriver = $path
-            $MicrosoftDriverSha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-            $script:UseReference = $true
-            $script:ReferenceStatus = "compared: $MicrosoftVersion (informational)"
-        }
+    $path = Find-MicrosoftReference -Version $MicrosoftVersion
+    if ($path) {
+        $MicrosoftDriver = $path
+        $MicrosoftDriverSha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        $script:UseReference = $true
+        $script:ReferenceStatus = "compared: $MicrosoftVersion (informational)"
     }
 }
 Write-Host ">>> Microsoft reference: $script:ReferenceStatus"

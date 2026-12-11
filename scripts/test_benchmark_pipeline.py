@@ -767,6 +767,48 @@ def test_windows_odbc_lab_checks_aliases_and_knobs_before_any_work(tmp_path, set
     assert not any(tmp_path.iterdir())
 
 
+@pytest.mark.skipif(os.name != "nt", reason="needs the Windows registry and a DLL with a version resource")
+@pytest.mark.parametrize("harness, host_view, version, found", [
+    ("driver", False, "pinned", True),
+    ("driver", False, "other", False),
+    ("deleted driver", False, "pinned", False),
+    ("none", True, "pinned", False),
+])
+def test_windows_odbc_lab_compares_the_microsoft_driver_the_harness_loads(tmp_path, harness, host_view, version,
+                                                                          found):
+    # A scratch HKCU key stands in for the host's view of ODBCINST.INI and the stub for the x64 harness's;
+    # Windows's sqlsrv32.dll, which has a version resource, stands in for the driver.
+    root = f"HKCU:\\Software\\mssql-rs-tests\\{os.urandom(8).hex()}"
+    result = _windows_odbc_lab(tmp_path, ["Find-MicrosoftReference"], r"""
+$script:MicrosoftDriverName = 'ODBC Driver 18 for SQL Server'
+$script:OdbcInstRoot = "$env:ROOT\ODBCINST.INI"
+$dll = Join-Path $env:WINDIR 'System32\sqlsrv32.dll'
+$info = (Get-Item -LiteralPath $dll).VersionInfo
+$pinned = [version]::new($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart)
+$harness = @{ 'driver' = $dll; 'deleted driver' = (Join-Path $env:SCRATCH 'msodbcsql18.dll'); 'none' = $null }[$env:HARNESS]
+function Get-OdbcDriverPath {
+    param($Name)
+    if ($Name -ne $script:MicrosoftDriverName) { throw "looked up '$Name'" }
+    $harness
+}
+try {
+    if ($env:HOST_VIEW -eq '1') {
+        $key = New-Item -Path "$script:OdbcInstRoot\$script:MicrosoftDriverName" -Force
+        Set-ItemProperty -LiteralPath $key.PSPath -Name Driver -Value $dll
+    }
+    $version = if ($env:VERSION -eq 'pinned') { $pinned } else { [version]'18.6.2.1' }
+    "FOUND:$(Find-MicrosoftReference -Version $version)"
+    "DLL:$dll"
+} finally {
+    if (Test-Path -LiteralPath $env:ROOT) { Remove-Item -LiteralPath $env:ROOT -Recurse -Force }
+}
+""", {**os.environ, "ROOT": root, "HARNESS": harness, "HOST_VIEW": "1" if host_view else "0", "VERSION": version,
+      "SCRATCH": str(tmp_path)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = dict(line.split(":", 1) for line in result.stdout.splitlines() if line.startswith(("FOUND:", "DLL:")))
+    assert lines["FOUND"] == (lines["DLL"] if found else ""), result.stdout
+
+
 def _yaml_step(node, display_name):
     if isinstance(node, dict):
         if node.get("displayName") == display_name:
