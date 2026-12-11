@@ -80,6 +80,13 @@
 //!   JSON` and `FOR XML` is ordinary string values, row by row, as the server
 //!   returned them.
 //!
+//! - Server discovery (`sqlcmd -L` and `-Lc`, which differ only in the text
+//!   heading) is one `serverList` entry whose `servers` are the names found,
+//!   in order, as strings. An empty list is a discovery that found nothing; a
+//!   failed one has no `serverList`, only its `error` entries. The entry is
+//!   neither a result set nor a batch and implies no connection. It is written
+//!   with one server per line, as a row is.
+//!
 //! `output` lists entries in the order they began: a result set takes its place
 //! when its columns arrive, and all its rows stay inside it. A message the
 //! server sends while a result set's rows are still arriving therefore follows
@@ -274,6 +281,7 @@ enum Output {
     },
     RowsAffected(i64),
     Message(Message),
+    ServerList(Vec<String>),
 }
 
 /// The values native sqlcmd prints for `-p`, using its existing timing rules.
@@ -494,6 +502,15 @@ impl JsonDocument {
     /// Records a server message or error.
     pub fn add_message(&mut self, message: Message) {
         self.output.push(Output::Message(message));
+    }
+
+    /// Records the server names `sqlcmd -L` (or `-Lc`) discovered, in the order
+    /// found, duplicates and empty names included. An empty list is a
+    /// discovery that found nothing; a discovery that failed records no list,
+    /// only its errors (see [`add_message`](Self::add_message)). It implies no
+    /// connection and leaves `connection` alone.
+    pub fn add_server_list(&mut self, servers: Vec<String>) {
+        self.output.push(Output::ServerList(servers));
     }
 
     /// Renders the whole document, ending with a newline.
@@ -752,6 +769,9 @@ enum OutputView<'a> {
     },
     Message(MessageView<'a>),
     Error(MessageView<'a>),
+    ServerList {
+        servers: &'a [String],
+    },
 }
 
 impl<'a> OutputView<'a> {
@@ -788,6 +808,7 @@ impl<'a> OutputView<'a> {
                 OutputView::Error(MessageView::new(message))
             }
             Output::Message(message) => OutputView::Message(MessageView::new(message)),
+            Output::ServerList(servers) => OutputView::ServerList { servers },
         }
     }
 }
@@ -1525,6 +1546,167 @@ mod tests {
             .unwrap();
         assert!(
             rendered.contains("\"text\": \"q\\\"b\\\\n\\nr\\rt\\tb\\bf\\fc\\u0001é\u{1F600}\""),
+            "{rendered}"
+        );
+    }
+
+    /// A discovery is one `serverList` entry, one server per line: empty,
+    /// one, or several; the connection stays as the caller supplies it.
+    #[test]
+    fn a_server_list_is_one_entry_with_one_server_per_line() {
+        for (servers, expected) in [
+            (
+                vec![],
+                "[\n    {\n      \"type\": \"serverList\",\n      \"servers\": []\n    }\n  ]\n}\n",
+            ),
+            (
+                vec!["HOST1"],
+                "[\n    {\n      \"type\": \"serverList\",\n      \"servers\": [\n        \"HOST1\"\n      ]\n    }\n  ]\n}\n",
+            ),
+            (
+                vec!["HOST1", "HOST2\\INST"],
+                "[\n    {\n      \"type\": \"serverList\",\n      \"servers\": [\n        \"HOST1\",\n        \
+                 \"HOST2\\\\INST\"\n      ]\n    }\n  ]\n}\n",
+            ),
+        ] {
+            let (mut document, start) = document();
+            document.add_server_list(servers.into_iter().map(str::to_string).collect());
+            let rendered = document
+                .render_at(
+                    "v",
+                    &Connection::default(),
+                    0,
+                    RunEnd::Finished,
+                    after(start, 1),
+                )
+                .unwrap();
+            assert_eq!(output(&rendered), expected);
+            assert!(rendered.contains("\"server\": null"), "{rendered}");
+            assert!(!rendered.contains("connectMs"), "{rendered}");
+        }
+    }
+
+    /// Order and duplicates are kept, empty names pass through, and each name
+    /// is escaped as any string is; non-ASCII, including a surrogate pair, is
+    /// written as is.
+    #[test]
+    fn server_names_keep_their_order_and_are_escaped() {
+        let names = [
+            "Ünïcode",
+            "B",
+            "B",
+            "",
+            "q\"b\\n\nr\u{01}",
+            "日本語\u{1F600}",
+            "HOST\\INST",
+        ];
+        let (mut document, start) = document();
+        document.add_server_list(names.iter().map(ToString::to_string).collect());
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 1))
+            .unwrap();
+        assert!(
+            output(&rendered).contains(
+                "        \"Ünïcode\",\n        \"B\",\n        \"B\",\n        \"\",\n        \
+                 \"q\\\"b\\\\n\\nr\\u0001\",\n        \"日本語\u{1F600}\",\n        \
+                 \"HOST\\\\INST\"\n      ]"
+            ),
+            "{rendered}"
+        );
+        assert_eq!(
+            output_value(&rendered),
+            serde_json::json!([{ "type": "serverList", "servers": names }])
+        );
+    }
+
+    /// The entry takes its place among the others as they began, is not a
+    /// batch or a result set, and disturbs neither an open result set nor the
+    /// running batch.
+    #[test]
+    fn a_server_list_takes_its_place_among_the_other_entries() {
+        let (mut document, start) = document();
+        document.add_message(message(true, "first"));
+        document.begin_batch_at(None, after(start, 1));
+        document.begin_result_set(vec![column("id")]).unwrap();
+        document.add_server_list(vec!["A".to_string()]);
+        document.add_row(vec![Some("1".to_string())]).unwrap();
+        document.end_result_set(Some(1)).unwrap();
+        document.add_server_list(vec![]);
+        document.end_batch_at(after(start, 5));
+        let rendered = document
+            .render_at("v", &connection(), 0, RunEnd::Finished, after(start, 6))
+            .unwrap();
+        let kinds: Vec<_> = output_value(&rendered)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["error", "batch", "resultSet", "serverList", "serverList"]
+        );
+        let entries = output_value(&rendered);
+        assert_eq!(entries[1]["index"], 1);
+        assert_eq!(entries[1]["durationMs"], 4);
+        assert_eq!(entries[2]["rows"], serde_json::json!([["1"]]));
+        assert_eq!(entries[3]["servers"], serde_json::json!(["A"]));
+        assert_eq!(entries[4]["servers"], serde_json::json!([]));
+    }
+
+    /// A failed discovery has no `serverList`: its errors and the exit code
+    /// are all the document says, next to one that found servers, whole.
+    #[test]
+    fn a_failed_discovery_is_only_errors() {
+        let (mut ok, start) = document();
+        ok.add_server_list(vec!["HOST1".to_string(), "HOST2\\INST".to_string()]);
+        let rendered = ok
+            .render_at(
+                "18.7",
+                &Connection::default(),
+                0,
+                RunEnd::Finished,
+                after(start, 3),
+            )
+            .unwrap();
+        assert_eq!(
+            rendered,
+            format!(
+                "{{\n  \"contractVersion\": \"1.0\",\n  \"sqlcmd\": {{\n    \"version\": \"18.7\",\n    \
+                 \"platform\": \"{PLATFORM}\"\n  }},\n  \"connection\": {{\n    \
+                 \"server\": null,\n    \"database\": null,\n    \
+                 \"authentication\": null,\n    \"encrypt\": false\n  }},\n  \
+                 \"startTime\": \"2026-10-03T02:40:11.483Z\",\n  \"durationMs\": 3,\n  \
+                 \"executionStatus\": \"completed\",\n  \"operationOutcome\": \"succeeded\",\n  \
+                 \"exitCode\": 0,\n  \"output\": [\n    {{\n      \"type\": \"serverList\",\n      \
+                 \"servers\": [\n        \"HOST1\",\n        \"HOST2\\\\INST\"\n      ]\n    }}\n  ]\n}}\n"
+            )
+        );
+
+        let (mut failed, start) = document();
+        failed.add_message(Message {
+            is_error: true,
+            source: Some("Microsoft ODBC Driver 18 for SQL Server".to_string()),
+            text: "Unable to browse for servers.".to_string(),
+            ..Message::default()
+        });
+        let rendered = failed
+            .render_at(
+                "18.7",
+                &Connection::default(),
+                1,
+                RunEnd::Finished,
+                after(start, 3),
+            )
+            .unwrap();
+        assert!(!rendered.contains("serverList"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "\"executionStatus\": \"completed\",\n  \"operationOutcome\": \"failed\",\n  \
+                 \"exitCode\": 1,\n  \"output\": [\n    {\n      \"type\": \"error\",\n      \
+                 \"source\": \"Microsoft ODBC Driver 18 for SQL Server\",\n      \
+                 \"text\": \"Unable to browse for servers.\"\n    }\n  ]\n}\n"
+            ),
             "{rendered}"
         );
     }

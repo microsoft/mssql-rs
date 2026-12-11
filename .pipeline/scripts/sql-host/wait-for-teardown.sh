@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# wait-for-teardown.sh — serve the SQL password to each consumer through a
-# per-consumer key exchange, block until every expected teardown sentinel
-# artifact has been published to the current build, then return so the caller
-# can stop the SQL Server container.
+# wait-for-teardown.sh — serve the SQL password to each active consumer through
+# a per-consumer key exchange, then wait for its job to finish and publish its
+# teardown sentinel. Fail when a dependent job fails so Azure Pipelines reruns
+# the SQL host together with that job.
 #
 # Key exchange: fork PR builds receive no secret variables, so the job-local
 # sa password cannot reach consumers as a pipeline variable. Each consumer
@@ -13,9 +13,13 @@
 # key, which never leaves the consumer step, can decrypt it.
 #
 # Required env:
-#   EXPECTED_SENTINELS    Comma-separated list of pipeline-artifact names that
-#                         dependent test jobs will publish in their always()
-#                         step. The watcher returns once all of them exist.
+#   EXPECTED_CONSUMERS    JSON array of {job, sentinel} objects. `job` is the
+#                         stage-relative Azure Pipelines timeline identifier,
+#                         including a matrix leg when applicable. `sentinel`
+#                         is the test job's teardown artifact base name.
+#   SYSTEM_STAGENAME      Current stage identifier, used to find timeline jobs.
+#   SYSTEM_STAGEATTEMPT   Current stage attempt. Earlier successes are skipped;
+#                         earlier failures are awaited for their rerun attempt.
 #   SQL_PASSWORD          Job-local sa password to serve.
 #   BUILD_BUILDID         Current build id (System.BuildId).
 #   SYSTEM_COLLECTIONURI  Org collection URI (e.g. https://dev.azure.com/foo/).
@@ -24,28 +28,30 @@
 #   AGENT_TEMPDIRECTORY   Scratch space for key downloads and ciphertext.
 #
 # Optional env:
-#   SENTINEL_SUFFIX       Appended to every expected sentinel name before
-#                         matching (credential generation + stage attempt), so a
-#                         stage rerun waits on that attempt's artifacts and
-#                         never matches a previous attempt's leftovers.
+#   SENTINEL_SUFFIX       Appended to every sentinel name (credential
+#                         generation + stage attempt), so a rerun never matches
+#                         a previous attempt's artifacts.
 #   POLL_INTERVAL_SECONDS Default 15.
-#   MAX_LIFETIME_MINUTES  Hard cap; default 120 (2h). Returns 0 with a warning
-#                         once exceeded so the cleanup step can still tear down.
+#   MAX_LIFETIME_MINUTES  Hard cap; default 120 (2h). Fails on expiry so the
+#                         SQL host is retried along with unfinished consumers.
 #                         Takes precedence over MAX_LIFETIME_SECONDS if both set.
 #   MAX_LIFETIME_SECONDS  Same as above but in seconds (legacy).
 #
 # Exit codes:
-#   0  All sentinels seen, OR max-lifetime hit (caller cleans up either way).
-#   2  Misconfiguration (missing env, bad URL, invalid password or sentinel).
+#   0  All active dependent jobs succeeded and published their sentinels.
+#   1  A dependent job failed, a sentinel was missing, or max-lifetime hit.
+#   2  Misconfiguration (missing env, bad URL, invalid password or consumer).
 
 set -euo pipefail
 
-: "${EXPECTED_SENTINELS:?EXPECTED_SENTINELS is required}"
 : "${BUILD_BUILDID:?BUILD_BUILDID is required}"
 : "${SYSTEM_COLLECTIONURI:?SYSTEM_COLLECTIONURI is required}"
 : "${SYSTEM_TEAMPROJECT:?SYSTEM_TEAMPROJECT is required}"
 : "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required (expose via env: in YAML step)}"
 : "${AGENT_TEMPDIRECTORY:?AGENT_TEMPDIRECTORY is required}"
+: "${SYSTEM_STAGENAME:?SYSTEM_STAGENAME is required}"
+: "${SYSTEM_STAGEATTEMPT:?SYSTEM_STAGEATTEMPT is required}"
+: "${EXPECTED_CONSUMERS:?EXPECTED_CONSUMERS is required}"
 
 if [[ ! "${SQL_PASSWORD:-}" =~ ^Aa1![A-Za-z0-9]{22}$ ]]; then
     echo "ERROR: SQL_PASSWORD is missing or invalid." >&2
@@ -67,23 +73,13 @@ collection="${SYSTEM_COLLECTIONURI%/}/"
 # URL-encode the project name minimally (handle spaces).
 project_enc="$(printf '%s' "${SYSTEM_TEAMPROJECT}" | sed 's/ /%20/g')"
 url="${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}/artifacts?api-version=7.1"
+timeline_url="${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}/timeline?api-version=7.1"
 
-# Namespacing: publishers suffix their teardown-sentinel artifact names with
-# SENTINEL_SUFFIX (credential generation + stage attempt) so reruns neither collide with nor match
-# a prior attempt's artifacts. Apply the same suffix to what we wait for.
 SENTINEL_SUFFIX="${SENTINEL_SUFFIX:-}"
-IFS=',' read -r -a expected_base <<< "${EXPECTED_SENTINELS}"
-expected=()
-served=()
-for s in "${expected_base[@]}"; do
-    # The name is embedded in ##vso logging commands and artifact paths.
-    if [[ ! "${s}${SENTINEL_SUFFIX}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-        echo "ERROR: invalid sentinel name '${s}${SENTINEL_SUFFIX}'." >&2
-        exit 2
-    fi
-    expected+=( "${s}${SENTINEL_SUFFIX}" )
-    served+=( "" )
-done
+if [[ ! "${SYSTEM_STAGEATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: SYSTEM_STAGEATTEMPT must be a positive integer." >&2
+    exit 2
+fi
 
 # Prints the downloadUrl of artifact $1 from the artifact-list JSON on stdin.
 artifact_download_url() {
@@ -145,23 +141,23 @@ serve_credential() {
 echo "=== sql-host/wait-for-teardown.sh ==="
 echo "  Build       = ${BUILD_BUILDID}"
 echo "  Poll URL    = ${url}"
+echo "  Timeline    = ${timeline_url}"
 echo "  Poll every  = ${POLL_INTERVAL_SECONDS}s"
 echo "  Max wait    = ${MAX_LIFETIME_SECONDS}s"
-echo "  Expecting ${#expected[@]} sentinel(s):"
-for s in "${expected[@]}"; do
-    echo "    - ${s}"
-done
+echo "  Stage       = ${SYSTEM_STAGENAME} (attempt ${SYSTEM_STAGEATTEMPT})"
 
 deadline=$(( $(date +%s) + MAX_LIFETIME_SECONDS ))
+declare -A served=()
 
 while :; do
     now="$(date +%s)"
     if [ "${now}" -ge "${deadline}" ]; then
-        echo "WARN: max lifetime (${MAX_LIFETIME_SECONDS}s) reached before all sentinels appeared. Proceeding to teardown." >&2
-        exit 0
+        echo "ERROR: max lifetime (${MAX_LIFETIME_SECONDS}s) reached before dependent jobs completed." >&2
+        exit 1
     fi
 
-    # Fetch artifact list. -s = silent, -f = fail on HTTP >= 400.
+    # Read both the artifact list and job timeline. Completed jobs are only
+    # considered done after their attempt-specific sentinel is visible.
     if ! body="$(curl -sS -f \
             -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
             -H "Accept: application/json" \
@@ -171,37 +167,61 @@ while :; do
         continue
     fi
 
-    for i in "${!expected[@]}"; do
-        s="${expected[$i]}"
-        if [ -z "${served[$i]}" ] && [[ "${body}" == *"\"name\":\"sql-key-${s}\""* ]]; then
-            key_url="$(printf '%s' "${body}" | artifact_download_url "sql-key-${s}" || true)"
-            if [ -n "${key_url}" ]; then
-                rc=0
-                serve_credential "${s}" "${key_url}" || rc=$?
-                case "${rc}" in
-                    0) served[$i]=served ;;
-                    2) served[$i]=rejected ;;
-                esac
-            fi
+    if ! timeline="$(curl -sS -f \
+            -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+            -H "Accept: application/json" \
+            "${timeline_url}" 2>/tmp/sql-host-timeline-curl.err)"; then
+        echo "WARN: timeline HTTP error: $(cat /tmp/sql-host-timeline-curl.err)" >&2
+        sleep "${POLL_INTERVAL_SECONDS}"
+        continue
+    fi
+
+    report="$(printf '{"timeline":%s,"artifacts":%s}' "${timeline}" "${body}" \
+        | EXPECTED_CONSUMERS="${EXPECTED_CONSUMERS}" \
+          SYSTEM_STAGENAME="${SYSTEM_STAGENAME}" \
+          SYSTEM_STAGEATTEMPT="${SYSTEM_STAGEATTEMPT}" \
+          SENTINEL_SUFFIX="${SENTINEL_SUFFIX}" \
+          python3 .pipeline/scripts/sql-host/consumer-state.py)"
+    active=()
+    waiting=()
+    failed=()
+    complete=false
+    while IFS=$'\t' read -r kind value; do
+        case "${kind}" in
+            active) active+=( "${value}" ) ;;
+            waiting) waiting+=( "${value}" ) ;;
+            failed) failed+=( "${value}" ) ;;
+            complete) complete="${value}" ;;
+            *) echo "ERROR: invalid consumer-state output." >&2; exit 2 ;;
+        esac
+    done <<< "${report}"
+
+    for s in "${active[@]}"; do
+        [ -z "${served[$s]:-}" ] || continue
+        key_url="$(printf '%s' "${body}" | artifact_download_url "sql-key-${s}" || true)"
+        if [ -n "${key_url}" ]; then
+            rc=0
+            serve_credential "${s}" "${key_url}" || rc=$?
+            case "${rc}" in
+                0) served[$s]=served ;;
+                2) served[$s]=rejected ;;
+            esac
         fi
     done
 
-    missing=0
-    for s in "${expected[@]}"; do
-        # Match exact JSON property: "name":"<sentinel>". A pattern match, not
-        # `printf | grep -q`: under pipefail, grep exiting early on a large
-        # artifact list can SIGPIPE printf and turn a hit into a miss.
-        if [[ "${body}" != *"\"name\":\"${s}\""* ]]; then
-            missing=$((missing + 1))
+    if [ "${complete}" = true ]; then
+        if [ "${#failed[@]}" -gt 0 ]; then
+            printf 'ERROR: dependent job(s) failed: %s\n' "$(IFS='; '; echo "${failed[*]}")" >&2
+            exit 1
         fi
-    done
-
-    if [ "${missing}" -eq 0 ]; then
-        echo "All ${#expected[@]} teardown sentinel(s) present. Releasing SQL host."
+        echo "All active dependent jobs succeeded and published their teardown sentinels."
         exit 0
     fi
 
     remaining=$(( deadline - now ))
-    echo "$(date -u +%H:%M:%S) waiting on ${missing}/${#expected[@]} sentinel(s); ${remaining}s left."
+    echo "$(date -u +%H:%M:%S) waiting on ${#waiting[@]} dependent job(s); ${remaining}s left."
+    for job in "${waiting[@]}"; do
+        echo "  - ${job}"
+    done
     sleep "${POLL_INTERVAL_SECONDS}"
 done
