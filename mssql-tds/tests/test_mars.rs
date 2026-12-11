@@ -49,7 +49,13 @@ async fn first_smp_details(
 ) -> mssql_mock_tds::SmpConnectionDetails {
     let guard = store.lock().await;
     let &conn_id = guard.all().keys().next().expect("stored connection");
-    guard.smp_details(conn_id).expect("smp details").clone()
+    let smp = guard.smp_details(conn_id).expect("smp details").clone();
+    assert!(
+        smp.protocol_violations.is_empty(),
+        "SMP protocol violations on connection {conn_id}: {:?}",
+        smp.protocol_violations
+    );
+    smp
 }
 
 /// Reset bits (`MS-TDS 2.2.3.1.2`: 0x08 RESETCONNECTION, 0x10
@@ -239,7 +245,7 @@ async fn mock_mars_split_smp_frames_and_zero_byte_data() {
         emit_zero_byte_data_before_response: true,
         ..Default::default()
     };
-    let (addr, registry, _store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
+    let (addr, registry, store, shutdown_tx, server_handle) = start_mars_server(cfg).await;
     {
         let mut reg = registry.lock().await;
         let vals: Vec<i32> = (1..=20).collect();
@@ -264,6 +270,7 @@ async fn mock_mars_split_smp_frames_and_zero_byte_data() {
     client.close_connection().await.unwrap();
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
+    let _ = first_smp_details(&store).await;
 }
 
 #[tokio::test]
@@ -1435,7 +1442,13 @@ async fn mock_mars_sessions_advertise_the_window_their_server_version_earns() {
                 let recovered = store
                     .login_details(id)
                     .is_some_and(|login| login.recovery_login);
-                let syns = store.smp_details(id).unwrap().syn_windows.iter();
+                let smp = store.smp_details(id).unwrap();
+                assert!(
+                    smp.protocol_violations.is_empty(),
+                    "major {major}: SMP protocol violations on connection {id}: {:?}",
+                    smp.protocol_violations
+                );
+                let syns = smp.syn_windows.iter();
                 (recovered, syns.map(|&(_, window)| window).collect())
             })
             .collect();
@@ -3162,10 +3175,13 @@ async fn requests_on_the_recovered_connection(
         .copied()
         .find(|&id| guard.login_details(id).is_some_and(|d| d.recovery_login))
         .expect("a recovery login");
-    guard
-        .smp_details(recovered)
-        .expect("smp details")
-        .tds_packets
+    let smp = guard.smp_details(recovered).expect("smp details");
+    assert!(
+        smp.protocol_violations.is_empty(),
+        "SMP protocol violations on recovered connection {recovered}: {:?}",
+        smp.protocol_violations
+    );
+    smp.tds_packets
         .iter()
         .filter_map(|p| p.transaction_descriptor.map(|(d, _)| (p.packet_type, d)))
         .collect()
