@@ -69,8 +69,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   the underlying client across all lifecycle states. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
-  error after the final DONE, an early server error, a client failure after admission but before
-  the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
+  error after the final DONE, an early server error, a malformed/protocol-error or mid-row `FIN`
+  response that retires only this session (`SmpSettlement::Close` / `Discard` / known-dead
+  transport) while retaining the failed request handle and preserving diagnostics (alongside a
+  live `FinReceived` control with unread rows that must stay attached), a client failure after
+  admission but before
+  the send, drop at each await, and timeout — each row asserting a sibling sees the state free
+  (including unbounded `wait_for_mars_idle()` and sibling internal-transaction bulk copy).
 - Refuse conflicting re-entry while a handle holds a shared barrier guard, an unsettled carrier
   guard, or a parked operation across caller-driven steps. Any `&self` or `&mut self` entry point
   on a handle that acquires the exclusive side of a barrier, waits on a carrier gate, or starts

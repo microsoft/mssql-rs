@@ -2075,7 +2075,7 @@ impl MarsConnection {
             self.mark_unrecoverable();
             return;
         }
-        if !interrupted && (streamed || open_batch) {
+        if !interrupted && (streamed || open_batch) && settlement != SmpSettlement::Close {
             if let Some(token) = token.or_else(|| self.cleanup_admission()) {
                 self.handoff_dirty_drop(client, token, guard);
             }
@@ -3767,31 +3767,51 @@ impl TdsRequest {
     }
 
     /// Releases this request's session once its command's response ended: back to
-    /// the 10-session cache, through the packets still framing that response's
-    /// final DONE if any.
+    /// the 10-session cache when clean/tail/ended, or through
+    /// `settle_dropped_session` (preserving diagnostics/outputs) when a terminal
+    /// or non-reusable settlement (`Close`, `Discard`, `Withdrawal`, `Attention`,
+    /// `Unsettleable`) or a known-dead transport leaves no usable open work.
     fn release_session_if_clean(&mut self) {
-        let Some(settlement) = self.inner.as_ref().and_then(|c| {
-            if c.mars_operation_interrupted() || c.has_open_batch() || c.has_active_streamed_write()
-            {
+        let Some((settlement, open, dead)) = self.inner.as_ref().and_then(|c| {
+            if c.mars_operation_interrupted() {
                 return None;
             }
-            let settlement = c.smp_settlement();
-            matches!(
-                settlement,
-                SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
-            )
-            .then_some(settlement)
+            let open = c.has_open_batch() || c.has_active_streamed_write();
+            let dead = c.transport.connection_known_dead();
+            if open && !dead {
+                return None;
+            }
+            Some((c.smp_settlement(), open, dead))
         }) else {
             return;
         };
-        self.settle_reset_guard();
-        if let Some(mut client) = self.inner.take() {
-            client.commit_mars_batch_env_if_dirty();
+        let clean = !open
+            && !dead
+            && matches!(
+                settlement,
+                SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
+            );
+        if clean {
+            self.settle_reset_guard();
+            if let Some(mut client) = self.inner.take() {
+                client.commit_mars_batch_env_if_dirty();
+                self.current_result_completed = client.current_result_set_has_been_read_till_end;
+                self.outputs = RequestOutputs::take_from(&mut client);
+                self.mars.checkin_clean_client_or_settle(
+                    client,
+                    settlement,
+                    self.active_token.take(),
+                    self.reset_guard.take(),
+                );
+            }
+        } else if let Some(mut client) = self.inner.take() {
+            if dead && open {
+                client.clear_dead_open_state();
+            }
             self.current_result_completed = client.current_result_set_has_been_read_till_end;
             self.outputs = RequestOutputs::take_from(&mut client);
-            self.mars.checkin_clean_client_or_settle(
+            self.mars.settle_dropped_session(
                 client,
-                settlement,
                 self.active_token.take(),
                 self.reset_guard.take(),
             );
@@ -3860,6 +3880,7 @@ impl TdsRequest {
     ) -> TdsResult<&mut TdsClient> {
         self.discard_interrupted();
         if let Some(ref client) = self.inner
+            && !client.transport.connection_known_dead()
             && (client.has_open_batch() || client.has_active_streamed_write())
         {
             return Err(Error::UsageError(
@@ -4219,7 +4240,13 @@ impl TdsRequest {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<&mut TdsClient> {
-        if self.inner.is_some() && !self.discard_interrupted() {
+        if self.inner.is_some()
+            && !self.discard_interrupted()
+            && !self
+                .inner
+                .as_ref()
+                .is_some_and(|c| c.transport.connection_known_dead())
+        {
             self.verify_generation()?;
             return Ok(self.inner.as_deref_mut().expect("checked Some"));
         }
@@ -4557,11 +4584,9 @@ impl TdsRequest {
     ) -> TdsResult<bool> {
         self.verify_generation()?;
         self.discard_interrupted();
-        if self
-            .inner
-            .as_ref()
-            .is_some_and(|client| client.has_active_streamed_write())
-        {
+        if self.inner.as_ref().is_some_and(|client| {
+            client.has_active_streamed_write() && !client.transport.connection_known_dead()
+        }) {
             return Err(Error::UsageError(
                 "Cannot begin transaction while a streamed parameter write is active on this request"
                     .to_string(),
@@ -10497,6 +10522,705 @@ mod tests {
                 "complete_failed_statement closing batch on retained lease must abort batch_env"
             );
             lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
+    /// When a malformed response retires a `TdsRequest` session locally
+    /// (`SmpSettlement::Close` or `Discard`, or a dead transport left with
+    /// `has_open_batch() == true` after a truncated row in `Abort` mode),
+    /// `RequestCall::drop` / `release_session_if_clean` must preserve
+    /// diagnostics (`info_messages`), detach `inner` and `active_token`, and
+    /// route the session through `settle_dropped_session` so retaining the
+    /// failed `TdsRequest` neither blocks unbounded `wait_for_mars_idle()` nor
+    /// rejects sibling internal-transaction `BulkCopy` operations — while a
+    /// live `FinReceived` session with valid unread rows stays attached until
+    /// exhausted, and a MARS primary client releases its token on a dead
+    /// truncated-row session too.
+    #[tokio::test]
+    async fn malformed_response_releases_request_and_primary_session_while_preserving_diagnostics()
+    {
+        use crate::connection::bulk_copy::BulkLoadRow;
+        use crate::connection::tds_client::ResultSet;
+        use crate::connection::transport::any_transport::AnyTransport;
+        use crate::connection::transport::network_transport::NetworkTransport;
+        use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+        use crate::datatypes::column_values::ColumnValues;
+        use crate::message::bulk_load::StreamingBulkLoadWriter;
+        use crate::message::transaction_management::TransactionIsolationLevel;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct SingleIntRow(i32);
+        #[async_trait::async_trait]
+        impl BulkLoadRow for SingleIntRow {
+            async fn write_to_packet(
+                &self,
+                writer: &mut StreamingBulkLoadWriter<'_>,
+                column_index: &mut usize,
+            ) -> TdsResult<()> {
+                writer
+                    .write_column_value(*column_index, &ColumnValues::Int(self.0))
+                    .await?;
+                *column_index += 1;
+                Ok(())
+            }
+        }
+
+        fn push_b_varchar(buf: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            buf.push(units.len() as u8);
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        fn push_us_varchar(buf: &mut Vec<u8>, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        fn push_info(buf: &mut Vec<u8>, msg: &str) {
+            let mut body = Vec::new();
+            body.extend_from_slice(&50000i32.to_le_bytes());
+            body.push(1);
+            body.push(0); // INFO
+            push_us_varchar(&mut body, msg);
+            push_b_varchar(&mut body, "srv");
+            push_b_varchar(&mut body, "");
+            body.extend_from_slice(&1i32.to_le_bytes());
+            buf.push(0xAB);
+            buf.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&body);
+        }
+
+        fn push_int_colmetadata(buf: &mut Vec<u8>) {
+            buf.push(0x81);
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.push(0x38); // INT4TYPE
+            push_b_varchar(buf, "v");
+        }
+
+        fn push_int_row(buf: &mut Vec<u8>, v: i32) {
+            buf.push(0xD1);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        fn int_destination_meta() -> Vec<BulkCopyColumnMetadata> {
+            vec![BulkCopyColumnMetadata::new(
+                "v",
+                SqlDbType::Int,
+                SqlDbType::Int.to_tds_type(),
+            )]
+        }
+
+        fn start_malformed_peer() -> (TdsClient, Arc<MarsConnection>, tokio::task::JoinHandle<()>) {
+            let (client_stream, server) = duplex(256 * 1024);
+            let (mut server_read, mut server_write) = tokio::io::split(server);
+            let template = test_template();
+            let ns = create_test_negotiated_settings_internal();
+            let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+            let mars = MarsConnection::new(mux, template.clone(), &ns, RecoveryContext::new());
+            let client = TdsClient::new_mars_primary_for_test(
+                AnyTransport::network(NetworkTransport::from_smp_template_parked(&template)),
+                ns,
+                Arc::clone(&mars),
+            );
+            let peer = tokio::spawn(async move {
+                let mut server_seq: HashMap<u16, u32> = HashMap::new();
+                let mut client_seq: HashMap<u16, u32> = HashMap::new();
+                let mut server_fin_sent: std::collections::HashSet<u16> =
+                    std::collections::HashSet::new();
+                let mut message_bufs: HashMap<u16, (u8, Vec<u8>)> = HashMap::new();
+                let mut hdr_buf = [0u8; SMP_HEADER_SIZE];
+                while server_read.read_exact(&mut hdr_buf).await.is_ok() {
+                    let hdr = SmpHeader::decode(&hdr_buf).unwrap();
+                    let payload_len = (hdr.length as usize).saturating_sub(SMP_HEADER_SIZE);
+                    let mut payload = vec![0u8; payload_len];
+                    if payload_len > 0 && server_read.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if hdr.flags == SmpFlags::Syn {
+                        client_seq.insert(hdr.sid, 0);
+                        server_seq.insert(hdr.sid, 0);
+                        server_fin_sent.remove(&hdr.sid);
+                        let mut ack = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::ack(hdr.sid, 0, INITIAL_SMP_WINDOW).encode(&mut ack);
+                        if server_write.write_all(&ack).await.is_err() {
+                            break;
+                        }
+                    } else if hdr.flags == SmpFlags::Fin {
+                        if !server_fin_sent.remove(&hdr.sid) {
+                            let cseq = client_seq.get(&hdr.sid).copied().unwrap_or(0);
+                            let sseq = server_seq.get(&hdr.sid).copied().unwrap_or(0);
+                            let mut fin = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::fin(hdr.sid, sseq, cseq + INITIAL_SMP_WINDOW)
+                                .encode(&mut fin);
+                            let _ = server_write.write_all(&fin).await;
+                        }
+                    } else if hdr.flags == SmpFlags::Data {
+                        client_seq.insert(hdr.sid, hdr.seqnum);
+                        if payload.len() < 8 {
+                            continue;
+                        }
+                        let pkt_type = payload[0];
+                        let status = payload[1];
+                        let entry = message_bufs
+                            .entry(hdr.sid)
+                            .or_insert_with(|| (pkt_type, Vec::new()));
+                        entry.1.extend_from_slice(&payload[8..]);
+                        if status & 0x01 == 0 {
+                            continue;
+                        }
+                        let (req_type, msg) = message_bufs.remove(&hdr.sid).unwrap();
+                        let mut send_fin_after = false;
+                        let tokens = if req_type == 0x0E {
+                            // Transaction Manager request: detect Begin (5) vs Commit (7).
+                            // ALL_HEADERS length is LE u32 at msg[0..4].
+                            let hdr_len =
+                                u32::from_le_bytes(msg[0..4].try_into().unwrap()) as usize;
+                            let tm_req =
+                                u16::from_le_bytes(msg[hdr_len..hdr_len + 2].try_into().unwrap());
+                            if tm_req == 5 {
+                                let mut t = tds_envchange_txn(8, Some(0xBEEF), None);
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                t
+                            } else {
+                                let mut t = tds_envchange_txn(9, None, Some(0xBEEF));
+                                t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                t
+                            }
+                        } else if req_type == 0x07 {
+                            // BulkLoad data packet.
+                            tds_done_token(0x0010, 1).to_vec()
+                        } else {
+                            // SQLBatch (0x01): skip ALL_HEADERS.
+                            let hdr_len =
+                                u32::from_le_bytes(msg[0..4].try_into().unwrap()) as usize;
+                            let units: Vec<u16> = msg[hdr_len..]
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|&p| u16::from_le_bytes(p))
+                                .collect();
+                            let sql = String::from_utf16_lossy(&units);
+                            match sql.as_str() {
+                                s if s.starts_with("INSERT BULK") => {
+                                    tds_done_token(0x0000, 0).to_vec()
+                                }
+                                "SELECT 1" => tds_int_row_tokens(1),
+                                "SELECT BAD_AFTER_ROW" => {
+                                    let mut t = Vec::new();
+                                    push_info(&mut t, "diag before bad");
+                                    push_int_colmetadata(&mut t);
+                                    push_int_row(&mut t, 1);
+                                    t.extend_from_slice(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+                                    t
+                                }
+                                "SELECT BAD_EARLY" => {
+                                    let mut t = Vec::new();
+                                    push_info(&mut t, "diag before early bad");
+                                    t.extend_from_slice(&[0x00, 0xCA, 0xFE]);
+                                    t
+                                }
+                                "SELECT UNEXPECTED_DISCARD" => {
+                                    // INFO + unexpected ORDER token before COLMETADATA followed by
+                                    // trailing unread DONE -> UsageError with SmpSettlement::Discard.
+                                    let mut t = Vec::new();
+                                    push_info(&mut t, "diag before discard");
+                                    t.push(0xA9); // ORDER token (unexpected in advance_to_result_boundary)
+                                    t.extend_from_slice(&0u16.to_le_bytes());
+                                    t.extend_from_slice(&tds_done_token(0x0000, 0));
+                                    t
+                                }
+                                "SELECT TRUNCATED_ROW" => {
+                                    let mut t = Vec::new();
+                                    push_info(&mut t, "diag before trunc");
+                                    push_int_colmetadata(&mut t);
+                                    t.push(0xD1);
+                                    t.extend_from_slice(&[0x01, 0x02]); // truncated 4-byte INT
+                                    t
+                                }
+                                "SELECT MID_ROW_FIN" => {
+                                    // Non-EOM packet carrying a partial ROW followed by SMP FIN:
+                                    // `closed_mid_packet` marks `known_dead = true` while
+                                    // `FinReceived` keeps the physical MARS connection alive and
+                                    // `Abort` mode leaves `has_open_batch = true`.
+                                    let mut t = Vec::new();
+                                    push_info(&mut t, "diag before mid-fin");
+                                    push_int_colmetadata(&mut t);
+                                    t.push(0xD1);
+                                    t.extend_from_slice(&[0x01, 0x02]);
+                                    let len = (8 + t.len()) as u16;
+                                    let mut pkt = Vec::with_capacity(len as usize);
+                                    pkt.push(0x04); // TabularResult
+                                    pkt.push(0x00); // non-EOM
+                                    pkt.extend_from_slice(&len.to_be_bytes());
+                                    pkt.extend_from_slice(&0u16.to_be_bytes());
+                                    pkt.push(1);
+                                    pkt.push(0);
+                                    pkt.extend_from_slice(&t);
+                                    let sseq = {
+                                        let e = server_seq.entry(hdr.sid).or_insert(0);
+                                        *e += 1;
+                                        *e
+                                    };
+                                    let cseq = client_seq.get(&hdr.sid).copied().unwrap_or(0);
+                                    let mut smp = [0u8; SMP_HEADER_SIZE];
+                                    SmpHeader::data(
+                                        hdr.sid,
+                                        pkt.len(),
+                                        sseq,
+                                        cseq + INITIAL_SMP_WINDOW,
+                                    )
+                                    .unwrap()
+                                    .encode(&mut smp);
+                                    let mut frame = Vec::with_capacity(smp.len() + pkt.len());
+                                    frame.extend_from_slice(&smp);
+                                    frame.extend_from_slice(&pkt);
+                                    if server_write.write_all(&frame).await.is_err() {
+                                        break;
+                                    }
+                                    let mut fin = [0u8; SMP_HEADER_SIZE];
+                                    SmpHeader::fin(hdr.sid, sseq, cseq + INITIAL_SMP_WINDOW)
+                                        .encode(&mut fin);
+                                    if server_write.write_all(&fin).await.is_err() {
+                                        break;
+                                    }
+                                    server_fin_sent.insert(hdr.sid);
+                                    continue;
+                                }
+                                "SELECT FIN_ROWS" => {
+                                    send_fin_after = true;
+                                    let mut t = Vec::new();
+                                    push_int_colmetadata(&mut t);
+                                    push_int_row(&mut t, 10);
+                                    push_int_row(&mut t, 20);
+                                    t.extend_from_slice(&tds_done_token(0x0010, 2));
+                                    t
+                                }
+                                q if q == ENV_RESYNC_QUERY => tds_env_probe_tokens(
+                                    "master",
+                                    "us_english",
+                                    [0x09, 0x04, 0xD0, 0x00, 0x34],
+                                ),
+                                other => panic!("unexpected SQL {other:?}"),
+                            }
+                        };
+                        let tds = tds_tabular_packet(&tokens);
+                        let sseq = {
+                            let e = server_seq.entry(hdr.sid).or_insert(0);
+                            *e += 1;
+                            *e
+                        };
+                        let cseq = client_seq.get(&hdr.sid).copied().unwrap_or(0);
+                        let mut smp = [0u8; SMP_HEADER_SIZE];
+                        SmpHeader::data(hdr.sid, tds.len(), sseq, cseq + INITIAL_SMP_WINDOW)
+                            .unwrap()
+                            .encode(&mut smp);
+                        let mut frame = Vec::with_capacity(smp.len() + tds.len());
+                        frame.extend_from_slice(&smp);
+                        frame.extend_from_slice(&tds);
+                        if server_write.write_all(&frame).await.is_err() {
+                            break;
+                        }
+                        if send_fin_after {
+                            let mut fin = [0u8; SMP_HEADER_SIZE];
+                            SmpHeader::fin(hdr.sid, sseq, cseq + INITIAL_SMP_WINDOW)
+                                .encode(&mut fin);
+                            if server_write.write_all(&fin).await.is_err() {
+                                break;
+                            }
+                            server_fin_sent.insert(hdr.sid);
+                        }
+                    }
+                }
+            });
+            (client, mars, peer)
+        }
+
+        async fn run_sibling_internal_bulk_copy(client: &TdsClient) {
+            let mut bulk_req = client.create_request().unwrap();
+            let copied = bulk_req
+                .bulk_copy("dbo.t")
+                .await
+                .unwrap()
+                .use_internal_transaction(true)
+                .with_destination_metadata_for_test(int_destination_meta())
+                .write_to_server_zerocopy([SingleIntRow(1)])
+                .await;
+            assert!(
+                copied.is_ok(),
+                "sibling internal-transaction BulkCopy must succeed while failed handle is retained: {copied:?}"
+            );
+            drop(bulk_req);
+        }
+
+        // 1. TdsRequest hitting unknown token (SmpSettlement::Close) after a row,
+        // retaining the failed TdsRequest across wait_for_mars_idle and sibling BulkCopy.
+        {
+            let (mut client, mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT BAD_AFTER_ROW".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert!(req.next_row().await.unwrap().is_some());
+            let err = req.next_row().await.unwrap_err();
+            assert!(matches!(err, Error::ProtocolError(_)), "{err:?}");
+
+            // Failed `req` is intentionally RETAINED here!
+            assert!(
+                !mars.is_dead(),
+                "session-local parse error keeps MARS alive"
+            );
+            assert!(
+                req.inner.is_none(),
+                "Close session must be detached on return"
+            );
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert!(!client.is_environment_known());
+            assert!(!req.on_rows());
+            assert!(!req.has_open_batch());
+            assert!(req.complete_current_result().await.unwrap());
+            let msgs: Vec<_> = req
+                .info_messages()
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect();
+            assert_eq!(msgs, ["diag before bad"], "diagnostics must be preserved");
+
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("wait_for_mars_idle must not block on retained failed TdsRequest")
+            .unwrap();
+
+            run_sibling_internal_bulk_copy(&client).await;
+
+            // Retained failed request can still run a subsequent command cleanly.
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            assert!(req.next_row().await.unwrap().is_some());
+            assert!(req.next_row().await.unwrap().is_none());
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2. TdsRequest hitting early unknown token (Close) AND unexpected token (Discard)
+        // inside execute() itself while retaining the failed TdsRequest.
+        for (sql, expected_msg) in [
+            ("SELECT BAD_EARLY", "diag before early bad"),
+            ("SELECT UNEXPECTED_DISCARD", "diag before discard"),
+        ] {
+            let (mut client, mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            let err = req.execute(sql.to_string(), ()).await.unwrap_err();
+            assert!(
+                matches!(err, Error::ProtocolError(_) | Error::UsageError(_)),
+                "{sql}: {err:?}"
+            );
+            assert!(!mars.is_dead(), "{sql}");
+            assert!(
+                req.inner.is_none(),
+                "{sql}: failed session must detach on return"
+            );
+            assert_eq!(client.active_mars_request_count(), 0, "{sql}");
+            let msgs: Vec<_> = req
+                .info_messages()
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect();
+            assert_eq!(msgs, [expected_msg], "{sql}: diagnostics must survive");
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("wait_for_mars_idle must not block")
+            .unwrap();
+            run_sibling_internal_bulk_copy(&client).await;
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3a. TdsRequest hitting a truncated row:
+        //  - under Continue mode, next_row() closes the batch and marks known_dead -> releases immediately;
+        //  - under Abort mode, close_query() fails draining -> marks known_dead -> releases on return.
+        for continue_mode in [true, false] {
+            let (mut client, mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            let opts = if continue_mode {
+                ExecuteOptions {
+                    on_error: crate::connection::tds_client::BatchErrorMode::Continue,
+                    ..Default::default()
+                }
+            } else {
+                ExecuteOptions::default()
+            };
+            assert_eq!(
+                req.execute("SELECT TRUNCATED_ROW".to_string(), opts)
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            let err = req.next_row().await.unwrap_err();
+            assert!(matches!(err, Error::ProtocolError(_)), "{err:?}");
+            if !continue_mode {
+                let close_err = req.close_query().await.unwrap_err();
+                assert!(
+                    matches!(close_err, Error::ProtocolError(_)),
+                    "{close_err:?}"
+                );
+            }
+            assert!(!mars.is_dead(), "continue_mode={continue_mode}");
+            assert!(req.inner.is_none(), "continue_mode={continue_mode}");
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert!(!req.on_rows());
+            assert!(!req.has_open_batch());
+            let msgs: Vec<_> = req
+                .info_messages()
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect();
+            assert_eq!(msgs, ["diag before trunc"]);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("wait_for_mars_idle must not block after truncated row")
+            .unwrap();
+            run_sibling_internal_bulk_copy(&client).await;
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            req.close_query().await.unwrap();
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3b. TdsRequest hitting peer FIN mid-row in Abort mode (`known_dead == true`
+        // while `has_open_batch == true` inside the child): detaches synchronously on
+        // next_row() return without close_query(), preserves diagnostics, unblocks
+        // wait_for_mars_idle and BulkCopy, and allows execute() without ALREADY_EXECUTING_ERROR.
+        {
+            let (mut client, mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT MID_ROW_FIN".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            let err = req.next_row().await.unwrap_err();
+            assert!(matches!(err, Error::ConnectionClosed(_)), "{err:?}");
+            assert!(!mars.is_dead());
+            assert!(req.inner.is_none());
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert!(!req.on_rows());
+            assert!(!req.has_open_batch());
+            let msgs: Vec<_> = req
+                .info_messages()
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect();
+            assert_eq!(msgs, ["diag before mid-fin"]);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("wait_for_mars_idle must not block after mid-row FIN")
+            .unwrap();
+            run_sibling_internal_bulk_copy(&client).await;
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            req.close_query().await.unwrap();
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. Control: a live FinReceived session with unread rows (`open && !known_dead`,
+        // where `smp_settlement() == Close` while rows remain buffered) MUST stay attached
+        // until all rows are read.
+        {
+            let (mut client, _mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT FIN_ROWS".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            // Yield so the peer's immediate FIN arrives before the first next_row.
+            tokio::task::yield_now().await;
+            assert!(req.inner.is_some());
+            assert_eq!(
+                req.next_row().await.unwrap(),
+                Some(vec![ColumnValues::Int(10)])
+            );
+            assert_eq!(
+                req.next_row().await.unwrap(),
+                Some(vec![ColumnValues::Int(20)])
+            );
+            assert!(req.next_row().await.unwrap().is_none());
+            assert!(req.inner.is_none());
+            assert_eq!(client.active_mars_request_count(), 0);
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 5. MARS primary client hitting peer FIN mid-row in Abort mode releases its
+        // primary_token, clears open batch, preserves info_messages, unblocks
+        // wait_for_mars_idle + sibling BulkCopy, and runs its next command cleanly.
+        {
+            let (mut client, mars, peer) = start_malformed_peer();
+            assert_eq!(
+                client
+                    .execute("SELECT MID_ROW_FIN".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            let err = client.next_row().await.unwrap_err();
+            assert!(matches!(err, Error::ConnectionClosed(_)), "{err:?}");
+            assert!(!mars.is_dead());
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert!(!client.has_open_batch());
+            let msgs: Vec<_> = client
+                .info_messages()
+                .iter()
+                .map(|m| m.message.as_str())
+                .collect();
+            assert_eq!(msgs, ["diag before mid-fin"]);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                client.wait_for_mars_idle(None, None),
+            )
+            .await
+            .expect("wait_for_mars_idle must not block after primary mid-row FIN")
+            .unwrap();
+            run_sibling_internal_bulk_copy(&client).await;
+            assert_eq!(
+                client.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            client.close_query().await.unwrap();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 6. acquire_session_mut hitting SELECT BAD_AFTER_ROW:
+        //    (a) req.close_query() detaches inner + active_token and preserves diagnostics;
+        //    (b) req.begin_transaction_with_options() settles it before TM_BEGIN;
+        //    (c) req.acquire_session_mut() replaces a dead inner with a fresh session.
+        {
+            let (mut client, _mars, peer) = start_malformed_peer();
+            let mut req = client.create_request().unwrap();
+            {
+                let s = req.acquire_session_mut(true, None, None).await.unwrap();
+                s.execute("SELECT BAD_AFTER_ROW".to_string(), ())
+                    .await
+                    .unwrap();
+                assert!(s.next_row().await.unwrap().is_some());
+                assert!(matches!(s.next_row().await, Err(Error::ProtocolError(_))));
+            }
+            req.close_query().await.unwrap();
+            assert!(req.inner.is_none());
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert_eq!(
+                req.info_messages()
+                    .iter()
+                    .map(|m| m.message.as_str())
+                    .collect::<Vec<_>>(),
+                ["diag before bad"]
+            );
+
+            // (b) acquire_session_mut -> SELECT BAD_AFTER_ROW -> req.begin_transaction_with_options
+            {
+                let s = req.acquire_session_mut(true, None, None).await.unwrap();
+                s.execute("SELECT BAD_AFTER_ROW".to_string(), ())
+                    .await
+                    .unwrap();
+                assert!(s.next_row().await.unwrap().is_some());
+                assert!(matches!(s.next_row().await, Err(Error::ProtocolError(_))));
+            }
+            req.begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap();
+            assert!(req.inner.is_none());
+            assert!(client.has_active_transaction());
+            client.commit_transaction_shared(None, ()).await.unwrap();
+
+            // (c) acquire_session_mut -> SELECT BAD_AFTER_ROW -> second acquire_session_mut gets fresh session
+            {
+                let s = req.acquire_session_mut(true, None, None).await.unwrap();
+                s.execute("SELECT BAD_AFTER_ROW".to_string(), ())
+                    .await
+                    .unwrap();
+                assert!(s.next_row().await.unwrap().is_some());
+                assert!(matches!(s.next_row().await, Err(Error::ProtocolError(_))));
+            }
+            {
+                let s = req.acquire_session_mut(true, None, None).await.unwrap();
+                assert!(!s.transport.connection_known_dead());
+                assert_eq!(
+                    s.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                    StatementResult::Rows
+                );
+                s.close_query().await.unwrap();
+            }
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 7. MarsSessionLease dropped after SELECT MID_ROW_FIN (`open_batch == true`,
+        // `SmpSettlement::Close`): settles synchronously inside `settle_dropped_session`
+        // without spawning a background cleanup task, immediately freeing active_requests.
+        {
+            let (mut client, mars, peer) = start_malformed_peer();
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease
+                    .execute("SELECT MID_ROW_FIN".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert!(matches!(
+                lease.next_row().await,
+                Err(Error::ConnectionClosed(_))
+            ));
+            assert!(lease.has_open_batch());
+            assert!(lease.transport.connection_known_dead());
+            lease.release();
+            // Immediately 0 before any yield (synchronous Close settlement, no background task).
+            assert_eq!(client.active_mars_request_count(), 0);
+            assert!(!mars.is_dead());
+            assert!(!client.is_environment_known());
             client.close_connection().await.unwrap();
             peer.abort();
         }

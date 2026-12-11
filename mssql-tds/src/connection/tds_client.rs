@@ -2368,6 +2368,18 @@ impl TdsClient {
         !matches!(self.streamed_write_state, StreamedWriteState::Idle)
     }
 
+    pub(crate) fn clear_dead_open_state(&mut self) {
+        self.execution_context.set_has_open_batch(false);
+        self.current_metadata = None;
+        self.current_result_set_has_been_read_till_end = true;
+        self.streamed_write_state = StreamedWriteState::Idle;
+        self.active_row_read_state = ActiveRowReadState::Idle;
+        self.row_already_positioned = false;
+        self.parked_token = None;
+        self.abort_pending_prepare_capture();
+        self.reset_statement_walk_state();
+    }
+
     pub(crate) fn commit_mars_batch_env_if_dirty(&mut self) {
         let (Some(mars), Some(state)) = (self.mars.as_ref(), self.mars_state.as_mut()) else {
             return;
@@ -2599,7 +2611,8 @@ impl TdsClient {
             return;
         }
         let open = self.has_open_batch() || self.has_active_streamed_write();
-        if open && how == PrimaryRelease::IfClean {
+        let dead = self.transport.connection_known_dead();
+        if open && !dead && how == PrimaryRelease::IfClean {
             return;
         }
         let Some(mars) = self.mars.clone() else {
@@ -2607,6 +2620,7 @@ impl TdsClient {
         };
         let settlement = self.smp_settlement();
         let finished = !open
+            && !dead
             && matches!(
                 settlement,
                 SmpSettlement::Clean | SmpSettlement::Tail | SmpSettlement::Ended
