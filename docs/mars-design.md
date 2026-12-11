@@ -302,13 +302,17 @@ They do not relax the historical OFF gate, and they require performance-owner
 agreement. Live CPU measurements do not automatically increase a budget.
 
 The native gate's [allowance file](../mssql-tds-bench/perf-lab/mars-gate-allowances.json)
-lists none. Its full runs record SQL Server's CPU share for each pair in two
-counters, from which a
+permits 22% for `fetch_large_encrypted` and 15% for
+`packet_size_sensitivity/4096` on Linux, and 18% for `scalars/decode` and 17%
+for `prepared_params/float_1000` on Windows. Each is a
 [SQL Server CPU](../mssql-tds-bench/perf-lab/mars-gate-policy.md#sql-server-cpu)
-allowance is derived by the ODBC rules, in the counter its cost shows in. A
-[protocol-wait](../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)
-allowance prices predicted waits for send credit at a round trip measured in the
-same pair; that budget is loose, so the recorded allocations are its tight guard.
+allowance, derived by the ODBC rules from SQL Server's CPU share in the counter
+its cost shows in. `mars_workloads/big_send` and `prepared_params/nvarchar_1000`
+have [protocol-wait](../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)
+allowances on both hosts, which price predicted waits for send credit at a round
+trip measured in the same pair; that budget is loose, so the recorded
+allocations are its tight guard. All derive from the TDS labs 198739 and 198740
+on `9bcca847` ([allowances](../mssql-tds-bench/perf-lab/mars-gate-policy.md#allowances)).
 
 The native labs retain their Monday YAML schedules. The binding job adds a
 Tuesday schedule, and the ODBC labs add Wednesday schedules. Azure pipeline UI

@@ -2,7 +2,8 @@
 // Licensed under the MIT License.
 
 use super::{Allowances, Class, Host, markdown_anchors};
-use crate::{COUNTED, Result, Suite, paired};
+use crate::limits::{Dec, Pair, judge, rules};
+use crate::{COUNTED, Result, Suite, median, paired};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -132,6 +133,116 @@ fn both_classes_load_with_their_rules_applied() {
 fn the_committed_allowances_load_against_the_gate_catalog() {
     let loaded = Allowances::load(&Allowances::committed(), &paired(), &COUNTED).unwrap();
     assert_eq!(loaded.document["policy"], "mars-gate-policy.md");
+}
+
+/// `value` rounded up to `places` decimals once float noise below a millionth of
+/// the last place is dropped, so a rounded basis never lowers an allowance.
+fn up(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    ((value * scale * 1e6).round() / 1e6).ceil() / scale
+}
+
+/// Each committed allowance follows from its derivation run's pairs, which
+/// `mars-gate-derivations.json` keeps as the run recorded them, and admits all
+/// of them, while without it the run confirms the regression it admits.
+#[test]
+fn every_committed_allowance_follows_from_and_admits_its_derivation_pairs() {
+    let path = Allowances::committed();
+    let allowances = Allowances::load(&path, &paired(), &COUNTED).unwrap();
+    let derivations: Value = serde_json::from_slice(
+        &fs::read(path.with_file_name("mars-gate-derivations.json")).unwrap(),
+    )
+    .unwrap();
+    let threshold = Dec::parse("1.05").unwrap();
+    assert!(!allowances.entries.is_empty());
+    for (id, entry) in &allowances.entries {
+        for (host, derived) in &entry.hosts {
+            let at = format!("{id} on {host}");
+            let run = &derivations["runs"][host];
+            assert_eq!(run["threshold"], json!(1.05), "{at}");
+            let records = derivations["pairs"][host][id]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no derivation pairs"));
+            assert_eq!(
+                records.len(),
+                5,
+                "{at}: a screening pair and 4 confirmations"
+            );
+            let probes = match &entry.class {
+                Class::ProtocolWait { probe } => derivations["pairs"][host][probe].as_array(),
+                Class::ServerCpu { .. } => None,
+            };
+            match (&entry.class, derived) {
+                (Class::ServerCpu { counter }, Host::ServerCpu { share_percent, .. }) => {
+                    let shares: Vec<_> = records
+                        .iter()
+                        .map(|r| r["sql_server_share_percent"][*counter].as_f64().unwrap())
+                        .collect();
+                    let largest = shares.iter().copied().fold(f64::MIN, f64::max);
+                    assert_eq!(*share_percent, up(largest, 2), "{at}: basis");
+                    assert!(median(shares).unwrap() > 5.0, "{at}: need");
+                }
+                (
+                    Class::ProtocolWait { probe },
+                    Host::ProtocolWait {
+                        allocations,
+                        kib,
+                        ceiling_ns,
+                        ..
+                    },
+                ) => {
+                    let largest_delta = |key: &str, unit: f64| {
+                        records
+                            .iter()
+                            .map(|r| {
+                                let count = |mode: &str| {
+                                    r[format!("mars_{mode}_allocations")][key].as_f64().unwrap()
+                                };
+                                (count("on") - count("off")) / unit
+                            })
+                            .fold(f64::MIN, f64::max)
+                    };
+                    assert_eq!(
+                        *allocations,
+                        up(largest_delta("allocations_per_iteration", 1.0), 2),
+                        "{at}: allocations"
+                    );
+                    assert_eq!(
+                        *kib,
+                        up(largest_delta("bytes_per_iteration", 1024.0), 4),
+                        "{at}: KiB"
+                    );
+                    let slowest = probes
+                        .unwrap_or_else(|| panic!("{at}: no pairs of {probe}"))
+                        .iter()
+                        .map(|r| r["mars_on_ns"].as_f64().unwrap())
+                        .fold(f64::MIN, f64::max);
+                    assert_eq!(*ceiling_ns, up(slowest, 1), "{at}: ceiling");
+                }
+                _ => unreachable!("Allowances::load parses each host by its entry's class"),
+            }
+            let rules = rules(&allowances, host).unwrap();
+            let mut confirmed = 0;
+            for (i, record) in records.iter().enumerate() {
+                let mut pair = Pair::from([(id.clone(), record.clone())]);
+                if let (Class::ProtocolWait { probe }, Some(probes)) = (&entry.class, probes) {
+                    // A probe the run did not confirm was measured only in its
+                    // screening pair, which prices every pair here.
+                    pair.insert(probe.clone(), probes.get(i).unwrap_or(&probes[0]).clone());
+                }
+                let judged = judge(id, rules.get(id), threshold, &pair).unwrap();
+                assert!(!judged.exceeded, "{at}: pair {i} {}", judged.check);
+                if i > 0 && judge(id, None, threshold, &pair).unwrap().exceeded {
+                    confirmed += 1;
+                }
+            }
+            let quorum = run["quorum"].as_u64().unwrap();
+            assert!(
+                confirmed >= quorum,
+                "{at}: only {confirmed} pairs need the allowance"
+            );
+        }
+    }
 }
 
 #[test]

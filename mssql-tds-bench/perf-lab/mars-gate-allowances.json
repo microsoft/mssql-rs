@@ -1,4 +1,77 @@
 {
   "policy": "mars-gate-policy.md",
-  "allowances": {}
+  "allowances": {
+    "fetch_large_encrypted/fetch_large_encrypted": {
+      "policy_section": "sql-server-worker-cpu-on-result-streams",
+      "share_counter": "server_cpu_seconds",
+      "linux": {
+        "sql_server_share_percent": 16.82,
+        "allowed_percent": 22,
+        "evidence": "TDS Linux lab 198739 (2294), 2026-12-11, commit 9bcca847, SQL Server 2022 16.0.4335"
+      }
+    },
+    "mars_workloads/big_send": {
+      "policy_section": "send-credit-on-large-requests",
+      "class": "protocol_wait",
+      "model": "send_window",
+      "round_trip_probe": "mars_workloads/tiny_cmd",
+      "linux": {
+        "allocations_delta_per_iteration": 2.05,
+        "kib_delta_per_iteration": 0.151,
+        "round_trip_probe_ceiling_ns": 202382.4,
+        "evidence": "TDS Linux lab 198739 (2294), 2026-12-11, commit 9bcca847, SQL Server 2022 16.0.4335"
+      },
+      "windows": {
+        "allocations_delta_per_iteration": 3.0,
+        "kib_delta_per_iteration": 2.3252,
+        "round_trip_probe_ceiling_ns": 190462.2,
+        "evidence": "TDS Windows lab 198740 (2298), 2026-12-11, commit 9bcca847, SQL Server 2025 17.0.1000"
+      }
+    },
+    "packet_size_sensitivity/4096": {
+      "policy_section": "sql-server-worker-cpu-on-result-streams",
+      "share_counter": "server_cpu_seconds",
+      "linux": {
+        "sql_server_share_percent": 9.5,
+        "allowed_percent": 15,
+        "evidence": "TDS Linux lab 198739 (2294), 2026-12-11, commit 9bcca847, SQL Server 2022 16.0.4335"
+      }
+    },
+    "prepared_params/float_1000": {
+      "policy_section": "smp-socket-io-on-prepared-parameters",
+      "share_counter": "server_process_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 11.95,
+        "allowed_percent": 17,
+        "evidence": "TDS Windows lab 198740 (2298), 2026-12-11, commit 9bcca847, SQL Server 2025 17.0.1000"
+      }
+    },
+    "prepared_params/nvarchar_1000": {
+      "policy_section": "send-credit-on-large-requests",
+      "class": "protocol_wait",
+      "model": "send_window",
+      "round_trip_probe": "prepared_execute",
+      "linux": {
+        "allocations_delta_per_iteration": 2.03,
+        "kib_delta_per_iteration": 0.9106,
+        "round_trip_probe_ceiling_ns": 163366.1,
+        "evidence": "TDS Linux lab 198739 (2294), 2026-12-11, commit 9bcca847, SQL Server 2022 16.0.4335"
+      },
+      "windows": {
+        "allocations_delta_per_iteration": 2.21,
+        "kib_delta_per_iteration": 1.0413,
+        "round_trip_probe_ceiling_ns": 122732.4,
+        "evidence": "TDS Windows lab 198740 (2298), 2026-12-11, commit 9bcca847, SQL Server 2025 17.0.1000"
+      }
+    },
+    "scalars/decode": {
+      "policy_section": "sql-server-worker-cpu-on-result-streams",
+      "share_counter": "server_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 12.24,
+        "allowed_percent": 18,
+        "evidence": "TDS Windows lab 198740 (2298), 2026-12-11, commit 9bcca847, SQL Server 2025 17.0.1000"
+      }
+    }
+  }
 }

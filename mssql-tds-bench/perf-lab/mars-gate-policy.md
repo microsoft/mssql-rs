@@ -111,14 +111,14 @@ waits), and 195 µs against 45 µs on Windows (198422). So the waits add about
 275% of `big_send`'s MARS OFF time to its budget on Linux and 285% on Windows,
 and the time check fails it only above 3.8 to 3.9 times its MARS OFF time.
 
-`prepared_params/nvarchar_1000`, which has no allowance yet, would be bounded
-loosely too. In 198608 and 198609 its `sp_execute` waited twice, and
-`prepared_execute`'s clamped round trip, 144.5 to 148.0 µs on Linux and 114.4 to
-125.8 µs on Windows, priced those waits at limits of 1.59 to 1.61 and 1.48 to
-1.52 times its MARS OFF time of about 536 and 527 µs, against measured ratios of
-1.198 to 1.235 and 1.116 to 1.298. About 200 µs per iteration of client cost that
-allocates nothing would pass on Linux. Its section will give its derivation
-run's own numbers.
+`prepared_params/nvarchar_1000` is bounded loosely too. In its derivation runs,
+198739 and 198740, its `sp_execute` waited twice, and `prepared_execute`'s
+clamped round trip, 143.5 to 150.1 µs on Linux and 115.0 to 122.4 µs on Windows,
+priced those waits at limits of 1.56 to 1.61 and 1.49 to 1.52 times its MARS OFF
+time of about 545 and 518 µs, against measured ratios of 1.160 to 1.215 and 1.156
+to 1.338. About 210 µs per iteration of client cost that allocates nothing would
+pass on Linux, and about 85 µs on Windows. In 198608 and 198609 the same waits
+were priced at 1.59 to 1.61 and 1.48 to 1.52.
 
 The allocation ratchet is the tight guard: an extra allocation per packet, or an
 extra copy into a new buffer, fails it in every pair. It does not see work that
@@ -128,7 +128,9 @@ wait. In this gate only the loose budget bounds that. The ODBC labs'
 at the 25% cap, in a separate pipeline on the same revisions; this gate does not
 check its result. Full runs also record the client's own CPU per pair
 (`client_cpu_percent`), reported and not gated, to measure whether a client CPU
-ratchet could hold that class.
+ratchet could hold that class. In the derivation runs, that share spread 1.9
+points across `big_send`'s 5 pairs and 2.5 across `nvarchar_1000`'s on Linux,
+and 36.3 and 12.5 on Windows ([send credit](#send-credit-on-large-requests)).
 
 The ratchet and the ceiling change only with an edit of this policy that cites
 its evidence. They are never re-derived automatically.
@@ -186,4 +188,114 @@ explains the new cost.
 
 ## Allowances
 
-`mars-gate-allowances.json` lists none.
+Each entry below is derived from the TDS lab runs on `9bcca847`, both from clean
+sources: Linux 198739 (`2294`, SQL Server 2022 16.0.4335) and Windows 198740
+(`2298`, SQL Server 2025 17.0.1000), each from its screening pair and its 4
+confirmation pairs. `mars-gate-derivations.json` keeps those pairs as the runs
+recorded them, and a unit test replays them through these entries: each basis,
+ratchet and ceiling must follow from them, rounded up, and every pair must pass.
+A new or re-derived entry adds its pairs there.
+
+### Send credit on large requests
+
+`mars_workloads/big_send` and `prepared_params/nvarchar_1000`, `protocol_wait`
+on both hosts.
+
+Each request is larger than the 4 packets of credit SQL Server grants a MARS
+session, so it waits for SQL Server's acknowledgements
+([protocol wait](#protocol-wait)). `big_send`'s 1,048,602-byte batch is 132
+packets of 8,000 bytes and waits 64 times. `nvarchar_1000`'s `sp_execute`,
+52,015 bytes as a test measures it on the mock's wire, is 7 packets and waits
+twice. SQL Server spends little CPU while it paces those waits: on Linux its
+workers did less per iteration with MARS on (median shares −4.80 and −5.55) and
+its process more (+79.20 and +30.15), for the socket I/O of each
+acknowledgement. Neither share describes the waits.
+
+| Workload, host (run) | ON/OFF | ON−OFF allocations, KiB | Probe ceiling | Limit with the waits |
+|---|---|---|---:|---|
+| `big_send`, Linux (198739) | 1.526–1.565 | 2.00–2.05, 0.146–0.151 | 202.4 µs | 3.57–3.59 |
+| `big_send`, Windows (198740) | 1.722–1.792 | 2.90–3.00, 2.313–2.325 | 190.5 µs | 3.78–3.84 |
+| `nvarchar_1000`, Linux (198739) | 1.160–1.215 | 2.01–2.03, 0.908–0.911 | 163.4 µs | 1.56–1.61 |
+| `nvarchar_1000`, Windows (198740) | 1.156–1.338 | 2.06–2.21, 1.024–1.041 | 122.7 µs | 1.49–1.52 |
+
+The ratchet records the largest deltas, and the ceiling the probe's largest MARS
+ON time. Neither run confirmed `mars_workloads/tiny_cmd`, so only its screening
+pair measured it; `prepared_execute` ran in all 5 pairs. With these entries
+every pair of a run measures the probe. The limits price each wait at the
+probe's round trip in the same pair, clamped to its MARS OFF time × 1.05 and the
+ceiling: 202.4 and 190.5 µs for `big_send`, and 143.5–150.1 and 115.0–122.4 µs
+for `nvarchar_1000`.
+
+`prepared_execute` keeps its own verdict: 198740 confirmed it on Windows, at
+1.035–1.086 in its confirmation pairs, as the client cost #1009 tracks, and it
+has no allowance. The client's CPU, which the gate reports and does not decide
+on, also grew with `[MC-SMP]` framing, TLS records and acknowledgements:
+`big_send`'s by 30.9–32.9% of its MARS OFF time on Linux and 53.9–90.2% on
+Windows, where its cycles grew by a median 258%, and `nvarchar_1000`'s by
+17.0–19.6% and 17.4–30.0%. Windows's `big_send` client cost is left to
+investigate after landing.
+
+### SQL Server worker CPU on result streams
+
+`fetch_large_encrypted/fetch_large_encrypted` and
+`packet_size_sensitivity/4096` on Linux, and `scalars/decode` on Windows,
+`server_cpu` from `server_cpu_seconds`.
+
+Each streams a result that keeps one of SQL Server's workers busy: in their CPU
+passes the workers used one CPU-second per second in both modes for the two
+Linux workloads, and 0.87 to 0.90 for `scalars/decode`. With MARS on, that
+worker does more per result, and a busy worker is the result's critical path,
+so its extra CPU adds to the wall time almost one for one:
+`fetch_large_encrypted`'s median share, 14.71 points, matches its ON/OFF median
+of 1.147. SQL Server's process counter adds socket I/O on its other threads
+(median 29.68 for `fetch_large_encrypted`), which runs beside the worker and
+does not lengthen the result, so the share is from the workers' counter. Each
+basis is the largest pair share, rounded up to a hundredth.
+
+| Workload, host (run) | ON/OFF | Pair shares, workers | Median | Allowed |
+|---|---|---|---:|---:|
+| `fetch_large_encrypted`, Linux (198739) | 1.144–1.157 | 14.29, 14.71, 13.32, 16.81, 14.93 | 14.71 | 22% |
+| `packet_size_sensitivity/4096`, Linux (198739) | 1.043–1.107 | 5.58, 7.87, 9.50, 8.75, 5.63 | 7.87 | 15% |
+| `scalars/decode`, Windows (198740) | 1.096–1.144 | 12.23, 9.55, 9.04, 8.26, 10.88 | 9.55 | 18% |
+
+`scalars/decode`'s client also worked harder with MARS on Windows: its CPU rose
+by a median 29.7% of its MARS OFF time and its cycles by 52.1%, mostly beside
+SQL Server's worker. The allowance covers SQL Server's share only; the client's
+cost stays the driver's.
+
+On Windows, `fetch_large_encrypted` took 1.044–1.077 times as long with MARS
+(median 1.059) in 198740, but its workers' median share was 4.82 (pairs 7.05,
+4.48, 5.17, 4.67, 4.82): within the 5% budget, so it has no Windows allowance
+([need](../../mssql-odbc-bench/perf-lab/mars-gate-policy.md#allowance-rules)).
+The point above the budget is the client's (its CPU +8.1%, median), a driver
+residual like `prepared_execute`'s (#1009) and the read-ahead MARS defers
+(#1000). The process counter's median, 5.47, would admit it, but the Linux run
+shows the cost on the worker's critical path, so the counter stays the
+workers'. `packet_size_sensitivity/4096` on Windows (1.018) and `scalars/decode`
+on Linux (1.015) stayed within 5%.
+
+### SMP socket I/O on prepared parameters
+
+`prepared_params/float_1000` on Windows, `server_cpu` from
+`server_process_cpu_seconds`.
+
+Its `sp_execute` carries 1,000 `float` values in 13,015 bytes, as a test
+measures it on the mock's wire: 2 packets of 8,000 bytes, inside the 4 packets
+of credit, so it never waits for SQL Server. With MARS on, SQL Server's work
+outside its workers grew: across 198740's 5 pairs its process used −0.01 to
+0.05 CPU-seconds per second more than its workers with MARS off, and 0.05 to
+0.16 with it on, while the workers did slightly less per call (median share
+−1.60). That is the socket I/O of `[MC-SMP]` framing and acknowledgements, which
+only the process counter sees, as for `big_send`, so the share is from
+`server_process_cpu_seconds`.
+
+| Run | ON/OFF | Pair shares, process | Median | Allowed |
+|---|---|---|---:|---:|
+| Windows, 198740 | 1.085–1.130 | 5.00, 5.06, 10.60, 11.95, 8.03 | 8.03 | 17% |
+
+On Windows the process counter advances in 15.6 ms ticks, so each of a pass's
+two readings per mode can be off by a tick: about ±1.6 points of share per pair
+of 2-second passes. The median, 8.03, clears the 5-point need by more than that,
+and all 5 pair shares are positive. The client's CPU rose by a median 2.9%
+(cycles +10.1%). On Linux, 198739 confirmed no regression (1.006–1.062, 1 of 4
+pairs above 5%), so there is no Linux entry.

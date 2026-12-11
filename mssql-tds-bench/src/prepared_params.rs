@@ -121,12 +121,31 @@ mod tests {
 
     #[test]
     fn nvarchar_1000s_sp_execute_carries_its_recorded_request_bytes() {
-        let workload = PARAM_WORKLOADS
-            .iter()
-            .find(|w| w.name == "nvarchar_1000")
-            .unwrap();
+        assert_eq!(
+            sp_execute_request_bytes("nvarchar_1000"),
+            NVARCHAR_1000_REQUEST_BYTES
+        );
+    }
+
+    /// `perf-lab/mars-gate-policy.md` gives `float_1000` a SQL Server CPU
+    /// allowance rather than a send-window one: this request fits the 4 packets
+    /// of credit SQL Server grants a MARS session, so it never waits.
+    #[test]
+    fn float_1000s_sp_execute_fits_the_initial_send_credit() {
+        // MS-TDS 2.2.6.6: 15 bytes of procedure ID, option flags and handle, as
+        // for nvarchar_1000, then per value an empty name (1 byte), its status
+        // (1), FLTN's TYPE_INFO (2) and its length-prefixed 8 bytes (9).
+        let bytes = sp_execute_request_bytes("float_1000");
+        assert_eq!(bytes, 15 + 1000 * 13);
+        assert_eq!((ALL_HEADERS + bytes).div_ceil(8000 - PACKET_HEADER), 2);
+    }
+
+    /// The bytes after `ALL_HEADERS` of workload `name`'s `sp_execute`, as the
+    /// mock receives it over MARS.
+    fn sp_execute_request_bytes(name: &str) -> u64 {
+        let workload = PARAM_WORKLOADS.iter().find(|w| w.name == name).unwrap();
         // The mock finds a statement by its text in the request, and finds no
-        // handle for this workload's 18 KB one. sp_execute carries only the
+        // handle for these workloads' long ones. sp_execute carries only the
         // handle and the values, so a short statement sends the same request.
         let sql = "SELECT 1 AS v";
         let rt = crate::runtime();
@@ -209,6 +228,6 @@ mod tests {
         }
         assert!(open.is_empty(), "every RPC message ended: {open:?}");
         assert_eq!(messages.len(), 2, "{messages:?}");
-        assert_eq!(messages[1], ALL_HEADERS + NVARCHAR_1000_REQUEST_BYTES);
+        messages[1] - ALL_HEADERS
     }
 }

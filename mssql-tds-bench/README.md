@@ -126,7 +126,9 @@ on it.
 
 An allowance raises one workload's limit on one host by a cost measured, or
 predicted, on SQL Server's side: [perf-lab/mars-gate-policy.md](perf-lab/mars-gate-policy.md)
-explains them and `perf-lab/mars-gate-allowances.json` lists them. `native-perf`
+explains them and `perf-lab/mars-gate-allowances.json` lists them;
+`perf-lab/mars-gate-derivations.json` keeps the lab pairs each was derived from,
+which a unit test replays through it. `native-perf`
 checks that file in every scope and applies it only in `full`.
 
 ## Environment contract
