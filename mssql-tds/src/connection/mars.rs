@@ -197,6 +197,18 @@ impl Lifecycle {
         let _lc = self.lock();
         self.overlapped(interval)
     }
+
+    /// Whether the calling admitted session is the only active request on the
+    /// live connection (`active_requests == 1`, counting only itself).
+    pub(crate) fn only_this_request_active(&self) -> bool {
+        matches!(
+            *self.lock(),
+            ConnectionLifecycleState::Live {
+                active_requests: 1,
+                ..
+            }
+        )
+    }
 }
 
 /// When a request ran, from its admission to the end of its response
@@ -2659,7 +2671,7 @@ impl MarsConnection {
 
     /// Copies the five connection-default environment fields into `client` only
     /// when `SharedEnvState` has advanced since the client's last sync.
-    fn sync_env_into_client(&self, client: &mut TdsClient) {
+    pub(crate) fn sync_env_into_client(&self, client: &mut TdsClient) {
         let synced = client.mars_synced_env_version();
         let updated = self.with_env(|env| {
             if synced == Some(env.database_change_count) {
@@ -2802,141 +2814,159 @@ impl MarsConnection {
         self.is_env_state_uncertain() && self.current_transaction_descriptor() == 0
     }
 
-    /// Asks the server for the connection's database, its collation, and the
-    /// language once a change raced another request (see [`SharedEnvState`]).
+    /// Re-synchronizes an uncertain environment for a command starting when no
+    /// other request runs (`MS-TDS 2.2.7.9` in `docs/protocols/spec-ambiguities.md`).
     ///
-    /// Only a request admitted alone (`request`) asks: while another request
-    /// runs, it may still end and copy an older environment back over the answer.
+    /// Pass `Some(interval)` at admission (checks `interval.admitted_alone()`),
+    /// or `None` for a retained child session starting a subsequent command
+    /// (checks `only_this_request_active()` before and under `resync_mutex`).
     /// Inside a transaction the state stays uncertain until a later command,
-    /// rather than sending a request outside it. Callers run it once admitted,
-    /// within the `deadline` that bounded their admission; a timeout or
-    /// cancellation leaves the state uncertain for the next command to settle.
-    pub(crate) async fn resync_uncertain_env_if_needed(
-        self: &Arc<Self>,
-        request: RequestInterval,
+    /// rather than sending a request outside it. Callers run it within the
+    /// `deadline` that bounds their command; a timeout or cancellation leaves
+    /// the state uncertain for the next command to settle.
+    /// Returns `Ok(Some(database_change_count))` when a probe ran and its
+    /// answer was discarded because a concurrent mutator advanced the
+    /// environment while the probe was in flight, or `Ok(None)` otherwise.
+    pub(crate) fn resync_uncertain_env_if_needed<'a>(
+        self: &'a Arc<Self>,
+        request: Option<RequestInterval>,
         deadline: Option<tokio::time::Instant>,
-        cancel: Option<&CancelHandle>,
-    ) -> TdsResult<()> {
-        if !request.admitted_alone() || !self.env_awaits_resync() {
-            return Ok(());
-        }
-        let _guard = bounded_wait(
-            self.resync_mutex.lock(),
-            deadline,
-            cancel,
-            "waiting for the MARS environment resync",
-        )
-        .await?;
-        if !self.is_env_state_uncertain() {
-            return Ok(());
-        }
-        // A batch that changes the environment while the probe runs makes its
-        // answer stale, so the answer is published only if none started or ended.
-        let epoch = {
-            let env = self
-                .shared_env
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (env.active_env_mutators == 0).then_some(env.database_change_count)
-        };
-        let timeout = seconds_until(deadline, "resynchronizing the MARS environment")?;
-        // Settled like a request's session however the probe ends, dropped
-        // future included.
-        let mut client = ConnectionSessionClient {
-            mars: Arc::clone(self),
-            client: Some(self.build_session_client(None)?),
-        };
-        client.begin_mars_operation();
-        // The deadline ends the probe as a command's timeout ends a command: it
-        // is cancelled with ATTENTION and its session settled before this
-        // returns, so a timed-out command gives back all it holds. The probe's
-        // own timeout, whole seconds rounded up, is defensive. Boxed, so every
-        // request's command future does not carry the probe's state.
-        let probe_cancel = cancel.map_or_else(CancelHandle::new, CancelHandle::child_handle);
-        let (res, cut) = {
-            let mut probe = Box::pin(async {
-                client
-                    .execute_internal_resync(
-                        ENV_RESYNC_QUERY.to_string(),
-                        ExecuteOptions {
-                            timeout,
-                            cancel: Some(&probe_cancel),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                let collation = client
-                    .get_metadata()
-                    .get(2)
-                    .and_then(ColumnMetadata::get_collation);
-                let row = client.next_row().await?;
-                client.close_query().await?;
-                Ok::<_, Error>(row.map(|row| (row, collation)))
-            });
-            match deadline {
-                Some(at) => match tokio::time::timeout_at(at, &mut probe).await {
-                    Ok(res) => (res, false),
-                    Err(_) => {
-                        probe_cancel.cancel();
-                        (probe.await, true)
-                    }
-                },
-                None => (probe.await, false),
+        cancel: Option<&'a CancelHandle>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = TdsResult<Option<u64>>> + Send + 'a>> {
+        Box::pin(async move {
+            let alone = match request {
+                Some(interval) => interval.admitted_alone(),
+                None => self.lifecycle.only_this_request_active(),
+            };
+            if !alone || !self.env_awaits_resync() {
+                return Ok(None);
             }
-        };
-        client.end_mars_operation();
-        let res = match res {
-            Err(Error::OperationCancelledError(_)) if cut => Err(Error::TimeoutError(
-                TimeoutErrorType::String("Timed out resynchronizing the MARS environment".into()),
-            )),
-            res => res,
-        };
-        match res {
-            Ok(Some((row, collation))) => {
-                let db = match row.first() {
-                    Some(ColumnValues::String(s)) => Some(s.to_utf8_string()),
-                    _ => None,
-                };
-                let lang = match row.get(1) {
-                    Some(ColumnValues::String(s)) => Some(s.to_utf8_string()),
-                    _ => None,
-                };
-                {
-                    let mut env = self
-                        .shared_env
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if epoch == Some(env.database_change_count) && env.active_env_mutators == 0 {
-                        if let Some(db) = db {
-                            env.database = db;
+            let _guard = bounded_wait(
+                self.resync_mutex.lock(),
+                deadline,
+                cancel,
+                "waiting for the MARS environment resync",
+            )
+            .await?;
+            if !self.env_awaits_resync()
+                || (request.is_none() && !self.lifecycle.only_this_request_active())
+            {
+                return Ok(None);
+            }
+            // A batch that changes the environment while the probe runs makes its
+            // answer stale, so the answer is published only if none started or ended.
+            let epoch = {
+                let env = self
+                    .shared_env
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (env.active_env_mutators == 0).then_some(env.database_change_count)
+            };
+            let timeout = seconds_until(deadline, "resynchronizing the MARS environment")?;
+            // Settled like a request's session however the probe ends, dropped
+            // future included.
+            let mut client = ConnectionSessionClient {
+                mars: Arc::clone(self),
+                client: Some(self.build_session_client(None)?),
+            };
+            client.begin_mars_operation();
+            // The deadline ends the probe as a command's timeout ends a command: it
+            // is cancelled with ATTENTION and its session settled before this
+            // returns, so a timed-out command gives back all it holds. The probe's
+            // own timeout, whole seconds rounded up, is defensive. Boxed, so every
+            // request's command future does not carry the probe's state.
+            let probe_cancel = cancel.map_or_else(CancelHandle::new, CancelHandle::child_handle);
+            let (res, cut) = {
+                let mut probe = Box::pin(async {
+                    client
+                        .execute_internal_resync(
+                            ENV_RESYNC_QUERY.to_string(),
+                            ExecuteOptions {
+                                timeout,
+                                cancel: Some(&probe_cancel),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    let collation = client
+                        .get_metadata()
+                        .get(2)
+                        .and_then(ColumnMetadata::get_collation);
+                    let row = client.next_row().await?;
+                    client.close_query().await?;
+                    Ok::<_, Error>(row.map(|row| (row, collation)))
+                });
+                match deadline {
+                    Some(at) => match tokio::time::timeout_at(at, &mut probe).await {
+                        Ok(res) => (res, false),
+                        Err(_) => {
+                            probe_cancel.cancel();
+                            (probe.await, true)
                         }
-                        if let Some(lang) = lang {
-                            env.language = lang;
-                        }
-                        if let Some(collation) = collation {
-                            env.database_collation = collation;
-                        }
-                        env.database_change_count = env.database_change_count.wrapping_add(1);
-                        env.env_state_uncertain = false;
-                    }
+                    },
+                    None => (probe.await, false),
                 }
-                Ok(())
+            };
+            client.end_mars_operation();
+            let res = match res {
+                Err(Error::OperationCancelledError(_)) if cut => {
+                    Err(Error::TimeoutError(TimeoutErrorType::String(
+                        "Timed out resynchronizing the MARS environment".into(),
+                    )))
+                }
+                res => res,
+            };
+            match res {
+                Ok(Some((row, collation))) => {
+                    let db = match row.first() {
+                        Some(ColumnValues::String(s)) => Some(s.to_utf8_string()),
+                        _ => None,
+                    };
+                    let lang = match row.get(1) {
+                        Some(ColumnValues::String(s)) => Some(s.to_utf8_string()),
+                        _ => None,
+                    };
+                    let discarded_at = {
+                        let mut env = self
+                            .shared_env
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if epoch == Some(env.database_change_count) && env.active_env_mutators == 0
+                        {
+                            if let Some(db) = db {
+                                env.database = db;
+                            }
+                            if let Some(lang) = lang {
+                                env.language = lang;
+                            }
+                            if let Some(collation) = collation {
+                                env.database_collation = collation;
+                            }
+                            env.database_change_count = env.database_change_count.wrapping_add(1);
+                            env.env_state_uncertain = false;
+                            None
+                        } else {
+                            Some(env.database_change_count)
+                        }
+                    };
+                    Ok(discarded_at)
+                }
+                Ok(None) => {
+                    self.mark_unrecoverable();
+                    Err(Error::ProtocolError(
+                        "The MARS environment resync query returned no row".to_string(),
+                    ))
+                }
+                // The core settled its own timeout or cancellation with ATTENTION; a
+                // session it could not settle is settled, or the connection retired,
+                // by the guard.
+                Err(err @ (Error::TimeoutError(_) | Error::OperationCancelledError(_))) => Err(err),
+                Err(err) => {
+                    self.mark_unrecoverable();
+                    Err(err)
+                }
             }
-            Ok(None) => {
-                self.mark_unrecoverable();
-                Err(Error::ProtocolError(
-                    "The MARS environment resync query returned no row".to_string(),
-                ))
-            }
-            // The core settled its own timeout or cancellation with ATTENTION; a
-            // session it could not settle is settled, or the connection retired,
-            // by the guard.
-            Err(err @ (Error::TimeoutError(_) | Error::OperationCancelledError(_))) => Err(err),
-            Err(err) => {
-                self.mark_unrecoverable();
-                Err(err)
-            }
-        }
+        })
     }
 
     pub(crate) fn process_session_state(&self, token: &SessionStateToken) -> TdsResult<()> {
@@ -3346,15 +3376,22 @@ impl MarsHandle {
                     .admit_request_until(None, allow_recovery, deadline, cancel_handle),
             )
             .await?;
-        if self.mars.is_env_state_uncertain() {
-            Box::pin(self.mars.resync_uncertain_env_if_needed(
-                admitted.token.interval(),
-                deadline,
-                cancel_handle,
-            ))
-            .await?;
+        let discarded_at = if self.mars.is_env_state_uncertain() {
+            self.mars
+                .resync_uncertain_env_if_needed(
+                    Some(admitted.token.interval()),
+                    deadline,
+                    cancel_handle,
+                )
+                .await?
+        } else {
+            None
+        };
+        let mut lease = self.lease(admitted)?;
+        if discarded_at.is_some() {
+            lease.set_mars_skip_resync_at_env_version(discarded_at);
         }
-        self.lease(admitted)
+        Ok(lease)
     }
 
     fn lease(&self, admitted: AdmittedMarsOp) -> TdsResult<MarsSessionLease> {
@@ -3520,6 +3557,9 @@ impl std::ops::DerefMut for RequestCall<'_> {
 
 impl Drop for RequestCall<'_> {
     fn drop(&mut self) {
+        if let Some(client) = self.0.inner.as_deref_mut() {
+            client.set_mars_in_request_command(false);
+        }
         // While unwinding the request's state may be mid-change; its own drop
         // settles the session then.
         if std::thread::panicking() {
@@ -3726,6 +3766,7 @@ impl TdsRequest {
         allow_recovery: bool,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
+        for_request_wrapper: bool,
     ) -> TdsResult<&mut TdsClient> {
         self.discard_interrupted();
         if let Some(ref client) = self.inner
@@ -3762,16 +3803,40 @@ impl TdsRequest {
             .await?;
         self.checkout_generation = admitted.generation;
         // Under this request's admission, so no reset can be armed beneath the probe.
-        self.mars
-            .resync_uncertain_env_if_needed(admitted.token.interval(), deadline, cancel_handle)
+        let discarded_at = self
+            .mars
+            .resync_uncertain_env_if_needed(
+                Some(admitted.token.interval()),
+                deadline,
+                cancel_handle,
+            )
             .await?;
 
         let mut client = self.mars.build_admitted_client(&admitted)?;
+        if for_request_wrapper {
+            client.set_mars_in_request_command(true);
+        } else {
+            client.set_mars_skip_resync_at_env_version(discarded_at);
+        }
         client.charge_mars_admission(started.elapsed());
         self.active_token = Some(admitted.token);
         self.reset_guard = admitted.reset_guard;
         self.inner = Some(client);
         Ok(self.inner.as_deref_mut().expect("just inserted"))
+    }
+
+    /// [`Self::prepare_for_command`] for `TdsRequest` command wrappers whose
+    /// `RequestCall` guard clears `in_request_command` on every exit so the
+    /// immediate inner `TdsClient::check_connection` does not fire a second
+    /// `ENV_RESYNC_QUERY` after admission already ran.
+    async fn prepare_for_request_command(
+        &mut self,
+        allow_recovery: bool,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<&mut TdsClient> {
+        self.prepare_for_command(allow_recovery, timeout_sec, cancel_handle, true)
+            .await
     }
 
     fn sync_post_token_state(&mut self) {
@@ -3793,7 +3858,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client.execute(sql_command, opts).await;
         client.end_mars_operation();
@@ -3811,7 +3878,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client
             .execute_sp_executesql(sql_command, parameters, opts)
@@ -3832,7 +3901,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client
             .execute_stored_procedure(proc_name, positional_params, named_params, opts)
@@ -3856,7 +3927,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client
             .execute_prepared(statement, parameters, orphaned, opts)
@@ -3875,7 +3948,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client.unprepare(statement_id, opts).await;
         client.end_mars_operation();
@@ -3894,7 +3969,9 @@ impl TdsRequest {
         let mut this = self.call();
         let opts = options.into();
         let timeout = opts.timeout;
-        let client = this.prepare_for_command(true, timeout, opts.cancel).await?;
+        let client = this
+            .prepare_for_request_command(true, timeout, opts.cancel)
+            .await?;
         client.begin_mars_operation();
         let res = client
             .begin_sp_executesql(sql_command, parameters, opts)
@@ -4046,7 +4123,7 @@ impl TdsRequest {
             self.verify_generation()?;
             return Ok(self.inner.as_deref_mut().expect("checked Some"));
         }
-        self.prepare_for_command(allow_recovery, timeout_sec, cancel_handle)
+        self.prepare_for_command(allow_recovery, timeout_sec, cancel_handle, false)
             .await
     }
 
@@ -6267,6 +6344,11 @@ mod tests {
     enum DuplexReply {
         Tokens(Vec<u8>),
         HoldForAttention(Arc<tokio::sync::Notify>),
+        DeferredTokens {
+            arrived: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            tokens: Vec<u8>,
+        },
     }
 
     fn tds_tabular_packet(tokens: &[u8]) -> Vec<u8> {
@@ -6413,12 +6495,23 @@ mod tests {
     where
         F: Fn(u16, u8, &str) -> DuplexReply + Send + Sync + 'static,
     {
+        start_mars_duplex_raw(move |sid, pkt_type, sql, _payload| respond(sid, pkt_type, sql))
+    }
+
+    fn start_mars_duplex_raw<F>(
+        respond: F,
+    ) -> (TdsClient, Arc<MarsConnection>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u16, u8, &str, &[u8]) -> DuplexReply + Send + Sync + 'static,
+    {
         use crate::connection::transport::any_transport::AnyTransport;
         use crate::connection::transport::network_transport::NetworkTransport;
         use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let (client_stream, mut server) = duplex(256 * 1024);
+        let (client_stream, server) = duplex(256 * 1024);
+        let (mut server_read, server_write) = tokio::io::split(server);
+        let server_write = Arc::new(tokio::sync::Mutex::new(server_write));
         let template = test_template();
         let ns = create_test_negotiated_settings_internal();
         let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
@@ -6432,12 +6525,13 @@ mod tests {
         let peer = tokio::spawn(async move {
             let mut server_seq: HashMap<u16, u32> = HashMap::new();
             let mut client_seq: HashMap<u16, u32> = HashMap::new();
+            let mut message_bufs: HashMap<u16, Vec<u8>> = HashMap::new();
             let mut hdr_buf = [0u8; SMP_HEADER_SIZE];
-            while server.read_exact(&mut hdr_buf).await.is_ok() {
+            while server_read.read_exact(&mut hdr_buf).await.is_ok() {
                 let hdr = SmpHeader::decode(&hdr_buf).unwrap();
                 let payload_len = (hdr.length as usize).saturating_sub(SMP_HEADER_SIZE);
                 let mut payload = vec![0u8; payload_len];
-                if payload_len > 0 && server.read_exact(&mut payload).await.is_err() {
+                if payload_len > 0 && server_read.read_exact(&mut payload).await.is_err() {
                     break;
                 }
                 match hdr.flags {
@@ -6446,16 +6540,17 @@ mod tests {
                         client_seq.insert(hdr.sid, 0);
                         let mut ack = [0u8; SMP_HEADER_SIZE];
                         SmpHeader::ack(hdr.sid, 0, 16).encode(&mut ack);
-                        if server.write_all(&ack).await.is_err() {
+                        if server_write.lock().await.write_all(&ack).await.is_err() {
                             break;
                         }
                     }
                     SmpFlags::Fin => {
                         let sseq = server_seq.remove(&hdr.sid).unwrap_or(0);
                         let cseq = client_seq.remove(&hdr.sid).unwrap_or(0);
+                        message_bufs.remove(&hdr.sid);
                         let mut fin = [0u8; SMP_HEADER_SIZE];
                         SmpHeader::fin(hdr.sid, sseq, cseq + 16).encode(&mut fin);
-                        if server.write_all(&fin).await.is_err() {
+                        if server_write.lock().await.write_all(&fin).await.is_err() {
                             break;
                         }
                     }
@@ -6482,19 +6577,28 @@ mod tests {
                         };
                         if pkt_type == 0x06 {
                             // ATTENTION -> DONE_ATTN
+                            message_bufs.remove(&hdr.sid);
                             let frame = send_data(&tds_done_token(0x0020, 0));
-                            if server.write_all(&frame).await.is_err() {
+                            if server_write.lock().await.write_all(&frame).await.is_err() {
                                 break;
                             }
                             continue;
                         }
+                        let full = message_bufs.entry(hdr.sid).or_default();
+                        if full.is_empty() {
+                            full.extend_from_slice(&payload);
+                        } else {
+                            full.extend_from_slice(&payload[8..]);
+                        }
                         if status & 0x01 == 0 {
                             continue;
                         }
-                        let sql = if pkt_type == 0x01 && payload.len() >= 12 {
+                        let full_payload = message_bufs.remove(&hdr.sid).unwrap_or_default();
+                        let sql = if pkt_type == 0x01 && full_payload.len() >= 12 {
                             let hdr_total =
-                                u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
-                            let text_bytes = payload.get(8 + hdr_total..).unwrap_or(&[]);
+                                u32::from_le_bytes(full_payload[8..12].try_into().unwrap())
+                                    as usize;
+                            let text_bytes = full_payload.get(8 + hdr_total..).unwrap_or(&[]);
                             let units: Vec<u16> = text_bytes
                                 .as_chunks::<2>()
                                 .0
@@ -6505,15 +6609,28 @@ mod tests {
                         } else {
                             String::new()
                         };
-                        match respond(hdr.sid, pkt_type, &sql) {
+                        match respond(hdr.sid, pkt_type, &sql, &full_payload) {
                             DuplexReply::Tokens(tokens) => {
                                 let frame = send_data(&tokens);
-                                if server.write_all(&frame).await.is_err() {
+                                if server_write.lock().await.write_all(&frame).await.is_err() {
                                     break;
                                 }
                             }
                             DuplexReply::HoldForAttention(notify) => {
                                 notify.notify_one();
+                            }
+                            DuplexReply::DeferredTokens {
+                                arrived,
+                                release,
+                                tokens,
+                            } => {
+                                let frame = send_data(&tokens);
+                                let writer = Arc::clone(&server_write);
+                                arrived.notify_one();
+                                tokio::spawn(async move {
+                                    release.notified().await;
+                                    let _ = writer.lock().await.write_all(&frame).await;
+                                });
                             }
                         }
                     }
@@ -6645,10 +6762,14 @@ mod tests {
     /// On a retained `MarsSessionLease`, a `NoRows` final statement that changed
     /// the database commits its `batch_env` immediately, and an errored RPC that
     /// left `batch_env` dirty aborts it at the next command boundary instead of
-    /// leaking `active_env_mutators`.
+    /// leaking `active_env_mutators` — re-syncing the uncertain environment when
+    /// alone and staying uncertain while a sibling runs.
     #[tokio::test]
     async fn retained_lease_settles_batch_env_on_norows_and_aborted_command() {
-        let (mut client, mars, peer) = start_mars_duplex(|_sid, pkt_type, sql| {
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let probe_capture = Arc::clone(&probe_count);
+        let default_coll = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        let (mut client, mars, peer) = start_mars_duplex(move |_sid, pkt_type, sql| {
             if pkt_type == 0x03 {
                 // sp_executesql fails after changing database.
                 let mut tokens = tds_envchange_str(1, "db3", "db2");
@@ -6663,6 +6784,10 @@ mod tests {
                     DuplexReply::Tokens(tokens)
                 }
                 "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                q if q == ENV_RESYNC_QUERY => {
+                    probe_capture.fetch_add(1, Ordering::SeqCst);
+                    DuplexReply::Tokens(tds_env_probe_tokens("db3", "us_english", default_coll))
+                }
                 other => panic!("unexpected SQL {other:?}"),
             }
         });
@@ -6686,17 +6811,25 @@ mod tests {
         assert!(matches!(err, Error::SqlServerError { .. }), "{err:?}");
         assert!(!lease.has_open_batch());
 
-        // Start a fresh command on the same retained lease without calling close_query first.
+        // Start a fresh command on the same retained lease without calling
+        // close_query first: dirty batch_env aborts (clearing active_env_mutators
+        // and marking env uncertain), and since the lease is alone it resyncs.
         assert_eq!(
             lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
             StatementResult::Rows
         );
         lease.close_query().await.unwrap();
+        assert_eq!(probe_count.load(Ordering::SeqCst), 1);
         assert_eq!(
-            mars.with_env(|e| (e.active_env_mutators, e.env_state_uncertain)),
-            (0, true),
-            "errored RPC's dirty batch_env must be aborted at the next command boundary"
+            mars.with_env(|e| (
+                e.database.clone(),
+                e.active_env_mutators,
+                e.env_state_uncertain
+            )),
+            ("db3".to_string(), 0, false),
+            "aborted dirty batch_env must clear active_env_mutators and resync when alone"
         );
+        assert_eq!(lease.database(), "db3");
 
         lease.release();
         client.close_connection().await.unwrap();
@@ -6977,4 +7110,1006 @@ mod tests {
             peer.abort();
         }
     }
+
+    /// A retained `MarsSessionLease` or `acquire_session_mut` client refreshes
+    /// its environment and `database_collation` at new command boundaries after
+    /// a sibling's `USE` (syncing published state when another sibling is open
+    /// or inside a transaction, and re-syncing via `ENV_RESYNC_QUERY` when
+    /// alone), validates streamed-RPC narrow parameters against the current
+    /// collation, avoids `ENV_RESYNC_QUERY` under `txn_barrier` in leased
+    /// `BEGIN`, and preserves batch-local settings while a response or streamed
+    /// write stays open.
+    #[tokio::test]
+    async fn retained_child_session_refreshes_env_at_command_boundary_and_preserves_open_work() {
+        use crate::datatypes::sql_string::SqlString;
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+        use crate::message::transaction_management::TransactionIsolationLevel;
+
+        // SQL_Latin1_General_CP1_CI_AS (CP 1252) vs Japanese_CI_AS (CP 932).
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE_BYTES: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        // "日本語" in Shift-JIS (CP 932): 6 bytes; in CP 1252 it degrades to b"???".
+        const NIHONGO_CP932: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+        // "café" in CP 1252: 4 bytes (0xE9); in CP 932 it degrades to b"caf?".
+        const CAFE_CP1252: &[u8] = &[0x63, 0x61, 0x66, 0xE9];
+        let latin1 = SqlCollation::try_from(&LATIN1_BYTES[..]).unwrap();
+        let japanese = SqlCollation::try_from(&JAPANESE_BYTES[..]).unwrap();
+
+        let contains_subslice =
+            |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).any(|w| w == needle);
+
+        let make_server =
+            |probe_db: &'static str, probe_lang: &'static str, probe_coll: [u8; 5]| {
+                let rpc_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+                let probe_count = Arc::new(AtomicUsize::new(0));
+                let rpc_capture = Arc::clone(&rpc_payloads);
+                let probe_capture = Arc::clone(&probe_count);
+                let (mut client, mars, peer) =
+                    start_mars_duplex_raw(move |_sid, pkt_type, sql, payload| {
+                        if pkt_type == 0x03 {
+                            rpc_capture.lock().unwrap().push(payload.to_vec());
+                            return DuplexReply::Tokens(tds_int_row_tokens(1));
+                        }
+                        if pkt_type == 0x0E {
+                            // Transaction Manager BEGIN -> BeginTransaction ENVCHANGE + DONE.
+                            let mut tokens = tds_envchange_txn(8, Some(0x1234), None);
+                            tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                            return DuplexReply::Tokens(tokens);
+                        }
+                        match sql {
+                            "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                            "USE DB2" => {
+                                let mut tokens = tds_envchange_str(1, "DB2", "master");
+                                tokens.extend_from_slice(&tds_envchange_str(
+                                    2,
+                                    "Japanese",
+                                    "us_english",
+                                ));
+                                tokens.extend_from_slice(&tds_envchange_collation(
+                                    JAPANESE_BYTES,
+                                    LATIN1_BYTES,
+                                ));
+                                tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(tokens)
+                            }
+                            "USE DB3" => {
+                                let mut tokens = tds_envchange_str(1, "DB3", "DB2");
+                                tokens.extend_from_slice(&tds_envchange_str(
+                                    2,
+                                    "us_english",
+                                    "Japanese",
+                                ));
+                                tokens.extend_from_slice(&tds_envchange_collation(
+                                    LATIN1_BYTES,
+                                    JAPANESE_BYTES,
+                                ));
+                                tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                                DuplexReply::Tokens(tokens)
+                            }
+                            q if q == ENV_RESYNC_QUERY => {
+                                probe_capture.fetch_add(1, Ordering::SeqCst);
+                                DuplexReply::Tokens(tds_env_probe_tokens(
+                                    probe_db, probe_lang, probe_coll,
+                                ))
+                            }
+                            other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                        }
+                    });
+                mars.shared_env.lock().unwrap().database_collation = latin1;
+                mars.shared_env.lock().unwrap().login_database_collation = latin1;
+                mars.negotiated_template.lock().unwrap().database_collation = latin1;
+                client.negotiated_settings.database_collation = latin1;
+                (client, mars, peer, rpc_payloads, probe_count)
+            };
+
+        let varchar_param = |name: &str, text: &str| {
+            RpcParameter::new(
+                Some(name.to_string()),
+                StatusFlags::NONE,
+                SqlType::Varchar(Some(SqlString::from_utf8_string(text.to_string())), 64),
+            )
+        };
+
+        // 1. Retained MarsSessionLease and acquire_session_mut while another
+        // sibling is open (no ENV_PROBE): sync_env_into_client updates the
+        // retained session before encoding varchar RPC parameters.
+        for carrier in ["lease", "acquire_session_mut"] {
+            let (mut client, _mars, peer, rpc_payloads, probe_count) =
+                make_server("WRONG", "WRONG", LATIN1_BYTES);
+            let handle = client.mars_handle().unwrap();
+            let mut holder = client.create_request().unwrap();
+            assert_eq!(
+                holder.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            let mut switch = client.create_request().unwrap();
+
+            if carrier == "lease" {
+                let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+                lease.close_query().await.unwrap();
+
+                switch.execute("USE DB2".to_string(), ()).await.unwrap();
+                switch.close_query().await.unwrap();
+
+                assert_eq!(
+                    lease
+                        .execute_sp_executesql(
+                            "SELECT @p".to_string(),
+                            vec![varchar_param("@p", "日本語")],
+                            (),
+                        )
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                assert_eq!(lease.database(), "DB2", "{carrier}");
+                assert_eq!(lease.language(), "Japanese", "{carrier}");
+                assert_eq!(lease.get_collation(), japanese, "{carrier}");
+                assert!(
+                    !lease.take_code_page_conversion_loss(),
+                    "{carrier}: CP 932 must encode 日本語 without conversion loss"
+                );
+                lease.close_query().await.unwrap();
+                lease.release();
+            } else {
+                let mut req = client.create_request().unwrap();
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 1".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+
+                switch.execute("USE DB2".to_string(), ()).await.unwrap();
+                switch.close_query().await.unwrap();
+
+                assert_eq!(
+                    session
+                        .execute_sp_executesql(
+                            "SELECT @p".to_string(),
+                            vec![varchar_param("@p", "日本語")],
+                            (),
+                        )
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                assert_eq!(session.database(), "DB2", "{carrier}");
+                assert_eq!(session.language(), "Japanese", "{carrier}");
+                assert_eq!(session.get_collation(), japanese, "{carrier}");
+                assert!(!session.take_code_page_conversion_loss(), "{carrier}");
+                session.close_query().await.unwrap();
+                drop(req);
+            }
+
+            assert_eq!(
+                probe_count.load(Ordering::SeqCst),
+                0,
+                "{carrier}: sibling holder is still open so ENV_PROBE must not run"
+            );
+            {
+                let payloads = rpc_payloads.lock().unwrap();
+                assert_eq!(payloads.len(), 1, "{carrier}");
+                assert!(
+                    contains_subslice(&payloads[0], NIHONGO_CP932),
+                    "{carrier}: RPC wire payload must carry Shift-JIS CP932 bytes, not ???"
+                );
+                assert!(
+                    contains_subslice(&payloads[0], &JAPANESE_BYTES),
+                    "{carrier}: RPC TYPE_INFO must carry Japanese collation"
+                );
+                assert!(
+                    !contains_subslice(&payloads[0], b"???"),
+                    "{carrier}: RPC wire payload fell back to Latin1 question marks"
+                );
+            }
+
+            holder.close_query().await.unwrap();
+            drop((holder, switch));
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2a. Retained acquire_session_mut when alone after sibling USE:
+        // resyncs via ENV_RESYNC_QUERY, clears uncertainty, and encodes CP932.
+        {
+            let (mut client, _mars, peer, rpc_payloads, probe_count) =
+                make_server("DB2", "Japanese", JAPANESE_BYTES);
+            let mut req = client.create_request().unwrap();
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 1".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+            }
+            {
+                let mut switch = client.create_request().unwrap();
+                switch.execute("USE DB2".to_string(), ()).await.unwrap();
+                switch.close_query().await.unwrap();
+            }
+            assert!(!client.is_environment_known());
+
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                assert_eq!(
+                    session
+                        .execute_sp_executesql(
+                            "SELECT @p".to_string(),
+                            vec![varchar_param("@p", "日本語")],
+                            (),
+                        )
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                assert_eq!(session.database(), "DB2");
+                assert_eq!(session.get_collation(), japanese);
+                assert!(!session.take_code_page_conversion_loss());
+                session.close_query().await.unwrap();
+            }
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(client.is_environment_known());
+            assert!(contains_subslice(
+                &rpc_payloads.lock().unwrap()[0],
+                NIHONGO_CP932
+            ));
+
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2b. Copy-back on retained MarsSessionLease when alone: lease overlapped
+        // sibling's USE DB2 and closed after it so SQL Server copied master/Latin1
+        // back. Next command on retained lease resyncs and encodes CP1252 "café".
+        {
+            let (mut client, _mars, peer, rpc_payloads, probe_count) =
+                make_server("master", "us_english", LATIN1_BYTES);
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            {
+                let mut switch = client.create_request().unwrap();
+                switch.execute("USE DB2".to_string(), ()).await.unwrap();
+                switch.close_query().await.unwrap();
+            }
+            assert_eq!(client.current_database(), "DB2");
+            assert!(!client.is_environment_known());
+
+            // Open response preserved until closed:
+            assert_eq!(lease.database(), "master");
+            assert_eq!(lease.get_collation(), latin1);
+            assert!(matches!(
+                lease.execute("SELECT 1".to_string(), ()).await,
+                Err(Error::UsageError(_))
+            ));
+            assert_eq!(lease.database(), "master");
+            assert_eq!(lease.get_collation(), latin1);
+
+            lease.close_query().await.unwrap();
+
+            // Alone now: resync discovers server copied master/Latin1 back.
+            assert_eq!(
+                lease
+                    .execute_sp_executesql(
+                        "SELECT @p".to_string(),
+                        vec![varchar_param("@p", "café")],
+                        (),
+                    )
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(client.is_environment_known());
+            assert_eq!(client.current_database(), "master");
+            assert_eq!(lease.database(), "master");
+            assert_eq!(lease.get_collation(), latin1);
+            assert!(!lease.take_code_page_conversion_loss());
+            assert!(contains_subslice(
+                &rpc_payloads.lock().unwrap()[0],
+                CAFE_CP1252
+            ));
+
+            lease.close_query().await.unwrap();
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3. Streamed RPC pre-send narrow-string byte-limit validation on both
+        // begin_sp_executesql and begin_execute_prepared uses the updated
+        // collation, and an active streamed write preserves its batch-local env
+        // against a later sibling USE.
+        {
+            let (mut client, _mars, peer, rpc_payloads, probe_count) =
+                make_server("WRONG", "WRONG", LATIN1_BYTES);
+            let handle = client.mars_handle().unwrap();
+            let mut holder = client.create_request().unwrap();
+            holder.execute("SELECT 1".to_string(), ()).await.unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+            lease.close_query().await.unwrap();
+
+            let mut switch = client.create_request().unwrap();
+            switch.execute("USE DB2".to_string(), ()).await.unwrap();
+            switch.close_query().await.unwrap();
+
+            let make_narrow_and_stream = |limit: usize| {
+                vec![
+                    RpcParameter::data_at_exec(
+                        Some("@s".to_string()),
+                        StatusFlags::NONE,
+                        StreamedSqlType::VarBinaryMax,
+                    ),
+                    varchar_param("@p", "日本語").with_narrow_string_byte_limit(limit),
+                ]
+            };
+
+            // Under Japanese CP 932, "日本語" is 6 bytes > 4 (under stale Latin1
+            // it would be 3 bytes "???" <= 4 and pass pre-send validation!).
+            let admitted_before = lease.requests_admitted();
+            let err = lease
+                .begin_sp_executesql("SELECT @p, @s".to_string(), make_narrow_and_stream(4), ())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::EncodedValueTooLong {
+                        actual: 6,
+                        maximum: 4
+                    }
+                ),
+                "got {err:?}"
+            );
+            assert_eq!(
+                lease.requests_admitted(),
+                admitted_before,
+                "begin_sp_executesql must reject before prepare_rpc_command"
+            );
+
+            let mut stmt = PreparedStatement::new("SELECT @p, @s");
+            let mut orphan = None;
+            let err = lease
+                .begin_execute_prepared(&mut stmt, make_narrow_and_stream(4), &mut orphan, ())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::EncodedValueTooLong {
+                        actual: 6,
+                        maximum: 4
+                    }
+                ),
+                "got {err:?}"
+            );
+            assert_eq!(
+                lease.requests_admitted(),
+                admitted_before,
+                "begin_execute_prepared must reject before prepare_rpc_command"
+            );
+            assert!(
+                rpc_payloads.lock().unwrap().is_empty(),
+                "rejected streamed calls must not send RPC bytes"
+            );
+
+            // Positive control: 6-byte limit passes and opens streamed write in
+            // DB2/Japanese; sibling USE DB3 while parked must not mutate lease env.
+            let status = lease
+                .begin_sp_executesql("SELECT @p, @s".to_string(), make_narrow_and_stream(6), ())
+                .await
+                .unwrap();
+            assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+            assert_eq!(lease.database(), "DB2");
+            assert_eq!(lease.get_collation(), japanese);
+
+            switch.execute("USE DB3".to_string(), ()).await.unwrap();
+            switch.close_query().await.unwrap();
+            assert_eq!(client.current_database(), "DB3");
+            assert_eq!(
+                lease.database(),
+                "DB2",
+                "active streamed write must keep batch-local database"
+            );
+            assert_eq!(
+                lease.get_collation(),
+                japanese,
+                "active streamed write must keep batch-local collation"
+            );
+            assert!(matches!(
+                lease.execute("SELECT 1".to_string(), ()).await,
+                Err(Error::UsageError(_))
+            ));
+            assert_eq!(lease.database(), "DB2");
+            assert_eq!(lease.get_collation(), japanese);
+
+            lease.write_streamed_chunk(b"ok").await.unwrap();
+            let done = lease.end_streamed_param().await.unwrap();
+            assert!(matches!(
+                done,
+                StreamedParamStatus::Complete(StatementResult::Rows)
+            ));
+            lease.close_query().await.unwrap();
+            assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+            assert!(contains_subslice(
+                &rpc_payloads.lock().unwrap()[0],
+                NIHONGO_CP932
+            ));
+
+            lease.release();
+            holder.close_query().await.unwrap();
+            drop((holder, switch));
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3b. Post-resync re-validation on begin_sp_executesql and
+        // begin_execute_prepared: when shared_env is still Latin1 but uncertain
+        // and the server's ENV_PROBE reports Japanese CP 932, post-resync
+        // re-validation catches the 6-byte limit violation before sending an RPC.
+        for prepared in [false, true] {
+            let (mut client, mars, peer, rpc_payloads, probe_count) =
+                make_server("DB2", "Japanese", JAPANESE_BYTES);
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+            lease.close_query().await.unwrap();
+            {
+                let mut env = mars.shared_env.lock().unwrap();
+                env.database = "master".to_string();
+                env.database_collation = latin1;
+                env.env_state_uncertain = true;
+            }
+            let params = vec![
+                RpcParameter::data_at_exec(
+                    Some("@s".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::VarBinaryMax,
+                ),
+                varchar_param("@p", "日本語").with_narrow_string_byte_limit(4),
+            ];
+            let err = if prepared {
+                let mut stmt = PreparedStatement::new("SELECT @p, @s");
+                let mut orphan = None;
+                lease
+                    .begin_execute_prepared(&mut stmt, params, &mut orphan, ())
+                    .await
+                    .unwrap_err()
+            } else {
+                lease
+                    .begin_sp_executesql("SELECT @p, @s".to_string(), params, ())
+                    .await
+                    .unwrap_err()
+            };
+            assert!(
+                matches!(
+                    err,
+                    Error::EncodedValueTooLong {
+                        actual: 6,
+                        maximum: 4
+                    }
+                ),
+                "prepared={prepared}: got {err:?}"
+            );
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1, "prepared={prepared}");
+            assert!(
+                rpc_payloads.lock().unwrap().is_empty(),
+                "prepared={prepared}: post-resync rejection must send no RPC"
+            );
+
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 4. MarsSessionLease::begin_transaction under txn_barrier write lock
+        // while alone and env_state_uncertain == true must NOT invoke ENV_PROBE
+        // (which would deadlock on txn_barrier), and still refreshes shared_env.
+        {
+            let (mut client, _mars, peer, _rpc_payloads, probe_count) =
+                make_server("DB2", "Japanese", JAPANESE_BYTES);
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            lease.execute("SELECT 1".to_string(), ()).await.unwrap();
+            lease.close_query().await.unwrap();
+            {
+                let mut switch = client.create_request().unwrap();
+                switch.execute("USE DB2".to_string(), ()).await.unwrap();
+                switch.close_query().await.unwrap();
+            }
+            assert!(!client.is_environment_known());
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                lease.begin_transaction(TransactionIsolationLevel::ReadCommitted, None),
+            )
+            .await
+            .expect("leased BEGIN must not deadlock on txn_barrier")
+            .unwrap();
+            assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+            assert_eq!(lease.database(), "DB2");
+            assert_eq!(lease.get_collation(), japanese);
+
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
+    /// When admission's `ENV_RESYNC_QUERY` is invalidated by a concurrent `USE`
+    /// that finishes before the probe returns, the command that already ran
+    /// that admission (`TdsRequest` command methods, `acquire_session_mut`, and
+    /// `MarsHandle::acquire_session`) must NOT fire a spurious second
+    /// `ENV_RESYNC_QUERY`: the concurrent `USE` stays published and
+    /// `is_environment_known()` stays `false` until the next command. Meanwhile,
+    /// subsequent commands on retained `MarsSessionLease` / `acquire_session_mut`
+    /// sessions (including after an early error or open-rows handoff from
+    /// `TdsRequest`, or after an overlapping sibling closes) still resync.
+    #[tokio::test]
+    async fn request_command_does_not_double_resync_when_probe_invalidated_while_retained_sessions_still_resync()
+     {
+        use crate::datatypes::sql_string::SqlString;
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{
+            RpcParameter, StatusFlags, StreamedSqlType,
+        };
+
+        const LATIN1_BYTES: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE_BYTES: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        let latin1 = SqlCollation::try_from(&LATIN1_BYTES[..]).unwrap();
+
+        let make_gated_server = |probe_db_first: &'static str, probe_db_second: &'static str| {
+            let probe_count = Arc::new(AtomicUsize::new(0));
+            let probe_arrived = Arc::new(tokio::sync::Notify::new());
+            let probe_release = Arc::new(tokio::sync::Notify::new());
+            let gate_first = Arc::new(AtomicBool::new(true));
+
+            let pc = Arc::clone(&probe_count);
+            let pa = Arc::clone(&probe_arrived);
+            let pr = Arc::clone(&probe_release);
+            let gf = Arc::clone(&gate_first);
+
+            let (mut client, mars, peer) =
+                start_mars_duplex_raw(move |_sid, pkt_type, sql, _payload| {
+                    if pkt_type == 0x03 {
+                        return DuplexReply::Tokens(tds_int_row_tokens(1));
+                    }
+                    match sql {
+                        "SELECT 1" | "SELECT 2" | "SELECT 3" => {
+                            DuplexReply::Tokens(tds_int_row_tokens(1))
+                        }
+                        "USE C_DB" => {
+                            let mut tokens = tds_envchange_str(1, "C_DB", "B_DB");
+                            tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                            DuplexReply::Tokens(tokens)
+                        }
+                        "USE DB2" => {
+                            let mut tokens = tds_envchange_str(1, "DB2", "master");
+                            tokens.extend_from_slice(&tds_envchange_collation(
+                                JAPANESE_BYTES,
+                                LATIN1_BYTES,
+                            ));
+                            tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                            DuplexReply::Tokens(tokens)
+                        }
+                        q if q == ENV_RESYNC_QUERY => {
+                            let n = pc.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 && gf.load(Ordering::SeqCst) {
+                                DuplexReply::DeferredTokens {
+                                    arrived: Arc::clone(&pa),
+                                    release: Arc::clone(&pr),
+                                    tokens: tds_env_probe_tokens(
+                                        probe_db_first,
+                                        "us_english",
+                                        LATIN1_BYTES,
+                                    ),
+                                }
+                            } else {
+                                DuplexReply::Tokens(tds_env_probe_tokens(
+                                    if n == 1 {
+                                        probe_db_first
+                                    } else {
+                                        probe_db_second
+                                    },
+                                    "us_english",
+                                    LATIN1_BYTES,
+                                ))
+                            }
+                        }
+                        other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                    }
+                });
+            mars.shared_env.lock().unwrap().database_collation = latin1;
+            mars.shared_env.lock().unwrap().login_database_collation = latin1;
+            mars.negotiated_template.lock().unwrap().database_collation = latin1;
+            client.negotiated_settings.database_collation = latin1;
+            (
+                client,
+                mars,
+                peer,
+                probe_count,
+                probe_arrived,
+                probe_release,
+                gate_first,
+            )
+        };
+
+        // 1. TdsRequest command entry points: when prepare_for_command's ENV_PROBE #1
+        // is invalidated by a concurrent USE C_DB that finishes before probe #1
+        // returns, the same command must NOT fire a second ENV_PROBE.
+        for path in [
+            "execute",
+            "execute_sp_executesql",
+            "execute_stored_procedure",
+            "execute_prepared",
+            "begin_sp_executesql",
+        ] {
+            let (mut client, mars, peer, probe_count, probe_arrived, probe_release, _gate) =
+                make_gated_server("A_DB", "D_DB");
+            {
+                let mut env = mars.shared_env.lock().unwrap();
+                env.database = "B_DB".to_string();
+                env.env_state_uncertain = true;
+            }
+            let mut probing = client.create_request().unwrap();
+            let mut changing = client.create_request().unwrap();
+
+            let ((), ()) = tokio::join!(
+                async {
+                    match path {
+                        "execute" => {
+                            assert_eq!(
+                                probing.execute("SELECT 2".to_string(), ()).await.unwrap(),
+                                StatementResult::Rows
+                            );
+                        }
+                        "execute_sp_executesql" => {
+                            assert_eq!(
+                                probing
+                                    .execute_sp_executesql("SELECT 2".to_string(), vec![], ())
+                                    .await
+                                    .unwrap(),
+                                StatementResult::Rows
+                            );
+                        }
+                        "execute_stored_procedure" => {
+                            assert_eq!(
+                                probing
+                                    .execute_stored_procedure(
+                                        "dbo.sp_probe_test".to_string(),
+                                        None,
+                                        None,
+                                        (),
+                                    )
+                                    .await
+                                    .unwrap(),
+                                StatementResult::Rows
+                            );
+                        }
+                        "execute_prepared" => {
+                            let mut stmt = PreparedStatement::new("SELECT 2");
+                            let mut orphan = None;
+                            assert_eq!(
+                                probing
+                                    .execute_prepared(&mut stmt, vec![], &mut orphan, ())
+                                    .await
+                                    .unwrap(),
+                                StatementResult::Rows
+                            );
+                        }
+                        "begin_sp_executesql" => {
+                            let status = probing
+                                .begin_sp_executesql(
+                                    "SELECT @s".to_string(),
+                                    vec![RpcParameter::data_at_exec(
+                                        Some("@s".to_string()),
+                                        StatusFlags::NONE,
+                                        StreamedSqlType::VarBinaryMax,
+                                    )],
+                                    (),
+                                )
+                                .await
+                                .unwrap();
+                            assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                            probing.write_streamed_chunk(b"x").await.unwrap();
+                            let done = probing.end_streamed_param().await.unwrap();
+                            assert!(matches!(
+                                done,
+                                StreamedParamStatus::Complete(StatementResult::Rows)
+                            ));
+                        }
+                        _ => unreachable!(),
+                    }
+                    probing.close_query().await.unwrap();
+                },
+                async {
+                    probe_arrived.notified().await;
+                    changing.execute("USE C_DB".to_string(), ()).await.unwrap();
+                    changing.close_query().await.unwrap();
+                    probe_release.notify_one();
+                }
+            );
+
+            assert_eq!(
+                probe_count.load(Ordering::SeqCst),
+                1,
+                "{path}: same command fired a spurious second ENV_PROBE"
+            );
+            assert_eq!(
+                client.current_database(),
+                "C_DB",
+                "{path}: stale probe answer overwrote C_DB"
+            );
+            assert!(
+                !client.is_environment_known(),
+                "{path}: invalidated probe must leave environment uncertain for next command"
+            );
+
+            // Next command runs ENV_PROBE #2 and adopts D_DB.
+            probing.execute("SELECT 3".to_string(), ()).await.unwrap();
+            probing.close_query().await.unwrap();
+            assert_eq!(probe_count.load(Ordering::SeqCst), 2, "{path}");
+            assert_eq!(client.current_database(), "D_DB", "{path}");
+            assert!(client.is_environment_known(), "{path}");
+
+            drop((probing, changing));
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2. acquire_session_mut and MarsHandle::acquire_session: when checkout's
+        // ENV_PROBE #1 is invalidated by concurrent USE C_DB, immediate command #1
+        // does not fire a duplicate probe; subsequent command #2 does resync.
+        for carrier in ["acquire_session_mut", "acquire_session"] {
+            let (mut client, mars, peer, probe_count, probe_arrived, probe_release, _gate) =
+                make_gated_server("A_DB", "D_DB");
+            {
+                let mut env = mars.shared_env.lock().unwrap();
+                env.database = "B_DB".to_string();
+                env.env_state_uncertain = true;
+            }
+            let mut changing = client.create_request().unwrap();
+
+            if carrier == "acquire_session_mut" {
+                let mut req = client.create_request().unwrap();
+                let ((), ()) = tokio::join!(
+                    async {
+                        let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                        assert_eq!(
+                            session.execute("SELECT 2".to_string(), ()).await.unwrap(),
+                            StatementResult::Rows
+                        );
+                        session.close_query().await.unwrap();
+                    },
+                    async {
+                        probe_arrived.notified().await;
+                        changing.execute("USE C_DB".to_string(), ()).await.unwrap();
+                        changing.close_query().await.unwrap();
+                        probe_release.notify_one();
+                    }
+                );
+                assert_eq!(probe_count.load(Ordering::SeqCst), 1, "{carrier}");
+                assert_eq!(client.current_database(), "C_DB", "{carrier}");
+                assert!(!client.is_environment_known(), "{carrier}");
+
+                // Second command on the retained acquire_session_mut resyncs.
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 3".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+                assert_eq!(probe_count.load(Ordering::SeqCst), 2, "{carrier}");
+                assert_eq!(client.current_database(), "D_DB", "{carrier}");
+                assert!(client.is_environment_known(), "{carrier}");
+                drop(req);
+            } else {
+                let handle = client.mars_handle().unwrap();
+                let (lease, ()) = tokio::join!(
+                    async {
+                        let mut lease = handle.acquire_session(true, None, None).await.unwrap();
+                        assert_eq!(
+                            lease.execute("SELECT 2".to_string(), ()).await.unwrap(),
+                            StatementResult::Rows
+                        );
+                        lease.close_query().await.unwrap();
+                        lease
+                    },
+                    async {
+                        probe_arrived.notified().await;
+                        changing.execute("USE C_DB".to_string(), ()).await.unwrap();
+                        changing.close_query().await.unwrap();
+                        probe_release.notify_one();
+                    }
+                );
+                assert_eq!(probe_count.load(Ordering::SeqCst), 1, "{carrier}");
+                assert_eq!(client.current_database(), "C_DB", "{carrier}");
+                assert!(!client.is_environment_known(), "{carrier}");
+
+                let mut lease = lease;
+                lease.execute("SELECT 3".to_string(), ()).await.unwrap();
+                lease.close_query().await.unwrap();
+                assert_eq!(probe_count.load(Ordering::SeqCst), 2, "{carrier}");
+                assert_eq!(client.current_database(), "D_DB", "{carrier}");
+                assert!(client.is_environment_known(), "{carrier}");
+                lease.release();
+            }
+
+            drop(changing);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 2b. If a NEW sibling USE completes AFTER checkout returned with a
+        // discarded ENV_PROBE #1 (advancing database_change_count), command #1
+        // on the checked-out lease must NOT skip resync.
+        {
+            let (mut client, mars, peer, probe_count, probe_arrived, probe_release, _gate) =
+                make_gated_server("A_DB", "D_DB");
+            {
+                let mut env = mars.shared_env.lock().unwrap();
+                env.database = "B_DB".to_string();
+                env.env_state_uncertain = true;
+            }
+            let handle = client.mars_handle().unwrap();
+            let mut changing = client.create_request().unwrap();
+            let (mut lease, ()) = tokio::join!(
+                async { handle.acquire_session(true, None, None).await.unwrap() },
+                async {
+                    probe_arrived.notified().await;
+                    changing.execute("USE C_DB".to_string(), ()).await.unwrap();
+                    changing.close_query().await.unwrap();
+                    probe_release.notify_one();
+                }
+            );
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+
+            // Another USE completes AFTER acquire_session returned:
+            changing.execute("USE DB2".to_string(), ()).await.unwrap();
+            changing.close_query().await.unwrap();
+            assert!(!client.is_environment_known());
+
+            lease.execute("SELECT 2".to_string(), ()).await.unwrap();
+            lease.close_query().await.unwrap();
+            assert_eq!(
+                probe_count.load(Ordering::SeqCst),
+                2,
+                "post-checkout sibling USE must invalidate one-shot skip"
+            );
+            assert_eq!(client.current_database(), "D_DB");
+            assert!(client.is_environment_known());
+
+            lease.release();
+            drop(changing);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3a. Early error from TdsRequest::begin_sp_executesql (before
+        // check_connection) must not leak suppression onto a later
+        // acquire_session_mut command.
+        {
+            let (mut client, _mars, peer, probe_count, _pa, _pr, gate_first) =
+                make_gated_server("DB2", "DB2");
+            gate_first.store(false, Ordering::SeqCst);
+
+            let mut req = client.create_request().unwrap();
+            let bad = vec![
+                RpcParameter::data_at_exec(
+                    Some("@s".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::VarBinaryMax,
+                ),
+                RpcParameter::new(
+                    Some("@p".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::Varchar(Some(SqlString::from_utf8_string("abcdef".to_string())), 64),
+                )
+                .with_narrow_string_byte_limit(2),
+            ];
+            let err = req
+                .begin_sp_executesql("SELECT @s, @p".to_string(), bad, ())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::EncodedValueTooLong { .. }), "{err:?}");
+
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 1".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+            }
+            {
+                let mut sib = client.create_request().unwrap();
+                sib.execute("USE DB2".to_string(), ()).await.unwrap();
+                sib.close_query().await.unwrap();
+            }
+            assert!(!client.is_environment_known());
+
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 2".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+            }
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(client.is_environment_known());
+
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3b. TdsRequest::execute leaving rows open (self.inner stays attached)
+        // clears in_request_command on exit so a later command on the same
+        // session via acquire_session_mut still resyncs after a sibling USE.
+        {
+            let (mut client, _mars, peer, probe_count, _pa, _pr, gate_first) =
+                make_gated_server("DB2", "DB2");
+            gate_first.store(false, Ordering::SeqCst);
+
+            let mut req = client.create_request().unwrap();
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.close_query().await.unwrap();
+            }
+            {
+                let mut sib = client.create_request().unwrap();
+                sib.execute("USE DB2".to_string(), ()).await.unwrap();
+                sib.close_query().await.unwrap();
+            }
+            assert!(!client.is_environment_known());
+
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                session.execute("SELECT 2".to_string(), ()).await.unwrap();
+                session.close_query().await.unwrap();
+            }
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(client.is_environment_known());
+
+            drop(req);
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+
+        // 3c. MarsSessionLease acquired beside an active sibling while
+        // env_state_uncertain is true did not probe at checkout; once the
+        // sibling closes, the lease's first command resyncs.
+        {
+            let (mut client, mars, peer, probe_count, _pa, _pr, gate_first) =
+                make_gated_server("DB2", "DB2");
+            gate_first.store(false, Ordering::SeqCst);
+
+            let mut sibling = client.create_request().unwrap();
+            assert_eq!(
+                sibling.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            mars.shared_env.lock().unwrap().env_state_uncertain = true;
+
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(probe_count.load(Ordering::SeqCst), 0);
+
+            sibling.close_query().await.unwrap();
+            drop(sibling);
+            assert!(!client.is_environment_known());
+
+            lease.execute("SELECT 2".to_string(), ()).await.unwrap();
+            lease.close_query().await.unwrap();
+            assert_eq!(probe_count.load(Ordering::SeqCst), 1);
+            assert!(client.is_environment_known());
+            assert_eq!(lease.database(), "DB2");
+
+            lease.release();
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
 }

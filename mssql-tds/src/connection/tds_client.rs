@@ -708,6 +708,19 @@ struct MarsClientState {
     /// connection's other requests.
     request_interval: Option<RequestInterval>,
     in_tm_request: bool,
+    /// Set by `TdsRequest` command wrappers (`execute`, `execute_sp_executesql`,
+    /// `execute_stored_procedure`, `execute_prepared`, `unprepare`,
+    /// `begin_sp_executesql`) whose `prepare_for_command` already ran admission
+    /// and any eligible environment resync for that call, so the immediate
+    /// inner `check_connection` does not fire a second `ENV_RESYNC_QUERY`.
+    /// Cleared unconditionally in `RequestCall::drop` and `reset_for_reuse`.
+    in_request_command: bool,
+    /// `SharedEnvState::database_change_count` at which checkout's own
+    /// `ENV_RESYNC_QUERY` ran and discarded a stale answer, so the immediate
+    /// first command on `acquire_session_mut` or `MarsSessionLease` skips a
+    /// duplicate probe unless another environment change happens first.
+    /// Consumed once by `mars_child_should_resync`.
+    skip_resync_at_env_version: Option<u64>,
     /// Set while the primary's command holds its session across the end of a
     /// response it read before sending its own request (see
     /// [`PrimarySessionHold`]); `None` on session clients.
@@ -742,6 +755,8 @@ impl MarsClientState {
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
+            in_request_command: false,
+            skip_resync_at_env_version: None,
             session_hold: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
@@ -765,6 +780,8 @@ impl MarsClientState {
             batch_env: EnvFields::default(),
             request_interval: None,
             in_tm_request: false,
+            in_request_command: false,
+            skip_resync_at_env_version: None,
             session_hold: None,
             internal_txn_owner: std::sync::Weak::new(),
             admission_elapsed: Duration::ZERO,
@@ -801,6 +818,8 @@ impl MarsClientState {
             batch_env: _, // Settled explicitly by commit/abort_mars_batch_env_if_dirty.
             request_interval: _,
             in_tm_request: _,
+            in_request_command: _, // Cleared unconditionally by RequestCall::drop.
+            skip_resync_at_env_version: _, // Consumed right after reset_mars_command_state in check_connection.
             session_hold: _,
             internal_txn_owner: _,
             admission_elapsed: _,
@@ -1966,6 +1985,18 @@ impl TdsClient {
     pub(crate) fn end_mars_operation(&mut self) {
         if let Some(state) = self.mars_state.as_mut() {
             state.operation_in_flight = false;
+        }
+    }
+
+    pub(crate) fn set_mars_in_request_command(&mut self, in_request_command: bool) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.in_request_command = in_request_command;
+        }
+    }
+
+    pub(crate) fn set_mars_skip_resync_at_env_version(&mut self, version: Option<u64>) {
+        if let Some(state) = self.mars_state.as_mut() {
+            state.skip_resync_at_env_version = version;
         }
     }
 
@@ -3443,11 +3474,23 @@ impl TdsClient {
                         "MARS connection is closed or broken".to_string(),
                     ));
                 }
-                self.execution_context
-                    .set_transaction_descriptor(mars.current_transaction_descriptor());
                 let admission = self.mars_state.as_mut().map_or(Duration::ZERO, |state| {
                     std::mem::take(&mut state.admission_elapsed)
                 });
+                if allow_recovery && self.mars_child_should_resync(&mars) {
+                    return self
+                        .mars_prepare_child_with_resync(
+                            mars,
+                            admission,
+                            timeout_sec,
+                            operation_deadline,
+                            cancel_handle,
+                        )
+                        .await;
+                }
+                mars.sync_env_into_client(self);
+                self.execution_context
+                    .set_transaction_descriptor(mars.current_transaction_descriptor());
                 return Ok(self.admit(admission));
             }
 
@@ -3510,6 +3553,54 @@ impl TdsClient {
         Box::pin(self.reconnect_for_command(timeout_sec, cancel_handle, operation_deadline)).await
     }
 
+    /// Whether a retained MARS child session entering `check_connection` should
+    /// run the cold `ENV_RESYNC_QUERY` path. Kept synchronous so its locals do
+    /// not enlarge `check_connection`'s async state machine.
+    fn mars_child_should_resync(&mut self, mars: &MarsConnection) -> bool {
+        let Some(state) = self.mars_state.as_mut() else {
+            return false;
+        };
+        let skip_at = state.skip_resync_at_env_version.take();
+        if state.in_request_command || state.in_tm_request {
+            return false;
+        }
+        mars.with_env(|env| env.env_state_uncertain && skip_at != Some(env.database_change_count))
+    }
+
+    /// Cold path for a retained MARS child session (`MarsSessionLease` or
+    /// `acquire_session_mut`) starting a new command while the shared
+    /// environment is uncertain: re-syncs when alone under the remaining command
+    /// deadline, then syncs the shared environment and transaction descriptor.
+    fn mars_prepare_child_with_resync<'a>(
+        &'a mut self,
+        mars: Arc<MarsConnection>,
+        admission: Duration,
+        timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
+        cancel_handle: Option<&'a CancelHandle>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = TdsResult<Duration>> + Send + 'a>> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let command_deadline =
+                crate::connection::mars::command_deadline(timeout_sec).map(|d| {
+                    d.checked_sub(admission)
+                        .unwrap_or_else(tokio::time::Instant::now)
+                });
+            let deadline = crate::connection::mars::earliest_deadline(
+                command_deadline,
+                operation_deadline.map(tokio::time::Instant::from_std),
+            );
+            let _ = mars
+                .resync_uncertain_env_if_needed(None, deadline, cancel_handle)
+                .await?;
+            let resync_elapsed = started.elapsed();
+            mars.sync_env_into_client(self);
+            self.execution_context
+                .set_transaction_descriptor(mars.current_transaction_descriptor());
+            Ok(self.admit(admission.saturating_add(resync_elapsed)))
+        })
+    }
+
     /// Admits the primary's command, bounding the admission, a recovery it runs
     /// and the environment resync by one deadline: the earlier of the command's
     /// timeout and the operation's (a bulk copy started with
@@ -3533,12 +3624,13 @@ impl TdsClient {
             .await?;
 
         if mars.is_env_state_uncertain() {
-            Box::pin(mars.resync_uncertain_env_if_needed(
-                admitted.token.interval(),
-                deadline,
-                cancel_handle,
-            ))
-            .await?;
+            let _ = mars
+                .resync_uncertain_env_if_needed(
+                    Some(admitted.token.interval()),
+                    deadline,
+                    cancel_handle,
+                )
+                .await?;
         }
         let elapsed = started.elapsed();
 

@@ -75,10 +75,13 @@ impl TdsClient {
 
         self.ensure_force_column_encryption_supported(named_params.iter())?;
 
-        let params = Self::split_and_validate_streamed_params(
-            named_params,
-            &self.negotiated_settings.database_collation,
-        )?;
+        let validation_collation = self
+            .mars
+            .as_ref()
+            .map_or(self.negotiated_settings.database_collation, |mars| {
+                mars.with_env(|env| env.database_collation)
+            });
+        let params = Self::split_and_validate_streamed_params(named_params, &validation_collation)?;
 
         if params.trailing.is_empty() {
             let result = self
@@ -109,6 +112,11 @@ impl TdsClient {
 
         let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
+        if database_collation != validation_collation {
+            for param in params.in_order() {
+                param.validate_named_before_send(&database_collation)?;
+            }
+        }
         self.ensure_parameter_features_supported(params.in_order())?;
         let txn_guard = self
             .stamp_mars_transaction(&mut timeout_sec, cancel_handle)

@@ -44,9 +44,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      siblings (such as `mssql-tds-bench` and `mssql-odbc-bench` when they collect timing,
      telemetry, or SQL Server counters per timed second): a fix to how or where one reads a
      counter or brackets a window is checked in the other. Under MARS, also cross every
-     batch-local getter (database, language, character set, collation, derived code page) on every
-     handle (request, lease, admitted and idle primary) with a sibling's completed environment
-     switch and a local uncommitted switch.
+     batch-local getter (database, language, character set, collation, derived code page) and
+     command-boundary environment refresh (including pre-send narrow-parameter validation,
+     encoding on retained leases and direct-session handles, and non-duplication when an outer
+     admission wrapper's probe was invalidated) on every handle (request, lease,
+     admitted and idle primary) with a sibling's completed environment switch, copy-back resync,
+     and a local uncommitted switch.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
