@@ -3482,6 +3482,33 @@
       "placeholders": []
     },
     {
+      "id": "diagnose.finding.entra_token_not_acquired",
+      "message": "diagnose's own connection could not get a Microsoft Entra token for {method}.",
+      "translation": "diagnose's own connection could not get a Microsoft Entra token for {method}.",
+      "placeholders": [
+        {
+          "id": "method",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "method"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.error.entra_token_not_acquired",
+      "message": "the client could not get a Microsoft Entra token",
+      "translation": "the client could not get a Microsoft Entra token",
+      "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.entra_token_failure_unexplained",
+      "message": "The credential provider's error is not reported: it can name the tenant, the application or the account, and it does not say which step of getting the token failed (the credential, the sign-in or the request for the token).",
+      "translation": "The credential provider's error is not reported: it can name the tenant, the application or the account, and it does not say which step of getting the token failed (the credential, the sign-in or the request for the token).",
+      "placeholders": []
+    },
+    {
       "id": "diagnose.finding.integrated_choice_entra",
       "message": "A separate connection made by diagnose found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's own connection, which decides the same way, logs in with Microsoft Entra.",
       "translation": "A separate connection made by diagnose found that the server requires Microsoft Entra on this encrypted connection; sqlcmd's own connection, which decides the same way, logs in with Microsoft Entra.",

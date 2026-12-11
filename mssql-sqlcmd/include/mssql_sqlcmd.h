@@ -258,9 +258,11 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 #define MSSQL_SQLCMD_AUTH_SQL_PASSWORD 0 /* user and password */
 #define MSSQL_SQLCMD_AUTH_INTEGRATED 1   /* Windows; Kerberos elsewhere */
 /* Microsoft Entra (-G). With driver_connect, sqlcmd's own driver logs in with
-   it. Without it, diagnose does not acquire tokens: with a method that needs
-   one it goes as far as the server's request for a token, and the login is not
-   evaluated. */
+   it. Without it, diagnose acquires the token itself for
+   MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED (when the server requires Microsoft Entra)
+   and for the data source methods below; with MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD,
+   which has no credential provider yet, it goes as far as the server's request
+   for a token, and the login is not evaluated. */
 #define MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD 2     /* -G -U: user and password */
 #define MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN 3 /* -G -P without -U: password is
                                                   the -P value, the file sqlcmd
@@ -287,6 +289,38 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
    reported) and says in a limitation that it does not evaluate the method:
    the result of driver_connect is authoritative. */
 #define MSSQL_SQLCMD_AUTH_OTHER 5
+
+/* Microsoft Entra methods a data source's Authentication keyword gives (-D,
+   Linux and macOS). diagnose acquires the token itself, through the shared
+   credential providers, so the login is evaluated; sqlcmd's own driver is still
+   the connection that decides the result. Pass these instead of
+   MSSQL_SQLCMD_AUTH_OTHER to have the method evaluated; a caller that passes
+   the same keyword as MSSQL_SQLCMD_AUTH_OTHER gets today's report, which does
+   not evaluate it. */
+#define MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL 6 /* ActiveDirectoryServicePrincipal:
+                                                       user is the UID (client
+                                                       id), password the PWD
+                                                       (client secret); both
+                                                       required, never
+                                                       reported */
+#define MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY 7  /* ActiveDirectoryMsi: user is
+                                                       the UID (client id of a
+                                                       user-assigned identity),
+                                                       NULL or empty for the
+                                                       system-assigned one;
+                                                       password is ignored */
+#define MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE 8       /* ActiveDirectoryInteractive:
+                                                       user is the UID (the
+                                                       account the sign-in window
+                                                       starts with), NULL or
+                                                       empty for none; password
+                                                       is ignored. On Windows the
+                                                       window is shown only when
+                                                       driver_connect made no
+                                                       attempt; elsewhere the
+                                                       operating-system identity
+                                                       signs in, as in the ODBC
+                                                       driver */
 
 #define MSSQL_SQLCMD_ENCRYPT_OPTIONAL 0  /* -No */
 #define MSSQL_SQLCMD_ENCRYPT_MANDATORY 1 /* -N, -Nm (sqlcmd's default) */

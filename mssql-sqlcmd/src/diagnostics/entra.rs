@@ -4,9 +4,13 @@
 //! Microsoft Entra authentication (`-G`) in `sqlcmd diagnose`.
 //!
 //! An access token that sqlcmd reads from a file (`-G -P <file>`, without
-//! `-U`) is sent as sqlcmd sends it. sqlcmd diagnose does not acquire tokens
-//! yet: with `ActiveDirectoryPassword`, which needs a credential provider for
-//! one, the client goes as far as the server's request for a token
+//! `-U`) is sent as sqlcmd sends it. Integrated authentication (`-G` without
+//! `-U` or `-P`) and the methods a data source names (service principal,
+//! managed identity, interactive sign-in) acquire their token through the
+//! shared credential providers of `mssql-tds` (`azure-authentication`
+//! feature), which the client calls when the server asks for it
+//! ([`Acquiring`]). `ActiveDirectoryPassword` has no credential provider yet:
+//! the client goes as far as the server's request for a token
 //! ([`TokenRequest`]), and the login is not evaluated. No token or credential
 //! is ever reported.
 
@@ -15,9 +19,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use mssql_tds::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
+use mssql_tds::connection::client_context::{
+    CloneableEntraIdTokenFactory, EntraIdTokenFactory, TdsAuthenticationMethod,
+};
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::Error;
+
+use super::Authentication;
 
 /// The largest access token file sqlcmd reads (`ACCESSTOKEN_MAX`).
 pub const ACCESS_TOKEN_FILE_MAX: u64 = 1_048_576;
@@ -148,6 +156,117 @@ impl EntraIdTokenFactory for TokenRequest {
         Err(Error::UsageError(
             "sqlcmd diagnose does not acquire Microsoft Entra tokens".to_string(),
         ))
+    }
+}
+
+/// Whether the credential provider failed to give the token the server asked
+/// for, which the client's own error does not say: a failed login after a
+/// token was sent is the server's.
+#[derive(Clone, Debug, Default)]
+pub struct TokenAcquisition(Arc<AtomicBool>);
+
+impl TokenAcquisition {
+    /// Whether the provider was asked for a token and returned an error.
+    pub fn failed(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A credential provider that acquires the token, with a note of whether it
+/// failed to. The error goes on to the client unchanged.
+pub struct Acquiring {
+    acquisition: TokenAcquisition,
+    provider: Box<dyn CloneableEntraIdTokenFactory>,
+}
+
+impl Acquiring {
+    /// `provider`'s outcome is recorded in `acquisition`.
+    pub fn new(
+        acquisition: TokenAcquisition,
+        provider: Box<dyn CloneableEntraIdTokenFactory>,
+    ) -> Self {
+        Self {
+            acquisition,
+            provider,
+        }
+    }
+}
+
+impl std::fmt::Debug for Acquiring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Acquiring(..)")
+    }
+}
+
+impl Clone for Acquiring {
+    fn clone(&self) -> Self {
+        Self {
+            acquisition: self.acquisition.clone(),
+            provider: self.provider.clone_box(),
+        }
+    }
+}
+
+#[async_trait]
+impl EntraIdTokenFactory for Acquiring {
+    async fn create_token(
+        &self,
+        spn: String,
+        sts_url: String,
+        auth_method: TdsAuthenticationMethod,
+    ) -> TdsResult<Vec<u8>> {
+        let token = self.provider.create_token(spn, sts_url, auth_method).await;
+        if token.is_err() {
+            self.acquisition.0.store(true, Ordering::SeqCst);
+        }
+        token
+    }
+}
+
+/// The shared credential provider for `authentication`, or `None` for a
+/// method that has none here: `ActiveDirectoryPassword` still has no
+/// provider, and the others are not Microsoft Entra token methods.
+/// `login_timeout_secs` bounds how long Windows retries a transient
+/// failure of the integrated sign-in. Constructing a provider acquires
+/// nothing: a token is requested when the server asks for it.
+pub(super) fn credential_provider(
+    authentication: &Authentication,
+    login_timeout_secs: Option<u32>,
+    server: &str,
+) -> Option<Box<dyn CloneableEntraIdTokenFactory>> {
+    use mssql_tds::security::azure_authentication::{
+        AzureTokenFactory, CredentialConfig, IntegratedTokenFactory, Secret,
+    };
+    match authentication {
+        Authentication::EntraIntegrated => {
+            Some(Box::new(IntegratedTokenFactory::new(login_timeout_secs)))
+        }
+        Authentication::EntraServicePrincipal { client_id, secret } => Some(Box::new(
+            AzureTokenFactory::new(CredentialConfig::ServicePrincipalSecret {
+                client_id: client_id.clone(),
+                secret: Secret::from(secret.clone()),
+            }),
+        )),
+        Authentication::EntraManagedIdentity { client_id } => Some(Box::new(
+            AzureTokenFactory::new(CredentialConfig::ManagedIdentity {
+                client_id: client_id.clone(),
+            }),
+        )),
+        // The sign-in window exists on Windows only, as in the ODBC driver;
+        // elsewhere that driver signs in as the operating-system identity.
+        #[cfg(windows)]
+        Authentication::EntraInteractive { login_hint } => Some(Box::new(
+            mssql_tds::security::azure_authentication::InteractiveTokenFactory::new(
+                login_hint.clone(),
+                server.to_string(),
+            ),
+        )),
+        #[cfg(not(windows))]
+        Authentication::EntraInteractive { .. } => {
+            let _ = server;
+            Some(Box::new(IntegratedTokenFactory::new(login_timeout_secs)))
+        }
+        _ => None,
     }
 }
 

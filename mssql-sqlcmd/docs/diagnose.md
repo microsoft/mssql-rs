@@ -43,8 +43,8 @@ answer (`fedAuthRequired`) and an informational finding names the choice, as
 evidence, without `authenticationUsed`; it is the one login the client makes
 after a refused login, as it sends no password. Without sqlcmd's driver, the
 client makes that choice itself: with Windows authentication it logs in as for
-`-E`, with the same Kerberos evidence, and with Microsoft Entra it goes as
-far as the server's request for a token, as for `ActiveDirectoryPassword`.
+`-E`, with the same Kerberos evidence, and with Microsoft Entra it acquires the
+token itself, as described below.
 Connection input reads the access token file as sqlcmd
 does, its bytes as they are (up to sqlcmd's 1 MiB), and the client sends them
 as the token: a file that is missing (`accessTokenFileNotFound`), cannot be
@@ -70,13 +70,51 @@ When sqlcmd's own driver makes the connection attempt (`driver_connect`), it
 logs in with Microsoft Entra as a normal run does, and the diagnostic client's
 login after a driver failure is evidence only: with `ActiveDirectoryAccessToken`
 it sends the token, and with `ActiveDirectoryPassword` it gives the pre-login
-and TLS phases. Without it, diagnose does not acquire Entra tokens yet: with
-`ActiveDirectoryPassword` the
-client goes as far as the server's request for a token, after pre-login and
-TLS; the connection attempt is then `skipped` (`notSupported`), with an
-informational finding that the server asked for a token, the authentication
-outcome is `notEvaluated`, and the run is `partial`. No token, password or
-authority the server names is reported.
+and TLS phases.
+
+diagnose acquires a Microsoft Entra token itself for `ActiveDirectoryIntegrated`
+(`-G` without `-U` or `-P`, or `-G -E`, once the server requires Microsoft
+Entra on an encrypted connection) and for the methods a data source's
+`Authentication` keyword names, which the caller passes as their own kinds
+(`MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL`, `..._MANAGED_IDENTITY` and
+`..._INTERACTIVE`):
+
+| Method | Credentials | How the token is acquired |
+|---|---|---|
+| `ActiveDirectoryServicePrincipal` | `UID` is the application's client id, `PWD` the client secret | the Azure SDK, with that identity |
+| `ActiveDirectoryManagedIdentity` (`ActiveDirectoryMsi`) | `UID`, when there is one, is the client id of a user-assigned identity | the Azure SDK, from the identity of the Azure host diagnose runs on |
+| `ActiveDirectoryIntegrated` | none | Windows: `mssql-auth.dll`, as the logged-on account; elsewhere: the Kerberos ticket of the user (`kinit`) exchanged through the tenant's ADFS |
+| `ActiveDirectoryInteractive` | `UID`, when there is one, starts the sign-in window | Windows: `mssql-auth.dll`'s sign-in window; elsewhere, as in the ODBC driver, as `ActiveDirectoryIntegrated` |
+
+The credential providers are the ones `mssql-tds` shares behind its
+`azure-authentication` feature, which `mssql-sqlcmd` enables: there is no
+default credential chain, each method uses exactly the identity it names, and a
+token is requested only when the server asks for one during login. On Windows
+the integrated and interactive methods need `mssql-auth.dll` in `System32`,
+which the library does not install; managed identity works only where the
+host has one. When sqlcmd's own driver made a connection attempt, the
+interactive sign-in is not shown a second time as evidence after the driver's
+failure; the other methods acquire a token again for that evidence login.
+
+A login ends on the client when the provider cannot give the token: the
+connection attempt is `diagnosed` with `security.authentication.entra`
+(`security.authentication.entra` and the Kerberos area together, off Windows,
+for an interactive request, which is then an integrated one) and
+`"entraStage": "tokenAcquisition"`, the authentication outcome is `failed`, and
+a finding says that diagnose's own connection could not get the token for the
+method. The provider's error is not reported, as no client library's text is:
+it can name the tenant, the application or the account, and it does not say
+which step failed. A limitation says so. No token, secret, client id or
+account is ever reported.
+
+`ActiveDirectoryPassword` has no credential provider yet. With it, and without
+sqlcmd's driver, the client goes as far as the server's request for a token,
+after pre-login and TLS; the connection attempt is then `skipped`
+(`notSupported`), with an informational finding that the server asked for a
+token, the authentication outcome is `notEvaluated`, and the run is `partial`.
+No token, password or authority the server names is reported. A caller that
+passes the keywords above as `MSSQL_SQLCMD_AUTH_OTHER`, as before, keeps the
+report that does not evaluate the method.
 
 The library request can describe settings resolved from an ODBC data source
 (DSN), including `dsn` source labels and local findings for a missing DSN,
@@ -163,7 +201,7 @@ limitation, tracked under work item 50978, not an approved exception:
 override sqlcmd's own connection settings, which diagnose does not reproduce.
 
 A data source can also set a login method from outside the modeled ones
-(`Authentication`, e.g. `ActiveDirectoryMsi`) and a client certificate
+(`Authentication`, e.g. `ActiveDirectoryDeviceCode`) and a client certificate
 (`ClientCertificate`, mutual TLS). The library can now report either, say
 what diagnose does not do for it, and does not try to evaluate it (work item
 50978). Native sqlcmd still refuses these data sources until its own change
@@ -188,6 +226,21 @@ passes the request fields below: that integration is separate and pending.
   method's own area is not modeled. Without `driver_connect` the checks go as
   far as the transport (nothing is sent on it), the connection attempt is
   `skipped` as `notSupported`, and the execution is `partial`.
+- `authentication` `MSSQL_SQLCMD_AUTH_ENTRA_SERVICE_PRINCIPAL`,
+  `MSSQL_SQLCMD_AUTH_ENTRA_MANAGED_IDENTITY` and
+  `MSSQL_SQLCMD_AUTH_ENTRA_INTERACTIVE` are the data source's
+  `ActiveDirectoryServicePrincipal`, `ActiveDirectoryMsi` and
+  `ActiveDirectoryInteractive`, which the library evaluates: the client
+  acquires the token itself (see above). `user` and `password` are the data
+  source's `UID` and `PWD`: both are required with a service principal (the
+  client id and the secret); a managed identity takes the `UID` as the client id
+  of a user-assigned identity and an interactive sign-in as the account to
+  start with, both optional, and neither uses `password`. The values are
+  never shown, and the secret is forgotten once the login is made. The
+  keywords are still accepted with `MSSQL_SQLCMD_AUTH_OTHER`, which keeps the
+  report that does not evaluate them, so a caller built before these kinds
+  keeps its behavior; only a caller that passes the new kind has the method
+  evaluated.
 - `client_certificate_set` (0 or 1, never the value, which can carry the
   private key's password; the data source is its source, so it needs a found
   `dsn_status`) makes the diagnostic client skip every TLS handshake of its
@@ -253,8 +306,8 @@ never from the ODBC driver, which reports only its result. When the driver
 fails after its transport opened, the client's own attempt provides it, except
 where it would only repeat what the driver did: after a refused login or
 database (an error SQL Server itself sent, such as 18456 or 4060) no second
-login is made, and for a login method diagnose does not model (such as a data
-source's `ActiveDirectoryMsi`) it makes none. Then, as after a driver success,
+login is made, and for a login method diagnose does not model (a data source's
+`Authentication` passed as `MSSQL_SQLCMD_AUTH_OTHER`) it makes none. Then, as after a driver success,
 the certificate and the pre-login and TLS times come from the one more
 connection described below, which goes only as far as the TLS handshake and
 never logs in, whatever the driver failed with, once the TCP connection was
@@ -514,7 +567,7 @@ apply). The report adds:
   6 invalid invocation. A run is `partial` when this computer would not let a
   check run (for example, the operating system refused to open the socket), or
   when diagnose could not complete a check (`notSupported`, such as a Microsoft
-  Entra login whose token diagnose does not acquire), and
+  Entra password login, whose token diagnose does not acquire), and
   `canceled` when the host cancels it (`mssql_sqlcmd_diagnostics_cancel`; sqlcmd
   does so on Ctrl+C): the checks that finished are kept and the others are
   skipped as `canceled`;
