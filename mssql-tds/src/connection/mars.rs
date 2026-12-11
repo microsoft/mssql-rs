@@ -3532,6 +3532,10 @@ pub struct TdsRequest {
     /// A call was dropped mid-operation and its session settled then; the next
     /// call reports it as it would an interrupted session it found.
     interrupted: bool,
+    /// Whether the last automatically released session finished with its
+    /// current result set read to end, preserving `complete_current_result()`
+    /// parity with [`TdsClient`] after `inner` returns to the cache.
+    current_result_completed: bool,
 }
 
 /// One public call on a [`TdsRequest`], which gives the request's session back
@@ -3635,6 +3639,7 @@ impl TdsRequest {
             empty_metadata: Vec::new(),
             outputs: None,
             interrupted: false,
+            current_result_completed: false,
         }
     }
 
@@ -3699,6 +3704,7 @@ impl TdsRequest {
         self.settle_reset_guard();
         if let Some(mut client) = self.inner.take() {
             client.commit_mars_batch_env_if_dirty();
+            self.current_result_completed = client.current_result_set_has_been_read_till_end;
             self.outputs = RequestOutputs::take_from(&mut client);
             self.mars.checkin_clean_client_or_settle(
                 client,
@@ -3736,6 +3742,7 @@ impl TdsRequest {
             return false;
         }
         if let Some(client) = self.inner.take() {
+            self.current_result_completed = false;
             self.mars.settle_dropped_session(
                 client,
                 self.active_token.take(),
@@ -3789,6 +3796,7 @@ impl TdsRequest {
         }
         // A new command's results replace the last one's, as on `TdsClient`.
         self.outputs = None;
+        self.current_result_completed = false;
         let started = std::time::Instant::now();
         let deadline = command_deadline(timeout_sec);
 
@@ -4045,7 +4053,7 @@ impl TdsRequest {
     pub async fn complete_current_result(&mut self) -> TdsResult<bool> {
         let mut this = self.call();
         let Some(client) = this.client_for_read()? else {
-            return Ok(false);
+            return Ok(this.current_result_completed);
         };
         client.begin_mars_operation();
         let res = client.complete_current_result().await;
@@ -4474,6 +4482,9 @@ impl TdsRequest {
         // command's admission does; requests created before it stay revoked.
         if let Some(generation) = outcome.generation {
             self.checkout_generation = generation;
+        }
+        if self.inner.is_none() && !matches!(outcome.result, Ok(false)) {
+            self.current_result_completed = false;
         }
         self.record_info_messages(outcome.info_messages);
         outcome.result
@@ -8112,4 +8123,183 @@ mod tests {
         }
     }
 
+    /// `TdsRequest::complete_current_result` must preserve `TdsClient` parity
+    /// after automatic session release clears `inner`: `false` before any
+    /// command or mid-result/between result sets, and `true` after a single-
+    /// result query, final multi-result set, DML `NoRows`, `close_query`, or
+    /// settled RPC `DONEINPROC` finishes and releases its session.
+    #[tokio::test]
+    async fn request_complete_current_result_matches_client_after_automatic_session_release() {
+        use crate::message::transaction_management::TransactionIsolationLevel;
+
+        let (mut client, _mars, peer) = start_mars_duplex(|_sid, pkt_type, sql| {
+            if pkt_type == 0x0E {
+                let mut tokens = tds_envchange_txn(8, Some(0x5555), None);
+                tokens.extend_from_slice(&tds_done_token(0x0000, 0));
+                return DuplexReply::Tokens(tokens);
+            }
+            if pkt_type == 0x03 {
+                // RPC returning 1 row + DONEINPROC (0xFF, status 0x0010) + DONEPROC (0xFE, status 0x0000).
+                let mut tokens = Vec::new();
+                tokens.push(0x81);
+                tokens.extend_from_slice(&1u16.to_le_bytes());
+                tokens.extend_from_slice(&0u32.to_le_bytes());
+                tokens.extend_from_slice(&0u16.to_le_bytes());
+                tokens.push(0x38);
+                tokens.push(1);
+                tokens.extend_from_slice(&(b'v' as u16).to_le_bytes());
+                tokens.push(0xD1);
+                tokens.extend_from_slice(&9i32.to_le_bytes());
+                // DONEINPROC (0xFF) with DONE_MORE | DONE_COUNT (0x0011), as SQL Server sends before DONEPROC
+                let mut done_in_proc = [0u8; 13];
+                done_in_proc[0] = 0xFF;
+                done_in_proc[1..3].copy_from_slice(&0x0011u16.to_le_bytes());
+                done_in_proc[5..13].copy_from_slice(&1u64.to_le_bytes());
+                tokens.extend_from_slice(&done_in_proc);
+                // DONEPROC (0xFE) final
+                let mut done_proc = [0u8; 13];
+                done_proc[0] = 0xFE;
+                tokens.extend_from_slice(&done_proc);
+                return DuplexReply::Tokens(tokens);
+            }
+            match sql {
+                "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                "SELECT 1; SELECT 2" => {
+                    let mut tokens = Vec::new();
+                    // Result set 1 with DONE_MORE (0x0001).
+                    tokens.push(0x81);
+                    tokens.extend_from_slice(&1u16.to_le_bytes());
+                    tokens.extend_from_slice(&0u32.to_le_bytes());
+                    tokens.extend_from_slice(&0u16.to_le_bytes());
+                    tokens.push(0x38);
+                    tokens.push(1);
+                    tokens.extend_from_slice(&(b'a' as u16).to_le_bytes());
+                    tokens.push(0xD1);
+                    tokens.extend_from_slice(&1i32.to_le_bytes());
+                    tokens.extend_from_slice(&tds_done_token(0x0001, 1));
+                    // Result set 2 with final DONE.
+                    tokens.extend_from_slice(&tds_int_row_tokens(2));
+                    DuplexReply::Tokens(tokens)
+                }
+                "UPDATE t SET v = 1" => DuplexReply::Tokens(tds_done_token(0x0010, 3).to_vec()),
+                other => panic!("unexpected SQL {other:?}"),
+            }
+        });
+
+        let mut req = client.create_request().unwrap();
+
+        // 1. Fresh request and fresh primary client both return Ok(false).
+        assert!(!client.complete_current_result().await.unwrap());
+        assert!(!req.complete_current_result().await.unwrap());
+
+        // 2. Single-result query exhausted through None releases inner and returns Ok(true).
+        assert_eq!(
+            client.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert!(!client.complete_current_result().await.unwrap());
+        assert!(client.next_row().await.unwrap().is_some());
+        assert!(client.next_row().await.unwrap().is_none());
+        assert!(client.complete_current_result().await.unwrap());
+        assert!(client.complete_current_result().await.unwrap());
+        assert!(!client.complete_failed_statement().await.unwrap());
+
+        assert_eq!(
+            req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        assert!(!req.complete_current_result().await.unwrap());
+        assert!(req.next_row().await.unwrap().is_some());
+        assert!(req.next_row().await.unwrap().is_none());
+        assert!(
+            req.inner.is_none(),
+            "single-result query must release its session once exhausted"
+        );
+        assert!(
+            req.complete_current_result().await.unwrap(),
+            "TdsRequest::complete_current_result must return true after automatic session release"
+        );
+        assert!(req.complete_current_result().await.unwrap());
+        assert!(!req.complete_failed_statement().await.unwrap());
+
+        // 3. Multi-result query: false after RS1, true after RS2 releases inner.
+        assert_eq!(
+            req.execute("SELECT 1; SELECT 2".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert!(req.next_row().await.unwrap().is_some());
+        assert!(req.next_row().await.unwrap().is_none());
+        assert!(req.inner.is_some());
+        assert!(!req.complete_current_result().await.unwrap());
+        assert!(req.advance_to_rows().await.unwrap());
+        assert!(req.next_row().await.unwrap().is_some());
+        assert!(req.next_row().await.unwrap().is_none());
+        assert!(req.inner.is_none());
+        assert!(req.complete_current_result().await.unwrap());
+
+        // 4. RPC with DONEINPROC + DONEPROC: complete_current_result settles
+        // DONEPROC, releases inner, and stays true on repeat call.
+        assert_eq!(
+            req.execute_sp_executesql("SELECT 9".to_string(), vec![], ())
+                .await
+                .unwrap(),
+            StatementResult::Rows
+        );
+        assert!(req.next_row().await.unwrap().is_some());
+        assert!(req.next_row().await.unwrap().is_none());
+        assert!(req.inner.is_some());
+        assert!(req.complete_current_result().await.unwrap());
+        assert!(req.inner.is_none());
+        assert!(req.complete_current_result().await.unwrap());
+
+        // 5. DML NoRows consumed inside execute releases inner and returns true.
+        assert_eq!(
+            req.execute("UPDATE t SET v = 1".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::NoRows {
+                rows_affected: Some(3)
+            }
+        );
+        assert!(req.inner.is_none());
+        assert!(req.complete_current_result().await.unwrap());
+
+        // 6. close_query releases inner and leaves complete_current_result true.
+        assert_eq!(
+            req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+            StatementResult::Rows
+        );
+        req.close_query().await.unwrap();
+        assert!(req.inner.is_none());
+        assert!(req.complete_current_result().await.unwrap());
+
+        // 7. send_begin (sent) resets completion state like TdsClient::begin_command;
+        // begin_transaction_if_none returning Ok(false) preserves it.
+        req.begin_transaction_with_options(TransactionIsolationLevel::ReadCommitted, None, ())
+            .await
+            .unwrap();
+        assert!(!req.complete_current_result().await.unwrap());
+
+        assert_eq!(
+            req.execute("UPDATE t SET v = 1".to_string(), ())
+                .await
+                .unwrap(),
+            StatementResult::NoRows {
+                rows_affected: Some(3)
+            }
+        );
+        assert!(req.complete_current_result().await.unwrap());
+        assert!(
+            !req.begin_transaction_if_none(TransactionIsolationLevel::ReadCommitted, None, ())
+                .await
+                .unwrap()
+        );
+        assert!(req.complete_current_result().await.unwrap());
+
+        drop(req);
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
 }

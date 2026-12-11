@@ -44,7 +44,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   retain an attached session from a direct-session escape hatch, settle any acknowledged carrier
   guard and release or settle any finished or abandoned non-open session first so a pending framing
   tail or unread response is waited for under the transaction barrier while open result sets stay
-  attached. Reset
+  attached. When a wrapper handle automatically returns its inner session to a cache once a
+  response ends, preserve every post-completion query and completion-status return value (matching
+  the underlying client across fresh, mid-result, multi-result, exhausted, and new-command states)
+  instead of returning a default from the detached branch that diverges after release. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
