@@ -66,7 +66,8 @@ write a concrete plan and let the `rubber-duck` sub-agent attack it.
    trade-off. Re-run the design review if the redesign is substantial.
 
 5. **Execute slice by slice.** Keep each slice green with `cargo bfmt` (or `.\scripts\bfmt.ps1`),
-   `cargo bclippy` (or `.\scripts\bclippy.ps1`), and targeted `cargo nextest` / `cargo btest` runs.
+   `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (or `cargo bclippy` when `mssql-tds` and
+   `mssql-py-core` are untouched), and targeted `cargo nextest` / `cargo btest` runs.
    Cite specs with [`spec-cited-comments`](../spec-cited-comments/SKILL.md) and derive tests with
    [`protocol-to-tests`](../protocol-to-tests/SKILL.md).
 

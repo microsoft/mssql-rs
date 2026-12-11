@@ -218,7 +218,7 @@ Never use bare `cargo test` — this repository uses `cargo nextest` and `cargo-
 | Scope | Commands |
 |---|---|
 | Format (workspace + `mssql-py-core`) | `.\scripts\bfmt.ps1` (Windows) or `./scripts/bfmt.sh` (Unix); workspace-only: `cargo bfmt` (check `mssql-mock-tds-py/` separately when modified) |
-| Lint (workspace + `mssql-py-core`, `-D warnings`) | `.\scripts\bclippy.ps1` (Windows) or `./scripts/bclippy.sh` (Unix); workspace-only: `cargo bclippy` (check `mssql-mock-tds-py/` separately when modified) |
+| Lint (`mssql-tds` prod-config + workspace + `mssql-py-core`, `-D warnings`) | `.\scripts\bclippy.ps1` (Windows) or `./scripts/bclippy.sh` (Unix) — also runs `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` (unlike workspace-only `cargo bclippy`, which enables `--all-features`); check `mssql-mock-tds-py/` separately when modified |
 | Targeted unit tests | `cargo nextest run -p mssql-tds --lib <filter>` (or `-p mssql-rs`, `-p mssqlodbc`, `-p mssql-mock-tds`, `-p mssql-sqlcmd`) |
 | Full workspace tests + coverage | `cargo btest` |
 | Live SQL Server integration (`mssql-tds`) | Start SQL Server via `dev/dev-launchsql.sh`, configure `.env` (see [`mssql-tds/tests/TRANSPORT_TESTS_README.md`](../mssql-tds/tests/TRANSPORT_TESTS_README.md)), then `cargo nextest run -p mssql-tds --test <name>` |

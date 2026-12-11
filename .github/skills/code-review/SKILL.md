@@ -340,7 +340,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   claims, not commentary.** Execute or resolve, at that commit, every command, flag,
   test target and link anchor a changed doc, README or script names: a command labeled
   as one tool that runs another, a test target that a later change adds, and a link to
-  an entry that lands later have all passed review. When prose cites a ledger or
+  an entry that lands later have all passed review. When prose claims an alias or wrapper
+  script runs a sub-check, verify its definition (such as `.cargo/config.toml` or
+  `scripts/*`) actually executes it. When prose cites a ledger or
   reference doc for a concrete rule or example, check that the cited entry exists in
   that document at this commit, not only that the file path resolves. Feature-specific
   crate instructions, known gaps, and review rules belong in the PR that introduces the

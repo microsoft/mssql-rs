@@ -83,4 +83,6 @@ For the end-to-end RED → GREEN → FALSIFY workflow, use
 - Negative/boundary, shape, and scale cases are covered where applicable.
 - Test names or adjacent comments cite the `MS-TDS` / `MC-SMP` section.
 - Falsification confirmed each new test fails when the behavior under test is broken.
-- `cargo nextest`, `cargo bfmt`, and `cargo bclippy` pass.
+- `cargo nextest`, `cargo bfmt`, and `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (or
+  `cargo bclippy` plus `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` for `mssql-tds`)
+  pass.

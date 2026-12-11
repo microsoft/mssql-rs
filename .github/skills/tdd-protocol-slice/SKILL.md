@@ -49,9 +49,11 @@ graph LR
 2. **GREEN — minimal implementation.**
    - Implement the smallest change respecting `mssql-tds` layering (`transport` → `io` → `token` →
      `message` → `connection`).
-   - Run targeted `cargo nextest`, `cargo bfmt`, and `cargo bclippy` (or `.\scripts\bfmt.ps1` /
-     `.\scripts\bclippy.ps1` if `mssql-py-core` is affected, and run `cargo fmt` / `cargo clippy`
-     separately inside `mssql-mock-tds-py/` if it is affected).
+   - Run targeted `cargo nextest`, `cargo bfmt`, and `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh`
+     (or `cargo bclippy` plus `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` when
+     modifying `mssql-tds`; also run `.\scripts\bfmt.ps1` / `./scripts/bfmt.sh` if `mssql-py-core`
+     is affected, and `cargo fmt` / `cargo clippy` separately inside `mssql-mock-tds-py/` if it is
+     affected).
 
 3. **FALSIFY — prove the oracle bites.**
    - Temporarily break the implementation in a way the slice must catch (flip endianness, alter a
@@ -85,4 +87,6 @@ graph LR
 
 - The slice test uses an independent oracle (does not compute expected values via code under test).
 - FALSIFY turned the test red on a broken implementation and green again after revert.
-- `cargo nextest`, `cargo bfmt`, and `cargo bclippy` are clean.
+- `cargo nextest`, `cargo bfmt`, and `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (or
+  `cargo bclippy` plus `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` for `mssql-tds`)
+  are clean.
