@@ -3531,9 +3531,9 @@ impl TdsClient {
         if let Some(mars) = self.mars.clone() {
             let is_child = self.mars_state.as_ref().is_some_and(|s| s.is_child_session);
             if is_child {
-                if mars.is_dead() {
+                if mars.is_dead() || self.transport.connection_known_dead() {
                     return Err(crate::error::Error::ConnectionClosed(
-                        "MARS connection is closed or broken".to_string(),
+                        "MARS session or connection is closed or broken".to_string(),
                     ));
                 }
                 let admission = self.mars_state.as_mut().map_or(Duration::ZERO, |state| {

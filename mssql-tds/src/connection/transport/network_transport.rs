@@ -1780,6 +1780,11 @@ impl NetworkReader for NetworkTransport {
 #[async_trait]
 impl NetworkWriter for NetworkTransport {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
+        if self.known_dead {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: connection or session is closed or broken".to_string(),
+            ));
+        }
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
             // A FIN the server sent while another session's response streamed may
             // still be unread. A request then reaches a session the server closed,
@@ -2252,6 +2257,11 @@ impl NetworkTransport {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
             smp.session.release_recv_arena();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tds_read_buffer_remaining_for_test(&self) -> usize {
+        self.tds_read_buffer.get_remaining_byte_count()
     }
 
     #[cfg(test)]

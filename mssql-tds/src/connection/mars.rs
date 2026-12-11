@@ -8978,4 +8978,203 @@ mod tests {
             peer.abort();
         }
     }
+
+    /// After a session-local parse failure retires a retained child transport
+    /// (`connection_known_dead() == true`) while `mars.is_dead()` remains
+    /// `false`, `check_connection` and `NetworkTransport::send` must reject
+    /// subsequent commands on that retired child session with
+    /// `ConnectionClosed` without running `ENV_RESYNC_QUERY`, resetting its
+    /// reader, or sending any bytes on the wire — while the physical MARS
+    /// connection remains usable for fresh sessions.
+    #[tokio::test]
+    async fn retired_child_transport_is_rejected_without_sending_or_resetting_reader() {
+        use crate::connection::cursor_ops::CursorClient;
+        use crate::cursor::{CursorConcurrency, CursorScrollOption};
+        use crate::message::transaction_management::TransactionIsolationLevel;
+
+        let sent_count = Arc::new(AtomicUsize::new(0));
+        let probe_count = Arc::new(AtomicUsize::new(0));
+        let sent_capture = Arc::clone(&sent_count);
+        let probe_capture = Arc::clone(&probe_count);
+
+        let (mut client, mars, peer) =
+            start_mars_duplex_raw(move |_sid, pkt_type, sql, _payload| {
+                sent_capture.fetch_add(1, Ordering::SeqCst);
+                if pkt_type == 0x03 {
+                    return DuplexReply::Tokens(tds_int_row_tokens(1));
+                }
+                match sql {
+                    "SELECT 1" => DuplexReply::Tokens(tds_int_row_tokens(1)),
+                    "SELECT BAD" => {
+                        // Valid COLMETADATA + ROW followed by an unknown token
+                        // byte (0x00) and trailing payload so reading past the
+                        // row hits a session-local parse error leaving unread
+                        // bytes in the transport reader buffer.
+                        let mut tokens = Vec::new();
+                        tokens.push(0x81);
+                        tokens.extend_from_slice(&1u16.to_le_bytes());
+                        tokens.extend_from_slice(&0u32.to_le_bytes());
+                        tokens.extend_from_slice(&0u16.to_le_bytes());
+                        tokens.push(0x38);
+                        tokens.push(1);
+                        tokens.extend_from_slice(&(b'v' as u16).to_le_bytes());
+                        tokens.push(0xD1);
+                        tokens.extend_from_slice(&1i32.to_le_bytes());
+                        // Malformed token + trailing bytes kept in reader buffer.
+                        tokens.extend_from_slice(&[0x00, 0xDE, 0xAD, 0xBE, 0xEF]);
+                        DuplexReply::Tokens(tokens)
+                    }
+                    q if q == ENV_RESYNC_QUERY => {
+                        probe_capture.fetch_add(1, Ordering::SeqCst);
+                        DuplexReply::Tokens(tds_env_probe_tokens(
+                            "master",
+                            "us_english",
+                            [0x09, 0x04, 0xD0, 0x00, 0x34],
+                        ))
+                    }
+                    other => panic!("unexpected SQL {other:?} (pkt_type={pkt_type:#x})"),
+                }
+            });
+
+        // 1. Retained MarsSessionLease retired by a session-local parse failure.
+        {
+            let handle = client.mars_handle().unwrap();
+            let mut lease = handle.acquire_session(false, None, None).await.unwrap();
+            assert_eq!(
+                lease
+                    .execute("SELECT BAD".to_string(), ())
+                    .await
+                    .unwrap(),
+                StatementResult::Rows
+            );
+            assert!(lease.next_row().await.unwrap().is_some());
+            let err = lease.next_row().await.unwrap_err();
+            assert!(
+                matches!(err, Error::ProtocolError(_)),
+                "expected parse failure, got {err:?}"
+            );
+            assert!(lease.transport.connection_known_dead());
+            assert!(lease.is_connection_dead());
+            assert!(
+                !mars.is_dead(),
+                "session-local parse error must not kill the physical MARS connection"
+            );
+
+            // Even if env_state_uncertain is set, a retired child must fail
+            // before resyncing, resetting its reader, or writing on the wire.
+            mars.shared_env.lock().unwrap().env_state_uncertain = true;
+            let before_sent = sent_count.load(Ordering::SeqCst);
+            let before_probes = probe_count.load(Ordering::SeqCst);
+
+            let res_exec = lease.execute("SELECT 1".to_string(), ()).await;
+            assert!(
+                matches!(res_exec, Err(Error::ConnectionClosed(_))),
+                "execute on retired lease: {res_exec:?}"
+            );
+            let res_rpc = lease
+                .execute_sp_executesql("SELECT 1".to_string(), vec![], ())
+                .await;
+            assert!(
+                matches!(res_rpc, Err(Error::ConnectionClosed(_))),
+                "sp_executesql on retired lease: {res_rpc:?}"
+            );
+            let res_begin = lease
+                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .await;
+            assert!(
+                matches!(res_begin, Err(Error::ConnectionClosed(_))),
+                "begin_transaction on retired lease: {res_begin:?}"
+            );
+            let res_commit = lease.commit_transaction(None, None).await;
+            assert!(
+                matches!(res_commit, Err(Error::ConnectionClosed(_))),
+                "commit_transaction on retired lease: {res_commit:?}"
+            );
+            let res_cursor = lease
+                .cursor_open(
+                    "SELECT 1",
+                    CursorScrollOption::FORWARD_ONLY,
+                    CursorConcurrency::READONLY,
+                    0,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(
+                matches!(res_cursor, Err(Error::ConnectionClosed(_))),
+                "cursor_open on retired lease: {res_cursor:?}"
+            );
+            // Direct NetworkTransport::send backstop (e.g. paths bypassing check_connection).
+            let raw_pkt = [0x01u8, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
+            let res_send = lease.transport.as_writer().send(&raw_pkt).await;
+            assert!(
+                matches!(res_send, Err(Error::ConnectionClosed(_))),
+                "direct NetworkTransport::send on retired transport: {res_send:?}"
+            );
+
+            assert_eq!(
+                sent_count.load(Ordering::SeqCst),
+                before_sent,
+                "retired child transport must never send bytes on the wire"
+            );
+            assert_eq!(
+                probe_count.load(Ordering::SeqCst),
+                before_probes,
+                "retired child transport must not trigger ENV_RESYNC_QUERY"
+            );
+            assert!(
+                lease
+                    .transport
+                    .as_network()
+                    .unwrap()
+                    .tds_read_buffer_remaining_for_test()
+                    > 0,
+                "rejected command must not reset the retired transport's reader"
+            );
+
+            lease.release();
+            mars.shared_env.lock().unwrap().env_state_uncertain = false;
+            assert!(!client.is_connection_dead());
+        }
+
+        // 2. Retained acquire_session_mut child retired by a session-local parse
+        // failure rejects direct commands, while outer TdsRequest settles it
+        // and runs the next command on a fresh session.
+        {
+            let mut req = client.create_request().unwrap();
+            {
+                let session = req.acquire_session_mut(true, None, None).await.unwrap();
+                assert_eq!(
+                    session
+                        .execute("SELECT BAD".to_string(), ())
+                        .await
+                        .unwrap(),
+                    StatementResult::Rows
+                );
+                assert!(session.next_row().await.unwrap().is_some());
+                assert!(matches!(
+                    session.next_row().await,
+                    Err(Error::ProtocolError(_))
+                ));
+                assert!(session.transport.connection_known_dead());
+                let before_sent = sent_count.load(Ordering::SeqCst);
+                assert!(matches!(
+                    session.execute("SELECT 1".to_string(), ()).await,
+                    Err(Error::ConnectionClosed(_))
+                ));
+                assert_eq!(sent_count.load(Ordering::SeqCst), before_sent);
+            }
+
+            assert_eq!(
+                req.execute("SELECT 1".to_string(), ()).await.unwrap(),
+                StatementResult::Rows
+            );
+            assert!(req.next_row().await.unwrap().is_some());
+            req.close_query().await.unwrap();
+            drop(req);
+        }
+
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
 }

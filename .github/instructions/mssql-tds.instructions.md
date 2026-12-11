@@ -48,6 +48,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   in-flight mark for drop-time settlement and poison the child client permanently so every
   subsequent sync or async call on that handle fails immediately with `UsageError` (while leaving
   legitimate nested calls unaffected and keeping the physical connection alive once released).
+  Likewise, when a session-local failure marks a retained child transport `known_dead` while
+  leaving the shared physical connection alive, both the command-entry liveness check and the
+  low-level transport `send` must reject the retired transport with `ConnectionClosed` before
+  re-syncing, resetting its reader, or writing on the wire; test follow-up commands and direct
+  writes on a session-locally retired child transport asserting zero wire traffic, preserved
+  reader buffer, and a healthy physical connection for fresh sessions.
   When a wrapper handle automatically returns its inner session to a cache once a
   response ends, preserve every post-completion query and completion-status return value (matching
   the underlying client across fresh, mid-result, multi-result, exhausted, and new-command states)
