@@ -201,7 +201,8 @@ fn client_cycles(
 /// Call it only for a benchmark Criterion measured, as for
 /// [`record_allocations`](crate::alloc::record_allocations). A counter SQL
 /// Server does not report is left out, and `native-perf` reports its share as
-/// not measured.
+/// not measured. A `setup` must send nothing to SQL Server: its CPU lands in the
+/// pass's counters, which `native-perf` divides by the routines' own wall time.
 pub fn record_server_cpu<T>(
     rt: &Runtime,
     id: &str,

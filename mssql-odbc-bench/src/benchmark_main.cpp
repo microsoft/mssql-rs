@@ -56,20 +56,17 @@ void set_counters(benchmark::State& state, const RetrievalMetrics& metrics) {
     state.SetBytesProcessed(static_cast<std::int64_t>(metrics.logical_bytes));
 }
 
-// Run one sample and publish its counters. `probe` brackets the sample outside
-// its timed region.
+// Run one sample and publish its counters, with SQL Server's CPU over the
+// intervals the runner timed.
 template <typename Sample>
-void measure(benchmark::State& state, ServerCpuProbe& probe, Sample&& sample) {
-    const auto cpu_before = probe.read();
+void measure(benchmark::State& state, Sample&& sample) {
     const RetrievalMetrics metrics = sample();
-    const auto cpu_after = probe.read();
     state.SetIterationTime(metrics.total_seconds);
     set_counters(state, metrics);
-    if (cpu_before && cpu_after) {
-        state.counters["server_cpu_seconds"] = cpu_after->worker_seconds - cpu_before->worker_seconds;
-        if (cpu_before->process_seconds && cpu_after->process_seconds) {
-            state.counters["server_process_cpu_seconds"] =
-                *cpu_after->process_seconds - *cpu_before->process_seconds;
+    if (metrics.server_cpu) {
+        state.counters["server_cpu_seconds"] = metrics.server_cpu->worker_seconds;
+        if (metrics.server_cpu->process_seconds) {
+            state.counters["server_process_cpu_seconds"] = *metrics.server_cpu->process_seconds;
         }
     }
 }
@@ -87,7 +84,7 @@ void register_runner(Runner* runner, std::string& benchmark_error, ServerCpuProb
             try {
                 for (auto _ : state) {
                     (void)_;
-                    measure(state, probe, [runner] { return runner->execute(); });
+                    measure(state, [runner, &probe] { return runner->execute(&probe); });
                 }
             } catch (const std::exception& error) {
                 benchmark_error = error.what();
@@ -148,7 +145,7 @@ int main(int argc, char** argv) {
                     try {
                         for (auto _ : state) {
                             (void)_;
-                            measure(state, probe, [current] { return current->retrieve(); });
+                            measure(state, [current, &probe] { return current->retrieve(&probe); });
                         }
                     } catch (const std::exception& error) {
                         benchmark_error = error.what();
@@ -219,7 +216,7 @@ int main(int argc, char** argv) {
 
         mssql::odbc::bench::MarsOverlapRunner overlap(session);
         if (config.scenario == mssql::odbc::bench::kMarsOverlapScenario) {
-            overlap.execute();  // untimed preflight
+            overlap.execute(nullptr);  // untimed preflight
             register_runner(&overlap, benchmark_error, probe);
         }
 

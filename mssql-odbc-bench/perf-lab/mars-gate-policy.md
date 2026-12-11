@@ -204,7 +204,10 @@ would at most triple that.
   eligible: it is fixed instead.
 - **SQL Server share.** For each pair:
   (mean ON SQL Server CPU − mean OFF SQL Server CPU) ÷ mean OFF wall time. The
-  harness records SQL Server's CPU for every sample in two counters.
+  harness records SQL Server's CPU for every sample over the same timed
+  intervals as that wall time, in two counters: CPU spent outside them, such as
+  a write's untimed TRUNCATE, commits and validation query, would otherwise count
+  against seconds that exclude it.
   `server_cpu_seconds` counts what the workers of its schedulers used, to the
   millisecond: statement execution, where SQL Server's per-request MARS cost
   shows. `server_process_cpu_seconds` counts every thread of its process, user
@@ -248,6 +251,10 @@ would at most triple that.
 - The perf host's SQL Server version changes.
 - A workload changes: catalog id, data, operation count or packet size.
 - The driver's MARS I/O model, receive window or ACK policy changes.
+- The harness changes what a share measures. The allowances below come from
+  counters that also covered each sample's untimed TRUNCATE, commits and
+  correctness checks; the counters now cover only the timed intervals, so each
+  is re-derived from the first lab round that measures them that way.
 - The report warns that a measured share is more than 2 points above an
   allowance's basis.
 

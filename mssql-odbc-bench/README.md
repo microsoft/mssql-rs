@@ -50,6 +50,10 @@ cmake -S mssql-odbc-bench -B mssql-odbc-bench\build -G "Visual Studio 17 2022" -
 cmake --build mssql-odbc-bench\build --config Release
 ```
 
+The build also produces `mssql_odbc_bench_tests`, which checks the harness's
+SQL Server CPU accounting without a server. The binding benchmark job runs it on
+pull requests before its ODBC smoke.
+
 ## Set up, run, and clean up
 
 Set the environment once, then create the benchmark tables:
@@ -454,15 +458,18 @@ payload regardless of representation. `latency/*`, `param/*`, `write/stream_*`,
 `fetch/mixed_*_rows_*`, and the `orm` and `connect` workloads emit
 `calls` and `us_per_call` (per operation) instead of the phase counters.
 
-Every workload also emits SQL Server's CPU during the sample as two counters:
+Every workload also emits SQL Server's CPU over the sample's timed intervals as
+two counters:
 `server_cpu_seconds`, what the workers of its schedulers used
 (`sys.dm_os_schedulers.total_cpu_usage_ms`), to the millisecond; and
 `server_process_cpu_seconds`, what every thread of its process used in user and
 kernel mode (`sys.dm_os_sys_info`). The second includes the socket I/O the
 schedulers do not count, but advances in clock ticks (15.6 ms on Windows), so it
 describes only samples far longer than that.
-A second connection, with MARS off, reads them before and after each sample,
-outside the timed region. They count all of SQL Server, so they
+A second connection, with MARS off, reads them where the sample's timing starts
+and stops, so untimed work, such as a write's TRUNCATE, commits and validation
+query, stays out. A LOB write reads them around each insert, because its
+TRUNCATE and check run between inserts. They count all of SQL Server, so they
 describe the benchmark only on a server nothing else uses, as on the perf
 hosts. They need `VIEW SERVER STATE` and SQL Server 2016 or later; without
 them, or after a failed read, the counters are absent and a message on stderr

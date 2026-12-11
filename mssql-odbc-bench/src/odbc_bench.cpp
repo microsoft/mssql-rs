@@ -1193,6 +1193,7 @@ SQLHSTMT OdbcSession::admin_statement() const {
 
 // Drain all results so the administrative statement is clean for its next use.
 void OdbcSession::execute_non_query(const std::string& sql) {
+    TimedServerCpu::require_closed("execute_non_query");
     auto text = to_sql_string(sql);
     try {
         require_exact_success(SQLExecDirect(admin_stmt_, text.data(), SQL_NTS),
@@ -1218,6 +1219,7 @@ void OdbcSession::set_autocommit(bool enabled) {
 }
 
 void OdbcSession::commit() {
+    TimedServerCpu::require_closed("a commit");
     require_exact_success(SQLEndTran(SQL_HANDLE_DBC, dbc_, SQL_COMMIT),
                           "SQLEndTran(SQL_COMMIT)", SQL_HANDLE_DBC, dbc_);
 }
@@ -1374,6 +1376,71 @@ std::optional<ServerCpu> ServerCpuProbe::read() {
     return std::nullopt;
 }
 
+namespace {
+
+// Windows open on this thread, which untimed requests check they run outside.
+thread_local std::size_t open_windows = 0;
+
+}  // namespace
+
+TimedServerCpu::~TimedServerCpu() {
+    if (open_) {
+        --open_windows;
+    }
+}
+
+void TimedServerCpu::require_closed(const char* what) {
+    if (open_windows != 0) {
+        throw std::logic_error(std::string(what) + " ran inside a SQL Server CPU window");
+    }
+}
+
+void TimedServerCpu::open() {
+    if (open_) {
+        throw std::logic_error("SQL Server CPU window opened twice");
+    }
+    open_ = true;
+    ++open_windows;
+    if (reader_ && !failed_) {
+        opened_at_ = reader_->read();
+    }
+}
+
+void TimedServerCpu::close() {
+    if (!open_) {
+        throw std::logic_error("SQL Server CPU window closed before it opened");
+    }
+    open_ = false;
+    --open_windows;
+    if (!reader_ || failed_) {
+        return;
+    }
+    const auto closed_at = reader_->read();
+    if (!opened_at_ || !closed_at) {
+        failed_ = true;
+        return;
+    }
+    ++windows_;
+    sum_.worker_seconds += closed_at->worker_seconds - opened_at_->worker_seconds;
+    if (opened_at_->process_seconds && closed_at->process_seconds) {
+        sum_.process_seconds = sum_.process_seconds.value_or(0) + *closed_at->process_seconds -
+                               *opened_at_->process_seconds;
+    } else {
+        process_ = false;
+    }
+}
+
+std::optional<ServerCpu> TimedServerCpu::total() const {
+    if (!reader_ || failed_ || open_ || windows_ == 0) {
+        return std::nullopt;
+    }
+    ServerCpu measured = sum_;
+    if (!process_) {
+        measured.process_seconds.reset();
+    }
+    return measured;
+}
+
 // Drop in reverse catalog order to keep cleanup safe if dependencies are added later.
 void cleanup_benchmark_tables(OdbcSession& session) {
     for (const auto& target : kExecuteManyTargets) {
@@ -1471,7 +1538,7 @@ const char* MarsOverlapRunner::name() {
     return "mars/overlap_2x32768_int/interleaved_fetch";
 }
 
-RetrievalMetrics MarsOverlapRunner::execute() {
+RetrievalMetrics MarsOverlapRunner::execute(ServerCpuReader* cpu) {
     // Each ordered result is larger than a maximum-size TDS packet. Submit B
     // after fetching just one row of A; neither cursor can be drained first.
     auto first = session_.statement();
@@ -1492,6 +1559,8 @@ RetrievalMetrics MarsOverlapRunner::execute() {
     };
 
     RetrievalMetrics metrics;
+    TimedServerCpu server_cpu(cpu);
+    server_cpu.open();
     const auto start = std::chrono::steady_clock::now();
     require_exact_success(SQLExecDirect(first, ascending.data(), SQL_NTS),
                           "SQLExecDirect(overlap A)", SQL_HANDLE_STMT, first);
@@ -1514,6 +1583,8 @@ RetrievalMetrics MarsOverlapRunner::execute() {
         require_exact_success(SQLCloseCursor(stmt), "SQLCloseCursor(overlap)", SQL_HANDLE_STMT, stmt);
     }
     metrics.total_seconds = seconds_between(start, std::chrono::steady_clock::now());
+    server_cpu.close();
+    metrics.server_cpu = server_cpu.total();
     metrics.execute_seconds = seconds_between(start, first_executed) +
                               seconds_between(second_start, second_executed);
     metrics.fetch_seconds = metrics.total_seconds - metrics.execute_seconds;
@@ -2050,7 +2121,7 @@ public:
     // Run the identical retrieval path with validation enabled and timing ignored.
     void preflight() {
         PreflightValidator validator(*spec_.table, spec_.table->row_id_column());
-        const auto metrics = run(&validator);
+        const auto metrics = run(&validator, nullptr);
         const auto checksum = validator.finish();
         std::ostringstream message;
         message << "Preflight passed for " << spec_.benchmark_name << ": "
@@ -2061,8 +2132,8 @@ public:
     }
 
     // Run the production measurement path without per-cell validation overhead.
-    RetrievalMetrics retrieve() {
-        return run(nullptr);
+    RetrievalMetrics retrieve(ServerCpuReader* cpu) {
+        return run(nullptr, cpu);
     }
 
 private:
@@ -2422,7 +2493,7 @@ private:
     // Measure from SQL execution through terminal SQL_NO_DATA. This is the
     // regression boundary; connection, buffer allocation, setup, untimed
     // preflight, cursor close, and unbind are all deliberately outside it.
-    RetrievalMetrics run(PreflightValidator* validator) {
+    RetrievalMetrics run(PreflightValidator* validator, ServerCpuReader* cpu) {
         const bool validate = validator != nullptr;
         get_data_calls_ = 0;
         set_bind_type();
@@ -2438,6 +2509,8 @@ private:
         }
 
         try {
+            TimedServerCpu server_cpu(cpu);
+            server_cpu.open();
             const auto start = std::chrono::steady_clock::now();
             require_exact_success(SQLExecDirect(stmt(), query_.data(), SQL_NTS),
                                   "SQLExecDirect", SQL_HANDLE_STMT, stmt());
@@ -2469,6 +2542,7 @@ private:
                 throw std::runtime_error(message.str());
             }
             const auto end = std::chrono::steady_clock::now();
+            server_cpu.close();
 
             RetrievalMetrics metrics;
             metrics.rows = rows;
@@ -2476,6 +2550,7 @@ private:
             metrics.logical_bytes = logical_bytes_;
             metrics.get_data_calls = get_data_calls_;
             metrics.total_seconds = seconds_between(start, end);
+            metrics.server_cpu = server_cpu.total();
             metrics.execute_seconds = seconds_between(start, after_execute);
             metrics.metadata_bind_seconds = seconds_between(after_execute, after_bind);
             if (spec_.access == AccessMode::bound_bind_cycle) {
@@ -2695,14 +2770,14 @@ public:
     }
 
     void preflight() {
-        const auto metrics = run();
+        const auto metrics = run(nullptr);
         std::cerr << "Preflight passed for " << name() << " (" << mode_ << "): "
                   << metrics.rows << " rows, " << metrics.execute_calls
                   << " SQLExecute calls\n";
     }
 
-    RetrievalMetrics execute() {
-        return run();
+    RetrievalMetrics execute(ServerCpuReader* cpu) {
+        return run(cpu);
     }
 
 private:
@@ -2810,6 +2885,7 @@ private:
     }
 
     void validate_written_rows() {
+        TimedServerCpu::require_closed("a write's validation query");
         const SQLHSTMT validation_stmt = session_.admin_statement();
         auto query = to_sql_string(
             "SELECT COUNT_BIG(*), COALESCE(SUM(CAST([id] AS BIGINT)), 0), "
@@ -2852,7 +2928,9 @@ private:
         }
     }
 
-    RetrievalMetrics run() {
+    // Times the SQLExecute calls alone; the TRUNCATE before them and the commit
+    // and validation after them run outside both the clock and `server_cpu`.
+    RetrievalMetrics run(ServerCpuReader* cpu) {
         const AutocommitOffScope manual_commit(session_);
         session_.execute_non_query("TRUNCATE TABLE " +
                                    std::string(kParameterArrayTable));
@@ -2867,13 +2945,16 @@ private:
             sequential_offset_ = 0;
         }
         double execute_seconds = 0.0;
+        TimedServerCpu server_cpu(cpu);
         try {
             if (mode_ == "parameter_array") {
+                server_cpu.open();
                 const auto start = std::chrono::steady_clock::now();
                 require_exact_success(SQLExecute(stmt()), "SQLExecute(parameter array)",
                                       SQL_HANDLE_STMT, stmt());
                 execute_seconds +=
                     seconds_between(start, std::chrono::steady_clock::now());
+                server_cpu.close();
                 execute_calls = 1;
                 require_exact_success(SQLRowCount(stmt(), &affected), "SQLRowCount",
                                       SQL_HANDLE_STMT, stmt());
@@ -2886,6 +2967,9 @@ private:
                         "parameter-array status, processed count, or row count was incorrect");
                 }
             } else {
+                // SQLRowCount between the rows' executes sends nothing to SQL
+                // Server, so one window spans them all.
+                server_cpu.open();
                 for (std::size_t row = 0; row < kParameterArrayRows; ++row) {
                     sequential_offset_ =
                         static_cast<SQLLEN>(row * sizeof(SequentialRow));
@@ -2902,6 +2986,7 @@ private:
                             "sequential write returned an incorrect row count");
                     }
                 }
+                server_cpu.close();
                 affected = static_cast<SQLLEN>(kParameterArrayRows);
             }
             session_.commit();
@@ -2919,6 +3004,7 @@ private:
             metrics.metadata_bind_seconds = -1.0;
             metrics.fetch_seconds = 0.0;
             metrics.execute_calls = execute_calls;
+            metrics.server_cpu = server_cpu.total();
             return metrics;
         } catch (...) {
             session_.rollback_noexcept();
@@ -2973,7 +3059,7 @@ public:
 
     void preflight() {
         verify_result_shape();
-        const auto metrics = run(std::min(kWarmupCalls, calls_));
+        const auto metrics = run(std::min(kWarmupCalls, calls_), nullptr);
         std::cerr << "Preflight passed for " << name() << ": " << metrics.calls
                   << " warm-up calls at "
                   << metrics.total_seconds * 1e6 / static_cast<double>(metrics.calls)
@@ -2981,8 +3067,8 @@ public:
                   << text_.size() - 1 << " statement characters\n";
     }
 
-    RetrievalMetrics execute() {
-        return run(calls_);
+    RetrievalMetrics execute(ServerCpuReader* cpu) {
+        return run(calls_, cpu);
     }
 
 private:
@@ -3066,9 +3152,11 @@ private:
         }
     }
 
-    RetrievalMetrics run(std::size_t calls) {
+    RetrievalMetrics run(std::size_t calls, ServerCpuReader* cpu) {
         double total_seconds = 0.0;
+        TimedServerCpu server_cpu(cpu);
         try {
+            server_cpu.open();
             const auto start = std::chrono::steady_clock::now();
             for (std::size_t call = 0; call < calls; ++call) {
                 submit();
@@ -3076,6 +3164,7 @@ private:
                 close_cursor();
             }
             total_seconds = seconds_between(start, std::chrono::steady_clock::now());
+            server_cpu.close();
         } catch (...) {
             SQLFreeStmt(stmt_, SQL_CLOSE);
             throw;
@@ -3087,6 +3176,7 @@ private:
         metrics.total_seconds = total_seconds;
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = calls;
+        metrics.server_cpu = server_cpu.total();
         return metrics;
     }
 
@@ -3211,7 +3301,7 @@ public:
     }
 
     void preflight() {
-        const auto metrics = run();
+        const auto metrics = run(nullptr);
         std::cerr << "Preflight passed for " << name() << ": " << metrics.rows
                   << " rows in one SQLExecute; binds";
         for (const auto& column : columns_) {
@@ -3222,8 +3312,8 @@ public:
         std::cerr << '\n';
     }
 
-    RetrievalMetrics execute() {
-        return run();
+    RetrievalMetrics execute(ServerCpuReader* cpu) {
+        return run(cpu);
     }
 
 private:
@@ -3382,6 +3472,7 @@ private:
     // by `id` (the first check) ties each column to its row, so a parameter array
     // delivered with values attached to the wrong rows fails here.
     void validate_written_rows() {
+        TimedServerCpu::require_closed("a write's validation query");
         const SQLHSTMT validation_stmt = session_.admin_statement();
         std::string select;
         for (const auto& check : checks_) {
@@ -3446,13 +3537,18 @@ private:
         }
     }
 
-    RetrievalMetrics run() {
+    // Times from the previous statement's release through the row-count checks;
+    // the TRUNCATE before and the commit and validation after run outside both
+    // the clock and `server_cpu`.
+    RetrievalMetrics run(ServerCpuReader* cpu) {
         const AutocommitOffScope manual_commit(session_);
         session_.execute_non_query("TRUNCATE TABLE " + std::string(target_.table));
         session_.commit();
         buffer_set_ ^= 1;
 
         try {
+            TimedServerCpu server_cpu(cpu);
+            server_cpu.open();
             const auto start = std::chrono::steady_clock::now();
             // `_reset_cursor` frees the previous call's statement first; the
             // preflight call guarantees every timed sample has one to free.
@@ -3508,6 +3604,7 @@ private:
             require_exact_success(SQLRowCount(stmt_, &affected_again),
                                   "SQLRowCount(executemany repeat)", SQL_HANDLE_STMT, stmt_);
             const auto end = std::chrono::steady_clock::now();
+            server_cpu.close();
 
             if (affected != static_cast<SQLLEN>(kExecuteManyRows) ||
                 affected_again != affected || result_columns != 0) {
@@ -3527,6 +3624,7 @@ private:
             metrics.metadata_bind_seconds = -1.0;
             metrics.fetch_seconds = 0.0;
             metrics.execute_calls = 1;
+            metrics.server_cpu = server_cpu.total();
             return metrics;
         } catch (...) {
             session_.rollback_noexcept();
@@ -4328,21 +4426,21 @@ public:
     void preflight() {
         create_table();
         verify_everything_ = true;
-        run(1);
+        run(1, nullptr);
         if (is_lob()) {
             verify_lob_content();
         }
         verify_everything_ = false;
         const std::size_t warmup = std::clamp<std::size_t>(operations_ / 10, 1, 500);
-        const auto metrics = run(warmup);
+        const auto metrics = run(warmup, nullptr);
         std::cerr << "Preflight passed for " << name() << " (mssql-python "
                   << spec_.python_name << "): " << warmup << " warm-up operations at "
                   << metrics.total_seconds * 1e6 / static_cast<double>(warmup)
                   << " us/operation; " << operations_ << " operations per sample\n";
     }
 
-    RetrievalMetrics execute() {
-        return run(operations_);
+    RetrievalMetrics execute(ServerCpuReader* cpu) {
+        return run(operations_, cpu);
     }
 
 private:
@@ -4483,18 +4581,33 @@ private:
         }
     }
 
-    RetrievalMetrics run(std::size_t operations) {
+    RetrievalMetrics run(std::size_t operations, ServerCpuReader* cpu) {
         double timed = 0.0;
         std::uint64_t rows = 0;
         std::uint64_t bytes = 0;
+        // A LOB write's TRUNCATE and check run between its operations, so each
+        // operation gets its own window; elsewhere nothing between operations
+        // reaches SQL Server, and one window spans them all.
+        const bool window_per_operation = is_lob();
+        TimedServerCpu server_cpu(cpu);
         try {
+            if (!window_per_operation) {
+                server_cpu.open();
+            }
             for (std::size_t operation = 0; operation < operations; ++operation) {
                 if (is_lob()) {
+                    TimedServerCpu::require_closed("a LOB write's TRUNCATE");
                     cursor_.execute(truncate_sql_, no_params_);
+                }
+                if (window_per_operation) {
+                    server_cpu.open();
                 }
                 const auto start = std::chrono::steady_clock::now();
                 rows += run_one(operation);
                 timed += seconds_between(start, std::chrono::steady_clock::now());
+                if (window_per_operation) {
+                    server_cpu.close();
+                }
                 // `query_scalar` widens to an eight-byte buffer past SMALLINT.
                 bytes += spec_.kind == PyCursorWorkload::query_scalar
                              ? params_[0].value[0].size()
@@ -4502,6 +4615,9 @@ private:
                 if (is_lob()) {
                     validate_lob_row();
                 }
+            }
+            if (!window_per_operation) {
+                server_cpu.close();
             }
             cursor_.close();
         } catch (...) {
@@ -4516,6 +4632,7 @@ private:
         metrics.total_seconds = timed;
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = operations;
+        metrics.server_cpu = server_cpu.total();
         return metrics;
     }
 
@@ -4642,6 +4759,7 @@ private:
     // The Python `validate` is untimed and runs on the same cursor; its SHA-256
     // is replaced by this length check plus the preflight byte comparison.
     void validate_lob_row() {
+        TimedServerCpu::require_closed("a LOB write's check");
         cursor_.execute(check_sql_, no_params_);
         if (!cursor_.fetchone(row_) || row_.size() != 2 ||
             row_[0].as<SQLBIGINT>() != 1 ||
@@ -4775,17 +4893,17 @@ public:
 
     void preflight() {
         create_table();
-        run(1);
+        run(1, nullptr);
         const std::size_t warmup = std::clamp<std::size_t>(operations_ / 10, 1, 200);
-        const auto metrics = run(warmup);
+        const auto metrics = run(warmup, nullptr);
         std::cerr << "Preflight passed for " << name() << ": " << warmup
                   << " warm-up operations at "
                   << metrics.total_seconds * 1e6 / static_cast<double>(warmup)
                   << " us/operation; " << operations_ << " operations per sample\n";
     }
 
-    RetrievalMetrics execute() {
-        return run(operations_);
+    RetrievalMetrics execute(ServerCpuReader* cpu) {
+        return run(operations_, cpu);
     }
 
 private:
@@ -4801,7 +4919,7 @@ private:
                                    "GENERATE_SERIES(1, " + std::to_string(kWorldRows) + ")");
     }
 
-    RetrievalMetrics run(std::size_t operations) {
+    RetrievalMetrics run(std::size_t operations, ServerCpuReader* cpu) {
         // SQLAlchemy connections run with mssql-python's default autocommit=False;
         // Django switches its connection to autocommit.
         const bool manual_commit = spec_.kind == OrmWorkload::sqlalchemy_checkout_select1;
@@ -4810,7 +4928,11 @@ private:
         }
         double timed = 0.0;
         std::uint64_t rows = 0;
+        // Between operations only client-side checks run, so one window spans
+        // them all, inside the untimed autocommit changes.
+        TimedServerCpu server_cpu(cpu);
         try {
+            server_cpu.open();
             for (std::size_t operation = 0; operation < operations; ++operation) {
                 if (spec_.kind == OrmWorkload::connect_close) {
                     timed += connect_close();
@@ -4820,6 +4942,7 @@ private:
                 rows += run_one(operation);
                 timed += seconds_between(start, std::chrono::steady_clock::now());
             }
+            server_cpu.close();
         } catch (...) {
             if (manual_commit) {
                 try {
@@ -4846,6 +4969,7 @@ private:
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = operations;
         metrics.connect_packet_size = connect_packet_size_;
+        metrics.server_cpu = server_cpu.total();
         return metrics;
     }
 
@@ -5017,8 +5141,8 @@ void WorkloadRunner::preflight() {
 }
 
 // Return all phase metrics from one complete result-set consumption.
-RetrievalMetrics WorkloadRunner::retrieve() {
-    return impl_->retrieve();
+RetrievalMetrics WorkloadRunner::retrieve(ServerCpuReader* cpu) {
+    return impl_->retrieve(cpu);
 }
 
 ParameterArrayWriteRunner::ParameterArrayWriteRunner(OdbcSession& session,
@@ -5035,8 +5159,8 @@ void ParameterArrayWriteRunner::preflight() {
     impl_->preflight();
 }
 
-RetrievalMetrics ParameterArrayWriteRunner::execute() {
-    return impl_->execute();
+RetrievalMetrics ParameterArrayWriteRunner::execute(ServerCpuReader* cpu) {
+    return impl_->execute(cpu);
 }
 
 ExecuteManyWriteRunner::ExecuteManyWriteRunner(OdbcSession& session, ExecuteManyShape shape)
@@ -5052,8 +5176,8 @@ void ExecuteManyWriteRunner::preflight() {
     impl_->preflight();
 }
 
-RetrievalMetrics ExecuteManyWriteRunner::execute() {
-    return impl_->execute();
+RetrievalMetrics ExecuteManyWriteRunner::execute(ServerCpuReader* cpu) {
+    return impl_->execute(cpu);
 }
 
 LatencyRunner::LatencyRunner(OdbcSession& session, const LatencySpec& spec,
@@ -5070,8 +5194,8 @@ void LatencyRunner::preflight() {
     impl_->preflight();
 }
 
-RetrievalMetrics LatencyRunner::execute() {
-    return impl_->execute();
+RetrievalMetrics LatencyRunner::execute(ServerCpuReader* cpu) {
+    return impl_->execute(cpu);
 }
 
 PyCursorRunner::PyCursorRunner(OdbcSession& session, const PyCursorSpec& spec,
@@ -5088,8 +5212,8 @@ void PyCursorRunner::preflight() {
     impl_->preflight();
 }
 
-RetrievalMetrics PyCursorRunner::execute() {
-    return impl_->execute();
+RetrievalMetrics PyCursorRunner::execute(ServerCpuReader* cpu) {
+    return impl_->execute(cpu);
 }
 
 OrmRunner::OrmRunner(OdbcSession& session, const OrmSpec& spec, const Config& config)
@@ -5105,8 +5229,8 @@ void OrmRunner::preflight() {
     impl_->preflight();
 }
 
-RetrievalMetrics OrmRunner::execute() {
-    return impl_->execute();
+RetrievalMetrics OrmRunner::execute(ServerCpuReader* cpu) {
+    return impl_->execute(cpu);
 }
 
 }  // namespace mssql::odbc::bench

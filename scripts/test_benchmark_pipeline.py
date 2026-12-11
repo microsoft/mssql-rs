@@ -153,11 +153,18 @@ def test_criterion_job_stays_mars_off_and_checks_its_evidence(steps, run_script,
                          "--", "pairs", "smoke", "results dir"]]
 
 
-def test_binding_job_smoke_tests_the_in_tree_odbc_driver_on_prs(run_script):
+@pytest.mark.parametrize("tests_pass", [True, False])
+def test_binding_job_smoke_tests_the_in_tree_odbc_driver_on_prs(run_script, tmp_path, tests_pass):
     template = yaml.safe_load((_ROOT / ".pipeline/templates/mars-binding-benchmarks.yml").read_text(encoding="utf-8"))
     step = named(template["jobs"][0]["steps"],
                  "Verify ODBC latency pair and overlapping statements with the in-tree driver")
     assert step["condition"] == "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
+    # The harness's own unit tests run from the build directory before the smoke.
+    tests = tmp_path / "agent tmp" / "odbc-mars-pr" / "mssql_odbc_bench_tests"
+    tests.parent.mkdir(parents=True)
+    tests.write_text(f"#!/bin/sh\nprintf 'mssql_odbc_bench_tests\\n' >> commands.log\nexit {0 if tests_pass else 1}\n",
+                     encoding="utf-8", newline="\n")
+    tests.chmod(0o755)
     mocks = r"""
 root="$PWD"
 record() { { printf '%s' "$1"; shift; printf '\t%s' "$@"; printf '\n'; } >> "$root/commands.log"; }
@@ -167,12 +174,20 @@ python3() { record python3 "$@"; }
 bash() { record bash "$@"; echo /drivers/libmssqlodbc.so; }
 """
     result, commands = run_script(mocks + step["bash"], AGENT_TEMPDIRECTORY="agent tmp", RESULTS="results")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert commands == [
+    built = [
         ["cargo", "build", "--release", "--frozen", "-p", "mssqlodbc"],
         ["bash", "mssql-odbc/scripts/finalize-artifact.sh", "release"],
         ["cmake", "-S", "mssql-odbc-bench", "-B", "agent tmp/odbc-mars-pr", "-DCMAKE_BUILD_TYPE=Release"],
-        ["cmake", "--build", "agent tmp/odbc-mars-pr", "--target", "mssql_odbc_bench", "--parallel"],
+        ["cmake", "--build", "agent tmp/odbc-mars-pr", "--target", "mssql_odbc_bench", "mssql_odbc_bench_tests",
+         "--parallel"],
+        ["mssql_odbc_bench_tests"],
+    ]
+    if not tests_pass:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert commands == built
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert commands == built + [
         ["python3", "mssql-odbc-bench/perf-lab/run-mars-pairs.py", "--smoke", "--benchmark",
          "agent tmp/odbc-mars-pr/mssql_odbc_bench", "--driver", "/drivers/libmssqlodbc.so", "--output-dir",
          "results/odbc"],

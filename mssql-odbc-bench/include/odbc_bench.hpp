@@ -298,26 +298,67 @@ struct ServerCpu {
     std::optional<double> process_seconds;
 };
 
-/// SQL Server's CPU, read before and after each sample from a second connection
-/// so the measured one runs nothing extra. It counts all of SQL Server, so it
-/// describes the benchmark only where nothing else runs there, as on the perf
-/// hosts.
+/// Reads SQL Server's CPU counters.
+class ServerCpuReader {
+public:
+    virtual ~ServerCpuReader() = default;
+    virtual std::optional<ServerCpu> read() = 0;
+};
+
+/// SQL Server's CPU, read from a second connection so the measured one runs
+/// nothing extra. It counts all of SQL Server, so it describes the benchmark
+/// only where nothing else runs there, as on the perf hosts.
 ///
 /// Evidence for the MARS gate policy (`perf-lab/mars-gate-policy.md`); no verdict
 /// depends on it. It measures nothing without `VIEW SERVER STATE`, and stops
 /// measuring after any failed read rather than failing the benchmark.
-class ServerCpuProbe {
+class ServerCpuProbe final : public ServerCpuReader {
 public:
     explicit ServerCpuProbe(const Config& config);
-    ~ServerCpuProbe();
+    ~ServerCpuProbe() override;
 
     ServerCpuProbe(const ServerCpuProbe&) = delete;
     ServerCpuProbe& operator=(const ServerCpuProbe&) = delete;
 
-    std::optional<ServerCpu> read();
+    std::optional<ServerCpu> read() override;
 
 private:
     std::unique_ptr<OdbcSession> monitor_;
+};
+
+/// SQL Server's CPU over the intervals a sample times. A runner opens and closes
+/// it where it reads its clock, so the CPU of its untimed setup, cleanup and
+/// checks, such as a write's TRUNCATE, commits and validation query, stays out of
+/// a share the gate divides by the timed seconds.
+class TimedServerCpu {
+public:
+    /// Measures nothing without a reader.
+    explicit TimedServerCpu(ServerCpuReader* reader) noexcept : reader_(reader) {}
+    ~TimedServerCpu();
+
+    TimedServerCpu(const TimedServerCpu&) = delete;
+    TimedServerCpu& operator=(const TimedServerCpu&) = delete;
+
+    void open();
+    void close();
+
+    /// The windows' summed CPU; empty without a reader or a closed window, or
+    /// after any failed read. The process counter is kept only if every read
+    /// reported it.
+    std::optional<ServerCpu> total() const;
+
+    /// Throws while a window is open on this thread: `what` is a request the
+    /// sample does not time, so its CPU must stay out of every window.
+    static void require_closed(const char* what);
+
+private:
+    ServerCpuReader* reader_;
+    std::optional<ServerCpu> opened_at_;
+    bool open_ = false;
+    bool failed_ = false;
+    bool process_ = true;
+    std::size_t windows_ = 0;
+    ServerCpu sum_;
 };
 
 /// Recreate deterministic tables and verify their row counts before timing begins.
@@ -360,6 +401,8 @@ struct RetrievalMetrics {
     std::uint64_t calls = 0;
     /// Actual login packet size of the short-lived HDBCs in the connect workload.
     SQLUINTEGER connect_packet_size = 0;
+    /// SQL Server's CPU over the timed intervals, when a reader measured it.
+    std::optional<ServerCpu> server_cpu;
 };
 
 inline constexpr char kMarsOverlapScenario[] = "mars_overlap";
@@ -368,7 +411,7 @@ class MarsOverlapRunner {
 public:
     explicit MarsOverlapRunner(OdbcSession& session) : session_(session) {}
     static const char* name();
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     OdbcSession& session_;
@@ -390,8 +433,9 @@ public:
     /// Exercise a full untimed fetch and validate rowsets, indicators, and values.
     void preflight();
 
-    /// Measure execution through complete result consumption with validation disabled.
-    RetrievalMetrics retrieve();
+    /// Measure execution through complete result consumption with validation
+    /// disabled, and SQL Server's CPU over that interval when `cpu` is set.
+    RetrievalMetrics retrieve(ServerCpuReader* cpu);
 
 private:
     /// Hide ODBC headers and mutable fetch state from benchmark registration code.
@@ -414,7 +458,7 @@ public:
 
     const char* name() const;
     void preflight();
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -450,7 +494,7 @@ public:
 
     const char* name() const;
     void preflight();
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -477,7 +521,7 @@ public:
     void preflight();
 
     /// Time one batch; every call still checks its fetched value.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -504,7 +548,7 @@ public:
     void preflight();
 
     /// Time one sample of `operations_per_sample` validated operations.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -531,7 +575,7 @@ public:
     void preflight();
 
     /// Time one sample of `operations_per_sample` validated operations.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
