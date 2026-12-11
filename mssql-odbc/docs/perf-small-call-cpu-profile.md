@@ -10,7 +10,8 @@ It explains why mssql-odbc is slower than Microsoft ODBC Driver 18
 
 - **The time goes to CPU, not to the network.** Both drivers send one 83-byte
   packet and receive one 86-byte packet per call, with one thread wakeup in
-  each direction. mssql-odbc uses about **1.7x the CPU** of msodbcsql per call.
+  each direction. mssql-odbc uses more CPU per call: **1.7x** in the profiled
+  run, and **2.3-3.0x** calling-thread CPU in the lab.
 - **Removing the Tokio worker-thread hop helped, but not much.** Draft PR
   [#939](https://github.com/microsoft/mssql-rs/pull/939) runs each connection on
   its own single-threaded runtime. It saves about 10-12 us/call in the lab,
@@ -116,9 +117,11 @@ the IOCP + AFD poll mechanism, the probe, and the async state machines.
 
 ### CPU per call by component
 
-Local values, us/call. The absolute numbers are inflated about 5-6x compared
-with the lab (see [How it was measured](#how-it-was-measured)), so compare
-ratios and shares, not the raw values.
+Sampled CPU in the traced run, us/call. These figures describe this capture
+only. Tracing and the local machine inflated the two drivers by different
+amounts, so the absolute values, the 1.71x ratio and the shares below do not
+carry over to the lab directly (see [Profiling overhead](#profiling-overhead)).
+Use them to see where mssql-odbc spends extra CPU, not exactly how much.
 
 | Bucket | mssql-odbc | msodbcsql | Delta |
 |---|---:|---:|---:|
@@ -137,6 +140,8 @@ ratios and shares, not the raw values.
 | **Total** | **282** | **165** | **+117 (1.71x)** |
 
 ### Where the +117 us gap goes
+
+Shares of the gap in this capture.
 
 | Cause | Buckets above | Delta | Share |
 |---|---|---:|---:|
@@ -192,13 +197,14 @@ Inside `SQLExecute`:
 Measured:
 
 1. The latency is not lost to the network or to extra round trips. Wire
-   traffic and wakeup counts are the same. mssql-odbc uses about 1.7x
-   msodbcsql's CPU per small call.
+   traffic and wakeup counts are the same. mssql-odbc uses more CPU per
+   small call: 1.7x msodbcsql in the profiled run, and 2.3-3.0x
+   calling-thread CPU in the lab.
 2. Removing the Tokio worker hop (#939) saves about 10-12 us/call in the lab.
    It also moves some I/O-driver work (mio polling) onto the application
    thread.
 
-Inferred from the breakdown:
+Inferred from the breakdown (shares are for this capture):
 
 3. Roughly a third of the gap comes from the async design on Windows, and
    roughly a third to a half comes from general code weight in the ODBC and TDS
@@ -223,6 +229,9 @@ unless noted.
   receive on the application thread, without mio. This measures how much of
   the async-architecture share can be recovered. A sans-IO protocol core is
   the larger version of this idea.
+- **Run the same benchmark locally without tracing.** This separates tracing
+  overhead from machine and driver-version differences, and shows whether the
+  shares above hold outside this capture.
 
 ## How it was measured
 
@@ -238,15 +247,47 @@ unless noted.
 | Profiler | xperf kernel trace: CPU sampling at about 8 kHz with stacks, plus TCP/IP network events |
 | Analysis | Symbolized; grouped by module and function, and by caller/callee (butterfly) views. ETW sampling overhead excluded from totals. |
 
-Absolute local us/call are about 5-6x higher than in the lab, because of
-8 kHz sampling with stack walks, the VM, and extra network filter drivers. The
-conclusions rely only on ratios and shares.
+### Profiling overhead
+
+The harness also reported its own timings for the traced run. The table
+compares them with the Windows lab run. Each local value is the mean of
+3 x 5,000 calls.
+
+| Metric (us/call) | Driver | Lab | Traced local | Local / lab |
+|---|---|---:|---:|---:|
+| Wall time | mssql-odbc | 129.1 | 443.9 | 3.4x |
+| Wall time | msodbcsql | 88.1 | 399.6 | 4.5x |
+| Calling-thread CPU (`cpu_time`) | mssql-odbc | 84.4 | 259.4 | 3.1x |
+| Calling-thread CPU (`cpu_time`) | msodbcsql | 28.1 | 166.7 | 5.9x |
+
+Measured:
+
+- The traced run inflated msodbcsql more than mssql-odbc, so the gap between
+  the drivers shrank. The calling-thread CPU ratio is 3.0x in the lab and
+  1.56x in the traced run. The wall-time ratio is 1.47x in the lab and 1.11x
+  in the traced run.
+- The sampled totals in the component table (282 / 165) measure something
+  different from the calling-thread `cpu_time` (259.4 / 166.7), so the two do
+  not match exactly.
+
+Not established:
+
+- What causes the uneven inflation. Possible causes are 8 kHz sampling with
+  stack walks, per-event network tracing, the VM, extra network filter drivers,
+  and the different msodbcsql version. Per-call costs that are the same for
+  both drivers would shrink the ratio. This is an inference.
+- No untraced local run was recorded. So tracing overhead cannot be separated
+  from machine and version differences, and nothing shows that the shares in
+  this capture match the lab.
 
 ## Caveats
 
 - Windows only. Linux and the original `multi_thread` runtime were not
   profiled.
 - The local reference was msodbcsql 18.7.1; the lab uses 18.6.2.1.
+- The component ratios and shares come from one traced capture, which shrank
+  the gap between the drivers (see [Profiling overhead](#profiling-overhead)).
+  No unprofiled control run supports applying them to the lab.
 - The +15 us kernel wake/wait difference occurs with equal wakeup counts. Part
   of it may be loopback or VM timing, not driver behavior.
 - The lab numbers come from a single pipeline run per OS (5 repetitions plus
