@@ -55,6 +55,16 @@ See `.pipeline/docs/arm-sql-host-design.md` for the full design.
 
 ## Scripts
 
+### PR build work
+
+The glibc container build creates nextest archives only for non-PR distro test
+stages. PRs run instrumented tests from source and do not publish or consume
+these uninstrumented archives. Debug/release builds, fuzz compilation checks,
+and Alpine/musl qualification remain enabled.
+
+Native-only Windows build and macOS test jobs disable `enableJsDeps`; the macOS
+build job retains Node/Yarn setup for its JavaScript build.
+
 ### Coverage artifacts and job retries
 
 Pipeline artifacts are immutable within a build. Coverage producers append
