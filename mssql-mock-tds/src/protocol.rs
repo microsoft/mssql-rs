@@ -2251,6 +2251,18 @@ mod tests {
                 0xff, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
             ]
         );
+        // ENCRYPTION is ENCRYPT_NOT_SUP (0x02) or ENCRYPT_ON (0x01); MARS stays off.
+        for (supported, encryption) in [(false, 0x02), (true, 0x01)] {
+            assert_eq!(
+                build_prelogin_response_with_encryption(supported).as_ref(),
+                [
+                    0x04, 0x01, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06,
+                    0x01, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00, 0x17, 0x00, 0x01, 0xff, 0x10, 0x00,
+                    0x00, 0x00, 0x00, 0x00, encryption, 0x00,
+                ],
+                "encryption supported: {supported}"
+            );
+        }
     }
 
     /// The client's MARS option is read wherever a well-formed directory puts
@@ -2937,6 +2949,65 @@ mod tests {
             let tokens = build_transaction_manager_response(req);
             assert_eq!(tokens[0], TokenType::EnvChange as u8);
             assert_eq!(tokens[3], sub_type);
+        }
+    }
+
+    /// `TM_COMMIT_ERROR_KEY` answers only a COMMIT, with the error SQL Server
+    /// sends when no transaction is active (3902), and
+    /// `TM_BEGIN_COMPLETION_DELAY_KEY` holds back only a BEGIN that is not
+    /// refused, since a refused one begins nothing.
+    #[test]
+    fn transaction_manager_keys_shape_only_the_requests_they_name() {
+        use crate::query_response::QueryResponse;
+        let delay = Duration::from_millis(300);
+        let mut registry = QueryRegistry::new();
+        registry.register(
+            TM_COMMIT_ERROR_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()),
+        );
+        registry.register(
+            TM_BEGIN_COMPLETION_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+        );
+        let refusal = TerminalError::new(3988, 16, "refused");
+        for (case, request_type, refused, names, completion_delay) in [
+            (
+                "COMMIT",
+                TM_COMMIT_XACT,
+                false,
+                ["ERROR 3902", "DONE"],
+                None,
+            ),
+            (
+                "ROLLBACK",
+                TM_ROLLBACK_XACT,
+                false,
+                ["ENVCHANGE 10", "DONE"],
+                None,
+            ),
+            (
+                "BEGIN",
+                TM_BEGIN_XACT,
+                false,
+                ["ENVCHANGE 8", "DONE"],
+                Some(delay),
+            ),
+            (
+                "refused BEGIN",
+                TM_BEGIN_XACT,
+                true,
+                ["ERROR 3988", "DONE"],
+                None,
+            ),
+        ] {
+            let answer = answer_transaction_manager_request(
+                &registry,
+                request_type,
+                None,
+                refused.then_some(&refusal),
+            );
+            assert_eq!(test_oracle::token_names(&answer.tokens), names, "{case}");
+            assert_eq!(answer.completion_delay, completion_delay, "{case}");
         }
     }
 

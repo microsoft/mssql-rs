@@ -1867,6 +1867,42 @@ mod tests {
         body
     }
 
+    /// In strict mode a PRELOGIN is taken off the buffer only once it is
+    /// whole and only when it comes first; what follows it stays for the next
+    /// read.
+    #[test]
+    fn a_prelogin_packet_is_taken_whole_and_first() {
+        let prelogin = packet(PacketType::PreLogin, 0x01, &[0xFF; 22]);
+        let login = packet(PacketType::Login7, 0x01, &[0; 22]);
+        for (case, input, taken, left) in [
+            ("a whole packet", prelogin.clone(), Some(&prelogin), &[][..]),
+            (
+                "part of one",
+                prelogin[..20].to_vec(),
+                None,
+                &prelogin[..20],
+            ),
+            (
+                "less than a header",
+                prelogin[..5].to_vec(),
+                None,
+                &prelogin[..5],
+            ),
+            (
+                "one and the next packet",
+                [&prelogin[..], &login].concat(),
+                Some(&prelogin),
+                &login[..],
+            ),
+            ("another type first", login.clone(), None, &login[..]),
+        ] {
+            let mut buffer = BytesMut::from(&input[..]);
+            let got = take_prelogin_packet(&mut buffer).expect("valid packet headers");
+            assert_eq!(got.as_deref(), taken.map(Vec::as_slice), "{case}");
+            assert_eq!(&buffer[..], left, "{case}");
+        }
+    }
+
     /// The reply's first token type and, for a DONE, its status.
     async fn first_token_of_reply(
         processor: &mut ConnectionProcessor,
