@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mssql_tds::datatypes::sql_string::SqlString;
+use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
 use mssql_tds::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
 use mssql_tds::datatypes::sqltypes::SqlType;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -176,8 +176,14 @@ impl RowProducer {
                     ))
                 })?;
                 // Only this public streaming bridge uses Unicode text transport.
-                SqlType::NVarcharMax(Some(SqlString::from_utf8_string(
-                    snapshot.get().text.clone(),
+                SqlType::NVarcharMax(Some(SqlString::new(
+                    snapshot
+                        .get()
+                        .text
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                    EncodingType::Utf16,
                 )))
             } else {
                 tvp_cell_sql_type(&cell, *hint, &column.column_type).map_err(|error| {
@@ -417,6 +423,26 @@ assert reference() is None
                         .is_err()
                 );
             }
+        });
+    }
+
+    #[test]
+    fn streaming_row_rejects_trailing_cells() {
+        Python::attach(|py| {
+            let source = py
+                .get_type::<PyStreamingTableValuedParameter>()
+                .call1(("dbo.T", [4], [[1, 2]]))
+                .unwrap()
+                .extract()
+                .unwrap();
+            let mut producer = RowProducer {
+                source: Some(source),
+                iterator: None,
+                row_index: 0,
+            };
+            let error = producer.next(py).unwrap_err();
+            assert!(error.is_instance_of::<PyValueError>(py));
+            assert!(error.to_string().contains("more values"));
         });
     }
 
