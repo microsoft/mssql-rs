@@ -11,6 +11,7 @@ use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
     parallel_connect_resolving_with,
 };
+use crate::connection::transport::smp::driver::MAX_INLINE_FRAMES;
 use crate::connection::transport::smp::{SmpSession, SmpSessionState};
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::connection_provider::tds_connection_provider::{
@@ -1343,15 +1344,17 @@ impl SmpTransportIo {
     /// Copies received payload bytes into `dst`, which is not empty, keeping
     /// the part of a `DATA` payload that does not fit for the next read;
     /// `Ready(Ok(0))` once the peer's `FIN` ended the session. Without `wait`
-    /// (a synchronous probe) nothing is registered for `Pending`.
+    /// (a synchronous probe) nothing is registered for `Pending`. `budget` is
+    /// shared across session reads within one outer poll.
     fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
         dst: &mut [u8],
         wait: bool,
+        budget: &mut usize,
     ) -> Poll<TdsResult<usize>> {
         if self.pending_offset == self.pending.len() {
-            match self.session.poll_recv_data(cx, wait) {
+            match self.session.poll_recv_data_with_budget(cx, wait, budget) {
                 Poll::Ready(Ok(Some(payload))) => {
                     self.pending = payload;
                     self.pending_offset = 0;
@@ -2823,12 +2826,18 @@ impl NetworkTransport {
     /// Non-blocking attempt to append one more complete TDS packet to the working buffer.
     ///
     /// Returns `Ok(true)` when a new packet was read and finalized synchronously (via
-    /// `try_get_new_tds_packet`'s no-op-waker poll). Returns `Ok(false)` when there is
+    /// `poll_new_tds_packet_with_budget`'s no-op-waker poll). Returns `Ok(false)` when there is
     /// nothing more to read right now: either the buffer already reached end-of-message, or
     /// another maximum-sized packet cannot fit beside the unconsumed bytes, or the underlying
     /// poll reported `Poll::Pending`. Callers must treat `Ok(false)` as "not ready", not as an
     /// error or true end-of-data.
+    #[cfg(test)]
     fn try_read_tds_packet(&mut self) -> TdsResult<bool> {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.try_read_tds_packet_with_budget(&mut budget)
+    }
+
+    fn try_read_tds_packet_with_budget(&mut self, budget: &mut usize) -> TdsResult<bool> {
         if self.tds_read_buffer.end_of_message {
             return Ok(false);
         }
@@ -2846,7 +2855,12 @@ impl NetworkTransport {
         } else {
             self.tds_read_buffer.reset_to_length(0);
         }
-        let Some(new_packet_size) = self.try_get_new_tds_packet()? else {
+        let Some(new_packet_size) = self.poll_new_tds_packet_with_budget(
+            &mut Context::from_waker(Waker::noop()),
+            false,
+            budget,
+        )?
+        else {
             return Ok(false);
         };
         self.tds_read_buffer
@@ -2859,7 +2873,8 @@ impl NetworkTransport {
     /// Another type ends the wait at once. Packets are appended as they arrive,
     /// so a token split across them is measured whole; a packet that arrives
     /// only in part is parked, so ending the wait, or a cancellation, loses
-    /// nothing and needs no ATTENTION.
+    /// nothing and needs no ATTENTION. A cancellation wins over a packet ready
+    /// at the same time, as in `await_read_or_interrupt`.
     pub(crate) async fn wanted_token_within(
         &mut self,
         wait: Duration,
@@ -2867,37 +2882,16 @@ impl NetworkTransport {
         wanted: fn(u8) -> bool,
     ) -> TdsResult<bool> {
         let deadline = Instant::now() + wait;
-        loop {
-            match measure_buffered_token(self.tds_read_buffer.get_buffered_slice()) {
-                BufferedToken::Whole(kind) => return Ok(wanted(kind)),
-                BufferedToken::Partial(kind) if wanted(kind) => {}
-                BufferedToken::Absent => {}
-                BufferedToken::Partial(_) | BufferedToken::Unsized(_) => return Ok(false),
-            }
-            let has_room = self.tds_read_buffer.get_remaining_byte_count()
-                + self.tds_read_buffer.max_packet_size
-                <= self.tds_read_buffer.working_buffer.len();
-            if self.tds_read_buffer.end_of_message
-                || !has_room
-                || !self.next_packet_by(deadline, cancel_handle).await?
-            {
-                return Ok(false);
-            }
-        }
-    }
-
-    /// Appends the response's next packet to the unread bytes, if it arrives
-    /// by `deadline` and before any cancellation. A cancellation wins over a
-    /// packet ready at the same time, as in `await_read_or_interrupt`.
-    async fn next_packet_by(
-        &mut self,
-        deadline: Instant,
-        cancel_handle: Option<&CancelHandle>,
-    ) -> TdsResult<bool> {
-        if self.tds_read_buffer.get_remaining_byte_count() > 0 {
-            self.tds_read_buffer.shift_data_to_front();
-        } else {
-            self.tds_read_buffer.reset_to_length(0);
+        let check_buffered = |transport: &Self| match measure_buffered_token(
+            transport.tds_read_buffer.get_buffered_slice(),
+        ) {
+            BufferedToken::Whole(kind) => Some(wanted(kind)),
+            BufferedToken::Partial(kind) if wanted(kind) => None,
+            BufferedToken::Absent => None,
+            BufferedToken::Partial(_) | BufferedToken::Unsized(_) => Some(false),
+        };
+        if let Some(done) = check_buffered(self) {
+            return Ok(done);
         }
         let cancelled = async {
             match cancel_handle {
@@ -2906,18 +2900,36 @@ impl NetworkTransport {
             }
         };
         let mut read_wait = SmpReadWait::default();
-        let arrival = poll_fn(|context| match self.poll_new_tds_packet(context, true) {
-            Ok(Some(packet_size)) => {
-                self.tds_read_buffer.remove_header_from_packet(packet_size);
-                Poll::Ready(Ok(true))
-            }
-            Ok(None) => {
-                if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
-                    read_wait.arm(&smp.session);
+        let arrival = poll_fn(|context| {
+            let mut budget = MAX_INLINE_FRAMES;
+            loop {
+                if let Some(done) = check_buffered(self) {
+                    return Poll::Ready(Ok(done));
                 }
-                Poll::Pending
+                let has_room = self.tds_read_buffer.get_remaining_byte_count()
+                    + self.tds_read_buffer.max_packet_size
+                    <= self.tds_read_buffer.working_buffer.len();
+                if self.tds_read_buffer.end_of_message || !has_room {
+                    return Poll::Ready(Ok(false));
+                }
+                if self.tds_read_buffer.get_remaining_byte_count() > 0 {
+                    self.tds_read_buffer.shift_data_to_front();
+                } else {
+                    self.tds_read_buffer.reset_to_length(0);
+                }
+                match self.poll_new_tds_packet_with_budget(context, true, &mut budget) {
+                    Ok(Some(packet_size)) => {
+                        self.tds_read_buffer.remove_header_from_packet(packet_size);
+                    }
+                    Ok(None) => {
+                        if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                            read_wait.arm(&smp.session);
+                        }
+                        return Poll::Pending;
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
             }
-            Err(error) => Poll::Ready(Err(error)),
         });
         tokio::select! {
             biased;
@@ -3022,9 +3034,11 @@ impl NetworkTransport {
                     pending_offset, src_end, base_offset, buffer_len
                 )));
             }
-            self.tds_read_buffer
-                .working_buffer
-                .copy_within(pending_offset..src_end, base_offset);
+            if pending_offset != base_offset {
+                self.tds_read_buffer
+                    .working_buffer
+                    .copy_within(pending_offset..src_end, base_offset);
+            }
             self.tds_read_buffer.pending_bytes = 0;
             self.tds_read_buffer.pending_bytes_offset = 0;
         }
@@ -3136,6 +3150,7 @@ impl NetworkTransport {
     /// must treat `Ok(None)` as "not ready" and ultimately fall back to
     /// `get_new_tds_packet`, which registers a real waker. The `&mut self`
     /// receiver prevents this poll from replacing a parked async reader's waker.
+    #[cfg(test)]
     fn try_get_new_tds_packet(&mut self) -> TdsResult<Option<usize>> {
         self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()), false)
     }
@@ -3148,6 +3163,18 @@ impl NetworkTransport {
         &mut self,
         context: &mut Context<'_>,
         wait: bool,
+    ) -> TdsResult<Option<usize>> {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.poll_new_tds_packet_with_budget(context, wait, &mut budget)
+    }
+
+    /// Like [`Self::poll_new_tds_packet`], drawing all `[MC-SMP]` session reads
+    /// in this outer poll from the caller's shared `budget`.
+    fn poll_new_tds_packet_with_budget(
+        &mut self,
+        context: &mut Context<'_>,
+        wait: bool,
+        budget: &mut usize,
     ) -> TdsResult<Option<usize>> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
@@ -3180,7 +3207,7 @@ impl NetworkTransport {
                         Poll::Ready(Ok(())) => Poll::Ready(read_buffer.filled().len()),
                     }
                 }
-                TransportIo::Smp(smp) => match smp.poll_read(context, dst, wait) {
+                TransportIo::Smp(smp) => match smp.poll_read(context, dst, wait, budget) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(error)) => {
                         if smp.session.is_dead() {
@@ -3217,6 +3244,23 @@ impl NetworkTransport {
     }
 
     async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
+        if matches!(self.stream, Some(TransportIo::Smp(_))) {
+            // One outer `poll_fn` gives each poll of this future a single shared
+            // `MAX_INLINE_FRAMES` budget via `poll_new_tds_packet`, and parks any
+            // partial packet on `Pending` so dropping mid-packet loses nothing.
+            let mut read_wait = SmpReadWait::default();
+            return poll_fn(|cx| match self.poll_new_tds_packet(cx, true) {
+                Ok(Some(packet_size)) => Poll::Ready(Ok(packet_size)),
+                Ok(None) => {
+                    if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
+                        read_wait.arm(&smp.session);
+                    }
+                    Poll::Pending
+                }
+                Err(error) => Poll::Ready(Err(error)),
+            })
+            .await;
+        }
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
 
@@ -3250,27 +3294,7 @@ impl NetworkTransport {
                         return Err(error.into());
                     }
                 },
-                TransportIo::Smp(smp) => {
-                    let mut read_wait = SmpReadWait::default();
-                    let read = poll_fn(|cx| {
-                        let polled = smp.poll_read(cx, &mut *dst, true);
-                        if polled.is_pending() {
-                            read_wait.arm(&smp.session);
-                        }
-                        polled
-                    })
-                    .await;
-                    drop(read_wait);
-                    match read {
-                        Ok(bytes_read) => bytes_read,
-                        Err(error) => {
-                            if smp.session.is_dead() {
-                                self.set_known_dead();
-                            }
-                            return Err(error);
-                        }
-                    }
-                }
+                TransportIo::Smp(_) => unreachable!("SMP reads use poll_new_tds_packet above"),
             };
             if bytes_read == 0 {
                 return Err(self.closed_mid_packet(bytes_available));
@@ -4302,6 +4326,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         out: &mut [u8],
     ) -> TdsResult<Option<usize>> {
+        let mut budget = MAX_INLINE_FRAMES;
         loop {
             if let Some((used, written)) = plp_state
                 .plp_stream
@@ -4310,7 +4335,7 @@ impl NetworkTransport {
                 self.tds_read_buffer.consume_bytes(used)?;
                 return Ok(Some(written));
             }
-            if !self.try_read_tds_packet()? {
+            if !self.try_read_tds_packet_with_budget(&mut budget)? {
                 return Ok(None);
             }
         }
@@ -7111,8 +7136,8 @@ pub(crate) mod tests {
                 assert_eq!(transport.try_get_new_tds_packet().unwrap(), None);
                 assert_eq!(
                     session.recv_queue_len(),
-                    EMPTY + 1 - MAX_INLINE_FRAMES,
-                    "the probe took the head and a budget of empty frames"
+                    EMPTY + 2 - MAX_INLINE_FRAMES,
+                    "the probe took one budget of frames, the head included"
                 );
             }
             // Counted on the read's own waker: the guard's expiry polls the read
@@ -7139,8 +7164,439 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 (polls, wakes.load(Ordering::SeqCst)),
-                if probe_first { (2, 1) } else { (3, 2) },
+                if probe_first { (3, 2) } else { (4, 3) },
                 "probe first: {probe_first}: polls of the waiting read, and the wakes it gave itself"
+            );
+            assert_eq!(
+                &transport.tds_read_buffer.working_buffer[..size],
+                &packet[..]
+            );
+        }
+    }
+
+    /// One outer poll of a packet reader (`poll_new_tds_packet`, `get_new_tds_packet`,
+    /// `wanted_token_within`, or `try_read_buffered_plp`) shares a single
+    /// `MAX_INLINE_FRAMES` budget across session reads, so neither empty SMP `DATA`
+    /// frames interleaved with small fragments nor many 1-byte non-empty fragments
+    /// can bypass the per-poll yield cap.
+    #[tokio::test]
+    async fn fragmented_smp_reads_share_one_budget_per_outer_poll() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::connection::transport::smp::driver::MAX_INLINE_FRAMES;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn count_polls<F: Future>(future: F) -> (F::Output, usize, usize) {
+            struct CountedWaker(Waker, Arc<AtomicUsize>);
+            impl std::task::Wake for CountedWaker {
+                fn wake(self: Arc<Self>) {
+                    self.wake_by_ref();
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    self.0.wake_by_ref();
+                }
+            }
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let mut polls = 0usize;
+            tokio::pin!(future);
+            let output = timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    polls += 1;
+                    let waker = Waker::from(Arc::new(CountedWaker(
+                        cx.waker().clone(),
+                        Arc::clone(&wakes),
+                    )));
+                    future.as_mut().poll(&mut Context::from_waker(&waker))
+                }),
+            )
+            .await
+            .expect("the read finishes");
+            (output, polls, wakes.load(Ordering::SeqCst))
+        }
+
+        // Case 1 & 2: single TDS packet fragmented across SMP DATA frames, with
+        // (a) 7 empty frames before each 1-byte fragment (64 frames total, 56 empty)
+        // and (b) 24 1-byte non-empty fragments with 0 empty frames.
+        for (label, packet, empties_per_byte) in [
+            (
+                "interleaved empty and 1-byte fragments",
+                tabular_packet(&[], true),
+                MAX_INLINE_FRAMES - 1,
+            ),
+            (
+                "non-empty 1-byte fragments",
+                tabular_packet(&[0x5A; 16], true),
+                0usize,
+            ),
+        ] {
+            let total_frames = packet.len() * (empties_per_byte + 1);
+            let expected_polls = total_frames.div_ceil(MAX_INLINE_FRAMES);
+            for path in ["try_probe", "poll_wait", "get_async"] {
+                let (mut transport, mut server) =
+                    create_smp_network_transport_with_window(512, 64).await;
+                let mut seq = 1u32;
+                for &byte in &packet {
+                    for _ in 0..empties_per_byte {
+                        write_smp_frame(&mut server, SmpHeader::data(0, 0, seq, 4).unwrap(), &[])
+                            .await;
+                        seq += 1;
+                    }
+                    write_smp_frame(&mut server, SmpHeader::data(0, 1, seq, 4).unwrap(), &[byte])
+                        .await;
+                    seq += 1;
+                }
+                let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                    panic!("an SMP-backed transport");
+                };
+                let session = Arc::clone(&smp.session);
+                timeout(Duration::from_secs(5), async {
+                    while session.recv_queue_len() < total_frames {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the driver task queues all frames");
+
+                match path {
+                    "try_probe" => {
+                        assert_eq!(
+                            transport.try_get_new_tds_packet().unwrap(),
+                            None,
+                            "{label}: synchronous probe must stop after one budget"
+                        );
+                        assert_eq!(
+                            session.recv_queue_len(),
+                            total_frames - MAX_INLINE_FRAMES,
+                            "{label}: synchronous probe consumed more than one budget"
+                        );
+                    }
+                    "poll_wait" => {
+                        let (size, polls, wakes) = count_polls(poll_fn(|cx| {
+                            match transport.poll_new_tds_packet(cx, true) {
+                                Ok(Some(size)) => Poll::Ready(Ok(size)),
+                                Ok(None) => Poll::Pending,
+                                Err(err) => Poll::Ready(Err(err)),
+                            }
+                        }))
+                        .await;
+                        let size = size.unwrap();
+                        assert_eq!(
+                            (polls, wakes),
+                            (expected_polls, expected_polls - 1),
+                            "{label} ({path}): polls and self-wakes"
+                        );
+                        assert_eq!(
+                            &transport.tds_read_buffer.working_buffer[..size],
+                            &packet[..]
+                        );
+                    }
+                    _ => {
+                        let (size, polls, wakes) =
+                            count_polls(transport.get_new_tds_packet()).await;
+                        let size = size.unwrap();
+                        assert_eq!(
+                            (polls, wakes),
+                            (expected_polls, expected_polls - 1),
+                            "{label} ({path}): polls and self-wakes"
+                        );
+                        assert_eq!(
+                            &transport.tds_read_buffer.working_buffer[..size],
+                            &packet[..]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Case 3: `wanted_token_within` assembling a 13-byte DONEPROC across 4 tiny
+        // TDS packets, each preceded by 7 empty SMP DATA frames (32 frames total).
+        {
+            let (mut transport, mut server) =
+                create_smp_network_transport_with_window(512, 64).await;
+            let done_proc = done_of(TokenType::DoneProc, 0x0000);
+            let chunks = [
+                &done_proc[0..3],
+                &done_proc[3..6],
+                &done_proc[6..9],
+                &done_proc[9..13],
+            ];
+            let mut seq = 1u32;
+            for (i, chunk) in chunks.iter().enumerate() {
+                for _ in 0..(MAX_INLINE_FRAMES - 1) {
+                    write_smp_frame(&mut server, SmpHeader::data(0, 0, seq, 4).unwrap(), &[]).await;
+                    seq += 1;
+                }
+                let pkt = tabular_packet(chunk, i + 1 == chunks.len());
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, pkt.len(), seq, 4).unwrap(),
+                    &pkt,
+                )
+                .await;
+                seq += 1;
+            }
+            let total_frames = chunks.len() * MAX_INLINE_FRAMES;
+            let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                panic!("an SMP-backed transport");
+            };
+            let session = Arc::clone(&smp.session);
+            timeout(Duration::from_secs(5), async {
+                while session.recv_queue_len() < total_frames {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver task queues all frames");
+
+            let (found, polls, wakes) = count_polls(transport.wanted_token_within(
+                Duration::from_secs(5),
+                None,
+                |kind| kind == TokenType::DoneProc as u8,
+            ))
+            .await;
+            assert!(found.unwrap());
+            assert_eq!(
+                (polls, wakes),
+                (chunks.len(), chunks.len() - 1),
+                "wanted_token_within must yield after each budget across multi-packet tokens"
+            );
+        }
+
+        // Case 4: `try_read_buffered_plp` across tiny 9-byte TDS packets (1 byte PLP
+        // payload each) must stop after one budget instead of draining all packets
+        // synchronously.
+        {
+            let (mut transport, mut server) =
+                create_smp_network_transport_with_window(512, 64).await;
+            const VALUE_LEN: usize = 16;
+            let mut plp_payload = Vec::with_capacity(4 + VALUE_LEN + 4);
+            plp_payload.extend_from_slice(&(VALUE_LEN as u32).to_le_bytes());
+            plp_payload.extend_from_slice(&[0xAB; VALUE_LEN]);
+            plp_payload.extend_from_slice(&0u32.to_le_bytes());
+            for (i, &byte) in plp_payload.iter().enumerate() {
+                let pkt = tabular_packet(&[byte], i + 1 == plp_payload.len());
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, pkt.len(), (i + 1) as u32, 4).unwrap(),
+                    &pkt,
+                )
+                .await;
+            }
+            let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                panic!("an SMP-backed transport");
+            };
+            let session = Arc::clone(&smp.session);
+            timeout(Duration::from_secs(5), async {
+                while session.recv_queue_len() < plp_payload.len() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the driver task queues all PLP packets");
+
+            let metadata = ColumnMetadata {
+                user_type: 0,
+                flags: 0,
+                type_info: TypeInfo::partial_len(
+                    TdsDataType::BigVarBinary,
+                    usize::from(u16::MAX),
+                    None,
+                )
+                .unwrap(),
+                data_type: TdsDataType::BigVarBinary,
+                column_name: "payload".to_string(),
+                multi_part_name: None,
+                crypto_metadata: None,
+            };
+            let (stream, _) =
+                PlpColumnStream::try_begin_buffered(&metadata, &(VALUE_LEN as u64).to_le_bytes())
+                    .unwrap()
+                    .unwrap();
+            let mut plp_state = PlpPauseState {
+                row_pause_state: RowPauseState {
+                    next_column_index: 1,
+                    metadata: Arc::new(ColMetadataToken {
+                        column_count: 1,
+                        columns: vec![metadata],
+                        cek_table: Vec::new(),
+                    }),
+                    nbc_null_bitmap: None,
+                    decryptor: None,
+                },
+                plp_stream: stream.unwrap(),
+            };
+            let mut out = vec![0u8; VALUE_LEN];
+            assert_eq!(
+                transport
+                    .try_read_buffered_plp(&mut plp_state, &mut out)
+                    .unwrap(),
+                None,
+                "try_read_buffered_plp must stop after one budget"
+            );
+            assert_eq!(
+                session.recv_queue_len(),
+                plp_payload.len() - MAX_INLINE_FRAMES,
+                "try_read_buffered_plp consumed more than one budget"
+            );
+            assert_eq!(
+                transport
+                    .read_active_plp_bytes(&mut plp_state, None, None, &mut out)
+                    .await
+                    .unwrap(),
+                VALUE_LEN
+            );
+            assert!(out.iter().all(|byte| *byte == 0xAB));
+        }
+
+        // Case 5: streaming (`demand_mode`) inline read over 7 empty + 1-byte
+        // fragments sitting on the stream (64 frames total) must yield instead
+        // of draining all 64 frames in one poll.
+        {
+            let (mut transport, mut server) =
+                create_smp_network_transport_with_window(512, 64).await;
+            let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                panic!("an SMP-backed transport");
+            };
+            let session = Arc::clone(&smp.session);
+            session.set_streaming(true);
+            let packet = tabular_packet(&[], true);
+            let mut seq = 1u32;
+            for &byte in &packet {
+                for _ in 0..(MAX_INLINE_FRAMES - 1) {
+                    write_smp_frame(&mut server, SmpHeader::data(0, 0, seq, 4).unwrap(), &[]).await;
+                    seq += 1;
+                }
+                write_smp_frame(&mut server, SmpHeader::data(0, 1, seq, 4).unwrap(), &[byte]).await;
+                seq += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                session.recv_queue_len(),
+                0,
+                "left on the stream in demand mode"
+            );
+
+            let (size, polls, wakes) = count_polls(transport.get_new_tds_packet()).await;
+            let size = size.unwrap();
+            assert!(
+                polls >= packet.len(),
+                "streaming inline read must yield across budgets, not drain 64 frames in {polls} poll(s)"
+            );
+            assert!(
+                wakes >= polls - 1,
+                "each yield must wake the reader ({polls} polls, {wakes} wakes)"
+            );
+            assert_eq!(
+                &transport.tds_read_buffer.working_buffer[..size],
+                &packet[..]
+            );
+        }
+
+        // Case 6: in streaming (`demand_mode`), an inline-dispatched non-empty
+        // frame must be charged once (by `read_inline`), not a second time by
+        // `take_recv_data`. Delivering 8 one-byte frames one frame per stream
+        // read completes an 8-byte TDS packet in 1 poll with 0 self-wakes.
+        {
+            use crate::connection::transport::smp::{
+                INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpMultiplexer,
+            };
+            struct OneFrameAtATime {
+                inner: DuplexStream,
+                limit: usize,
+            }
+            impl AsyncRead for OneFrameAtATime {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    let cap = buf.remaining().min(self.limit);
+                    let mut limited = ReadBuf::new(buf.initialize_unfilled_to(cap));
+                    match Pin::new(&mut self.inner).poll_read(cx, &mut limited) {
+                        Poll::Ready(Ok(())) => {
+                            let n = limited.filled().len();
+                            buf.advance(n);
+                            Poll::Ready(Ok(()))
+                        }
+                        other => other,
+                    }
+                }
+            }
+            impl AsyncWrite for OneFrameAtATime {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+                fn poll_flush(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+            impl Stream for OneFrameAtATime {
+                fn tls_handshake_starting(&mut self) {}
+                fn tls_handshake_completed(&mut self) {}
+                fn delimits_writes(&self) -> bool {
+                    false
+                }
+            }
+
+            let (client_side, mut server) = duplex(MAX_BUFFER_SIZE);
+            let mux = SmpMultiplexer::start(
+                Box::new(OneFrameAtATime {
+                    inner: client_side,
+                    limit: SMP_HEADER_SIZE + 1,
+                }),
+                64,
+            );
+            let session = mux.open_session().unwrap();
+            let mut syn = [0u8; SMP_HEADER_SIZE];
+            server.read_exact(&mut syn).await.unwrap();
+            assert_eq!(SmpHeader::decode(&syn).unwrap(), SmpHeader::syn(0, 64));
+            let template = SmpTransportTemplate {
+                encryption: None,
+                packet_size: 512,
+                encryption_setting: EncryptionSetting::PreferOff,
+                use_tds74_tls_wrapping: false,
+                column_encryption_supported: false,
+                data_classification_version: None,
+            };
+            let mut transport = NetworkTransport::from_smp_session(session, &template);
+            let Some(TransportIo::Smp(smp)) = transport.stream.as_ref() else {
+                panic!("an SMP-backed transport");
+            };
+            let session = Arc::clone(&smp.session);
+            session.set_streaming(true);
+            let packet = tabular_packet(&[], true);
+            assert_eq!(packet.len(), MAX_INLINE_FRAMES);
+            for (i, &byte) in packet.iter().enumerate() {
+                write_smp_frame(
+                    &mut server,
+                    SmpHeader::data(0, 1, (i + 1) as u32, INITIAL_SMP_WINDOW).unwrap(),
+                    &[byte],
+                )
+                .await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(session.recv_queue_len(), 0);
+
+            let (size, polls, wakes) = count_polls(transport.get_new_tds_packet()).await;
+            let size = size.unwrap();
+            assert_eq!(
+                (polls, wakes),
+                (1, 0),
+                "8 inline-dispatched frames must fit in one MAX_INLINE_FRAMES budget without double-charging"
             );
             assert_eq!(
                 &transport.tds_read_buffer.working_buffer[..size],

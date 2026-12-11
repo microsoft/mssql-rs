@@ -1141,12 +1141,14 @@ impl SmpSession {
         Ok(Enqueued::Committed(done_rx))
     }
 
-    /// Polls for the next non-empty received `DATA` payload (`MC-SMP 3.1.4.2`).
+    /// Polls for the next non-empty received `DATA` payload (`MC-SMP 3.1.4.2`),
+    /// sharing `budget` across session reads within one outer poll.
     ///
     /// Skips 0-byte `DATA` packets (`LENGTH == 16`, `MC-SMP 2.2.5`) without
-    /// reporting EOF, at most [`MAX_INLINE_FRAMES`] per call, together with the
-    /// frames it reads inline; past that it returns `Pending`, having woken the
-    /// waker in `cx` with `wait`, so a peer sending them cannot hold the caller's
+    /// reporting EOF. Skipped empty payloads, already-queued non-empty payloads
+    /// and frames read inline all draw from `budget`; once it reaches zero, a
+    /// further read returns `Pending`, having woken the waker in `cx` with `wait`,
+    /// so a peer sending empty or fragmented frames cannot hold the caller's
     /// thread. Returns `Ready(Ok(None))` only after peer `FIN` is received
     /// and all queued `DATA` packets have been drained, and `Ready(Err(_))` once the
     /// physical transport is dead and nothing remains queued. With `wait`, on
@@ -1159,16 +1161,21 @@ impl SmpSession {
     /// While a response streams on the connection ([`SmpShared::demand_mode`]), a
     /// reader whose queue is empty reads the stream itself (see [`read_inline`]),
     /// as the application thread does on a connection without MARS.
-    pub(crate) fn poll_recv_data(
+    pub(crate) fn poll_recv_data_with_budget(
         &self,
         cx: &mut Context<'_>,
         wait: bool,
+        budget: &mut usize,
     ) -> Poll<TdsResult<Option<Bytes>>> {
-        // One budget for the call: empty payloads skipped and frames read inline
-        // both count.
-        let mut budget = MAX_INLINE_FRAMES;
+        if *budget == 0 {
+            if wait {
+                cx.waker().wake_by_ref();
+            }
+            return Poll::Pending;
+        }
+        let mut charge_data = true;
         loop {
-            match self.take_recv_data(&mut budget) {
+            match self.take_recv_data(budget, charge_data) {
                 Taken::Ready(ready) => return Poll::Ready(ready),
                 Taken::Budget => {
                     if wait {
@@ -1176,7 +1183,9 @@ impl SmpSession {
                     }
                     return Poll::Pending;
                 }
-                Taken::Nothing => {}
+                Taken::Nothing => {
+                    charge_data = true;
+                }
             }
             if wait {
                 // Register, then count the wait, before reading: a frame queued from
@@ -1191,8 +1200,11 @@ impl SmpSession {
                 // The driver task reads everything while no response streams.
                 return Poll::Pending;
             }
-            match self.mux.read_inline(Some(self.entry.sid), &mut budget) {
-                InlineRead::OwnData => {}
+            match self.mux.read_inline(Some(self.entry.sid), budget) {
+                InlineRead::OwnData => {
+                    // `read_inline` already charged `budget` for the dispatched frame(s).
+                    charge_data = false;
+                }
                 // The driver task is registered for the stream's next data.
                 InlineRead::WouldBlock => return Poll::Pending,
                 InlineRead::Budget => {
@@ -1211,6 +1223,18 @@ impl SmpSession {
                 }
             }
         }
+    }
+
+    /// Convenience wrapper over [`Self::poll_recv_data_with_budget`] with a fresh
+    /// [`MAX_INLINE_FRAMES`] budget for single-frame test polls.
+    #[cfg(test)]
+    pub(crate) fn poll_recv_data(
+        &self,
+        cx: &mut Context<'_>,
+        wait: bool,
+    ) -> Poll<TdsResult<Option<Bytes>>> {
+        let mut budget = MAX_INLINE_FRAMES;
+        self.poll_recv_data_with_budget(cx, wait, &mut budget)
     }
 
     /// Counts this session's reader as waiting unless something already reached
@@ -1253,8 +1277,10 @@ impl SmpSession {
 
     /// One non-blocking receive attempt, without registering a waker. Anything it
     /// returns ends the reader's wait. Each empty `DATA` payload it skips costs a
-    /// unit of `budget`; with none left, it leaves them queued.
-    fn take_recv_data(&self, budget: &mut usize) -> Taken {
+    /// unit of `budget` (leaving remaining empty frames queued at zero); a
+    /// non-empty payload costs one when `charge_data` is true (already-queued
+    /// frames not yet charged by `read_inline`).
+    fn take_recv_data(&self, budget: &mut usize, charge_data: bool) -> Taken {
         loop {
             let (payload, should_ack) = {
                 let mut core = self
@@ -1295,6 +1321,9 @@ impl SmpSession {
                 });
             }
             if !payload.is_empty() {
+                if charge_data {
+                    *budget = budget.saturating_sub(1);
+                }
                 return Taken::Ready(Ok(Some(payload)));
             }
         }
@@ -1338,7 +1367,7 @@ impl SmpSession {
     #[cfg(test)]
     pub(crate) fn try_recv_data(&self) -> TdsResult<Option<Bytes>> {
         let mut budget = MAX_INLINE_FRAMES;
-        match self.take_recv_data(&mut budget) {
+        match self.take_recv_data(&mut budget, true) {
             Taken::Ready(result) => result,
             Taken::Nothing | Taken::Budget => Ok(None),
         }
