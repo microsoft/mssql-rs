@@ -854,13 +854,20 @@ impl Client {
 /// Dropping an operation of this request while its I/O is pending leaves the
 /// request's session mid-response, so later operations on the same `Request`
 /// fail without I/O; drop it and create a new one. Dropping the `Request` hands
-/// its session to the driver's cleanup. When the cleanup settles the session,
-/// the [`Client`] and sibling requests stay usable. When it cannot (an
+/// its unfinished session to the driver's cleanup. When the cleanup settles the
+/// session, the [`Client`] and sibling requests stay usable. If the unfinished
+/// request ran inside or changed the shared transaction, carried a dispatched
+/// unacknowledged reset, or is already unsettleable (for example an `ATTENTION`
+/// already outstanding), it retires the physical connection immediately even if
+/// transport cleanup could otherwise succeed. Failed or timed-out cleanup (an
 /// `ATTENTION` the server does not acknowledge within its bound, or a failed
-/// read or write), it retires the physical connection instead: the [`Client`]
-/// and every sibling request then report it dead through
+/// read or write) also retires the physical connection: the [`Client`] and
+/// every sibling request then report it dead through
 /// [`is_connection_dead`](Self::is_connection_dead) and must be discarded. As
-/// on [`Client`], streams may be dropped between yielded rows.
+/// on [`Client`], streams may be dropped between yielded rows and drained by
+/// [`close`](Self::close) or the next operation on the same `Request`, but
+/// dropping the `Request` itself with unread rows inside a transaction retires
+/// the connection immediately.
 ///
 /// # Recovery
 ///
@@ -878,8 +885,8 @@ pub struct Request<'a> {
     _client: PhantomData<&'a Client>,
 }
 
-/// Health of one [`Request`]: an interrupted operation poisons the request,
-/// not the shared connection.
+/// Health of one [`Request`]: an interrupted operation poisons the request;
+/// settling its session on drop decides whether the shared connection survives.
 struct RequestState {
     inner: TdsRequest,
     interrupted: bool,

@@ -34,8 +34,11 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
 - Preserve cancellation semantics: dropping an in-flight `Client` I/O future marks the connection dead so
   `is_connection_dead()` reports true and deadpool `TdsManager` discards it rather than recycling
   a desynchronized session. On a MARS connection, dropping an in-flight `Request` operation poisons
-  only that request; the connection is retired only when the dropped request's session cannot be
-  settled ([mssql-rs/README.md](../../mssql-rs/README.md)).
+  that request, and dropping the `Request` settles its session when safe so the client and sibling
+  requests stay usable. An unfinished request that ran inside or changed the shared transaction,
+  carried a dispatched unacknowledged reset, or is already unsettleable retires the physical
+  connection immediately even if transport cleanup could otherwise succeed, as does failed or
+  timed-out settlement ([mssql-rs/README.md](../../mssql-rs/README.md)).
 - Keep `TdsManager` default recycling on native `RESETCONNECTION` (`reset_session()`), with
   `RecyclingMethod::Ping` remaining zero-I/O cached health check.
 - Redact secrets (passwords, access tokens) in `Debug` output for `Config` and `AuthMethod`.
