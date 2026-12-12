@@ -396,6 +396,11 @@ impl AsyncConnectionState {
         std::mem::take(&mut self.lock().tasks)
     }
 
+    #[cfg(test)]
+    pub(crate) fn abort_tasks(&self) {
+        self.lock().tasks.abort_all();
+    }
+
     pub(crate) fn allocate_cursor_id(&self) -> CursorId {
         self.next_cursor_id.fetch_add(1, Ordering::Relaxed)
     }

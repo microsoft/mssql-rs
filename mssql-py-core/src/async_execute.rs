@@ -2140,6 +2140,148 @@ asyncio.run(run())",
     }
 
     #[test]
+    fn interrupted_mars_streamed_tvp_discards_connection() {
+        use std::sync::atomic::AtomicBool;
+
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use pyo3::prelude::*;
+        use pyo3::types::{PyCFunction, PyDict};
+
+        use crate::async_cursor::PyAsyncCursor;
+        use crate::async_errors::{InterfaceError, OperationalError};
+        use crate::async_handle::{CLOSE_TIMEOUT, CloseMode};
+
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        for prepared in [false, true] {
+            let (connection, store, shutdown) = runtime.block_on(async {
+                let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let address = server.local_addr();
+                let store = server.connection_store();
+                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(server.run_with_shutdown(shutdown_rx));
+                let mut context = ClientContext::default();
+                context.user_name = "mock-user".into();
+                context.password = "mock-password".into();
+                context.encryption_options.mode = EncryptionSetting::PreferOff;
+                context.mars_enabled = true;
+                let client = TdsConnectionProvider {}
+                    .create_client(
+                        context,
+                        &format!("tcp:{},{}", address.ip(), address.port()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                (Arc::new(LogicalConnection::new(client)), store, shutdown)
+            });
+            let state = Arc::clone(&connection.state);
+            Python::attach(|py| {
+                let globals = PyDict::new(py);
+                for (name, id) in [("cursor", 1), ("sibling", 2)] {
+                    let cursor = PyAsyncCursor::new(
+                        Arc::clone(&connection),
+                        None,
+                        Arc::new(AtomicBool::new(true)),
+                        Arc::clone(&state),
+                        id,
+                        0,
+                    );
+                    globals
+                        .set_item(name, Py::new(py, cursor).unwrap())
+                        .unwrap();
+                }
+                let task_state = Arc::clone(&state);
+                globals
+                    .set_item(
+                        "abort",
+                        PyCFunction::new_closure(py, None, None, move |_, _| {
+                            task_state.abort_tasks();
+                            Ok::<_, PyErr>(())
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+                globals.set_item("prepared", prepared).unwrap();
+                globals
+                    .set_item(
+                        "TVP",
+                        py.get_type::<crate::async_tvp::PyStreamingTableValuedParameter>(),
+                    )
+                    .unwrap();
+                globals
+                    .set_item("Snapshot", py.get_type::<crate::json::JsonSnapshot>())
+                    .unwrap();
+                globals
+                    .set_item("InterfaceError", py.get_type::<InterfaceError>())
+                    .unwrap();
+                globals
+                    .set_item("OperationalError", py.get_type::<OperationalError>())
+                    .unwrap();
+                py.run(
+                    c"
+import asyncio
+async def run():
+    loop = asyncio.get_running_loop()
+    original = loop.call_soon_threadsafe
+    parked = asyncio.Event()
+    held = []
+    pulled = []
+    def intercept(callback, *args, **kwargs):
+        if type(callback).__name__ == 'RowRequest' and pulled:
+            held.append(callback)
+            return original(parked.set)
+        return original(callback, *args, **kwargs)
+    def rows():
+        pulled.append(1)
+        yield (Snapshot('[\"' + 'x' * 12000 + '\"]'),)
+        pulled.append(2)
+        yield (None,)
+    loop.call_soon_threadsafe = intercept
+    try:
+        pending = cursor.execute('SELECT ?', TVP('dbo.T', [244], rows()), use_prepare=prepared)
+        await asyncio.wait_for(parked.wait(), 10)
+        assert pulled == [1] and len(held) == 1
+        abort()
+        try:
+            await asyncio.wait_for(pending, 10)
+        except OperationalError:
+            pass
+        else:
+            raise AssertionError('aborted worker succeeded')
+        try:
+            await sibling.execute('SELECT 1', use_prepare=False)
+        except InterfaceError:
+            pass
+        else:
+            raise AssertionError('interrupted connection was reused')
+    finally:
+        loop.call_soon_threadsafe = original
+asyncio.run(run())
+",
+                    Some(&globals),
+                    None,
+                )
+                .unwrap();
+                globals.clear();
+            });
+            assert!(state.is_broken());
+            runtime
+                .block_on(LogicalConnection::wait_closed(connection.start_close(
+                    CloseMode::Rollback,
+                    CLOSE_TIMEOUT,
+                    None,
+                )))
+                .unwrap();
+            drop(connection);
+            runtime.block_on(crate::async_handle::assert_no_protocol_violations(&store));
+            shutdown.send(()).unwrap();
+        }
+    }
+
+    #[test]
     fn producer_failure_preserves_pool_reuse_only_after_successful_withdrawal() {
         use std::sync::atomic::AtomicBool;
 
