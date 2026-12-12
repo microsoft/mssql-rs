@@ -11,4 +11,7 @@ applyTo: "mssql-odbc-bench/perf-lab/*.ps1"
   values, an extra custom value, and a sibling entry; assert exact values and key
   existence after restore. The absent case should start without the `ODBC Drivers` key
   while retaining a sibling driver key; assert that new empty keys are removed and the
-  sibling remains unchanged.
+  sibling remains unchanged. Also cover keys that pre-exist with no values: a fixture that
+  populates every pre-existing key cannot detect a lost existence snapshot, because restored
+  values keep the key non-empty. Assert those keys remain present and empty, and mutate each
+  existence flag to `$false` to confirm the test fails.

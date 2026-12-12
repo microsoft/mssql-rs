@@ -205,6 +205,29 @@ try {{
         throw 'Restore changed a sibling ODBC Drivers entry'
     }}
 
+    $script:OdbcInstRoot = '{root}\\empty\\ODBCINST.INI'
+    $script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
+    $emptyName = 'empty alias'
+    $emptyKey = "$script:OdbcInstRoot\\$emptyName"
+    New-Item -Path $emptyKey -Force | Out-Null
+    New-Item -Path $script:DriversRegKey | Out-Null
+    $state = Save-DriverRegistration -Name $emptyName
+    Set-DriverRegistration -Name $emptyName -DriverPath 'empty-driver' | Out-Null
+    Restore-DriverRegistration -State $state
+
+    if (-not (Test-Path -LiteralPath $emptyKey)) {{
+        throw 'Restore removed a pre-existing empty driver key'
+    }}
+    if (-not (Test-Path -LiteralPath $script:DriversRegKey)) {{
+        throw 'Restore removed a pre-existing empty ODBC Drivers key'
+    }}
+    if ((Get-Item -LiteralPath $emptyKey).ValueCount -ne 0) {{
+        throw 'Restore left values in a previously empty driver key'
+    }}
+    if ((Get-Item -LiteralPath $script:DriversRegKey).ValueCount -ne 0) {{
+        throw 'Restore left values in a previously empty ODBC Drivers key'
+    }}
+
     $script:OdbcInstRoot = '{root}\\absent\\ODBCINST.INI'
     $script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
     New-Item -Path $script:OdbcInstRoot -Force | Out-Null
