@@ -338,6 +338,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
   the invariant still needs explanation at its new location; retain or move non-obvious rationale,
   but omit comments that only restate a clear function or variable name.
+- **A fail-closed guard misses every exit taken before its trigger is set.** When a guard step
+  or check fires on a flag or output that an earlier step sets, list every way that earlier
+  step can end successfully before setting it, such as a no-input early exit. Require a test
+  that executes the step for each such exit, including a no-input case, rather than asserting
+  source order.
 - **A protection added in a wrapper covers only callers that use it.** When a fix moves a
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call

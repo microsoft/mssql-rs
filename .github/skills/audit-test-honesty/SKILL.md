@@ -89,6 +89,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       test that counts polls or wakes through the guard can pass while the future never yielded;
     - a gate or check whose failure path no test executes, so a green run says nothing about
       whether it can fail;
+    - a fail-closed guard keyed on a flag that a script sets partway through, checked only by
+      asserting the source order of the flag and the guard, so an earlier successful exit that
+      skips setting the flag also skips the guard;
     - the environment overrides the configuration the test requests: a server that forces
       encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
       encryption modes can run one transport twice;
