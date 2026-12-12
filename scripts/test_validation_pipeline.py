@@ -253,6 +253,44 @@ def test_coverage_merge_fails_when_inputs_exist_but_merge_did_not_finish():
     assert "exit 1" in guard["bash"]
 
 
+def merge_coverage_script():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    return next(step for step in steps if step.get("displayName") == "Merge Cobertura reports")["bash"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("present", [(), ("cov-rust-linux/cobertura.xml",)])
+def test_coverage_merge_runs_with_any_input_and_fails_with_none(tmp_path, present):
+    for directory in (
+        "cov-rust-windows", "cov-rust-linux", "cov-rust-macos", "cov-odbc-e2e-linux",
+        "cov-odbc-e2e-windows", "cov-python", "cov-pycore-rust",
+    ):
+        (tmp_path / "ws" / directory).mkdir(parents=True)
+    for report in present:
+        (tmp_path / "ws" / report).write_text("<coverage/>", encoding="utf-8")
+    script = merge_coverage_script()
+    script = script.replace("$(Pipeline.Workspace)", "ws").replace("$(Build.SourcesDirectory)", "src")
+    (tmp_path / "run.sh").write_text(
+        "python3() { printf '%s\\n' \"$@\" > merge-args; }\n" + script,
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    if present:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "variable=coverageMerged]true" in result.stdout
+        args = (tmp_path / "merge-args").read_text(encoding="utf-8").splitlines()
+        assert args[-1] == "ws/cov-rust-linux/cobertura.xml"
+    else:
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "task.logissue type=error]No coverage inputs" in result.stdout
+        assert "variable=coverageInputs" not in result.stdout
+        assert not (tmp_path / "merge-args").exists()
+
+
 @pytest.mark.skipif(_BASH is None, reason="needs Bash")
 @pytest.mark.parametrize("fetch_exit", [0, 1])
 def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):

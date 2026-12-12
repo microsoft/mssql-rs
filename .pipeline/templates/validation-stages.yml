@@ -1471,9 +1471,11 @@ stages:
           [ -f "$py" ] && inputs+=("$py::mssql-py-core")
           pyrust="$(Pipeline.Workspace)/cov-pycore-rust/pycore-rust-cobertura.xml"
           [ -f "$pyrust" ] && inputs+=("$pyrust::mssql-py-core")
+          # Coverage runs only after a successful PR Build, which always produces the
+          # Windows Rust report, so no inputs at all means broken artifact plumbing.
           if [ ${#inputs[@]} -eq 0 ]; then
-            echo "##vso[task.logissue type=warning]No coverage inputs found to merge"
-            exit 0
+            echo "##vso[task.logissue type=error]No coverage inputs found to merge"
+            exit 1
           fi
           echo "##vso[task.setvariable variable=coverageInputs]true"
           python3 .pipeline/scripts/merge-cobertura.py \
