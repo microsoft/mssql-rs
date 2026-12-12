@@ -1,11 +1,19 @@
 # Fixed-baseline ODBC performance pipeline (dedicated perf lab)
 #
 # Builds the C++ benchmark harness once, builds candidate and pinned-baseline
-# mssql-odbc libraries, installs pinned Microsoft ODBC 18, and runs the same
-# harness through unixODBC against all three drivers on one dedicated host.
+# mssql-odbc libraries, and runs both historical and same-candidate MARS
+# comparisons. An already-provisioned pinned Microsoft ODBC 18 is informational.
 
 trigger: none
 pr: none
+
+schedules:
+  - cron: '0 8 * * 3'
+    displayName: Weekly ODBC baseline and same-candidate MARS (Linux)
+    branches:
+      include:
+        - main
+    always: true
 
 resources:
   repositories:
@@ -22,7 +30,7 @@ extends:
     testScript: mssql-odbc-bench/perf-lab/run-benchmarks.sh
     testScriptArgs: none
     testResultsSubDir: results
-    testTimeoutMinutes: 180
+    testTimeoutMinutes: 360
     steps:
       - bash: |
           set -euo pipefail
@@ -32,11 +40,12 @@ extends:
 
           path = Path("$(Build.ArtifactStagingDirectory)/results/comparison.json")
           data = json.loads(path.read_text(encoding="utf-8"))
-          regressions = [
-              benchmark["name"]
-              for benchmark in data["benchmarks"]
-              if benchmark["regression"]
-          ]
+          historical, mars = data["benchmarks"], data["mars"]["benchmarks"]
+          if not historical or not mars:
+              raise SystemExit("empty historical or MARS benchmark results")
+          if any(not row["name"] or not isinstance(row["regression"], bool) for row in historical + mars):
+              raise SystemExit("invalid benchmark verdict")
+          regressions = [benchmark["name"] for benchmark in historical + mars if benchmark["regression"]]
           if regressions:
               raise SystemExit(f"confirmed ODBC regressions: {regressions}")
           PY

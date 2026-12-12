@@ -35,9 +35,11 @@ SELECT TOP 100000
 FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 ";
 
-async fn client_with_rows() -> Client {
-    let cfg = test_config();
+async fn client_with_rows(mars: bool) -> Client {
+    let mut cfg = test_config();
+    cfg.mars(mars);
     let mut client = Client::connect(&cfg).await.expect("connect failed");
+    assert_eq!(client.is_mars_enabled(), mars, "negotiated MARS mode");
     client
         .simple_query(CREATE_SQL)
         .await
@@ -49,9 +51,9 @@ async fn client_with_rows() -> Client {
     client
 }
 
-fn bench_streaming_rows(c: &mut Criterion) {
+fn bench_streaming_rows(c: &mut Criterion, mars: bool) {
     let rt = Runtime::new().expect("benchmark runtime should start");
-    let mut client = rt.block_on(client_with_rows());
+    let mut client = rt.block_on(client_with_rows(mars));
 
     c.bench_function("stream_100k_rows", |b| {
         b.iter_custom(|iters| {
@@ -76,9 +78,9 @@ fn bench_streaming_rows(c: &mut Criterion) {
     });
 }
 
-fn bench_buffered_rows(c: &mut Criterion) {
+fn bench_buffered_rows(c: &mut Criterion, mars: bool) {
     let rt = Runtime::new().expect("benchmark runtime should start");
-    let mut client = rt.block_on(client_with_rows());
+    let mut client = rt.block_on(client_with_rows(mars));
 
     c.bench_function("buffered_100k_rows", |b| {
         b.iter_custom(|iters| {
@@ -100,9 +102,9 @@ fn bench_buffered_rows(c: &mut Criterion) {
     });
 }
 
-fn bench_into_row_stream(c: &mut Criterion) {
+fn bench_into_row_stream(c: &mut Criterion, mars: bool) {
     let rt = Runtime::new().expect("benchmark runtime should start");
-    let mut client = rt.block_on(client_with_rows());
+    let mut client = rt.block_on(client_with_rows(mars));
 
     c.bench_function("into_row_stream_100k_rows", |b| {
         b.iter_custom(|iters| {
@@ -129,10 +131,54 @@ fn bench_into_row_stream(c: &mut Criterion) {
     });
 }
 
-criterion_group!(
-    benches,
-    bench_streaming_rows,
-    bench_buffered_rows,
-    bench_into_row_stream
-);
+fn bench_overlap(c: &mut Criterion) {
+    let rt = Runtime::new().expect("benchmark runtime should start");
+    let client = rt.block_on(client_with_rows(true));
+    c.bench_function("mars_overlap_two_50k_rows", |b| {
+        b.iter_custom(|iters| {
+            rt.block_on(async {
+                let mut total = std::time::Duration::ZERO;
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    let mut a = client.request().expect("first MARS request");
+                    let mut b = client.request().expect("second MARS request");
+                    let mut left =
+                        a.simple_query_streamed("SELECT id FROM #bench_rows WHERE id <= 50000");
+                    let mut right =
+                        b.simple_query_streamed("SELECT id FROM #bench_rows WHERE id > 50000");
+                    let mut sums = [0i64; 2];
+                    for _ in 0..50_000 {
+                        let l = left.next().await.expect("left row").expect("left fetch");
+                        let r = right.next().await.expect("right row").expect("right fetch");
+                        sums[0] += i64::from(l.get::<i32, _>("id").expect("left id"));
+                        sums[1] += i64::from(r.get::<i32, _>("id").expect("right id"));
+                    }
+                    assert!(left.next().await.is_none());
+                    assert!(right.next().await.is_none());
+                    total += start.elapsed();
+                    assert_eq!(sums, [1_250_025_000, 3_750_025_000]);
+                }
+                total
+            })
+        });
+    });
+}
+
+fn bench_rows(c: &mut Criterion) {
+    let mode = std::env::var_os("BENCH_MARS").unwrap_or_else(|| "off".into());
+    if mode == "overlap" {
+        bench_overlap(c);
+    } else {
+        assert!(
+            mode == "off" || mode == "on",
+            "BENCH_MARS must be off, on or overlap"
+        );
+        let mars = mode == "on";
+        bench_streaming_rows(c, mars);
+        bench_buffered_rows(c, mars);
+        bench_into_row_stream(c, mars);
+    }
+}
+
+criterion_group!(benches, bench_rows);
 criterion_main!(benches);

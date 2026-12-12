@@ -18,7 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `Config::mars(bool)` and request streams that borrow `&Client`.
   `mssql-js`: `marsEnabled` and `SqlJsConnection.createRequest()`.
   `mssql-py-core`: `mars_enabled` in the pool key, multi-cursor use, and pooled
-  async MARS connections. Transaction requests wait for finished requests
+  async MARS connections. `mssql-mock-tds` gains an SMP engine
+  with MARS fault injection. Transaction requests wait for finished requests
   whose response's last packet is still owed (SQL Server error 3981
   otherwise), and implicit begins use `begin_transaction_if_none`, checked
   under the transaction lock, so concurrent sessions begin one transaction;

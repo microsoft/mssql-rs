@@ -90,6 +90,7 @@ fn bulk_insert(c: &mut Criterion) {
     });
 
     let rows_count = bulk_rows();
+    assert!(rows_count > 0, "BENCH_BULK_ROWS must be positive");
     let rows: Vec<BenchRow> = (0..rows_count)
         .map(|i| BenchRow {
             id: i as i64,
@@ -119,11 +120,12 @@ fn bulk_insert(c: &mut Criterion) {
                         rt.block_on(async {
                             let mut conn = client.borrow_mut();
                             let bulk_copy = BulkCopy::new(&mut conn, "#bulk_target");
-                            bulk_copy
+                            let result = bulk_copy
                                 .batch_size(batch_size)
                                 .write_to_server_zerocopy(&rows)
                                 .await
                                 .expect("bulk copy failed");
+                            assert_eq!(result.rows_affected, rows_count);
                         });
                     },
                     BatchSize::PerIteration,

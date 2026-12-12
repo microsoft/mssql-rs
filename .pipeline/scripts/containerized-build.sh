@@ -56,5 +56,9 @@ if [ "$IS_PR_BUILD" = "true" ]; then
   echo '==> Checking fuzz targets compile...'
   RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-tds/fuzz/Cargo.toml
   RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-odbc/fuzz/Cargo.toml
-  echo '==> Fuzz build check passed.'
+  echo '==> Running the MARS conformance tests (retained seeds and generated cases)...'
+  RUSTFLAGS="--cfg fuzzing" cargo nextest run --offline --manifest-path mssql-tds/fuzz/Cargo.toml \
+    --bin fuzz_mars_sessions --no-tests=fail
+  RUSTFLAGS="--cfg fuzzing" cargo nextest run --offline --manifest-path mssql-odbc/fuzz/Cargo.toml \
+    --bin fuzz_mars_keyword --bin fuzz_mars_statements --no-tests=fail
 fi

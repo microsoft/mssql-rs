@@ -4,6 +4,8 @@ Design specification for implementing SQL Server Multiple Active Result Sets (MA
 
 Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-SMP]`, `[MS-TDS]`) and [`docs/protocols/spec-ambiguities.md`](./protocols/spec-ambiguities.md).
 
+When applications should turn MARS on, and what it costs them: [`docs/mars-customer-guide.md`](./mars-customer-guide.md).
+
 ---
 
 ## 1. Goals, Scope & Non-Goals
@@ -91,7 +93,7 @@ All multi-byte integers are **little-endian** (`MC-SMP 2`):
 - **Receive window `W` (`MC-SMP 3.1.3.1`):** when LOGINACK reports SQL Server 2017 (major 14) or later, every session starts with `W = clamp(512 KiB / packet_size, 4, 64)` packets advertised in its `SYN` (64 at the default packet size of 8000); other servers get the spec default `4` and never grow (`mars_recv_window`). With only 4 packets of credit the server stalls on every `ACK` round trip, capping MARS reads far below plain TDS. Server evidence is in [spec-ambiguities.md](protocols/spec-ambiguities.md).
 - **Window growth:** each client `ACK` costs SQL Server sending time, so a session whose reader keeps up grows its window and `ACK`s less often. Retrieved packets of the current response are counted in blocks of `W`; a block retrieved at 32 MiB/s or faster grows `W` ×4, up to `clamp(8 MiB / packet_size, base, 1024)` packets, by raising `high_water_for_recv` by the growth (so it stays packets retrieved plus `W`) and advertising it at once. A request or attention (outbound `DATA`) restarts the block, so server think time never counts; a slow or paused reader never completes a fast block and stays at its base window. Growth beyond the base window is borrowed from a per-connection pool of `max - base` packets and returned once the session is past `FIN` with nothing left queued (or dropped); credit itself is never revoked, since `WNDW` must not regress. A grown session keeps its growth while it idles in the session cache (§4): it has no request, so SQL Server sends nothing on it, and the next large read that reuses it starts at the grown window instead of opening a new session and ramping up from the base window again.
 - **Receive memory and performance:** credit bounds what SQL Server, which sends one packet of at most `packet_size` per frame, can send ahead of a reader. A request read slowly or not at all buffers at most its session's window: the base window (512 KiB), or the grown window (8 MiB) on a session that grew, including a grown session reused from the cache, so a slow reader after a fast one can buffer the whole grown window. The sessions of a connection hold at most one grown window between them, so a connection buffers at most `N × 512 KiB` for `N` active requests plus the pool (7.5 MiB at the default packet size). On SQL Server 2025 a 32 MiB MARS read runs at 789 / 406 MiB/s (TLS off / on), against 513 / 291 MiB/s without growth and 847 / 538 MiB/s over plain TDS, with about half the server CPU per MiB. Reusing the grown session spares each later large read a new session (`FIN` and `SYN`) and the ramp from the base window: with TLS, client and server on one VM, a 1 MiB read through the primary client takes 6.0 ms instead of 10.6 ms (7.6 ms without MARS), and SQL Server spends 6.1 ms of CPU on it instead of 11.5 ms.
-- **Measured cost:** benchmarks ran one request at a time with MARS off on the client and with it on through a MARS request, and concurrent requests, counting heap allocations per iteration. In one paired run against SQL Server 2025 (`17.0.5065`) at the default packet size (TLS off / on; 20 samples of 10 s; client and server on one host; before demand-driven reads and inline writes, below), a `SELECT 1` takes 5% longer / 4% less time, and a 4 MiB read runs at 535 / 354 MiB/s against 539 / 403 MiB/s over plain TDS. A 1 MiB batch takes 2.5× / 2.8× as long, because SQL Server grants each session four packets of send credit and returns two per `ACK` (`MC-SMP 3.1.3.1` in [spec-ambiguities.md](protocols/spec-ambiguities.md)). Four requests reading 1 MiB each at once reach 400 / 233 MiB/s together. A MARS request costs 8 more allocations per command (19 against 11 for `SELECT 1`, 18 against 16 KiB), while receiving into its session's arenas, as *Bounded memory & coalesced frames* below describes, costs about what plain TDS does: a 4 MiB read allocates 1,060 / 1,039 times (1.2 MiB / 337 KiB), against 1,010 times (141 KiB) over plain TDS.
+- **Measured cost:** `mssql-tds-bench` runs one request at a time with MARS off on the client and with it on through a MARS request (`mars_workloads`, paired by `native-perf pairs`), and concurrent requests (`mars_overlap`), counting heap allocations per iteration. In one paired run against SQL Server 2025 (`17.0.5065`) at the default packet size (TLS off / on; 20 samples of 10 s; client and server on one host; before demand-driven reads and inline writes, below), a `SELECT 1` takes 5% longer / 4% less time, and a 4 MiB read runs at 535 / 354 MiB/s against 539 / 403 MiB/s over plain TDS. A 1 MiB batch takes 2.5× / 2.8× as long, because SQL Server grants each session four packets of send credit and returns two per `ACK` (`MC-SMP 3.1.3.1` in [spec-ambiguities.md](protocols/spec-ambiguities.md)). Four requests reading 1 MiB each at once reach 400 / 233 MiB/s together. A MARS request costs 8 more allocations per command (19 against 11 for `SELECT 1`, 18 against 16 KiB), while receiving into its session's arenas, as *Bounded memory & coalesced frames* below describes, costs about what plain TDS does: a 4 MiB read allocates 1,060 / 1,039 times (1.2 MiB / 337 KiB), against 1,010 times (141 KiB) over plain TDS.
 - All SMP sequence/window comparisons use 32-bit modular arithmetic:
   - `seq_lt(a, b) = (a.wrapping_sub(b) as i32) < 0`
   - `seq_le(a, b) = (a.wrapping_sub(b) as i32) <= 0`
@@ -267,26 +269,105 @@ of workloads; it is not a performance-regression verdict.
 | Change | Why it is needed | Where it runs |
 | --- | --- | --- |
 | Include `mssql-mock-tds` in explicitly selected nextest archives, test runs, and coverage reports. | The mock implements MARS and is part of the test oracle. Its tests must run even where CI selects packages rather than the whole workspace. | [Native builds](../.pipeline/templates/build-template.yml), [container builds](../.pipeline/scripts/containerized-build.sh) and [tests](../.pipeline/scripts/containerized-test.sh), and [Alpine archives](../scripts/dockerentry/alpine-build.sh). |
-| Run Microsoft.Data.SqlClient against the mock's ordinary, typed, error, and MARS responses. | An independent client can catch encoding mistakes that this repository's client and mock might otherwise share. This is interoperability evidence, not a SQL Server performance measurement. | [Linux x64 PR validation](../.pipeline/templates/build-template-container.yml), using a [separate script](../.pipeline/scripts/containerized-sqlclient-reference.sh) and nextest/JUnit profile. Requires .NET 10 and NuGet access; not enabled on ARM64. |
+| Run Microsoft.Data.SqlClient against the mock's ordinary, typed, error, and MARS responses, unencrypted and over TLS. | An independent client can catch encoding mistakes that this repository's client and mock might otherwise share. This is interoperability evidence, not a SQL Server performance measurement. | [Linux x64 PR validation](../.pipeline/templates/build-template-container.yml), using a [separate script](../.pipeline/scripts/containerized-sqlclient-reference.sh) and nextest/JUnit profile. Requires .NET 10 and NuGet access; not enabled on ARM64. |
+| Run `test_mars_live` over named pipes on every build reason: unencrypted to LocalDB, except the recovery test that [#751](https://github.com/microsoft/mssql-rs/issues/751#issuecomment-7570868673) blocks there, and both plaintext and TLS to the job's `SQLDEV` instance. | SQL Server reads each message on its named pipes alone and drops the pipe on one that merges SMP frames, which no TCP run shows ([spec-ambiguities.md](protocols/spec-ambiguities.md), `MC-SMP 2.1`). The provider connects LocalDB with `PreferOff` whatever is requested; against `SQLDEV` the suite's `PreferOff` passes run plaintext and its `On` passes TLS. Neither step retries: a pass that needed a retry is not a pass, so these runs are also the live suite's evidence that its tests pass while they run at once. | The [Windows validation build](../.pipeline/templates/validation-stages.yml), against the LocalDB instance and the named-pipe-enabled `SQLDEV` instance its SQL setup provides, with integrated auth. |
+| Run the MARS fuzz targets' retained-seed and generated tests during Linux PR builds. | Catch known session-interleaving, connection-keyword, and statement-lifecycle failures without a full mutation campaign. Compiling the test binaries still adds PR cost. Missing tests fail instead of silently passing. | The [container build](../.pipeline/scripts/containerized-build.sh); the full timed fuzz campaign remains separate. |
+| Add `fuzz_mars_sessions`, `fuzz_mars_keyword`, and `fuzz_mars_statements`, each with a 300-second budget. | Explore combinations beyond the retained regression cases. Preserve committed seeds separately from the writable generated corpus. | [Periodic fuzz validation](../.pipeline/templates/validation-stages.yml) through the [shared fuzz template](../.pipeline/templates/fuzz-template.yml). |
+| Stop ignoring fork-mode crashes; propagate fuzz failures and fail when crash artifacts exist. | A successful pipeline must not hide a discovered crash. This changes existing targets as well as the new MARS targets. | Every consumer of the shared fuzz template. Timeout/OOM failures can fail a run without matching the existing `crash-*` artifact filter. |
+
+The three new fuzz invocations budget 15 agent-minutes of mutation work per run,
+before compilation/setup. The additional TDS-target job grows from 35 to 40
+minutes of prescribed fuzzing, and the ODBC-target job from 35 to 45. Parallel
+jobs mean this is not necessarily 15 extra minutes of elapsed pipeline time.
 
 ### Performance Measurements and Gates
 
 | Change | Justification | What a successful run means |
 | --- | --- | --- |
+| Keep the [PR Criterion comparison](../.pipeline/benchmark-pipeline.yml) explicitly MARS-off, require SQL Server, clear old Criterion samples, and validate workload IDs/raw samples after `critcmp`. | Preserve the non-MARS baseline and reject empty, stale, or mismatched evidence. Clearing `target/criterion` does not discard the rest of the compiled build cache. | Both sides produced valid comparable data. This job does **not** reject a timing slowdown; its added native MARS smoke run is also not a timing gate. |
+| Add a [Linux Rust/Python/JS binding job](../.pipeline/templates/mars-binding-benchmarks.yml) with ordinary OFF/ON pairs and overlapping requests over a shared SQL-auth TCP endpoint. | Exercise consumer paths, not only the core driver. PRs use short smoke workloads; manual/weekly runs use full measurements with reversed pair order. PRs additionally run ODBC latency/overlap smoke. | The workloads and evidence checks passed. Full binding timings are **informational**, so an owner must inspect them. |
+| Retain the native historical OFF gate and add full same-candidate ON/OFF measurements in [both lab runners](../mssql-tds-bench/perf-lab/). | Historical comparison detects regressions affecting both modes; ON/OFF comparison isolates the added cost of MARS. Neither comparison replaces the other. | The [native gate](../mssql-tds-bench/src/bin/native-perf.rs) defaults to strictly more than 5% overhead, confirmed by at least three of four repeat pairs. The screening sample does not vote. ON-only overlap is reported separately. An [allowance](../mssql-tds-bench/perf-lab/mars-gate-policy.md) can raise one workload's limit on one host, by SQL Server's measured CPU share or, for waits for SQL Server's send credit, by a modeled budget held to the recorded allocations. |
+| Run the `mssql-tds-bench` unit tests in the [Linux x64 validation build](../.pipeline/templates/validation-stages.yml) on every build reason. | They pin the native gate's verdict rule and its evidence checks (comparison rows and raw samples, allocation counts, SQL Server CPU records, mock-smoke attribution), and its allowances and per-pair limits, and no other job runs them. They reuse the build container's debug build. | The gate's own rules still hold. No Criterion bench is built or run, so this says nothing about performance. |
+| Add adjacent ODBC OFF/ON pairs, extending undecided scenarios from four to eight to twelve pairs. Require both historical and MARS result sets in the Linux/Windows pipeline gate. | Control ordering effects, bound measurement work, and reject partial or mislabeled results instead of publishing an incomplete pass. | The [ODBC policy](../mssql-odbc-bench/perf-lab/mars-gate-policy.md) passes both comparisons. Its twelve-pair median fallback is explicitly a heuristic, not a confidence-backed verdict. |
+| Record allocation/work counters, revision, fixture, mode, run identity, raw samples, and the allowance-policy hash. | Make a verdict auditable and prevent stale data or different workloads from being compared. | Required evidence is complete. A report marked `complete` can still contain a regression; allocation recording gates only a workload whose native allowance holds it to its recorded allocations. |
+| Make the Microsoft ODBC performance reference optional and pre-provisioned at version `18.6.2.1`. | Avoid installing/changing a system reference driver during a measurement. The historical Rust driver and MARS gates remain mandatory. | Missing, wrong-version, or failed reference measurements are reported as `not compared`; they do not fail those two gates. Monitor `reference-status.txt` rather than interpreting green as reference parity. |
 | Preserve and restore Windows benchmark-driver registrations and verify the DLL selected by each alias. | Avoid measuring an unintended installed driver or overwriting an existing registration permanently. | Registration was verified and cleanup attempted; restoration failures are warnings that need attention. |
+
+The default ODBC MARS allowance is 5%. The
+[allowance file](../mssql-odbc-bench/perf-lab/mars-gate-allowances.json) permits
+13% for two Windows inserts, `executemany` and the 33 KB `mssql-python`
+`executemany` shape, and 25% for streamed varbinary on Windows and Linux, from
+SQL Server's measured CPU share over the timed calls in the ODBC labs 198794 and
+198795 on `c236ead6` and 198886 on `f7704852`
+([allowances](../mssql-odbc-bench/perf-lab/mars-gate-policy.md#allowances)).
+These are explicit wall-time budgets, not time subtracted from the samples.
+They do not relax the historical OFF gate, and they require performance-owner
+agreement. Live CPU measurements do not automatically increase a budget.
+
+The native gate's [allowance file](../mssql-tds-bench/perf-lab/mars-gate-allowances.json)
+permits 22% for `fetch_large_encrypted` and 15% for
+`packet_size_sensitivity/4096` on Linux, and 18% for `scalars/decode` and 17%
+for `prepared_params/float_1000` on Windows. Each is a
+[SQL Server CPU](../mssql-tds-bench/perf-lab/mars-gate-policy.md#sql-server-cpu)
+allowance, derived by the ODBC rules from SQL Server's CPU share in the counter
+its cost shows in. `mars_workloads/big_send` and `prepared_params/nvarchar_1000`
+have [protocol-wait](../mssql-tds-bench/perf-lab/mars-gate-policy.md#protocol-wait)
+allowances on both hosts, which price predicted waits for send credit at a round
+trip measured in the same pair; that budget is loose, so the recorded
+allocations are its tight guard. All derive from the TDS labs 198739 and 198740
+on `9bcca847` ([allowances](../mssql-tds-bench/perf-lab/mars-gate-policy.md#allowances)).
+
+The native labs retain their Monday YAML schedules. The binding job adds a
+Tuesday schedule, and the ODBC labs add Wednesday schedules. Azure pipeline UI
+schedules can override YAML schedules; reconcile them when deploying these
+changes. Full lab runs are separate from normal PR validation, so green PR smoke
+checks do not establish that the full performance gates passed on that revision.
 
 ### Runtime Limits and Infrastructure Reliability
 
 | Change | Justification and operational cost |
 | --- | --- |
+| Raise the existing PR Criterion job limit from 30 to 60 minutes; give the new binding job 120 minutes. | Allow added build/measurement work to finish. These are failure ceilings, not runtime targets or evidence that the extra time is justified. |
+| Raise native lab limits from 120 to 600 minutes and ODBC lab limits from 180 to 360 minutes. | Bound the combined historical, OFF/ON, overlap, and confirmation workload. Monitor actual task durations and confirmation counts; a larger limit must not hide a regression. |
 | Use `workspace-%8m.profraw` for container coverage. | Merge profiles into an eight-slot pool per instrumented binary instead of creating a large profile file for every test process. |
 | Delete completed `target/llvm-cov-target` and `target/miri` builds before Alpine compilation. | Release disk space after their reports are available, without deleting `target/nextest` or all build output. |
 | Disable automatic Cargo cache cleanup in [wrapper-launched containers](../.pipeline/scripts/docker-cargo-run.sh). | Old image cache timestamps must not delete host-mounted crates needed by later `--frozen` steps. This affects other pipelines too; agent maintenance must manage cache capacity. |
 | Fail when coverage inputs were found but the merge step reported success without completing. | Prevent a success-shaped missing artifact from leaving downstream coverage reporting waiting. The existing no-input warning remains a separate case. |
+| Test the ODBC comparator with pinned NumPy/SciPy and a verified Google Benchmark checkout. | Exercise real comparator behavior and malformed-evidence cases, not only mocks. This adds dependency-fetch/setup work to Linux validation. |
 
 The storage, cache, and artifact changes are shared pipeline maintenance, not MARS
 protocol requirements. Review them with the designated pipeline maintainers.
 When evaluating runtime impact, compare the same jobs and execution modes,
 separate queueing and retries from execution, and inspect task logs before
 attributing a longer run to MARS.
+
+### Initial Runtime Evidence (2026-12-08)
+
+The initial audit inspected 317 runs across 14 directly or indirectly affected
+Azure definitions over seven days, extending sparse histories to 30 days.
+The following are execution-time medians, excluding queueing, not runtime
+targets or controlled same-source A/B measurements:
+
+| Pipeline/job | Comparison -> MARS | Observed reason |
+| --- | --- | --- |
+| PR validation, Linux build job | 45.9 -> 54.4 minutes (+18.5%; four other PR runs versus three MARS runs). | The added SqlClient step takes about 2.5 minutes. The container build grows by about 2.7 minutes, including about 90 seconds compiling retained-seed replay binaries. Binding, Miri, and other build tasks also grow. |
+| ODBC Linux lab | 41.4 -> 64.5 minutes (+55.9%; three main runs versus two MARS runs). | The added MARS phase takes 28.8-29.5 minutes; shorter historical/confirmation phases offset part of that cost. |
+| ODBC Windows lab | 52.3 -> 78.2 minutes (+49.6%; three main runs versus three MARS runs). | The added MARS phase takes 32.4-39.8 minutes, including extensions of undecided scenarios to eight/twelve pairs. |
+
+Representative evidence: [PR validation, run 197685](https://dev.azure.com/SqlClientDrivers/904996cc-6198-4d39-8540-eca72bdf0b7b/_build/results?buildId=197685),
+[ODBC Linux, run 197708](https://dev.azure.com/SqlClientDrivers/b95cf060-8083-439d-8ef1-405d5bf219d8/_build/results?buildId=197708),
+and [ODBC Windows, run 197707](https://dev.azure.com/SqlClientDrivers/b95cf060-8083-439d-8ef1-405d5bf219d8/_build/results?buildId=197707).
+The ODBC examples tested `adc536e5`, not the later `fee18ef0` head.
+These are pipeline costs, not percentages of driver/query slowdown.
+
+The macOS job of PR validation run 197734 took 100.4 minutes, against 59.0 in the
+preceding successful run and 50.6 in the next one (197776), despite unchanged
+executable code and validation YAML in the tested trees.
+Compilation, e2e execution, and retries grew; the underlying cause
+was not established. This is not evidence of a source-induced MARS regression.
+
+No MARS native-lab run or new binding/PR-benchmark run was found in the inspected
+history. Their cost remains unmeasured. The observed ODBC runs fit within the
+previous 180-minute limit, so they do not demonstrate a need for 360 minutes;
+the native 600-minute ceiling likewise still needs full-run evidence.
 

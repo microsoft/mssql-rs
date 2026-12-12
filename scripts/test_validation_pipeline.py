@@ -1284,6 +1284,179 @@ def test_release_automation_bash_oracles_run_on_linux():
     assert not step.get("continueOnError", False)
 
 
+def test_linux_validation_runs_bench_unit_tests_on_every_build_reason():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    linux = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")
+    steps = linux["steps"]
+    step = next(
+        step for step in steps
+        if step.get("displayName") == "Run mssql-tds-bench unit tests (Linux x64)"
+    )
+    command = step["bash"]
+    assert "cargo nextest run --frozen -p mssql-tds-bench --all-features --no-tests=fail" in command
+    # The Criterion benches need SQL Server; a plain nextest run builds none of them.
+    assert "--all-targets" not in command and "--benches" not in command
+    # Manual validation runs skip every PR-only step.
+    assert "condition" not in step
+    assert not step.get("continueOnError", False)
+    # Reuses the debug build the container build leaves in target/.
+    container = next(s for s in steps if s.get("template") == "build-template-container.yml")
+    assert steps.index(container) < steps.index(step)
+    build_in_container = next(
+        s for s in load_template("build-template-container.yml")["steps"]
+        if s.get("displayName") == "Build in Container"
+    )
+    image = re.search(r'BUILD_IMAGE="([^"]+)"', build_in_container["script"]).group(1)
+    assert "docker-cargo-run.sh" in command and image in command
+
+
+_RECOVERY_TEST = "live_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery"
+# Display name -> (data source, whether the #751 recovery test sits out). The provider
+# connects LocalDB with PreferOff; SQLDEV's PreferOff passes run plaintext, its On passes TLS.
+_NAMED_PIPE_LEGS = {
+    "Run MARS live tests over LocalDB named pipes (Windows)": (r"(localdb)\MSSQLLocalDB", True),
+    "Run MARS live tests over SQLDEV named pipes (Windows)": (r"np:localhost\SQLDEV", False),
+}
+
+
+def _windows_validation_steps():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    return next(job for job in build["jobs"] if job.get("job") == "Build_Windows")["steps"]
+
+
+def _libtest_name(source, function):
+    # nextest's test() matches libtest's name, the module path included; rustfmt
+    # indents each enclosing module's items one level deeper.
+    lines = source.splitlines()
+    index = next(i for i, line in enumerate(lines) if re.match(rf"\s*(async )?fn {function}\(", line))
+    depth = len(lines[index]) - len(lines[index].lstrip())
+    path = [function]
+    for line in reversed(lines[:index]):
+        module = re.match(r"(\s*)(?:pub(?:\([^)]*\))? )?mod (\w+) \{", line)
+        if module and len(module.group(1)) < depth:
+            path.insert(0, module.group(2))
+            depth = len(module.group(1))
+    return "::".join(path)
+
+
+def _recovery_test_name():
+    suite = (_ROOT / "mssql-tds" / "tests" / "test_mars_live.rs").read_text(encoding="utf-8")
+    return _libtest_name(suite, _RECOVERY_TEST)
+
+
+def _named_pipe_filters(skips_recovery):
+    return [f"not test(={_recovery_test_name()})"] if skips_recovery else []
+
+
+@pytest.mark.parametrize("display_name", _NAMED_PIPE_LEGS)
+def test_windows_validation_runs_mars_live_tests_over_named_pipes_on_every_build_reason(
+    display_name,
+):
+    datasource, skips_recovery = _NAMED_PIPE_LEGS[display_name]
+    steps = _windows_validation_steps()
+    step = next(step for step in steps if step.get("displayName") == display_name)
+    # Manual validation runs skip every PR-only step.
+    assert "condition" not in step
+    assert not step.get("continueOnError", False)
+    assert step["env"]["MARS_LIVE_DATASOURCE"] == datasource
+    run = " ".join(step["pwsh"].replace("`\n", " ").split())
+    # A pass that needed a retry is not a pass; an explicit 0 also overrides any
+    # nextest profile or NEXTEST_RETRIES. The suite records each pass's transport in
+    # its output, which nextest prints for a passing test only when asked to.
+    assert (
+        "cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0"
+        " --success-output final" in run
+    )
+    # Only LocalDB's recovery, which reconnects to the unresolved LocalDB name (#751), sits out.
+    assert re.findall(r"-E '([^']*)'", run) == _named_pipe_filters(skips_recovery)
+    if skips_recovery:
+        assert "issues/751" in step["pwsh"]
+    # Fetch Crates in build-template.yml writes the lockfile --frozen needs, and the
+    # template installs nextest on every build reason of this job.
+    build = next(s for s in steps if s.get("template") == "build-template.yml")
+    assert steps.index(build) < steps.index(step)
+    assert build["parameters"].get("enableTests", True) is True
+    assert build["parameters"]["runSqlPoolKeyTests"] is True
+    tests, windows = "${{ if eq(parameters.enableTests, true) }}", "${{ if ne(parameters.osType, 'MacOS') }}"
+    assert _nextest_installs() == {
+        (tests, windows): "eq(variables['Build.Reason'], 'PullRequest')",
+        (tests, windows, "${{ if eq(parameters.runSqlPoolKeyTests, true) }}"):
+            "ne(variables['Build.Reason'], 'PullRequest')",
+    }
+
+
+def _nextest_installs():
+    """The template conditions around each build-template.yml step that installs
+    nextest with cargo, and the build reason that step runs for."""
+    installs = {}
+
+    def walk(node, guards):
+        if isinstance(node, dict):
+            if "cargo install cargo-nextest" in node.get("script", ""):
+                reason = re.search(r"(?:eq|ne)\(variables\['Build.Reason'\], 'PullRequest'\)",
+                                   node.get("condition", ""))
+                installs[tuple(guards)] = reason and reason.group(0)
+            for key, child in node.items():
+                walk(child, guards + [key] if key.startswith("${{") else guards)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child, guards)
+
+    walk(load_template("build-template.yml")["steps"], [])
+    return installs
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs PowerShell")
+@pytest.mark.parametrize("display_name", _NAMED_PIPE_LEGS)
+@pytest.mark.parametrize("run_exit", [0, 100])
+def test_windows_named_pipe_mars_steps_run_without_retries_and_fail_closed(
+    tmp_path, display_name, run_exit
+):
+    step = next(
+        s for s in _windows_validation_steps() if s.get("displayName") == display_name
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    recorder = tmp_path / "cargo.py"
+    recorder.write_text(
+        "import json, os, sys\n"
+        "with open(os.environ['RECORD_LOG'], 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(int(os.environ['RUN_EXIT']) if sys.argv[1:2] == ['nextest'] else 0)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        (bin_dir / "cargo.cmd").write_text(
+            f'@"{sys.executable}" "{recorder}" %*\n', encoding="utf-8"
+        )
+    else:
+        shim = bin_dir / "cargo"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{recorder}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+    system = (
+        os.path.join(os.environ.get("SystemRoot", ""), "System32")
+        if os.name == "nt" else "/usr/bin:/bin"
+    )
+    log = tmp_path / "record.jsonl"
+    result = subprocess.run(
+        [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-Command", step["pwsh"]],
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{system}",
+             "RECORD_LOG": str(log), "RUN_EXIT": str(run_exit)},
+        capture_output=True, text=True, timeout=120,
+    )
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    run = [
+        "nextest", "run", "--frozen", "-p", "mssql-tds", "--test", "test_mars_live",
+        "--no-tests=fail", "--retries", "0", "--success-output", "final",
+    ]
+    for filterset in _named_pipe_filters(_NAMED_PIPE_LEGS[display_name][1]):
+        run += ["-E", filterset]
+    assert calls == [run], result.stdout + result.stderr
+    assert (result.returncode == 0) == (run_exit == 0), result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     ("service", "ports"),
     [

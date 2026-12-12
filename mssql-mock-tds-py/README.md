@@ -55,6 +55,8 @@ SQL Server. `get_connections()` also reports whether each connection
 negotiated MARS (`mars_negotiated`), the SMP session IDs its client opened,
 in order (`opened_sids`), and each rule the client broke under MARS
 (`protocol_violations`), which a test that expects success checks is empty.
+That list is complete once `transport_closed` is true: the mock records a
+connection's last frames, such as its FINs, after the client closes it.
 
 `register_int_rows(query, columns, rows)` registers a result of INT columns for
 `query`; it raises `ValueError` when `columns` is empty or any row's length

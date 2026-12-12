@@ -64,3 +64,14 @@ add_executable(mssql_odbc_bench_admin
     src/admin_main.cpp
 )
 target_link_libraries(mssql_odbc_bench_admin PRIVATE mssql_odbc_bench_common)
+
+# Checks the harness's own accounting without a server.
+add_executable(mssql_odbc_bench_tests
+    tests/timed_server_cpu_tests.cpp
+)
+target_link_libraries(mssql_odbc_bench_tests PRIVATE mssql_odbc_bench_common)
+if(MSVC)
+    target_compile_options(mssql_odbc_bench_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(mssql_odbc_bench_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()

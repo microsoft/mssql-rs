@@ -171,6 +171,38 @@ stages:
           enableOdbcE2E: true
           runSqlPoolKeyTests: true
           runRecoveryAuthTests: true
+      # MARS over plaintext named pipes: the provider connects LocalDB with PreferOff, and
+      # SQL Server drops a pipe whose message merges SMP frames (MC-SMP 2.1 in
+      # docs/protocols/spec-ambiguities.md). Both named-pipe steps run without retries,
+      # since a pass that needed one is not a pass, on the nextest build-template.yml
+      # installs above on every build reason (runSqlPoolKeyTests). They print passing
+      # tests' output, so the log shows the transport each pass ran (EMPIRICAL transport).
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          # Session recovery reconnects to the unresolved LocalDB name (#751):
+          # https://github.com/microsoft/mssql-rs/issues/751#issuecomment-7570868673
+          cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0 `
+            --success-output final `
+            -E 'not test(=mars_live_tests::live_mars_reset_of_a_broken_idle_connection_is_satisfied_by_recovery)'
+          if ($LASTEXITCODE -ne 0) { throw "MARS live tests over LocalDB failed (exit $LASTEXITCODE)" }
+        displayName: Run MARS live tests over LocalDB named pipes (Windows)
+        timeoutInMinutes: 30
+        env:
+          # An explicit data source switches the suite to integrated auth.
+          MARS_LIVE_DATASOURCE: '(localdb)\MSSQLLocalDB'
+      # The same suite over SQLDEV's named pipes, where its PreferOff passes run plaintext
+      # and its On passes TLS. The agent's identity is sysadmin there (sql-setup-template.yml).
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          # Unlike LocalDB's, this source parses to SQLDEV's default pipe, which recovery
+          # reconnects to (#751).
+          cargo nextest run --frozen -p mssql-tds --test test_mars_live --no-tests=fail --retries 0 `
+            --success-output final
+          if ($LASTEXITCODE -ne 0) { throw "MARS live tests over SQLDEV named pipes failed (exit $LASTEXITCODE)" }
+        displayName: Run MARS live tests over SQLDEV named pipes (Windows)
+        timeoutInMinutes: 30
+        env:
+          MARS_LIVE_DATASOURCE: 'np:localhost\SQLDEV'
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
@@ -358,7 +390,11 @@ stages:
           osType: Linux
       - bash: |
           set -euo pipefail
-          python3 -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
+          python3 -m venv "$AGENT_TEMPDIRECTORY/odbc-comparator-tests"
+          test_python="$AGENT_TEMPDIRECTORY/odbc-comparator-tests/bin/python"
+          "$test_python" -m pip install --only-binary=:all: -r .pipeline/scripts/requirements-odbc-comparator.txt
+          "$test_python" .pipeline/scripts/prepare_odbc_comparator.py
+          "$test_python" -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v
         displayName: Test pipeline helper scripts
       # Windows agents can omit Bash; enforce the executable benchmark regressions here.
       - bash: |
@@ -464,6 +500,24 @@ stages:
           sudo rm -rf "$(Build.SourcesDirectory)/target/llvm-cov-target" "$(Build.SourcesDirectory)/target/miri"
           df -h /
         displayName: Free disk space before the Alpine build
+      # mssql-tds-bench is in no driver test list or archive. Run its unit tests on every
+      # build reason, in the image whose debug build is in target/; without --all-targets,
+      # nextest builds none of the Criterion benches, which need SQL Server.
+      - bash: |
+          set -euo pipefail
+          bash .pipeline/scripts/docker-cargo-run.sh --rm \
+            -v "$PWD:/workspace" \
+            -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            -v "$HOME/.cargo/git:/root/.cargo/git" \
+            -w /workspace \
+            ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04 \
+            bash -lc 'source "$HOME/.cargo/env" && cargo nextest run --frozen -p mssql-tds-bench --all-features --no-tests=fail'
+        displayName: Run mssql-tds-bench unit tests (Linux x64)
+        env:
+          # PR code must not receive feed secrets, even outside the container wrapper.
+          ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+            CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+            CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
       - template: build-template-alpine.yml
         parameters:
           osType: Linux
@@ -836,6 +890,13 @@ stages:
           osType: Linux
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_data_classification
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-tds/fuzz
+          fuzzTarget: fuzz_mars_sessions
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
   - job: Fuzz_Odbc_Ffi_Linux
     displayName: Fuzz Test ODBC FFI Execute Linux (30 min)
@@ -918,6 +979,20 @@ stages:
           fuzzDurationSeconds: 300
           fuzzTarget: fuzz_bound_param
           fuzzDir: mssql-odbc/fuzz
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_keyword
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
+      - template: fuzz-template.yml
+        parameters:
+          osType: Linux
+          fuzzDir: mssql-odbc/fuzz
+          fuzzTarget: fuzz_mars_statements
+          fuzzDurationSeconds: 300
+          retainedSeeds: true
 
 - stage: Build_mssql_python
   dependsOn:

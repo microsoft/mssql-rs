@@ -1,11 +1,18 @@
 # Fixed-baseline ODBC performance pipeline - WINDOWS (dedicated perf lab)
 #
-# Windows counterpart to odbc-perf-baseline-linux-pipeline.yml. It compares
-# candidate and pinned-baseline mssql-odbc with pinned Microsoft ODBC 18. The
-# platforms have independent measurements and must not share regression ratios.
+# Both historical and same-candidate MARS comparisons run on this host. A
+# pre-provisioned pinned Microsoft ODBC 18 is optional and never gates.
 
 trigger: none
 pr: none
+
+schedules:
+  - cron: '0 10 * * 3'
+    displayName: Weekly ODBC baseline and same-candidate MARS (Windows)
+    branches:
+      include:
+        - main
+    always: true
 
 resources:
   repositories:
@@ -22,20 +29,18 @@ extends:
     testScript: mssql-odbc-bench/perf-lab/run-benchmarks.ps1
     testScriptArgs: none
     testResultsSubDir: results
-    testTimeoutMinutes: 180
+    testTimeoutMinutes: 360
     steps:
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $path = '$(Build.ArtifactStagingDirectory)\results\comparison.json'
           $data = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
-          if ($null -eq $data.benchmarks) {
-              throw "comparison.json has no 'benchmarks' array: $path"
+          if (-not $data.benchmarks -or -not $data.mars.benchmarks) {
+              throw "Empty historical or MARS benchmark results: $path"
           }
-          $regressions = @(foreach ($benchmark in $data.benchmarks) {
-              foreach ($key in 'name', 'regression') {
-                  if ($null -eq $benchmark.PSObject.Properties[$key]) {
-                      throw "comparison.json benchmark entry has no '$key': $path"
-                  }
+          $regressions = @(foreach ($benchmark in ($data.benchmarks + $data.mars.benchmarks)) {
+              if (-not $benchmark.name -or $benchmark.regression -isnot [bool]) {
+                  throw "Invalid benchmark verdict: $path"
               }
               if ($benchmark.regression) {
                   $benchmark.name

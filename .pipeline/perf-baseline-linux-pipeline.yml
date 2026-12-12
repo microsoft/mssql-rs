@@ -55,7 +55,9 @@ extends:
     testScript: mssql-tds-bench/perf-lab/run-benchmarks.sh
     testScriptArgs: none
     testResultsSubDir: results
-    testTimeoutMinutes: 120
+    # Two independent screens (historical OFF and same-candidate OFF/ON),
+    # each with up to four confirmation pairs per screened workload.
+    testTimeoutMinutes: 600
     steps:
       - bash: |
           set -euo pipefail

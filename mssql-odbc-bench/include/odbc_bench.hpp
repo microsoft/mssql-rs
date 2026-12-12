@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 
@@ -55,6 +56,8 @@ struct Config {
     std::string packet_size_keyword;
     std::string scenario;
     std::string write_mode;
+    // Only the pinned pre-MARS driver uses legacy-default (no keyword or getter).
+    std::string mars_mode;
     /// Operations per `latency`, `params`, `lobwrite`, and `cursorfetch` sample;
     /// 0 keeps the catalog size.
     std::size_t calls_override = 0;
@@ -63,7 +66,7 @@ struct Config {
     static Config from_environment();
 
     /// Build a braced ODBC string so credentials and names remain single values.
-    std::string connection_string() const;
+    std::string connection_string(bool include_packet_size = true) const;
 };
 
 /// Column families a benchmark table can be built from.
@@ -284,6 +287,80 @@ private:
     SQLHSTMT admin_stmt_ = SQL_NULL_HSTMT;
 };
 
+/// SQL Server's CPU since it started.
+struct ServerCpu {
+    /// Used by the workers of its schedulers, to the millisecond.
+    double worker_seconds = 0;
+    /// Used by every thread of its process, in user and kernel mode, when SQL
+    /// Server reports it. It includes the socket I/O the schedulers do not count,
+    /// but advances in clock ticks (15.6 ms on Windows), so it describes only
+    /// samples far longer than that.
+    std::optional<double> process_seconds;
+};
+
+/// Reads SQL Server's CPU counters.
+class ServerCpuReader {
+public:
+    virtual ~ServerCpuReader() = default;
+    virtual std::optional<ServerCpu> read() = 0;
+};
+
+/// SQL Server's CPU, read from a second connection so the measured one runs
+/// nothing extra. It counts all of SQL Server, so it describes the benchmark
+/// only where nothing else runs there, as on the perf hosts.
+///
+/// Evidence for the MARS gate policy (`perf-lab/mars-gate-policy.md`); no verdict
+/// depends on it. It measures nothing without `VIEW SERVER STATE`, and stops
+/// measuring after any failed read rather than failing the benchmark.
+class ServerCpuProbe final : public ServerCpuReader {
+public:
+    explicit ServerCpuProbe(const Config& config);
+    ~ServerCpuProbe() override;
+
+    ServerCpuProbe(const ServerCpuProbe&) = delete;
+    ServerCpuProbe& operator=(const ServerCpuProbe&) = delete;
+
+    std::optional<ServerCpu> read() override;
+
+private:
+    std::unique_ptr<OdbcSession> monitor_;
+};
+
+/// SQL Server's CPU over the intervals a sample times. A runner opens and closes
+/// it where it reads its clock, so the CPU of its untimed setup, cleanup and
+/// checks, such as a write's TRUNCATE, commits and validation query, stays out of
+/// a share the gate divides by the timed seconds.
+class TimedServerCpu {
+public:
+    /// Measures nothing without a reader.
+    explicit TimedServerCpu(ServerCpuReader* reader) noexcept : reader_(reader) {}
+    ~TimedServerCpu();
+
+    TimedServerCpu(const TimedServerCpu&) = delete;
+    TimedServerCpu& operator=(const TimedServerCpu&) = delete;
+
+    void open();
+    void close();
+
+    /// The windows' summed CPU; empty without a reader or a closed window, or
+    /// after any failed read. The process counter is kept only if every read
+    /// reported it.
+    std::optional<ServerCpu> total() const;
+
+    /// Throws while a window is open on this thread: `what` is a request the
+    /// sample does not time, so its CPU must stay out of every window.
+    static void require_closed(const char* what);
+
+private:
+    ServerCpuReader* reader_;
+    std::optional<ServerCpu> opened_at_;
+    bool open_ = false;
+    bool failed_ = false;
+    bool process_ = true;
+    std::size_t windows_ = 0;
+    ServerCpu sum_;
+};
+
 /// Recreate deterministic tables and verify their row counts before timing begins.
 void setup_benchmark_tables(OdbcSession& session);
 
@@ -296,6 +373,9 @@ void cleanup_benchmark_tables(OdbcSession& session);
 /// against a server without provisioning the perf lab first — which is the only
 /// way to check the generators offline, since they are assembled in C++.
 void print_benchmark_sql(std::ostream& output);
+
+/// Emit scenario and stable workload id, tab-separated, without connecting.
+void print_workload_catalog(std::ostream& output);
 
 /// Separates the end-to-end timing boundary from diagnostic phase timings.
 ///
@@ -319,6 +399,22 @@ struct RetrievalMetrics {
     /// Operations in a `LatencyRunner` or `PyCursorRunner` sample, which record no
     /// phase timestamps; zero for every other workload.
     std::uint64_t calls = 0;
+    /// Actual login packet size of the short-lived HDBCs in the connect workload.
+    SQLUINTEGER connect_packet_size = 0;
+    /// SQL Server's CPU over the timed intervals, when a reader measured it.
+    std::optional<ServerCpu> server_cpu;
+};
+
+inline constexpr char kMarsOverlapScenario[] = "mars_overlap";
+
+class MarsOverlapRunner {
+public:
+    explicit MarsOverlapRunner(OdbcSession& session) : session_(session) {}
+    static const char* name();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
+
+private:
+    OdbcSession& session_;
 };
 
 /// Drives one workload and validates that the timed work stays correct.
@@ -337,8 +433,9 @@ public:
     /// Exercise a full untimed fetch and validate rowsets, indicators, and values.
     void preflight();
 
-    /// Measure execution through complete result consumption with validation disabled.
-    RetrievalMetrics retrieve();
+    /// Measure execution through complete result consumption with validation
+    /// disabled, and SQL Server's CPU over that interval when `cpu` is set.
+    RetrievalMetrics retrieve(ServerCpuReader* cpu);
 
 private:
     /// Hide ODBC headers and mutable fetch state from benchmark registration code.
@@ -361,7 +458,7 @@ public:
 
     const char* name() const;
     void preflight();
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -397,7 +494,7 @@ public:
 
     const char* name() const;
     void preflight();
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -424,7 +521,7 @@ public:
     void preflight();
 
     /// Time one batch; every call still checks its fetched value.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -451,7 +548,7 @@ public:
     void preflight();
 
     /// Time one sample of `operations_per_sample` validated operations.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;
@@ -478,7 +575,7 @@ public:
     void preflight();
 
     /// Time one sample of `operations_per_sample` validated operations.
-    RetrievalMetrics execute();
+    RetrievalMetrics execute(ServerCpuReader* cpu);
 
 private:
     class Impl;

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mssql-tds = { path = ".." }
+mssql-mock-tds = { path = "../../mssql-mock-tds" }
 tokio = { version = "1.45.1", features = ["full"] }
 arbitrary = { version = "1.3", features = ["derive"] }
 async-trait = "0.1"
@@ -84,5 +85,12 @@ bench = false
 name = "fuzz_data_classification"
 path = "fuzz_targets/fuzz_data_classification.rs"
 test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mars_sessions"
+path = "fuzz_targets/fuzz_mars_sessions.rs"
+test = true
 doc = false
 bench = false

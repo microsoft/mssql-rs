@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mssqlodbc = { path = ".." }
+mssql-mock-tds = { path = "../../mssql-mock-tds" }
 arbitrary = { version = "1", features = ["derive"] }
 
 # Keep this fuzz crate out of the parent workspace.
@@ -76,5 +77,19 @@ bench = false
 name = "fuzz_ffi_execute"
 path = "fuzz_targets/fuzz_ffi_execute.rs"
 test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mars_keyword"
+path = "fuzz_targets/fuzz_mars_keyword.rs"
+test = true
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mars_statements"
+path = "fuzz_targets/fuzz_mars_statements.rs"
+test = true
 doc = false
 bench = false

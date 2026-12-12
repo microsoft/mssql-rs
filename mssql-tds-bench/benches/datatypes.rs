@@ -13,6 +13,7 @@
 //! - `lob`          — VARCHAR(MAX) payloads (1 MB / 20 MB), `Throughput::Bytes`.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use mssql_tds_bench::server_cpu::record_server_cpu;
 use mssql_tds_bench::{bench_env, connect, criterion_config, drain, runtime, try_connect};
 
 /// Rows scanned by the multi-row decode benches (`primitives`, `temporal`).
@@ -36,7 +37,7 @@ fn bench_query(c: &mut Criterion, name: &str, query: &str) {
                     .execute(query.clone(), ())
                     .await
                     .expect("execute failed");
-                drain(&mut client).await;
+                assert_eq!(drain(&mut client).await, 1);
             });
         });
     });
@@ -76,20 +77,26 @@ fn bench_decode_rows(
     });
 
     let query = select_sql.to_string();
+    let mut scan = || {
+        rt.block_on(async {
+            client
+                .execute(query.clone(), ())
+                .await
+                .expect("execute failed");
+            assert_eq!(drain(&mut client).await, DECODE_ROWS);
+        });
+    };
     let mut group = c.benchmark_group(name);
     group.throughput(Throughput::Elements(DECODE_ROWS));
+    let mut measured = false;
     group.bench_function("decode", |b| {
-        b.iter(|| {
-            rt.block_on(async {
-                client
-                    .execute(query.clone(), ())
-                    .await
-                    .expect("execute failed");
-                drain(&mut client).await;
-            });
-        });
+        measured = true;
+        b.iter(&mut scan);
     });
     group.finish();
+    if measured {
+        record_server_cpu(&rt, &format!("{name}/decode"), || (), |()| scan());
+    }
 }
 
 fn primitives(c: &mut Criterion) {
@@ -217,7 +224,7 @@ fn lob(c: &mut Criterion) {
                         .execute(query.clone(), ())
                         .await
                         .expect("execute failed");
-                    drain(&mut client).await;
+                    assert_eq!(drain(&mut client).await, 1);
                 });
             });
         });

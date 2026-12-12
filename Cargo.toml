@@ -4,7 +4,9 @@ members = ["mssql-tds", "mssql-rs", "mssql-js", "mssql-tds-cli", "mssql-mock-tds
 exclude = ["mssql-py-core", "mssql-mock-tds-py"]
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(feature, values("sspi", "gssapi", "integrated-auth"))'] }
+# mssql-tds/benches/perf.rs tests `mars-workloads`, mssql-tds-bench's feature for
+# its `tds_perf` build of that file.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(feature, values("sspi", "gssapi", "integrated-auth", "mars-workloads"))'] }
 
 [workspace.lints.clippy]
 # Don't Panic - prevent panics from unwraps and unsafe slicing or indexing

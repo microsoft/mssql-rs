@@ -1227,3 +1227,53 @@ pub fn create_fuzz_tds_client(packet_reader: FuzzPacketReader, packet_size: u32)
         Vec::new(),
     )
 }
+
+type MarsFuzzStream =
+    tokio::io::Join<tokio::io::ReadHalf<tokio::io::DuplexStream>, tokio::io::DuplexStream>;
+
+impl crate::connection::transport::network_transport::Stream for MarsFuzzStream {
+    fn tls_handshake_starting(&mut self) {}
+    fn tls_handshake_completed(&mut self) {}
+    fn delimits_writes(&self) -> bool {
+        false
+    }
+}
+
+/// Starts at the post-login MARS activation boundary, over bounded in-memory I/O.
+pub fn create_fuzz_mars_client(
+    read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    write: tokio::io::DuplexStream,
+) -> TdsResult<TdsClient> {
+    use crate::connection::client_context::ClientContext;
+    use crate::connection::transport::{
+        network_transport::NetworkTransport, ssl_handler::SslHandler,
+    };
+    use crate::core::EncryptionSetting;
+
+    let context = ClientContext {
+        mars_enabled: true,
+        connect_retry_count: 0,
+        ..Default::default()
+    };
+    let mut negotiated = create_test_negotiated_settings();
+    negotiated.session_settings.mars_enabled = true;
+    let transport = NetworkTransport::new(
+        Box::new(tokio::io::join(read, write)),
+        SslHandler {
+            server_host_name: String::new(),
+            encryption_options: context.encryption_options.clone(),
+        },
+        negotiated.session_settings.packet_size,
+        EncryptionSetting::PreferOff,
+        false,
+    );
+    let mut client = TdsClient::new(
+        AnyTransport::network(transport),
+        negotiated,
+        create_test_execution_context(),
+        context,
+        Vec::new(),
+    );
+    client.activate_mars()?;
+    Ok(client)
+}

@@ -11,6 +11,14 @@
 
 trigger: none
 
+schedules:
+  - cron: '0 8 * * 2'
+    displayName: Weekly binding benchmark suite
+    branches:
+      include:
+        - main
+    always: true
+
 pr:
   branches:
     include:
@@ -34,7 +42,9 @@ stages:
     jobs:
       - job: Benchmark
         displayName: 'Criterion Benchmark'
-        timeoutInMinutes: 30
+        # Full native measurements have their own dedicated Linux/Windows schedules.
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'Schedule'))
+        timeoutInMinutes: 60
         pool:
           name: RUST-X64-WUS3
           demands:
@@ -138,6 +148,8 @@ stages:
             displayName: 'Baseline benchmarks ($(BASELINE_BRANCH))'
             env:
               BASELINE_SHA: $(BASELINE_SHA)
+              BENCH_MARS: 'off'
+              BENCH_REQUIRE_SERVER: '1'
               SQL_PASSWORD: $(SQL_PASSWORD)
               DB_HOST: localhost
               DB_PORT: '1433'
@@ -155,6 +167,8 @@ stages:
             displayName: 'PR benchmarks'
             env:
               PR_SHA: $(PR_SHA)
+              BENCH_MARS: 'off'
+              BENCH_REQUIRE_SERVER: '1'
               SQL_PASSWORD: $(SQL_PASSWORD)
               DB_HOST: localhost
               DB_PORT: '1433'
@@ -171,7 +185,23 @@ stages:
               echo ""
               mkdir -p "$(Build.ArtifactStagingDirectory)/benchmarks"
               critcmp base pr | tee "$(Build.ArtifactStagingDirectory)/benchmarks/comparison.txt"
+              cargo run --quiet --release -p mssql-tds-bench --bin native-perf -- \
+                check target/criterion perf base pr "$(Build.ArtifactStagingDirectory)/benchmarks/comparison.txt"
+              cp -r target/criterion "$(Build.ArtifactStagingDirectory)/benchmarks/criterion"
             displayName: Compare results
+
+          - script: |
+              set -euo pipefail
+              cargo run --quiet --release -p mssql-tds-bench --bin native-perf -- pairs smoke "$RESULTS"
+            displayName: 'Smoke-test negotiated MARS pairs and overlapping requests'
+            env:
+              RESULTS: $(Build.ArtifactStagingDirectory)/benchmarks
+              SQL_PASSWORD: $(SQL_PASSWORD)
+              DB_HOST: localhost
+              DB_PORT: '1433'
+              DB_USERNAME: sa
+              TRUST_SERVER_CERTIFICATE: 'true'
+              CERT_HOST_NAME: sql1
 
           - task: PublishPipelineArtifact@1
             inputs:
@@ -179,3 +209,7 @@ stages:
               artifactName: benchmark-results
             displayName: Publish benchmark results
             condition: always()
+
+      - template: templates/mars-binding-benchmarks.yml
+        parameters:
+          linuxImage: ${{ parameters.linuxImage }}

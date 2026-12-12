@@ -19,6 +19,8 @@
 //! }
 //! ```
 
+#[cfg(fuzzing)]
+pub mod fuzz_support;
 pub mod prepared;
 pub mod protocol;
 pub mod query_response;

@@ -1,0 +1,37 @@
+{
+  "policy": "mars-gate-policy.md",
+  "allowances": {
+    "write/insert_2000_c3/executemany": {
+      "policy_section": "sql-server-statement-cpu",
+      "share_counter": "server_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 7.4,
+        "allowed_percent": 13,
+        "evidence": "ODBC Windows lab 198795 (2326), 2026-12-11, commit c236ead6, SQL Server 2025 17.0.1000.7"
+      }
+    },
+    "write/insert_1000_rows_c3_33kb/prepare_bind_execute": {
+      "policy_section": "sql-server-statement-cpu",
+      "share_counter": "server_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 7.9,
+        "allowed_percent": 13,
+        "evidence": "ODBC Windows lab 198886 (2326), 2026-12-11, commit f7704852, SQL Server 2025 17.0.1000.7"
+      }
+    },
+    "write/stream_varbinary_1mb/insert_putdata": {
+      "policy_section": "smp-flow-control-on-streamed-parameters",
+      "share_counter": "server_process_cpu_seconds",
+      "windows": {
+        "sql_server_share_percent": 21.8,
+        "allowed_percent": 25,
+        "evidence": "ODBC Windows lab 198795 (2326), 2026-12-11, commit c236ead6, SQL Server 2025 17.0.1000.7"
+      },
+      "linux": {
+        "sql_server_share_percent": 73.9,
+        "allowed_percent": 25,
+        "evidence": "ODBC Linux lab 198794 (2325), 2026-12-11, commit c236ead6, SQL Server 2022 16.0.4335.5"
+      }
+    }
+  }
+}

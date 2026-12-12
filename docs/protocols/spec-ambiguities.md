@@ -485,7 +485,8 @@ containers): the server streams up to the advertised credit with no error, up to
 `SYN` window, and accepts a `WNDW` that jumps by hundreds of packets in one ACK, on every one of
 these versions. SQL Server itself still advertises four packets and ACKs every two, so
 client-to-server throughput is unchanged: a 1 MiB batch through a MARS request takes 2.5× as long
-as over plain TDS on SQL Server 2025, and 2.8× with TLS.
+as over plain TDS on SQL Server 2025, and 2.8× with TLS (`mssql-tds-bench`
+`mars_workloads/big_send`).
 A message of P packets waits ⌈(P − 4) / 2⌉ round trips for credit: 64 for a 1 MiB batch at the
 default packet size of 8,000, and 31 at 16,368 (SQL Server 2025 `17.0.5065.9`). The cost follows
 the round trips, not the bytes. Over loopback with TLS in one VM, each round trip took about
@@ -514,15 +515,18 @@ window instead of opening a new session that ramps up from the base window again
 one grown session, and growth returns to the pool when its session closes. One queued ACK per
 session is stamped with the latest window. Every
 other peer, including Azure SQL Database's fixed `12.0` version, keeps the spec default of 4 packets
-and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request runs at
-535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against 539 / 403 MiB/s over plain TDS.
+and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS request
+(`mars_workloads/big_result`) runs at 535 / 354 MiB/s (TLS off / on) on SQL Server 2025, against
+539 / 403 MiB/s over plain TDS.
 Requests wait for SQL Server's send credit, as Microsoft ODBC Driver 18 does. A packet that
 suspended for it is written on its sender's thread, and so is the next, which the same ACK admits,
 so each ACK costs the client one thread wake rather than a hand-off to the multiplexer's task as
 well.
 
 **Authoritative source.** Empirical measurement against `mcr.microsoft.com/mssql/server`
-`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. The send window was measured on
+`2017-latest`, `2019-latest`, `2022-latest`, and `2025-latest`. `mssql-tds-bench` measures the
+shipped configuration: `native-perf pairs` runs `mars_workloads` with MARS off and on, and
+`mars_overlap` with it on. The send window was measured on
 SQL Server 2025 `17.0.5065.9` (Linux container, 16 CPUs), with a Linux client on the same VM over
 loopback with TLS. It compared `mssql-tds` against Microsoft ODBC Driver 18 `18.7.2.1` at packet
 sizes 8,000 and 16,368.
