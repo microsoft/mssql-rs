@@ -1328,6 +1328,9 @@ mod tests {
     impl network_transport::Stream for StalledShutdown {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     impl Drop for StalledShutdown {

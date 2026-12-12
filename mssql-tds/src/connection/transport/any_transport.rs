@@ -48,6 +48,33 @@ impl AnyTransport {
         Self::Network(transport)
     }
 
+    #[allow(dead_code)] // split-staging(#954): removed in PR3
+    pub(crate) fn as_network(&self) -> Option<&NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    #[allow(dead_code)] // split-staging(#954): removed in PR3
+    pub(crate) fn as_network_mut(&mut self) -> Option<&mut NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    #[allow(dead_code)] // split-staging(#954): removed in PR3
+    pub(crate) fn into_network(self) -> Option<NetworkTransport> {
+        match self {
+            Self::Network(transport) => Some(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
     #[cfg(any(test, feature = "test-util", fuzzing))]
     pub(crate) fn dynamic<T>(transport: T) -> Self
     where

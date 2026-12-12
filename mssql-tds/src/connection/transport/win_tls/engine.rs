@@ -160,6 +160,10 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         SchannelTlsStream::channel_binding_token(self)
     }
+
+    fn delimits_writes(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

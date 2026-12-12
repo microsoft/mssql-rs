@@ -258,16 +258,17 @@ impl TdsClient {
             Ok(()) => writer.finish().await,
             Err(error) => Err(error),
         };
-        let send_incomplete = writer.send_incomplete();
+        let message = writer.take_message();
         drop(writer);
         let rows_written = match write_result {
             Ok(rows_written) => rows_written,
             Err(original_error) => {
-                if send_incomplete {
+                if message.send_incomplete() {
                     // Neither ATTENTION nor TLS shutdown is safe after a
                     // partially written packet.
                     self.retire_without_writing();
                 } else {
+                    drop(message);
                     let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
                     let _ = self.send_attention_with_timeout(attention_timeout).await;
                 }

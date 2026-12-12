@@ -167,6 +167,14 @@ impl Stream for ExtractableStream {
             .and_then(|guard| guard.as_ref().map(|stream| stream.is_connection_dead()))
             .unwrap_or(true)
     }
+
+    fn delimits_writes(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|stream| stream.delimits_writes()))
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +246,10 @@ mod tests {
 
         fn tls_handshake_completed(&mut self) {
             self.handshake_completed.store(true, Ordering::SeqCst);
+        }
+
+        fn delimits_writes(&self) -> bool {
+            false
         }
     }
 

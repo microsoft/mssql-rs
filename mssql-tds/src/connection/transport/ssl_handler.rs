@@ -556,6 +556,10 @@ impl<S: Stream> Stream for TlsOverTdsStream<S> {
     fn is_connection_dead(&self) -> bool {
         self.wrapped_stream.is_connection_dead()
     }
+
+    fn delimits_writes(&self) -> bool {
+        self.wrapped_stream.delimits_writes()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -572,6 +576,10 @@ impl Stream for BufferedTdsStream {
 
     fn is_connection_dead(&self) -> bool {
         self.tls_over_tds_stream.is_connection_dead()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.tls_over_tds_stream.delimits_writes()
     }
 }
 
