@@ -118,7 +118,9 @@ The `&mut self` methods of `TdsClient` keep working and run over a cached
 session. A request dropped while it may still run is cancelled and settled, or
 the connection is retired; it never leaves a session running unseen. A call
 dropped mid-response is settled the same way, and the next read reports that its
-results were discarded. A reset or another request's session recovery revokes
+results were discarded. Requests also support streamed prepared parameters and
+table-valued parameter cells; use the same prepared statement and orphan slot
+through the begin/end calls. A reset or another request's session recovery revokes
 the requests created before it, and `is_generation_current()` reports that
 without running a command. See the
 [MARS design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md)

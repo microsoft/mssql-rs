@@ -40,6 +40,7 @@ use crate::connection::transport::smp::{
 use crate::core::{CancelHandle, TdsResult, Version};
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::row_writer::RowWriter;
+use crate::datatypes::sqltypes::SqlType;
 use crate::error::{Error, SqlInfoMessage, TimeoutErrorType};
 use crate::handler::handler_factory::NegotiatedSettings;
 use crate::message::messages::ResetConnectionMode;
@@ -4112,6 +4113,30 @@ impl TdsRequest {
         res
     }
 
+    /// Begins a streamed execution of a managed prepared statement.
+    ///
+    /// Pass the same statement and orphan slot to each prepared parameter end.
+    pub async fn begin_execute_prepared<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        parameters: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StreamedParamStatus> {
+        let mut this = self.call();
+        let opts = options.into();
+        let client = this
+            .prepare_for_request_command(true, opts.timeout, opts.cancel)
+            .await?;
+        client.begin_mars_operation();
+        let res = client
+            .begin_execute_prepared(statement, parameters, orphaned, opts)
+            .await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
     /// Writes a chunk for the currently open streamed parameter on this MARS request.
     pub async fn write_streamed_chunk(&mut self, bytes: &[u8]) -> TdsResult<()> {
         let mut this = self.call();
@@ -4121,6 +4146,8 @@ impl TdsRequest {
         client.begin_mars_operation();
         let res = client.write_streamed_chunk(bytes).await;
         client.end_mars_operation();
+        // RequestCall::drop also settles a terminal session on return.
+        this.sync_post_token_state();
         res
     }
 
@@ -4130,7 +4157,48 @@ impl TdsRequest {
         let client = this.client_for_read()?.ok_or_else(|| {
             Error::UsageError("No streamed parameter write is active on this MARS request".into())
         })?;
-        client.write_streamed_null()
+        let res = client.write_streamed_null();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Writes consecutive cells to the currently streamed table parameter.
+    pub async fn write_streamed_tvp_cells(&mut self, cells: &[SqlType]) -> TdsResult<()> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client.write_streamed_tvp_cells(cells).await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Begins an incrementally streamed cell in the current table parameter.
+    pub async fn begin_streamed_tvp_cell(&mut self) -> TdsResult<()> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client.begin_streamed_tvp_cell().await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Finishes an incrementally streamed table parameter cell.
+    pub async fn end_streamed_tvp_cell(&mut self) -> TdsResult<()> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client.end_streamed_tvp_cell().await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
     }
 
     /// Finishes the currently open streamed parameter on this MARS request.
@@ -4141,6 +4209,59 @@ impl TdsRequest {
         })?;
         client.begin_mars_operation();
         let res = client.end_streamed_param().await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Supplies a deferred value in an open streamed RPC.
+    pub async fn end_streamed_param_with_deferred_value(
+        &mut self,
+        value: RpcParameter,
+    ) -> TdsResult<StreamedParamStatus> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client.end_streamed_param_with_deferred_value(value).await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Finishes a streamed parameter of a prepared execution.
+    pub async fn end_execute_prepared_param(
+        &mut self,
+        statement: &mut PreparedStatement,
+        orphaned: &mut Option<StatementId>,
+    ) -> TdsResult<StreamedParamStatus> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client.end_execute_prepared_param(statement, orphaned).await;
+        client.end_mars_operation();
+        this.sync_post_token_state();
+        res
+    }
+
+    /// Supplies a deferred value in an open prepared streamed RPC.
+    pub async fn end_execute_prepared_param_with_deferred_value(
+        &mut self,
+        statement: &mut PreparedStatement,
+        orphaned: &mut Option<StatementId>,
+        value: RpcParameter,
+    ) -> TdsResult<StreamedParamStatus> {
+        let mut this = self.call();
+        let client = this.client_for_read()?.ok_or_else(|| {
+            Error::UsageError("No streamed parameter write is active on this MARS request".into())
+        })?;
+        client.begin_mars_operation();
+        let res = client
+            .end_execute_prepared_param_with_deferred_value(statement, orphaned, value)
+            .await;
         client.end_mars_operation();
         this.sync_post_token_state();
         res
@@ -6846,6 +6967,537 @@ mod tests {
         assert!(!mars.is_dead());
     }
 
+    #[tokio::test]
+    async fn request_prepared_tvp_stream_sends_cells_and_reuses_statement() {
+        use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::StatusFlags;
+
+        let packets = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured = Arc::clone(&packets);
+        let (mut client, mars, peer) = start_mars_duplex_raw(move |_, kind, sql, payload| {
+            if kind == 0x03 {
+                let mut packets = captured.lock().unwrap();
+                packets.push(payload.to_vec());
+                if packets.len() == 1 {
+                    let mut tokens = vec![0xAC, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x38];
+                    tokens.extend_from_slice(&77i32.to_le_bytes());
+                    tokens.extend_from_slice(&tds_done_token(0, 0));
+                    return DuplexReply::Tokens(tokens);
+                }
+                return DuplexReply::Tokens(tds_done_token(0, 0).to_vec());
+            }
+            assert_eq!(sql, "SELECT 1");
+            DuplexReply::Tokens(tds_int_row_tokens(1))
+        });
+        let table = || {
+            RpcParameter::data_at_exec_table(
+                Some("@t".to_string()),
+                StatusFlags::NONE,
+                TvpTypeName::new(Some("dbo".to_string()), "Items".to_string()),
+                vec![
+                    TvpColumnDef::new(SqlType::Int(None)),
+                    TvpColumnDef::new(SqlType::VarBinaryMax(None)),
+                ],
+            )
+        };
+        let mut req = client.create_request().unwrap();
+        let mut stmt = PreparedStatement::new("SELECT COUNT(*) FROM @t");
+        let orphan_id = mars.alloc_statement_id();
+        mars.insert_prepared_handle(orphan_id, 42);
+        let mut orphan = Some(orphan_id);
+        let mut released_orphan = None;
+        for value in [7, 8] {
+            if value == 8 {
+                let id = mars.alloc_statement_id();
+                mars.insert_prepared_handle(id, 88);
+                orphan = Some(id);
+                released_orphan = Some(id);
+            }
+            let status = req
+                .begin_execute_prepared(&mut stmt, vec![table()], &mut orphan, ())
+                .await
+                .unwrap();
+            assert!(
+                matches!(status, StreamedParamStatus::NeedData { ref param_name } if param_name == "@t")
+            );
+            assert!(matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    req.execute("SELECT 1".to_string(), ())
+                )
+                .await
+                .expect("reentry must fail promptly"),
+                Err(Error::UsageError(_))
+            ));
+            assert!(matches!(
+                req.begin_streamed_tvp_cell().await,
+                Err(Error::UsageError(_))
+            ));
+            assert!(matches!(
+                req.end_streamed_tvp_cell().await,
+                Err(Error::UsageError(_))
+            ));
+            assert!(matches!(
+                req.write_streamed_chunk(b"invalid").await,
+                Err(Error::UsageError(_))
+            ));
+            req.write_streamed_tvp_cells(&[SqlType::Int(Some(value))])
+                .await
+                .unwrap();
+            req.begin_streamed_tvp_cell().await.unwrap();
+            assert!(matches!(
+                req.write_streamed_tvp_cells(&[SqlType::Int(Some(0))]).await,
+                Err(Error::UsageError(_))
+            ));
+            req.write_streamed_chunk(&[0xAA, 0xBB]).await.unwrap();
+            req.end_streamed_tvp_cell().await.unwrap();
+            assert!(matches!(
+                req.end_execute_prepared_param(&mut stmt, &mut orphan)
+                    .await
+                    .unwrap(),
+                StreamedParamStatus::Complete(_)
+            ));
+            assert!(orphan.is_none());
+            assert_eq!(mars.get_prepared_handle(stmt.id().unwrap()), Some(77));
+        }
+        assert_eq!(mars.get_prepared_handle(released_orphan.unwrap()), None);
+        {
+            let packets = packets.lock().unwrap();
+            assert_eq!(packets.len(), 3);
+            assert!(packets[0].windows(4).any(|w| w == [0xff, 0xff, 13, 0]));
+            assert!(packets[1].windows(4).any(|w| w == [0xff, 0xff, 15, 0]));
+            assert!(packets[2].windows(4).any(|w| w == [0xff, 0xff, 12, 0]));
+            for (payload, value) in [(&packets[0], 7i32), (&packets[2], 8)] {
+                assert!(payload.windows(4).any(|w| w == value.to_le_bytes()));
+                assert!(payload.windows(2).any(|w| w == [0xAA, 0xBB]));
+            }
+        }
+        req.execute("SELECT 1".to_string(), ()).await.unwrap();
+        req.close_query().await.unwrap();
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn parked_prepared_tvp_cancel_or_drop_settles_before_reuse() {
+        use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::StatusFlags;
+        use crate::message::transaction_management::TransactionIsolationLevel;
+
+        for cancel in [false, true] {
+            for flush in [false, true] {
+                let frames = Arc::new(Mutex::new(Vec::new()));
+                let observed = Arc::clone(&frames);
+                let frame_arrived = Arc::new(tokio::sync::Notify::new());
+                let notify = Arc::clone(&frame_arrived);
+                let (mut client, mars, peer) = start_mars_duplex_observed(
+                    test_template(),
+                    create_test_negotiated_settings_internal(),
+                    |_, _, sql, _| {
+                        assert_eq!(sql, "SELECT 1");
+                        DuplexReply::Tokens(tds_int_row_tokens(1))
+                    },
+                    move |sid, kind, status| {
+                        if kind == 0x03 {
+                            observed.lock().unwrap().push((sid, status));
+                            notify.notify_one();
+                        }
+                    },
+                );
+                let mut req = client.create_request().unwrap();
+                let mut sibling = client.create_request().unwrap();
+                let mut stmt = PreparedStatement::new("SELECT COUNT(*) FROM @t");
+                let orphan_id = mars.alloc_statement_id();
+                mars.insert_prepared_handle(orphan_id, 42);
+                let mut orphan = Some(orphan_id);
+                let table = RpcParameter::data_at_exec_table(
+                    Some("@t".to_string()),
+                    StatusFlags::NONE,
+                    TvpTypeName::new(Some("dbo".to_string()), "Items".to_string()),
+                    vec![TvpColumnDef::new(SqlType::VarBinaryMax(None))],
+                );
+                assert!(matches!(
+                    req.begin_execute_prepared(&mut stmt, vec![table], &mut orphan, ())
+                        .await
+                        .unwrap(),
+                    StreamedParamStatus::NeedData { .. }
+                ));
+                req.begin_streamed_tvp_cell().await.unwrap();
+                if flush {
+                    req.write_streamed_chunk(&vec![0xAB; 8192]).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let notified = frame_arrived.notified();
+                            if !frames.lock().unwrap().is_empty() {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .expect("streamed packet reached the peer");
+                }
+                assert!(matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        req.begin_transaction_with_options(
+                            TransactionIsolationLevel::ReadCommitted,
+                            None,
+                            ()
+                        )
+                    )
+                    .await
+                    .expect("reentrant transaction must fail promptly"),
+                    Err(Error::UsageError(_))
+                ));
+                sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+                sibling.close_query().await.unwrap();
+                let retained = if cancel {
+                    req.cancel_streamed_write().await.unwrap();
+                    Some(req)
+                } else {
+                    drop(req);
+                    None
+                };
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.wait_for_mars_idle(None, None),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "parked stream settlement stalled: cancel={cancel} flush={flush} active={}",
+                        mars.active_request_count()
+                    )
+                })
+                .unwrap();
+                assert!(!mars.is_dead());
+                assert_eq!(client.active_mars_request_count(), 0);
+                assert!(mars.txn_barrier.try_write().is_ok());
+                assert!(stmt.id().is_none());
+                assert_eq!(orphan, Some(orphan_id));
+                assert_eq!(mars.get_prepared_handle(orphan_id), Some(42));
+                if flush {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            let notified = frame_arrived.notified();
+                            if frames
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|(_, status)| status & 3 == 3)
+                            {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    })
+                    .await
+                    .expect("withdrawal must reach the peer with EOM | IGNORE");
+                } else {
+                    assert!(frames.lock().unwrap().is_empty());
+                }
+                sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+                sibling.close_query().await.unwrap();
+                drop(retained);
+                drop(sibling);
+                client.close_connection().await.unwrap();
+                peer.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_prepared_stream_validates_narrow_values_after_resync() {
+        use crate::datatypes::sql_string::SqlString;
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{StatusFlags, StreamedSqlType};
+
+        const LATIN1: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+        const JAPANESE: [u8; 5] = [0x11, 0x04, 0xD0, 0x00, 0x00];
+        let payloads = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured = Arc::clone(&payloads);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probe_count = Arc::clone(&probes);
+        let (mut client, mars, peer) = start_mars_duplex_raw(move |_, kind, sql, payload| {
+            if kind == 0x03 {
+                captured.lock().unwrap().push(payload.to_vec());
+                return DuplexReply::Tokens(tds_int_row_tokens(1));
+            }
+            assert_eq!(sql, ENV_RESYNC_QUERY);
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            DuplexReply::Tokens(tds_env_probe_tokens("master", "us_english", LATIN1))
+        });
+        let stale = SqlCollation::try_from(&JAPANESE[..]).unwrap();
+        {
+            let mut env = mars.shared_env.lock().unwrap();
+            env.database_collation = stale;
+            env.login_database_collation = stale;
+            env.env_state_uncertain = true;
+        }
+        mars.negotiated_template.lock().unwrap().database_collation = stale;
+        let mut req = client.create_request().unwrap();
+        let mut stmt = PreparedStatement::new("SELECT @s, @p");
+        let mut orphan = None;
+        let params = vec![
+            RpcParameter::data_at_exec(
+                Some("@s".to_string()),
+                StatusFlags::NONE,
+                StreamedSqlType::VarBinaryMax,
+            ),
+            RpcParameter::new(
+                Some("@p".to_string()),
+                StatusFlags::NONE,
+                SqlType::Varchar(Some(SqlString::from_utf8_string("§§§".to_string())), 64),
+            )
+            .with_narrow_string_byte_limit(4),
+        ];
+        assert!(matches!(
+            req.begin_execute_prepared(&mut stmt, params, &mut orphan, ())
+                .await
+                .unwrap(),
+            StreamedParamStatus::NeedData { .. }
+        ));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        req.write_streamed_chunk(b"ok").await.unwrap();
+        assert!(matches!(
+            req.end_execute_prepared_param(&mut stmt, &mut orphan)
+                .await
+                .unwrap(),
+            StreamedParamStatus::Complete(StatementResult::Rows)
+        ));
+        req.close_query().await.unwrap();
+        {
+            let packets = payloads.lock().unwrap();
+            assert_eq!(packets.len(), 1);
+            assert!(packets[0].windows(3).any(|w| w == [0xA7, 0xA7, 0xA7]));
+            assert!(packets[0].windows(5).any(|w| w == LATIN1));
+        }
+        client.close_connection().await.unwrap();
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_inflight_request_tvp_write_releases_admission() {
+        use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::StatusFlags;
+
+        let packets = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&packets);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&arrived);
+        let (mut client, mars, peer) = start_mars_duplex_observed(
+            test_template(),
+            create_test_negotiated_settings_internal(),
+            |_, _, sql, _| {
+                assert_eq!(sql, "SELECT 1");
+                DuplexReply::Tokens(tds_int_row_tokens(1))
+            },
+            move |_, kind, _| {
+                if kind == 0x03 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            },
+        );
+        let mut req = client.create_request().unwrap();
+        let mut stmt = PreparedStatement::new("SELECT COUNT(*) FROM @t");
+        let mut orphan = None;
+        let table = RpcParameter::data_at_exec_table(
+            Some("@t".to_string()),
+            StatusFlags::NONE,
+            TvpTypeName::new(Some("dbo".to_string()), "Items".to_string()),
+            vec![TvpColumnDef::new(SqlType::VarBinaryMax(None))],
+        );
+        req.begin_execute_prepared(&mut stmt, vec![table], &mut orphan, ())
+            .await
+            .unwrap();
+        req.begin_streamed_tvp_cell().await.unwrap();
+        {
+            let bytes = vec![0xA5; 256 * 1024];
+            let mut write = std::pin::pin!(req.write_streamed_chunk(&bytes));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let notified = arrived.notified();
+                    if packets.load(Ordering::SeqCst) >= 16 {
+                        break;
+                    }
+                    tokio::select! {
+                        result = &mut write => panic!("write finished before credit was exhausted: {result:?}"),
+                        _ = notified => {}
+                    }
+                }
+            })
+            .await
+            .expect("peer must observe a blocked multi-packet write");
+        }
+        let idle = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.wait_for_mars_idle(None, None),
+        )
+        .await
+        .expect("interrupted write must release admission");
+        assert!(idle.is_ok() || matches!(idle, Err(Error::ConnectionClosed(_))));
+        assert_eq!(mars.active_request_count(), 0);
+        assert!(stmt.id().is_none());
+        if !mars.is_dead() {
+            let mut sibling = client.create_request().unwrap();
+            sibling.execute("SELECT 1".to_string(), ()).await.unwrap();
+            sibling.close_query().await.unwrap();
+            client.close_connection().await.unwrap();
+        }
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_request_tvp_write_releases_retained_request() {
+        use crate::datatypes::sql_tvp::{TvpColumnDef, TvpTypeName};
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::StatusFlags;
+
+        let packets = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&packets);
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::clone(&arrived);
+        let (mut client, mars, peer) = start_mars_duplex_observed(
+            test_template(),
+            create_test_negotiated_settings_internal(),
+            |_, _, _, _| panic!("the streamed RPC must not finish"),
+            move |_, kind, _| {
+                if kind == 0x03 {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    notify.notify_one();
+                }
+            },
+        );
+        let mut req = client.create_request().unwrap();
+        let mut stmt = PreparedStatement::new("SELECT COUNT(*) FROM @t");
+        let mut orphan = None;
+        let table = RpcParameter::data_at_exec_table(
+            Some("@t".to_string()),
+            StatusFlags::NONE,
+            TvpTypeName::new(Some("dbo".to_string()), "Items".to_string()),
+            vec![TvpColumnDef::new(SqlType::VarBinaryMax(None))],
+        );
+        req.begin_execute_prepared(&mut stmt, vec![table], &mut orphan, ())
+            .await
+            .unwrap();
+        req.begin_streamed_tvp_cell().await.unwrap();
+        let bytes = vec![0xA5; 256 * 1024];
+        let mut write = Box::pin(req.write_streamed_chunk(&bytes));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = arrived.notified();
+                if packets.load(Ordering::SeqCst) >= 16 {
+                    break;
+                }
+                tokio::select! {
+                    result = &mut write => panic!("write finished before disconnect: {result:?}"),
+                    _ = notified => {}
+                }
+            }
+        })
+        .await
+        .expect("peer must observe a blocked multi-packet write");
+        peer.abort();
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut write)
+            .await
+            .expect("disconnect must end the write");
+        assert!(result.is_err(), "disconnected write succeeded");
+        drop(write);
+        assert!(mars.is_dead());
+        assert!(req.inner.is_none());
+        assert_eq!(mars.active_request_count(), 0);
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                client.wait_for_mars_idle(None, None)
+            )
+            .await
+            .expect("failed write must release admission"),
+            Err(Error::ConnectionClosed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn request_streamed_rpc_accepts_deferred_value() {
+        use crate::datatypes::sqltypes::SqlType;
+        use crate::message::parameters::rpc_parameters::{StatusFlags, StreamedSqlType};
+
+        for prepared in [false, true] {
+            let payloads = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+            let captured = Arc::clone(&payloads);
+            let (mut client, _mars, peer) = start_mars_duplex_raw(move |_, kind, _, payload| {
+                assert_eq!(kind, 0x03);
+                captured.lock().unwrap().push(payload.to_vec());
+                DuplexReply::Tokens(tds_done_token(0, 0).to_vec())
+            });
+            let mut req = client.create_request().unwrap();
+            let mut stmt = PreparedStatement::new("SELECT @a, @b");
+            let mut orphan = None;
+            let params = vec![
+                RpcParameter::data_at_exec(
+                    Some("@a".to_string()),
+                    StatusFlags::NONE,
+                    StreamedSqlType::VarBinaryMax,
+                ),
+                RpcParameter::new(
+                    Some("@b".to_string()),
+                    StatusFlags::NONE,
+                    SqlType::Int(None),
+                )
+                .into_deferred_data_at_exec()
+                .unwrap(),
+            ];
+            let status = if prepared {
+                req.begin_execute_prepared(&mut stmt, params, &mut orphan, ())
+                    .await
+            } else {
+                req.begin_sp_executesql("SELECT @a, @b".to_string(), params, ())
+                    .await
+            }
+            .unwrap();
+            assert!(
+                matches!(status, StreamedParamStatus::NeedData { ref param_name } if param_name == "@a")
+            );
+            req.write_streamed_chunk(&[0xAA, 0xBB]).await.unwrap();
+            let status = if prepared {
+                req.end_execute_prepared_param(&mut stmt, &mut orphan).await
+            } else {
+                req.end_streamed_param().await
+            }
+            .unwrap();
+            assert!(
+                matches!(status, StreamedParamStatus::NeedData { ref param_name } if param_name == "@b")
+            );
+            let value = RpcParameter::new(
+                Some("@b".to_string()),
+                StatusFlags::NONE,
+                SqlType::Int(Some(123)),
+            );
+            let status = if prepared {
+                req.end_execute_prepared_param_with_deferred_value(&mut stmt, &mut orphan, value)
+                    .await
+            } else {
+                req.end_streamed_param_with_deferred_value(value).await
+            }
+            .unwrap();
+            assert!(matches!(status, StreamedParamStatus::Complete(_)));
+            {
+                let packets = payloads.lock().unwrap();
+                assert_eq!(packets.len(), 1);
+                assert!(packets[0].windows(4).any(|w| w == [123, 0, 0, 0]));
+                assert!(packets[0].windows(2).any(|w| w == [0xAA, 0xBB]));
+            }
+            assert!(matches!(req.advance().await.unwrap(), StatementResult::End));
+            client.close_connection().await.unwrap();
+            peer.abort();
+        }
+    }
+
     enum DuplexReply {
         Tokens(Vec<u8>),
         HoldForAttention(Arc<tokio::sync::Notify>),
@@ -7024,6 +7676,19 @@ mod tests {
     where
         F: Fn(u16, u8, &str, &[u8]) -> DuplexReply + Send + Sync + 'static,
     {
+        start_mars_duplex_observed(template, ns, respond, |_, _, _| {})
+    }
+
+    fn start_mars_duplex_observed<F, O>(
+        template: SmpTransportTemplate,
+        ns: NegotiatedSettings,
+        respond: F,
+        observe: O,
+    ) -> (TdsClient, Arc<MarsConnection>, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u16, u8, &str, &[u8]) -> DuplexReply + Send + Sync + 'static,
+        O: Fn(u16, u8, u8) + Send + Sync + 'static,
+    {
         use crate::connection::transport::any_transport::AnyTransport;
         use crate::connection::transport::network_transport::NetworkTransport;
         use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
@@ -7080,6 +7745,7 @@ mod tests {
                         }
                         let pkt_type = payload[0];
                         let status = payload[1];
+                        observe(hdr.sid, pkt_type, status);
                         let mut send_data = |tokens: &[u8]| {
                             let sseq = server_seq.entry(hdr.sid).or_insert(0);
                             *sseq = sseq.wrapping_add(1);
@@ -7097,6 +7763,14 @@ mod tests {
                             // ATTENTION -> DONE_ATTN
                             message_bufs.remove(&hdr.sid);
                             let frame = send_data(&tds_done_token(0x0020, 0));
+                            if server_write.lock().await.write_all(&frame).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if status & 0x02 != 0 {
+                            message_bufs.remove(&hdr.sid);
+                            let frame = send_data(&tds_done_token(0, 0));
                             if server_write.lock().await.write_all(&frame).await.is_err() {
                                 break;
                             }
@@ -8255,6 +8929,7 @@ mod tests {
             "execute_stored_procedure",
             "execute_prepared",
             "begin_sp_executesql",
+            "begin_execute_prepared",
         ] {
             let (mut client, mars, peer, probe_count, probe_arrived, probe_release, _gate) =
                 make_gated_server("A_DB", "D_DB");
@@ -8327,6 +9002,32 @@ mod tests {
                             let done = probing.end_streamed_param().await.unwrap();
                             assert!(matches!(
                                 done,
+                                StreamedParamStatus::Complete(StatementResult::Rows)
+                            ));
+                        }
+                        "begin_execute_prepared" => {
+                            let mut stmt = PreparedStatement::new("SELECT @s");
+                            let mut orphan = None;
+                            let status = probing
+                                .begin_execute_prepared(
+                                    &mut stmt,
+                                    vec![RpcParameter::data_at_exec(
+                                        Some("@s".to_string()),
+                                        StatusFlags::NONE,
+                                        StreamedSqlType::VarBinaryMax,
+                                    )],
+                                    &mut orphan,
+                                    (),
+                                )
+                                .await
+                                .unwrap();
+                            assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+                            probing.write_streamed_chunk(b"x").await.unwrap();
+                            assert!(matches!(
+                                probing
+                                    .end_execute_prepared_param(&mut stmt, &mut orphan)
+                                    .await
+                                    .unwrap(),
                                 StreamedParamStatus::Complete(StatementResult::Rows)
                             ));
                         }

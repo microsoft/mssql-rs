@@ -1126,6 +1126,12 @@ async fn mars_request_futures_stay_small() {
         &mut orphaned,
         (),
     ));
+    let begin_execute_prepared = std::mem::size_of_val(&request.begin_execute_prepared(
+        &mut prepared,
+        Vec::new(),
+        &mut orphaned,
+        (),
+    ));
     let begin_transaction = std::mem::size_of_val(&request.begin_transaction_with_options(
         TransactionIsolationLevel::NoChange,
         None,
@@ -1136,7 +1142,13 @@ async fn mars_request_futures_stay_small() {
     let advance = std::mem::size_of_val(&request.advance());
     let advance_to_rows = std::mem::size_of_val(&request.advance_to_rows());
     let write_streamed_chunk = std::mem::size_of_val(&request.write_streamed_chunk(&[]));
+    let write_streamed_tvp_cells = std::mem::size_of_val(&request.write_streamed_tvp_cells(&[]));
+    let begin_streamed_tvp_cell = std::mem::size_of_val(&request.begin_streamed_tvp_cell());
+    let end_streamed_tvp_cell = std::mem::size_of_val(&request.end_streamed_tvp_cell());
     let end_streamed_param = std::mem::size_of_val(&request.end_streamed_param());
+    let end_execute_prepared_param = std::mem::size_of_val(
+        &request.end_execute_prepared_param(&mut prepared, &mut orphaned),
+    );
     let abandon_query = std::mem::size_of_val(&request.abandon_query(0));
     let close_query = std::mem::size_of_val(&request.close_query());
 
@@ -1146,12 +1158,17 @@ async fn mars_request_futures_stay_small() {
         ("begin_sp_executesql", begin_sp_executesql),
         ("execute_stored_procedure", execute_stored_procedure),
         ("execute_prepared", execute_prepared),
+        ("begin_execute_prepared", begin_execute_prepared),
         ("begin_transaction_with_options", begin_transaction),
         ("acquire_session_mut", acquire_session_mut),
         ("advance", advance),
         ("advance_to_rows", advance_to_rows),
         ("write_streamed_chunk", write_streamed_chunk),
+        ("write_streamed_tvp_cells", write_streamed_tvp_cells),
+        ("begin_streamed_tvp_cell", begin_streamed_tvp_cell),
+        ("end_streamed_tvp_cell", end_streamed_tvp_cell),
         ("end_streamed_param", end_streamed_param),
+        ("end_execute_prepared_param", end_execute_prepared_param),
         ("abandon_query", abandon_query),
         ("close_query", close_query),
     ] {
