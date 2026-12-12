@@ -109,7 +109,8 @@ the changed code for the pattern the new guidance names, not only the spot the f
 ### 6. Reply
 
 Reply inside the thread, not as a top-level PR comment. Use brief, technical, executive bullets:
-one line each, at most six.
+at most six one-line bullets for the core fields below, plus an optional **Alternatives
+considered** bullet (seven top-level bullets max).
 
 - **Fix:** what changed (`sha`)
 - **Root cause:** the mechanism
@@ -117,6 +118,13 @@ one line each, at most six.
 - **Variants:** how many were found, then fixed / tracked #issue / none
 - **Regression test:** the test that failed before the fix, and how it was falsified
 - **Prevention:** pattern → home § section (`sha`)
+- **Alternatives considered:** *(optional)* options not chosen with the concrete reason for each,
+  why the chosen fix wins, and what would make another option worthwhile later
+
+Include **Alternatives considered** only when a finding offers or implies more than one reasonable
+fix (including fixes suggested by the reviewer); omit it for single-fix findings. Keep the other
+bullets brief; **Alternatives considered** may use concise sub-bullets when comparing multiple
+options.
 
 For `decline`, give only **Decision** and **Evidence** bullets. For `dedupe`, link the owning
 thread. Resolve the thread only after the fix is pushed and its validation is green.
@@ -131,4 +139,5 @@ preventions that landed, listed by home (file and section).
 - Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
 - A prevention landed in the same change for every escaped class.
 - Prevention names a pattern and a guidance home, never a specific test or function.
-- Replies follow the template and link the commits, tests and issues.
+- Replies follow the template, link the commits, tests and issues, and include
+  **Alternatives considered** when a finding offers or implies more than one reasonable fix.
