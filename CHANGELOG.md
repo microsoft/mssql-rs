@@ -311,6 +311,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   `default-features = false` restores native-tls throughout. Handshake failures
   surface as `Error::TlsHandshakeError` on every engine.
 
+- `mssql-tds`: `TdsClient::try_read_row_column_into` and
+  `TdsClient::read_row_column_into` read a pull-cursor column into the
+  caller's `RowWriter` and report a `ColumnRead`, so a caller that keeps its
+  own storage does not materialize each value.
+
+- `mssql-tds`: `ResolvedDecoder::restart_without_bom_handling` starts a new
+  stream in an existing decoder, keeping its `encoding_rs` allocation.
+
 - Initial public release of the mssql-rs workspace.
 
 ### Changed
@@ -421,10 +429,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   from for the life of the process; a rotated secret creates a new cache entry
   rather than replacing the old one.
 
+- `mssql-odbc`: integer, float, `bit`, `decimal`, `money`, GUID and date/time
+  values read as character data, binary read as binary or as hex characters,
+  and strings read as `SQL_C_WCHAR`, or as `SQL_C_CHAR` when they are ASCII,
+  already in the client's single-byte code page, or the client code page is
+  UTF-8 (on Windows, in any client code page), are delivered without a heap
+  allocation per value, through bound columns or `SQLGetData`; values read
+  through `SQLGetData` keep their storage for the next row. On Windows that
+  per-row allocation could make the heap re-initialize memory on every row
+  once another thread shared it, roughly doubling bound fetch time with MARS
+  on.
+
+- `mssql-tds`: the row cursor parks each row it positions, through
+  `next_row_cursor`, `try_next_row_cursor` or a peek past the current row, in
+  the allocation the previous row finished with, so reading rows one at a
+  time no longer allocates per row.
+
+- `mssql-tds`: once a PLP value has been read to its end, the row's next
+  column, or the next row when the value was the row's last column, is read
+  from buffered bytes instead of through the async path, and a paused PLP
+  column reuses the previous one's allocation, so reading such rows one
+  column at a time no longer allocates per row.
+
+- `mssql-odbc`: columns read through `SQLGetData` after a `MAX` column decode
+  into the storage of the column's previous value, a row read only in part
+  hands its storage to a later fetch, and bound columns after a `MAX` column
+  are written straight into their buffers, so none of these allocate per
+  row.
+
+- `mssql-odbc`: `vector` values read as `SQL_C_CHAR` or `SQL_C_WCHAR`, bound
+  or through `SQLGetData`, are written straight into the application buffer
+  instead of through a `String` per value and one per element.
+
+- `mssql-odbc`: bound `MAX` columns convert through buffers and decoders each
+  statement keeps between fetches, take their encodings from the cursor's
+  metadata instead of a per-fetch snapshot, and read chunks already buffered
+  without entering the async runtime, so delivering them no longer
+  allocates per value.
+
+- `mssql-odbc`: `MAX` values read in chunks through `SQLGetData` reuse the
+  conversion buffers and decoder the statement keeps (up to 64 KiB per
+  buffer), decode UTF-16 straight into the pending text, check a Windows
+  client code page for lost characters one character at a time on the stack,
+  and write hex digit by digit, so chunked reads no longer allocate per
+  chunk or per value. Bound `nvarchar(max)` columns read as `SQL_C_CHAR` by
+  a UTF-8 client no longer allocate per chunk either.
+
 - `mssql-odbc`: on a MARS connection, each `SQLFetch` and `SQLGetData` call
   finds its statement's session with one lookup and without SipHash, which
   removed the per-call cost MARS added to single-row fetches and
   `SQLGetData` probes.
+
+- `mssql-tds`: on a MARS connection, request packets that the multiplexer's
+  writer task sends fill the buffers of frames it already wrote instead of
+  allocating one per packet; a connection keeps at most four such buffers,
+  each no larger than the largest packet it carried.
+
+- `mssql-tds`: a MARS session whose receive window grew keeps its growth in
+  the session cache and is reused first, instead of being closed, so the next
+  large read starts at the grown window rather than on a new session that
+  ramps up from 512 KiB again. With TLS, a 1 MiB read through the primary
+  client took 6.0 ms instead of 10.6 ms (7.6 ms without MARS) on SQL Server
+  2025. A request on that session can buffer up to 8 MiB when read slowly;
+  the cache keeps one such session, so a connection still holds at most one
+  grown window.
+
+- `mssql-tds`: on a MARS connection, a request packet that waits for SQL
+  Server's send credit is written on the sending thread, with the packet after
+  it, instead of being handed to the multiplexer's writer task, saving a thread
+  wake per credit round trip. With TLS on SQL Server 2025, a 1 MiB batch took
+  9% less time and 38% less client CPU.
 
 ### Removed
 
@@ -437,6 +511,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   federated-auth flows.
 
 ### Fixed
+
+- `mssql-tds`: `try_read_row_column` and `try_read_row_plp_complete` no longer
+  open a non-NULL Always Encrypted `MAX` value from buffered bytes, which
+  returned its ciphertext. They now leave it to `read_row_column`, which
+  reports that streaming encrypted `MAX` values is not supported.
 
 - `mssql-tds`: a piggybacked prepexec orphan is now retained when cancellation,
   a timeout, or a serialization failure prevents any send, so its release can

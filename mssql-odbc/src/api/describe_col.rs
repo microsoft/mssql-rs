@@ -31,6 +31,7 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// when non-null, must be writable for `buffer_length` UTF-16 code units. Every
 /// other output pointer, when non-null, must be writable for one value of its
 /// pointed-to type.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn sql_describe_col_w(
     statement_handle: SqlHandle,
@@ -79,6 +80,7 @@ pub(crate) unsafe fn sql_describe_col_w(
 /// when non-null, must be writable for `buffer_length` UTF-16 code units. Every
 /// other output pointer, when non-null, must be writable for one value of its
 /// pointed-to type.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sql_describe_col_w_impl(
     statement_handle: SqlHandle,

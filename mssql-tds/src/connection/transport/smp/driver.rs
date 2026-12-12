@@ -737,7 +737,7 @@ pub(crate) enum SmpDriverCmd {
     },
     Data {
         entry: Arc<SmpSessionEntry>,
-        /// The whole frame: a zeroed `SMP_HEADER_SIZE` slot the driver stamps at
+        /// The whole frame: an `SMP_HEADER_SIZE` slot the driver stamps at
         /// wire-commit time, followed by the payload.
         frame: Vec<u8>,
         deadline: Option<Instant>,
@@ -768,7 +768,8 @@ enum WriteState {
         buf: Vec<u8>,
         cursor: usize,
         deadline: Option<Instant>,
-        /// `buf` is the driver's coalescing buffer, kept for reuse once written.
+        /// `buf` is the driver's coalescing buffer, kept for reuse once written;
+        /// otherwise a sender's `DATA` frame, handed back for a later one.
         reusable: bool,
     },
     /// All bytes accepted by `poll_write`; now flushing transport buffers.
@@ -1073,6 +1074,8 @@ impl SmpDriver {
                     let (written, reusable, deadline) = (std::mem::take(buf), *reusable, *deadline);
                     if reusable {
                         io.coalesce_buf = written;
+                    } else {
+                        self.shared.recycle_frame(written);
                     }
                     io.write = WriteState::Flushing { deadline };
                 }
@@ -1137,10 +1140,14 @@ impl SmpDriver {
                     if !reusable {
                         let mut joined = take_coalesce_buf(&mut io.coalesce_buf);
                         joined.extend_from_slice(&buf);
-                        buf = joined;
+                        self.shared
+                            .recycle_frame(std::mem::replace(&mut buf, joined));
                         reusable = true;
                     }
                     buf.extend_from_slice(next.bytes.as_slice());
+                    if let FrameBytes::Data(frame) = next.bytes {
+                        self.shared.recycle_frame(frame);
+                    }
                     io.batch_done.extend(next.done_tx);
                     deadline = earliest(deadline, next.deadline);
                 }
@@ -2088,6 +2095,207 @@ mod tests {
         assert_eq!((hdr.seqnum, body.as_slice()), (1, &b"raced"[..]));
     }
 
+    /// Spends `session`'s initial send window of four packets, reading each frame.
+    async fn spend_window(session: &SmpSession, server_io: &mut DuplexStream) {
+        for seq in 1..=INITIAL_SMP_WINDOW {
+            session
+                .send_data(&[seq as u8; 8], None, None)
+                .await
+                .unwrap();
+            let (hdr, _) = read_smp_frame(server_io).await;
+            assert_eq!(hdr.seqnum, seq);
+        }
+    }
+
+    /// A frame its sender did not ask to write inline is written on the sender's
+    /// thread once the credit it suspended for comes: the sender waited anyway,
+    /// and a hand-off to the driver task would add a wake. The send reports the
+    /// wait.
+    #[tokio::test]
+    async fn a_send_suspended_for_the_peers_credit_is_written_inline() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        spend_window(&session, &mut server_io).await;
+
+        let send = session.send_data_with_hook(b"fifth", None, None, false, false, || {});
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "out of credit");
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        let sent = send.await;
+        assert!(matches!(sent, Ok(true)), "{sent:?}");
+        assert_eq!(mux.data_frame_paths(), (5, 0), "(inline, queued)");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (5, &b"fifth"[..]));
+    }
+
+    /// A send out of credit whose `ACK` already arrived, read by the sender itself
+    /// while a response streams, completes without suspending: it never yielded,
+    /// so it neither counts as waiting for the peer nor is written inline.
+    /// Otherwise a long message could be written whole without yielding.
+    #[tokio::test]
+    async fn a_wait_ended_by_an_ack_already_arrived_does_not_count() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let streaming = mux.open_session().unwrap();
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN 0
+        let _ = read_smp_frame(&mut server_io).await; // SYN 1
+        streaming.set_streaming(true);
+        for seq in 1..=INITIAL_SMP_WINDOW {
+            session
+                .send_data(&[seq as u8; 8], None, None)
+                .await
+                .unwrap();
+            let (hdr, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.sid, hdr.seqnum), (1, seq));
+        }
+        write_smp_frame(&mut server_io, SmpHeader::ack(1, 0, 6), &[]).await;
+
+        let sent = session
+            .send_data_with_hook(b"fifth", None, None, false, false, || {})
+            .now_or_never();
+        assert!(matches!(sent, Some(Ok(false))), "{sent:?}");
+        assert_eq!(mux.data_frame_paths(), (4, 1), "(inline, queued)");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (5, &b"fifth"[..]));
+    }
+
+    /// A send parked for credit and cancelled before it runs again fails without
+    /// writing or queueing its frame, though the credit came meanwhile.
+    #[tokio::test]
+    async fn a_parked_send_cancelled_as_its_credit_comes_writes_nothing() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        spend_window(&session, &mut server_io).await;
+
+        let cancel = CancelHandle::new();
+        let send = session.send_data_with_hook(b"fifth", None, Some(&cancel), false, false, || {});
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "out of credit");
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        wait_for_peer_window(&session, 6).await;
+        cancel.cancel();
+        let sent = send.await;
+        assert!(
+            matches!(sent, Err(Error::OperationCancelledError(_))),
+            "{sent:?}"
+        );
+        assert_eq!(mux.data_frame_paths(), (4, 0), "nothing written or queued");
+    }
+
+    /// A send parked for credit whose deadline passes before it runs again fails
+    /// without writing or queueing its frame, though the credit came meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_send_past_its_deadline_as_its_credit_comes_writes_nothing() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        spend_window(&session, &mut server_io).await;
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let send = session.send_data_with_hook(b"fifth", Some(deadline), None, false, false, || {});
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "out of credit");
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        wait_for_peer_window(&session, 6).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let sent = send.await;
+        assert!(matches!(sent, Err(Error::TimeoutError(_))), "{sent:?}");
+        assert_eq!(mux.data_frame_paths(), (4, 0), "nothing written or queued");
+    }
+
+    fn strict_schannel(
+        inner: DuplexStream,
+        violation: &Arc<AtomicBool>,
+    ) -> StrictSchannelMockStream {
+        StrictSchannelMockStream {
+            inner,
+            max_chunk: 7,
+            pending_every: 3,
+            write_calls: 0,
+            write_in_progress: false,
+            flush_during_pending_write: Arc::clone(violation),
+        }
+    }
+
+    /// A frame written on its sender's thread after a credit wait, which the stream
+    /// takes only in part, is finished by the driver task: a sender awaiting the
+    /// write hears that it waited for the peer once the frame is on the wire, and
+    /// the frame was committed once.
+    #[tokio::test]
+    async fn a_frame_written_after_a_credit_wait_and_finished_by_the_driver_reports_the_wait() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let violation = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(strict_schannel(client_io, &violation)),
+            INITIAL_SMP_WINDOW,
+        );
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        spend_window(&session, &mut server_io).await;
+
+        let commits = AtomicUsize::new(0);
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let send = session.send_data_with_hook(payload, None, None, true, false, || {
+            commits.fetch_add(1, Ordering::SeqCst);
+        });
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "out of credit");
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        let sent = send.await;
+        assert!(matches!(sent, Ok(true)), "{sent:?}");
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert_eq!(mux.data_frame_paths(), (5, 0), "(inline, queued)");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (5, &payload[..]));
+        assert!(!violation.load(Ordering::SeqCst));
+    }
+
+    /// A cancel that lands as a frame written after a credit wait is committed
+    /// wins, as for any frame found written: the driver task still finishes the
+    /// frame, and the sender hears that its request was cancelled after it was
+    /// sent.
+    #[tokio::test]
+    async fn a_cancel_as_a_frame_written_after_a_credit_wait_commits_wins() {
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let violation = Arc::new(AtomicBool::new(false));
+        let mux = SmpMultiplexer::start(
+            Box::new(strict_schannel(client_io, &violation)),
+            INITIAL_SMP_WINDOW,
+        );
+        let session = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        spend_window(&session, &mut server_io).await;
+
+        let cancel = CancelHandle::new();
+        let child = cancel.child_handle();
+        let commits = AtomicUsize::new(0);
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let send = session.send_data_with_hook(payload, None, Some(&child), true, false, || {
+            commits.fetch_add(1, Ordering::SeqCst);
+            cancel.cancel();
+        });
+        tokio::pin!(send);
+        assert!(futures::poll!(&mut send).is_pending(), "out of credit");
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 6), &[]).await;
+        let sent = send.await;
+        assert!(
+            matches!(&sent, Err(Error::OperationCancelledError(m))
+                if m == "SMP send cancelled while flushing frame"),
+            "{sent:?}"
+        );
+        assert_eq!(commits.load(Ordering::SeqCst), 1);
+        assert_eq!(mux.data_frame_paths(), (5, 0), "(inline, queued)");
+        let (hdr, body) = read_smp_frame(&mut server_io).await;
+        assert_eq!((hdr.seqnum, body.as_slice()), (5, &payload[..]));
+        assert!(!violation.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn zero_byte_data_and_coalesced_over_32k_and_split_payloads() {
         let (client_io, mut server_io) = tokio::io::duplex(512 * 1024);
@@ -2913,7 +3121,7 @@ mod tests {
         let sent = session
             .send_data_with_hook(b"more", None, None, false, false, || {})
             .now_or_never();
-        assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
+        assert!(matches!(sent, Some(Ok(false))), "{sent:?}");
         assert!(mux.shared.has_queued_cmds(), "queued, not written");
         let (hdr, body) = read_smp_frame(&mut server_io).await;
         assert_eq!((hdr.seqnum, body.as_slice()), (1, &b"more"[..]));
@@ -2956,7 +3164,7 @@ mod tests {
         let first = queued
             .send_data_with_hook(b"queued", None, None, false, false, || {})
             .now_or_never();
-        assert!(matches!(first, Some(Ok(()))), "queued without waiting");
+        assert!(matches!(first, Some(Ok(false))), "queued without waiting");
 
         let second = other.send_data(b"other", None, None);
         tokio::pin!(second);
@@ -3057,7 +3265,7 @@ mod tests {
         let sent = session
             .send_data_with_hook(payload, None, None, false, true, || {})
             .now_or_never();
-        assert!(matches!(sent, Some(Ok(()))), "{sent:?}");
+        assert!(matches!(sent, Some(Ok(false))), "{sent:?}");
         let cell = mux.read_cell().unwrap();
         let cursor = match &cell.io.lock().unwrap().write {
             WriteState::Writing { cursor, .. } => *cursor,
@@ -4155,6 +4363,125 @@ mod tests {
         }
     }
 
+    /// A queued frame's payload: its length and bytes differ from the frames
+    /// around it, so a buffer kept with a previous frame's bytes corrupts it.
+    fn queued_payload(sid: u16, seq: u32) -> Vec<u8> {
+        let len = 40 + (usize::from(sid) * 97 + seq as usize * 61) % 300;
+        vec![(sid as u8).wrapping_mul(16).wrapping_add(seq as u8); len]
+    }
+
+    fn counting_stream(client_io: DuplexStream, delimits: bool) -> CountingWrites {
+        CountingWrites {
+            inner: client_io,
+            delimits,
+            writes: Arc::new(AtomicUsize::new(0)),
+            flushes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Waits until the `ACK` granting `session` the peer's window up to `window`
+    /// was dispatched, rather than for a time that may end before it.
+    async fn wait_for_peer_window(session: &SmpSession, window: u32) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while session.peer_window() != window {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the ACK is dispatched");
+    }
+
+    /// A frame queued after the one before it was written fills that frame's
+    /// buffer, so a long message allocates one: over a stream that delimits its
+    /// writes (TLS, named pipes), where each frame is written alone from its
+    /// sender's buffer. The buffer grows only to the largest frame it carries,
+    /// whatever the previous frame left in it, so it is kept at that size.
+    #[tokio::test]
+    async fn queued_frames_fill_the_buffer_of_a_written_frame() {
+        const FRAMES: u32 = 32;
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(counting_stream(client_io, true)),
+            INITIAL_SMP_WINDOW,
+        );
+        let s = mux.open_session().unwrap();
+        let _ = read_smp_frame(&mut server_io).await; // SYN
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, FRAMES), &[]).await;
+        wait_for_peer_window(&s, FRAMES).await;
+
+        let reader = tokio::spawn(async move {
+            for seq in 1..=FRAMES {
+                let (hdr, body) = read_smp_frame(&mut server_io).await;
+                assert_eq!((hdr.sid, hdr.seqnum), (0, seq));
+                assert_eq!(body, queued_payload(0, seq));
+            }
+        });
+        for seq in 1..=FRAMES {
+            s.send_data_with_hook(&queued_payload(0, seq), None, None, true, false, || {})
+                .await
+                .unwrap();
+        }
+        reader.await.unwrap();
+        assert_eq!(
+            mux.data_frame_paths(),
+            (0, FRAMES as usize),
+            "(inline, queued)"
+        );
+        assert_eq!(mux.frame_buffers(), (1, 1), "(allocated, kept)");
+        let largest = (1..=FRAMES)
+            .map(|seq| SMP_HEADER_SIZE + queued_payload(0, seq).len())
+            .max();
+        assert_eq!(mux.kept_frame_capacities(), Vec::from_iter(largest));
+    }
+
+    /// Frames coalesced into one write hand their buffers back too, and the
+    /// connection keeps at most 4 of them: here 16 frames queued
+    /// before the driver task runs, then 4 more that need no allocation.
+    #[tokio::test]
+    async fn coalesced_frames_hand_back_their_buffers_up_to_the_spare_limit() {
+        let (client_io, mut server_io) = tokio::io::duplex(1024 * 1024);
+        let mux = SmpMultiplexer::start(
+            Box::new(counting_stream(client_io, false)),
+            INITIAL_SMP_WINDOW,
+        );
+        let sessions: Vec<_> = (0..4).map(|_| mux.open_session().unwrap()).collect();
+        for seq in 1..=4 {
+            for (sid, session) in (0u16..).zip(&sessions) {
+                queue_data(session, &queued_payload(sid, seq))
+                    .now_or_never()
+                    .expect("within the window and the quota")
+                    .unwrap();
+            }
+        }
+        for sid in 0..4u16 {
+            let (syn, _) = read_smp_frame(&mut server_io).await;
+            assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, sid));
+        }
+        for seq in 1..=4 {
+            for sid in 0..4u16 {
+                let (hdr, body) = read_smp_frame(&mut server_io).await;
+                assert_eq!((hdr.sid, hdr.seqnum), (sid, seq));
+                assert_eq!(body, queued_payload(sid, seq));
+            }
+        }
+        assert_eq!(mux.frame_buffers(), (16, 4), "(allocated, kept)");
+
+        write_smp_frame(&mut server_io, SmpHeader::ack(0, 0, 8), &[]).await;
+        wait_for_peer_window(&sessions[0], 8).await;
+        for seq in 5..=8 {
+            queue_data(&sessions[0], &queued_payload(0, seq))
+                .now_or_never()
+                .expect("within the window and the quota")
+                .unwrap();
+        }
+        for seq in 5..=8 {
+            let (hdr, body) = read_smp_frame(&mut server_io).await;
+            assert_eq!((hdr.sid, hdr.seqnum), (0, seq));
+            assert_eq!(body, queued_payload(0, seq));
+        }
+        assert_eq!(mux.frame_buffers(), (16, 4), "(allocated, kept)");
+    }
+
     /// A coalesced batch is retried byte for byte across partial and pending
     /// writes, and is never flushed while a write is pending.
     #[tokio::test]
@@ -4529,7 +4856,7 @@ mod tests {
     fn queue_data<'a>(
         session: &'a SmpSession,
         payload: &'a [u8],
-    ) -> impl Future<Output = TdsResult<()>> + 'a {
+    ) -> impl Future<Output = TdsResult<bool>> + 'a {
         session.send_data_with_hook(payload, None, None, false, false, || {})
     }
 
@@ -4562,10 +4889,14 @@ mod tests {
             blocked.as_mut().now_or_never().is_none(),
             "the sender over the quota waits"
         );
-        tokio::time::timeout(Duration::from_secs(5), blocked)
+        let waited_for_peer = tokio::time::timeout(Duration::from_secs(5), blocked)
             .await
             .expect("the driver's commit of a queued frame wakes the sender over the quota")
             .unwrap();
+        assert!(
+            !waited_for_peer,
+            "a wait for the local quota is not one for the peer's credit"
+        );
         for seq in 1..=count {
             let (hdr, body) = read_smp_frame(&mut server_io).await;
             assert_eq!((hdr.seqnum, body), (seq, vec![seq as u8]));

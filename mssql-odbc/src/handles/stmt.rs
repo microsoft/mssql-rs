@@ -64,6 +64,9 @@ pub(crate) struct ActivePlpStream {
     /// Original UTF-8 chunk and delivered client-byte offset for native carry.
     /// Retained only while converted output remains, to locate typed-switch boundaries.
     pub(crate) pending_narrow_source: Option<(Vec<u8>, usize)>,
+    /// Where text is encoded for the client before it replaces its UTF-8 in
+    /// `pending_bytes`; a released `pending_narrow_source` returns here.
+    pub(crate) encode_scratch: Vec<u8>,
     /// Narrow wire encoding resolved from the column's collation (or UTF-8 for
     /// `json`, which carries none), or `None` when the column is not narrow
     /// text. This is a property of the *column*, so a target type that arrives
@@ -87,6 +90,9 @@ pub(crate) struct ActivePlpStream {
     /// `encoding_rs::Decoder` already holds that partial sequence internally,
     /// which keeps the boundary rule in one place instead of one per codepage.
     pub(crate) narrow_decoder: Option<ResolvedDecoder>,
+    /// A retired stream's decoder, rebuilt for `narrow_encoding` when this
+    /// stream first needs one so its heap storage is reused.
+    idle_decoder: Option<ResolvedDecoder>,
     /// Whether the narrow decoder has received the final end-of-stream signal.
     /// Converted output may still need later calls to drain after finalization.
     pub(crate) narrow_decoder_finished: bool,
@@ -119,6 +125,10 @@ pub(crate) struct BufferedGetDataRow {
     pub(crate) consumed: usize,
     /// The TDS cursor still owns deferred columns after the captured prefix.
     pub(crate) wire_deferred: bool,
+    /// `SQLFetch` already peeked past this complete row and parked the next row
+    /// (`Ok(true)`), so `finish_get_data` does not need to claim the wire to
+    /// peek again.
+    pub(crate) next_row_parked: bool,
 }
 
 #[derive(Debug)]
@@ -131,36 +141,116 @@ pub(crate) struct CapturedPlpWire {
     pub(crate) text_target: Option<SqlSmallInt>,
 }
 
+/// The most a statement keeps of any one buffer its PLP streams leave behind,
+/// so a value read through a huge application buffer is not held for the
+/// statement's lifetime.
+const MAX_RETAINED_PLP_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Empties `buffer` for reuse, or frees it if it outgrew what is retained.
+fn recycled<T>(mut buffer: Vec<T>) -> Vec<T> {
+    buffer.clear();
+    if buffer.capacity().saturating_mul(size_of::<T>()) > MAX_RETAINED_PLP_BUFFER_BYTES {
+        Vec::new()
+    } else {
+        buffer
+    }
+}
+
+/// The allocations a retired PLP stream leaves for the statement's next one:
+/// emptied buffers and a decoder that is rebuilt before it is used again, so
+/// no carry, source, decoder, or read-ahead state survives.
+#[derive(Default)]
+pub(crate) struct PlpStreamStorage {
+    pending_bytes: Vec<u8>,
+    pending_units: Vec<u16>,
+    pending_loss_ranges: Vec<std::ops::Range<usize>>,
+    encode_scratch: Vec<u8>,
+    prefetched_wire: Vec<u8>,
+    decoder: Option<ResolvedDecoder>,
+}
+
+impl std::fmt::Debug for PlpStreamStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlpStreamStorage")
+            .field("pending_bytes", &self.pending_bytes.capacity())
+            .field("pending_units", &self.pending_units.capacity())
+            .field("pending_loss_ranges", &self.pending_loss_ranges.capacity())
+            .field("encode_scratch", &self.encode_scratch.capacity())
+            .field("prefetched_wire", &self.prefetched_wire.capacity())
+            .field("decoder", &self.decoder.is_some())
+            .finish()
+    }
+}
+
 impl ActivePlpStream {
-    /// Opens a stream for `column`. Every carry field starts empty, so a call
-    /// site names only what identifies the stream — and a carry field added
-    /// later cannot break an initializer written in parallel.
+    #[cfg(test)]
     pub(crate) fn new(
         column: usize,
         encoding: PlpEncoding,
         narrow_encoding: Option<ResolvedEncoding>,
     ) -> Self {
+        Self::with_storage(
+            column,
+            encoding,
+            narrow_encoding,
+            PlpStreamStorage::default(),
+        )
+    }
+
+    /// Opens a stream for `column` over `storage`. Every carry field starts
+    /// empty, so a call site names only what identifies the stream — and a
+    /// carry field added later cannot break an initializer written in parallel.
+    fn with_storage(
+        column: usize,
+        encoding: PlpEncoding,
+        narrow_encoding: Option<ResolvedEncoding>,
+        storage: PlpStreamStorage,
+    ) -> Self {
+        let PlpStreamStorage {
+            pending_bytes,
+            pending_units,
+            pending_loss_ranges,
+            encode_scratch,
+            prefetched_wire,
+            decoder,
+        } = storage;
         Self {
             column,
             encoding,
             pending_byte: None,
             pending_high_surrogate: None,
-            pending_bytes: Vec::new(),
+            pending_bytes,
             pending_bytes_utf16: false,
             pending_bytes_encoding: ClientEncoding::UTF8,
-            pending_loss_ranges: Vec::new(),
+            pending_loss_ranges,
             pending_narrow_source: None,
+            encode_scratch,
             narrow_encoding,
             narrow_verbatim: false,
             narrow_decoder: None,
+            idle_decoder: decoder,
             narrow_decoder_finished: false,
-            pending_units: Vec::new(),
-            prefetched_wire: Vec::new(),
+            pending_units,
+            prefetched_wire,
             prefetched_offset: 0,
             prefetched_total_read_before: 0,
             prefetched_known_total: None,
             prefetched_reached_end: false,
             prefetch_error: None,
+        }
+    }
+
+    /// Empties this stream's allocations for the next stream.
+    fn into_storage(mut self) -> PlpStreamStorage {
+        let prefetched_wire = self.take_prefetch_buffer();
+        self.release_narrow_source();
+        PlpStreamStorage {
+            pending_bytes: recycled(self.pending_bytes),
+            pending_units: recycled(self.pending_units),
+            pending_loss_ranges: recycled(self.pending_loss_ranges),
+            encode_scratch: recycled(self.encode_scratch),
+            prefetched_wire: recycled(prefetched_wire),
+            decoder: self.narrow_decoder.or(self.idle_decoder),
         }
     }
 
@@ -179,11 +269,22 @@ impl ActivePlpStream {
         });
         self.pending_bytes.drain(..count);
         if self.pending_bytes.is_empty() {
-            self.pending_narrow_source = None;
+            self.release_narrow_source();
         } else if let Some((_, offset)) = self.pending_narrow_source.as_mut() {
             *offset = offset.saturating_add(count);
         }
         loss
+    }
+
+    /// Forgets the retained narrow source, keeping its allocation for the
+    /// next client encoding.
+    pub(crate) fn release_narrow_source(&mut self) {
+        if let Some((mut source, _)) = self.pending_narrow_source.take()
+            && source.capacity() > self.encode_scratch.capacity()
+        {
+            source.clear();
+            self.encode_scratch = source;
+        }
     }
 
     /// Builds the narrow decoder if this column has an encoding and no decoder
@@ -197,12 +298,27 @@ impl ActivePlpStream {
         if self.narrow_decoder.is_none()
             && let Some(encoding) = self.narrow_encoding
         {
-            self.narrow_decoder = Some(encoding.new_decoder_without_bom_handling());
+            self.narrow_decoder = Some(match self.idle_decoder.take() {
+                Some(mut decoder) => {
+                    decoder.restart_without_bom_handling(encoding);
+                    decoder
+                }
+                None => encoding.new_decoder_without_bom_handling(),
+            });
             self.narrow_decoder_finished = false;
         }
     }
 
-    /// Stores a PLP read-ahead result for delivery by later application calls.
+    /// Abandons the narrow decoder's state; the next conversion starts a new
+    /// decoder over its storage.
+    pub(crate) fn discard_narrow_decoder(&mut self) {
+        if let Some(decoder) = self.narrow_decoder.take() {
+            self.idle_decoder = Some(decoder);
+        }
+    }
+
+    /// Stores a PLP read-ahead result for delivery by later application calls,
+    /// returning the emptied buffer it replaces for the next read-ahead.
     ///
     /// Only the first `read` bytes of `bytes` are retained.
     pub(crate) fn set_prefetched_wire(
@@ -212,13 +328,15 @@ impl ActivePlpStream {
         total_read_before: usize,
         known_total: Option<u64>,
         reached_end: bool,
-    ) {
+    ) -> Vec<u8> {
         bytes.truncate(read);
-        self.prefetched_wire = bytes;
+        let mut replaced = std::mem::replace(&mut self.prefetched_wire, bytes);
+        replaced.clear();
         self.prefetched_offset = 0;
         self.prefetched_total_read_before = total_read_before;
         self.prefetched_known_total = known_total;
         self.prefetched_reached_end = reached_end;
+        replaced
     }
 
     /// Returns lookahead for a new source character to the raw stream.
@@ -430,6 +548,10 @@ pub(crate) const STMT_STATE_EXEC_CONTEXT: u32 = 0x0000_1000;
 /// still writing through: the mutating entry points refuse while it is set.
 pub(crate) const STMT_STATE_FETCH_IN_PROGRESS: u32 = 0x0000_2000;
 
+/// Largest storage kept as a column seed: twice the longest non-PLP value
+/// (8000 bytes), allowing for `Vec` growth.
+const MAX_SEED_CAPACITY: usize = 16 * 1024;
+
 /// Statement handle
 ///
 /// Created by `SQLAllocHandle(SQL_HANDLE_STMT, hdbc, ...)`.
@@ -484,9 +606,19 @@ pub(crate) struct StmtState {
     pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
+    /// Whether any column in `column_metadata` has wire type `TdsDataType::Json`.
+    pub(crate) has_json_columns: bool,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
     /// fresh carry buffer.
     pub(crate) plp_prefetch_scratch: Vec<u8>,
+    /// Buffers bound PLP delivery reuses across fetches; out of the statement
+    /// while a fetch uses them.
+    pub(crate) bound_plp: Option<Box<crate::api::fetch_scroll::BoundPlpStorage>>,
+    /// What the last retired PLP stream left for the next one.
+    pub(crate) plp_storage: PlpStreamStorage,
+    /// Wire bytes for a `SQLGetData` PLP read too large for the stack, leased
+    /// for the read and returned once it is converted.
+    pub(crate) plp_read_scratch: Vec<u8>,
     /// Set once a fetch has confirmed — possibly by peeking one token past
     /// the row it just delivered — that no further rows exist for the
     /// current cursor. Distinct from `STMT_STATE_CURSOR_OPEN`, which stays
@@ -621,6 +753,10 @@ pub(crate) struct StmtState {
     pub(crate) buffered_get_data_row: Option<BufferedGetDataRow>,
     /// Emptied row storage retained across fetches to avoid per-row allocations.
     pub(crate) spare_get_data_row: Option<BufferedGetDataRow>,
+    /// Per 0-based column, the string or binary storage of a value last read
+    /// from the wire, which the next wire read of that column decodes into
+    /// instead of allocating. Never read as a value.
+    pub(crate) column_seeds: Vec<Option<ColumnValues>>,
     /// Base type of `last_captured` when that column is `sql_variant`, with its
     /// 1-based column index. Set per value, since a variant column can hold a
     /// different type in every row.
@@ -2044,6 +2180,14 @@ impl StmtState {
                 .iter()
                 .map(|column| column.column_name.encode_utf16().collect()),
         );
+        self.has_json_columns = self
+            .column_metadata
+            .iter()
+            .any(|column| column.data_type == TdsDataType::Json);
+        // Sized here so keeping a seed never allocates on a row.
+        self.column_seeds.clear();
+        self.column_seeds
+            .resize_with(self.column_metadata.len(), || None);
     }
 
     /// Clears result metadata and every cache derived from it.
@@ -2051,6 +2195,8 @@ impl StmtState {
         self.column_metadata.clear();
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
+        self.has_json_columns = false;
+        self.column_seeds.clear();
     }
 
     /// Makes `metadata` the first result set of a new execution.
@@ -2081,11 +2227,46 @@ impl StmtState {
         self.buffered_get_data_row = None;
         self.last_variant_base = None;
         self.row_exhausted = false;
-        self.active_plp = None;
+        self.retire_active_plp();
         self.current_row_last_col = 0;
         self.partial_text_offset = None;
         self.direct_text_target = None;
         self.captured_narrow_copy = None;
+    }
+
+    /// Makes a new stream for `column` the active one, over the allocations
+    /// the last retired stream left.
+    pub(crate) fn open_plp_stream(
+        &mut self,
+        column: usize,
+        encoding: PlpEncoding,
+        narrow_encoding: Option<ResolvedEncoding>,
+    ) -> &mut ActivePlpStream {
+        self.retire_active_plp();
+        let storage = std::mem::take(&mut self.plp_storage);
+        self.active_plp.insert(ActivePlpStream::with_storage(
+            column,
+            encoding,
+            narrow_encoding,
+            storage,
+        ))
+    }
+
+    /// Ends the active PLP stream, if any, keeping its emptied allocations for
+    /// the next one.
+    pub(crate) fn retire_active_plp(&mut self) {
+        // Every `SQLGetData` call comes through here; checking first keeps
+        // `take` from copying the whole empty `Option` out each time.
+        if self.active_plp.is_some()
+            && let Some(stream) = self.active_plp.take()
+        {
+            self.plp_storage = stream.into_storage();
+        }
+    }
+
+    /// Takes back a buffer leased from `plp_read_scratch`.
+    pub(crate) fn return_plp_read_scratch(&mut self, buffer: Vec<u8>) {
+        self.plp_read_scratch = recycled(buffer);
     }
 
     /// Positions the row stream on a freshly fetched row: clears all per-row
@@ -2094,9 +2275,54 @@ impl StmtState {
     /// clear the same fields, but keeping them named apart means a future
     /// row-scoped field that must differ between the two cases can't silently
     /// inherit the invalidate value.
+    ///
+    /// The previous row's storage outlives it: the buffered row becomes the
+    /// spare a later fetch decodes into, whether or not every column was read.
     pub(crate) fn begin_row(&mut self) {
+        if let Some((column, value)) = self.last_captured.take() {
+            self.keep_captured_storage(column, value);
+        }
+        if self.spare_get_data_row.is_none() {
+            self.spare_get_data_row = self.buffered_get_data_row.take();
+        }
         self.reset_row_stream();
         self.row_positioned = true;
+    }
+
+    /// Keeps the storage of a value captured from 1-based `column` for a later
+    /// row: in its slot of the buffered row it was taken from, or else as the
+    /// seed of the column's next wire read.
+    pub(crate) fn keep_captured_storage(&mut self, column: usize, value: ColumnValues) {
+        let Some(index) = column.checked_sub(1) else {
+            return;
+        };
+        if let Some(row) = self.buffered_get_data_row.as_mut()
+            && !row.wire_deferred
+        {
+            if let Some(slot) = row.values.get_mut(index) {
+                *slot = Some(value);
+            }
+            return;
+        }
+        self.keep_column_seed(index, value);
+    }
+
+    /// Keeps string or binary storage for the next wire read of 0-based
+    /// column `index`.
+    pub(crate) fn keep_column_seed(&mut self, index: usize, value: ColumnValues) {
+        // Only values the size of a non-PLP column: a typed PLP capture can
+        // be arbitrarily large.
+        let reusable = match &value {
+            ColumnValues::String(text) => text.bytes.capacity() <= MAX_SEED_CAPACITY,
+            ColumnValues::Bytes(bytes) => bytes.capacity() <= MAX_SEED_CAPACITY,
+            _ => false,
+        };
+        if !reusable {
+            return;
+        }
+        if let Some(slot) = self.column_seeds.get_mut(index) {
+            *slot = Some(value);
+        }
     }
 
     /// Moves the current prepared statement's live server handle into
@@ -2554,7 +2780,11 @@ impl StmtHandle {
                 column_metadata: Vec::new(),
                 result_generation: 0,
                 column_names_utf16: Vec::new(),
+                has_json_columns: false,
                 plp_prefetch_scratch: Vec::new(),
+                bound_plp: None,
+                plp_storage: PlpStreamStorage::default(),
+                plp_read_scratch: Vec::new(),
                 result_set_exhausted: false,
                 batch_exhausted: false,
                 pending_fetch_error: None,
@@ -2578,6 +2808,7 @@ impl StmtHandle {
                 captured_plp_wire: None,
                 buffered_get_data_row: None,
                 spare_get_data_row: None,
+                column_seeds: Vec::new(),
                 last_variant_base: None,
                 row_exhausted: false,
                 active_plp: None,
@@ -3441,6 +3672,7 @@ mod tests {
                 variant_bases: vec![Some(TdsDataType::Int4)],
                 consumed: 0,
                 wire_deferred: false,
+                next_row_parked: false,
             });
 
             s.begin_row();
@@ -3480,6 +3712,28 @@ mod tests {
 
             assert!(s.column_metadata.is_empty());
             assert!(s.column_names_utf16.is_empty());
+            assert!(!s.has_json_columns);
+        });
+    }
+
+    #[test]
+    fn result_metadata_cache_tracks_json_columns() {
+        with_state(|s| {
+            let mut json_meta = int_columns(2);
+            json_meta[1].data_type = TdsDataType::Json;
+            s.begin_result_set(json_meta);
+            assert!(s.has_json_columns);
+
+            s.begin_result_set(int_columns(2));
+            assert!(!s.has_json_columns);
+
+            let mut json_again = int_columns(1);
+            json_again[0].data_type = TdsDataType::Json;
+            s.begin_result_set(json_again);
+            assert!(s.has_json_columns);
+
+            s.clear_result_metadata();
+            assert!(!s.has_json_columns);
         });
     }
 
@@ -3567,5 +3821,69 @@ mod tests {
         );
         assert_eq!(&output[..2], &[7, 8]);
         assert_eq!(stream.read_prefetched_wire(&mut output), None);
+    }
+
+    /// A stream opened after another was retired mid-value reuses its
+    /// allocations but none of its carry, source, read-ahead, or decoder
+    /// state, and a buffer grown past the retention limit is freed.
+    #[test]
+    fn reopened_plp_streams_reuse_allocations_but_start_empty() {
+        let utf8 = Some(mssql_tds::encoding_rs::UTF_8.into());
+        with_state(|s| {
+            let stream = s.open_plp_stream(1, PlpEncoding::Utf8Text, utf8);
+            stream
+                .pending_bytes
+                .resize(MAX_RETAINED_PLP_BUFFER_BYTES + 1, b'x');
+            stream.pending_units.extend_from_slice(&[0x41; 8]);
+            stream.pending_loss_ranges.push(0..2);
+            stream.pending_narrow_source = Some((b"source".to_vec(), 1));
+            stream.pending_byte = Some(1);
+            stream.pending_high_surrogate = Some(0xd800);
+            stream.pending_bytes_utf16 = true;
+            stream.pending_bytes_encoding = ClientEncoding::for_code_page(1252).unwrap();
+            stream.set_prefetched_wire(vec![1, 2, 3], 3, 0, Some(10), false);
+            let wire = stream.prefetched_wire.as_ptr();
+            stream.set_prefetch_error(TdsError::Io(std::io::Error::other("stale")));
+            stream.ensure_narrow_decoder();
+            let decoder = stream.narrow_decoder.as_mut().unwrap();
+            let (result, ..) = decoder.decode_to_utf8(b"\xe3", &mut [0; 8], false);
+            assert_eq!(result, mssql_tds::encoding_rs::CoderResult::InputEmpty);
+            assert!(decoder.has_pending_narrow_character());
+            let units = stream.pending_units.as_ptr();
+            let ranges = stream.pending_loss_ranges.as_ptr();
+
+            let next = s.open_plp_stream(2, PlpEncoding::SingleByteText, utf8);
+            assert_eq!(next.column, 2);
+            assert_eq!(next.pending_units.as_ptr(), units);
+            assert_eq!(next.pending_loss_ranges.as_ptr(), ranges);
+            assert_eq!(next.pending_bytes.capacity(), 0);
+            assert!(next.encode_scratch.capacity() >= b"source".len());
+            assert!(next.pending_bytes.is_empty());
+            assert!(next.pending_units.is_empty());
+            assert!(next.pending_loss_ranges.is_empty());
+            assert!(next.pending_narrow_source.is_none());
+            assert_eq!(
+                (next.pending_byte, next.pending_high_surrogate),
+                (None, None)
+            );
+            assert!(!next.pending_bytes_utf16);
+            assert!(next.pending_bytes_encoding.is_utf8());
+            assert!(next.take_prefetch_error().is_none());
+            assert_eq!(next.read_prefetched_wire(&mut [0; 4]), None);
+            // Read-ahead takes over the stream's buffer and hands the old one back.
+            let replaced = next.set_prefetched_wire(vec![4, 5], 2, 0, Some(2), true);
+            assert_eq!(replaced.as_ptr(), wire);
+            assert!(replaced.is_empty());
+            assert!(next.narrow_decoder.is_none());
+            next.ensure_narrow_decoder();
+            assert!(!next.narrow_decoder_finished);
+            let mut output = [0; 8];
+            let decoder = next.narrow_decoder.as_mut().unwrap();
+            assert!(!decoder.has_pending_narrow_character());
+            // The abandoned lead byte would have completed U+3042 here.
+            let (_, read, written, _) = decoder.decode_to_utf8(b"\x81\x82", &mut output, true);
+            assert_eq!(&output[..written], "\u{fffd}\u{fffd}".as_bytes());
+            assert_eq!(read, 2);
+        });
     }
 }

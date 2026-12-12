@@ -146,6 +146,23 @@ pub(crate) struct BatchClientResults {
     processed: SqlULen,
 }
 
+#[cfg(test)]
+impl BatchClientResults {
+    pub(super) fn empty_for_test() -> Self {
+        Self {
+            outputs: ParamArrayOutputs {
+                paramset_size: 2,
+                param_status_ptr: std::ptr::null_mut(),
+                params_processed_ptr: std::ptr::null_mut(),
+            },
+            client_side_failures: 0,
+            truncated_rows: Vec::new(),
+            rows_affected: None,
+            processed: 0,
+        }
+    }
+}
+
 enum ExecutionStaging {
     Ready(Execution),
     NeedData(DaeExecution),

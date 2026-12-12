@@ -20,10 +20,17 @@ use crate::connection::transport::smp::driver::{
 };
 use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
 use crate::connection::transport::smp::session::{
-    SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore, SmpSessionState,
+    MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore,
+    SmpSessionState,
 };
 use crate::core::{CancelHandle, TdsResult};
 use crate::error::{Error, TimeoutErrorType};
+
+/// Written `DATA` frame buffers a connection keeps for its senders' next queued
+/// frames. A session queues at most [`MAX_LOCAL_INFLIGHT_SENDS_PER_SID`] frames for
+/// the driver task, so one long message cycles through about that many, and an
+/// idle connection keeps at most this many frames' worth of memory.
+const SPARE_FRAMES: usize = MAX_LOCAL_INFLIGHT_SENDS_PER_SID as usize;
 
 #[derive(Debug, Clone)]
 pub(crate) enum FatalSmpError {
@@ -221,12 +228,18 @@ pub(crate) struct SmpShared {
     /// Commands queued for the driver task that it has not taken yet: frames are
     /// written inline only while there are none, so none waits behind them.
     queued_cmds: AtomicUsize,
+    /// Buffers of written `DATA` frames, which the driver task hands back for the
+    /// next queued frame, at most [`SPARE_FRAMES`].
+    spare_frames: Mutex<Vec<Vec<u8>>>,
     /// `DATA` frames sent inline and through the driver task's queue, so a test
     /// can assert which path its sends took.
     #[cfg(test)]
     inline_data_frames: AtomicUsize,
     #[cfg(test)]
     queued_data_frames: AtomicUsize,
+    /// Queued `DATA` frames that found no spare buffer.
+    #[cfg(test)]
+    frame_buffers_allocated: AtomicUsize,
     /// Runs once a `DATA` frame's send credit is reserved and before the frame is
     /// queued, with its session locked: when a driver task ending on another
     /// thread leaves the sender a closed queue.
@@ -268,10 +281,13 @@ impl SmpShared {
             caught_up: AtomicU64::new(0),
             caught_up_notify: Notify::new(),
             queued_cmds: AtomicUsize::new(0),
+            spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             inline_data_frames: AtomicUsize::new(0),
             #[cfg(test)]
             queued_data_frames: AtomicUsize::new(0),
+            #[cfg(test)]
+            frame_buffers_allocated: AtomicUsize::new(0),
             #[cfg(test)]
             before_data_queued: Mutex::new(None),
         }
@@ -355,6 +371,38 @@ impl SmpShared {
     /// session's own order is kept by its fences ([`write_inline`]).
     pub(crate) fn has_queued_cmds(&self) -> bool {
         self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    /// An empty buffer for a queued `DATA` frame of `len` bytes: a written
+    /// frame's ([`Self::recycle_frame`]) when one is spare, grown only to fit,
+    /// so a kept buffer holds no more than the largest frame it carried.
+    fn frame_buffer(&self, len: usize) -> Vec<u8> {
+        let spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let Some(mut frame) = spare else {
+            #[cfg(test)]
+            self.frame_buffers_allocated.fetch_add(1, Ordering::Relaxed);
+            return Vec::with_capacity(len);
+        };
+        // Cleared first: a reservation counts past the written frame still in it.
+        frame.clear();
+        frame.reserve_exact(len);
+        frame
+    }
+
+    /// Keeps a written `DATA` frame's buffer for the next queued frame, unless
+    /// [`SPARE_FRAMES`] are already kept.
+    pub(crate) fn recycle_frame(&self, frame: Vec<u8>) {
+        let mut spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < SPARE_FRAMES {
+            spare.push(frame);
+        }
     }
 
     /// Counts a `DATA` frame sent inline or queued for the driver task.
@@ -796,6 +844,33 @@ impl SmpMultiplexer {
         )
     }
 
+    /// Queued `DATA` frames that allocated a buffer, and the written frames'
+    /// buffers kept for later ones.
+    #[cfg(test)]
+    pub(crate) fn frame_buffers(&self) -> (usize, usize) {
+        (
+            self.shared.frame_buffers_allocated.load(Ordering::Relaxed),
+            self.shared
+                .spare_frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+    }
+
+    /// The capacity of each buffer kept for a later frame: the memory an idle
+    /// connection holds for them.
+    #[cfg(test)]
+    pub(crate) fn kept_frame_capacities(&self) -> Vec<usize> {
+        self.shared
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(Vec::capacity)
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn growth_pool_available(&self) -> u32 {
         self.growth_pool.available()
@@ -880,14 +955,14 @@ impl SmpSession {
         core.state == SmpSessionState::FinReceived && core.recv_queue.is_empty()
     }
 
-    /// True while this session holds receive-window growth borrowed from its
-    /// connection's pool.
-    pub(crate) fn holds_grown_window(&self) -> bool {
+    /// Receive-window growth this session holds, borrowed from its connection's
+    /// pool, in packets.
+    pub(crate) fn granted_growth(&self) -> u32 {
         self.entry
             .core
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .holds_grown_window()
+            .granted_growth()
     }
 
     /// Frees the session's receive arena when nothing is queued for its reader.
@@ -919,6 +994,7 @@ impl SmpSession {
     ) -> TdsResult<()> {
         self.send_data_with_hook(payload, deadline, cancel, true, true, || {})
             .await
+            .map(|_| ())
     }
 
     /// Enqueues one SMP `DATA` packet after reserving send-window credit, and
@@ -929,6 +1005,12 @@ impl SmpSession {
     /// the physical wire flush (`MC-SMP 3.1.4.3`, `3.1.5.2.1`); without, it
     /// returns once the frame is committed; a failed write then fails the whole
     /// transport, which every later send and read reports.
+    ///
+    /// Returns whether the send suspended until the peer granted credit. Such a
+    /// frame is written inline too: its sender waited anyway, and a hand-off to
+    /// the driver task would only add a thread wake per `ACK`. A wait that ends
+    /// without suspending, on an `ACK` already read, or one for the local quota,
+    /// does not count, so every frame written this way follows a yield.
     pub(crate) async fn send_data_with_hook(
         &self,
         payload: &[u8],
@@ -937,7 +1019,10 @@ impl SmpSession {
         await_write: bool,
         inline: bool,
         mut on_enqueued: impl FnMut(),
-    ) -> TdsResult<()> {
+    ) -> TdsResult<bool> {
+        // Whether the last wait suspended for the peer's credit, and whether any did.
+        let mut promote = false;
+        let mut waited_for_peer = false;
         // Phase 1: wait for send credit and atomically enqueue under entry.core lock.
         let done_rx = loop {
             if cancel.is_some_and(|c| c.cancel_token.is_cancelled()) {
@@ -954,7 +1039,7 @@ impl SmpSession {
             }
 
             // Written on this thread when nothing else writes ([`write_inline`]).
-            if inline {
+            if inline || promote {
                 match self.mux.write_inline(&self.entry, payload, deadline) {
                     InlineWrite::Written => {
                         #[cfg(test)]
@@ -966,14 +1051,14 @@ impl SmpSession {
                                 "SMP send cancelled while flushing frame".to_string(),
                             ));
                         }
-                        return Ok(());
+                        return Ok(waited_for_peer);
                     }
                     InlineWrite::HandedOver(done_rx) => {
                         #[cfg(test)]
                         self.mux.shared.note_data_frame(true);
                         on_enqueued();
                         if !await_write {
-                            return Ok(());
+                            return Ok(waited_for_peer);
                         }
                         break Some(done_rx);
                     }
@@ -991,11 +1076,11 @@ impl SmpSession {
             tokio::pin!(notified);
             // Registered before re-checking, so credit freed in between still wakes it.
             notified.as_mut().enable();
-            if let Enqueued::Committed(done_rx) =
-                self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)?
-            {
-                break done_rx;
-            }
+            let peer =
+                match self.try_enqueue_data(payload, deadline, await_write, &mut on_enqueued)? {
+                    Enqueued::Committed(done_rx) => break done_rx,
+                    Enqueued::NoCredit { peer } => peer,
+                };
             // Credit comes in an ACK or DATA frame someone must read: counted as a
             // reader while waiting, so the driver task reads for it even while a
             // response streams. That frame may already be buffered, so read it here.
@@ -1005,17 +1090,21 @@ impl SmpSession {
             }
 
             // Wait for window advancement, deadline, or cancellation.
+            let mut parked = false;
             let wait_fut = async {
+                let notified = std::future::poll_fn(|cx| {
+                    let polled = notified.as_mut().poll(cx);
+                    parked |= polled.is_pending();
+                    polled
+                });
                 match deadline {
-                    Some(dl) => tokio::time::timeout_at(dl, notified.as_mut())
-                        .await
-                        .map_err(|_| {
-                            Error::TimeoutError(TimeoutErrorType::String(
-                                "Timed out waiting for SMP send window".to_string(),
-                            ))
-                        }),
+                    Some(dl) => tokio::time::timeout_at(dl, notified).await.map_err(|_| {
+                        Error::TimeoutError(TimeoutErrorType::String(
+                            "Timed out waiting for SMP send window".to_string(),
+                        ))
+                    }),
                     None => {
-                        notified.as_mut().await;
+                        notified.await;
                         Ok(())
                     }
                 }
@@ -1035,9 +1124,11 @@ impl SmpSession {
                 }
                 None => wait_fut.await?,
             }
+            promote = peer && parked;
+            waited_for_peer |= promote;
         };
         let Some(done_rx) = done_rx else {
-            return Ok(());
+            return Ok(waited_for_peer);
         };
 
         // Phase 2: await driver write completion (respecting deadline/cancel).
@@ -1076,6 +1167,7 @@ impl SmpSession {
             }
             None => await_done.await,
         }
+        .map(|()| waited_for_peer)
     }
 
     /// Reserves send credit and enqueues `payload` as one `DATA` frame, atomically
@@ -1102,11 +1194,16 @@ impl SmpSession {
             )));
         }
         if !core.try_reserve_send() {
-            return Ok(Enqueued::NoCredit);
+            return Ok(Enqueued::NoCredit {
+                peer: core.awaits_peer_credit(),
+            });
         }
         // The payload's only copy: the driver stamps the header slot in place and
-        // writes this buffer as is.
-        let mut frame = Vec::with_capacity(SMP_HEADER_SIZE + payload.len());
+        // writes this buffer as is, then hands it back for a later frame.
+        let mut frame = self
+            .mux
+            .shared
+            .frame_buffer(SMP_HEADER_SIZE + payload.len());
         frame.resize(SMP_HEADER_SIZE, 0);
         frame.extend_from_slice(payload);
         let (done_tx, done_rx) = if await_write {
@@ -1424,6 +1521,17 @@ impl SmpSession {
             .recv_queue
             .len()
     }
+
+    /// The peer's send window, the highest sequence number its `ACK`s granted
+    /// (`HighWaterForSend`), for tests that wait for an `ACK` to be dispatched.
+    #[cfg(test)]
+    pub(crate) fn peer_window(&self) -> u32 {
+        self.entry
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .high_water_for_send
+    }
 }
 
 /// What one non-blocking receive attempt found ([`SmpSession::take_recv_data`]).
@@ -1438,8 +1546,9 @@ enum Taken {
 
 /// Outcome of one attempt to enqueue a `DATA` frame.
 enum Enqueued {
-    /// No send credit yet.
-    NoCredit,
+    /// No send credit yet: `peer` when the peer's window is spent, otherwise the
+    /// local quota is full.
+    NoCredit { peer: bool },
     /// Committed to the driver, with its write completion when one was requested.
     Committed(Option<oneshot::Receiver<TdsResult<()>>>),
 }

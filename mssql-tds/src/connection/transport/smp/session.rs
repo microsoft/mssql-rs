@@ -345,9 +345,9 @@ impl SmpSessionCore {
         Self::new(sid, window.into(), Arc::new(SmpRecvGrowthPool::new(0)))
     }
 
-    /// True while the session holds window growth borrowed from its pool.
-    pub(crate) fn holds_grown_window(&self) -> bool {
-        self.granted > 0
+    /// Window growth this session holds, borrowed from its pool.
+    pub(crate) fn granted_growth(&self) -> u32 {
+        self.granted
     }
 
     /// True if a caller can reserve a new outbound `DATA` send slot without blocking.
@@ -369,6 +369,16 @@ impl SmpSessionCore {
         }
         self.reserved_sends += 1;
         true
+    }
+
+    /// No send can be reserved until the peer grants credit (`MC-SMP 3.1.5.2.1`):
+    /// its window is spent while the local quota still has room.
+    pub(crate) fn awaits_peer_credit(&self) -> bool {
+        self.reserved_sends < MAX_LOCAL_INFLIGHT_SENDS_PER_SID
+            && !seq_lt(
+                self.seq_num_for_send.wrapping_add(self.reserved_sends),
+                self.high_water_for_send,
+            )
     }
 
     /// Releases a previously reserved outbound `DATA` slot on abort/failure.

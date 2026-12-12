@@ -755,9 +755,39 @@ impl CachedMarsSession {
             Self::Transport(net) => net.is_smp_clean(),
         }
     }
+
+    fn granted_growth(&self) -> u32 {
+        match self {
+            Self::Client(client) => client
+                .transport
+                .as_network()
+                .map_or(0, NetworkTransport::smp_granted_growth),
+            Self::Transport(net) => net.smp_granted_growth(),
+        }
+    }
 }
 
-/// Bounded LIFO cache of up to [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean SMP sessions.
+/// How [`MarsSessionCache`] takes in a clean session.
+enum Admission {
+    Push,
+    /// Push, handing back the cached entry at this index to be closed.
+    Replace(usize),
+    /// Hand the session back to be closed.
+    Reject,
+}
+
+/// Bounded cache of up to [`DEFAULT_MARS_SESSION_CACHE_CAPACITY`] clean SMP
+/// sessions, handed out most recently cached first, except that a session
+/// holding receive-window growth goes first.
+///
+/// Growth is credit a session already advertised: `WNDW` never regresses
+/// (`MC-SMP 3.1.5.1`), so it returns to the connection's pool only when the
+/// session closes. A cached session keeps it, sparing the next large read the
+/// ramp from the base window (spec-ambiguities.md, MC-SMP 3.1.3.1); it has no
+/// request, so the server sends nothing on it meanwhile. The cache keeps at most
+/// one grown session, the one holding the most growth, and closes the other, so
+/// growth split across sessions while they ran concurrently does not stay split
+/// once they idle.
 struct MarsSessionCache {
     sessions: Vec<CachedMarsSession>,
     capacity: usize,
@@ -771,57 +801,92 @@ impl MarsSessionCache {
         }
     }
 
-    /// The most recently cached session, which the caller checks outside the lock:
-    /// a transport is never dropped while the cache is locked, since dropping one
-    /// can end the connection (see `NetworkTransport`'s `Drop`).
+    /// The grown session if one is cached, else the most recently cached one,
+    /// which the caller checks outside the lock: a transport is never dropped
+    /// while the cache is locked, since dropping one can end the connection (see
+    /// `NetworkTransport`'s `Drop`).
     fn pop(&mut self) -> Option<CachedMarsSession> {
-        self.sessions.pop()
+        match self
+            .sessions
+            .iter()
+            .position(|cached| cached.granted_growth() > 0)
+        {
+            Some(grown) => Some(self.sessions.remove(grown)),
+            None => self.sessions.pop(),
+        }
     }
 
-    /// Caches a clean transport, or hands it back for the caller to drop once the
-    /// lock is released.
+    /// How a session holding `growth` is taken in: a grown session replaces a
+    /// cached one holding less growth (it stays on a tie), and the least recently
+    /// cached session when the cache is full.
+    fn admission(&self, growth: u32) -> Admission {
+        if growth > 0 {
+            if let Some(grown) = self
+                .sessions
+                .iter()
+                .position(|cached| cached.granted_growth() > 0)
+            {
+                return if self.sessions[grown].granted_growth() < growth {
+                    Admission::Replace(grown)
+                } else {
+                    Admission::Reject
+                };
+            }
+            if self.sessions.len() == self.capacity {
+                return Admission::Replace(0);
+            }
+        }
+        if self.sessions.len() < self.capacity {
+            Admission::Push
+        } else {
+            Admission::Reject
+        }
+    }
+
+    /// Caches `entry` as `admission` decides, handing back what is not kept for
+    /// the caller to drop once the lock is released.
+    fn admit(
+        &mut self,
+        entry: CachedMarsSession,
+        admission: Admission,
+    ) -> Option<CachedMarsSession> {
+        let replaced = match admission {
+            Admission::Reject => {
+                debug!("Closing a MARS session the session cache does not keep");
+                return Some(entry);
+            }
+            Admission::Push => None,
+            Admission::Replace(index) => Some(self.sessions.remove(index)),
+        };
+        self.sessions.push(entry);
+        replaced
+    }
+
+    /// Caches a clean transport, or hands back a dirty or unkept one, or the
+    /// session it replaces, for the caller to drop once the lock is released.
     fn push(&mut self, mut transport: NetworkTransport) -> Option<CachedMarsSession> {
-        // A grown receive window is credit the server may fill while the session
-        // sits idle, so the session is closed (`FIN`) and the next request starts
-        // from the base window.
-        if transport.smp_holds_grown_window() {
-            debug!("Closing a MARS session with a grown receive window instead of caching it");
+        if !transport.is_smp_clean() {
             return Some(CachedMarsSession::Transport(transport));
         }
-        if self.sessions.len() < self.capacity && transport.is_smp_clean() {
-            crate::io::packet_reader::TdsPacketReader::reset_reader(&mut transport);
-            transport.set_on_reset_enqueued(None);
-            transport.clear_reset_arm();
-            transport.set_pending_bulk_load_preamble(false);
-            self.sessions.push(CachedMarsSession::Transport(transport));
-            None
-        } else {
-            // Overflow beyond capacity or dirty transport: dropped by the caller.
-            Some(CachedMarsSession::Transport(transport))
+        let admission = self.admission(transport.smp_granted_growth());
+        if !matches!(admission, Admission::Reject) {
+            prepare_for_session_cache(&mut transport);
         }
+        self.admit(CachedMarsSession::Transport(transport), admission)
     }
 
     /// Caches a clean, already-reset child [`TdsClient`] whose settlement was
-    /// already verified `Clean`, or hands it back for the caller to drop once
-    /// the lock is released.
+    /// already verified `Clean`, or hands back an unkept one, or the session it
+    /// replaces, for the caller to drop once the lock is released.
     fn push_clean_client(&mut self, mut client: Box<TdsClient>) -> Option<CachedMarsSession> {
         let Some(transport) = client.transport.as_network_mut() else {
             return Some(CachedMarsSession::Client(client));
         };
-        if transport.smp_holds_grown_window() {
-            debug!("Closing a MARS session with a grown receive window instead of caching it");
-            return Some(CachedMarsSession::Client(client));
+        let admission = self.admission(transport.smp_granted_growth());
+        if !matches!(admission, Admission::Reject) {
+            prepare_for_session_cache(transport);
         }
-        if self.sessions.len() < self.capacity {
-            crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
-            transport.set_on_reset_enqueued(None);
-            transport.clear_reset_arm();
-            transport.set_pending_bulk_load_preamble(false);
-            self.sessions.push(CachedMarsSession::Client(client));
-            None
-        } else {
-            Some(CachedMarsSession::Client(client))
-        }
+        self.admit(CachedMarsSession::Client(client), admission)
     }
 
     /// Empties the cache, handing the sessions back to be dropped unlocked.
@@ -832,6 +897,15 @@ impl MarsSessionCache {
     fn len(&self) -> usize {
         self.sessions.len()
     }
+}
+
+/// Readies a transport to idle in the session cache: nothing left to read, and
+/// no reset hook or armed reset of the request that used it.
+fn prepare_for_session_cache(transport: &mut NetworkTransport) {
+    crate::io::packet_reader::TdsPacketReader::reset_reader(transport);
+    transport.set_on_reset_enqueued(None);
+    transport.clear_reset_arm();
+    transport.set_pending_bulk_load_preamble(false);
 }
 
 /// Result of admitting an operation on [`MarsConnection`].
@@ -5706,18 +5780,17 @@ mod tests {
         assert_eq!(third.negotiated_settings.database, "db2");
     }
 
-    /// A session whose receive window grew is closed at check-in, returning its
-    /// growth to the pool once its `FIN` is stamped; an ungrown session is cached.
-    #[tokio::test(start_paused = true)]
-    async fn grown_sessions_are_closed_instead_of_cached() {
-        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (client_stream, mut server) = duplex(4 * 1024 * 1024);
-        let window = SmpRecvWindow {
-            base: 64,
-            max: 1024,
-        };
+    /// A MARS connection over a duplex peer whose sessions advertise 64 packets
+    /// of receive credit and grow up to `max`.
+    fn growing_mars(
+        max: u32,
+    ) -> (
+        Arc<SmpMultiplexer>,
+        Arc<MarsConnection>,
+        tokio::io::DuplexStream,
+    ) {
+        let (client_stream, server) = duplex(8 * 1024 * 1024);
+        let window = SmpRecvWindow { base: 64, max };
         let mux = SmpMultiplexer::start(Box::new(client_stream), window);
         let ns = create_test_negotiated_settings_internal();
         let mars = MarsConnection::new(
@@ -5726,47 +5799,247 @@ mod tests {
             &ns,
             RecoveryContext::new(),
         );
-        let grown = mux.open_session().unwrap();
-        let ungrown = mux.open_session().unwrap();
-        let grown_sid = grown.sid();
+        (mux, mars, server)
+    }
 
-        // 64 packets retrieved at one instant grow the session to 256 packets.
+    /// The peer sends `count` packets of 8,000 bytes on `session` from `first_seq`,
+    /// and the session's reader retrieves them at one instant: a fast reader.
+    async fn retrieve_fast(
+        server: &mut tokio::io::DuplexStream,
+        session: &crate::connection::transport::smp::SmpSession,
+        first_seq: u32,
+        count: u32,
+    ) {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        use tokio::io::AsyncWriteExt;
+
         let payload = [0u8; 8000];
-        for seq in 1..=64 {
+        for seq in first_seq..first_seq + count {
             let mut raw = [0u8; SMP_HEADER_SIZE];
-            SmpHeader::data(grown_sid, payload.len(), seq, 4)
+            SmpHeader::data(session.sid(), payload.len(), seq, 4)
                 .unwrap()
                 .encode(&mut raw);
             server.write_all(&raw).await.unwrap();
             server.write_all(&payload).await.unwrap();
         }
-        for _ in 0..64 {
-            grown.recv_data().await.unwrap().unwrap();
+        for _ in 0..count {
+            session.recv_data().await.unwrap().unwrap();
         }
-        assert!(grown.holds_grown_window());
-        assert_eq!(mux.growth_pool_available(), 768);
+    }
+
+    /// The next frame from the client that is not a `SYN` or an `ACK`.
+    async fn next_fin_or_data(
+        server: &mut tokio::io::DuplexStream,
+    ) -> crate::connection::transport::smp::SmpHeader {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpFlags, SmpHeader};
+        use tokio::io::AsyncReadExt;
+
+        loop {
+            let mut raw = [0u8; SMP_HEADER_SIZE];
+            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
+                .await
+                .expect("a frame in time")
+                .unwrap();
+            let hdr = SmpHeader::decode(&raw).unwrap();
+            let mut payload = vec![0; hdr.payload_len()];
+            server.read_exact(&mut payload).await.unwrap();
+            if matches!(hdr.flags, SmpFlags::Fin | SmpFlags::Data) {
+                return hdr;
+            }
+        }
+    }
+
+    fn cached_sid(net: &NetworkTransport) -> (u16, u32) {
+        let session = net.smp_session_for_test();
+        (session.sid(), session.granted_growth())
+    }
+
+    /// A session whose receive window grew keeps its growth in the cache, and is
+    /// handed out before a session cached after it, so the next request on it
+    /// advertises the grown window at once: no `FIN`, no new `SYN`.
+    #[tokio::test(start_paused = true)]
+    async fn grown_sessions_are_cached_with_their_growth_and_handed_out_first() {
+        use crate::connection::transport::smp::SmpFlags;
+
+        let (mux, mars, mut server) = growing_mars(1024);
+        let grown = mux.open_session().unwrap();
+        let ungrown = mux.open_session().unwrap();
+        let grown_sid = grown.sid();
+        // 64 packets retrieved at one instant grow the session to 256 packets.
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        assert_eq!(
+            (grown.granted_growth(), mux.growth_pool_available()),
+            (192, 768)
+        );
 
         mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
         mars.checkin_session(NetworkTransport::from_smp_session(
             ungrown,
             &test_template(),
         ));
-        assert_eq!(mars.cached_session_count(), 1);
+        assert_eq!(mars.cached_session_count(), 2);
 
-        // Past both SYNs and the ACKs, the next FIN is the grown session's.
-        let fin = loop {
-            let mut raw = [0u8; SMP_HEADER_SIZE];
-            tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut raw))
-                .await
-                .expect("FIN in time")
-                .unwrap();
-            let hdr = SmpHeader::decode(&raw).unwrap();
-            if hdr.flags == SmpFlags::Fin {
-                break hdr;
+        let reused = mars.checkout_session().unwrap();
+        assert_eq!(cached_sid(&reused), (grown_sid, 192));
+        reused
+            .smp_session_for_test()
+            .send_data(b"next request", None, None)
+            .await
+            .unwrap();
+        let request = next_fin_or_data(&mut server).await;
+        assert_eq!(
+            (request.flags, request.sid, request.seqnum, request.wndw),
+            (SmpFlags::Data, grown_sid, 1, 64 + 256),
+            "retrieved packets plus the grown window"
+        );
+        assert_eq!(mux.growth_pool_available(), 768);
+    }
+
+    /// The cache keeps one grown session, the one holding the most growth: on a
+    /// tie the cached one stays and the newcomer is closed, and a newcomer holding
+    /// more replaces it. A closed session returns its growth once its `FIN` is
+    /// stamped.
+    #[tokio::test(start_paused = true)]
+    async fn the_cache_keeps_the_grown_session_holding_the_most_growth() {
+        use crate::connection::transport::smp::SmpFlags;
+
+        // Pool of 512 - 64 = 448 packets.
+        let (mux, mars, mut server) = growing_mars(512);
+        let a = mux.open_session().unwrap();
+        let b = mux.open_session().unwrap();
+        let d = mux.open_session().unwrap();
+        let (a_sid, b_sid, d_sid) = (a.sid(), b.sid(), d.sid());
+        retrieve_fast(&mut server, &a, 1, 64).await;
+        retrieve_fast(&mut server, &b, 1, 64).await;
+        assert_eq!(
+            (
+                a.granted_growth(),
+                b.granted_growth(),
+                mux.growth_pool_available()
+            ),
+            (192, 192, 64)
+        );
+
+        mars.checkin_session(NetworkTransport::from_smp_session(a, &test_template()));
+        mars.checkin_session(NetworkTransport::from_smp_session(b, &test_template()));
+        let fin = next_fin_or_data(&mut server).await;
+        assert_eq!(
+            (fin.flags, fin.sid),
+            (SmpFlags::Fin, b_sid),
+            "a tie keeps the cached one"
+        );
+        assert_eq!(
+            (mars.cached_session_count(), mux.growth_pool_available()),
+            (1, 256)
+        );
+
+        let a = mars.checkout_session().unwrap();
+        assert_eq!(cached_sid(&a), (a_sid, 192));
+        // d grows to 256, then takes the 64 packets the pool has left.
+        retrieve_fast(&mut server, &d, 1, 64).await;
+        retrieve_fast(&mut server, &d, 65, 256).await;
+        assert_eq!((d.granted_growth(), mux.growth_pool_available()), (256, 0));
+
+        mars.checkin_session(a);
+        mars.checkin_session(NetworkTransport::from_smp_session(d, &test_template()));
+        let fin = next_fin_or_data(&mut server).await;
+        assert_eq!(
+            (fin.flags, fin.sid),
+            (SmpFlags::Fin, a_sid),
+            "more growth replaces it"
+        );
+        assert_eq!(
+            (mars.cached_session_count(), mux.growth_pool_available()),
+            (1, 192)
+        );
+        assert_eq!(cached_sid(&mars.checkout_session().unwrap()), (d_sid, 256));
+    }
+
+    /// A grown session checked in to a full cache displaces the least recently
+    /// cached session instead of being closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_grown_session_displaces_the_oldest_entry_of_a_full_cache() {
+        use crate::connection::transport::smp::SmpFlags;
+
+        let (mux, mars, mut server) = growing_mars(1024);
+        let ungrown: Vec<_> = (0..DEFAULT_MARS_SESSION_CACHE_CAPACITY)
+            .map(|_| mux.open_session().unwrap())
+            .collect();
+        let oldest = ungrown[0].sid();
+        let grown = mux.open_session().unwrap();
+        let grown_sid = grown.sid();
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        for session in ungrown {
+            mars.checkin_session(NetworkTransport::from_smp_session(
+                session,
+                &test_template(),
+            ));
+        }
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+        let fin = next_fin_or_data(&mut server).await;
+        assert_eq!((fin.flags, fin.sid), (SmpFlags::Fin, oldest));
+        assert_eq!(
+            (mars.cached_session_count(), mux.growth_pool_available()),
+            (DEFAULT_MARS_SESSION_CACHE_CAPACITY, 768)
+        );
+        assert_eq!(
+            cached_sid(&mars.checkout_session().unwrap()),
+            (grown_sid, 192)
+        );
+    }
+
+    /// A cached grown session the server closes returns its growth as its `FIN`
+    /// is read, and checkout passes over it for a new session.
+    #[tokio::test(start_paused = true)]
+    async fn a_cached_grown_session_the_server_closes_returns_its_growth() {
+        use crate::connection::transport::smp::{SMP_HEADER_SIZE, SmpHeader};
+        use tokio::io::AsyncWriteExt;
+
+        let (mux, mars, mut server) = growing_mars(1024);
+        let grown = mux.open_session().unwrap();
+        let grown_sid = grown.sid();
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+        assert_eq!(mux.growth_pool_available(), 768);
+
+        let mut raw = [0u8; SMP_HEADER_SIZE];
+        SmpHeader::fin(grown_sid, 64, 4).encode(&mut raw);
+        server.write_all(&raw).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mux.growth_pool_available() != 960 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-        };
-        assert_eq!(fin.sid, grown_sid);
-        assert_eq!(mux.growth_pool_available(), 960);
+        })
+        .await
+        .expect("the FIN returns the growth");
+
+        let fresh = mars.checkout_session().unwrap();
+        let (sid, growth) = cached_sid(&fresh);
+        assert_ne!(sid, grown_sid);
+        assert_eq!((growth, mars.cached_session_count()), (0, 0));
+    }
+
+    /// A session cached inside a reset child client keeps its growth too.
+    #[tokio::test(start_paused = true)]
+    async fn session_clients_cache_their_grown_sessions() {
+        let (mux, mars, mut server) = growing_mars(1024);
+        let grown = mux.open_session().unwrap();
+        let grown_sid = grown.sid();
+        retrieve_fast(&mut server, &grown, 1, 64).await;
+        mars.checkin_session(NetworkTransport::from_smp_session(grown, &test_template()));
+
+        let client = mars.build_session_client(None).unwrap();
+        assert_eq!(mars.cached_session_count(), 0);
+        mars.checkin_client(client);
+        assert_eq!(
+            (mars.cached_session_count(), mux.growth_pool_available()),
+            (1, 768)
+        );
+        assert_eq!(
+            cached_sid(&mars.checkout_session().unwrap()),
+            (grown_sid, 192)
+        );
     }
 
     /// A session idles in the cache without the arena its payloads were copied into.
@@ -13034,5 +13307,52 @@ mod tests {
             );
             peer.abort();
         }
+    }
+
+    /// `prepare_for_mars_cache` drops the prior query's column metadata while
+    /// preserving the `Box<RowPauseState>` allocation, shrinks oversized buffers
+    /// (> 16), and keeps small `count_map` capacity (<= 16).
+    #[tokio::test]
+    async fn prepare_for_mars_cache_releases_row_pause_metadata_and_caps_buffers() {
+        let (client_stream, _server_stream) = duplex(64 * 1024);
+        let mux = SmpMultiplexer::start(Box::new(client_stream), INITIAL_SMP_WINDOW);
+        let mars = MarsConnection::new(
+            mux,
+            test_template(),
+            &create_test_negotiated_settings_internal(),
+            RecoveryContext::new(),
+        );
+        let handle = MarsHandle::new(Arc::clone(&mars));
+
+        let meta = Arc::new(crate::token::tokens::ColMetadataToken::default());
+        let weak_meta = Arc::downgrade(&meta);
+        let box_ptr = {
+            let mut lease = handle.try_acquire_session_now().unwrap().unwrap();
+            let ptr = lease.install_spare_row_pause_for_test(meta);
+            lease.push_dml_counts_for_test(32);
+            lease.insert_prepared_handles_for_test(32);
+            lease.insert_count_map_for_test();
+            assert!(lease.dml_counts_capacity_for_test() >= 32);
+            assert!(lease.prepared_handles_capacity_for_test() >= 32);
+            let (len, cap) = lease.count_map_stats_for_test();
+            assert_eq!(len, 1);
+            assert!(cap > 0 && cap <= 16);
+            lease.release();
+            ptr
+        };
+
+        assert!(
+            weak_meta.upgrade().is_none(),
+            "cached client must release prior query's ColMetadataToken"
+        );
+
+        let lease = handle.try_acquire_session_now().unwrap().unwrap();
+        assert_eq!(lease.spare_row_pause_ptr_for_test(), Some(box_ptr));
+        assert_eq!(lease.dml_counts_capacity_for_test(), 0);
+        assert_eq!(lease.prepared_handles_capacity_for_test(), 0);
+        let (len, cap) = lease.count_map_stats_for_test();
+        assert_eq!(len, 0);
+        assert!(cap > 0, "small count_map allocation should be retained");
+        lease.release();
     }
 }

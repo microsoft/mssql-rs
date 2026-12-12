@@ -141,6 +141,20 @@ enum DecoderKind {
 }
 
 impl ResolvedDecoder {
+    /// Starts a new stream in `encoding`, as
+    /// [`ResolvedEncoding::new_decoder_without_bom_handling`] would, discarding
+    /// any input this decoder still holds and lifting its end-of-stream state.
+    /// A decoder that already boxes `encoding_rs` state keeps its allocation, so
+    /// a caller decoding one value after another allocates only once.
+    pub fn restart_without_bom_handling(&mut self, encoding: ResolvedEncoding) {
+        match (&mut self.inner, encoding) {
+            (DecoderKind::EncodingRs(decoder), ResolvedEncoding::EncodingRs(encoding)) => {
+                **decoder = encoding.new_decoder_without_bom_handling();
+            }
+            _ => *self = encoding.new_decoder_without_bom_handling(),
+        }
+    }
+
     /// Whether an ASCII-compatible narrow decoder holds an incomplete character.
     /// Query before finalization; OEM encodings never buffer source bytes.
     pub fn has_pending_narrow_character(&self) -> bool {
@@ -306,6 +320,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restarted_decoder_decodes_like_a_new_one_and_keeps_its_storage() {
+        fn storage(decoder: &ResolvedDecoder) -> Option<*const Decoder> {
+            match &decoder.inner {
+                DecoderKind::EncodingRs(decoder) => Some(&**decoder),
+                DecoderKind::Oem(_) => None,
+            }
+        }
+        let mut decoder =
+            ResolvedEncoding::from(encoding_rs::SHIFT_JIS).new_decoder_without_bom_handling();
+        let boxed = storage(&decoder);
+        // Holds a lead byte, as a truncated bound value leaves its decoder.
+        assert_eq!(
+            decoder.decode_to_utf8(b"A\x82", &mut [0; 8], false),
+            (CoderResult::InputEmpty, 2, 1, false)
+        );
+        // Each stream ends, so the next restart must also lift the end state.
+        for (encoding, input, reuses) in [
+            (
+                ResolvedEncoding::from(encoding_rs::SHIFT_JIS),
+                &b"\xa0\x82\xa0"[..],
+                true,
+            ),
+            (
+                encoding_rs::UTF_8.into(),
+                "\u{e9}\u{1F600}".as_bytes(),
+                true,
+            ),
+            (ResolvedEncoding::Oem850, &b"\x82Z"[..], false),
+            (encoding_rs::GBK.into(), &b"\x81\x30\x81\x30A"[..], false),
+        ] {
+            decoder.restart_without_bom_handling(encoding);
+            if reuses {
+                assert_eq!(storage(&decoder), boxed, "{}", encoding.name());
+            }
+            let mut fresh = encoding.new_decoder_without_bom_handling();
+            let (mut output, mut expected) = ([0; 16], [0; 16]);
+            assert_eq!(
+                decoder.decode_to_utf8(input, &mut output, true),
+                fresh.decode_to_utf8(input, &mut expected, true),
+                "{}",
+                encoding.name()
+            );
+            assert_eq!(output, expected, "{}", encoding.name());
+        }
+    }
+
+    #[test]
     fn finalizing_without_replacement_reports_buffered_source() {
         for (encoding, bytes, held) in [
             (encoding_rs::SHIFT_JIS, &b"A\x82"[..], 1),
@@ -355,6 +416,50 @@ mod tests {
                 decoder.decode_to_utf8_without_replacement(&[], &mut [0; 8], true),
                 (DecoderResult::InputEmpty, 0, 0)
             );
+        }
+    }
+
+    /// A decoder left holding a lead byte, or finished, decodes after a restart
+    /// exactly as a new decoder for the target encoding does.
+    #[test]
+    fn restarted_decoder_forgets_held_and_finished_state() {
+        let shift_jis = ResolvedEncoding::from(encoding_rs::SHIFT_JIS);
+        let targets = [
+            shift_jis,
+            encoding_rs::UTF_8.into(),
+            ResolvedEncoding::Oem850,
+        ];
+        for previous in [shift_jis, ResolvedEncoding::Oem437] {
+            for finish in [false, true] {
+                for target in targets {
+                    let mut decoder = previous.new_decoder_without_bom_handling();
+                    let mut output = [0; 16];
+                    let (result, ..) = decoder.decode_to_utf8(b"A\x82", &mut output, finish);
+                    assert_eq!(result, CoderResult::InputEmpty);
+                    decoder.restart_without_bom_handling(target);
+                    let mut fresh = target.new_decoder_without_bom_handling();
+                    let mut expected = [0; 16];
+                    // A held 0x82 would pair with 0xa0 into U+3042.
+                    let input = b"\xa0B\xc3";
+                    assert_eq!(
+                        decoder.decode_to_utf8(input, &mut output, false),
+                        fresh.decode_to_utf8(input, &mut expected, false),
+                        "{} to {}",
+                        previous.name(),
+                        target.name()
+                    );
+                    assert_eq!(output, expected);
+                    assert_eq!(
+                        decoder.has_pending_narrow_character(),
+                        fresh.has_pending_narrow_character()
+                    );
+                    assert_eq!(
+                        decoder.decode_to_utf8(&[], &mut output, true),
+                        fresh.decode_to_utf8(&[], &mut expected, true)
+                    );
+                    assert_eq!(output, expected);
+                }
+            }
         }
     }
 

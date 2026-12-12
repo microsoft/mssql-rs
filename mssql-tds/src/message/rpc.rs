@@ -324,6 +324,7 @@ impl<'a> SqlRpc<'a> {
     /// `finalize` sends a header-only EOM. Each parameter is encoded once and
     /// written while checking that bound; a parameter that is ineligible or
     /// would reach the boundary rewinds the whole command.
+    #[cfg(test)]
     pub(crate) fn try_write_batch_command_within_packet(
         &self,
         packet_writer: &mut PacketWriter<'_>,
@@ -335,40 +336,103 @@ impl<'a> SqlRpc<'a> {
         let Some(parameters) = &self.positional_parameters else {
             return Ok(false);
         };
-        if first
-            || self
-                .named_parameters
-                .as_ref()
-                .is_some_and(|parameters| !parameters.is_empty())
+        if self
+            .named_parameters
+            .as_ref()
+            .is_some_and(|parameters| !parameters.is_empty())
         {
             return Ok(false);
         }
-        if !packet_writer.has_space(1 + PROC_ID_LEN + 1) {
-            return Ok(false);
+        let wrote = Self::try_write_proc_command_within_packet(
+            proc,
+            self.proc_options,
+            None,
+            parameters,
+            self.db_collation,
+            packet_writer,
+            first,
+        );
+        if wrote {
+            debug_assert!(
+                self.validate_parameters().is_ok(),
+                "inline-eligible positional parameters must satisfy preflight validation"
+            );
+        }
+        Ok(wrote)
+    }
+
+    /// Fast path for a non-first `sp_execute` batch row that fits strictly
+    /// within the current packet, writing `handle_parameter` ahead of
+    /// `parameters` without shifting the caller's vector or constructing a
+    /// [`SqlRpc`].
+    pub(crate) fn try_write_sp_execute_batch_within_packet(
+        handle_parameter: &RpcParameter,
+        parameters: &[RpcParameter],
+        db_collation: &SqlCollation,
+        packet_writer: &mut PacketWriter<'_>,
+        first: bool,
+    ) -> bool {
+        Self::try_write_proc_command_within_packet(
+            RpcProcs::Execute,
+            ProcOptions::None,
+            Some(handle_parameter),
+            parameters,
+            db_collation,
+            packet_writer,
+            first,
+        )
+    }
+
+    fn try_write_proc_command_within_packet(
+        proc: RpcProcs,
+        proc_options: ProcOptions,
+        leading: Option<&RpcParameter>,
+        parameters: &[RpcParameter],
+        db_collation: &SqlCollation,
+        packet_writer: &mut PacketWriter<'_>,
+        first: bool,
+    ) -> bool {
+        if first || !packet_writer.has_space(1 + PROC_ID_LEN + 1) {
+            return false;
         }
         let start = packet_writer.position();
         packet_writer.write_bytes_within_packet(&[RPC_BATCH_DELIMITER]);
-        packet_writer.write_bytes_within_packet(&self.proc_id_bytes(proc));
+        packet_writer.write_bytes_within_packet(&Self::encode_proc_id(proc, proc_options));
+        if let Some(leading) = leading
+            && !leading.try_write_positional_within_packet(packet_writer, db_collation)
+        {
+            packet_writer.rewind_within_packet(start);
+            return false;
+        }
         for parameter in parameters {
-            if !parameter.try_write_positional_within_packet(packet_writer, self.db_collation) {
+            if !parameter.try_write_positional_within_packet(packet_writer, db_collation) {
                 packet_writer.rewind_within_packet(start);
-                return Ok(false);
+                return false;
             }
         }
-        // Run only for commands that fit, as before; ineligible ones are
-        // validated by the async path they fall back to.
-        if let Err(error) = self.validate_parameters() {
-            packet_writer.rewind_within_packet(start);
-            return Err(error);
-        }
+        // Every `rpc_inline`-eligible parameter has already passed its wire
+        // bounds (length, ASCII/raw narrow bytes, non-PLP, non-LOB, non-UDT,
+        // non-variant, non-vector), so `validate_before_send` is guaranteed
+        // `Ok(())` without re-cloning or re-encoding narrow strings.
+        debug_assert!(
+            leading
+                .into_iter()
+                .chain(parameters.iter())
+                .all(|parameter| parameter.validate_before_send(db_collation).is_ok()),
+            "inline-eligible positional parameters must satisfy preflight validation"
+        );
         debug_assert!(packet_writer.has_space(1));
-        Ok(true)
+        true
     }
 
     fn proc_id_bytes(&self, proc: RpcProcs) -> [u8; PROC_ID_LEN] {
+        Self::encode_proc_id(proc, self.proc_options)
+    }
+
+    fn encode_proc_id(proc: RpcProcs, proc_options: ProcOptions) -> [u8; PROC_ID_LEN] {
         let switch = PROC_ID_SWITCH.to_le_bytes();
         let id = i16::from(proc.get_u8_value()).to_le_bytes();
-        let options = (self.proc_options as i16).to_le_bytes();
+        let options = (proc_options as i16).to_le_bytes();
         [switch[0], switch[1], id[0], id[1], options[0], options[1]]
     }
 
@@ -1484,6 +1548,218 @@ mod tests {
                 2000
             );
         }
+    }
+
+    #[test]
+    fn sp_execute_prefix_fast_path_matches_async_across_boundaries_and_rewind() {
+        use crate::datatypes::sql_string::EncodingType;
+
+        let utf8 = |s: &str| SqlString::new(s.as_bytes().to_vec(), EncodingType::Utf8);
+        let collation = db_collation();
+        let handle = param(SqlType::Int(Some(77)));
+        let valid_row = || {
+            vec![
+                param(SqlType::SmallInt(Some(12))),
+                param(SqlType::Varchar(Some(utf8("customer-000001")), 15)),
+                param(SqlType::Varchar(Some(utf8("Seattle")), 9)),
+                param(time_value(SqlType::DateTime2, 6)),
+            ]
+        };
+        let ineligible_row = vec![
+            param(SqlType::SmallInt(Some(12))),
+            // Trailing non-ASCII UTF-8 forces rewind after leading handle + SmallInt wrote.
+            param(SqlType::Varchar(Some(utf8("caf\u{e9}")), 10)),
+        ];
+        let invalid_row = vec![
+            param(SqlType::SmallInt(Some(12))),
+            param(SqlType::Varchar(Some(utf8("too-long-value")), 4)),
+        ];
+
+        let run_prefix_batch = |packet_size: u32, rows: &[Vec<RpcParameter>]| {
+            let mut context = ExecutionContext::new();
+            context.set_transaction_descriptor(1);
+            let mut mock = MockNetworkWriter::new(packet_size);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            let mut fast_hits = 0usize;
+            let result = block_on(async {
+                for (index, row) in rows.iter().enumerate() {
+                    let first = index == 0;
+                    let wrote = SqlRpc::try_write_sp_execute_batch_within_packet(
+                        &handle,
+                        row,
+                        &collation,
+                        &mut writer,
+                        first,
+                    );
+                    if first {
+                        assert!(!wrote, "first command must not use inline fast path");
+                    }
+                    if index == 2 {
+                        assert!(!wrote, "ineligible row must rewind and fall back");
+                    }
+                    if wrote {
+                        fast_hits += 1;
+                    } else {
+                        let mut full = Vec::with_capacity(row.len() + 1);
+                        full.push(handle.clone());
+                        full.extend(row.iter().cloned());
+                        let rpc = SqlRpc::new_batch_command(
+                            RpcType::ProcId(RpcProcs::Execute),
+                            Some(full),
+                            None,
+                            &collation,
+                            &context,
+                            first,
+                        );
+                        rpc.serialize_batch_command(&mut writer, first).await?;
+                    }
+                }
+                writer.finalize().await
+            });
+            drop(writer);
+            (result, mock.data, fast_hits)
+        };
+
+        for packet_size in [128u32, 256, 512, 4096] {
+            // Enough valid rows to exceed `packet_size` and force at least one flush
+            // even at 4096 bytes (`valid_row` encodes to ~82 bytes).
+            let row_count = usize::try_from(packet_size).unwrap() / 40 + 4;
+            let mut valid_rows = vec![valid_row(), valid_row(), ineligible_row.clone()];
+            for _ in 0..row_count {
+                valid_rows.push(valid_row());
+            }
+
+            let full_valid: Vec<Vec<RpcParameter>> = valid_rows
+                .iter()
+                .map(|r| {
+                    let mut full = Vec::with_capacity(r.len() + 1);
+                    full.push(handle.clone());
+                    full.extend(r.iter().cloned());
+                    full
+                })
+                .collect();
+
+            // Pass 1: complete finalized batch — exercises `writer.finalize()` and EOM framing.
+            let slow_ok = run_batch(packet_size, &collation, &full_valid, false);
+            let (res_ok, wire_ok, hits_ok) = run_prefix_batch(packet_size, &valid_rows);
+            assert!(res_ok.is_ok(), "packet_size={packet_size}: {res_ok:?}");
+            assert!(
+                hits_ok > 0,
+                "packet_size={packet_size} must hit inline fast path"
+            );
+            assert!(
+                !wire_ok.is_empty(),
+                "packet_size={packet_size} must emit finalized wire bytes"
+            );
+            assert_eq!(format!("{res_ok:?}"), slow_ok.result);
+            assert_eq!(wire_ok, slow_ok.wire);
+
+            // Pass 2: post-flush validation failure on trailing invalid row.
+            let mut failing_rows = valid_rows;
+            failing_rows.push(invalid_row.clone());
+            let mut full_failing = full_valid;
+            let mut full_invalid = Vec::with_capacity(invalid_row.len() + 1);
+            full_invalid.push(handle.clone());
+            full_invalid.extend(invalid_row.iter().cloned());
+            full_failing.push(full_invalid);
+
+            let slow_err = run_batch(packet_size, &collation, &full_failing, false);
+            let (res_err, wire_err, _) = run_prefix_batch(packet_size, &failing_rows);
+            assert!(
+                matches!(
+                    res_err,
+                    Err(Error::EncodedValueTooLong {
+                        actual: 14,
+                        maximum: 4
+                    })
+                ),
+                "packet_size={packet_size}: {res_err:?}"
+            );
+            assert!(
+                !wire_err.is_empty(),
+                "packet_size={packet_size} must flush prior packets before trailing error"
+            );
+            assert_eq!(format!("{res_err:?}"), slow_err.result);
+            assert_eq!(wire_err, slow_err.wire);
+        }
+    }
+
+    #[test]
+    fn every_rpc_inline_eligible_parameter_passes_preflight_validation() {
+        use crate::datatypes::sql_string::EncodingType;
+
+        let utf8 = |s: &str| SqlString::new(s.as_bytes().to_vec(), EncodingType::Utf8);
+        let mut limited_str = utf8("abc");
+        limited_str.set_narrow_string_byte_limit(2);
+        let collation = db_collation();
+        let eligible_candidates = vec![
+            param(SqlType::Bit(Some(true))),
+            param(SqlType::Bit(None)),
+            param(SqlType::TinyInt(Some(7))),
+            param(SqlType::SmallInt(Some(-3))),
+            param(SqlType::Int(Some(42))),
+            param(SqlType::BigInt(Some(99))),
+            param(SqlType::Real(Some(1.5))),
+            param(SqlType::Float(Some(2.5))),
+            param(SqlType::Decimal(Some(DecimalParts::new(true, 10, 2, 123)))),
+            param(SqlType::Numeric(None)),
+            param(SqlType::Money(None)),
+            param(SqlType::SmallMoney(None)),
+            param(SqlType::Date(None)),
+            param(SqlType::DateTime(None)),
+            param(SqlType::SmallDateTime(None)),
+            param(SqlType::Uuid(Some(uuid::Uuid::nil()))),
+            param(time_value(SqlType::Time, 7)),
+            param(time_value(SqlType::DateTime2, 6)),
+            param(time_value(SqlType::DateTimeOffset, 3)),
+            param(SqlType::VarBinary(Some(vec![1, 2, 3]), 10)),
+            param(SqlType::VarBinary(None, 8000)),
+            param(SqlType::NVarchar(Some(utf16("hello")), 10)),
+            param(SqlType::NVarchar(None, 4000)),
+            param(SqlType::Varchar(Some(utf8("ascii-123")), 9)),
+            param(SqlType::Varchar(
+                Some(SqlString::new(
+                    vec![0xE9],
+                    EncodingType::LcidBased(collation),
+                )),
+                1,
+            )),
+            param(SqlType::Varchar(None, 8000)),
+        ];
+        for candidate in &eligible_candidates {
+            assert!(
+                candidate.positional_inline_len().is_some(),
+                "expected inline-eligible: {candidate:?}"
+            );
+            assert!(
+                candidate.validate_before_send(&collation).is_ok(),
+                "inline-eligible parameter failed preflight: {candidate:?}"
+            );
+        }
+
+        // Over-length, byte-limited, and non-inline narrow string types must NOT
+        // take the inline fast path.
+        let ineligible_candidates = vec![
+            param(SqlType::Varchar(Some(utf8("too-long")), 4)),
+            param(SqlType::Varchar(Some(limited_str), 10)),
+            param(SqlType::Varchar(Some(utf8("abc")), 10)).with_narrow_string_byte_limit(2),
+            param(SqlType::Char(Some(utf8("ab")), 10)),
+            param(SqlType::VarcharMax(Some(utf8("max")))),
+            param(SqlType::Text(Some(utf8("text")))),
+        ];
+        for candidate in &ineligible_candidates {
+            assert_eq!(
+                candidate.positional_inline_len(),
+                None,
+                "must not be inline-eligible: {candidate:?}"
+            );
+        }
+        assert!(
+            ineligible_candidates[2]
+                .validate_before_send(&collation)
+                .is_err(),
+            "over-limit parameter-level narrow_string_byte_limit must fail preflight"
+        );
     }
 
     /// Fails or cancels the message at a chosen send.

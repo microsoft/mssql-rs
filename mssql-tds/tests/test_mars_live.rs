@@ -215,16 +215,15 @@ mod mars_live_tests {
         let grew = client.mars_window_growths().expect("MARS") - growths_before;
         r1.close_query().await?;
         r2.close_query().await?;
-        // A session whose window grew is closed rather than cached.
+        // A 1 MB result grows its session's window at most once. The cache keeps
+        // one grown session with its growth and closes a second, which holds no
+        // more, so both sessions stay cached unless both grew.
+        assert!(grew <= 2, "{grew} growth steps");
         let cached = client.mars_cached_session_count();
         eprintln!(
             "EMPIRICAL window growth: interleaved selects grew {grew} steps, {cached} sessions cached"
         );
-        if grew == 0 {
-            assert_eq!(cached, 2);
-        } else {
-            assert!(cached < 2, "{grew} growth steps, {cached} cached");
-        }
+        assert_eq!(cached, if grew == 2 { 1 } else { 2 }, "{grew} growth steps");
 
         client.close_connection().await?;
         Ok(())
@@ -275,13 +274,16 @@ mod mars_live_tests {
         r_sel.close_query().await?;
         r_ins.close_query().await?;
 
-        // Open a large multi-packet pending result inside the explicit transaction, then attempt COMMIT:
-        // SQL Server rejects COMMIT with error 3981 when another MARS request is still pending.
+        // Open a multi-packet result inside the explicit transaction that outruns any
+        // receive window, so it stays pending: 10 MB, more than the 8 MiB a session
+        // reused from the cache keeps after r_ins's read grew it. Then attempt COMMIT:
+        // SQL Server rejects COMMIT with error 3981 when another MARS request is still
+        // pending.
         let mut r_open = client.create_request()?;
         r_open
             .execute(
                 concat!(
-                    "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 400) AS pad FROM ",
+                    "SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n, REPLICATE(N'X', 1000) AS pad FROM ",
                     stall_rows!()
                 )
                 .to_string(),
@@ -498,8 +500,8 @@ mod mars_live_tests {
         r_after.close_query().await?;
 
         // #temp table created on r1 is visible to sibling r2 on the same MARS connection.
-        // r1 stalls mid-result afterwards, keeping its session, so r2 reads on a
-        // session of its own.
+        // r1's result stays unread, keeping its session, so r2 reads on a session of
+        // its own.
         let created = r1
             .execute(
                 concat!(
@@ -541,8 +543,7 @@ mod mars_live_tests {
         }
 
         // Restore via RESETCONNECTION and empirically verify pre-cached SMP sessions survive
-        // reset! r1's session grew while draining its large result and was closed rather
-        // than cached, so cache two idle sessions first.
+        // reset! Cache two idle sessions first, whatever the requests above left cached.
         let mut warm1 = client.create_request()?;
         let mut warm2 = client.create_request()?;
         warm1.execute("SELECT 1".to_string(), ()).await?;
@@ -1366,16 +1367,17 @@ mod mars_live_tests {
     const FAST_READ_BYTES_PER_SEC: f64 = 48.0 * 1024.0 * 1024.0;
 
     /// Whether one session read `rows` rows fast enough for its window growth to
-    /// be deterministic. The host decides, so the read rate and the decision are
-    /// recorded (`EMPIRICAL window growth`). Readers that share the connection's
-    /// time each count only their own rows, as growth is judged per session.
+    /// be deterministic. The host decides, so the read rate is recorded
+    /// (`EMPIRICAL window growth`), and each assertion records the oracle it
+    /// applies. Readers that share the connection's time each count only their own
+    /// rows, as growth is judged per session.
     fn read_was_fast(rows: usize, elapsed: std::time::Duration, context: &str) -> bool {
         let rate = (rows * 8000) as f64 / elapsed.as_secs_f64();
         let fast = rate >= FAST_READ_BYTES_PER_SEC;
-        let oracle = if fast { "exact" } else { "an upper bound" };
         eprintln!(
-            "EMPIRICAL window growth: {context} read {:.1} MiB/s, growth asserted as {oracle}",
-            rate / (1024.0 * 1024.0)
+            "EMPIRICAL window growth: {context} read {:.1} MiB/s, {}",
+            rate / (1024.0 * 1024.0),
+            if fast { "fast" } else { "slow" }
         );
         fast
     }
@@ -1387,10 +1389,15 @@ mod mars_live_tests {
         client.server_version().is_some_and(|v| v.major >= 14)
     }
 
-    /// Asserts `growths` is `expected` after a fast read and at most `expected`
-    /// after a slow one, recording the steps taken.
+    /// Asserts `growths` is `expected` once a fast read has grown the window
+    /// (`fast`) and at most `expected` otherwise, recording the steps taken and
+    /// the oracle applied: a session cached with its growth is asserted exactly
+    /// after any earlier fast read, however slow the current one.
     fn assert_growths(growths: u64, expected: u64, fast: bool, context: &str) {
-        eprintln!("EMPIRICAL window growth: {context} grew {growths} of {expected} steps");
+        let oracle = if fast { "exact" } else { "an upper bound" };
+        eprintln!(
+            "EMPIRICAL window growth: {context} grew {growths} of {expected} steps, asserted as {oracle}"
+        );
         if fast {
             assert_eq!(growths, expected, "{context}");
         } else {
@@ -1398,34 +1405,36 @@ mod mars_live_tests {
         }
     }
 
-    /// A fast 16 MiB read grows its session's receive window. The session is closed
-    /// when the request ends, so the next request on the same handle starts small and
-    /// grows again, while a lease keeps one session, and its grown window, across
-    /// commands.
+    /// A fast 16 MiB read grows its session's receive window to the maximum, and
+    /// the session keeps that growth in the MARS session cache: the next request
+    /// on the same handle, and a lease after it, reuse the grown session without
+    /// growing again. A read too slow to finish growing leaves the rest to the
+    /// next one, so growth since the first read never exceeds the two steps to the
+    /// maximum and reaches them after any fast read.
     #[tokio::test]
-    async fn live_mars_large_reads_grow_per_request_and_keep_growth_per_lease()
+    async fn live_mars_large_reads_keep_their_grown_window_across_requests()
     -> Result<(), Box<dyn std::error::Error>> {
         for encryption in [EncryptionSetting::PreferOff, EncryptionSetting::On] {
             let mut client = connect_mars(encryption).await?;
             record_transport(encryption, &client);
             let growths = |client: &TdsClient| client.mars_window_growths().expect("MARS");
             let expected = if earns_window_growth(&client) { 2 } else { 0 };
+            let before = growths(&client);
+            let mut grown = false;
 
             let mut req = client.create_request()?;
             for round in 0..2 {
                 let context = format!("{encryption:?} request {round}");
-                let before = growths(&client);
                 req.execute(LARGE_READ.to_string(), ()).await?;
                 let started = std::time::Instant::now();
                 assert_eq!(read_large(&mut req).await?, LARGE_ROWS);
-                let fast = read_was_fast(LARGE_ROWS, started.elapsed(), &context);
+                grown |= read_was_fast(LARGE_ROWS, started.elapsed(), &context);
                 req.close_query().await?;
-                assert_growths(growths(&client) - before, expected, fast, &context);
+                assert_growths(growths(&client) - before, expected, grown, &context);
             }
 
             let handle = client.mars_handle().expect("MARS");
             let mut lease = handle.acquire_session(true, None, None).await?;
-            let before = growths(&client);
             let mut reading = std::time::Duration::ZERO;
             for _ in 0..2 {
                 lease.execute(LARGE_READ.to_string(), ()).await?;
@@ -1435,12 +1444,8 @@ mod mars_live_tests {
                 lease.close_query().await?;
             }
             let context = format!("{encryption:?} lease");
-            assert_growths(
-                growths(&client) - before,
-                expected,
-                read_was_fast(2 * LARGE_ROWS, reading, &context),
-                &context,
-            );
+            grown |= read_was_fast(2 * LARGE_ROWS, reading, &context);
+            assert_growths(growths(&client) - before, expected, grown, &context);
             lease.release();
 
             client.close_connection().await?;

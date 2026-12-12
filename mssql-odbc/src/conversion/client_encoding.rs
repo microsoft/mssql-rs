@@ -6,11 +6,45 @@
 //! does not retain streaming state or alter the process locale.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
+use std::sync::OnceLock;
+
+use mssql_tds::datatypes::sql_string::ResolvedEncoding;
+use mssql_tds::encoding_rs;
 
 use super::error::ConvError;
+use crate::api::util::{DecodedUnit, StackDecoder};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClientEncoding(u32);
+
+/// The single-byte code pages a SQL Server collation can select.
+const SINGLE_BYTE_CODE_PAGES: [u32; 12] = [
+    437, 850, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258,
+];
+
+/// The single-byte code page a column's `encoding` decodes.
+fn single_byte_code_page(encoding: ResolvedEncoding) -> Option<u32> {
+    let encoding = match encoding {
+        ResolvedEncoding::Oem437 => return Some(437),
+        ResolvedEncoding::Oem850 => return Some(850),
+        ResolvedEncoding::EncodingRs(encoding) => encoding,
+    };
+    [
+        (encoding_rs::WINDOWS_874, 874),
+        (encoding_rs::WINDOWS_1250, 1250),
+        (encoding_rs::WINDOWS_1251, 1251),
+        (encoding_rs::WINDOWS_1252, 1252),
+        (encoding_rs::WINDOWS_1253, 1253),
+        (encoding_rs::WINDOWS_1254, 1254),
+        (encoding_rs::WINDOWS_1255, 1255),
+        (encoding_rs::WINDOWS_1256, 1256),
+        (encoding_rs::WINDOWS_1257, 1257),
+        (encoding_rs::WINDOWS_1258, 1258),
+    ]
+    .into_iter()
+    .find_map(|(candidate, code_page)| (candidate == encoding).then_some(code_page))
+}
 
 #[cfg(any(test, feature = "e2e-test-client-code-page"))]
 const E2E_TEST_CLIENT_CODE_PAGE: &str = "MSSQL_ODBC_TEST_CLIENT_CODE_PAGE";
@@ -20,6 +54,68 @@ pub(crate) struct ClientEncoded<'a> {
     pub(crate) bytes: Cow<'a, [u8]>,
     pub(crate) had_loss: bool,
 }
+
+/// Text to encode for the client: in hand, or still in its wire encoding.
+#[derive(Clone, Copy)]
+pub(crate) enum ClientText<'a> {
+    Str(&'a str),
+    Encoded(&'a [u8], ResolvedEncoding),
+}
+
+impl<'a> ClientText<'a> {
+    /// The text, decoded with malformed input replaced as
+    /// `SqlString::decode` replaces it.
+    pub(crate) fn decoded(self) -> Cow<'a, str> {
+        match self {
+            Self::Str(text) => Cow::Borrowed(text),
+            Self::Encoded(bytes, encoding) => encoding.decode_without_bom_handling(bytes).0,
+        }
+    }
+
+    /// Visits the characters of [`Self::decoded`] in order until `visit`
+    /// breaks, decoding through a stack buffer instead of a `String`.
+    pub(crate) fn try_for_each_char<B>(
+        self,
+        mut visit: impl FnMut(char) -> Result<ControlFlow<B>, ConvError>,
+    ) -> Result<ControlFlow<B>, ConvError> {
+        let mut visit_all = |text: &str| -> Result<ControlFlow<B>, ConvError> {
+            for ch in text.chars() {
+                if let ControlFlow::Break(value) = visit(ch)? {
+                    return Ok(ControlFlow::Break(value));
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        };
+        let (mut bytes, encoding) = match self {
+            Self::Str(text) => return visit_all(text),
+            Self::Encoded(bytes, encoding) => (bytes, encoding),
+        };
+        let mut decoder = StackDecoder::new(encoding).ok_or(ConvError::Internal)?;
+        let mut decoded = [0_u8; 256];
+        loop {
+            let (result, read, written, _) =
+                <u8 as DecodedUnit>::decode_last(&mut decoder, bytes, &mut decoded);
+            bytes = &bytes[read..];
+            // The decoder writes whole characters only.
+            let text = std::str::from_utf8(&decoded[..written]).map_err(|_| ConvError::Internal)?;
+            if let ControlFlow::Break(value) = visit_all(text)? {
+                return Ok(ControlFlow::Break(value));
+            }
+            if result == encoding_rs::CoderResult::InputEmpty {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+    }
+}
+
+/// UTF-16 units [`ClientEncoding::encode_chunks`] converts per call.
+#[cfg(windows)]
+pub(crate) const ENCODE_CHUNK_UNITS: usize = 256;
+
+/// The most bytes one [`ClientEncoding::encode_chunks`] chunk holds: an ANSI
+/// code page takes at most two bytes per UTF-16 unit, so four leave room.
+#[cfg(windows)]
+pub(crate) const ENCODE_CHUNK_BYTES: usize = ENCODE_CHUNK_UNITS * 4;
 
 #[cfg(test)]
 mod tests {
@@ -102,6 +198,64 @@ mod tests {
                 encoding.utf8_offset_for_client_bytes(text, offset).unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn measured_characters_match_encoding_each_one_alone() {
+        for code_page in [65001, 1252, 1251, 932] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            for ch in ['A', '\0', 'é', '€', 'あ', '✓', '😀', 'Ā', '\u{fffd}'] {
+                let alone = ch.to_string();
+                let encoded = encoding.encode(&alone).unwrap();
+                assert_eq!(
+                    encoding.measure_char(ch).unwrap(),
+                    (encoded.bytes.len(), encoded.had_loss),
+                    "{ch:?} on {code_page}"
+                );
+            }
+        }
+    }
+
+    /// The walk decodes through a stack buffer a block at a time; the long
+    /// texts here take several blocks, and each ends malformed.
+    #[test]
+    fn encoded_text_visits_its_decoded_characters_in_order() {
+        let long = "あ😀A".repeat(150);
+        let mut utf16: Vec<u8> = long.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        utf16.extend_from_slice(&[0x00, 0xd8, 0x41]);
+        let mut shift_jis = encoding_rs::SHIFT_JIS.encode(&long).0.into_owned();
+        shift_jis.push(0x82);
+        let oem = b"\x80\xff A".repeat(100);
+        for (bytes, encoding) in [
+            (&utf16[..], ResolvedEncoding::from(encoding_rs::UTF_16LE)),
+            (&shift_jis[..], encoding_rs::SHIFT_JIS.into()),
+            (&oem[..], ResolvedEncoding::Oem437),
+        ] {
+            let text = ClientText::Encoded(bytes, encoding);
+            let expected: Vec<char> = text.decoded().chars().collect();
+            let mut visited = Vec::new();
+            assert_eq!(
+                text.try_for_each_char(|ch| {
+                    visited.push(ch);
+                    Ok(ControlFlow::<()>::Continue(()))
+                }),
+                Ok(ControlFlow::Continue(()))
+            );
+            assert_eq!(visited, expected, "{}", encoding.name());
+            let mut count = 0;
+            assert_eq!(
+                text.try_for_each_char(|_| {
+                    count += 1;
+                    Ok(if count == expected.len() - 1 {
+                        ControlFlow::Break(count)
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                }),
+                Ok(ControlFlow::Break(expected.len() - 1))
+            );
+            assert_eq!(count, expected.len() - 1);
         }
     }
 
@@ -220,6 +374,40 @@ mod tests {
         assert_eq!(&*encoded.bytes, b"A");
         assert!(!encoded.had_loss);
     }
+
+    /// Multiple transliterated or unmappable characters inside a 32-character
+    /// batch must encode identically to encoding each scalar on its own (guards
+    /// against Apple's macOS 14/15 Citrus libiconv `do_conv` `off += total` bug).
+    #[test]
+    fn translit_batches_match_single_character_encoding() {
+        let samples = [
+            "ää_ä__ä___ä____ä_____ä______ä______________________".to_string(),
+            "Gr\u{fc}\u{df}e \u{2713} \u{1F600} ".repeat(40),
+        ];
+        for code_page in [1252, 1251, 932] {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            for sample in &samples {
+                let whole = encoding.encode(sample).unwrap();
+                let mut per_char = Vec::new();
+                let mut per_char_loss = false;
+                let mut scalar = [0; 4];
+                for ch in sample.chars() {
+                    let piece = encoding.encode(ch.encode_utf8(&mut scalar)).unwrap();
+                    per_char.extend_from_slice(&piece.bytes);
+                    per_char_loss |= piece.had_loss;
+                }
+                assert_eq!(
+                    whole.bytes.as_ref(),
+                    per_char.as_slice(),
+                    "code page {code_page}, sample {sample:?}"
+                );
+                assert_eq!(
+                    whole.had_loss, per_char_loss,
+                    "loss flag mismatch on code page {code_page}"
+                );
+            }
+        }
+    }
 }
 
 impl ClientEncoding {
@@ -301,6 +489,20 @@ impl ClientEncoding {
         platform::decode(self, bytes).map(Cow::Owned)
     }
 
+    /// What [`Self::encode`] makes of `ch` alone: its length in bytes and
+    /// whether it took the code page's default.
+    pub(crate) fn measure_char(self, ch: char) -> Result<(usize, bool), ConvError> {
+        #[cfg(windows)]
+        if !self.is_utf8() && !(self.is_ascii_compatible() && ch.is_ascii()) {
+            #[cfg(test)]
+            test_support::check(test_support::Call::Encode)?;
+            return platform::encode_char(self, ch);
+        }
+        let mut utf8 = [0; 4];
+        let encoded = self.encode(ch.encode_utf8(&mut utf8))?;
+        Ok((encoded.bytes.len(), encoded.had_loss))
+    }
+
     /// Returns the source UTF-8 offset after the client-encoded byte offset.
     /// An offset inside a multibyte character consumes that whole character;
     /// decoding a byte suffix at that position would fail or corrupt the carry.
@@ -314,9 +516,8 @@ impl ClientEncoding {
         }
         let mut encoded_bytes = 0_usize;
         for (source_offset, character) in text.char_indices() {
-            let mut utf8 = [0; 4];
-            let encoded = self.encode(character.encode_utf8(&mut utf8))?;
-            encoded_bytes = encoded_bytes.saturating_add(encoded.bytes.len());
+            let (length, _) = self.measure_char(character)?;
+            encoded_bytes = encoded_bytes.saturating_add(length);
             if encoded_bytes >= byte_offset {
                 return Ok(source_offset + character.len_utf8());
             }
@@ -344,9 +545,162 @@ impl ClientEncoding {
         platform::prefix_len(self, bytes, capacity)
     }
 
+    /// Whether `bytes` from a column that `column` decodes come back unchanged,
+    /// and without loss, from decoding and re-encoding them for this client.
+    /// Only a column in this same single-byte code page can, and only through
+    /// bytes whose own round trip does. Those are found once per code page by
+    /// running the codecs themselves, so the answer holds whatever the platform
+    /// converter does.
+    pub(crate) fn passes_through(self, column: ResolvedEncoding, bytes: &[u8]) -> bool {
+        static ROUND_TRIPS: [OnceLock<[u64; 4]>; SINGLE_BYTE_CODE_PAGES.len()] =
+            [const { OnceLock::new() }; SINGLE_BYTE_CODE_PAGES.len()];
+        let Some(index) = SINGLE_BYTE_CODE_PAGES.iter().position(|&cp| cp == self.0) else {
+            return false;
+        };
+        if single_byte_code_page(column) != Some(self.0) {
+            return false;
+        }
+        let round_trips = ROUND_TRIPS[index].get_or_init(|| {
+            let mut set = [0_u64; 4];
+            for byte in 0..=u8::MAX {
+                let source = [byte];
+                let (text, _) = column.decode_without_bom_handling(&source);
+                if platform::encode(self, &text)
+                    .is_ok_and(|(encoded, had_loss)| !had_loss && encoded == source)
+                {
+                    set[usize::from(byte / 64)] |= 1 << (byte % 64);
+                }
+            }
+            set
+        });
+        bytes
+            .iter()
+            .all(|&byte| round_trips[usize::from(byte / 64)] & (1 << (byte % 64)) != 0)
+    }
+
     #[cfg(any(test, feature = "e2e-test-client-code-page"))]
     pub(crate) fn for_code_page(code_page: u32) -> Option<Self> {
         platform::for_code_page(code_page)
+    }
+}
+
+#[cfg(windows)]
+impl ClientEncoding {
+    /// Encodes `text` for this client a chunk at a time through stack buffers,
+    /// handing each chunk's bytes to `sink`, and returns whether any character
+    /// took the code page's default. The chunks concatenate to what
+    /// [`Self::encode`] returns for the decoded text: `WideCharToMultiByte`
+    /// maps each character on its own, and no chunk ends inside a surrogate
+    /// pair. The ANSI code pages give a pair two default characters either
+    /// way, but keeping it whole holds whatever a code page does with one.
+    pub(crate) fn encode_chunks(
+        self,
+        text: ClientText<'_>,
+        mut sink: impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        #[cfg(test)]
+        test_support::check(test_support::Call::Encode)?;
+        self.chunked(text, &mut sink)
+    }
+
+    /// [`Self::encode_chunks`] again over a text it already encoded once, to
+    /// copy bytes it measured; it is not another conversion of the value.
+    pub(crate) fn reencode_chunks(
+        self,
+        text: ClientText<'_>,
+        mut sink: impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        self.chunked(text, &mut sink)
+    }
+
+    fn chunked(
+        self,
+        text: ClientText<'_>,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<bool, ConvError> {
+        let mut chunks = Utf16Chunks {
+            units: [0; ENCODE_CHUNK_UNITS],
+            filled: 0,
+            out: [0; ENCODE_CHUNK_BYTES],
+            had_loss: false,
+        };
+        match text {
+            ClientText::Str(text) => {
+                for unit in text.encode_utf16() {
+                    chunks.units[chunks.filled] = unit;
+                    chunks.filled += 1;
+                    if chunks.filled == ENCODE_CHUNK_UNITS {
+                        chunks.flush(self, sink)?;
+                    }
+                }
+            }
+            ClientText::Encoded(mut bytes, encoding) => {
+                let mut decoder =
+                    crate::api::util::StackDecoder::new(encoding).ok_or(ConvError::Internal)?;
+                loop {
+                    let (result, read, written, _) =
+                        <u16 as crate::api::util::DecodedUnit>::decode_last(
+                            &mut decoder,
+                            bytes,
+                            &mut chunks.units[chunks.filled..],
+                        );
+                    bytes = &bytes[read..];
+                    chunks.filled += written;
+                    if result == encoding_rs::CoderResult::InputEmpty {
+                        break;
+                    }
+                    chunks.flush(self, sink)?;
+                }
+            }
+        }
+        if chunks.filled > 0 {
+            let filled = chunks.filled;
+            chunks.encode(self, filled, sink)?;
+        }
+        Ok(chunks.had_loss)
+    }
+}
+
+/// UTF-16 waiting to be encoded, and the stack buffer its bytes go through.
+#[cfg(windows)]
+struct Utf16Chunks {
+    units: [u16; ENCODE_CHUNK_UNITS],
+    filled: usize,
+    out: [u8; ENCODE_CHUNK_BYTES],
+    had_loss: bool,
+}
+
+#[cfg(windows)]
+impl Utf16Chunks {
+    /// Encodes the pending units, except a trailing high surrogate, which is
+    /// kept to be encoded with the low surrogate that follows it.
+    fn flush(
+        &mut self,
+        encoding: ClientEncoding,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<(), ConvError> {
+        let kept = usize::from(
+            self.filled > 0 && crate::api::util::is_high_surrogate(self.units[self.filled - 1]),
+        );
+        let ready = self.filled - kept;
+        if ready > 0 {
+            self.encode(encoding, ready, sink)?;
+        }
+        self.units.copy_within(ready..self.filled, 0);
+        self.filled = kept;
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        encoding: ClientEncoding,
+        units: usize,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), ConvError>,
+    ) -> Result<(), ConvError> {
+        let (written, loss) =
+            platform::encode_units(encoding, &self.units[..units], &mut self.out)?;
+        self.had_loss |= loss;
+        sink(&self.out[..written])
     }
 }
 
@@ -594,6 +948,19 @@ mod platform {
                 error: (result == usize::MAX).then(std::io::Error::last_os_error),
             }
         }
+
+        fn reset(&mut self) {
+            // SAFETY: Passing NULL buffers resets shift state per POSIX iconv(3).
+            unsafe {
+                iconv(
+                    self.0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
     }
 
     impl Drop for Converter {
@@ -620,7 +987,18 @@ mod platform {
             let mut written = 0;
             let mut loss = false;
             loop {
-                let remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                let mut remaining = input.get(read..).ok_or(ConvError::Internal)?;
+                if cfg!(target_os = "macos")
+                    && let Some(text) = source_text
+                    && let Some(ch) = text.get(read..).and_then(|s| s.chars().next())
+                {
+                    // Apple's macOS 14/15 Citrus libiconv (`citrus_iconv_std.c` `do_conv`)
+                    // advances `off += total` instead of `off = total` when `//TRANSLIT`
+                    // maps more than one character in a 32-character batch, corrupting
+                    // output and reading past `csid[32]`/`idx[32]`. Feeding one scalar
+                    // at a time keeps `*cnt == 1` so the loop exits after one iteration.
+                    remaining = &remaining[..ch.len_utf8()];
+                }
                 let tail = output.get_mut(written..).ok_or(ConvError::Internal)?;
                 let converted = converter.convert(Some(remaining), tail);
                 read += converted.read;
@@ -653,6 +1031,7 @@ mod platform {
                             .fill(b'?');
                         written += replacements;
                         read += ch.len_utf8();
+                        converter.reset();
                         loss = true;
                         tracing::trace!(%error, ?to, offset = read, "Substituting unrepresentable client character");
                         continue;
@@ -662,6 +1041,9 @@ mod platform {
                         Some(libc::EILSEQ | libc::EINVAL) => ConvError::InvalidCharacterValue,
                         _ => ConvError::Internal,
                     });
+                }
+                if read < input.len() && converted.read > 0 {
+                    continue;
                 }
                 break;
             }
@@ -1056,6 +1438,48 @@ mod platform {
             return Err(ConvError::Internal);
         }
         Ok((bytes, used_default.as_bool()))
+    }
+
+    /// Encodes `units` into `out`, which must hold at least four bytes per
+    /// unit, with [`encode`]'s flags and default character. Returns the bytes
+    /// written and whether the default character was used.
+    pub(super) fn encode_units(
+        encoding: ClientEncoding,
+        units: &[u16],
+        out: &mut [u8],
+    ) -> Result<(usize, bool), ConvError> {
+        debug_assert!(out.len() >= units.len() * 4);
+        if units.is_empty() {
+            return Ok((0, false));
+        }
+        let mut used_default = BOOL::default();
+        // SAFETY: both slices carry their own lengths, which fit i32, and
+        // `out` has room for any ANSI code page's output for `units`.
+        let written = unsafe {
+            WideCharToMultiByte(
+                encoding.0,
+                0,
+                units,
+                Some(out),
+                PCSTR::null(),
+                Some(&mut used_default),
+            )
+        };
+        match usize::try_from(written) {
+            Ok(written) if written > 0 => Ok((written, used_default.as_bool())),
+            _ => Err(native_error("WideCharToMultiByte", encoding)),
+        }
+    }
+
+    /// [`encode_units`] of `ch` alone through stack buffers: the bytes it
+    /// takes and whether it took the default character.
+    pub(super) fn encode_char(
+        encoding: ClientEncoding,
+        ch: char,
+    ) -> Result<(usize, bool), ConvError> {
+        let mut units = [0_u16; 2];
+        let mut out = [0_u8; 8];
+        encode_units(encoding, ch.encode_utf16(&mut units), &mut out)
     }
 
     pub(super) fn decode(encoding: ClientEncoding, bytes: &[u8]) -> Result<String, ConvError> {

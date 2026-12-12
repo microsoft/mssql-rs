@@ -23,7 +23,6 @@ use crate::core::{
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::decoder::{GenericDecoder, PlpColumnStream};
 use crate::datatypes::row_writer::RowWriter;
-use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::error::Error::{OperationCancelledError, TimeoutError};
 use crate::error::TimeoutErrorType;
 use crate::handler::handler_factory::SessionSettings;
@@ -1461,6 +1460,7 @@ async fn send_attention_packet(sender: AttentionSender, deadline: Instant) -> Td
                     session.set_attention_outstanding(true);
                 })
                 .await
+                .map(|_| ())
         }
     }
 }
@@ -1600,6 +1600,9 @@ struct SmpRequestFacts {
     partial_next_id: u8,
     /// Packets of that message sent so far.
     sent_packets: u32,
+    /// The message's last packet waited for the peer's send credit, so its next
+    /// one is written inline too ([`SMP_INLINE_PACKETS`]).
+    window_bound: bool,
 }
 
 /// The packets at the start of a message that are written on the sender's thread
@@ -1611,7 +1614,11 @@ struct SmpRequestFacts {
 /// long message go to the task, so its sender prepares the next one meanwhile:
 /// all written inline, a streamed 1 MiB `nvarchar` insert lost its 4-7% gain over
 /// MARS off. Even the first four cost a sender whose own thread is busy encoding
-/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%).
+/// about 1% (P13: that insert +1.4%, a 2,000-row parameter array +0.8%). A packet
+/// that suspended for the peer's credit is written inline anyway, and so is the
+/// one after it: SQL Server grants credit two packets per `ACK`
+/// (spec-ambiguities.md, MC-SMP 3.1.3.1), and a sender that waits for it has
+/// nothing to overlap with the task's write.
 const SMP_INLINE_PACKETS: u32 = crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 
 /// How an `[MC-SMP]` session that a request used is settled before it is cached
@@ -1827,7 +1834,9 @@ impl NetworkWriter for NetworkTransport {
                 // for the wire; a failed earlier write kills the transport, which this
                 // EOM send or the next read reports.
                 let is_eom = data.len() >= 2 && data[1] & PacketStatusFlags::Eom as u8 != 0;
-                let inline = is_eom || self.smp_request.sent_packets < SMP_INLINE_PACKETS;
+                let inline = is_eom
+                    || self.smp_request.sent_packets < SMP_INLINE_PACKETS
+                    || self.smp_request.window_bound;
                 let is_ignored = data.len() >= 2 && data[1] & PacketStatusFlags::Ignore as u8 != 0;
                 let packet_type = data.first().copied().unwrap_or_default();
                 let packet_id = data.get(6).copied().unwrap_or_default();
@@ -1879,13 +1888,18 @@ impl NetworkWriter for NetworkTransport {
                         }
                     })
                     .await;
-                if let Err(err) = res {
-                    if session.is_dead() {
-                        self.set_known_dead();
+                match res {
+                    Ok(waited_for_peer) => {
+                        self.smp_request.window_bound = waited_for_peer && !is_eom;
+                        Ok(())
                     }
-                    return Err(err);
+                    Err(err) => {
+                        if session.is_dead() {
+                            self.set_known_dead();
+                        }
+                        Err(err)
+                    }
                 }
-                Ok(())
             }
         }
     }
@@ -2274,13 +2288,13 @@ impl NetworkTransport {
         self.smp_settlement() == SmpSettlement::Clean
     }
 
-    /// True when this transport's `[MC-SMP]` session holds a grown receive window,
-    /// which the MARS session cache never keeps.
-    pub(crate) fn smp_holds_grown_window(&self) -> bool {
-        matches!(
-            self.stream.as_ref(),
-            Some(TransportIo::Smp(smp)) if smp.session.holds_grown_window()
-        )
+    /// Receive-window growth this transport's `[MC-SMP]` session holds, in
+    /// packets; `0` without one.
+    pub(crate) fn smp_granted_growth(&self) -> u32 {
+        match self.stream.as_ref() {
+            Some(TransportIo::Smp(smp)) => smp.session.granted_growth(),
+            _ => 0,
+        }
     }
 
     /// Frees this transport's `[MC-SMP]` receive arena before the session idles
@@ -2299,6 +2313,11 @@ impl NetworkTransport {
     #[cfg(test)]
     pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
         self.smp_session().map(SmpSession::recv_arena_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn smp_session_for_test(&self) -> &SmpSession {
+        self.smp_session().expect("an [MC-SMP] transport")
     }
 
     /// The server closed this transport's `[MC-SMP]` session. While a response
@@ -4220,6 +4239,7 @@ impl NetworkTransport {
     }
 
     /// Decodes the next ordinary buffered column without consuming on a miss.
+    #[cfg_attr(not(any(test, feature = "test-util", fuzzing)), allow(dead_code))]
     pub(crate) fn try_read_buffered_column(
         &mut self,
         pause_state: &RowPauseState,
@@ -4252,50 +4272,13 @@ impl NetworkTransport {
         Ok(Some(value))
     }
 
-    /// Decodes the next buffered column and preserves its `sql_variant` base type.
-    pub(crate) fn try_read_buffered_column_with_base(
-        &mut self,
-        pause_state: &RowPauseState,
-        target: usize,
-    ) -> TdsResult<Option<(ColumnValues, Option<TdsDataType>)>> {
-        if target != pause_state.next_column_index {
-            return Ok(None);
-        }
-        let Some(metadata) = pause_state.metadata.columns.get(target) else {
-            return Ok(None);
-        };
-        if pause_state
-            .nbc_null_bitmap
-            .as_ref()
-            .is_some_and(|bitmap| bitmap[target / 8] & (1 << (target % 8)) != 0)
-        {
-            return Ok(Some((ColumnValues::Null, None)));
-        }
-        if metadata.data_type != TdsDataType::SsVariant {
-            return self
-                .try_read_buffered_column(pause_state, target)
-                .map(|value| value.map(|value| (value, None)));
-        }
-        if pause_state.decryptor.is_some() {
-            return Ok(None);
-        }
-        let decoder = GenericDecoder::default();
-        let Some((base, value, used)) =
-            decoder.try_decode_buffered_variant(self.tds_read_buffer.get_buffered_slice())?
-        else {
-            return Ok(None);
-        };
-        self.tds_read_buffer.consume_bytes(used)?;
-        Ok(Some((value, base)))
-    }
-
     /// Attempts to read `target`'s 8-byte PLP header from bytes already buffered in
     /// `tds_read_buffer`, consuming those bytes only on success.
     ///
-    /// Returns `Ok(None)` when `target` has no column metadata or the header isn't fully
-    /// buffered yet (not ready; retry once more bytes arrive). `Ok(Some(None))` means the
-    /// column is SQL NULL. `Ok(Some(Some(stream)))` returns a [`PlpColumnStream`] positioned
-    /// to read chunk payload via the buffered path.
+    /// Returns `Ok(None)` when `target` has no column metadata, the header isn't fully
+    /// buffered yet (not ready; retry once more bytes arrive), or the value is encrypted and
+    /// not NULL. `Ok(Some(None))` means the column is SQL NULL. `Ok(Some(Some(stream)))`
+    /// returns a [`PlpColumnStream`] positioned to read chunk payload via the buffered path.
     pub(crate) fn try_begin_buffered_plp(
         &mut self,
         pause_state: &RowPauseState,
@@ -4311,6 +4294,11 @@ impl NetworkTransport {
         else {
             return Ok(None);
         };
+        // The async reader rejects streaming an encrypted PLP value rather
+        // than hand out its ciphertext. PLP_NULL is not encrypted.
+        if stream.is_some() && metadata.crypto_metadata.is_some() {
+            return Ok(None);
+        }
         self.tds_read_buffer.consume_bytes(used)?;
         Ok(Some(stream))
     }
@@ -4320,9 +4308,10 @@ impl NetworkTransport {
     /// [`PlpColumnStream`] behind.
     ///
     /// See [`CompleteBufferedPlp`] for the exact outer/inner/tuple semantics of the result;
-    /// `Ok(None)` also covers `target` having no column metadata, and a known-length header
-    /// whose chunk isn't a single complete chunk (caller must fall back to
-    /// `try_begin_buffered_plp` + `try_read_buffered_plp`).
+    /// `Ok(None)` also covers `target` having no column metadata or an encrypted value that
+    /// is not NULL (left to the async reader), and a known-length header whose chunk isn't a
+    /// single complete chunk (caller must fall back to `try_begin_buffered_plp` +
+    /// `try_read_buffered_plp`).
     pub(crate) fn try_read_complete_buffered_plp_column(
         &mut self,
         pause_state: &RowPauseState,
@@ -4341,6 +4330,9 @@ impl NetworkTransport {
             self.tds_read_buffer.consume_bytes(header_used)?;
             return Ok(Some(None));
         };
+        if metadata.crypto_metadata.is_some() {
+            return Ok(None);
+        }
         let Some(remaining) = buffered.get(header_used..) else {
             return Ok(None);
         };
@@ -4410,23 +4402,22 @@ impl NetworkTransport {
 
         let decoder = GenericDecoder::default();
         let mut consumed = 0usize;
+        // The index lives in a local and is stored back once: kept in the state,
+        // each column's increment went through a pointer reloaded from the stack
+        // (about 1% of a 600-column fetch's instructions).
+        let mut next_column = pause_state.next_column_index;
         let outcome = {
             let buffered = self.tds_read_buffer.get_buffered_slice();
+            let columns = &pause_state.metadata.columns;
+            let null_bitmap = pause_state.nbc_null_bitmap.as_ref();
             let mut outcome = Ok(true);
-            while pause_state.next_column_index < end_column
-                && let Some(metadata) = pause_state
-                    .metadata
-                    .columns
-                    .get(pause_state.next_column_index)
+            while next_column < end_column
+                && let Some(metadata) = columns.get(next_column)
             {
-                let col = pause_state.next_column_index;
-                if pause_state
-                    .nbc_null_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| bitmap[col / 8] & (1 << (col % 8)) != 0)
-                {
+                let col = next_column;
+                if null_bitmap.is_some_and(|bitmap| bitmap[col / 8] & (1 << (col % 8)) != 0) {
                     writer.write_null(col);
-                    pause_state.next_column_index += 1;
+                    next_column += 1;
                     continue;
                 }
 
@@ -4438,14 +4429,14 @@ impl NetworkTransport {
                 };
                 match decoder.try_decode_buffered_into(remaining, metadata, col, writer) {
                     Ok(Some(used)) => {
-                        let Some(next) = consumed.checked_add(used) else {
+                        let Some(total) = consumed.checked_add(used) else {
                             outcome = Err(crate::error::Error::ProtocolError(
                                 "Buffered row decoder byte count overflowed".to_string(),
                             ));
                             break;
                         };
-                        consumed = next;
-                        pause_state.next_column_index += 1;
+                        consumed = total;
+                        next_column += 1;
                     }
                     Ok(None) => {
                         outcome = Ok(false);
@@ -4459,11 +4450,11 @@ impl NetworkTransport {
             }
             outcome
         };
+        pause_state.next_column_index = next_column;
         self.tds_read_buffer.consume_bytes(consumed)?;
         outcome.map(|complete| {
             complete
-                && (pause_state.next_column_index >= end_column
-                    || pause_state.next_column_index >= pause_state.metadata.columns.len())
+                && (next_column >= end_column || next_column >= pause_state.metadata.columns.len())
         })
     }
 
@@ -7956,6 +7947,103 @@ pub(crate) mod tests {
         assert_eq!(inline, [true, true, true, true, false, true, true, true]);
     }
 
+    /// Sends one message of `eoms.len()` packets. A packet that waits for send
+    /// credit gets `grant` more packets of it in an `ACK`. Returns, per packet,
+    /// whether it reached the wire before the driver task ran (written inline),
+    /// whether it waited, and the transport's `window_bound` after it.
+    async fn send_granting_credit(
+        transport: &mut NetworkTransport,
+        server: &mut DuplexStream,
+        eoms: &[bool],
+        grant: u32,
+    ) -> Vec<(bool, bool, bool)> {
+        use crate::connection::transport::smp::{INITIAL_SMP_WINDOW, SMP_HEADER_SIZE, SmpHeader};
+        use futures::FutureExt;
+        let mut window = INITIAL_SMP_WINDOW;
+        let mut sent = Vec::new();
+        for (seqnum, &eom) in (1u32..).zip(eoms) {
+            let packet = tabular_packet(&[seqnum as u8], eom);
+            let waited = {
+                let send = transport.send(&packet);
+                tokio::pin!(send);
+                match futures::poll!(&mut send) {
+                    Poll::Ready(result) => {
+                        result.unwrap();
+                        false
+                    }
+                    Poll::Pending => {
+                        window += grant;
+                        write_smp_frame(server, SmpHeader::ack(0, 0, window), &[]).await;
+                        send.await.unwrap();
+                        true
+                    }
+                }
+            };
+            let mut frame = vec![0u8; SMP_HEADER_SIZE + packet.len()];
+            let on_wire = server.read_exact(&mut frame).now_or_never().is_some();
+            if !on_wire {
+                server.read_exact(&mut frame).await.unwrap();
+            }
+            let header = SmpHeader::decode(frame[..SMP_HEADER_SIZE].try_into().unwrap()).unwrap();
+            assert_eq!(header.seqnum, seqnum);
+            sent.push((on_wire, waited, transport.smp_request.window_bound));
+        }
+        sent
+    }
+
+    /// Past its first packets, a message that keeps running out of credit writes
+    /// each packet that waited for it inline, and the packet after it, which the
+    /// same `ACK` admits: SQL Server grants two packets per `ACK`
+    /// (spec-ambiguities.md, MC-SMP 3.1.3.1).
+    #[tokio::test]
+    async fn a_message_waiting_for_credit_writes_what_each_ack_admits_inline() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 2).await;
+        let quiet = (true, false, false);
+        assert_eq!(
+            sent,
+            [
+                quiet,
+                quiet,
+                quiet,
+                quiet,
+                (true, true, true),
+                quiet,
+                (true, true, true),
+                quiet,
+            ],
+            "(inline, waited, window_bound) per packet"
+        );
+    }
+
+    /// Only the packet right after a credit wait follows it inline: one that
+    /// finds credit without waiting goes back to the driver task, so a sender
+    /// that keeps ahead of the peer's credit keeps overlapping its encoding with
+    /// the task's writes.
+    #[tokio::test]
+    async fn only_the_packet_after_a_credit_wait_follows_it_inline() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 4).await;
+        let on_wire: Vec<bool> = sent.iter().map(|&(inline, ..)| inline).collect();
+        assert_eq!(on_wire, [true, true, true, true, true, true, false, true]);
+    }
+
+    /// An EOM packet that waited for credit leaves no wait behind for the next
+    /// message.
+    #[tokio::test]
+    async fn an_eom_packet_that_waited_for_credit_ends_the_wait() {
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+        let eoms = [false, false, false, false, true];
+        let sent = send_granting_credit(&mut transport, &mut server, &eoms, 2).await;
+        assert_eq!(
+            sent[4],
+            (true, true, false),
+            "(inline, waited, window_bound)"
+        );
+    }
+
     /// A DONE-family token of the given type and status (MS-TDS 2.2.7.6).
     fn done_of(kind: TokenType, status: u16) -> [u8; 13] {
         let mut done = [0u8; 13];
@@ -10144,20 +10232,23 @@ pub(crate) mod tests {
             }],
             cek_table: Vec::new(),
         });
-        let pause_state = RowPauseState {
+        let mut pause_state = RowPauseState {
             next_column_index: 0,
             metadata,
             nbc_null_bitmap: Some(Arc::from([1_u8])),
             decryptor: None,
         };
         let mut reader = create_network_transport_with_data(&[]);
+        let mut writer = DefaultRowWriter::new(1);
 
-        assert_eq!(
+        assert!(
             reader
-                .try_read_buffered_column_with_base(&pause_state, 0)
-                .unwrap(),
-            Some((ColumnValues::Null, None))
+                .try_read_buffered_row_prefix_into(&mut pause_state, 1, &mut writer)
+                .unwrap()
         );
+        assert_eq!(writer.variant_base(0), None);
+        assert_eq!(writer.take_row(), vec![ColumnValues::Null]);
+        assert_eq!(pause_state.next_column_index, 1);
     }
 
     #[tokio::test]
