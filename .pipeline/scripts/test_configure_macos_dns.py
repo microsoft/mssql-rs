@@ -93,6 +93,7 @@ case "$cmd" in
     ;;
   -getdnsservers)
     cat "$FAKE_GETDNS_FILE"
+    exit "${FAKE_GETDNS_EXIT:-0}"
     ;;
   -setdnsservers)
     python3 -c '
@@ -432,6 +433,49 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.setdns_calls(), [])
         self.assertIn("No active macOS network service found", res.stdout)
+
+    def test_fails_open_without_mutating_dns_when_getdnsservers_fails(self) -> None:
+        self.getdns_file.write_text(
+            "Ethernet is not a recognized network service.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = self.run_script({"FAKE_GETDNS_EXIT": "1", "FAKE_CURL_FAIL": "1"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.setdns_calls(), [])
+        self.assertIn(
+            "networksetup -getdnsservers 'Ethernet' failed; leaving DNS unchanged.",
+            res.stdout,
+        )
+
+    def test_fails_open_without_mutating_dns_when_getdnsservers_returns_non_ip(self) -> None:
+        self.getdns_file.write_text(
+            "Error: unable to read preferences\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = self.run_script({"FAKE_GETDNS_EXIT": "0", "FAKE_CURL_FAIL": "1"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.setdns_calls(), [])
+        self.assertIn(
+            "Unrecognized output from networksetup -getdnsservers 'Ethernet'; leaving DNS unchanged.",
+            res.stdout,
+        )
+
+    def test_ignores_non_ip_tokens_in_scutil_existing_dns(self) -> None:
+        self.scutil_file.write_text(
+            "DNS configuration\n\nresolver #1\n"
+            "  nameserver[0] : (invalid-token)\n"
+            "  nameserver[1] : 192.168.64.1\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = self.run_script()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]],
+        )
 
 
 class HostedMacosWiringTests(unittest.TestCase):

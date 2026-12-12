@@ -48,12 +48,19 @@ read_network_state() {
   scutil_out="$(scutil --dns 2>/dev/null || true)"
   ROUTE_OUT="$route_out" ORDER_OUT="$order_out" SCUTIL_OUT="$scutil_out" \
     python3 - "$RESOLV_CONF" <<'PY'
-import os, re, sys
+import ipaddress, os, re, sys
 
 resolv_conf = sys.argv[1]
 route_out = os.environ.get("ROUTE_OUT", "")
 order_out = os.environ.get("ORDER_OUT", "")
 scutil_out = os.environ.get("SCUTIL_OUT", "")
+
+def valid_ip(token):
+    try:
+        ipaddress.ip_address(token)
+        return True
+    except ValueError:
+        return False
 
 m_if = re.search(r"interface:\s*(\S+)", route_out)
 primary_if = m_if.group(1) if m_if else ""
@@ -95,7 +102,7 @@ for line in scutil_out.splitlines():
         break
     if in_resolver1:
         m_ns = re.match(r"^\s*nameserver\[\d+\]\s*:\s*(\S+)", line)
-        if m_ns and m_ns.group(1) not in existing:
+        if m_ns and valid_ip(m_ns.group(1)) and m_ns.group(1) not in existing:
             existing.append(m_ns.group(1))
 
 if not existing:
@@ -103,7 +110,7 @@ if not existing:
         with open(resolv_conf, encoding="utf-8") as fh:
             for line in fh:
                 m_ns = re.match(r"^\s*nameserver\s+(\S+)", line)
-                if m_ns and m_ns.group(1) not in existing:
+                if m_ns and valid_ip(m_ns.group(1)) and m_ns.group(1) not in existing:
                     existing.append(m_ns.group(1))
     except OSError:
         pass
@@ -130,14 +137,31 @@ echo "Detected primary interface: '${PRIMARY_IF:-none}', service: '${SERVICE:-no
 ORIG_CONFIGURED_DNS=()
 if [ -n "$SERVICE" ]; then
   echo "networksetup -getdnsservers '$SERVICE':"
-  orig_dns_out="$(networksetup -getdnsservers "$SERVICE" 2>&1 || true)"
+  if ! orig_dns_out="$(networksetup -getdnsservers "$SERVICE" 2>&1)"; then
+    printf '%s\n' "$orig_dns_out"
+    echo "##[warning]networksetup -getdnsservers '$SERVICE' failed; leaving DNS unchanged."
+    exit 0
+  fi
   printf '%s\n' "$orig_dns_out"
   if [[ "$orig_dns_out" != *"There aren't any DNS Servers set"* ]]; then
+    if ! parsed_orig="$(ORIG_DNS_OUT="$orig_dns_out" python3 - <<'PY'
+import ipaddress, os, sys
+lines = [ln.strip() for ln in os.environ.get("ORIG_DNS_OUT", "").splitlines() if ln.strip()]
+if not lines:
+    sys.exit(1)
+for ln in lines:
+    ipaddress.ip_address(ln)
+for ln in lines:
+    print(ln)
+PY
+)"; then
+      echo "##[warning]Unrecognized output from networksetup -getdnsservers '$SERVICE'; leaving DNS unchanged."
+      exit 0
+    fi
     while IFS= read -r line; do
-      line="${line#"${line%%[![:space:]]*}"}"
-      line="${line%"${line##*[![:space:]]}"}"
+      line="${line%$'\r'}"
       [ -n "$line" ] && ORIG_CONFIGURED_DNS+=("$line")
-    done <<< "$orig_dns_out"
+    done <<< "$parsed_orig"
   fi
 fi
 

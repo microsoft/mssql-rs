@@ -623,3 +623,9 @@ Both scripts include comprehensive error handling and will:
 - Display clear status messages
 - Exit with non-zero code on critical failures
 - Provide troubleshooting information for common issues
+
+## Host-state mutations and rollback snapshots
+
+- **Pattern:** Capturing pre-mutation runner or OS state for rollback with `2>&1 || true` (or unchecked command substitution) masks snapshot failures and lets stderr or diagnostic text be stored as rollback arguments; if verification then fails, rollback rejects those arguments and leaves the broken mutation active.
+- **Audit question:** Before mutating host or runner configuration, does every rollback snapshot check command exit status without `|| true` and validate parsed values against the expected format (rejecting diagnostic text) before proceeding?
+- **Required test shape:** Add unit tests where the snapshot command exits non-zero or emits unexpected diagnostic text, and assert the script exits cleanly without performing the mutation.
