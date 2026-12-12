@@ -212,6 +212,7 @@ function Set-DriverRegistration {
 }
 
 function Restore-RegistryValue {
+    # Restore both the prior value and the prior existence state.
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][string]$Name,
