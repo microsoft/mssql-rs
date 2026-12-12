@@ -38,6 +38,20 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_prepared_impl(statement, named_params, orphaned, options)
+            .await;
+        call.complete(result)
+    }
+
+    pub(super) async fn execute_prepared_impl<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        named_params: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -56,10 +70,7 @@ impl TdsClient {
 
         // Reuse the statement's handle when the client still holds one; a
         // reconnect clears the map, so an id from a dead session re-prepares.
-        match statement
-            .id
-            .filter(|id| self.prepared_handles.contains_key(id))
-        {
+        match statement.id.filter(|&id| self.prepared_handle_contains(id)) {
             Some(statement_id) => {
                 let binding = statement.value_binding(&named_params);
                 self.execute_sp_execute(statement_id, None, Some(named_params), binding, true, opts)
@@ -111,8 +122,11 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.execute_prepared_batch_inner(statement, rows, orphaned, options, false)
-            .await
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_prepared_batch_inner(statement, rows, orphaned, options, false)
+            .await;
+        call.complete(result)
     }
 
     /// Executes the same batched request as `execute_prepared_batch`, but leaves
@@ -128,8 +142,11 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.execute_prepared_batch_inner(statement, rows, orphaned, options, true)
-            .await
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_prepared_batch_inner(statement, rows, orphaned, options, true)
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_prepared_batch_inner<'a, I>(
@@ -187,9 +204,7 @@ impl TdsClient {
         let mut budget = Self::deduct_timeout(original_timeout, reconnect_elapsed);
         opts.timeout = budget.into_timeout()?.seconds();
 
-        let live_id = statement
-            .id
-            .filter(|id| self.prepared_handles.contains_key(id));
+        let live_id = statement.id.filter(|&id| self.prepared_handle_contains(id));
         let statement_id = match live_id {
             Some(id) => id,
             None => {
@@ -273,6 +288,20 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .begin_execute_prepared_impl(statement, named_params, orphaned, options)
+            .await;
+        call.complete(result)
+    }
+
+    pub(super) async fn begin_execute_prepared_impl<'a>(
+        &mut self,
+        statement: &mut PreparedStatement,
+        named_params: Vec<RpcParameter>,
+        orphaned: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StreamedParamStatus> {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -281,14 +310,11 @@ impl TdsClient {
         self.current_command_ce_setting = opts.column_encryption;
         self.ensure_force_column_encryption_supported(named_params.iter())?;
 
-        let params = Self::split_and_validate_streamed_params(
-            named_params,
-            &self.negotiated_settings.database_collation,
-        )?;
+        let params = Self::split_and_validate_streamed_params(named_params)?;
 
         if params.trailing.is_empty() {
             let result = self
-                .execute_prepared(statement, params.leading, orphaned, opts)
+                .execute_prepared_impl(statement, params.leading, orphaned, opts)
                 .await?;
             return Ok(StreamedParamStatus::Complete(result));
         }
@@ -305,16 +331,17 @@ impl TdsClient {
         let started = Instant::now();
         let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(opts.timeout, opts.cancel).await?;
+        for param in params.in_order() {
+            param.validate_named_before_send(&database_collation)?;
+        }
 
         self.ensure_parameter_features_supported(params.in_order())?;
 
-        if orphaned.is_some_and(|id| !self.prepared_handles.contains_key(&id)) {
+        if orphaned.is_some_and(|id| !self.prepared_handle_contains(id)) {
             *orphaned = None;
         }
         // A live plan uses sp_execute, whose handle is not a drop slot.
-        let live_handle = statement
-            .id
-            .and_then(|id| self.prepared_handles.get(&id).copied());
+        let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         if live_handle.is_some() && orphaned.is_some() {
             self.unprepare_orphan(
                 orphaned,
@@ -330,9 +357,10 @@ impl TdsClient {
             self.cancel_handle = opts.cancel.map(CancelHandle::child_handle);
         }
 
-        let live_handle = statement
-            .id
-            .and_then(|id| self.prepared_handles.get(&id).copied());
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, opts.cancel)
+            .await?;
+        let live_handle = statement.id.and_then(|id| self.prepared_handle_get(id));
         let (rpc, issued_id, declaration) = match live_handle {
             Some(handle) => {
                 // `sp_execute` carries the handle plus the parameter values; the
@@ -364,7 +392,7 @@ impl TdsClient {
                 let handle_parameter = RpcParameter::new(
                     None,
                     StatusFlags::BY_REF_VALUE,
-                    SqlType::Int(orphaned.and_then(|id| self.prepared_handles.get(&id).copied())),
+                    SqlType::Int(orphaned.and_then(|id| self.prepared_handle_get(id))),
                 );
 
                 let rpc = SqlRpc::new(
@@ -400,6 +428,7 @@ impl TdsClient {
                 timeout_sec,
                 opts.cancel,
                 database_collation,
+                txn_guard,
             )
             .await?;
 
@@ -415,12 +444,92 @@ impl TdsClient {
 
     /// Issues the next unique [`StatementId`] for a managed prepared statement.
     pub(super) fn issue_statement_id(&mut self) -> StatementId {
+        if let Some(mars) = &self.mars {
+            return mars.alloc_statement_id();
+        }
         let id = StatementId(self.next_statement_id);
         // Exhausting u64 (~1.8e19 prepares on one connection) is unreachable, so
         // wrap rather than branch; the insert-site debug_assert catches the
         // impossible id-0 collision in tests.
         self.next_statement_id = self.next_statement_id.wrapping_add(1);
         id
+    }
+
+    pub(super) fn prepared_handle_get(&self, statement_id: StatementId) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.get_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.get(&statement_id).copied()
+        }
+    }
+
+    pub(super) fn prepared_handle_contains(&self, statement_id: StatementId) -> bool {
+        if let Some(mars) = &self.mars {
+            mars.contains_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.contains_key(&statement_id)
+        }
+    }
+
+    pub(super) fn prepared_handle_insert(
+        &mut self,
+        statement_id: StatementId,
+        handle: i32,
+    ) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.insert_prepared_handle(statement_id, handle)
+        } else {
+            self.prepared_handles.insert(statement_id, handle)
+        }
+    }
+
+    pub(super) fn prepared_handle_remove(&mut self, statement_id: StatementId) -> Option<i32> {
+        if let Some(mars) = &self.mars {
+            mars.remove_prepared_handle(statement_id)
+        } else {
+            self.prepared_handles.remove(&statement_id)
+        }
+    }
+
+    fn prepared_param_encryption_get(
+        &self,
+        statement_id: StatementId,
+    ) -> Option<
+        Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
+    > {
+        if let Some(mars) = &self.mars {
+            mars.get_prepared_param_encryption(statement_id)
+        } else {
+            self.prepared_param_encryption.get(&statement_id).cloned()
+        }
+    }
+
+    pub(super) fn prepared_param_encryption_insert(
+        &mut self,
+        statement_id: StatementId,
+        describe: Arc<
+            crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult,
+        >,
+    ) {
+        if let Some(mars) = &self.mars {
+            mars.insert_prepared_param_encryption(statement_id, describe);
+        } else {
+            self.prepared_param_encryption
+                .insert(statement_id, describe);
+        }
+    }
+
+    pub(super) fn prepared_param_encryption_remove(
+        &mut self,
+        statement_id: StatementId,
+    ) -> Option<
+        Arc<crate::security::describe_parameter_encryption::DescribeParameterEncryptionResult>,
+    > {
+        if let Some(mars) = &self.mars {
+            mars.remove_prepared_param_encryption(statement_id)
+        } else {
+            self.prepared_param_encryption.remove(&statement_id)
+        }
     }
 
     /// Releases a managed prepared statement's server handle via `sp_unprepare`.
@@ -441,6 +550,16 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call.unprepare_impl(statement_id, options).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn unprepare_impl<'a>(
+        &mut self,
+        statement_id: StatementId,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -456,11 +575,15 @@ impl TdsClient {
         // Absent handle (never materialized, or a reconnect cleared the map):
         // already gone server-side, skip with no RPC — including the timeout
         // check below, since releasing nothing cannot time out.
-        if !self.prepared_handles.contains_key(&statement_id) {
+        if !self.prepared_handle_contains(statement_id) {
+            self.release_mars_primary_session_if_clean();
             return Ok(());
         }
         opts.timeout = budget.into_timeout()?.seconds();
-        self.execute_sp_unprepare(statement_id, true, opts).await
+        let result = self.execute_sp_unprepare(statement_id, true, opts).await;
+        // Its response is drained, which leaves a MARS primary's session out.
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     /// Prepares and executes a parameterized statement in a single round-trip
@@ -549,7 +672,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -603,10 +726,10 @@ impl TdsClient {
         // preparing. The new handle comes back as the `@handle` RETURNVALUE captured during drain.
         // The orphan and its entries stay with the caller until a send is
         // attempted; only then may the server have consumed the piggybacked drop.
-        if orphan.is_some_and(|id| !self.prepared_handles.contains_key(&id)) {
+        if orphan.is_some_and(|id| !self.prepared_handle_contains(id)) {
             *orphan = None;
         }
-        let drop_handle = orphan.and_then(|id| self.prepared_handles.get(&id).copied());
+        let drop_handle = orphan.and_then(|id| self.prepared_handle_get(id));
         let handle_value = SqlType::Int(drop_handle);
 
         let handle_parameter = RpcParameter::new(None, StatusFlags::BY_REF_VALUE, handle_value);
@@ -617,6 +740,9 @@ impl TdsClient {
         let positional_parameters = Some(positional_parameters_list);
 
         // Build the RPC request.
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::PrepExec),
             positional_parameters,
@@ -638,8 +764,8 @@ impl TdsClient {
         let released = orphan.take().map(|id| {
             (
                 id,
-                self.prepared_handles.remove(&id),
-                self.prepared_param_encryption.remove(&id),
+                self.prepared_handle_remove(id),
+                self.prepared_param_encryption_remove(id),
             )
         });
         let mut packet_writer =
@@ -652,13 +778,15 @@ impl TdsClient {
         {
             *orphan = Some(orphan_id);
             if let Some(handle) = handle {
-                self.prepared_handles.insert(orphan_id, handle);
+                self.prepared_handle_insert(orphan_id, handle);
             }
             if let Some(encryption) = encryption {
-                self.prepared_param_encryption.insert(orphan_id, encryption);
+                self.prepared_param_encryption_insert(orphan_id, encryption);
             }
         }
-        if let Err(e) = self.finish_send(serialize_result, message).await {
+        let finish_res = self.finish_send(serialize_result, message).await;
+        drop(_mars_txn_guard);
+        if let Err(e) = finish_res {
             self.report_issued_id(issued_id, statement_id);
             return Err(e);
         }
@@ -685,7 +813,7 @@ impl TdsClient {
     /// with no handle behind it would leave the statement claiming to be
     /// prepared when nothing was.
     pub(super) fn report_issued_id(&self, issued_id: StatementId, out: &mut Option<StatementId>) {
-        if self.prepared_handles.contains_key(&issued_id) {
+        if self.prepared_handle_contains(issued_id) {
             *out = Some(issued_id);
         }
     }
@@ -726,7 +854,7 @@ impl TdsClient {
         command_started: bool,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        let Some(handle) = self.prepared_handles.get(&statement_id).copied() else {
+        let Some(handle) = self.prepared_handle_get(statement_id) else {
             return Err(UsageError(
                 "Cannot execute. Given prepared statement is not materialized on this connection"
                     .to_string(),
@@ -753,7 +881,7 @@ impl TdsClient {
         // Store timeout and cancel handle for this operation
         let budget = Self::deduct_timeout(timeout_sec, Duration::ZERO);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
         self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
@@ -778,9 +906,7 @@ impl TdsClient {
         {
             let (providers, cek_cache, trusted_key_paths) = self.cloned_ce_key_material()?;
             let describe = self
-                .prepared_param_encryption
-                .get(&statement_id)
-                .cloned()
+                .prepared_param_encryption_get(statement_id)
                 .ok_or_else(|| {
                     crate::error::Error::ColumnEncryptionError(format!(
                         "Prepared statement handle {handle} has no Always Encrypted parameter \
@@ -825,6 +951,9 @@ impl TdsClient {
         let all_positional_parameters = Some(all_positional_parameters);
 
         // Build the RPC request.
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Execute),
             all_positional_parameters,
@@ -841,6 +970,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
 
         self.position_on_first_result().await
     }
@@ -853,8 +983,25 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementId> {
-        self.execute_sp_prepare(sql, named_params, false, options)
-            .await
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_prepare_for_test_impl(sql, named_params, options)
+            .await;
+        call.complete(result)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_prepare_for_test_impl<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementId> {
+        let result = self
+            .execute_sp_prepare(sql, named_params, false, options)
+            .await;
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     /// Records `handle` under a fresh id without a round-trip, so wire-protocol
@@ -864,7 +1011,7 @@ impl TdsClient {
     #[doc(hidden)]
     pub fn register_prepared_handle_for_test(&mut self, handle: i32) -> StatementId {
         let statement_id = self.issue_statement_id();
-        self.prepared_handles.insert(statement_id, handle);
+        self.prepared_handle_insert(statement_id, handle);
         statement_id
     }
 
@@ -881,8 +1028,25 @@ impl TdsClient {
         statement_id: StatementId,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<()> {
-        self.execute_sp_unprepare(statement_id, false, options)
-            .await
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_unprepare_for_test_impl(statement_id, options)
+            .await;
+        call.complete(result)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_unprepare_for_test_impl<'a>(
+        &mut self,
+        statement_id: StatementId,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
+        let result = self
+            .execute_sp_unprepare(statement_id, command_started, options)
+            .await;
+        self.release_mars_primary_session_if_clean();
+        result
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -894,9 +1058,32 @@ impl TdsClient {
         orphan: &mut Option<StatementId>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<(StatementId, StatementResult)> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_prepexec_for_test_impl(sql, named_params, orphan, options)
+            .await;
+        call.complete(result)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_prepexec_for_test_impl<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        orphan: &mut Option<StatementId>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<(StatementId, StatementResult)> {
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
         let mut issued_id = None;
         let result = self
-            .execute_sp_prepexec(sql, named_params, &mut issued_id, orphan, false, options)
+            .execute_sp_prepexec(
+                sql,
+                named_params,
+                &mut issued_id,
+                orphan,
+                command_started,
+                options,
+            )
             .await?;
         Ok((
             issued_id.expect("a successful sp_prepexec always reports its id"),
@@ -913,14 +1100,59 @@ impl TdsClient {
         named_parameters: Option<Vec<RpcParameter>>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_execute_for_test_impl(
+                statement_id,
+                positional_parameters,
+                named_parameters,
+                options,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_execute_for_test_impl<'a>(
+        &mut self,
+        statement_id: StatementId,
+        positional_parameters: Option<Vec<RpcParameter>>,
+        named_parameters: Option<Vec<RpcParameter>>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
+        let (options, command_started) = self.admit_mars_rpc_for_test(options.into()).await?;
         self.execute_sp_execute(
             statement_id,
             positional_parameters,
             named_parameters,
             ValueBinding::ByName,
-            false,
+            command_started,
             options,
         )
         .await
+    }
+
+    /// Opens and admits the command of a test-util helper that drives an
+    /// internal RPC directly, on a MARS primary, which holds no session between
+    /// commands; `true` when it did. Like those RPCs, it never recovers.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn admit_mars_rpc_for_test<'a>(
+        &mut self,
+        mut options: ExecuteOptions<'a>,
+    ) -> TdsResult<(ExecuteOptions<'a>, bool)> {
+        if self.mars.is_none() {
+            return Ok((options, false));
+        }
+        if self.command_is_busy() {
+            return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
+        }
+        self.begin_command();
+        let elapsed = self
+            .check_connection(options.timeout, options.cancel, false, None)
+            .await?;
+        options.timeout = Self::deduct_timeout(options.timeout, elapsed)
+            .into_timeout()?
+            .seconds();
+        Ok((options, true))
     }
 }

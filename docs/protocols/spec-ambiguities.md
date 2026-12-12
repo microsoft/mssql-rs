@@ -26,14 +26,60 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.1.7` | A cancelled MARS batch's transaction and environment | SQL Server rolls back a transaction a MARS batch began when the batch ends, `ATTENTION` included, but the batch's `USE` still lands, so a cancelled response is skipped unparsed with the environment left uncertain and session recovery disabled, and no `@@TRANCOUNT` probe |
 | `MS-TDS` | `2.2.1.7` | The answer to a withdrawn message | SQL Server answers a withdrawn SQL batch with a single `DONE_ERROR` but a withdrawn bulk load's data with `INFO` 3621 first, so a withdrawal settles on a `DONE_ERROR` after nothing but `INFO` tokens, and any other answer retires the connection |
 | `MS-TDS` | `2.2.1.7` / `3.2.5.9` | The reset acknowledgment of a cancelled carrier | SQL Server sends ENVCHANGE 18 ahead of DONE_ATTN, and may finish a request an ATTENTION follows at once before acknowledging it; `mssql-mock-tds` cancels at once and sends the acknowledgment a cancelled request still owes ahead of its DONE_ATTN |
+| `MS-TDS` | `2.2.3.1.2` | `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions | Pre-existing idle cached SMP sessions survive `RESETCONNECTION` carried on another SID and remain usable for concurrent requests without needing `FIN` |
 | `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` | `mssql-mock-tds` checks the Transaction Descriptor header's presence and size, not its values: `Microsoft.Data.SqlClient` sends its open-result count, so a second concurrent autocommit reader carries `2` |
+| `MS-TDS` | `2.2.5.3.2` / `2.2.6.9` | MARS `ALL_HEADERS` `OutstandingRequestCount`, errors 3981 and 3988 | Send `OutstandingRequestCount = 1`; `TM_COMMIT` while another MARS session has a pending multi-packet result fails with error 3981 and terminates the server transaction (`@@TRANCOUNT = 0`) with a transaction-end `ENVCHANGE`, and a `TM_BEGIN` outside a transaction fails with 3988 and begins nothing; transaction requests first wait for finished requests whose response's last packet is still owed |
 | `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection and records the violation; SQL Server's error is unverified |
 | `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
+| `MS-TDS` | `2.2.6.4` | LOGIN7 `PacketSize` with MARS over TLS | An encrypted SQL Server grants 16,384 to larger requests and then resets a MARS connection on its first 16,400-byte SMP frame, so MARS over TLS requests at most 16,368 |
+| `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
+| `MS-TDS` | `2.2.7.9` | Environment `ENVCHANGE`s under MARS | Every MARS request copies its whole environment back to the connection when it ends, changed or not, with no `ENVCHANGE` for that overwrite; a batch publishes only the fields it changed, a change whose request overlapped another's leaves the environment uncertain, and only a request admitted alone asks the server; the shared describe cache keeps only answers from a request that overlapped no other, and a cached SET option is final only from such a request |
 | `MC-SMP` | `2.1` | SMP frames over TLS records and named-pipe messages | SQL Server parses each TLS record, and each message on its message-type named pipes, as whole SMP frames totalling at most one packet plus its SMP header, and drops the connection otherwise, so over TLS and named pipes each frame is written alone |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; MARS starts at ~512 KiB of credit, grows to ~8 MiB and ACKs every half window while a reader keeps up, and keeps 4 packets / ACK every 2 for other peers |
+| `MC-SMP` | `3.1.4.4` | `FIN` on a session whose request is still running | SQL Server kills the server session and fails the connection's next request with Msg 596, so a session whose request may still run is cancelled, withdrawn or read to its end instead, and the connection is retired, never recovered, when that cannot be done |
 | `MC-SMP` | `3.3.2.2` | SID of a new session | SQL Server closes the connection on a `SYN` whose SID skips past one above the highest SID opened (closed lower SIDs may be reused), so SIDs are allocated in sequence and each `SYN` is queued under the allocation lock |
+
+## MS-TDS 2.2.1.7 — A cancelled MARS batch's transaction and environment
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.1.7` lets a client cancel a request with
+`ATTENTION` and read to the acknowledgement. It does not say what becomes of a transaction the
+cancelled request began, or of an environment change it made before the cancellation, and
+`[MC-SMP]` adds nothing for MARS.
+
+**What really happens.** A transaction begun by a MARS batch is scoped to the batch, and SQL Server
+rolls it back when the batch ends, also when `ATTENTION` ends it. On SQL Server 2025:
+- `BEGIN TRAN; WAITFOR DELAY ...` and `USE tempdb; BEGIN TRAN; WAITFOR DELAY ...`, each cancelled
+  with `ATTENTION` after 1 s, leave `@@TRANCOUNT` at 0 on the connection.
+- A batch that ends normally with its transaction open gets Msg 3997 ("A transaction that was started
+  in a MARS batch is still active at the end of the batch. The transaction is rolled back.").
+- The cancelled batch's `USE tempdb` still lands in the connection's environment.
+
+Two rounds each. The SQL Server documentation calls these batch-scoped transactions.
+
+**Resolution (what we do).** A cancelled MARS response can be skipped without parsing, because no
+transaction its batch began survives the cancellation, so the settlement sends no `@@TRANCOUNT`
+probe. The skipped tokens may have changed the environment, so it is left uncertain and the next
+request admitted alone asks the server (`MS-TDS 2.2.7.9`). They may also have carried session state,
+so session recovery is disabled for the connection. Two dropped requests still retire the connection,
+since what they did to the shared transaction is unknown:
+- one that ran inside the shared transaction or changed it;
+- a transaction manager request.
+
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
+off: a `TdsRequest` ran each batch with a 1 s command timeout, so the driver sent `ATTENTION` and
+drained to `DONE_ATTN`; the primary then read `@@TRANCOUNT` and `DB_NAME()`. SQL Server
+documentation, *Transactions (Transact-SQL)*, "Batch-scoped transactions",
+<https://learn.microsoft.com/sql/t-sql/language-elements/transactions-transact-sql>.
+
+**Pinned by.** `mssql-tds/src/connection/mars.rs` (`settle_session`, `invalidate_skipped_response`,
+`settle_dropped_session`) + `mssql-tds/tests/test_mars.rs`
+`mock_mars_interrupted_execute_settles_its_session_with_attention`,
+`mock_mars_primary_command_dropped_before_its_response_settles_its_session`;
+`mssql-tds/tests/test_mars_live.rs` +
+`live_mars_dropped_running_requests_are_cancelled_without_a_fin`.
 
 ## MS-TDS 2.2.1.7 — The answer to a withdrawn message
 
@@ -103,7 +149,32 @@ deferrals above.
 `a_cancelled_request_still_acknowledges_its_reset`; `mssql-mock-tds/src/server.rs`
 (`wait_out_delay_or_attention`) + `a_cancelled_request_still_acknowledges_its_reset`;
 `mssql-tds/tests/test_reset_connection.rs` + `cancelled_request_still_acknowledges_its_reset`,
-against live SQL Server.
+against live SQL Server; `mssql-tds/src/connection/tds_client/response.rs`
+(`apply_attention_settlement`) + `mssql-tds/tests/test_mars.rs`
+`mock_mars_reset_is_settled_however_its_carrier_ends`, whose carriers cancelled or timed out before
+the acknowledgment keep the connection, on the MARS primary, a request and a lease.
+
+## MS-TDS 2.2.3.1.2 — `RESETCONNECTION` with cached idle MARS `[MC-SMP]` sessions
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.3.1.2` specifies that `RESETCONNECTION`
+resets session state on the physical connection before executing the carrying request, but does not
+state whether other idle logical `[MC-SMP]` sessions already open in a client's MARS session cache
+are torn down (`FIN`) by SQL Server or remain valid across the reset.
+
+**What really happens.** On live SQL Server 2025 (`17.0.4025.3`, LocalDB), after caching `>= 2`
+idle SMP sessions and sending a `RESETCONNECTION`-flagged batch on one SID, SQL Server restores
+login defaults (e.g. `tempdb` back to `master`) and keeps the remaining cached idle SMP sessions
+open and immediately usable for concurrent post-reset queries.
+
+**Resolution (what we do).** Keep idle clean `[MC-SMP]` sessions in `MarsSessionCache` across
+`RESETCONNECTION` (while clearing session-bound prepared handles, recovery delta state, and
+restoring login defaults in `SharedEnvState`), verifying quiescence (`active_requests == 0`) before
+arming the reset.
+
+**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`).
+
+**Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
+`live_mars_batch_env_copying_temp_table_error_3997_and_reset_cached_sessions`.
 
 ## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount`
 
@@ -131,6 +202,55 @@ writes `IncrementAndObtainOpenResultCount`), observed with `Microsoft.Data.SqlCl
 OutstandingRequestCount 2" row); `mssql-mock-tds/tests/sqlclient_reference.rs` +
 `sqlclient_reads_plain_typed_error_and_mars_responses`, whose MARS connection carries `(0, 2)` and
 records no violation.
+
+## MS-TDS 2.2.5.3.2 / 2.2.6.9 — MARS `ALL_HEADERS` `OutstandingRequestCount`, errors 3981 and 3988
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.2` describes `OutstandingRequestCount` in
+the `ALL_HEADERS` transaction-descriptor header as `1` for non-MARS and the number of outstanding
+requests for MARS, without stating whether modern SQL Server requires a dynamic count or whether
+rejecting `TM_COMMIT` with error 3981 leaves the transaction active or ends it.
+
+**What really happens.** On live SQL Server 2025 (`17.0.4025.3`), sending
+`OutstandingRequestCount = 1` on every MARS batch/RPC (as `msodbcsql` does) works for concurrent
+requests inside explicit transactions. `Microsoft.Data.SqlClient` instead sends its count of open
+results, so a second concurrent autocommit reader carries `2`. Issuing `TM_COMMIT`
+while a sibling MARS session still has a pending multi-packet result fails with SQL Server error
+3981 (`class 16`), ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a
+transaction-end `ENVCHANGE`. A `TM_BEGIN` outside a transaction in the same situation fails with
+error 3988 (`class 16`, "New transaction is not allowed because there are other threads running
+in the session.") and begins nothing (`@@TRANCOUNT = 0`).
+
+**Resolution (what we do).** Send `OutstandingRequestCount = 1` with the active connection-scoped
+`TransactionDescriptor` (synchronized under `txn_barrier`) and rely on server transaction-end
+`ENVCHANGE` tokens (types 9/10/12/17) to clear `TransactionState` so `has_active_transaction()`
+matches server `@@TRANCOUNT` even after error 3981. A request whose final `DONE` was read can
+still owe the packet framing it (`SmpSettlement::Tail`) and settles in the background;
+`mssql-tds` transaction requests wait for every such settlement before taking `txn_barrier`
+(a request read to its end hands its session over there), and settle or read their own
+response's tail before another transaction request can start. Requests the application still
+holds are not waited for and get the server's error, as with `msodbcsql`. That the server counts
+such a request as pending is modeled by the mock's `empty_eom_delay`, not measured: a live sweep
+of responses sized across one packet saw none end with its last packet still owed. The mock
+answers a `TM_BEGIN` outside a transaction with 3988 wherever it answers `TM_COMMIT` with 3981; a
+`TM_BEGIN` inside one was not measured and is answered as usual.
+
+**Authoritative source.** Empirical measurement on live SQL Server 2025 (`17.0.4025.3`, the 3988
+case on its LocalDB edition); `Microsoft.Data.SqlClient` (`TdsParser.cs` `WriteMarsHeaderData`,
+which writes `IncrementAndObtainOpenResultCount`).
+
+**Pinned by.** `mssql-tds/tests/test_mars_live.rs` +
+`live_mars_shared_transaction_visibility_and_error_3981` and
+`live_mars_begin_beside_a_pending_result`; SqlClient's counts by
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`; the mock's 3988 by
+`mssql-mock-tds` `smp::tests::begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`
+and `mssql-tds/tests/test_mars.rs` + `mock_mars_begin_beside_a_held_pending_result_fails_with_3988`;
+the settling tail by `mock_mars_transaction_requests_wait_for_finished_responses`,
+`mock_mars_session_lease_transaction_request_reads_its_response_end` and
+`mock_mars_shared_transaction_begin_commit_rollback` (each response-end shape), and by
+`mssql-py-core` `async_connection::tests::mars_commit_and_rollback_wait_for_a_settling_session`.
+`live_mars_commit_right_after_reads_ending_near_packet_boundaries` reports how many of its
+responses ended with their last packet still owed.
 
 ## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4
 
@@ -179,6 +299,118 @@ uses a length-prefixed type and can carry `NULL`.
 `mssql-mock-tds/tests/sqlclient_reference.rs` +
 `sqlclient_reads_plain_typed_error_and_mars_responses`.
 
+## MS-TDS 2.2.6.4 — LOGIN7 `PacketSize` with MARS over TLS
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.6.4` lets the client request any `PacketSize`,
+and the server answers with the size it grants in a packet-size `ENVCHANGE`. `[MC-SMP] 2.2.1` adds a
+16-byte header to every packet a MARS session sends. Neither spec bounds the packet size of an
+encrypted connection, nor says what happens when the packet and its SMP header exceed the 16,384
+bytes of plaintext one TLS record carries (RFC 8446 5.1).
+
+**What really happens.** On an encrypted connection SQL Server grants 16,384 to requests of 16,385,
+24,000 and 32,767, and 16,192 to requests of 16,368, 16,369, 16,383 and 16,384; 8,000 is granted as
+asked. Without MARS every granted size works. With MARS, a granted 16,384 makes each full-size
+packet a 16,400-byte SMP frame, and the server resets the connection (`WSAECONNRESET`) on the first
+one, while 16,192 works. Microsoft.Data.SqlClient refuses the same MARS connections before sending,
+with SNI error 32 ("Packet size too large for SSL Encrypt/Decrypt operations"), for every request
+above 16,384. A 16,400-byte frame cannot fit in one TLS record, and SQL Server rejects a frame split
+across records (`MC-SMP 2.1`).
+
+**Resolution (what we do).** When MARS is enabled and traffic stays encrypted after login
+(`Mandatory` or `Strict`), LOGIN7 requests at most 16,368 bytes, the record size less the SMP
+header, so the server never grants 16,384. Every other connection requests the configured size.
+
+**Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest`: `mssql-tds` and
+Microsoft.Data.SqlClient 8.0.0 (`Encrypt=Mandatory`, `TrustServerCertificate`), MARS off and on,
+requesting 8,000, 16,368, 16,369, 16,383, 16,384, 16,385, 24,000 and 32,767, each sending a 1 MiB
+batch and reading a 4 MiB value. With the cap, every MARS request size works.
+
+**Pinned by.** `mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`,
+`login7_requests_the_model_packet_size`.
+
+## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
+
+**What the spec says / leaves open.** The `ENVCHANGE` type table in `[MS-TDS] 2.2.7.9` specifies
+type 17 (`Transaction ended`) with `NEWVALUE` = `0` (empty `B_VARBYTE`) and `OLDVALUE` = 8-byte
+little-endian transaction descriptor — identical to types 9 (`CommitTransaction`), 10
+(`RollbackTransaction`), and 12 (`DefectTransaction`). However, an explanatory note later in the
+same section lists type 17 alongside types carrying `NEWVALUE`, contradicting the table.
+
+**What really happens.** SQL Server emits `NEWVALUE` as length `0` and `OLDVALUE` as the 8-byte
+little-endian descriptor of the transaction that ended. Every production reference driver parses
+type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransaction`.
+
+**Resolution (what we do).** Parse `EnvChangeTokenSubType::TransactionEnded` (17) with empty
+`NEWVALUE` (returning `0`) and 8-byte LE `OLDVALUE`, and update the transaction descriptor to `0`
+(under MARS, via CAS matching `OLDVALUE` against the active descriptor).
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs` `ProcessEnvChange` case
+`TransactionEnded`), `microsoft/go-mssqldb` (`tds.go` `envTransactionEnded`), and `FreeTDS`
+(`token.c` `TDS_ENV_ENDTRANS`).
+
+**Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
+`test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`;
+`mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`;
+`mssql-tds/src/connection/mars.rs` + `transaction_state_cas_and_ambiguous_batch_begin`.
+
+## MS-TDS 2.2.7.9 — Environment `ENVCHANGE`s under MARS
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.7.9` describes `ENVCHANGE` as the server's
+notification that the environment changed (Database 1, Language 2, CharacterSet 3, SqlCollation 7),
+so a client applies each one as it reads it. The spec is silent on MARS, where several requests share
+one connection environment and the client reads their responses in an order it chooses.
+
+**What really happens.** Each MARS request runs on a copy of the connection's environment taken when
+it starts and, when it ends, copies **all** of it back, whether it changed anything or not ("clone"
+and "merge" in the SQL Server team's description, *Introducing Multiple Active Result Sets (MARS)
+(2)*, 2006). No `ENVCHANGE` reports that copy-back, so the request that ends last decides. On SQL
+Server 2025, with one request stalled on SMP flow control while a second runs to its end and the
+first is then read: a plain `SELECT` ending last undoes the second's `USE tempdb` (`master`); a
+`SET LANGUAGE Deutsch` batch ending last keeps `Deutsch` but undoes the `USE` (`master`, `Deutsch`); a
+`USE tempdb` batch ending last undoes the second's `SET LANGUAGE` (`tempdb`, `us_english`). When the
+`USE` batch ended before the `SET LANGUAGE` batch started but was read after it, the server holds
+both changes (`tempdb`, `Deutsch`). The same in three runs.
+
+**Resolution (what we do).** A batch's environment `ENVCHANGE`s stay with its session until its
+final `DONE`, which publishes only the fields the batch changed. Each request's interval, from
+admission to the end of its response, is stamped; a change whose interval overlapped another
+request's, and any response abandoned unread, leave the environment uncertain while the change read
+last stays published. Only a command admitted while no other request runs asks the server
+(`SELECT DB_NAME(), @@LANGUAGE, CAST(NULL AS varchar(1))`) before it is sent: the cast takes the
+database's default collation, and its column metadata carries the same five bytes `ENVCHANGE`
+type 7 (`SqlCollation`) reports, as checked live for a SQL collation and a Windows one. Inside a
+transaction the environment stays
+uncertain until a command after it. A per-database answer shared across sessions, the Always
+Encrypted describe cache, is kept only from a request that overlapped no other: a sibling that
+already ended on the server may have switched the database while its response is still unread, which
+nothing the client has read shows. SET options other than `LANGUAGE`, `TEXTSIZE` among them, have no
+`ENVCHANGE` type at all, so a binding that caches one it sent asks `TdsClient::has_run_alone()`: the
+SET is final only if the request that ran it overlapped no other.
+
+**Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`),
+which covers `USE` and, of the SET options, only `SET LANGUAGE`;
+SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
+<https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>;
+Microsoft Learn, *Enabling Multiple Active Result Sets*, "SQL Server batch execution environment": the
+environment every batch receives a copy of includes SET options (for example `ANSI_NULLS`,
+`DATE_FORMAT`, `LANGUAGE`, `TEXTSIZE`), and once the batch's execution finishes its settings are copied
+back into the connection's default environment,
+<https://learn.microsoft.com/en-us/sql/connect/ado-net/sql/enable-multiple-active-result-sets>.
+
+**Pinned by.** `mssql-tds/src/connection/mars.rs` (`SharedEnvState`, `RequestInterval`,
+`resync_uncertain_env_if_needed`, `cache_describe`) + `shared_env_state_publishes_only_the_fields_a_batch_changed`,
+`environment_changes_race_requests_whose_intervals_overlap`,
+`describes_are_shared_only_while_the_connection_stays_in_their_database`,
+`a_lease_has_run_alone_until_another_request_overlaps_it`;
+`mssql-tds/src/connection/tds_client/tests/mars_always_encrypted.rs` +
+`a_describe_made_beside_another_request_is_not_shared`; `mssql-tds/tests/test_mars.rs` +
+`mock_mars_change_beside_a_running_request_is_resynced_once_alone`,
+`mock_mars_primary_has_run_alone_until_another_request_overlaps_its_command`,
+`mock_mars_batch_publishes_only_the_settings_it_changed`, `mock_mars_isolated_changes_are_final`,
+`mock_mars_uncertain_environment_is_resynced_before_the_next_request`;
+`mssql-tds/tests/test_mars_live.rs` + `live_mars_environment_follows_the_request_that_ends_last`,
+`live_mars_resync_reports_the_collation_of_the_database_it_finds`.
+
 ## MC-SMP 2.1 — SMP frames over TLS records and named-pipe messages
 
 **What the spec says / leaves open.** `[MC-SMP] 2.1` layers SMP "above existing reliable transport
@@ -196,7 +428,7 @@ resets the connection (`WSAECONNRESET`):
 
 Small records holding several frames work, for example seven `SYN`s and a `DATA` frame (238 bytes),
 or a `SYN` and seven `DATA` frames (898 bytes). Over plaintext TCP any number of frames per write
-works. A frame longer than 16,384 bytes cannot fit in one record. Resets once
+works. A frame longer than 16,384 bytes cannot fit in one record; see `MS-TDS 2.2.6.4`. Resets once
 blamed on any record holding more than one frame were out-of-order `SYN`s (`MC-SMP 3.3.2.2`).
 
 SQL Server's named pipes are message-type: each client write is one message, which it reads on its
@@ -209,7 +441,8 @@ with `ERROR_PIPE_NOT_CONNECTED` (233). Small messages holding several frames wor
 `Stream::delimits_writes()` is false, as for a TCP stream. Over TLS and over named pipes every frame,
 including graceful-shutdown `FIN`s, is written alone. That holds for a pipe that login-only TLS leaves
 in the TDS 7.4 handshake wrapper too: the method has no default, and every wrapper reports the stream
-it holds.
+it holds. MARS over TLS also requests a packet size whose frames fit one record (`MS-TDS 2.2.6.4`), so
+each record carries exactly one whole frame.
 
 **Authoritative source.** Empirical, `mcr.microsoft.com/mssql/server:2025-latest` with the Windows
 Schannel engine: 15 concurrent MARS requests, each sending 40 KB batches, with frames coalesced up to
@@ -224,7 +457,8 @@ live MARS requests with coalesced writes capped at 8,016, 8,032 and 8,040 bytes 
 (a message-type pipe server reading one message per read, the pipe bare and as login-only TLS leaves
 it); `mssql-tds/src/connection/transport/network_transport.rs` +
 `every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes`;
-`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`).
+`mssql-tds/src/connection/transport/named_pipes.rs` (`delimits_writes`);
+`mssql-tds/src/message/login.rs` + `mars_over_tls_caps_the_requested_packet_size`.
 
 ## MC-SMP 3.1.3.1 / 3.1.5.2.3 — Receive window wider than the initial four packets
 
@@ -276,7 +510,65 @@ and an ACK every 2, and never grows. With it, a 4 MiB read through a MARS reques
 `growth_pool_is_conserved_across_sessions`;
 `mssql-tds/src/connection/transport/smp/driver.rs` +
 `wide_receive_window_streams_without_acks_and_acks_every_quarter`,
-`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`.
+`fast_reader_advertises_a_grown_window`, `slow_reader_keeps_its_base_window`;
+`mssql-tds/src/connection/mars.rs` + `recv_window_targets_bytes_only_on_verified_servers`,
+`grown_sessions_are_closed_instead_of_cached`; `mssql-tds/tests/test_mars.rs` +
+`mock_mars_sessions_advertise_the_window_their_server_version_earns` (major versions 10–19, on the
+first connection and the one session recovery opens).
+
+## MC-SMP 3.1.4.4 — `FIN` on a session whose request is still running
+
+**What the spec says / leaves open.** `[MC-SMP] 3.1.4.4` lets the higher layer close an established
+session at any time: SMP sends `FIN` and enters FIN SENT. `[MS-TDS] 2.2.1.7` cancels a request with
+`ATTENTION`, or a partly sent one with `EOM | IGNORE`. Neither says what a `FIN` does to a request
+the server is still running, or to a message it holds only part of.
+
+**What really happens.** On SQL Server 2025, a `FIN` on a MARS session puts the server session (SPID)
+in the kill state when the session's request is still running, or the server holds only part of its
+message. The connection's next request, on any session, then fails with Msg 596 class 21 ("Cannot
+continue the execution because the session is in the kill state"), after Msg 3980 when the message
+was partly sent. The connection is closed and every sibling request is lost with it. Measured three
+rounds each, with the next request about 2 ms after the `FIN`:
+- a `USE tempdb; WAITFOR DELAY '00:00:03'` batch closed 500 ms in;
+- an 8 MiB batch closed 3 ms into its send.
+
+A `FIN` after the request completed on the server is harmless. A request closed that way never
+completes later on a live connection.
+
+**Resolution (what we do).** A session whose request may still run is never closed. The transport
+records four facts that say whether it may:
+- part of a message is sent;
+- a response is owed whose final `DONE` has not been read;
+- an `INSERT BULK` awaits its data;
+- an `ATTENTION` is unacknowledged.
+
+It settles the session from those facts with `ATTENTION`, a header-only `EOM | IGNORE`, or by reading
+the packets that frame a final `DONE` already read. The connection is retired with no `FIN` when the
+session cannot be settled: an `ATTENTION` is already outstanding, the transport failed, or the
+settlement fails or runs out of time. Dropping such a session unsettled retires the connection too,
+and a retired connection is never recovered. Graceful close is the one exception: it `FIN`s every
+session once the connection is closed for good, when no later request can meet the kill state.
+
+**Authoritative source.** Live SQL Server 2025 (`mcr.microsoft.com/mssql/server:2025-latest`), TLS
+off: a temporary probe dropped a `TdsRequest` future mid-operation while the driver still closed such
+sessions with `FIN`, then ran `SELECT DB_NAME()` on the primary 2 ms and 5 s later.
+
+**Pinned by.** `mssql-tds/src/connection/transport/network_transport.rs` (`SmpSettlement`,
+`smp_settlement`, `retire_if_request_may_be_active`) +
+`dropping_a_smp_session_whose_request_may_run_retires_the_connection`,
+`dropping_a_smp_session_after_its_connection_failed_still_retires_it`;
+`mssql-tds/src/connection/transport/smp/driver.rs` + `a_requested_retirement_is_the_failure_reported`;
+`mssql-tds/src/connection/mars.rs` (`on_physical_transport_failure`) +
+`a_failure_asks_whether_the_connection_was_retired_under_the_lifecycle_lock`;
+`mssql-tds/tests/test_mars.rs` + `mock_mars_interrupted_execute_settles_its_session_with_attention`,
+`mock_mars_request_dropped_mid_send_is_withdrawn`,
+`mock_mars_cleanup_that_does_not_settle_retires_the_connection`,
+`mock_mars_lease_dropped_awaiting_its_cancel_retires_the_connection`; `mssql-mock-tds/src/smp.rs` +
+`fin_while_a_request_is_active_is_recorded`, for the `fin_sids` and `fins_on_active_requests` records
+those mock tests check; `mssql-tds/tests/test_mars_live.rs` +
+`live_mars_dropped_running_requests_are_cancelled_without_a_fin`,
+`live_mars_request_dropped_mid_send_is_withdrawn`,
+`live_mars_bulk_copy_dropped_before_or_during_its_data_is_settled`.
 
 ## MC-SMP 3.3.2.2 — SID of a new session
 

@@ -34,7 +34,7 @@ use super::features::session_recovery::SessionRecoveryFeature;
 use super::features::useragent::UserAgentFeature;
 use super::features::utf8::Utf8Feature;
 use super::features::vectorfeature::VectorFeature;
-use crate::core::TdsResult;
+use crate::core::{NegotiatedEncryptionSetting, TdsResult};
 use crate::io::token_stream::{ParserContext, TdsTokenStreamReader};
 use crate::token::data_classification::DataClassificationVersion;
 use tracing::{Level, debug, event, trace};
@@ -462,6 +462,33 @@ pub(crate) struct LoginRequestModel<'context> {
     /// Contains the initial security token (e.g., NTLM Type 1 or Kerberos AP_REQ).
     /// None for password authentication.
     pub sspi_token: Option<Vec<u8>>,
+    /// The packet size LOGIN7 requests; see [`mars_tls_packet_size`].
+    pub packet_size: u16,
+}
+
+/// Largest packet size a MARS connection requests over TLS: 16,384 less the
+/// 16-byte `[MC-SMP]` header (MC-SMP 2.2.1). An encrypted SQL Server grants
+/// 16,384 to a larger request and then resets a MARS connection on its first
+/// full-size packet; SqlClient refuses such packets before sending. See
+/// `docs/protocols/spec-ambiguities.md` (MS-TDS 2.2.6.4).
+pub(crate) const MARS_TLS_MAX_PACKET_SIZE: u16 = 16_368;
+
+/// The packet size LOGIN7 asks for: `requested`, capped at
+/// [`MARS_TLS_MAX_PACKET_SIZE`] when MARS traffic will be encrypted.
+pub(crate) fn mars_tls_packet_size(
+    requested: u16,
+    mars_enabled: bool,
+    encryption: NegotiatedEncryptionSetting,
+) -> u16 {
+    let encrypted_after_login = matches!(
+        encryption,
+        NegotiatedEncryptionSetting::Mandatory | NegotiatedEncryptionSetting::Strict
+    );
+    if mars_enabled && encrypted_after_login {
+        requested.min(MARS_TLS_MAX_PACKET_SIZE)
+    } else {
+        requested
+    }
 }
 
 impl LoginRequestModel<'_> {
@@ -494,6 +521,7 @@ impl LoginRequestModel<'_> {
             client_lcid_deprecated: 0,
             client_id: PhysicalAddress::default(),
             sspi_token: None, // Set by caller for SSPI authentication
+            packet_size: context.packet_size,
         }
     }
 
@@ -582,7 +610,11 @@ impl LoginResponseModel {
                     Ok(())
                 }
                 EnvChangeTokenSubType::CharacterSet => {
-                    self.change_properties.char_set = Some(string_change.new_value().clone());
+                    // An empty value is no character set, as after login
+                    // (`ExecutionContext::capture_change_property`).
+                    let char_set = string_change.new_value();
+                    self.change_properties.char_set =
+                        (!char_set.is_empty()).then(|| char_set.clone());
                     Ok(())
                 }
                 EnvChangeTokenSubType::DatabaseMirroringPartner => {
@@ -1031,7 +1063,7 @@ impl<'a, 'n, 'context> Serializer<'a, 'n, 'context> {
             .await?;
 
         self.payload_writer
-            .write_i32_async(self.model.user_input.packet_size as i32)
+            .write_i32_async(i32::from(self.model.packet_size))
             .await?;
 
         self.payload_writer
@@ -1672,6 +1704,51 @@ mod tests {
         features.insert(FeatureExtension::Json, Box::new(JsonFeature::default()));
         features.insert(FeatureExtension::Vector, Box::new(VectorFeature::default()));
         FeaturesRequest { features }
+    }
+
+    #[test]
+    fn mars_over_tls_caps_the_requested_packet_size() {
+        use NegotiatedEncryptionSetting::{LoginOnly, Mandatory, NoEncryption, Strict};
+        for (requested, mars, encryption, expected) in [
+            (32767, true, Mandatory, MARS_TLS_MAX_PACKET_SIZE),
+            (24000, true, Strict, MARS_TLS_MAX_PACKET_SIZE),
+            (16369, true, Mandatory, MARS_TLS_MAX_PACKET_SIZE),
+            (16368, true, Mandatory, 16368),
+            (8000, true, Mandatory, 8000),
+            (32767, false, Mandatory, 32767),
+            (32767, true, LoginOnly, 32767),
+            (32767, true, NoEncryption, 32767),
+        ] {
+            assert_eq!(
+                mars_tls_packet_size(requested, mars, encryption),
+                expected,
+                "{requested} {mars} {encryption:?}"
+            );
+        }
+        // The packet and its 16-byte SMP header total 2^14 bytes, the largest TLS
+        // record plaintext (RFC 8446 5.1).
+        assert_eq!(usize::from(MARS_TLS_MAX_PACKET_SIZE) + 16, 1 << 14);
+    }
+
+    #[test]
+    fn login7_requests_the_model_packet_size() {
+        let context = ClientContext {
+            packet_size: 32767,
+            connect_retry_count: 0,
+            ..ClientContext::default()
+        };
+        let transport_context = context.transport_context.clone();
+        let mut model = LoginRequestModel::from_context(&context, false, &transport_context, None);
+        model.packet_size = MARS_TLS_MAX_PACKET_SIZE;
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut packet_writer = PacketWriter::new(PacketType::Login7, &mut mock, None, None);
+        block_on(Serializer::new(&model, &mut packet_writer).serialize()).unwrap();
+        drop(packet_writer);
+
+        // MS-TDS 2.2.6.4: Length and TDSVersion, then PacketSize.
+        let at = PacketWriter::PACKET_HEADER_SIZE + 8;
+        let packet_size = u32::from_le_bytes(mock.data[at..at + 4].try_into().unwrap());
+        assert_eq!(packet_size, u32::from(MARS_TLS_MAX_PACKET_SIZE));
     }
 
     #[test]
@@ -2798,6 +2875,14 @@ mod tests {
         );
         model.capture_change_property(token).unwrap();
         assert_eq!(model.change_properties.char_set.as_deref(), Some("iso_1"));
+
+        // An empty value is no character set, as it is after login.
+        let token = env_token(
+            EnvChangeTokenSubType::CharacterSet,
+            ("iso_1".to_string(), "".to_string()).into(),
+        );
+        model.capture_change_property(token).unwrap();
+        assert_eq!(model.change_properties.char_set, None);
     }
 
     #[test]

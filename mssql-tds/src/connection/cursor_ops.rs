@@ -256,10 +256,8 @@ pub trait CursorClient {
     ) -> TdsResult<()>;
 }
 
-#[async_trait]
-impl CursorClient for TdsClient {
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_open(
+impl TdsClient {
+    async fn cursor_open_impl(
         &mut self,
         stmt: &str,
         scroll_opt: CursorScrollOption,
@@ -274,14 +272,14 @@ impl CursorClient for TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -316,6 +314,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOpen),
             Some(params),
@@ -330,12 +331,12 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_open_with_params(
+    async fn cursor_open_with_params_impl(
         &mut self,
         stmt: &str,
         params: Vec<RpcParameter>,
@@ -351,14 +352,14 @@ impl CursorClient for TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -411,6 +412,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOpen),
             Some(positional_params),
@@ -425,12 +429,12 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_fetch(
+    async fn cursor_fetch_impl(
         &mut self,
         cursor_id: i32,
         direction: FetchDirection,
@@ -439,14 +443,14 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -467,6 +471,9 @@ impl CursorClient for TdsClient {
             RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(num_rows))),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorFetch),
             Some(params),
@@ -481,11 +488,14 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let metadata = self.next_rowset().await?;
         if metadata.is_none() {
             self.execution_context.set_has_open_batch(false);
             self.current_result_set_has_been_read_till_end = true;
+            self.commit_mars_batch_env_if_dirty();
+            self.release_mars_primary_session_if_clean();
         } else {
             self.current_metadata = metadata;
             self.current_result_set_has_been_read_till_end = false;
@@ -494,8 +504,9 @@ impl CursorClient for TdsClient {
         Ok(())
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn next_cursor_row(&mut self) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
+    async fn next_cursor_row_impl(
+        &mut self,
+    ) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
         // Guard: only valid on an sp_cursorfetch result, whose last column is the
         // trailing `rowstat`. The server names it `rowstat` but does NOT set the
         // hidden flag on it, so it is identified by name. Refuse to strip a real
@@ -531,21 +542,20 @@ impl CursorClient for TdsClient {
         Ok(Some((row, FetchStatus::from_bits_truncate(bits))))
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_close(
+    async fn cursor_close_impl(
         &mut self,
         cursor_id: i32,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -561,6 +571,9 @@ impl CursorClient for TdsClient {
             SqlType::Int(Some(cursor_id)),
         )];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorClose),
             Some(params),
@@ -575,17 +588,23 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
         Ok(())
     }
 
-    #[instrument(skip(self, values), level = "info")]
-    async fn perform_cursor_operation(
+    async fn perform_cursor_operation_impl(
         &mut self,
         cursor_id: i32,
         optype: CursorOperation,
@@ -595,7 +614,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -612,7 +631,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(values.iter())?;
@@ -648,6 +667,9 @@ impl CursorClient for TdsClient {
             Some(values)
         };
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::Cursor),
             Some(positional_params),
@@ -662,17 +684,23 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
         Ok(())
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn set_cursor_option(
+    async fn set_cursor_option_impl(
         &mut self,
         cursor_id: i32,
         code: CursorOptionCode,
@@ -680,7 +708,7 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
@@ -710,7 +738,7 @@ impl CursorClient for TdsClient {
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -727,6 +755,9 @@ impl CursorClient for TdsClient {
             value_param,
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorOption),
             Some(params),
@@ -741,17 +772,23 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
         Ok(())
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_prepexec(
+    async fn cursor_prepexec_impl(
         &mut self,
         stmt: &str,
         params: Vec<RpcParameter>,
@@ -767,14 +804,14 @@ impl CursorClient for TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -829,6 +866,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorPrepExec),
             Some(positional_params),
@@ -843,6 +883,7 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         self.drain_cursor_response().await?;
         let status = self.captured_cursor_status()?;
@@ -864,8 +905,7 @@ impl CursorClient for TdsClient {
         })
     }
 
-    #[instrument(skip(self, params), level = "info")]
-    async fn cursor_execute(
+    async fn cursor_execute_impl(
         &mut self,
         prepared_handle: i32,
         params: Vec<RpcParameter>,
@@ -881,14 +921,14 @@ impl CursorClient for TdsClient {
             ));
         }
 
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.ensure_parameter_features_supported(params.iter())?;
@@ -922,6 +962,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorExecute),
             Some(positional_params),
@@ -936,14 +979,14 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         // prepared_handle is plain INPUT (no ReturnValue), so the OUTPUT ordinals
         // match sp_cursoropen: 0=cursor, 1=scrollopt, 2=ccopt, 3=rowcount.
         self.consume_cursor_open_response().await
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_prepare(
+    async fn cursor_prepare_impl(
         &mut self,
         stmt: &str,
         param_def: &str,
@@ -952,14 +995,14 @@ impl CursorClient for TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<CursorPrepareResponse> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -1010,6 +1053,9 @@ impl CursorClient for TdsClient {
             ),
         ];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorPrepare),
             Some(positional_params),
@@ -1024,6 +1070,7 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         self.drain_cursor_response().await?;
         let status = self.captured_cursor_status()?;
@@ -1041,21 +1088,20 @@ impl CursorClient for TdsClient {
         })
     }
 
-    #[instrument(skip(self), level = "info")]
-    async fn cursor_unprepare(
+    async fn cursor_unprepare_impl(
         &mut self,
         prepared_handle: i32,
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        if self.execution_context.has_open_batch() {
+        if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
 
         let reconnect_elapsed = self.check_and_reconnect(timeout_sec, cancel_handle).await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         self.remaining_request_timeout = request_timeout;
@@ -1071,6 +1117,9 @@ impl CursorClient for TdsClient {
             SqlType::Int(Some(prepared_handle)),
         )];
 
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = SqlRpc::new(
             RpcType::ProcId(RpcProcs::CursorUnprepare),
             Some(params),
@@ -1085,13 +1134,250 @@ impl CursorClient for TdsClient {
         let message = pw.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(mars_txn_guard);
 
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl CursorClient for TdsClient {
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_open(
+        &mut self,
+        stmt: &str,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_open_impl(
+                stmt,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_open_with_params(
+        &mut self,
+        stmt: &str,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_open_with_params_impl(
+                stmt,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_fetch(
+        &mut self,
+        cursor_id: i32,
+        direction: FetchDirection,
+        row_num: i32,
+        num_rows: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_fetch_impl(
+                cursor_id,
+                direction,
+                row_num,
+                num_rows,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn next_cursor_row(&mut self) -> TdsResult<Option<(Vec<ColumnValues>, FetchStatus)>> {
+        let mut call = self.primary_read()?;
+        let result = call.next_cursor_row_impl().await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_close(
+        &mut self,
+        cursor_id: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_close_impl(cursor_id, timeout_sec, cancel_handle)
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self, values), level = "info")]
+    async fn perform_cursor_operation(
+        &mut self,
+        cursor_id: i32,
+        optype: CursorOperation,
+        rownum: i32,
+        table: &str,
+        values: Vec<RpcParameter>,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .perform_cursor_operation_impl(
+                cursor_id,
+                optype,
+                rownum,
+                table,
+                values,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn set_cursor_option(
+        &mut self,
+        cursor_id: i32,
+        code: CursorOptionCode,
+        value: CursorOptionValue,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .set_cursor_option_impl(cursor_id, code, value, timeout_sec, cancel_handle)
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_prepexec(
+        &mut self,
+        stmt: &str,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorPrepExecResponse> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_prepexec_impl(
+                stmt,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self, params), level = "info")]
+    async fn cursor_execute(
+        &mut self,
+        prepared_handle: i32,
+        params: Vec<RpcParameter>,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        row_count: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorOpenResponse> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_execute_impl(
+                prepared_handle,
+                params,
+                scroll_opt,
+                cc_opt,
+                row_count,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_prepare(
+        &mut self,
+        stmt: &str,
+        param_def: &str,
+        scroll_opt: CursorScrollOption,
+        cc_opt: CursorConcurrency,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<CursorPrepareResponse> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_prepare_impl(
+                stmt,
+                param_def,
+                scroll_opt,
+                cc_opt,
+                timeout_sec,
+                cancel_handle,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[instrument(skip(self), level = "info")]
+    async fn cursor_unprepare(
+        &mut self,
+        prepared_handle: i32,
+        timeout_sec: Option<u32>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .cursor_unprepare_impl(prepared_handle, timeout_sec, cancel_handle)
+            .await;
+        call.complete(result)
     }
 }
 
@@ -1158,9 +1444,11 @@ impl TdsClient {
     /// `sp_cursorexecute`, `sp_cursorprepexec`, `sp_cursorprepare`).
     ///
     /// Captures any schema `ColMetadata`, then eagerly drains the remaining
-    /// tokens (`ReturnValue`/`ReturnStatus`/`Done`), resets the batch state, and
-    /// surfaces any server errors. The OUTPUT parameters are left in
-    /// `self.return_values` for the caller to extract by ordinal.
+    /// tokens (`ReturnValue`/`ReturnStatus`/`Done`: `MS-TDS 2.2.7.19`,
+    /// `2.2.7.18`, `2.2.7.6`-`2.2.7.8`), resets the batch state, gives a MARS
+    /// primary's session back, and surfaces any server errors. The OUTPUT
+    /// parameters are left in `self.return_values` for the caller to extract by
+    /// ordinal.
     async fn drain_cursor_response(&mut self) -> TdsResult<()> {
         // Clear any stale metadata up-front so an error here cannot leak columns
         // from a previous result set through get_metadata().
@@ -1173,6 +1461,12 @@ impl TdsClient {
         let server_errors = self.drain_stream_or_retire().await?;
         self.execution_context.set_has_open_batch(false);
         self.current_result_set_has_been_read_till_end = true;
+        if server_errors.is_empty() {
+            self.commit_mars_batch_env_if_dirty();
+        } else {
+            self.abort_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
 
         if !server_errors.is_empty() {
             return Err(crate::error::Error::from_sql_errors(server_errors));

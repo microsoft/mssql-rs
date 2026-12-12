@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- Multiple Active Result Sets (MARS) over `[MC-SMP]`, opt-in and off by
+  default. `mssql-tds`: `ClientContext::mars_enabled` and
+  `TdsClient::create_request()`, an owned `Send` `TdsRequest` that lets one
+  client run concurrent requests, bulk copies, data-at-execution streams and
+  shared transactions; a request dropped while it may still run is cancelled
+  and settled, or the connection is retired. Transaction requests wait for
+  finished requests whose response's last packet is still owed (SQL Server
+  error 3981 otherwise), and implicit begins use `begin_transaction_if_none`,
+  checked under the transaction lock, so concurrent sessions begin one
+  transaction; `last_transaction_request_began` tells a caller undoing a
+  failed BEGIN whether it began one. See `docs/mars-design.md`.
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name

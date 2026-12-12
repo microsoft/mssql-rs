@@ -46,6 +46,26 @@ impl TdsClient {
     /// that was never reset. Verification therefore does not depend on the
     /// consumer issuing any particular request after arming.
     pub fn prepare_reset_connection(&mut self, preserve_transaction: bool) {
+        let Ok(mut call) = self.primary_call() else {
+            if let Some(mars) = &self.mars {
+                mars.mark_unrecoverable();
+            }
+            self.transport.mark_known_dead();
+            return;
+        };
+        call.prepare_reset_connection_impl(preserve_transaction);
+        call.complete(())
+    }
+
+    pub(super) fn prepare_reset_connection_impl(&mut self, preserve_transaction: bool) {
+        if let Some(mars) = self.mars.clone() {
+            if let Err(err) = self.try_prepare_reset_connection(preserve_transaction) {
+                warn!(%err, "prepare_reset_connection called on non-quiescent MARS connection; retiring connection");
+                mars.mark_unrecoverable();
+                self.transport.mark_known_dead();
+            }
+            return;
+        }
         let mode = match preserve_transaction {
             true => ResetConnectionMode::ResetSkipTran,
             false => ResetConnectionMode::Reset,
@@ -97,7 +117,9 @@ impl TdsClient {
         sql_command: String,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
-        self.execute_batch(sql_command, options.into(), true).await
+        let mut call = self.primary_call()?;
+        let result = call.execute_batch(sql_command, options.into(), true).await;
+        call.complete(result)
     }
 
     pub(super) async fn execute_batch(
@@ -106,10 +128,24 @@ impl TdsClient {
         options: ExecuteOptions<'_>,
         allow_recovery: bool,
     ) -> TdsResult<StatementResult> {
-        self.send_query_batch_inner(sql_command, options, allow_recovery)
-            .await?;
-        let boundary = self.advance_to_result_boundary().await?;
-        Ok(self.apply_result_boundary(boundary))
+        if let Err(err) = self
+            .send_query_batch_inner(sql_command, options, allow_recovery)
+            .await
+        {
+            self.abort_mars_batch_env_if_dirty();
+            self.release_mars_primary_session_if_clean();
+            return Err(err);
+        }
+        match self.advance_to_result_boundary().await {
+            Ok(boundary) => Ok(self.apply_result_boundary(boundary)),
+            Err(err) => {
+                if !self.has_open_batch() {
+                    self.abort_mars_batch_env_if_dirty();
+                    self.release_mars_primary_session_if_clean();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Applies a concrete isolation level and fully drains the response without
@@ -122,6 +158,16 @@ impl TdsClient {
     /// Recovery policy for later application commands is unchanged. A pool must
     /// discard the connection if this operation fails or is interrupted.
     pub async fn initialize_session<'a>(
+        &mut self,
+        isolation_level: TransactionIsolationLevel,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call.initialize_session_impl(isolation_level, options).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn initialize_session_impl<'a>(
         &mut self,
         isolation_level: TransactionIsolationLevel,
         options: impl Into<ExecuteOptions<'a>>,
@@ -155,7 +201,7 @@ impl TdsClient {
         Self::note_on_error_ignored(options.on_error);
         options.on_error = BatchErrorMode::Abort;
         self.execute_batch(sql.to_owned(), options, false).await?;
-        self.close_query().await?;
+        self.close_query_impl().await?;
         if self.reset_pending() {
             self.mark_connection_dead();
             return Err(crate::error::Error::ConnectionResetNotAcknowledged);
@@ -206,7 +252,7 @@ impl TdsClient {
         self.batch_error_mode = on_error;
         let budget = Self::deduct_timeout(timeout, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout = resolved.seconds();
+        let mut timeout = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Store timeout and cancel handle for this operation
@@ -214,6 +260,7 @@ impl TdsClient {
         self.cancel_handle = cancel.map(|handle| handle.child_handle());
 
         self.transport.reset_reader();
+        let _mars_txn_guard = self.stamp_mars_transaction(&mut timeout, cancel).await?;
         let send_started = self.request_timeout_start();
         let batch = SqlBatch::new(sql_command, &self.execution_context);
         let mut packet_writer =
@@ -221,6 +268,7 @@ impl TdsClient {
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
         if let Some(start) = send_started {
             self.update_remaining_timeout(start);
         }
@@ -251,6 +299,19 @@ impl TdsClient {
     pub async fn execute_sp_executesql<'a>(
         &mut self,
         sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StatementResult> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_executesql_impl(sql, named_params, options)
+            .await;
+        call.complete(result)
+    }
+
+    pub(super) async fn execute_sp_executesql_impl<'a>(
+        &mut self,
+        sql: String,
         mut named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StatementResult> {
@@ -277,7 +338,7 @@ impl TdsClient {
         // server acknowledged the feature, ask the server which parameters need
         // encryption and encrypt them in place before sending the real RPC.
         self.ensure_force_column_encryption_supported(named_params.iter())?;
-        let (timeout_sec, request_timeout, database_collation) =
+        let (mut timeout_sec, request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
         self.ensure_parameter_features_supported(named_params.iter())?;
 
@@ -296,6 +357,9 @@ impl TdsClient {
             self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
         }
 
+        let _mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc =
             self.build_sp_executesql_rpc(statement, declaration, named_params, &database_collation);
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(std::iter::empty());
@@ -306,6 +370,7 @@ impl TdsClient {
         let message = packet_writer.suspend();
         drop(rpc);
         self.finish_send(serialize_result, message).await?;
+        drop(_mars_txn_guard);
 
         self.position_on_first_result().await
     }
@@ -320,7 +385,7 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        let Some(handle) = self.prepared_handles.get(&statement_id).copied() else {
+        let Some(handle) = self.prepared_handle_get(statement_id) else {
             return Err(UsageError(
                 "Cannot execute. Given prepared statement is not materialized on this connection"
                     .to_string(),
@@ -328,7 +393,7 @@ impl TdsClient {
         };
 
         let ExecuteOptions {
-            timeout: timeout_sec,
+            timeout: mut timeout_sec,
             cancel: cancel_handle,
             column_encryption,
             on_error,
@@ -343,6 +408,9 @@ impl TdsClient {
 
         let database_collation = self.negotiated_settings.database_collation;
         let vector_version = self.negotiated_settings.vector_version();
+        let mars_txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let send_started = self.request_timeout_start();
         let rows = rows.into_iter();
         let mut packet_writer = PacketType::RpcRequest.create_packet_writer(
@@ -406,6 +474,7 @@ impl TdsClient {
         .await;
         let message = packet_writer.suspend();
         self.finish_send(serialization_result, message).await?;
+        drop(mars_txn_guard);
         if let Some(start) = send_started {
             self.update_remaining_timeout(start);
         }
@@ -433,6 +502,7 @@ impl TdsClient {
         if result.is_err() {
             self.prepared_batch = None;
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
             self.current_result_set_has_been_read_till_end = true;
             self.current_metadata = None;
         }

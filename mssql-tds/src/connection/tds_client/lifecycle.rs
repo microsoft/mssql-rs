@@ -9,6 +9,12 @@ impl TdsClient {
     /// `timeout_secs` bounds cancellation settlement, not the original query.
     /// Zero uses the transport's default settlement timeout.
     pub async fn cancel_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call.cancel_query_impl(timeout_secs).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn cancel_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
         if !self.has_open_batch() {
             return Ok(());
         }
@@ -16,7 +22,7 @@ impl TdsClient {
         cancel.set_cancel_timeout_secs(timeout_secs);
         self.cancel_handle = Some(cancel.child_handle());
         cancel.cancel();
-        match self.close_query().await {
+        match self.close_query_impl().await {
             Err(crate::error::Error::OperationCancelledError(_))
                 if !self.transport.connection_known_dead() =>
             {
@@ -37,12 +43,18 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call.abandon_query_impl(timeout_secs).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn abandon_query_impl(&mut self, timeout_secs: u32) -> TdsResult<()> {
         let reported = self.info_messages.len();
         self.discarding_response = true;
         let result = if !self.has_open_batch() || self.transport.response_fully_received() {
-            self.close_query().await
+            self.close_query_impl().await
         } else {
-            self.cancel_query(timeout_secs).await
+            self.cancel_query_impl(timeout_secs).await
         };
         self.discarding_response = false;
         self.info_messages.truncate(reported);
@@ -78,16 +90,31 @@ impl TdsClient {
     /// pooled consumers discard the connection rather than reusing it. On a
     /// direct `TdsClient`, the next request after a stream desynchronization
     /// fails with [`ConnectionClosed`](crate::error::Error::ConnectionClosed)
-    /// before anything is sent, because session recovery is disabled. After a
-    /// transport loss (I/O, TLS, or connection closed) recovery stays enabled,
-    /// so if session recovery is available the next request may reconnect
-    /// transparently.
+    /// before anything is sent, because session recovery is disabled. On a
+    /// non-MARS connection, transport loss (I/O, TLS, or connection closed)
+    /// leaves recovery enabled, so an eligible next request may reconnect.
+    /// MARS recovery requires an eligible idle failure: no active requests,
+    /// open transaction, or in-flight reset. Transport failure during active
+    /// work, failed session settlement, or abandonment of an unfinished request
+    /// that ran inside or changed the shared transaction retires the physical
+    /// connection permanently because safe reuse cannot be established.
+    /// Dropping remaining requests does not restore recovery; discard the
+    /// connection and establish a new one. See the
+    /// [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
+        let mut call = self.primary_call()?;
+        let result = call.close_query_impl().await;
+        call.complete(result)
+    }
+
+    pub(super) async fn close_query_impl(&mut self) -> TdsResult<()> {
         self.interrupted_read_settled = false;
         if !self.has_open_batch() {
             // The request is over even when the walk already reached its end.
             self.reset_statement_walk_state();
+            self.commit_mars_batch_env_if_dirty();
+            self.release_mars_primary_session_if_clean();
             return Ok(());
         }
         // Statement errors skipped under `Continue`; see below. Only the errors
@@ -99,7 +126,7 @@ impl TdsClient {
         let mut skipped = SkippedErrors::default();
         // call next row to consume any remaining tokens
         let drain_result = loop {
-            match self.advance_to_rows().await {
+            match self.advance_to_rows_impl().await {
                 Ok(true) => continue,
                 Ok(false) => break Ok(()),
                 // Under `Continue` a statement error leaves the batch open with
@@ -159,26 +186,31 @@ impl TdsClient {
         self.execution_context.set_has_open_batch(false);
 
         if let Err(error) = drain_result {
-            // A server-reported error is different: the batch ran and failed,
-            // and the reader is still on a token boundary, so retiring would
-            // poison a healthy pooled connection every time a batch ends in
+            self.abort_mars_batch_env_if_dirty();
+            // A drain that stops partway retires the connection (see the doc
+            // comment). A server-reported error is different: the batch ran and
+            // failed, and the reader is still on a token boundary, so retiring
+            // would poison a healthy pooled connection every time a batch ends in
             // RAISERROR.
             //
-            // `SqlServerError` alone does not prove the stream is intact — the
+            // `SqlServerError` alone does not prove the stream is intact: the
             // ERROR-token handlers build one even when their own drain fails.
-            // Those arms call `retire_after_failed_drain` themselves, so
-            // by the time such an error reaches here the transport is already
-            // marked dead and this exemption cannot revive it.
+            // Those arms call `retire_after_failed_drain` themselves, so by the
+            // time such an error reaches here the transport is already marked
+            // dead and this exemption cannot revive it.
             //
             // The state above is still cleared first: leaving the batch open
             // would mask this error behind `ALREADY_EXECUTING_ERROR` on every
-            // later call, which is what made the original failure look like a
-            // permanent wedge.
+            // later call, which made the original failure look like a permanent
+            // wedge.
             if !matches!(error, crate::error::Error::SqlServerError { .. }) {
                 self.retire_after_failed_drain(&error);
             }
+            self.release_mars_primary_session_if_clean();
             return Err(error);
         }
+        self.commit_mars_batch_env_if_dirty();
+        self.release_mars_primary_session_if_clean();
         Ok(())
     }
 
@@ -188,6 +220,31 @@ impl TdsClient {
         // An intentional close is not a recoverable disconnect: disable recovery
         // so a later call on a lingering handle cannot silently resurrect it.
         self.recovery_context.session_recovery_negotiated = false;
+        if let Some(mars) = self.mars.clone() {
+            let is_primary = self
+                .mars_state
+                .as_ref()
+                .is_some_and(|s| !s.is_child_session);
+            if is_primary {
+                self.release_mars_primary_session_if_clean();
+                if let Some(state) = self.mars_state.as_mut() {
+                    state.primary_reset_guard = None;
+                    state.primary_token = None;
+                }
+                // Marked dead only once the connection is closed (or this future
+                // is cancelled): a session marked dead while its request may still
+                // run retires the connection, which would turn this graceful close
+                // into an abort.
+                struct MarkDeadOnExit<'a>(&'a mut AnyTransport);
+                impl Drop for MarkDeadOnExit<'_> {
+                    fn drop(&mut self) {
+                        self.0.mark_known_dead();
+                    }
+                }
+                let _mark_dead = MarkDeadOnExit(&mut self.transport);
+                return mars.close_graceful().await;
+            }
+        }
         self.transport.mark_known_dead();
         self.transport.close_transport().await?;
         Ok(())
@@ -204,6 +261,10 @@ impl TdsClient {
     /// Draining is required before reuse because ATTENTION is asynchronous; a
     /// later command would otherwise consume bytes from the cancelled response.
     ///
+    /// A MARS primary between commands holds no session and has no request to
+    /// cancel, so it sends nothing and returns `Ok(true)`, as an idle connection's
+    /// server acknowledges one.
+    ///
     /// # Arguments
     ///
     /// * `timeout` - Maximum time for sending ATTENTION and draining through its
@@ -216,7 +277,20 @@ impl TdsClient {
     /// * `Err(_)` - Error sending attention or reading response
     #[instrument(skip(self), level = "info")]
     pub async fn send_attention_with_timeout(&mut self, timeout: Duration) -> TdsResult<bool> {
+        let mut call = self.primary_read()?;
+        let result = call.send_attention_with_timeout_impl(timeout).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn send_attention_with_timeout_impl(
+        &mut self,
+        timeout: Duration,
+    ) -> TdsResult<bool> {
         self.interrupted_read_settled = false;
+        if self.mars_primary_idle() && !self.is_connection_dead() {
+            self.normalize_after_attention();
+            return Ok(true);
+        }
         let parser_context = match self.current_metadata.as_ref() {
             Some(metadata) => ParserContext::ColumnMetadata(Arc::clone(metadata), None),
             None => ParserContext::ColumnEncryption(
@@ -229,6 +303,11 @@ impl TdsClient {
             .await;
         self.consume_attention_settlement();
         self.normalize_after_attention();
+        // MS-TDS 2.2.1.7, 2.2.7.6: the acknowledgement, a DONE with DONE_ATTN,
+        // ends the cancelled response.
+        if matches!(result, Ok(true)) {
+            self.release_mars_primary_session_if_clean();
+        }
         result
     }
 }

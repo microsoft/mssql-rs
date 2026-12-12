@@ -18,7 +18,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
 - Immediately after fixing a bug that slipped past existing tests because coverage was
   honest-but-narrow ([`audit-test-honesty`](../audit-test-honesty/SKILL.md) smell #9).
 - When a bug lives in a shared mechanism across `mssql-tds` (SQLBatch ↔ RPC ↔ prepared ↔
-  BulkCopy ↔ TVP ↔ cursor; short in-buffer ↔ multi-packet flushed; sync ↔ async)
+  BulkCopy ↔ TVP ↔ cursor; non-MARS ↔ MARS; short in-buffer ↔ multi-packet flushed; sync ↔ async)
   or across sibling bindings (`mssql-odbc`, `mssql-py-core`, `mssql-js`, `mssql-rs`).
 - During a sweep of a feature whose test suite uses homogeneous minimal fixtures.
 
@@ -33,13 +33,24 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Shape / value-space:** flag or variant tested at one value (e.g., nullable vs `NOT NULL`,
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
-     `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
+     `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands, SMP
+     flow-control window rollover, a MARS response ending with its final DONE in the EOM packet
+     vs a payload-free EOM packet still owed after it — `SmpMockConfig::empty_eom_after_response`
+     and `empty_eom_delay` — crossed with direct-session escape hatches that leave the session
+     attached before a shared transaction request or carrier-guard wait).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
      `mssql-js`, `mssql-rs`, `mssql-sqlcmd`). Harnesses that share a measurement mechanism are
      siblings (such as `mssql-tds-bench` and `mssql-odbc-bench` when they collect timing,
      telemetry, or SQL Server counters per timed second): a fix to how or where one reads a
-     counter or brackets a window is checked in the other.
+     counter or brackets a window is checked in the other. Under MARS, also cross every
+     batch-local getter (database, language, character set, collation, derived code page),
+     command-boundary environment refresh (including pre-send narrow-parameter validation,
+     encoding on retained leases and direct-session handles, and non-duplication when an outer
+     admission wrapper's probe was invalidated), and post-release completion/output
+     methods on every handle (request, lease, admitted and idle primary) with a sibling's
+     completed environment switch, copy-back resync, automatic session release, and a local
+     uncommitted switch.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
@@ -59,12 +70,17 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      error).
    - **Interleaving / concurrency:** a sibling request, cancellation or reconnect landing between
      a check and the action that relies on it, and a hook installed after the event it observes
-     may already have fired. Another test on the same server counts too: nextest runs tests in
+     may already have fired. Include same-handle re-entry while a handle holds a shared barrier
+     guard or parked streamed operation across caller-driven steps: every `&self` and `&mut self`
+     entry point acquiring the exclusive side of that barrier or starting another command on the
+     same session must reject immediately instead of self-deadlocking. Another test on the same server counts too: nextest runs tests in
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
    - **Recovery / generation:** recovery triggered by the call itself or by a sibling in between,
-     and state captured under the old connection generation reused afterwards.
+     and state captured under the old connection generation reused afterwards (including physical
+     connection IDs, connection traces, and negotiated feature/transport settings read on an idle
+     primary or checked by connection-affinity RPCs).
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. A rule on what one write may hold is keyed on the transport

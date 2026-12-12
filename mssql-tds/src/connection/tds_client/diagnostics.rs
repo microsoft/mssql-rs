@@ -14,6 +14,12 @@ impl TdsClient {
         self.return_values.clone()
     }
 
+    /// Moves the return values out, for a MARS request that keeps them after
+    /// its session client is gone.
+    pub(crate) fn take_return_values(&mut self) -> Vec<ReturnValue> {
+        std::mem::take(&mut self.return_values)
+    }
+
     /// Validates a DONE's error flag against the statement error it completes.
     ///
     /// A DONE carrying the error flag is normally a protocol violation: under
@@ -103,6 +109,7 @@ impl TdsClient {
         error: crate::error::Error,
     ) -> crate::error::Error {
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         self.current_metadata = None;
         self.current_result_set_has_been_read_till_end = true;
         let dropped = self.row_set_errors.len();
@@ -428,13 +435,14 @@ impl TdsClient {
         self.last_rows_affected = -1;
         self.dml_result_counts.clear();
         self.reset_statement_walk_state();
+        self.reset_mars_command_state();
     }
 
     /// The live server handle the client holds for `statement_id`, if any.
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn prepared_handle_for_test(&self, statement_id: StatementId) -> Option<i32> {
-        self.prepared_handles.get(&statement_id).copied()
+        self.prepared_handle_get(statement_id)
     }
 
     pub(super) fn abort_pending_prepare_capture(&mut self) {

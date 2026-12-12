@@ -75,6 +75,59 @@ Low-level pool implementers use `TdsClient::initialize_session` for the fixed
 isolation SET and complete response drain without reconnecting. It does not
 expose a recovery switch or change recovery for later application commands.
 
+### Multiple active result sets (MARS)
+
+Set `context.mars_enabled = true` to multiplex requests over one connection
+with `[MC-SMP]`. It is off by default. `create_request()` returns an owned,
+`Send` request, so several can run at once from `&TdsClient`:
+
+```rust,no_run
+use mssql_tds::connection::client_context::ClientContext;
+use mssql_tds::connection::tds_client::ResultSet;
+use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = ClientContext::default();
+    context.user_name = std::env::var("DB_USER")?;
+    context.password = std::env::var("DB_PASSWORD")?;
+    context.database = "master".into();
+    context.mars_enabled = true;
+
+    let client = TdsConnectionProvider {}
+        .create_client(context, "tcp:localhost,1433", None)
+        .await?;
+
+    let mut first = client.create_request()?;
+    let mut second = client.create_request()?;
+    first.execute("SELECT 1 AS value".into(), ()).await?;
+    second.execute("SELECT 2 AS value".into(), ()).await?;
+    while let Some(row) = first.next_row().await? {
+        println!("first: {row:?}");
+    }
+    while let Some(row) = second.next_row().await? {
+        println!("second: {row:?}");
+    }
+    first.close_query().await?;
+    second.close_query().await?;
+    Ok(())
+}
+```
+
+The `&mut self` methods of `TdsClient` keep working and run over a cached
+session. A request dropped while it may still run is cancelled and settled, or
+the connection is retired; it never leaves a session running unseen. A call
+dropped mid-response is settled the same way, and the next read reports that its
+results were discarded. Requests also support streamed prepared parameters and
+table-valued parameter cells; use the same prepared statement and orphan slot
+through the begin/end calls. A reset or another request's session recovery revokes
+the requests created before it, and `is_generation_current()` reports that
+without running a command. See the
+[MARS design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md)
+for the session lifecycle, flow control and transaction rules, and the
+[MARS customer guide](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-customer-guide.md)
+for when to turn MARS on and what it costs.
+
 ## Feature flags
 
 | Feature | Default | Purpose |

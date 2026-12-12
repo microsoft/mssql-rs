@@ -463,6 +463,18 @@ impl<'a> BulkCopy<'a> {
         }
     }
 
+    /// Supplies the destination metadata so a test server need not answer the
+    /// metadata query.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn with_destination_metadata_for_test(
+        mut self,
+        metadata: Vec<BulkCopyColumnMetadata>,
+    ) -> Self {
+        self.destination_metadata = Some(metadata);
+        self
+    }
+
     /// Set the batch size (number of rows per batch).
     ///
     /// Default: 0 (all rows in one batch)
@@ -642,6 +654,9 @@ impl<'a> BulkCopy<'a> {
     /// - If no transaction exists, SQL Server's autocommit mode applies
     ///
     /// **Note**: Cannot be used when the connection already has an active transaction.
+    /// On a MARS connection the transaction is shared by every session, so each
+    /// batch needs the connection to itself: the bulk copy fails with a usage error
+    /// while another request is active, and other requests fail while a batch runs.
     ///
     /// # Arguments
     ///
@@ -892,6 +907,8 @@ impl<'a> BulkCopy<'a> {
     ///
     /// This uses the configured metadata retriever strategy to get column information
     /// for the destination table. The metadata is cached for subsequent operations.
+    /// After [`Self::start_timeout`], the query runs within what is left of that
+    /// timeout.
     ///
     /// # Returns
     ///
@@ -915,6 +932,21 @@ impl<'a> BulkCopy<'a> {
     pub async fn retrieve_destination_metadata(
         &mut self,
     ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
+        let timeout_sec = if self.timeout_started {
+            // The started timeout is the query's only budget.
+            self.client.clear_mars_admission_charge();
+            self.remaining_timeout_sec()?
+        } else {
+            self.options.timeout_sec
+        };
+        self.retrieve_destination_metadata_within(timeout_sec).await
+    }
+
+    /// [`Self::retrieve_destination_metadata`] with the query's timeout given.
+    async fn retrieve_destination_metadata_within(
+        &mut self,
+        timeout_sec: u32,
+    ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
         // Check if we already have cached metadata
         if let Some(ref metadata) = self.destination_metadata {
             return Ok(metadata.clone());
@@ -925,7 +957,7 @@ impl<'a> BulkCopy<'a> {
         // Use the metadata retriever strategy
         let metadata = self
             .metadata_retriever
-            .retrieve_metadata(self.client, &self.table_name, self.options.timeout_sec)
+            .retrieve_metadata(self.client, &self.table_name, timeout_sec)
             .await?;
 
         // Cache the metadata
@@ -1039,6 +1071,8 @@ impl<'a> BulkCopy<'a> {
         // already started it. A timeout of 0 means infinite (no timeout).
         let started_early = std::mem::take(&mut self.timeout_started);
         if started_early {
+            // The started timeout is the only budget of the copy's requests.
+            self.client.clear_mars_admission_charge();
             // No request is active yet, so report an expired deadline locally
             // instead of sending ATTENTION.
             self.check_timeout()?;
@@ -1055,9 +1089,12 @@ impl<'a> BulkCopy<'a> {
         // Peek-able iterator for batch boundary detection
         let mut rows = rows.into_iter().peekable();
 
-        // Ensure destination table exists and retrieve metadata
+        // Ensure destination table exists and retrieve metadata, within what is
+        // left of the operation's timeout, a started one included.
         if self.destination_metadata.is_none() {
-            self.retrieve_destination_metadata().await?;
+            let timeout_sec = self.remaining_timeout_sec()?;
+            self.retrieve_destination_metadata_within(timeout_sec)
+                .await?;
         }
 
         let _server_metadata = self
@@ -1258,13 +1295,55 @@ impl<'a> BulkCopy<'a> {
                 .as_ref()
                 .filter(|_| started_early)
                 .and_then(BulkCopyTimeoutState::deadline);
+            let mut batch_deadline = operation_deadline;
 
             // ═══════════════════════════════════════════════════════════════════
             // BEGIN TRANSACTION: Start internal transaction before each batch
             // (if UseInternalTransaction is enabled)
             // This mirrors .NET SqlBulkCopy.CopyBatchesAsync behavior
             // ═══════════════════════════════════════════════════════════════════
+            // On MARS the transaction is connection-wide, so the batch holds the
+            // connection's claim until it commits or rolls back; a claim dropped
+            // with the transaction still open retires the connection.
+            let mut internal_txn = if use_internal_transaction {
+                let claim_deadline = crate::connection::mars::earliest_deadline(
+                    operation_deadline.map(tokio::time::Instant::from_std),
+                    crate::connection::mars::command_deadline(timeout_sec),
+                );
+                let claim = match self
+                    .client
+                    .claim_internal_mars_transaction(claim_deadline)
+                    .await
+                {
+                    Ok(claim) => claim,
+                    Err(error) => {
+                        self.client.extend_info_messages(accumulated_info);
+                        return Err(error);
+                    }
+                };
+                // Another session may have begun a transaction since the check
+                // before the awaited metadata lookup; none can once this is claimed.
+                // A single-session connection has no other session to race with.
+                if claim.is_some() {
+                    // Carry the claim's deadline into the batch so any settlement
+                    // wait counts against this batch's timeout even without
+                    // `start_timeout()`, without re-starting an early deadline.
+                    if batch_deadline.is_none() {
+                        batch_deadline = claim_deadline.map(tokio::time::Instant::into_std);
+                    }
+                    if let Err(error) = self.validate_transaction_state() {
+                        self.client.extend_info_messages(accumulated_info);
+                        return Err(error);
+                    }
+                }
+                claim
+            } else {
+                None
+            };
             if use_internal_transaction {
+                if let Some(claim) = internal_txn.as_mut() {
+                    claim.arm();
+                }
                 let result = self
                     .client
                     .execute_transaction_request(
@@ -1297,7 +1376,7 @@ impl<'a> BulkCopy<'a> {
                     dest_column_metadata.clone(),
                     self.options.clone(),
                     timeout_sec,
-                    operation_deadline,
+                    batch_deadline,
                     None,
                     batch_iter,
                     resolved_mappings,
@@ -1431,6 +1510,23 @@ impl<'a> BulkCopy<'a> {
             .is_some_and(|state| state.is_expired())
     }
 
+    /// What is left of the running timeout, in whole seconds rounded up, for a
+    /// request this copy sends outside its batches (the destination metadata
+    /// query); the configured timeout when none runs. An expired one fails.
+    fn remaining_timeout_sec(&self) -> TdsResult<u32> {
+        let Some(left_ms) = self
+            .timeout_state
+            .as_ref()
+            .and_then(BulkCopyTimeoutState::remaining_ms)
+        else {
+            return Ok(self.options.timeout_sec);
+        };
+        self.check_timeout()?;
+        Ok(u32::try_from(left_ms.div_ceil(1000))
+            .unwrap_or(u32::MAX)
+            .max(1))
+    }
+
     async fn rollback_internal_batch(&mut self, operation_deadline: Option<Instant>) {
         if !self.client.has_active_transaction() {
             return;
@@ -1480,6 +1576,14 @@ impl<'a> BulkCopy<'a> {
 
     /// Like [`Self::start_timeout`], but includes time already spent reading a
     /// source whose first row was needed to determine whether look-ahead applies.
+    ///
+    /// Once started, the timeout is the only budget of the copy's requests. On
+    /// the session of a MARS request
+    /// ([`TdsRequest::acquire_session_mut`](crate::connection::mars::TdsRequest::acquire_session_mut)),
+    /// the session's admission is not charged to them again: it counts toward
+    /// the timeout only when `started_at` precedes it. A copy whose timeout
+    /// starts when writing begins pays for that admission in its first
+    /// request, as any command that follows one does.
     pub fn start_timeout_at(&mut self, started_at: Instant) {
         let seconds = self.options.timeout_sec;
         self.timeout_state = Some(BulkCopyTimeoutState::with_deadline(

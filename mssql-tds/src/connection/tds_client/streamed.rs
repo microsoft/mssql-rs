@@ -46,6 +46,19 @@ impl TdsClient {
         named_params: Vec<RpcParameter>,
         options: impl Into<ExecuteOptions<'a>>,
     ) -> TdsResult<StreamedParamStatus> {
+        let mut call = self.primary_call()?;
+        let result = call
+            .begin_sp_executesql_impl(sql, named_params, options)
+            .await;
+        call.complete(result)
+    }
+
+    pub(super) async fn begin_sp_executesql_impl<'a>(
+        &mut self,
+        sql: String,
+        named_params: Vec<RpcParameter>,
+        options: impl Into<ExecuteOptions<'a>>,
+    ) -> TdsResult<StreamedParamStatus> {
         let ExecuteOptions {
             timeout: timeout_sec,
             cancel: cancel_handle,
@@ -62,14 +75,11 @@ impl TdsClient {
 
         self.ensure_force_column_encryption_supported(named_params.iter())?;
 
-        let params = Self::split_and_validate_streamed_params(
-            named_params,
-            &self.negotiated_settings.database_collation,
-        )?;
+        let params = Self::split_and_validate_streamed_params(named_params)?;
 
         if params.trailing.is_empty() {
             let result = self
-                .execute_sp_executesql(
+                .execute_sp_executesql_impl(
                     sql,
                     params.leading,
                     ExecuteOptions {
@@ -94,9 +104,15 @@ impl TdsClient {
         let statement = RequestText::new(sql)?;
         let declaration = RequestText::new(params_list_as_string)?;
 
-        let (timeout_sec, _request_timeout, database_collation) =
+        let (mut timeout_sec, _request_timeout, database_collation) =
             self.prepare_rpc_command(timeout_sec, cancel_handle).await?;
+        for param in params.in_order() {
+            param.validate_named_before_send(&database_collation)?;
+        }
         self.ensure_parameter_features_supported(params.in_order())?;
+        let txn_guard = self
+            .stamp_mars_transaction(&mut timeout_sec, cancel_handle)
+            .await?;
         let rpc = self.build_sp_executesql_rpc(
             statement,
             declaration,
@@ -110,6 +126,7 @@ impl TdsClient {
             timeout_sec,
             cancel_handle,
             database_collation,
+            txn_guard,
         )
         .await
     }
@@ -124,8 +141,29 @@ impl TdsClient {
     where
         I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
     {
-        self.begin_command();
-        self.execute_sp_execute_batch(statement_id, rows, ExecuteOptions::default(), false)
+        let mut call = self.primary_call()?;
+        let result = call
+            .execute_sp_execute_batch_for_test_impl(statement_id, rows)
+            .await;
+        call.complete(result)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn execute_sp_execute_batch_for_test_impl<I>(
+        &mut self,
+        statement_id: StatementId,
+        rows: I,
+    ) -> TdsResult<PreparedBatchResult>
+    where
+        I: IntoIterator<Item = TdsResult<(usize, Vec<RpcParameter>)>>,
+    {
+        let (options, command_started) = self
+            .admit_mars_rpc_for_test(ExecuteOptions::default())
+            .await?;
+        if !command_started {
+            self.begin_command();
+        }
+        self.execute_sp_execute_batch(statement_id, rows, options, false)
             .await
     }
 
@@ -179,12 +217,12 @@ impl TdsClient {
         .with_value_binding(ValueBinding::ByOrdinal)
     }
 
-    /// Splits the values at the first data-at-execution one and validates the
-    /// rest up front: they are written on later calls, after earlier packets
-    /// may have left. `serialize_prefix` validates the prefix.
+    /// Splits the values at the first data-at-execution one and runs
+    /// collation-independent structural checks on the trailing values up front.
+    /// Collation-dependent narrow-string length checks run after
+    /// `prepare_rpc_command` refreshes or resynchronizes the active collation.
     pub(super) fn split_and_validate_streamed_params(
         named_params: Vec<RpcParameter>,
-        db_collation: &SqlCollation,
     ) -> TdsResult<StreamedParams> {
         let mut named_params = named_params.into_iter();
         let mut leading = Vec::new();
@@ -210,7 +248,7 @@ impl TdsClient {
                     .to_string(),
                 ));
             }
-            param.validate_named_before_send(db_collation)?;
+            param.validate_named_structure_before_send()?;
             if streamed {
                 param.validate_streamed_configuration()?;
             }
@@ -230,6 +268,7 @@ impl TdsClient {
 
     /// Sends the RPC prefix plus the first streamed parameter's header, then
     /// parks the half-written message so the caller can supply chunks.
+    /// `txn_guard` is the transaction stamp `rpc` was built under.
     pub(super) async fn start_streamed_rpc(
         &mut self,
         rpc: SqlRpc<'_>,
@@ -237,6 +276,7 @@ impl TdsClient {
         timeout_sec: Option<u32>,
         cancel_handle: Option<&CancelHandle>,
         database_collation: SqlCollation,
+        txn_guard: Option<OwnedRwLockReadGuard<()>>,
     ) -> TdsResult<StreamedParamStatus> {
         self.output_names_by_ordinal = rpc.output_names_by_ordinal(&pending);
         let first = pending
@@ -295,6 +335,7 @@ impl TdsClient {
             timeout_sec,
             prepared: None,
             table: streamed_tvp::StreamedTableCursor::open(first),
+            txn_guard,
             awaiting_deferred: false,
         }));
 
@@ -330,6 +371,12 @@ impl TdsClient {
     /// [`write_streamed_null`](Self::write_streamed_null), or if `chunk` is longer
     /// than [`u32::MAX`] bytes (the PLP chunk-length field is 32-bit).
     pub async fn write_streamed_chunk(&mut self, chunk: &[u8]) -> TdsResult<()> {
+        let mut call = self.primary_read()?;
+        let result = call.write_streamed_chunk_impl(chunk).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn write_streamed_chunk_impl(&mut self, chunk: &[u8]) -> TdsResult<()> {
         if matches!(self.streamed_write_state, StreamedWriteState::Idle) {
             return Err(UsageError(
                 "write_streamed_chunk called with no active streamed parameter.".to_string(),
@@ -376,6 +423,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
@@ -398,6 +446,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -422,6 +471,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Ok(());
@@ -453,6 +503,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 return Ok(());
@@ -514,6 +565,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 Ok(())
@@ -541,6 +593,7 @@ impl TdsClient {
     pub(super) async fn abort_streamed_write(&mut self) {
         self.streamed_write_state = StreamedWriteState::Idle;
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         // A streamed `sp_prepexec` armed a capture for the `@handle` RETURNVALUE
         // that will now never arrive; leaving it armed would divert an unrelated
         // RPC's first return value into the handle map.
@@ -573,11 +626,20 @@ impl TdsClient {
     /// - nothing sent yet: the parked message is dropped locally and no bytes
     ///   go to the server at all;
     /// - partially sent: the message is closed with an EOM | IGNORE packet so
-    ///   the server discards it, and the DONE it answers with is consumed.
+    ///   the server discards it, and the DONE it answers with is consumed
+    ///   (`MS-TDS 2.2.1.7`).
     ///
     /// Only if that handshake fails does the transport close, since the request
     /// is then neither complete nor retractable.
     pub async fn cancel_streamed_write(&mut self) {
+        let Ok(mut call) = self.primary_call() else {
+            return;
+        };
+        call.cancel_streamed_write_impl().await;
+        call.complete(())
+    }
+
+    pub(super) async fn cancel_streamed_write_impl(&mut self) {
         let StreamedWriteState::Active(context) =
             std::mem::replace(&mut self.streamed_write_state, StreamedWriteState::Idle)
         else {
@@ -594,12 +656,16 @@ impl TdsClient {
             // does, keeping the pool's one-shot reset honest.
             context.message.abandon(self.transport.as_writer());
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
+            self.release_mars_primary_session_if_clean();
             return;
         }
 
         match self.withdraw_sent_message(context.message).await {
             Withdrawal::Done | Withdrawal::ConnectionAlreadyDead => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
+                self.release_mars_primary_session_if_clean();
             }
             Withdrawal::Failed(error) => {
                 warn!(%error, "Failed to withdraw a cancelled streamed write");
@@ -636,6 +702,7 @@ impl TdsClient {
             // Not a plain drop: re-arm the RESETCONNECTION bit this message took.
             message.abandon(self.transport.as_writer());
             self.execution_context.set_has_open_batch(false);
+            self.abort_mars_batch_env_if_dirty();
             return;
         }
 
@@ -659,7 +726,7 @@ impl TdsClient {
             // `send_attention_and_wait` logs its own timeouts, but the write
             // failure path returns without logging - and that is the one that
             // costs a connection.
-            if let Err(error) = self.send_attention_with_timeout(timeout).await {
+            if let Err(error) = self.send_attention_with_timeout_impl(timeout).await {
                 warn!(%error, "Failed to cancel a fully sent request");
             }
             return;
@@ -668,6 +735,7 @@ impl TdsClient {
         match self.withdraw_sent_message(message).await {
             Withdrawal::Done | Withdrawal::ConnectionAlreadyDead => {
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
             }
             Withdrawal::Failed(error) => {
                 warn!(%error, "Failed to withdraw a partially sent request");
@@ -731,7 +799,7 @@ impl TdsClient {
             }
         }
 
-        self.rearm_withdrawn_reset(carried_reset);
+        let hand_back_reset = self.rearm_withdrawn_reset(carried_reset);
 
         // The server acknowledges an ignored message with a DONE. Leaving it
         // unread would desynchronize the next command.
@@ -758,7 +826,12 @@ impl TdsClient {
         self.cancel_handle = saved_cancel;
         self.remaining_request_timeout = saved_timeout;
         match drained {
-            Ok(_) => Withdrawal::Done,
+            Ok(_) => {
+                if hand_back_reset {
+                    self.hand_back_withdrawn_mars_reset();
+                }
+                Withdrawal::Done
+            }
             Err(error) => Withdrawal::Failed(error),
         }
     }
@@ -774,12 +847,35 @@ impl TdsClient {
     /// as the bit goes out (`SendPacket`, `tds/TdsSend.cpp`) and re-arms only on
     /// pooled reuse (`odbc/sqlcmisc.cpp`). It has the same hole and never
     /// notices, having no reset-acknowledgement check to break.
-    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) {
+    ///
+    /// A MARS reset is re-armed on the connection, where any session's next
+    /// request can take it, so only once the server has answered the withdrawal:
+    /// returns `true` when [`Self::hand_back_withdrawn_mars_reset`] must follow
+    /// that answer.
+    pub(super) fn rearm_withdrawn_reset(&mut self, carried_reset: ResetConnectionMode) -> bool {
         if carried_reset == ResetConnectionMode::None {
-            return;
+            return false;
+        }
+        if self.mars_state.is_some() {
+            self.transport.as_writer().take_reset_dispatched();
+            self.reset_state = ResetAckState::Idle;
+            return true;
         }
         // Also clears the dispatch record packet 1 left behind.
         self.transport.as_writer().set_reset_mode(carried_reset);
+        false
+    }
+
+    /// Re-arms a MARS reset whose carrying message the server answered as
+    /// withdrawn, through its carrier guard. Arming this session instead would
+    /// hand the bit to whichever request checks the session out next.
+    fn hand_back_withdrawn_mars_reset(&mut self) {
+        if let Some(state) = self.mars_state.as_mut() {
+            match state.primary_reset_guard.take() {
+                Some(guard) => guard.release_withdrawn(),
+                None => state.reset_withdrawn = true,
+            }
+        }
     }
 
     /// Completes a send, retracting the half-sent message when serialization
@@ -836,6 +932,7 @@ impl TdsClient {
 
     pub(super) fn mark_failed_request_dead(&mut self) {
         self.execution_context.set_has_open_batch(false);
+        self.abort_mars_batch_env_if_dirty();
         self.abort_pending_prepare_capture();
         self.transport.mark_known_dead();
     }
@@ -859,6 +956,7 @@ impl TdsClient {
     /// value chunks have already been written for this parameter (a value that
     /// has begun streaming cannot become NULL).
     pub fn write_streamed_null(&mut self) -> TdsResult<()> {
+        self.report_interrupted_call()?;
         if self.streamed_table_without_open_cell() {
             return Err(UsageError(
                 "write_streamed_null requires an open table-valued parameter cell; call \
@@ -886,6 +984,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
 
@@ -902,6 +1001,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -924,6 +1024,7 @@ impl TdsClient {
                     timeout_sec,
                     prepared,
                     table,
+                    txn_guard,
                     awaiting_deferred,
                 }));
             return Err(UsageError(
@@ -942,6 +1043,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         }));
         Ok(())
@@ -972,7 +1074,9 @@ impl TdsClient {
     /// Returns a usage error if no streamed parameter is currently open or a
     /// streamed table is mid-row, or an I/O error if sending fails.
     pub async fn end_streamed_param(&mut self) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(None, None).await
+        let mut call = self.primary_read()?;
+        let result = call.end_streamed_param_inner(None, None).await;
+        call.complete(result)
     }
 
     /// Supplies a collected value at a deferred point in an open streamed RPC.
@@ -983,7 +1087,9 @@ impl TdsClient {
         &mut self,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(None, Some(value)).await
+        let mut call = self.primary_read()?;
+        let result = call.end_streamed_param_inner(None, Some(value)).await;
+        call.complete(result)
     }
 
     /// Closes a parameter opened by [`begin_execute_prepared`](Self::begin_execute_prepared).
@@ -997,8 +1103,11 @@ impl TdsClient {
         statement: &mut PreparedStatement,
         orphaned: &mut Option<StatementId>,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(Some((statement, orphaned)), None)
-            .await
+        let mut call = self.primary_read()?;
+        let result = call
+            .end_streamed_param_inner(Some((statement, orphaned)), None)
+            .await;
+        call.complete(result)
     }
 
     /// Closes a deferred value in a prepared streamed RPC and resumes the send.
@@ -1009,8 +1118,11 @@ impl TdsClient {
         orphaned: &mut Option<StatementId>,
         value: RpcParameter,
     ) -> TdsResult<StreamedParamStatus> {
-        self.end_streamed_param_inner(Some((statement, orphaned)), Some(value))
-            .await
+        let mut call = self.primary_read()?;
+        let result = call
+            .end_streamed_param_inner(Some((statement, orphaned)), Some(value))
+            .await;
+        call.complete(result)
     }
 
     pub(super) async fn end_streamed_param_inner(
@@ -1065,6 +1177,7 @@ impl TdsClient {
             timeout_sec,
             prepared,
             table,
+            txn_guard,
             awaiting_deferred,
         } = *ctx;
         self.remaining_request_timeout = timeout_sec.map(|s| Duration::from_secs(u64::from(s)));
@@ -1178,8 +1291,8 @@ impl TdsClient {
                 (prepared.as_ref(), prepared_target)
         {
             if let Some(id) = prepared.orphaned {
-                self.prepared_handles.remove(&id);
-                self.prepared_param_encryption.remove(&id);
+                self.prepared_handle_remove(id);
+                self.prepared_param_encryption_remove(id);
                 *orphaned = None;
             }
             if let Some(id) = prepared.issued_id {
@@ -1206,6 +1319,7 @@ impl TdsClient {
                         timeout_sec,
                         prepared,
                         table,
+                        txn_guard,
                         awaiting_deferred,
                     }));
                 Ok(StreamedParamStatus::NeedData {
@@ -1222,6 +1336,7 @@ impl TdsClient {
                 // chunks report through `note_code_page_conversion_loss`.
                 self.code_page_conversion_loss |= message.code_page_conversion_loss();
                 drop(message);
+                drop(txn_guard);
                 match self.position_on_first_result().await {
                     Ok(result) => Ok(StreamedParamStatus::Complete(result)),
                     // The server's error tokens were read like any response,

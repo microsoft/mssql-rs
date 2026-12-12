@@ -83,6 +83,37 @@ impl TdsClient {
     where
         R: BulkLoadRow,
     {
+        let mut call = self.primary_call()?;
+        let result = call
+            .try_execute_bulk_load_streaming_zerocopy_impl(
+                table_name,
+                column_metadata,
+                options,
+                timeout_sec,
+                operation_deadline,
+                cancel_handle,
+                rows,
+                resolved_mappings,
+            )
+            .await;
+        call.complete(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_execute_bulk_load_streaming_zerocopy_impl<R>(
+        &mut self,
+        table_name: String,
+        column_metadata: Vec<BulkCopyColumnMetadata>,
+        options: BulkCopyOptions,
+        timeout_sec: Option<u32>,
+        operation_deadline: Option<Instant>,
+        cancel_handle: Option<&CancelHandle>,
+        rows: impl Iterator<Item = TdsResult<R>>,
+        resolved_mappings: &[ResolvedColumnMapping],
+    ) -> TdsResult<u64>
+    where
+        R: BulkLoadRow,
+    {
         if self.command_is_busy() {
             return Err(UsageError(ALREADY_EXECUTING_ERROR.to_string()));
         }
@@ -93,7 +124,7 @@ impl TdsClient {
             .await?;
         let budget = Self::deduct_timeout(timeout_sec, reconnect_elapsed);
         let resolved = budget.into_timeout()?;
-        let timeout_sec = resolved.seconds();
+        let mut timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
 
         // Keep the shorter recovery-adjusted budget, if any.
@@ -130,8 +161,6 @@ impl TdsClient {
                 .collect()
         };
 
-        // STEP 2: Send INSERT BULK command and consume response
-        // Use the filtered metadata so the command only references mapped columns
         if self.negotiated_settings.vector_version() < 2
             && mapped_column_metadata.iter().any(|column| {
                 column.sql_type == crate::datatypes::bulk_copy_metadata::SqlDbType::Vector
@@ -143,18 +172,6 @@ impl TdsClient {
                 self.negotiated_settings.vector_version()
             )));
         }
-        let insert_bulk_command =
-            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
-        self.send_batch_and_consume_response(
-            insert_bulk_command,
-            timeout_sec,
-            operation_deadline,
-            cancel_handle,
-        )
-        .await?;
-
-        // STEP 3: Create streaming writer and begin
-        let default_collation = self.get_collation();
 
         // Always Encrypted: when column encryption is negotiated and enabled,
         // resolve the plaintext CEK for each encrypted destination column so the
@@ -163,6 +180,9 @@ impl TdsClient {
         // With `allow_encrypted_value_modifications`, the caller supplies
         // ciphertext directly, so we skip CEK resolution entirely and let the
         // writer pass those values through verbatim.
+        //
+        // Resolved before the INSERT BULK preamble: once it is answered the server
+        // waits for bulk data, which a key store failure would never send.
         let has_encrypted_columns = mapped_column_metadata.iter().any(|c| c.is_encrypted);
         let encrypt_bulk_copy = self.should_encrypt_bulk_copy() && has_encrypted_columns;
         let passthrough_ciphertext =
@@ -173,16 +193,11 @@ impl TdsClient {
                 use crate::security::keystore::decrypt_cek;
 
                 let (providers, cek_cache, trusted_key_paths) = {
-                    let client_context =
-                        self.recovery_context
-                            .client_context
-                            .as_ref()
-                            .ok_or_else(|| {
-                                crate::error::Error::ColumnEncryptionError(
-                                    "Cannot encrypt bulk copy values without a client context"
-                                        .to_string(),
-                                )
-                            })?;
+                    let client_context = self.login_context().ok_or_else(|| {
+                        crate::error::Error::ColumnEncryptionError(
+                            "Cannot encrypt bulk copy values without a client context".to_string(),
+                        )
+                    })?;
                     (
                         client_context.column_encryption_key_store_providers.clone(),
                         client_context.cek_cache.clone(),
@@ -212,6 +227,26 @@ impl TdsClient {
             } else {
                 Vec::new()
             };
+
+        // STEP 2: Send INSERT BULK command and consume response
+        // Use the filtered metadata so the command only references mapped columns
+        let insert_bulk_command =
+            build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;
+        // Held until the data message is sent: the rows load in the transaction
+        // the preamble ran in.
+        let mars_txn_guard = self
+            .stamp_mars_transaction_within(&mut timeout_sec, operation_deadline, cancel_handle)
+            .await?;
+        self.send_batch_and_consume_response(
+            insert_bulk_command,
+            timeout_sec,
+            operation_deadline,
+            cancel_handle,
+        )
+        .await?;
+
+        // STEP 3: Create streaming writer and begin
+        let default_collation = self.get_collation();
 
         let mut packet_writer = PacketWriter::new(
             PacketType::BulkLoad,
@@ -267,14 +302,21 @@ impl TdsClient {
                     // Neither ATTENTION nor TLS shutdown is safe after a
                     // partially written packet.
                     self.retire_without_writing();
+                } else if message.send_attempted() && !message.message_complete() {
+                    // MS-TDS 2.2.1.7: a request not completely sent is ended with
+                    // EOM | IGNORE; ATTENTION may only follow a complete one.
+                    self.retract_partial_request(message).await;
                 } else {
                     drop(message);
                     let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
-                    let _ = self.send_attention_with_timeout(attention_timeout).await;
+                    let _ = self
+                        .send_attention_with_timeout_impl(attention_timeout)
+                        .await;
                 }
                 return Err(original_error);
             }
         };
+        drop(mars_txn_guard);
 
         // STEP 5: Drain the server response for error handling and INFO capture.
         if let Some(deadline) = operation_deadline {
@@ -283,7 +325,14 @@ impl TdsClient {
         }
         // Its returned count is informational only; callers receive the client-side
         // `rows_written` (see the `# Returns` doc and `consume_done_token`).
-        self.consume_done_token().await?;
+        if let Err(error) = self.consume_done_token().await {
+            if !matches!(error, crate::error::Error::SqlServerError { .. }) {
+                self.retire_after_failed_drain(&error);
+            }
+            return Err(error);
+        }
+        // MS-TDS 2.2.7.6: that DONE, without DONE_MORE, is the request's final one.
+        self.release_mars_primary_session_if_clean();
 
         Ok(rows_written)
     }
@@ -298,18 +347,26 @@ impl TdsClient {
     /// This helper method implements the standard TDS response consumption pattern,
     /// handling INFO, ERROR, and DONE tokens appropriately.
     pub(super) async fn consume_done_token(&mut self) -> TdsResult<u64> {
+        self.interrupted_read_settled = false;
         let parser_context = ParserContext::None(());
         let mut rows_affected = 0_u64;
         let mut collected_errors: Vec<SqlErrorInfo> = Vec::new();
 
         loop {
-            let token = self.next_response_token(&parser_context).await?;
+            let token = match self.next_response_token(&parser_context).await {
+                Ok(token) => token,
+                Err(error) => {
+                    self.abort_mars_batch_env_if_dirty();
+                    return Err(error);
+                }
+            };
 
             match token {
                 Tokens::Done(done) | Tokens::DoneProc(done) | Tokens::DoneInProc(done) => {
                     info!("Done token: {:?}", done);
 
                     if done.has_error() && collected_errors.is_empty() {
+                        self.abort_mars_batch_env_if_dirty();
                         return Err(crate::error::Error::ProtocolError(
                             "Server reported error in DONE token without preceding ERROR token"
                                 .to_string(),
@@ -339,20 +396,22 @@ impl TdsClient {
                 }
                 Tokens::EnvChange(env_change) => {
                     info!(?env_change);
-                    if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                        self.on_reset_connection_ack();
+                    if let Err(error) = self.apply_env_change_token(&env_change) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
                     }
-                    self.execution_context
-                        .capture_change_property(&env_change, &mut self.negotiated_settings)?;
                     continue;
                 }
                 Tokens::SessionState(session_state) => {
-                    self.recovery_context
-                        .process_session_state(&session_state)?;
+                    if let Err(error) = self.apply_session_state_token(&session_state) {
+                        self.abort_mars_batch_env_if_dirty();
+                        return Err(error);
+                    }
                     continue;
                 }
                 _ => {
                     info!("Unexpected token during bulk load: {:?}", token);
+                    self.abort_mars_batch_env_if_dirty();
                     return Err(UsageError(format!(
                         "Unexpected token while executing bulk load: {token:?}"
                     )));
@@ -361,9 +420,11 @@ impl TdsClient {
         }
 
         if !collected_errors.is_empty() {
+            self.abort_mars_batch_env_if_dirty();
             return Err(crate::error::Error::from_sql_errors(collected_errors));
         }
 
+        self.commit_mars_batch_env_if_dirty();
         Ok(rows_affected)
     }
 
@@ -372,6 +433,8 @@ impl TdsClient {
     ///
     /// Returns the DONE token row count. Its only caller (the INSERT BULK preamble)
     /// discards it; see `consume_done_token` for why the count is informational.
+    /// The caller holds the transaction stamp, which bulk load keeps through its
+    /// data message.
     pub(super) async fn send_batch_and_consume_response(
         &mut self,
         sql_command: String,
@@ -380,18 +443,70 @@ impl TdsClient {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<u64> {
         let batch = SqlBatch::new(sql_command, &self.execution_context);
+        // Arm the bulk-load obligation before dispatch so committing the
+        // INSERT BULK EOM packet atomically marks `awaiting_bulk_load = true`
+        // (MS-TDS 2.2.6.1), before any response token is parsed.
+        if let Some(net) = self.transport.as_network_mut() {
+            net.set_pending_bulk_load_preamble(true);
+        }
         let mut packet_writer =
             batch.create_packet_writer(self.transport.as_writer(), timeout_sec, cancel_handle);
         packet_writer.set_operation_deadline(operation_deadline);
         let serialize_result = batch.serialize(&mut packet_writer).await;
         let message = packet_writer.suspend();
-        self.finish_send(serialize_result, message).await?;
+        if let Some(net) = self.transport.as_network_mut() {
+            net.set_pending_bulk_load_preamble(false);
+        }
+        let send_attempted = message.send_attempted();
+        if let Err(error) = self.finish_send(serialize_result, message).await {
+            if send_attempted
+                && self
+                    .transport
+                    .as_network()
+                    .is_some_and(|net| net.awaiting_bulk_load())
+            {
+                self.retire_after_ambiguous_bulk_preamble(&error);
+            }
+            return Err(error);
+        }
 
         // Consume the response
         if let Some(deadline) = operation_deadline {
             self.remaining_request_timeout =
                 Some(deadline.saturating_duration_since(tokio::time::Instant::now().into_std()));
         }
-        self.consume_done_token().await
+        match self.consume_done_token().await {
+            Ok(rows_affected) => Ok(rows_affected),
+            Err(error @ crate::error::Error::SqlServerError { .. }) => {
+                // Confirmed server rejection through final DONE: SQL Server is
+                // not waiting for bulk data. Fatal SQL errors already retired
+                // the connection in `record_error_token`.
+                if let Some(net) = self.transport.as_network_mut() {
+                    net.clear_awaiting_bulk_load();
+                }
+                Err(error)
+            }
+            Err(error) => {
+                if !self.take_settled_drain_interruption(&error) {
+                    // Ambiguous preamble failure (e.g. unexpected token + DONE
+                    // in a fully buffered EOM packet, unpaired DONE_ERROR, or
+                    // unsettled timeout): SQL Server may still be waiting for
+                    // BulkLoad data, so fail closed on primary, child, and
+                    // non-MARS connections alike.
+                    self.retire_after_ambiguous_bulk_preamble(&error);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn retire_after_ambiguous_bulk_preamble(&mut self, error: &crate::error::Error) {
+        self.transport.mark_known_dead();
+        if let Some(mars) = &self.mars {
+            mars.mark_unrecoverable();
+        }
+        if !Self::drain_failure_lost_the_transport(error) {
+            self.recovery_context.session_recovery_negotiated = false;
+        }
     }
 }

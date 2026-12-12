@@ -69,7 +69,7 @@ that API remains separate work governed by the
 | **Tokio runtime**         | The async executor: a worker thread pool plus a reactor.                                                                       |
 | **Reactor**               | The layer (epoll on Linux, IOCP on Windows) that watches sockets and wakes tasks when I/O is ready.                            |
 | **`.await`**              | The point where a task can yield its thread while waiting.                                                                     |
-| **MARS**                  | Multiple Active Result Sets — multiple in-flight requests on one connection. Parsed at login but **not yet implemented** here. |
+| **MARS**                  | Multiple Active Result Sets — multiple in-flight requests on one connection. Opt-in (`mars_enabled`, default off); see [mars-design.md](mars-design.md). |
 | **GIL**                   | Python's Global Interpreter Lock — only one thread runs Python bytecode at a time. Released during Rust I/O.                   |
 | **`pyo3-async-runtimes`** | Crate that bridges a Tokio future to a Python `asyncio` awaitable (`future_into_py`).                                          |
 | **`block_on`**            | Blocking call that parks the current thread until a future completes — the opposite of true async.                             |
@@ -126,7 +126,7 @@ Native async support itself is not that deferred slice.
 - **Not** rewriting or removing the existing **DDBC/ODBC sync** call path — it remains the default for sync consumers.
 - **Not** changing **connection-pooling semantics** or transaction behavior.
 - **Not** making the **ODBC path** itself async — async is delivered on the Rust (`mssql-py-core`) path.
-- **Not** implementing **MARS** (multiple active result sets on one connection) — parallelism stays per-connection.
+- **Not** designing **MARS** (multiple active result sets on one connection) here — without it, parallelism stays per-connection. MARS is opt-in and specified in [mars-design.md](mars-design.md).
 - **Not** redesigning the TDS protocol layer or the result-materialization format.
 
 ### Success criteria
@@ -945,8 +945,8 @@ flowchart TB
     MB -. socket B .-> NET
 ```
 
-- Operation claims reject a second cursor's execution **before client-mutex access** while another cursor owns an active operation or batch. The Python async API raises `RuntimeError` rather than queueing it. Callers must finish active work and exhaust its batch or close its cursor before another cursor executes.
-- The client mutex protects admitted I/O within one connection; it is not an automatic cursor queue. MARS (Multiple Active Result Sets) is parsed at login but **not yet implemented**.
+- Without MARS, operation claims reject a second cursor's execution **before client-mutex access** while another cursor owns an active operation or batch. The Python async API raises `RuntimeError` rather than queueing it. Callers must finish active work and exhaust its batch or close its cursor before another cursor executes. With MARS enabled, distinct cursors claim concurrently and only operations on the same cursor serialize.
+- The client mutex protects admitted I/O within one connection; it is not an automatic cursor queue. MARS (Multiple Active Result Sets) is opt-in and covered by [mars-design.md](mars-design.md).
 - **Across connections there is NO shared lock.** A and B never wait on each other.
 - **Parallelism scales with the number of connections, NOT the number of cursors.**
 

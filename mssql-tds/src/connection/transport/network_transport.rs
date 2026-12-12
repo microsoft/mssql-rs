@@ -1586,8 +1586,13 @@ struct SmpRequestFacts {
     /// The last message was withdrawn with `EOM | IGNORE` and its answer (see
     /// [`answers_withdrawal`]) has not been read.
     withdrawal_owed: bool,
-    /// An INSERT BULK preamble's response ended and no BulkLoad packet followed:
-    /// the server waits for bulk data (MS-TDS 2.2.6.1).
+    /// The next non-ignored EOM packet committed to `SmpDriver` is an
+    /// `INSERT BULK` preamble, so committing it promotes `awaiting_bulk_load`
+    /// atomically (before any response token is read).
+    pending_bulk_load_preamble: bool,
+    /// An `INSERT BULK` preamble's EOM packet committed to the wire and neither
+    /// a `BulkLoad` packet nor a confirmed rejection / `ATTENTION` has ended
+    /// the obligation: the server may be waiting for bulk data (MS-TDS 2.2.6.1).
     awaiting_bulk_load: bool,
     /// Packet type of the message `smp_mid_message` says is partly sent.
     partial_type: u8,
@@ -1640,7 +1645,6 @@ pub(crate) enum SmpSettlement {
 impl SmpSettlement {
     /// Response data, which may change the environment or session state, is
     /// skipped unread.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn skips_response(self) -> bool {
         matches!(self, Self::Discard | Self::Close | Self::Attention)
     }
@@ -1781,6 +1785,11 @@ impl NetworkReader for NetworkTransport {
 #[async_trait]
 impl NetworkWriter for NetworkTransport {
     async fn send(&mut self, data: &[u8]) -> TdsResult<()> {
+        if self.known_dead {
+            return Err(crate::error::Error::ConnectionClosed(
+                "Cannot send: connection or session is closed or broken".to_string(),
+            ));
+        }
         if matches!(self.stream, Some(TransportIo::Smp(_))) {
             // A FIN the server sent while another session's response streamed may
             // still be unread. A request then reaches a session the server closed,
@@ -1846,6 +1855,12 @@ impl NetworkWriter for NetworkTransport {
                             *response_owed = true;
                             request.withdrawal_owed = is_ignored;
                             request.sent_packets = 0;
+                            if request.pending_bulk_load_preamble {
+                                request.pending_bulk_load_preamble = false;
+                                if !is_ignored {
+                                    request.awaiting_bulk_load = true;
+                                }
+                            }
                         } else {
                             request.partial_type = packet_type;
                             request.partial_next_id = packet_id.wrapping_add(1);
@@ -1960,7 +1975,6 @@ impl NetworkTransport {
 
     /// Captures the negotiated transport metadata needed to create sibling
     /// [`NetworkTransport`] instances over `[MC-SMP]` sessions.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_transport_template(&self) -> SmpTransportTemplate {
         SmpTransportTemplate {
             encryption: self.encryption,
@@ -1977,7 +1991,6 @@ impl NetworkTransport {
     ///
     /// The multiplexer reads frames from the stream's next byte, so bytes the
     /// transport already read past the login response would be lost to it.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn take_raw_stream(&mut self) -> TdsResult<Box<dyn Stream>> {
         if self.tds_read_buffer.pending_bytes > 0
             || self.tds_read_buffer.get_remaining_byte_count() > 0
@@ -1999,7 +2012,6 @@ impl NetworkTransport {
 
     /// Wraps a logical [`SmpSession`] into a [`NetworkTransport`] sharing the
     /// connection's negotiated settings.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn from_smp_session(session: SmpSession, template: &SmpTransportTemplate) -> Self {
         debug!(
             sid = session.sid(),
@@ -2041,7 +2053,6 @@ impl NetworkTransport {
     /// Nothing is read through a parked transport, so its read buffer starts
     /// empty; `reset_reader` sizes it on first use. A parked placeholder is built
     /// on every MARS session release.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn from_smp_template_parked(template: &SmpTransportTemplate) -> Self {
         Self {
             encryption: template.encryption,
@@ -2068,7 +2079,6 @@ impl NetworkTransport {
 
     /// Installs a hook called immediately when an SMP packet carrying
     /// `RESETCONNECTION`/`RESETCONNECTIONSKIPTRAN` is committed to `SmpDriver`.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn set_on_reset_enqueued(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_mut() {
             smp.on_reset_enqueued = hook;
@@ -2078,7 +2088,6 @@ impl NetworkTransport {
     /// Drops a reset armed on this transport and the record of one dispatched.
     /// A MARS reset is armed per request by its carrier guard, so a cached
     /// session must not keep one for whichever request checks it out next.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn clear_reset_arm(&mut self) {
         self.pending_reset = ResetConnectionMode::None;
         self.reset_dispatched = false;
@@ -2089,9 +2098,29 @@ impl NetworkTransport {
         self.smp_response_owed
     }
 
+    /// Arms (or disarms) promotion of `awaiting_bulk_load` when the next
+    /// non-ignored EOM packet commits to `SmpDriver`.
+    pub(crate) fn set_pending_bulk_load_preamble(&mut self, pending: bool) {
+        self.smp_request.pending_bulk_load_preamble = pending;
+    }
+
+    /// Clears `awaiting_bulk_load` once the server has confirmed rejection of
+    /// the `INSERT BULK` preamble (a complete `SqlServerError` through final
+    /// `DONE`).
+    pub(crate) fn clear_awaiting_bulk_load(&mut self) {
+        self.smp_request.awaiting_bulk_load = false;
+    }
+
+    /// True when an `INSERT BULK` preamble committed to the wire and the
+    /// bulk-load obligation has not yet been cleared by a `BulkLoad` packet,
+    /// confirmed rejection, or `ATTENTION` acknowledgement.
+    pub(crate) fn awaiting_bulk_load(&self) -> bool {
+        self.smp_request.awaiting_bulk_load
+    }
+
     /// The server waits for the bulk data an INSERT BULK preamble announced; any
     /// other request on the session would fail, so it is cancelled first.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
+    #[cfg(test)]
     pub(crate) fn note_awaiting_bulk_load(&mut self) {
         self.smp_request.awaiting_bulk_load = true;
     }
@@ -2241,14 +2270,12 @@ impl NetworkTransport {
     /// unread/pending bytes, response still owed, unsettled attention state, or
     /// partly sent message, so it can safely be returned to the MARS session
     /// cache.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn is_smp_clean(&self) -> bool {
         self.smp_settlement() == SmpSettlement::Clean
     }
 
     /// True when this transport's `[MC-SMP]` session holds a grown receive window,
     /// which the MARS session cache never keeps.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_holds_grown_window(&self) -> bool {
         matches!(
             self.stream.as_ref(),
@@ -2258,7 +2285,6 @@ impl NetworkTransport {
 
     /// Frees this transport's `[MC-SMP]` receive arena before the session idles
     /// in the MARS session cache.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn release_smp_recv_arena(&self) {
         if let Some(TransportIo::Smp(smp)) = self.stream.as_ref() {
             smp.session.release_recv_arena();
@@ -2266,7 +2292,11 @@ impl NetworkTransport {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
+    pub(crate) fn tds_read_buffer_remaining_for_test(&self) -> usize {
+        self.tds_read_buffer.get_remaining_byte_count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn smp_recv_arena_capacity(&self) -> Option<usize> {
         self.smp_session().map(SmpSession::recv_arena_capacity)
     }
@@ -2275,7 +2305,6 @@ impl NetworkTransport {
     /// streams on the connection nobody may be reading its stream, so this first
     /// dispatches what arrived.
     #[cfg(any(test, feature = "test-util"))]
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn smp_closed_by_server(&self) -> bool {
         self.smp_session().is_some_and(|session| {
             session.dispatch_received();
@@ -2415,22 +2444,39 @@ impl NetworkTransport {
 
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
         self.retire_if_request_may_be_active("was closed without being settled");
-        match self.stream.as_mut() {
-            Some(TransportIo::Direct(stream)) => {
-                stream.shutdown().await?;
-            }
-            // Dropping the session below queues its FIN (MC-SMP 3.1.4.4) behind its
-            // committed DATA, unless the connection was just retired, without
-            // waiting for the wire: a peer that stopped reading another session's
-            // frame must not hold the close open.
-            Some(TransportIo::Smp(_)) | None => {}
-        }
-        // Drop the stream and record the closed state. `connection_known_dead()`
-        // surfaces this to connection pools so they don't reuse a closed
-        // connection; the live `is_connection_dead()` poll also reports dead
-        // once the stream is gone.
-        self.stream = None;
+        // Take ownership before any `.await` so cancelling or failing `shutdown`
+        // still detaches, aborts, and drops the physical stream even if the
+        // caller retains this transport.
+        let stream = self.stream.take();
+        self.extractable_stream_handle = None;
         self.set_known_dead();
+        // Dropping an `Smp` stream here queues its FIN (MC-SMP 3.1.4.4) behind
+        // its committed DATA, unless the connection was just retired, without
+        // waiting for the wire: a peer that stopped reading another session's
+        // frame must not hold the close open.
+        if let Some(TransportIo::Direct(mut stream)) = stream {
+            struct AbortDirectOnDrop<'a> {
+                stream: &'a mut SharedStream,
+                completed: bool,
+            }
+            impl Drop for AbortDirectOnDrop<'_> {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        self.stream.abort();
+                    }
+                }
+            }
+            let mut guard = AbortDirectOnDrop {
+                stream: &mut stream,
+                completed: false,
+            };
+            let res = guard.stream.shutdown().await;
+            if res.is_ok() {
+                guard.completed = true;
+            }
+            drop(guard);
+            res?;
+        }
         Ok(())
     }
 
@@ -2447,7 +2493,6 @@ impl NetworkTransport {
     /// Settles this `[MC-SMP]` session by its [`SmpSettlement`] using transport
     /// facts alone, all within `deadline`, so it is clean afterwards. Fails, and
     /// marks the transport known-dead, when it cannot be settled.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) async fn settle_smp_session(&mut self, deadline: Instant) -> TdsResult<()> {
         // Kept for a client that is gone; settling discards them unread.
         self.attention_settlement = None;
@@ -2484,7 +2529,6 @@ impl NetworkTransport {
 
     /// Tokens an ATTENTION drain kept for its client that no client applied:
     /// settling the session discards them unread.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) fn has_unapplied_attention_settlement(&self) -> bool {
         self.attention_settlement.is_some()
     }
@@ -2511,7 +2555,6 @@ impl NetworkTransport {
     /// Reads the packets still framing a response whose final DONE was read
     /// (`SmpSettlement::Tail`); a no-op for any other session state. Until they
     /// arrive the server counts the request as pending.
-    #[allow(dead_code)] // split-staging(#954): removed in PR3
     pub(crate) async fn read_response_tail(&mut self) -> TdsResult<()> {
         if self.smp_settlement() != SmpSettlement::Tail {
             return Ok(());
@@ -5730,6 +5773,148 @@ pub(crate) mod tests {
         assert!(transport.connection_known_dead());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn close_transport_aborts_and_drops_direct_stream_on_cancel_or_error_but_not_clean_close()
+    {
+        use crate::connection::transport::tds_transport::TdsTransport;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        enum ShutdownMode {
+            Pending,
+            Error,
+            ReadyOk,
+        }
+
+        struct ShutdownTestStream {
+            mode: ShutdownMode,
+            aborted: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for ShutdownTestStream {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl AsyncRead for ShutdownTestStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for ShutdownTestStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.mode {
+                    ShutdownMode::Pending => Poll::Pending,
+                    ShutdownMode::Error => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "shutdown failed",
+                    ))),
+                    ShutdownMode::ReadyOk => Poll::Ready(Ok(())),
+                }
+            }
+        }
+
+        impl Stream for ShutdownTestStream {
+            fn abort(&mut self) {
+                self.aborted.store(true, Ordering::SeqCst);
+            }
+            fn tls_handshake_starting(&mut self) {}
+            fn tls_handshake_completed(&mut self) {}
+            fn delimits_writes(&self) -> bool {
+                false
+            }
+        }
+
+        fn make_transport(
+            mode: ShutdownMode,
+        ) -> (NetworkTransport, Arc<AtomicBool>, Arc<AtomicBool>) {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let context = ClientContext::default();
+            let transport = NetworkTransport::new(
+                Box::new(ShutdownTestStream {
+                    mode,
+                    aborted: Arc::clone(&aborted),
+                    dropped: Arc::clone(&dropped),
+                }),
+                SslHandler {
+                    server_host_name: context.transport_context.get_server_name().clone(),
+                    encryption_options: context.encryption_options.clone(),
+                },
+                context.packet_size as u32,
+                context.encryption_options.mode,
+                false,
+            );
+            (transport, aborted, dropped)
+        }
+
+        // 1. Cancelled via outer timeout while transport is retained: aborts and drops stream.
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::Pending);
+            let res =
+                tokio::time::timeout(Duration::from_millis(50), transport.close_transport()).await;
+            assert!(res.is_err());
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(
+                aborted.load(Ordering::SeqCst),
+                "cancelled direct close_transport must abort stream"
+            );
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "cancelled direct close_transport must drop stream while transport is retained"
+            );
+        }
+
+        // 2. Error from poll_shutdown: still aborts, drops stream, and marks dead.
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::Error);
+            let res = transport.close_transport().await;
+            assert!(res.is_err());
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(aborted.load(Ordering::SeqCst));
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+
+        // 3. Control: clean shutdown completes Ok(()) without invoking abort().
+        {
+            let (mut transport, aborted, dropped) = make_transport(ShutdownMode::ReadyOk);
+            transport.close_transport().await.unwrap();
+            assert!(transport.stream.is_none());
+            assert!(transport.connection_known_dead());
+            assert!(
+                !aborted.load(Ordering::SeqCst),
+                "clean direct close_transport must not call abort()"
+            );
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+    }
+
     impl AsyncRead for HookTrackingStream {
         fn poll_read(
             self: Pin<&mut Self>,
@@ -8301,6 +8486,88 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(transport.smp_settlement(), SmpSettlement::Withdrawal);
+    }
+
+    /// `pending_bulk_load_preamble` promotes `awaiting_bulk_load` atomically
+    /// when a non-ignored EOM packet commits (not on non-EOM or `EOM | IGNORE`),
+    /// so even when a complete EOM response containing unexpected tokens + DONE
+    /// is already buffered (`smp_response_owed() == false`), `smp_settlement()`
+    /// stays `Attention` rather than `Discard`/`Clean`/`Close` until confirmed
+    /// rejection clears it.
+    #[tokio::test]
+    async fn pending_bulk_load_preamble_arms_awaiting_bulk_load_at_eom_commit() {
+        use crate::connection::transport::smp::SmpHeader;
+        use crate::io::packet_reader::TdsPacketReader;
+
+        let (mut transport, mut server) = create_smp_network_transport(512).await;
+
+        // 1. Non-EOM followed by EOM | IGNORE consumes the pending arm without
+        // setting awaiting_bulk_load.
+        transport.set_pending_bulk_load_preamble(true);
+        transport
+            .send(&[0x01, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0xAA])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(!transport.awaiting_bulk_load());
+        transport
+            .send(&[0x01, 0x03, 0x00, 0x08, 0x00, 0x00, 0x02, 0x00])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(!transport.awaiting_bulk_load());
+        // Acknowledge the withdrawal DONE_ERROR so the session is clean again.
+        let withdraw_ack = tabular_packet(&done_token(0x0002), true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, withdraw_ack.len(), 1, 4).unwrap(),
+            &withdraw_ack,
+        )
+        .await;
+        let mut drain = [0u8; 13];
+        transport.read_bytes(&mut drain).await.unwrap();
+        assert!(transport.is_smp_clean());
+
+        // 2. Non-ignored EOM commits awaiting_bulk_load immediately; even after
+        // reading the first token of a fully buffered EOM reply (so
+        // smp_response_owed() is already false while DONE stays unread),
+        // smp_settlement() must be Attention, never Discard or Clean.
+        transport.set_pending_bulk_load_preamble(true);
+        transport
+            .send(&[0x01, 0x01, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0xAA])
+            .await
+            .unwrap();
+        let _ = read_peer_frame(&mut server).await.unwrap();
+        assert!(transport.awaiting_bulk_load());
+
+        let mut malformed_tokens = vec![0xA9, 0x00, 0x00]; // ORDER + DONE in one EOM packet
+        malformed_tokens.extend_from_slice(&done_token(0x0000));
+        let pkt = tabular_packet(&malformed_tokens, true);
+        write_smp_frame(
+            &mut server,
+            SmpHeader::data(0, pkt.len(), 2, 5).unwrap(),
+            &pkt,
+        )
+        .await;
+        let mut order = [0u8; 3];
+        transport.read_bytes(&mut order).await.unwrap();
+        assert!(
+            !transport.smp_response_owed(),
+            "entire single-packet EOM reply is already framed in the read buffer"
+        );
+        assert!(transport.awaiting_bulk_load());
+        assert_eq!(
+            transport.smp_settlement(),
+            SmpSettlement::Attention,
+            "buffered unread bytes after failed preamble must settle with Attention, not Discard"
+        );
+
+        // 3. Clearing awaiting_bulk_load after draining the rest of a confirmed
+        // rejection restores Clean settlement.
+        let mut rest = [0u8; 13];
+        transport.read_bytes(&mut rest).await.unwrap();
+        transport.clear_awaiting_bulk_load();
+        assert_eq!(transport.smp_settlement(), SmpSettlement::Clean);
     }
 
     /// A session whose request may still run is never closed with a FIN, which

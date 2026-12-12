@@ -347,6 +347,67 @@ async fn bulk_load_reports_client_rows_not_server_done_count() {
     );
 }
 
+/// MS-TDS 2.2.1.7: a bulk load whose rows fail after a packet went out is
+/// ended with EOM | IGNORE, which the server answers with a DONE_ERROR. An
+/// ATTENTION would interrupt a request the server holds only in part.
+#[tokio::test]
+async fn bulk_load_failing_after_a_sent_packet_is_withdrawn_with_ignore() {
+    use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+    use crate::datatypes::sqldatatypes::TdsDataType;
+
+    let transport = TestTransport::with_tokens(vec![
+        done_no_more(),
+        Tokens::Done(DoneToken {
+            status: DoneStatus::ERROR,
+            cur_cmd: CurrentCommand::None,
+            row_count: 0,
+        }),
+    ]);
+    let sent = Arc::clone(&transport.sent);
+    let attentions = Arc::clone(&transport.attentions);
+    let mut client = create_test_client_with_transport(transport);
+    let columns = vec![
+        BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
+            .with_length(4, TypeLength::Fixed(4)),
+    ];
+    // Five bytes a row: these fill more than one packet before the failure.
+    let rows = (0..2000).map(|i| Ok(IntRow(i))).chain(std::iter::once(Err(
+        crate::error::Error::UsageError("bad row".to_string()),
+    )));
+
+    let error = client
+        .try_execute_bulk_load_streaming_zerocopy(
+            "#t".to_string(),
+            columns,
+            BulkCopyOptions::default(),
+            None,
+            None,
+            None,
+            rows,
+            &[],
+        )
+        .await
+        .expect_err("the failing row aborts the load");
+
+    assert!(matches!(error, UsageError(_)), "{error:?}");
+    assert_eq!(attentions.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let sent = sent.lock().unwrap();
+    let mut packets = Vec::new();
+    let mut offset = 0;
+    while offset + 8 <= sent.len() {
+        let length = usize::from(u16::from_be_bytes([sent[offset + 2], sent[offset + 3]]));
+        packets.push((sent[offset], sent[offset + 1], length));
+        offset += length;
+    }
+    let bulk: Vec<_> = packets
+        .iter()
+        .filter(|(kind, ..)| *kind == PacketType::BulkLoad as u8)
+        .collect();
+    assert!(bulk.len() > 2, "{packets:?}");
+    assert_eq!(*bulk[bulk.len() - 1], (PacketType::BulkLoad as u8, 0x03, 8));
+    assert!(!client.is_connection_dead());
+}
+
 #[tokio::test(start_paused = true)]
 async fn bulk_load_write_deadlines_retire_partial_metadata_rows_and_final_packets() {
     use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
@@ -1152,4 +1213,200 @@ async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
             .await,
         Err(crate::error::Error::TimeoutError(_))
     ));
+}
+
+#[tokio::test]
+async fn bulk_load_ambiguous_preamble_failure_marks_direct_connection_dead() {
+    use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+    use crate::datatypes::sqldatatypes::TdsDataType;
+    use crate::token::tokens::{ErrorToken, OrderToken};
+
+    let column_metadata = || {
+        vec![
+            BulkCopyColumnMetadata::new("id", SqlDbType::Int, TdsDataType::Int4 as u8)
+                .with_length(4, TypeLength::Fixed(4)),
+        ]
+    };
+
+    // 1. Ambiguous INSERT BULK preamble failure (unexpected ORDER token + DONE,
+    // or DONE_ERROR without a preceding ERROR token) on a non-MARS Direct
+    // connection must mark the transport dead and disable session recovery so
+    // no later SQL runs on a server still waiting for BulkLoad data.
+    let ambiguous_cases: [(&str, Vec<Tokens>); 2] = [
+        (
+            "unexpected ORDER before DONE",
+            vec![
+                Tokens::Order(OrderToken {
+                    _order_columns: vec![1],
+                }),
+                done_no_more(),
+            ],
+        ),
+        (
+            "unpaired DONE_ERROR",
+            vec![Tokens::Done(DoneToken {
+                status: DoneStatus::ERROR,
+                cur_cmd: CurrentCommand::Insert,
+                row_count: 0,
+            })],
+        ),
+    ];
+
+    for (label, tokens) in ambiguous_cases {
+        let mut client = create_test_client_with_tokens(tokens);
+        client.recovery_context.session_recovery_negotiated = true;
+
+        let err = client
+            .execute_bulk_load_streaming_zerocopy(
+                "#t".to_string(),
+                column_metadata(),
+                BulkCopyOptions::default(),
+                None,
+                None,
+                None,
+                vec![IntRow(1)].into_iter(),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::UsageError(_) | crate::error::Error::ProtocolError(_)
+            ),
+            "{label}: unexpected error {err:?}"
+        );
+        assert!(
+            client.is_connection_dead(),
+            "{label}: ambiguous INSERT BULK preamble failure must mark Direct connection dead"
+        );
+        assert!(
+            !client.recovery_context.session_recovery_negotiated,
+            "{label}: ambiguous preamble protocol failure must disable session recovery"
+        );
+    }
+
+    // 2. Confirmed non-fatal SQL Server rejection (ERROR + DONE_ERROR) leaves
+    // the Direct connection alive and recovery-capable.
+    let mut client = create_test_client_with_tokens(vec![
+        Tokens::Error(ErrorToken {
+            number: 208,
+            state: 1,
+            severity: 16,
+            message: "Invalid object name '#t'.".to_string(),
+            server_name: "srv".to_string(),
+            proc_name: String::new(),
+            line_number: 1,
+        }),
+        Tokens::Done(DoneToken {
+            status: DoneStatus::ERROR,
+            cur_cmd: CurrentCommand::Insert,
+            row_count: 0,
+        }),
+    ]);
+    client.recovery_context.session_recovery_negotiated = true;
+
+    let err = client
+        .execute_bulk_load_streaming_zerocopy(
+            "#t".to_string(),
+            column_metadata(),
+            BulkCopyOptions::default(),
+            None,
+            None,
+            None,
+            vec![IntRow(1)].into_iter(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::SqlServerError { .. }),
+        "confirmed rejection must surface SqlServerError: {err:?}"
+    );
+    assert!(
+        !client.is_connection_dead(),
+        "confirmed non-fatal SQL rejection must keep Direct connection alive"
+    );
+    assert!(
+        client.recovery_context.session_recovery_negotiated,
+        "confirmed non-fatal SQL rejection must preserve session recovery"
+    );
+
+    // 3. Ambiguous STEP 5 response (unexpected ORDER after BulkLoad data) also
+    // marks the Direct connection dead and disables session recovery.
+    let mut client = create_test_client_with_tokens(vec![
+        done_no_more(),
+        Tokens::Order(OrderToken {
+            _order_columns: vec![1],
+        }),
+        done_no_more(),
+    ]);
+    client.recovery_context.session_recovery_negotiated = true;
+
+    let err = client
+        .execute_bulk_load_streaming_zerocopy(
+            "#t".to_string(),
+            column_metadata(),
+            BulkCopyOptions::default(),
+            None,
+            None,
+            None,
+            vec![IntRow(1)].into_iter(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::UsageError(_)),
+        "STEP 5 unexpected token must return UsageError: {err:?}"
+    );
+    assert!(
+        client.is_connection_dead(),
+        "STEP 5 ambiguous parse failure must mark Direct connection dead"
+    );
+    assert!(
+        !client.recovery_context.session_recovery_negotiated,
+        "STEP 5 ambiguous parse failure must disable session recovery"
+    );
+
+    // 4. A stale `interrupted_read_settled = true` flag from an earlier
+    // command must be cleared on `consume_done_token` entry (both directly and
+    // on an unsettled preamble timeout so it still retires the connection).
+    let mut direct_done_client = create_test_client_with_tokens(vec![done_no_more()]);
+    direct_done_client.interrupted_read_settled = true;
+    direct_done_client.consume_done_token().await.unwrap();
+    assert!(
+        !direct_done_client.interrupted_read_settled,
+        "consume_done_token must clear stale interrupted_read_settled on entry"
+    );
+
+    let transport = TestTransport::with_tokens_then_error(
+        vec![],
+        crate::error::Error::TimeoutError(crate::error::TimeoutErrorType::String(
+            "unsettled preamble timeout".to_string(),
+        )),
+    );
+    let mut client = create_test_client_with_transport(transport);
+    client.interrupted_read_settled = true;
+    let err = client
+        .execute_bulk_load_streaming_zerocopy(
+            "#t".to_string(),
+            column_metadata(),
+            BulkCopyOptions::default(),
+            None,
+            None,
+            None,
+            vec![IntRow(1)].into_iter(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::TimeoutError(_)),
+        "expected TimeoutError, got {err:?}"
+    );
+    assert!(
+        client.is_connection_dead(),
+        "stale interrupted_read_settled must not prevent retiring on unsettled preamble timeout"
+    );
 }

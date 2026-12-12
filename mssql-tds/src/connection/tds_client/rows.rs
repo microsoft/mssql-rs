@@ -81,6 +81,15 @@ impl TdsClient {
     /// `read == 0, reached_end == true`).
     #[instrument(skip(self, out), level = "info")]
     pub async fn read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<PlpChunk> {
+        let mut call = self.primary_read()?;
+        let result = call.read_active_plp_chunk_impl(out).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn read_active_plp_chunk_impl(
+        &mut self,
+        out: &mut [u8],
+    ) -> TdsResult<PlpChunk> {
         let read = self.read_active_plp_bytes(out).await?;
         Ok(PlpChunk {
             read,
@@ -92,6 +101,7 @@ impl TdsClient {
 
     /// Attempts to consume the next PLP output chunk entirely from buffered bytes.
     pub fn try_read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<CursorPoll<PlpChunk>> {
+        self.report_interrupted_call()?;
         let result = self.try_read_active_plp_chunk_inner(out);
         self.end_walk_on_try_read_error(result)
     }
@@ -156,6 +166,15 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        let mut call = self.primary_read()?;
+        let result = call.next_row_into_impl(writer).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn next_row_into_impl<W>(&mut self, writer: &mut W) -> TdsResult<bool>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         // Every error return below must abort the pending prepare capture. A
         // wrapper that centralizes this cleanup exceeds the row-future size budget.
         // End-of-set reads are idempotent even after advancing clears metadata.
@@ -193,7 +212,7 @@ impl TdsClient {
                 return Ok(true);
             }
             Ok(BufferedRowPoll::Partial) => {
-                if let Err(error) = self.finish_row_into(writer).await {
+                if let Err(error) = self.finish_row_into_impl(writer).await {
                     self.abort_pending_prepare_capture();
                     return Err(error);
                 }
@@ -279,6 +298,7 @@ impl TdsClient {
     /// when the current row must first be drained, the next token needs async
     /// parsing, encryption keys need resolving, or the row header is incomplete.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
+        self.report_interrupted_call()?;
         let result = self.try_next_row_cursor_inner();
         self.end_walk_on_try_read_error(result)
     }
@@ -343,6 +363,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.report_interrupted_call()?;
         let result = self.try_next_buffered_row_into_inner(writer);
         self.end_walk_on_try_read_error(result)
     }
@@ -412,6 +433,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.report_interrupted_call()?;
         let result = self.try_next_buffered_row_prefix_into_inner(prefix_len, writer);
         self.end_walk_on_try_read_error(result)
     }
@@ -481,6 +503,12 @@ impl TdsClient {
     /// [`Self::try_next_row_cursor`] returns [`CursorPoll::Pending`].
     #[instrument(skip(self), level = "info")]
     pub async fn next_row_cursor(&mut self) -> TdsResult<bool> {
+        let mut call = self.primary_read()?;
+        let result = call.next_row_cursor_impl().await;
+        call.complete(result)
+    }
+
+    pub(super) async fn next_row_cursor_impl(&mut self) -> TdsResult<bool> {
         // A previous `peek_past_current_row` already read this row's header
         // off the wire and parked it in `active_row_read_state` — hand it
         // over as-is instead of draining it (see `drain_active_row_if_needed`,
@@ -574,7 +602,13 @@ impl TdsClient {
     /// the current row has been read. Like `next_row_cursor`, it discards any
     /// unread columns from an already-positioned row.
     pub async fn peek_past_current_row(&mut self) -> TdsResult<bool> {
-        let has_row = self.next_row_cursor().await?;
+        let mut call = self.primary_read()?;
+        let result = call.peek_past_current_row_impl().await;
+        call.complete(result)
+    }
+
+    pub(super) async fn peek_past_current_row_impl(&mut self) -> TdsResult<bool> {
+        let has_row = self.next_row_cursor_impl().await?;
         self.row_already_positioned = has_row;
         Ok(has_row)
     }
@@ -585,6 +619,7 @@ impl TdsClient {
     /// for PLP, encrypted, skipped, unsupported, or incomplete columns. The
     /// caller then continues with [`Self::read_row_column`].
     pub fn try_read_row_column(&mut self, target: usize) -> TdsResult<CursorPoll<CursorColumn>> {
+        self.report_interrupted_call()?;
         let result = self.try_read_row_column_inner(target);
         self.end_walk_on_try_read_error(result)
     }
@@ -726,6 +761,7 @@ impl TdsClient {
         target: usize,
         out: &mut [u8],
     ) -> TdsResult<CursorPoll<Option<PlpChunk>>> {
+        self.report_interrupted_call()?;
         let result = self.try_read_row_plp_complete_inner(target, out);
         self.end_walk_on_try_read_error(result)
     }
@@ -803,6 +839,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.report_interrupted_call()?;
         let result = self.try_finish_row_into_inner(writer);
         self.end_walk_on_try_read_error(result)
     }
@@ -851,6 +888,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        self.report_interrupted_call()?;
         let result = self.try_finish_row_prefix_into_inner(prefix_len, writer);
         self.end_walk_on_try_read_error(result)
     }
@@ -959,6 +997,15 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        let mut call = self.primary_read()?;
+        let result = call.finish_row_into_impl(writer).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn finish_row_into_impl<W>(&mut self, writer: &mut W) -> TdsResult<()>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
             ActiveRowReadState::RowPaused(pause_state) => pause_state,
@@ -1018,6 +1065,19 @@ impl TdsClient {
 
     /// Finishes a partially buffered inline prefix and pauses before its first PLP.
     pub async fn finish_row_prefix_into<W>(
+        &mut self,
+        prefix_len: usize,
+        writer: &mut W,
+    ) -> TdsResult<()>
+    where
+        W: RowWriter + Send + ?Sized,
+    {
+        let mut call = self.primary_read()?;
+        let result = call.finish_row_prefix_into_impl(prefix_len, writer).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn finish_row_prefix_into_impl<W>(
         &mut self,
         prefix_len: usize,
         writer: &mut W,
@@ -1121,6 +1181,12 @@ impl TdsClient {
     /// out-of-range and returns `UsageError`.
     // Avoid a span for every SQLGetData column; row and token events retain observability.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
+        let mut call = self.primary_read()?;
+        let result = call.read_row_column_impl(target).await;
+        call.complete(result)
+    }
+
+    pub(super) async fn read_row_column_impl(&mut self, target: usize) -> TdsResult<CursorColumn> {
         match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
             ActiveRowReadState::Idle => Ok(CursorColumn::RowEnded),
             ActiveRowReadState::RowPaused(pause_state) => {
@@ -1391,16 +1457,11 @@ impl TdsClient {
             }
             Tokens::EnvChange(env_change) => {
                 info!(?env_change);
-                if env_change.sub_type == EnvChangeTokenSubType::ResetConnection {
-                    self.on_reset_connection_ack();
-                }
-                self.execution_context
-                    .capture_change_property(&env_change, &mut self.negotiated_settings)?;
+                self.apply_env_change_token(&env_change)?;
                 Ok(None)
             }
             Tokens::SessionState(session_state) => {
-                self.recovery_context
-                    .process_session_state(&session_state)?;
+                self.apply_session_state_token(&session_state)?;
                 Ok(None)
             }
             Tokens::ReturnValue(return_value_token) => {
@@ -1448,6 +1509,7 @@ impl TdsClient {
                 // subsequent `close_query` / `advance` does not block trying to
                 // read a stream we have given up on.
                 self.execution_context.set_has_open_batch(false);
+                self.abort_mars_batch_env_if_dirty();
                 self.current_result_set_has_been_read_till_end = true;
                 self.current_metadata = None;
                 match drain_result {
@@ -1517,10 +1579,17 @@ impl TdsClient {
         // row set's count is not reported; its outcome is the `Err`.
         if !self.row_set_errors.is_empty() {
             self.last_result_row_count = None;
+            if !has_more {
+                self.abort_mars_batch_env_if_dirty();
+            }
             return Err(crate::error::Error::from_sql_errors(
                 self.take_row_set_errors(),
             ));
         }
+        if !has_more {
+            self.commit_mars_batch_env_if_dirty();
+        }
+        self.release_mars_primary_session_if_clean();
         Ok(Some(false))
     }
 }

@@ -945,6 +945,22 @@ impl RpcParameter {
         }
     }
 
+    /// Collation-independent structural counterpart to
+    /// [`Self::validate_named_before_send`]: safe to run before admission and
+    /// environment resynchronization.
+    pub(crate) fn validate_named_structure_before_send(&self) -> TdsResult<()> {
+        if let Some(name) = &self.name {
+            Self::validate_name_length(name)?;
+        }
+        match &self.value {
+            RpcValue::Materialized(value) => value.validate_structure_for_send(),
+            RpcValue::Deferred(value) => value.validate_structure_for_send(),
+            RpcValue::Streamed(streamed) => streamed.validate(),
+            RpcValue::StreamedTable(table) => table.validate(),
+            RpcValue::Text(_) => Ok(()),
+        }
+    }
+
     /// [`Self::validate_before_send`] plus the parameter-name bound, for a
     /// parameter the RPC will serialize through its *named* path.
     ///

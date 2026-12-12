@@ -4,9 +4,10 @@
 use super::*;
 use crate::connection::client_context::ClientContext;
 use crate::connection::cursor_ops::CursorClient;
-use crate::connection::transport::network_transport::TransportSslHandler;
+use crate::connection::transport::network_transport::{SmpTransportTemplate, TransportSslHandler};
+use crate::connection::transport::smp::INITIAL_SMP_WINDOW;
 use crate::connection::transport::tds_transport::TdsTransport;
-use crate::core::{CancelHandle, TdsResult};
+use crate::core::{CancelHandle, EncryptionSetting, TdsResult};
 use crate::datatypes::row_writer::RowWriter;
 use crate::error::Error;
 use crate::io::packet_reader::TdsPacketReader;
@@ -984,6 +985,228 @@ fn command_futures_stay_small() {
     }
 }
 
+/// Only the outermost public call on a MARS client sets and clears its
+/// operation-in-flight mark: a call made inside another leaves the outer call's
+/// mark, so the outer call, dropped after the inner one returned, still counts
+/// as interrupted.
+#[test]
+fn an_inner_call_leaves_the_outer_calls_in_flight_mark() {
+    let mut client = create_test_client();
+    client.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    let mut outer = client.primary_call().unwrap();
+    assert!(outer.mars_operation_interrupted(), "marked while it runs");
+    let inner = outer.primary_call().unwrap();
+    inner.complete(());
+    assert!(
+        outer.mars_operation_interrupted(),
+        "the outer call is still running"
+    );
+    outer.complete(());
+    assert!(!client.mars_operation_interrupted());
+
+    // Legitimate nested calls also work on a child MARS session, whereas
+    // dropping the outermost call poisons the child session permanently.
+    client.mars_state = Some(Box::new(MarsClientState::new_child()));
+    let mut outer = client.primary_call().unwrap();
+    let inner = outer.primary_call().unwrap();
+    inner.complete(());
+    outer.complete(());
+    assert!(!client.mars_operation_interrupted());
+    client.primary_call().unwrap().complete(());
+
+    let dropped_outer = client.primary_call().unwrap();
+    drop(dropped_outer);
+    assert!(client.mars_operation_interrupted());
+    assert!(matches!(client.primary_call(), Err(UsageError(_))));
+    assert!(matches!(client.primary_read(), Err(UsageError(_))));
+    // Sticky on child sessions: repeated calls keep failing with UsageError.
+    assert!(matches!(client.primary_call(), Err(UsageError(_))));
+    assert!(matches!(client.report_interrupted_call(), Err(UsageError(_))));
+}
+
+/// A read that never waits reports a MARS primary call dropped mid-operation as
+/// an awaited read does: once, before it looks at the response.
+#[test]
+fn every_synchronous_read_reports_an_interrupted_primary_call() {
+    use crate::datatypes::row_writer::DefaultRowWriter;
+    type Read = fn(&mut TdsClient) -> TdsResult<()>;
+    let reads: [(&str, Read); 9] = [
+        ("try_read_active_plp_chunk", |c| {
+            c.try_read_active_plp_chunk(&mut [0; 8]).map(drop)
+        }),
+        ("try_next_row_cursor", |c| c.try_next_row_cursor().map(drop)),
+        ("try_next_buffered_row_into", |c| {
+            c.try_next_buffered_row_into(&mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("try_next_buffered_row_prefix_into", |c| {
+            c.try_next_buffered_row_prefix_into(1, &mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("try_read_row_column", |c| c.try_read_row_column(0).map(drop)),
+        ("try_read_row_plp_complete", |c| {
+            c.try_read_row_plp_complete(0, &mut [0; 8]).map(drop)
+        }),
+        ("try_finish_row_into", |c| {
+            c.try_finish_row_into(&mut DefaultRowWriter::new(1)).map(drop)
+        }),
+        ("try_finish_row_prefix_into", |c| {
+            c.try_finish_row_prefix_into(1, &mut DefaultRowWriter::new(1))
+                .map(drop)
+        }),
+        ("write_streamed_null", TdsClient::write_streamed_null),
+    ];
+    let mut client = create_test_client();
+    client.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    for (name, read) in reads {
+        client.mars_state.as_mut().unwrap().call_interrupted = true;
+        let first = read(&mut client);
+        assert!(
+            matches!(&first, Err(Error::UsageError(message)) if message.contains("interrupted")),
+            "{name}: {first:?}"
+        );
+        let second = read(&mut client);
+        assert!(
+            !matches!(&second, Err(Error::UsageError(message)) if message.contains("interrupted")),
+            "{name} reports it once: {second:?}"
+        );
+    }
+}
+
+/// A primary client of a MARS connection, as `activate_mars` leaves it; the
+/// returned duplex end keeps the connection open.
+fn mars_primary() -> (TdsClient, Arc<MarsConnection>, tokio::io::DuplexStream) {
+    let mut primary = create_test_client_with_tokens(Vec::new());
+    let (stream, peer) = tokio::io::duplex(64 * 1024);
+    let template = SmpTransportTemplate {
+        encryption: None,
+        packet_size: 4096,
+        encryption_setting: EncryptionSetting::PreferOff,
+        use_tds74_tls_wrapping: false,
+        column_encryption_supported: false,
+        data_classification_version: None,
+    };
+    let recovery = std::mem::replace(&mut *primary.recovery_context, RecoveryContext::new());
+    let mars = MarsConnection::new(
+        SmpMultiplexer::start(Box::new(stream), INITIAL_SMP_WINDOW),
+        template,
+        &primary.negotiated_settings,
+        recovery,
+    );
+    primary.mars = Some(Arc::clone(&mars));
+    primary.mars_state = Some(Box::new(MarsClientState::new_primary()));
+    (primary, mars, peer)
+}
+
+/// A MARS request awaits the client futures above inside its own, after
+/// admission, and ODBC blocks on it for every statement of a MARS connection,
+/// so the same budgets apply to it.
+#[tokio::test]
+async fn mars_request_futures_stay_small() {
+    const MAX_COMMAND: usize = 8192;
+    const MAX_ROW: usize = 4096;
+    let (primary, _mars, _peer) = mars_primary();
+    let mut request = primary.create_request().unwrap();
+    let mut prepared = PreparedStatement::new(String::new());
+    let mut orphaned = None;
+    let mut sink = DiscardRowWriter;
+    let mut plp_out = [0u8; 64];
+
+    // Unpolled, as above; each borrow of the request ends with its statement.
+    let execute = std::mem::size_of_val(&request.execute(String::new(), ()));
+    let execute_sp_executesql =
+        std::mem::size_of_val(&request.execute_sp_executesql(String::new(), Vec::new(), ()));
+    let begin_sp_executesql =
+        std::mem::size_of_val(&request.begin_sp_executesql(String::new(), Vec::new(), ()));
+    let execute_stored_procedure =
+        std::mem::size_of_val(&request.execute_stored_procedure(String::new(), None, None, ()));
+    let execute_prepared = std::mem::size_of_val(&request.execute_prepared(
+        &mut prepared,
+        Vec::new(),
+        &mut orphaned,
+        (),
+    ));
+    let begin_execute_prepared = std::mem::size_of_val(&request.begin_execute_prepared(
+        &mut prepared,
+        Vec::new(),
+        &mut orphaned,
+        (),
+    ));
+    let begin_transaction = std::mem::size_of_val(&request.begin_transaction_with_options(
+        TransactionIsolationLevel::NoChange,
+        None,
+        (),
+    ));
+    let acquire_session_mut =
+        std::mem::size_of_val(&request.acquire_session_mut(true, None, None));
+    let advance = std::mem::size_of_val(&request.advance());
+    let advance_to_rows = std::mem::size_of_val(&request.advance_to_rows());
+    let write_streamed_chunk = std::mem::size_of_val(&request.write_streamed_chunk(&[]));
+    let write_streamed_tvp_cells = std::mem::size_of_val(&request.write_streamed_tvp_cells(&[]));
+    let begin_streamed_tvp_cell = std::mem::size_of_val(&request.begin_streamed_tvp_cell());
+    let end_streamed_tvp_cell = std::mem::size_of_val(&request.end_streamed_tvp_cell());
+    let end_streamed_param = std::mem::size_of_val(&request.end_streamed_param());
+    let end_execute_prepared_param = std::mem::size_of_val(
+        &request.end_execute_prepared_param(&mut prepared, &mut orphaned),
+    );
+    let abandon_query = std::mem::size_of_val(&request.abandon_query(0));
+    let close_query = std::mem::size_of_val(&request.close_query());
+
+    for (name, size) in [
+        ("execute", execute),
+        ("execute_sp_executesql", execute_sp_executesql),
+        ("begin_sp_executesql", begin_sp_executesql),
+        ("execute_stored_procedure", execute_stored_procedure),
+        ("execute_prepared", execute_prepared),
+        ("begin_execute_prepared", begin_execute_prepared),
+        ("begin_transaction_with_options", begin_transaction),
+        ("acquire_session_mut", acquire_session_mut),
+        ("advance", advance),
+        ("advance_to_rows", advance_to_rows),
+        ("write_streamed_chunk", write_streamed_chunk),
+        ("write_streamed_tvp_cells", write_streamed_tvp_cells),
+        ("begin_streamed_tvp_cell", begin_streamed_tvp_cell),
+        ("end_streamed_tvp_cell", end_streamed_tvp_cell),
+        ("end_streamed_param", end_streamed_param),
+        ("end_execute_prepared_param", end_execute_prepared_param),
+        ("abandon_query", abandon_query),
+        ("close_query", close_query),
+    ] {
+        assert!(
+            size <= MAX_COMMAND,
+            "TdsRequest::{name} future is {size} B, expected <= {MAX_COMMAND} B"
+        );
+    }
+
+    let next_row_into = std::mem::size_of_val(&request.next_row_into(&mut sink));
+    let next_row_into_dyn =
+        std::mem::size_of_val(&request.next_row_into(&mut sink as &mut (dyn RowWriter + Send)));
+    let finish_row_into = std::mem::size_of_val(&request.finish_row_into(&mut sink));
+    let next_row_cursor = std::mem::size_of_val(&request.next_row_cursor());
+    let read_row_column = std::mem::size_of_val(&request.read_row_column(0));
+    let read_active_plp_chunk =
+        std::mem::size_of_val(&request.read_active_plp_chunk(&mut plp_out));
+    let result_set_next_row = std::mem::size_of_val(&ResultSet::next_row(&mut request));
+    let result_set_next_row_into =
+        std::mem::size_of_val(&ResultSet::next_row_into(&mut request, &mut sink));
+
+    for (name, size) in [
+        ("next_row_into", next_row_into),
+        ("next_row_into (dyn writer)", next_row_into_dyn),
+        ("finish_row_into", finish_row_into),
+        ("next_row_cursor", next_row_cursor),
+        ("read_row_column", read_row_column),
+        ("read_active_plp_chunk", read_active_plp_chunk),
+        ("ResultSet::next_row", result_set_next_row),
+        ("ResultSet::next_row_into", result_set_next_row_into),
+    ] {
+        assert!(
+            size <= MAX_ROW,
+            "TdsRequest::{name} future is {size} B, expected <= {MAX_ROW} B"
+        );
+    }
+}
+
 #[test]
 fn prepare_reset_connection_routes_mode_to_transport() {
     let mut client = create_test_client();
@@ -1692,4 +1915,56 @@ fn last_result_row_count_distinguishes_no_count_from_zero() {
         )
         .unwrap();
     assert_eq!(client.last_result_row_count(), Some(0));
+}
+
+/// A transaction request is a new command, so the last command's output
+/// parameters are gone after it, with MARS as without: a MARS primary sends it
+/// on a session client of its own. The mock returns no output parameters, so
+/// they are seeded as an earlier RPC leaves them.
+#[tokio::test]
+async fn transaction_request_on_a_mars_primary_drops_the_last_commands_return_values() {
+    let mut left = Vec::new();
+    for mars in [false, true] {
+        let server = mssql_mock_tds::MockTdsServer::new("127.0.0.1:0")
+            .await
+            .unwrap()
+            .with_smp_config(mssql_mock_tds::SmpMockConfig::default());
+        let addr = server.local_addr();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+        let context = ClientContext {
+            user_name: "sa".to_string(),
+            password: "MockPassword123!".to_string(),
+            database: "master".to_string(),
+            encryption_options: crate::core::EncryptionOptions {
+                mode: EncryptionSetting::PreferOff,
+                trust_server_certificate: true,
+                host_name_in_cert: None,
+                server_certificate: None,
+            },
+            mars_enabled: mars,
+            ..Default::default()
+        };
+        let mut client =
+            crate::connection_provider::tds_connection_provider::TdsConnectionProvider {}
+                .create_client(context, &format!("tcp:{},{}", addr.ip(), addr.port()), None)
+                .await
+                .unwrap();
+        assert_eq!(client.is_mars_enabled(), mars);
+        client.return_values.push(int_return_value(0, 42));
+        client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        left.push((mars, client.get_return_values().len()));
+        client.rollback_transaction(None, None).await.unwrap();
+        client.close_connection().await.unwrap();
+        let _ = shutdown.send(());
+        let _ = handle.await;
+    }
+    assert_eq!(
+        left,
+        [(false, 0), (true, 0)],
+        "(MARS, return values left after BEGIN)"
+    );
 }
