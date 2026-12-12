@@ -25,11 +25,16 @@ exit 0
 """
 
 
-def _make_hook_runner(tmp_path):
+def _require_bash():
     if _BASH is None:
         if os.name == "nt":
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the pre-commit hook tests")
+    return _BASH
+
+
+def _make_hook_runner(tmp_path):
+    bash = _require_bash()
     repo = tmp_path / "repo"
     for crate in _CRATES:
         (repo / crate / "src").mkdir(parents=True, exist_ok=True)
@@ -54,7 +59,7 @@ def _make_hook_runner(tmp_path):
         # cd converts the directory to Bash's own form, which Git Bash needs in PATH.
         shell = 'export PATH="$(cd "$MOCK_BIN" && pwd):$PATH" REPO="$PWD"; bash ./pre-commit'
         return subprocess.run(
-            [_BASH, "-c", shell],
+            [bash, "-c", shell],
             cwd=repo,
             env={**os.environ, "MOCK_BIN": str(bin_dir), **env},
             capture_output=True,
@@ -67,6 +72,25 @@ def _make_hook_runner(tmp_path):
 @pytest.fixture
 def run_hook(tmp_path):
     return _make_hook_runner(tmp_path)
+
+
+def test_installer_reports_all_format_targets(tmp_path):
+    bash = _require_bash()
+    subprocess.run(["git", "init", "-q", "--template="], cwd=tmp_path, check=True)
+    dev = tmp_path / "dev"
+    (dev / "hooks").mkdir(parents=True)
+    shutil.copyfile(_ROOT / "dev" / "hooks" / "pre-commit", dev / "hooks" / "pre-commit")
+    installer = dev / "setup-hooks.sh"
+    shutil.copyfile(_ROOT / "dev" / "setup-hooks.sh", installer)
+
+    result = subprocess.run(
+        [bash, str(installer)], cwd=tmp_path, capture_output=True, encoding="utf-8"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    scope = next(line for line in result.stdout.splitlines() if "'cargo fmt'" in line)
+    assert scope.strip() == (
+        "- Run 'cargo fmt' on the workspace, mssql-py-core, and mssql-mock-tds-py before each commit"
+    )
 
 
 def test_a_clean_tree_passes(run_hook):

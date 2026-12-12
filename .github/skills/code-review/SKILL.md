@@ -214,8 +214,8 @@ Check these in addition to the general areas above.
   tests under `tests/`. Reuse existing fixtures and env helpers (`conftest.py` for
   Python) rather than inventing new patterns. Prefer `mssql-mock-tds` over requiring
   a live server.
-- **Excluded crate**: `mssql-py-core` is outside the workspace — if it changed,
-  confirm fmt/clippy were run against it separately.
+- **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
+  If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
   `cargo btest` pass. Flag a checked box that the CI run contradicts.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
@@ -356,10 +356,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   hook stop setup before the test runs? Pin the relevant settings on fixture commands without
   changing the user's configuration. If the test runs its hook explicitly, use an empty scratch
   hooks directory for setup and verify that setup still works with a failing hook configured.
-- **Changing a shared script's scope makes every description of that scope stale.** When a
-  diff changes what a check script, hook or alias covers, search by both command name and each
-  added or removed target. Update stale recipes in READMEs, instructions, skills and prompts,
-  including recipes that never name the shared command.
+- **Scope changes can leave stale descriptions.** Which messages still describe the previous
+  target set? Search by command name, old scope phrases and member names, and each added or
+  removed target. Check installer output, READMEs, instructions, skills and prompts against
+  the actual scope. When installer output lists targets, test the advertised set.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
