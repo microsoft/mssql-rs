@@ -13,6 +13,7 @@ Follow this workflow for pull requests in `microsoft/mssql-rs`.
 - Keep each PR focused on one logical, independently reviewable change.
 - Include the tests and documentation needed for that change; put unrelated fixes, refactoring, and formatting in separate PRs.
 - Multiple related issues may be addressed together when they form one cohesive change.
+- Name every crate or component the PR touches in its description, including test-only changes, so reviewers can tell whether a stated "no behavior change" claim covers it.
 
 ## Draft-first PRs
 

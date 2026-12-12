@@ -23,11 +23,11 @@ cargo bclippy            # lint — warnings are errors
 cargo btest              # test with coverage via nextest
 ```
 
-Or use the scripts that also cover `mssql-py-core`:
+Or use the scripts that also cover `mssql-py-core` and `mssql-mock-tds-py`:
 
 ```powershell
-.\scripts\bfmt.ps1      # fmt check: workspace + mssql-py-core
-.\scripts\bclippy.ps1   # clippy: workspace + mssql-py-core
+.\scripts\bfmt.ps1      # fmt check: workspace + mssql-py-core + mssql-mock-tds-py
+.\scripts\bclippy.ps1   # clippy: workspace + mssql-py-core + mssql-mock-tds-py
 ```
 
 ### Cargo Aliases (defined in `.cargo/config.toml`)
@@ -107,7 +107,7 @@ Every `.rs` file must start with:
 
 ### Pre-Commit Hook
 
-The hook at `dev/hooks/pre-commit` auto-runs `cargo fmt` on workspace + `mssql-py-core` and blocks the commit if formatting changes are detected. Install with:
+The hook at `dev/hooks/pre-commit` auto-runs `cargo fmt` on workspace + `mssql-py-core` + `mssql-mock-tds-py` and blocks the commit if formatting changes are detected. Install with:
 
 ```bash
 ./setup-hooks.sh
@@ -133,7 +133,7 @@ The hook at `dev/hooks/pre-commit` auto-runs `cargo fmt` on workspace + `mssql-p
 - Don't use `cargo test` directly — use `cargo btest` or `cargo nextest`
 - Don't add dependencies without `--frozen` working (update `Cargo.lock` explicitly)
 - Don't skip clippy — `-D warnings` means any warning is a build failure
-- Don't forget `mssql-py-core` and `mssql-mock-tds-py` when running fmt/clippy — both are excluded from the workspace and need separate runs (`scripts/bfmt.*` and `scripts/bclippy.*` cover `mssql-py-core`; check `mssql-mock-tds-py` separately until those scripts cover it)
+- Don't forget `mssql-py-core` and `mssql-mock-tds-py` when running fmt/clippy — both are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*`, which cover both, rather than the workspace-only `cargo bfmt` / `cargo bclippy`
 - Don't add `cfg(test)` modules for integration tests — use the `tests/` directory
 - Don't invent new test patterns — follow existing fixtures, helpers, and env-loading conventions from `conftest.py` and sibling test files
 - Don't add guards, rejections, or platform checks without grepping the codebase first — check CI configs, test infrastructure (`kerberos-test/`, `tests/`), and README for existing support. A spec saying "X is platform-specific" doesn't mean this codebase hasn't already solved it cross-platform.

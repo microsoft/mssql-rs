@@ -338,6 +338,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
   the invariant still needs explanation at its new location; retain or move non-obvious rationale,
   but omit comments that only restate a clear function or variable name.
+- **A protection added in a wrapper covers only callers that use it.** When a fix moves a
+  safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
+  resource without it. Require a repository-wide sweep test that fails on any unprotected call
+  site, and falsify it by removing the protection from one caller.
+- **A test helper can capture the diagnostic it then hides.** A subprocess helper using
+  `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
+  failing assertion inside the child process reports only an exit code. Ask whether a failure
+  shows the child's own message; assert on the return code with stderr as the failure message,
+  and make the child fail once to confirm the message appears.
+- **Changing a shared script's scope makes every description of that scope stale.** When a
+  diff changes what a check script, hook or alias covers, grep the repository for prose naming
+  its scope, including READMEs, instructions, skills and prompts, and update each in the same
+  change.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
