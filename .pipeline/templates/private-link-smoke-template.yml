@@ -12,10 +12,15 @@ parameters:
   type: string
   default: 'RUST-X64-WUS3'
 
-- name: wheelArtifact
-  displayName: Name of the published wheel artifact
+- name: wheelProducerJob
+  displayName: Job that publishes the wheel artifact
   type: string
-  default: wheels_Linux_x64
+  default: Build_Linux
+
+- name: wheelArtifactStep
+  displayName: Step that records the wheel artifact name
+  type: string
+  default: wheelArtifact_Linux_x64
 
 - name: wheelPattern
   displayName: Glob to find the .whl inside the artifact
@@ -81,18 +86,30 @@ jobs:
     name: ${{ parameters.poolName }}
     demands:
       - ${{ parameters.poolImageOverride }}
+  variables:
+    wheelArtifactName: $[ stageDependencies.Build.${{ parameters.wheelProducerJob }}.outputs['${{ parameters.wheelArtifactStep }}.artifactName'] ]
   timeoutInMinutes: 30
   steps:
   # --- Login ---
   - template: azure-cli-login-template.yml
 
   # --- Download wheel artifact from Build stage ---
+  - bash: |
+      set -euo pipefail
+      if [[ ! "$WHEEL_ARTIFACT_NAME" =~ ^wheels_Linux_x64_[0-9]+_[0-9]+$ ]]; then
+        echo "##vso[task.logissue type=error]Invalid or missing wheel artifact name: '$WHEEL_ARTIFACT_NAME'"
+        exit 1
+      fi
+    displayName: Validate wheel artifact name
+    env:
+      WHEEL_ARTIFACT_NAME: $(wheelArtifactName)
+
   - task: DownloadPipelineArtifact@2
     displayName: Download wheel artifact
     inputs:
       source: current
-      artifact: ${{ parameters.wheelArtifact }}
-      path: $(Pipeline.Workspace)/artifacts/${{ parameters.wheelArtifact }}
+      artifact: $(wheelArtifactName)
+      path: $(Pipeline.Workspace)/artifacts/wheels
 
   # --- Resolve tag ---
   - script: |
@@ -118,7 +135,7 @@ jobs:
 
         # Copy matching wheel
         shopt -s nullglob
-        wheels=( $(Pipeline.Workspace)/artifacts/${{ parameters.wheelArtifact }}/${{ parameters.wheelPattern }} )
+        wheels=( $(Pipeline.Workspace)/artifacts/wheels/${{ parameters.wheelPattern }} )
         if [ ${#wheels[@]} -eq 0 ]; then
           echo "##[error]No wheel matching '${{ parameters.wheelPattern }}' found"
           exit 1
