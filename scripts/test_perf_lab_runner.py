@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -166,3 +167,13 @@ Write-Output "ABSENT:$(Get-OdbcDriverPath -Name 'mssql-rs absent {uuid.uuid4().h
         for line in stdout
     ), stdout
     assert "ABSENT:" in stdout
+
+
+def test_odbc_driver_path_is_pinned_to_the_x64_registry_selector():
+    function = powershell_functions(ODBC_LAB_SCRIPT, "Get-OdbcDriverPath")
+    assert re.search(
+        r"OpenBaseKey\(\s*"
+        r"\[Microsoft\.Win32\.RegistryHive\]::LocalMachine,\s*"
+        r"\[Microsoft\.Win32\.RegistryView\]::Registry64\s*\)",
+        function,
+    ), function
