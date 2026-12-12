@@ -19,11 +19,20 @@ PROBE_HOSTS=(
   "pypi.org"
   "mcr.microsoft.com"
 )
+RESOLV_CONF="${MACOS_DNS_RESOLV_CONF:-/etc/resolv.conf}"
+SETTLE_SECONDS="${MACOS_DNS_SETTLE_SECONDS:-1}"
+
+for cmd in dig networksetup scutil route python3 sudo curl; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "##[warning]Required command '$cmd' not found; leaving macOS DNS unchanged."
+    exit 0
+  fi
+done
 
 echo "##[group]macOS DNS environment (before)"
 echo "Host: $(hostname) | OS: $(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r) ($(uname -m)) | UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "--- /etc/resolv.conf ---"
-cat /etc/resolv.conf 2>/dev/null || echo "(missing)"
+echo "--- $RESOLV_CONF ---"
+cat "$RESOLV_CONF" 2>/dev/null || echo "(missing)"
 echo "--- scutil --dns ---"
 scutil --dns 2>/dev/null || true
 echo "--- networksetup -listnetworkserviceorder ---"
@@ -33,18 +42,22 @@ echo "##[endgroup]"
 # Resolve primary default-route interface -> active macOS Network Service name,
 # and extract existing resolver #1 nameservers from scutil --dns / resolv.conf.
 read_network_state() {
-  python3 - <<'PY'
-import re, subprocess, sys
+  local route_out order_out scutil_out
+  route_out="$(route -n get default 2>/dev/null || true)"
+  order_out="$(networksetup -listnetworkserviceorder 2>/dev/null || true)"
+  scutil_out="$(scutil --dns 2>/dev/null || true)"
+  ROUTE_OUT="$route_out" ORDER_OUT="$order_out" SCUTIL_OUT="$scutil_out" \
+    python3 - "$RESOLV_CONF" <<'PY'
+import os, re, sys
 
-def run(*cmd):
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    return p.stdout if p.returncode == 0 else ""
+resolv_conf = sys.argv[1]
+route_out = os.environ.get("ROUTE_OUT", "")
+order_out = os.environ.get("ORDER_OUT", "")
+scutil_out = os.environ.get("SCUTIL_OUT", "")
 
-route_out = run("route", "-n", "get", "default")
 m_if = re.search(r"interface:\s*(\S+)", route_out)
 primary_if = m_if.group(1) if m_if else ""
 
-order_out = run("networksetup", "-listnetworkserviceorder")
 services = []
 cur_name = None
 cur_disabled = False
@@ -70,7 +83,6 @@ if not selected:
             selected = name
             break
 
-scutil_out = run("scutil", "--dns")
 existing = []
 in_resolver1 = False
 for line in scutil_out.splitlines():
@@ -88,7 +100,7 @@ for line in scutil_out.splitlines():
 
 if not existing:
     try:
-        with open("/etc/resolv.conf", encoding="utf-8") as fh:
+        with open(resolv_conf, encoding="utf-8") as fh:
             for line in fh:
                 m_ns = re.match(r"^\s*nameserver\s+(\S+)", line)
                 if m_ns and m_ns.group(1) not in existing:
@@ -106,6 +118,7 @@ PRIMARY_IF=""
 SERVICE=""
 EXISTING_DNS=""
 while IFS='=' read -r k v; do
+  v="${v%$'\r'}"
   case "$k" in
     PRIMARY_IF) PRIMARY_IF="$v" ;;
     SERVICE) SERVICE="$v" ;;
@@ -114,9 +127,18 @@ while IFS='=' read -r k v; do
 done < <(read_network_state)
 
 echo "Detected primary interface: '${PRIMARY_IF:-none}', service: '${SERVICE:-none}', existing DNS: '${EXISTING_DNS:-none}'"
+ORIG_CONFIGURED_DNS=()
 if [ -n "$SERVICE" ]; then
   echo "networksetup -getdnsservers '$SERVICE':"
-  networksetup -getdnsservers "$SERVICE" 2>&1 || true
+  orig_dns_out="$(networksetup -getdnsservers "$SERVICE" 2>&1 || true)"
+  printf '%s\n' "$orig_dns_out"
+  if [[ "$orig_dns_out" != *"There aren't any DNS Servers set"* ]]; then
+    while IFS= read -r line; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [ -n "$line" ] && ORIG_CONFIGURED_DNS+=("$line")
+    done <<< "$orig_dns_out"
+  fi
 fi
 
 probe_resolver() {
@@ -125,18 +147,22 @@ probe_resolver() {
   local proto_arg="$3"
   local host="$4"
   local out status qtime answers
-  if [ -n "$server_arg" ]; then
-    out="$(dig $proto_arg +time=3 +tries=1 +noall +comments +answer +stats "@$server_arg" "$host" A 2>&1 || true)"
-  else
-    out="$(dig $proto_arg +time=3 +tries=1 +noall +comments +answer +stats "$host" A 2>&1 || true)"
+  local -a dig_args=(+time=3 +tries=1 +noall +comments +answer +stats)
+  if [ -n "$proto_arg" ]; then
+    dig_args=("$proto_arg" "${dig_args[@]}")
   fi
+  if [ -n "$server_arg" ]; then
+    dig_args+=("@$server_arg")
+  fi
+  dig_args+=("$host" A)
+  out="$(dig "${dig_args[@]}" 2>&1 || true)"
   status="$(printf '%s\n' "$out" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -n1)"
   qtime="$(printf '%s\n' "$out" | sed -n 's/.*Query time: //p' | head -n1)"
   answers="$(printf '%s\n' "$out" | awk '$4 == "A" {print $5}' | paste -sd',' -)"
   if [ -z "$status" ]; then
     status="$(printf '%s\n' "$out" | grep -m1 '^;;' || echo 'no-response')"
   fi
-  printf '  %-8s %-3s %-35s status=%-12s time=%-10s ips=%s\n' \
+  printf '  %-8s %-4s %-35s status=%-12s time=%-10s ips=%s\n' \
     "$label" "${proto_arg:-udp}" "$host" "${status:-unknown}" "${qtime:-n/a}" "${answers:-none}"
   [ "$status" = "NOERROR" ] && [ -n "$answers" ]
 }
@@ -193,9 +219,12 @@ add_unique() {
 for dns in "${REACHABLE_DNS[@]}"; do
   add_unique "$dns"
 done
-for dns in $EXISTING_DNS; do
-  add_unique "$dns"
-done
+if [ -n "$EXISTING_DNS" ]; then
+  read -r -a EXISTING_DNS_ARR <<< "$EXISTING_DNS"
+  for dns in "${EXISTING_DNS_ARR[@]}"; do
+    add_unique "$dns"
+  done
+fi
 
 echo "Applying DNS servers on '$SERVICE': ${TARGET_DNS[*]}"
 if ! sudo -n networksetup -setdnsservers "$SERVICE" "${TARGET_DNS[@]}"; then
@@ -205,18 +234,20 @@ fi
 
 dscacheutil -flushcache 2>/dev/null || true
 sudo -n killall -HUP mDNSResponder 2>/dev/null || true
-sleep 1
+if [ "$SETTLE_SECONDS" != "0" ]; then
+  sleep "$SETTLE_SECONDS"
+fi
 
 echo "##[group]macOS DNS environment (after)"
 echo "--- networksetup -getdnsservers '$SERVICE' ---"
 networksetup -getdnsservers "$SERVICE" 2>&1 || true
-echo "--- /etc/resolv.conf ---"
-cat /etc/resolv.conf 2>/dev/null || true
+echo "--- $RESOLV_CONF ---"
+cat "$RESOLV_CONF" 2>/dev/null || true
 echo "--- scutil --dns ---"
 scutil --dns 2>/dev/null || true
 echo "##[endgroup]"
 
-# Verify OS getaddrinfo resolution + HTTPS reachability; roll back to DHCP if broken.
+# Verify OS getaddrinfo resolution + HTTPS reachability; roll back if broken.
 echo "Verifying OS resolver and HTTPS connectivity after DNS change..."
 verify_ok=1
 if ! python3 - "${PROBE_HOSTS[@]}" <<'PY'
@@ -251,8 +282,13 @@ for url in \
 done
 
 if [ "$verify_ok" -ne 1 ]; then
-  echo "##[warning]Post-change DNS verification failed; rolling back '$SERVICE' to DHCP DNS."
-  sudo -n networksetup -setdnsservers "$SERVICE" Empty || true
+  if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
+    echo "##[warning]Post-change DNS verification failed; restoring original DNS servers on '$SERVICE': ${ORIG_CONFIGURED_DNS[*]}"
+    sudo -n networksetup -setdnsservers "$SERVICE" "${ORIG_CONFIGURED_DNS[@]}" || true
+  else
+    echo "##[warning]Post-change DNS verification failed; rolling back '$SERVICE' to DHCP DNS."
+    sudo -n networksetup -setdnsservers "$SERVICE" Empty || true
+  fi
   dscacheutil -flushcache 2>/dev/null || true
   sudo -n killall -HUP mDNSResponder 2>/dev/null || true
   exit 0

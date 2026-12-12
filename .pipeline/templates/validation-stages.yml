@@ -548,6 +548,8 @@ stages:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       - template: cargo-authenticate-template.yml
         parameters:
           osType: MacOS
@@ -583,6 +585,8 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
       TRUST_SERVER_CERTIFICATE: 'true'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       # Colima and SQL Server come up in the background while the Rust tests
       # compile; beforeTestSteps joins them once the binaries are built.
       - template: sql-setup-template.yml
