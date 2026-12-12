@@ -33,6 +33,13 @@
 //   18. CurrentCatalogTruncatesWithInfo    - short buffer -> 01004 + full length
 //   19. CurrentCatalogLengthQuery          - null buffer returns the length
 //   20. SetCurrentCatalogRejectsOpenCursor - 24000
+//   20b.SetCurrentCatalogLeavesExhaustedCursorOpen - next fetch SQL_NO_DATA
+//   20c.SetCurrentCatalogUnderMarsKeepsPendingRows - rows still fetch; the
+//                                            attribute after the batch's
+//                                            copy-back is parity-deviations 49
+//   20d.SetCurrentCatalogAgainAfterMarsCopyBack - setting the name still
+//                                            reported after the copy-back
+//                                            sends USE here (parity-deviations 49)
 //   21. SetCurrentCatalogKeepsTransaction  - @@TRANCOUNT survives the switch
 //   22. SetCurrentCatalogQuotesIdentifier  - injection attempt stays one name
 //   23. PreConnectDefaultCatalogIsNotASentinel - "(Default)" only means
@@ -46,7 +53,7 @@
 //   27. ConnectionOnlyAttributeIsRejectedOnAStatement  - the mirror image
 //   28. RowNumberIsNotSettable                         - operation-keyed HY092
 //   29. EveryImplementedStatementAttributeIsAnswered   - no unexpected HY092/HYC00
-//   30. UnimplementedConnectionAttributeIsNotImplemented - HYC00 on the get path
+//   30. MarsConnectionKeywordIsReadable - OFF/ON readback on a connected HDBC
 //   31. HostileAttributePayloadDoesNotFault            - HYC00, session survives
 //   32. KeystoreDataGetIsRecognizedNotUnknown          - recognized on both, never HY092
 //
@@ -147,9 +154,7 @@ constexpr SQLINTEGER kSsColumnEncryption = 1238;
 // asymmetry that Variation 13 pins down.
 constexpr SQLINTEGER kRowNumberAttr = 14;
 
-// SQL_COPT_SS_MARS_ENABLED - readable on msodbcsql. MARS is a deferred feature
-// here (plan §4.12), and "is MARS available?" is exactly the question a caller
-// needs a distinguishable answer to.
+// SQL_COPT_SS_MARS_ENABLED, from the SQL Server driver header.
 constexpr SQLINTEGER kMarsEnabledAttr = 1224;
 
 // SQL_COPT_SS_CEKEYSTOREDATA - on the set path msodbcsql dereferences the
@@ -899,6 +904,164 @@ TEST_F(AttributesTest, SetCurrentCatalogRejectsOpenCursor) {
 }
 
 // -------------------------------------------------------------------
+// Variation 20b - only pending rows block the switch. A cursor whose rows were
+// all fetched stays open across it, so its next fetch is SQL_NO_DATA, not
+// 24000. Measured on msodbcsql 18.07.0001 against SQL Server 2025.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetCurrentCatalogLeavesExhaustedCursorOpen) {
+    const std::string target = OtherDatabase();
+
+    SqlTString sql =
+        ODBCTestUtils::ToSqlTStr("SELECT TOP 3 object_id FROM sys.objects");
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()),
+                                SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLRETURN rc;
+    while (SQL_SUCCEEDED(rc = SQLFetch(stmt_))) {
+    }
+    ASSERT_EQ(SQL_NO_DATA, rc);
+
+    ASSERT_SQL_OK(SetCatalog(target), SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+
+    SQLCloseCursor(stmt_);
+    EXPECT_TRUE(EqualsIgnoreCase(target, DbName()));
+}
+
+namespace {
+
+// More rows than any receive window holds, so a statement that read one is
+// still running on the server. They come from VALUES, not the catalog: a
+// result stalled mid-scan of sys.all_objects holds a key lock on the catalog
+// of the default tempdb, and DDL there from a suite CTest runs in parallel can
+// deadlock with it (Msg 1205).
+constexpr const char* kRowsPendingQuery =
+    "SELECT TOP 200000 d0.n FROM "
+    "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d0(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d1(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d2(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d3(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d4(n) "
+    "CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d5(n)";
+
+}  // namespace
+
+// -------------------------------------------------------------------
+// Variation 20c - under MARS the switch runs beside another statement's
+// pending rows, and that statement keeps fetching them. Measured on msodbcsql
+// 18.07.0001 against SQL Server 2025. The pending batch copies its own
+// database back when it ends, so the server is on the old database again;
+// msodbcsql keeps reporting the new one (parity-deviations entry 49).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetCurrentCatalogUnderMarsKeepsPendingRows) {
+    const std::string before = DbName();
+    const std::string target = OtherDatabase();
+
+    AccessModeConnection mars;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &mars.dbc),
+                  SQL_HANDLE_ENV, env_);
+    auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
+                   ODBCTestUtils::BuildConnectionString();
+    ASSERT_SQL_OK(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
+                                   nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+                  SQL_HANDLE_DBC, mars.dbc);
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &mars.stmt),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    // More rows than any receive window holds, so the batch is still running
+    // on the server when the switch ends.
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+
+    SqlTString name = ODBCTestUtils::ToSqlTStr(target);
+    ASSERT_SQL_OK(SQLSetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    name.data(), SQL_NTS),
+                  SQL_HANDLE_DBC, mars.dbc);
+    for (int row = 0; row < 10; ++row) {
+        ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    }
+    ASSERT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+
+    SqlTString probe = ODBCTestUtils::ToSqlTStr("SELECT DB_NAME()");
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, probe.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    SQLTCHAR server[256] = {};
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLGetData(mars.stmt, 1, SQL_C_TCHAR, server, sizeof(server),
+                             &indicator),
+                  SQL_HANDLE_STMT, mars.stmt);
+    SQLCloseCursor(mars.stmt);
+    EXPECT_TRUE(EqualsIgnoreCase(before, ODBCTestUtils::ToNarrow(SqlTString(server))));
+
+    SQLTCHAR catalog[256] = {};
+    ASSERT_SQL_OK(SQLGetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG, catalog,
+                                    sizeof(catalog), nullptr),
+                  SQL_HANDLE_DBC, mars.dbc);
+    const char* leg = std::getenv("ODBC_TEST_TARGET");
+    const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
+    EXPECT_TRUE(EqualsIgnoreCase(msodbcsql ? target : before,
+                                 ODBCTestUtils::ToNarrow(SqlTString(catalog))));
+}
+
+// -------------------------------------------------------------------
+// Variation 20d - after the copy-back of 20c, and before anything asks the
+// server, setting the catalog to the name both drivers still report. msodbcsql
+// compares it with the database it last saw change and skips the USE
+// (sqlcconn.cpp, ChangeDatabase), so the server stays on the old database.
+// This driver knows the name is uncertain and sends the USE
+// (parity-deviations entry 49).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetCurrentCatalogAgainAfterMarsCopyBack) {
+    const std::string before = DbName();
+    const std::string target = OtherDatabase();
+
+    AccessModeConnection mars;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &mars.dbc),
+                  SQL_HANDLE_ENV, env_);
+    auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
+                   ODBCTestUtils::BuildConnectionString();
+    ASSERT_SQL_OK(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
+                                   nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+                  SQL_HANDLE_DBC, mars.dbc);
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &mars.stmt),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    // As in 20c: the batch is still running on the server when the switch ends.
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+
+    SqlTString name = ODBCTestUtils::ToSqlTStr(target);
+    ASSERT_SQL_OK(SQLSetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    name.data(), SQL_NTS),
+                  SQL_HANDLE_DBC, mars.dbc);
+    ASSERT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLSetConnectAttr(mars.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    name.data(), SQL_NTS),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    SqlTString probe = ODBCTestUtils::ToSqlTStr("SELECT DB_NAME()");
+    ASSERT_SQL_OK(SQLExecDirect(mars.stmt, probe.data(), SQL_NTS),
+                  SQL_HANDLE_STMT, mars.stmt);
+    ASSERT_SQL_OK(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    SQLTCHAR server[256] = {};
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLGetData(mars.stmt, 1, SQL_C_TCHAR, server, sizeof(server),
+                             &indicator),
+                  SQL_HANDLE_STMT, mars.stmt);
+    SQLCloseCursor(mars.stmt);
+
+    const char* leg = std::getenv("ODBC_TEST_TARGET");
+    const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
+    EXPECT_TRUE(EqualsIgnoreCase(msodbcsql ? before : target,
+                                 ODBCTestUtils::ToNarrow(SqlTString(server))));
+}
+
+// -------------------------------------------------------------------
 // Variation 21 - an open transaction is preserved across the switch. USE
 // does not implicitly commit, and neither driver rejects the call.
 // -------------------------------------------------------------------
@@ -1156,17 +1319,32 @@ TEST_F(AttributesTest, EveryImplementedStatementAttributeIsAnswered) {
 }
 
 // -------------------------------------------------------------------
-// Variation 30 - the connection-side equivalent, on the get path. MARS is
-// deferred here, so a caller probing for it gets "not implemented" rather
-// than "no such attribute" and can fall back deliberately.
+// Variation 30 - read the effective setting after login on each driver.
 // -------------------------------------------------------------------
-TEST_F(AttributesTest, UnimplementedConnectionAttributeIsNotImplemented) {
-    SKIP_IF_COMPARING_MSODBCSQL();
-
-    SQLULEN out = 0;
-    EXPECT_EQ(SQL_ERROR, SQLGetConnectAttr(dbc_, kMarsEnabledAttr, &out,
-                                           sizeof(out), nullptr));
-    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HYC00");
+TEST_F(AttributesTest, MarsConnectionKeywordIsReadable) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (!config.HasConnStr() && !config.HasDSN()) {
+        SQLULEN default_mode = 0xff;
+        ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, kMarsEnabledAttr, &default_mode,
+                                        sizeof(default_mode), nullptr), SQL_HANDLE_DBC, dbc_);
+        EXPECT_EQ(0u, default_mode);
+    }
+    for (const bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        AccessModeConnection connection;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc),
+                      SQL_HANDLE_ENV, env_);
+        auto connstr = ODBCTestUtils::ToSqlTStr(enabled ? "MARS_Connection=Yes;" :
+                                                        "MARS_Connection=No;") +
+                       ODBCTestUtils::BuildConnectionString();
+        ASSERT_SQL_OK(SQLDriverConnect(connection.dbc, nullptr, connstr.data(), SQL_NTS,
+                                       nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, connection.dbc);
+        SQLULEN out = 0xff;
+        ASSERT_SQL_OK(SQLGetConnectAttr(connection.dbc, kMarsEnabledAttr, &out,
+                                        sizeof(out), nullptr), SQL_HANDLE_DBC, connection.dbc);
+        EXPECT_EQ(enabled ? 1u : 0u, out);
+    }
 }
 
 // -------------------------------------------------------------------
@@ -2556,4 +2734,112 @@ ODBC_TEST_F(AttributesTest, ConnectionIntegerGetsReportTheValueWidth) {
             SQL_HANDLE_DBC, dbc_);
         EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
     }
+}
+
+namespace {
+
+// Connects `mars` with MARS_Connection=Yes and leaves its statement, with
+// SQL_ATTR_MAX_LENGTH `max_length` (0 keeps the default), on the first of more
+// rows than any receive window holds, so its batch is still running on the
+// server while the caller sends requests on other sessions.
+bool ConnectMarsWithRowsPending(SQLHENV env, AccessModeConnection& mars,
+                                SQLULEN max_length) {
+    const auto ok = [](SQLRETURN rc, SQLSMALLINT type, SQLHANDLE handle) {
+        EXPECT_SQL_OK(rc, type, handle);
+        return SQL_SUCCEEDED(rc);
+    };
+    auto connstr = ODBCTestUtils::ToSqlTStr("MARS_Connection=Yes;") +
+                   ODBCTestUtils::BuildConnectionString();
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(kRowsPendingQuery);
+    return ok(SQLAllocHandle(SQL_HANDLE_DBC, env, &mars.dbc), SQL_HANDLE_ENV, env) &&
+           ok(SQLDriverConnect(mars.dbc, nullptr, connstr.data(), SQL_NTS,
+                               nullptr, 0, nullptr, SQL_DRIVER_NOPROMPT),
+              SQL_HANDLE_DBC, mars.dbc) &&
+           ok(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &mars.stmt),
+              SQL_HANDLE_DBC, mars.dbc) &&
+           (max_length == 0 ||
+            ok(SQLSetStmtAttr(mars.stmt, SQL_ATTR_MAX_LENGTH,
+                              reinterpret_cast<SQLPOINTER>(max_length), 0),
+               SQL_HANDLE_STMT, mars.stmt)) &&
+           ok(SQLExecDirect(mars.stmt, sql.data(), SQL_NTS), SQL_HANDLE_STMT,
+              mars.stmt) &&
+           ok(SQLFetch(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+}
+
+SQLINTEGER MarsScalarInt(SQLHSTMT stmt, const std::string& query) {
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(query);
+    EXPECT_SQL_OK(SQLExecDirect(stmt, sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt);
+    EXPECT_SQL_OK(SQLFetch(stmt), SQL_HANDLE_STMT, stmt);
+    SQLINTEGER value = 0;
+    EXPECT_SQL_OK(SQLGetData(stmt, 1, SQL_C_SLONG, &value, sizeof(value), nullptr),
+                  SQL_HANDLE_STMT, stmt);
+    SQLCloseCursor(stmt);
+    return value;
+}
+
+} // namespace
+
+// -------------------------------------------------------------------
+// Variation 66 - under MARS the isolation SET runs beside another statement's
+// pending rows, and that statement's batch copies its own isolation level back
+// when it ends: SQL Server merges every set option back ("Introducing Multiple
+// Active Result Sets (MARS) (2)"; docs/protocols/spec-ambiguities.md,
+// MS-TDS 2.2.7.9 under MARS). Measured on both drivers against SQL Server 2025:
+// SERIALIZABLE until that batch ends, READ COMMITTED after. Setting the level
+// both drivers still report then reaches the server: msodbcsql sends every
+// isolation SET (sqlcmisc.cpp, SQL_ATTR_TXN_ISOLATION), and this driver takes
+// no same-value shortcut under MARS (#980).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, SetTxnIsolationAgainAfterMarsCopyBack) {
+    AccessModeConnection mars;
+    ASSERT_TRUE(ConnectMarsWithRowsPending(env_, mars, 0));
+    SQLHSTMT probe = SQL_NULL_HSTMT;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &probe),
+                  SQL_HANDLE_DBC, mars.dbc);
+    const auto isolation = [&] {
+        return MarsScalarInt(probe,
+                             "SELECT CAST(transaction_isolation_level AS int) "
+                             "FROM sys.dm_exec_requests WHERE session_id = @@SPID "
+                             "AND request_id = CURRENT_REQUEST_ID()");
+    };
+    const auto serializable = [&] {
+        return SQLSetConnectAttr(
+            mars.dbc, SQL_ATTR_TXN_ISOLATION,
+            reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+            SQL_IS_UINTEGER);
+    };
+
+    EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
+    EXPECT_EQ(4, isolation());
+    EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    EXPECT_EQ(2, isolation());
+    EXPECT_SQL_OK(serializable(), SQL_HANDLE_DBC, mars.dbc);
+    EXPECT_EQ(4, isolation());
+    SQLFreeHandle(SQL_HANDLE_STMT, probe);
+}
+
+// -------------------------------------------------------------------
+// Variation 67 - under MARS a statement's TEXTSIZE, sent beside another
+// statement's pending rows, is undone the same way when that statement's batch
+// ends and copies its own TEXTSIZE back. The next execute sends it again here,
+// so the statement reads the unlimited size it asked for (#981). msodbcsql
+// trusts the TEXTSIZE it last sent (sqlccmd.cpp, CheckOptions) and skips the
+// SET, so its second read shows what the copy-back left: the pending
+// statement's 8000, measured with msodbcsql 18.07.0001 against SQL Server 2025
+// (parity-deviations entry 50).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, MaxLengthIsSetAgainAfterMarsCopyBack) {
+    AccessModeConnection mars;
+    ASSERT_TRUE(ConnectMarsWithRowsPending(env_, mars, 8000));
+    SQLHSTMT unlimited = SQL_NULL_HSTMT;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, mars.dbc, &unlimited),
+                  SQL_HANDLE_DBC, mars.dbc);
+
+    EXPECT_EQ(-1, MarsScalarInt(unlimited, "SELECT @@TEXTSIZE"));
+    EXPECT_SQL_OK(SQLCloseCursor(mars.stmt), SQL_HANDLE_STMT, mars.stmt);
+    const SQLINTEGER after = MarsScalarInt(unlimited, "SELECT @@TEXTSIZE");
+    const char* leg = std::getenv("ODBC_TEST_TARGET");
+    const bool msodbcsql = leg && std::string(leg) == "msodbcsql";
+    EXPECT_EQ(msodbcsql ? 8000 : -1, after);
+    SQLFreeHandle(SQL_HANDLE_STMT, unlimited);
 }

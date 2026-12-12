@@ -9,16 +9,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 
 - Multiple Active Result Sets (MARS) over `[MC-SMP]`, opt-in and off by
-  default. `mssql-tds`: `ClientContext::mars_enabled` and
+  default in every crate. `mssql-tds`: `ClientContext::mars_enabled` and
   `TdsClient::create_request()`, an owned `Send` `TdsRequest` that lets one
   client run concurrent requests, bulk copies, data-at-execution streams and
   shared transactions; a request dropped while it may still run is cancelled
-  and settled, or the connection is retired. Transaction requests wait for
-  finished requests whose response's last packet is still owed (SQL Server
-  error 3981 otherwise), and implicit begins use `begin_transaction_if_none`,
-  checked under the transaction lock, so concurrent sessions begin one
-  transaction; `last_transaction_request_began` tells a caller undoing a
-  failed BEGIN whether it began one. See `docs/mars-design.md`.
+  and settled, or the connection is retired. `mssql-odbc`: `MARS_Connection`
+  and `SQL_COPT_SS_MARS_ENABLED`, one session per statement handle. `mssql-rs`:
+  `Config::mars(bool)` and request streams that borrow `&Client`.
+  `mssql-js`: `marsEnabled` and `SqlJsConnection.createRequest()`.
+  `mssql-py-core`: `mars_enabled` in the pool key, multi-cursor use, and pooled
+  async MARS connections. Transaction requests wait for finished requests
+  whose response's last packet is still owed (SQL Server error 3981
+  otherwise), and implicit begins use `begin_transaction_if_none`, checked
+  under the transaction lock, so concurrent sessions begin one transaction;
+  `last_transaction_request_began` tells a caller undoing a failed BEGIN
+  whether it began one. See `docs/mars-design.md`.
 
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
@@ -415,6 +420,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   connection-pool warm-up. A cached credential retains the secret it was built
   from for the life of the process; a rotated secret creates a new cache entry
   rather than replacing the old one.
+
+- `mssql-odbc`: on a MARS connection, each `SQLFetch` and `SQLGetData` call
+  finds its statement's session with one lookup and without SipHash, which
+  removed the per-call cost MARS added to single-row fetches and
+  `SQLGetData` probes.
 
 ### Removed
 

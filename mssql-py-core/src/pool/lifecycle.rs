@@ -654,6 +654,10 @@ impl<C: Send + 'static> SlotGuard<C> {
         Ok(())
     }
 
+    pub(super) fn value(&self) -> Option<&C> {
+        self.cached.as_ref().map(|entry| &entry.value)
+    }
+
     pub(super) fn value_mut(&mut self) -> Option<&mut C> {
         self.cached.as_mut().map(|entry| &mut entry.value)
     }

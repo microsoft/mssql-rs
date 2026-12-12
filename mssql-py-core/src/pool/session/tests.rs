@@ -1703,6 +1703,150 @@ async fn release_shares_one_budget_and_caps_a_callers_deadline() {
     }
 }
 
+/// Leases a MARS connection to the mock with a dropped request still settling:
+/// the mock acknowledges its cleanup's attention only after `attention_delay`.
+/// With `in_transaction`, a transaction begun afterwards is open instead: its
+/// BEGIN waits for the dropped request to settle first.
+async fn lease_with_a_settling_mars_request(
+    manager: &AsyncPoolManager,
+    attention_delay: Duration,
+    in_transaction: bool,
+) -> (
+    PoolLease,
+    Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use mssql_mock_tds::{
+        ATTENTION_DELAY_KEY, ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row,
+        SmpMockConfig, SqlDataType,
+    };
+    use mssql_tds::connection::tds_client::ResultSet;
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::EncryptionSetting;
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .unwrap()
+        .with_smp_config(SmpMockConfig::default());
+    let address = server.local_addr();
+    let store = server.connection_store();
+    {
+        let registry = server.query_registry();
+        let mut registry = registry.lock().await;
+        let rows = (0..100_000)
+            .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+            .collect();
+        registry.register(
+            "SELECT BIG",
+            QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+        );
+        registry.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(attention_delay),
+        );
+    }
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run_with_shutdown(shutdown_rx));
+    let mut context = ClientContext::default();
+    context.user_name = "sa".into();
+    context.password = "MockPass123!".into();
+    context.encryption_options.mode = EncryptionSetting::PreferOff;
+    context.mars_enabled = true;
+    let client = TdsConnectionProvider
+        .create_client(
+            context,
+            &format!("tcp:{},{}", address.ip(), address.port()),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = lease(manager, client).await;
+    {
+        let mut dropped = first.client_mut().create_request().unwrap();
+        dropped.execute("SELECT BIG".into(), ()).await.unwrap();
+        dropped.next_row().await.unwrap().unwrap();
+    }
+    // Begun after the drop: a request dropped inside a transaction retires the
+    // connection instead of settling. The BEGIN waits for that settlement, as
+    // SQL Server counts the dropped request as pending until it ends.
+    if in_transaction {
+        first
+            .client_mut()
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        first.client_mut().active_mars_request_count(),
+        usize::from(!in_transaction),
+        "in_transaction: {in_transaction}"
+    );
+    (first, store, shutdown)
+}
+
+/// Release lets a dropped MARS request's session settle before rolling back, so
+/// the connection is reused: the mock rejects a rollback sent while it settles
+/// with error 3981, and an unsettled request is not quiescent.
+#[tokio::test]
+async fn release_waits_for_a_settling_mars_request_and_reuses_the_connection() {
+    for in_transaction in [false, true] {
+        let manager = manager(1);
+        let (mut first, store, shutdown) = lease_with_a_settling_mars_request(
+            &manager,
+            Duration::from_millis(300),
+            in_transaction,
+        )
+        .await;
+        let id = first.client_mut().client_connection_id();
+        first.release().await.unwrap();
+        let factory = Factory::new(vec![]);
+        let mut reused = manager
+            .acquire(
+                key(),
+                &spec(),
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reused.client_mut().client_connection_id(), id);
+        assert!(quiescent(reused.client_mut()));
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+        drop(reused);
+        manager.shutdown().await.unwrap();
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    }
+}
+
+#[tokio::test]
+async fn release_discards_a_mars_connection_whose_dropped_request_outlasts_the_cleanup_budget() {
+    let manager = manager(1);
+    let (first, store, shutdown) =
+        lease_with_a_settling_mars_request(&manager, Duration::from_secs(5), false).await;
+    let start = Instant::now();
+    assert!(matches!(
+        first
+            .release_with_deadline(start + Duration::from_millis(200))
+            .await,
+        Err(PoolError::CleanupTimeout)
+    ));
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    let mut slot = manager
+        .reserve(key(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(slot.take_value().is_none());
+    drop(slot);
+    manager.shutdown().await.unwrap();
+    crate::async_handle::assert_no_protocol_violations(&store).await;
+    let _ = shutdown.send(());
+}
+
 #[tokio::test]
 async fn discard_expired_deadline_and_unpolled_release_never_clean_or_cache() {
     for mode in 0..4 {
@@ -1835,4 +1979,73 @@ async fn release_rejects_foreign_runtime_before_start_and_before_resuming_io() {
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
         manager.shutdown().await.unwrap();
     }
+}
+
+/// Release rolls back an open MARS transaction, and that ROLLBACK's own
+/// response can still owe the packet that ends it: release lets it settle
+/// before revoking idle requests, so the connection is reused, not discarded.
+#[tokio::test]
+async fn release_waits_for_its_rollbacks_settling_response_and_reuses_the_connection() {
+    use mssql_mock_tds::{MockTdsServer, SmpMockConfig};
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::EncryptionSetting;
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .unwrap()
+        .with_smp_config(SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(Duration::from_millis(300)),
+            ..Default::default()
+        });
+    let address = server.local_addr();
+    let store = server.connection_store();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run_with_shutdown(shutdown_rx));
+    let mut context = ClientContext::default();
+    context.user_name = "sa".into();
+    context.password = "MockPass123!".into();
+    context.encryption_options.mode = EncryptionSetting::PreferOff;
+    context.mars_enabled = true;
+    let client = TdsConnectionProvider
+        .create_client(
+            context,
+            &format!("tcp:{},{}", address.ip(), address.port()),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = manager(1);
+    let mut first = lease(&manager, client).await;
+    first
+        .client_mut()
+        .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+        .await
+        .unwrap();
+    first
+        .client_mut()
+        .wait_for_mars_idle(Some(5), None)
+        .await
+        .unwrap();
+    let id = first.client_mut().client_connection_id();
+    first.release().await.unwrap();
+
+    let factory = Factory::new(vec![]);
+    let mut reused = manager
+        .acquire(
+            key(),
+            &spec(),
+            &factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused.client_mut().client_connection_id(), id);
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
+    drop(reused);
+    manager.shutdown().await.unwrap();
+    crate::async_handle::assert_no_protocol_violations(&store).await;
+    let _ = shutdown.send(());
 }

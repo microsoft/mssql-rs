@@ -229,7 +229,7 @@ protected:
     void TearDown() override;
 
     /// Allocate HDBC + connect using env-var config.  Also allocates one HSTMT.
-    void Connect();
+    void Connect(const std::string& leading_options = {});
 
     /// Allocate an additional HSTMT on the current connection.
     SQLHSTMT AllocStmt();

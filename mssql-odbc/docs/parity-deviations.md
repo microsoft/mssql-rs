@@ -1671,3 +1671,101 @@ msodbcsql build is measured.
     drivers. Retained by the change author for
     [AB#50722](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50722);
     maintainer sign-off is pending review.
+
+49. **Under MARS, the current catalog follows the server once a batch that
+    overlapped a database change ends.** A batch still running when another
+    statement or `SQL_ATTR_CURRENT_CATALOG` changes the database copies its own,
+    older database back when it ends, with no ENVCHANGE
+    ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)).
+    msodbcsql keeps reporting the database it last saw change: its ENVCHANGE
+    handler copies the new name into `conninfo.DataBase` and nothing else
+    refreshes it
+    (`Sql/Ntdbms/sqlncli/odbc/sqlctokn.cpp`, `case ENV_DATABASE`), and
+    `SQLGetConnectAttr(SQL_ATTR_CURRENT_CATALOG)` returns that field without
+    asking the server (`Sql/Ntdbms/sqlncli/odbc/sqlcmisc.cpp`). This driver
+    marks the environment uncertain once changes overlap a running batch, and
+    the next request admitted alone asks the server, so the attribute reports
+    the database later statements run in. Until then this driver treats the
+    database as unknown. Setting the attribute to the name it still reports
+    sends `USE`; msodbcsql compares the name with `conninfo.DataBase` and skips
+    the round trip (`Sql/Ntdbms/sqlncli/odbc/sqlcconn.cpp`, `ChangeDatabase`),
+    so the server stays on the database the batch copied back. `SQL_USER_NAME`,
+    `SQL_DATA_SOURCE_READ_ONLY` and alias type names are read again rather than
+    served for the database last seen; msodbcsql refreshes those on an
+    `ENV_DATABASE` token (`sqlctokn.cpp`, `case ENV_DATABASE`), which the
+    copy-back does not send.
+
+    **Evidence level: measured, plus a source reading of the msodbcsql
+    catalog path** (the source shows the field is only written by ENVCHANGE and
+    by `SQLSetConnectAttr`; it does not show what the server sends under
+    overlap, which the measurement establishes). msodbcsql 18.07.0001 and this
+    driver against SQL Server 2025 (`17.0.5065`), `MARS_Connection=Yes`. With
+    rows still pending on one statement, setting `SQL_ATTR_CURRENT_CATALOG` to
+    `tempdb` returns `SQL_SUCCESS_WITH_INFO` (01000/5701) on both, and that
+    statement keeps fetching. Once it is closed, `SELECT DB_NAME()` returns
+    `master` on both; the attribute then reads `tempdb` on msodbcsql and
+    `master` here. `SetCurrentCatalogUnderMarsKeepsPendingRows`
+    (`attributes_test.cpp`, variation 20c) asserts each leg's value on every
+    comparison run, and
+    `a_mars_switch_beside_a_running_batch_gives_way_to_the_server_once_it_ends`
+    (`mssql-odbc/src/api/current_catalog.rs`) pins this driver's side. The
+    skipped `USE` is a source reading of `ChangeDatabase` on that measured field;
+    `SetCurrentCatalogAgainAfterMarsCopyBack` (variation 20d) asserts each leg's
+    `DB_NAME()` after the re-set: against SQL Server 2025 LocalDB (`17.0.4025.3`),
+    msodbcsql 18.07.0001 leaves the server on the old database, as the skipped
+    `USE` predicts, and this driver moves it to the new one. The three lookups
+    are a source reading (`sqlctokn.cpp`, `case ENV_DATABASE`; `sqlcinfo.cpp`,
+    `SQL_DATA_SOURCE_READ_ONLY`). The
+    `*_after_a_mars_copy_back` unit tests pin this driver's side of both.
+    Recorded by the change author; maintainer sign-off is pending review.
+
+50. **Under MARS, a `SET TEXTSIZE` that overlapped another request is sent
+    again by the next statement.** SQL Server copies a MARS request's whole
+    environment back when it ends, SET options included, with no ENVCHANGE
+    ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)), so
+    a request that overlapped the driver's SET can undo it after that SET ends.
+    msodbcsql's `CheckOptions` sends `SET TEXTSIZE` only when the statement's
+    `SQL_ATTR_MAX_LENGTH` differs from the connection's `cchTextsize`
+    (`Sql/Ntdbms/sqlncli/odbc/sqlccmd.cpp:10583-10594`, `:10646`), which it
+    updates once the SET succeeds (`:10690-10697`). After an undo it keeps
+    skipping the SET, so statements run with the copied-back size: one asking
+    for no limit reads `varchar(max)`, `nvarchar(max)`, `varbinary(max)`, `text`
+    and `ntext` values truncated, with no diagnostic. Under MARS this driver
+    caches a TEXTSIZE it sent only if the SET ran alone: no other request was
+    running when the statement's session was admitted, and none was admitted
+    before the SET's response ended (`TdsClient::has_run_alone`). Otherwise the
+    next statement sends it again. A SET that ran alone cannot be undone and is
+    cached as msodbcsql caches it, so only a statement after an overlapped SET
+    pays a round trip msodbcsql does not. Statements that keep the login's
+    TEXTSIZE, which the driver never sent, send no SET on either driver. A
+    statement can still read an undone size if a request that overlapped its
+    SET ends between that SET and the statement; its next execute sets the size
+    again. The same copy-back is why this driver sends a same-value
+    `SQL_ATTR_TXN_ISOLATION` under MARS. That matches msodbcsql, which sends
+    every isolation SET (`sqlcmisc.cpp:1807-1822`), so it is not a deviation;
+    without MARS the same-value shortcut remains the gap tracked in
+    [#798](https://github.com/microsoft/mssql-rs/issues/798).
+
+    **Evidence level: measured, plus a source reading of the msodbcsql
+    paths** (read at master `0a67531419bbf3cc59d8833ba3159299ad4b6d51`).
+    msodbcsql 18.07.0001 and this driver against SQL Server 2025 LocalDB
+    (`17.0.4025.3`), `MARS_Connection=Yes`, in `attributes_test.cpp`. In
+    `MaxLengthIsSetAgainAfterMarsCopyBack` (variation 67) a statement asking for
+    no limit reads `@@TEXTSIZE` -1 beside another statement's pending rows; once
+    that statement's batch ends, it reads that statement's 8000 on msodbcsql and
+    -1 here. In `SetTxnIsolationAgainAfterMarsCopyBack` (variation 66) the
+    session reads SERIALIZABLE after the SET and READ COMMITTED once the other
+    batch ends, on both drivers, then SERIALIZABLE after the same-value SET.
+    With a result that ends at once in place of the pending rows, neither value
+    changes. Both variations assert each leg's values, and each fails on this
+    driver with its fix removed. `a_mars_textsize_is_sent_again_after_a_sibling_ends`,
+    `a_mars_textsize_overlapped_while_it_runs_is_sent_again`,
+    `a_mars_textsize_set_alone_is_not_sent_again`,
+    `mars_statements_at_the_login_textsize_send_no_set` and
+    `a_mars_isolation_set_is_sent_again_after_a_sibling_ends`
+    (`mssql-odbc/src/api/txn.rs`) pin this driver's side, and
+    `a_lease_has_run_alone_until_another_request_overlaps_it`
+    (`mssql-tds/src/connection/mars.rs`) pins the overlap it reads. Recorded by
+    the change author for [#981](https://github.com/microsoft/mssql-rs/issues/981)
+    and [#980](https://github.com/microsoft/mssql-rs/issues/980); maintainer
+    sign-off is pending review.

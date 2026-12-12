@@ -6,6 +6,7 @@
 import asyncio
 import gc
 import inspect
+import time
 
 import pytest
 import mssql_py_core as core
@@ -111,7 +112,6 @@ def test_shutdown_during_timeout_conversion_reports_closed():
     {"access_token": "not-a-token"},
     {"column_encryption": "Enabled"},
     {"column_encryption_setting": "Enabled"},
-    {"mars_enabled": True},
     {"connect_retry_count": 1},
     {"packet_size": 1},
     {"packet_size": 32769},
@@ -228,6 +228,123 @@ def sql_context(client_context):
     return context
 
 
+@pytest.fixture
+def pooled_mock_context(mock_tds_server):
+    return {
+        "server": mock_tds_server.sql_address,
+        "database": "master",
+        "user_name": "sa",
+        "password": "MockPass123!",
+        "encryption": "Optional",
+        "trust_server_certificate": "Yes",
+    }
+
+
+def test_pooled_mars_cursors_partition_and_reuse(mock_tds_server, pooled_mock_context):
+    left, right = "SELECT LEFT_ROWS", "SELECT RIGHT_ROWS"
+    mock_tds_server.register_int_rows(left, ["n"], [[11], [12]])
+    mock_tds_server.register_int_rows(right, ["n"], [[21], [22]])
+
+    async def overlap(connection):
+        first = connection.cursor()
+        second = connection.cursor()
+        await first.execute(left, use_prepare=False)
+        assert tuple(await first.fetchone()) == (11,)
+        # The second cursor runs while the first still has unread rows.
+        await second.execute(right, use_prepare=False)
+        assert tuple(await second.fetchone()) == (21,)
+        assert tuple(await first.fetchone()) == (12,)
+        await first.close()
+        await second.close()
+
+    async def run():
+        mars = {**pooled_mock_context, "mars_enabled": True}
+        async with pool(max_size=2) as manager:
+            for _ in range(2):
+                connection = await core.PyAsyncConnection.connect(
+                    mars, pool=manager, autocommit=True
+                )
+                try:
+                    assert connection.mars_enabled is True
+                    await overlap(connection)
+                finally:
+                    await connection.close()
+            assert mock_tds_server.connection_count() == 1
+            for options in (
+                pooled_mock_context, {**pooled_mock_context, "mars_enabled": False}
+            ):
+                plain = await core.PyAsyncConnection.connect(options, pool=manager)
+                try:
+                    assert plain.mars_enabled is False
+                finally:
+                    await plain.close()
+            # The non-MARS checkouts share one physical connection, never the
+            # idle MARS one; `mars_enabled=False` matches the omitted option.
+            assert mock_tds_server.connection_count() == 2
+            again = await core.PyAsyncConnection.connect(mars, pool=manager)
+            try:
+                assert again.mars_enabled is True
+                await overlap(again)
+            finally:
+                await again.close()
+            assert mock_tds_server.connection_count() == 2
+            manager.disable()
+            direct = await core.PyAsyncConnection.connect(mars, pool=manager)
+            try:
+                assert direct.mars_enabled is True
+                await overlap(direct)
+            finally:
+                await direct.close()
+            assert mock_tds_server.connection_count() == 3
+    asyncio.run(run())
+    deadline = time.monotonic() + 5.0
+    while True:
+        conns = mock_tds_server.get_connections()
+        if len(conns) == 3 and all(c.transport_closed for c in conns):
+            break
+        assert time.monotonic() < deadline, "mock connections did not close"
+        time.sleep(0.01)
+    assert [c.protocol_violations for c in conns] == [[], [], []]
+
+
+def test_pooled_mars_commit_waits_for_a_finished_cursors_response_end(pooled_mock_context):
+    """COMMIT after a cursor read to its end waits until the server finished
+    that response: until its last packet arrives the server refuses it (3981)."""
+    mssql_mock_tds = pytest.importorskip("mssql_mock_tds")
+    query = "SELECT TAIL_ROWS"
+
+    async def run(server):
+        options = {
+            **pooled_mock_context,
+            "server": server.sql_address,
+            "mars_enabled": True,
+        }
+        async with pool() as manager:
+            connection = await core.PyAsyncConnection.connect(
+                options, pool=manager, autocommit=False
+            )
+            try:
+                cursor = connection.cursor()
+                await cursor.execute(query, use_prepare=False)
+                assert [tuple(row) for row in await cursor.fetchall()] == [(1,), (2,)]
+                await connection.commit()
+                await cursor.close()
+            finally:
+                await connection.close()
+
+    with mssql_mock_tds.PyMockTdsServer(port=0, tls=True, empty_eom_delay_ms=300) as server:
+        server.register_int_rows(query, ["n"], [[1], [2]])
+        asyncio.run(run(server))
+        deadline = time.monotonic() + 5.0
+        while True:
+            conns = server.get_connections()
+            if conns and all(c.transport_closed for c in conns):
+                break
+            assert time.monotonic() < deadline, "mock connections did not close"
+            time.sleep(0.01)
+        assert all(c.protocol_violations == [] for c in conns)
+
+
 async def scalar(connection, sql):
     cursor = connection.cursor()
     try:
@@ -338,6 +455,76 @@ def test_live_close_preserves_transaction_intent(sql_context, exit_mode, expecte
                 warnings.warn(
                     f"Test table cleanup failed: {cleanup_error}", RuntimeWarning
                 )
+            finally:
+                await setup.__aexit__(*sys.exc_info())
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ending, expected", [
+    ("commit", 2), ("rollback", 0), ("clean", 2), ("close", 0),
+])
+def test_live_pooled_mars_transaction_and_reuse(sql_context, ending, expected):
+    import sys
+    from uuid import uuid4
+
+    async def run():
+        table = "pool_mars_" + uuid4().hex
+        setup = await core.PyAsyncConnection.connect(sql_context, autocommit=True)
+        try:
+            cursor = setup.cursor()
+            await cursor.execute(f"CREATE TABLE {table}(n int)", use_prepare=False)
+            await cursor.close()
+            mars = {**sql_context, "mars_enabled": True}
+            async with pool() as manager:
+                connection = await core.PyAsyncConnection.connect(
+                    mars, pool=manager, autocommit=False
+                )
+                async with connection:
+                    assert connection.mars_enabled is True
+                    reader, writer = connection.cursor(), connection.cursor()
+                    # Both cursors start the manual-commit transaction at once.
+                    await asyncio.gather(
+                        reader.execute(
+                            "SELECT n FROM (VALUES (1),(2),(3)) AS v(n) ORDER BY n",
+                            use_prepare=False,
+                        ),
+                        writer.execute(
+                            f"INSERT INTO {table} VALUES (1), (2)", use_prepare=False
+                        ),
+                    )
+                    # The reader keeps unread rows through transaction completion.
+                    assert tuple(await reader.fetchone()) == (1,)
+                    assert await scalar(connection, "SELECT @@TRANCOUNT") == 1
+                    spid = await scalar(connection, "SELECT @@SPID")
+                    await scalar(connection, "CREATE TABLE #pool_mars(n int); SELECT 1")
+                    if ending == "commit":
+                        await connection.commit()
+                    elif ending == "rollback":
+                        await connection.rollback()
+                    elif ending == "clean":
+                        await connection.__aexit__(None, None, None)
+                    else:
+                        await connection.close()
+                reused = await core.PyAsyncConnection.connect(
+                    mars, pool=manager, autocommit=True
+                )
+                try:
+                    assert await scalar(reused, "SELECT @@SPID") == spid
+                    assert await scalar(reused, "SELECT @@TRANCOUNT") == 0
+                    assert await scalar(
+                        reused, "SELECT OBJECT_ID('tempdb..#pool_mars')"
+                    ) is None
+                finally:
+                    await reused.close()
+            assert await scalar(setup, f"SELECT COUNT(*) FROM {table}") == expected
+        finally:
+            try:
+                cursor = setup.cursor()
+                try:
+                    await cursor.execute(f"DROP TABLE IF EXISTS {table}", use_prepare=False)
+                finally:
+                    await cursor.close()
             finally:
                 await setup.__aexit__(*sys.exc_info())
     asyncio.run(run())

@@ -393,7 +393,10 @@ nothing the client has read shows. SET options other than `LANGUAGE`, `TEXTSIZE`
 SET is final only if the request that ran it overlapped no other.
 
 **Authoritative source.** Live SQL Server 2025 (`test_mars_live::live_mars_environment_follows_the_request_that_ends_last`),
-which covers `USE` and, of the SET options, only `SET LANGUAGE`;
+which covers `USE` and, of the SET options, only `SET LANGUAGE`; the ODBC e2e variations 66 and 67
+(`mssql-odbc/tests/e2e/tests/attributes_test.cpp`: `SetTxnIsolationAgainAfterMarsCopyBack`,
+`MaxLengthIsSetAgainAfterMarsCopyBack`), which measure the same copy-back for the transaction isolation
+level and `TEXTSIZE` on SQL Server 2025, through `mssql-odbc` and msodbcsql 18.07.0001;
 SQL Server team, *Introducing Multiple Active Result Sets (MARS) (2)*,
 <https://techcommunity.microsoft.com/blog/sqlserver/introducing-multiple-active-result-sets-mars-2/383111>;
 Microsoft Learn, *Enabling Multiple Active Result Sets*, "SQL Server batch execution environment": the

@@ -241,6 +241,9 @@ fn apply_vendor_overrides(params: &mut ConnectionParams, overrides: &VendorConnO
     if let Some(multi_subnet_failover) = overrides.multi_subnet_failover {
         params.multi_subnet_failover = Some(multi_subnet_failover != 0);
     }
+    if let Some(mars_enabled) = overrides.mars_enabled {
+        params.mars_connection = Some(mars_enabled != 0);
+    }
     if let Some(long_as_max) = overrides.long_as_max {
         params.long_as_max = Some(long_as_max);
     }
@@ -272,6 +275,7 @@ fn effective_vendor_settings(
     params: &ConnectionParams,
     connection_is_encrypted: bool,
     multi_subnet_failover: bool,
+    mars_enabled: bool,
 ) -> VendorConnOverrides {
     let mode = encryption_setting(params.encrypt.as_deref());
     let encrypt = match (mode, connection_is_encrypted) {
@@ -285,6 +289,7 @@ fn effective_vendor_settings(
         trust_server_certificate: Some(u32::from(trust)),
         integrated_security: Some(u32::from(params.trusted_connection.unwrap_or(false))),
         multi_subnet_failover: Some(u32::from(multi_subnet_failover)),
+        mars_enabled: Some(u32::from(mars_enabled)),
         long_as_max: Some(params.long_as_max.unwrap_or(0)),
     }
 }
@@ -531,6 +536,7 @@ fn do_connect(
         &params,
         client.is_encrypted(),
         network_policy.enabled,
+        client.is_mars_enabled(),
     ));
     dbc.publish_data_classification_version(client.negotiated_data_classification_version());
     state.identity = ConnectionIdentity {
@@ -576,6 +582,7 @@ fn do_connect(
     state.server_version = client.server_version();
     state.wire.install(client);
     state.applied_max_length = Some(0);
+    state.textsize_generation = state.textsize_generation.wrapping_add(1);
     state.connection_state = ConnectionState::Connected;
     debug!("SQLDriverConnectW: connected successfully");
 
@@ -629,6 +636,9 @@ fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParam
     }
     if let Some(multi_subnet_failover) = params.multi_subnet_failover {
         context.multi_subnet_failover = Some(multi_subnet_failover);
+    }
+    if let Some(mars_connection) = params.mars_connection {
+        context.mars_enabled = mars_connection;
     }
     if let Some(partner) = &params.failover_partner {
         context.failover_partner.clone_from(partner);
@@ -849,7 +859,7 @@ mod tests {
             let (mut params, _) = parse_connection_string(&cs("Server=h;UID=u;<PW>=p")).unwrap();
             params.encrypt = keyword.map(str::to_string);
             assert_eq!(
-                effective_vendor_settings(&params, connection_is_encrypted, true).encrypt,
+                effective_vendor_settings(&params, connection_is_encrypted, true, false).encrypt,
                 Some(code),
                 "keyword {keyword:?}"
             );
@@ -885,6 +895,7 @@ mod tests {
                 trust_server_certificate: Some(0),
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(0),
+                mars_enabled: Some(1),
                 long_as_max: None,
             },
         );
@@ -892,6 +903,7 @@ mod tests {
         assert!(!overridden.trust_server_certificate);
         assert_eq!(overridden.trusted_connection, Some(true));
         assert_eq!(overridden.multi_subnet_failover, Some(false));
+        assert_eq!(overridden.mars_connection, Some(true));
         assert_eq!(overridden.transparent_network_ip_resolution, Some(false));
     }
 
@@ -1042,12 +1054,13 @@ mod tests {
         let (params, _) =
             parse_connection_string(&cs("Server=h;Trusted_Connection=yes;Encrypt=no")).unwrap();
         assert_eq!(
-            effective_vendor_settings(&params, false, true),
+            effective_vendor_settings(&params, false, true, false),
             VendorConnOverrides {
                 encrypt: Some(0),
                 trust_server_certificate: Some(0),
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(1),
+                mars_enabled: Some(0),
                 long_as_max: Some(0),
             }
         );
@@ -1056,9 +1069,10 @@ mod tests {
             "Server=h;MultiSubnetFailover=yes;TransparentNetworkIPResolution=Disabled",
         ))
         .unwrap();
-        let settings = effective_vendor_settings(&params, false, false);
+        let settings = effective_vendor_settings(&params, false, false, true);
         // The captured policy, not the original keyword, controls the getter.
         assert_eq!(settings.multi_subnet_failover, Some(0));
+        assert_eq!(settings.mars_enabled, Some(1));
     }
 
     #[test]
@@ -1094,7 +1108,7 @@ mod tests {
                 );
                 assert_eq!(params.long_as_max, Some(raw));
                 assert_eq!(
-                    effective_vendor_settings(&params, false, false).long_as_max,
+                    effective_vendor_settings(&params, false, false, false).long_as_max,
                     Some(raw)
                 );
             }
@@ -1119,7 +1133,7 @@ mod tests {
             let (params, _) =
                 parse_connection_string(&cs(&format!("Server=h;UID=u;<PW>=p;{keywords}"))).unwrap();
             assert_eq!(
-                effective_vendor_settings(&params, connection_is_encrypted, true)
+                effective_vendor_settings(&params, connection_is_encrypted, true, false)
                     .trust_server_certificate,
                 Some(expected),
                 "{keywords}, encrypted={connection_is_encrypted}"

@@ -11,7 +11,7 @@ use tracing::{debug, error, warn};
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::MutexGuard;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mssql_tds::connection::tds_client::{
     CursorPoll, ExecuteOptions, ResultSet, StatementId, TdsClient,
@@ -201,7 +201,7 @@ fn settle_late_cancellation(
     // A released claim means the complete response was already read, so
     // nothing remains for the signal to abandon.
     let owns_wire = match stmt.parent_dbc().inner.lock() {
-        Ok(state) => state.wire.statement_owner() == Some(statement_handle),
+        Ok(state) => state.wire.owns_statement(statement_handle),
         Err(_) => {
             error!("settling cancellation: dbc mutex poisoned");
             return SQL_ERROR;
@@ -357,11 +357,61 @@ pub(super) fn abort_dae_with_diag(
 
 /// Acquires the connection's TDS client for an execution, enforcing the
 /// connection-busy / not-connected invariants and reserving the wire.
+///
+/// Waiting for a MARS session is part of the execution: the wait ends with the
+/// `SQL_ATTR_QUERY_TIMEOUT` `budget` counted from `started` (`HYT00`) or with
+/// `cancel` (`HY008`), and the budget left for the execution comes back with the
+/// client.
 pub(super) fn claim_connection(
     dbc: &DbcHandle,
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
     op: &str,
+    budget: u32,
+    started: Instant,
+    cancel: &CancelHandle,
+) -> Result<(WireLease, u32), SqlReturn> {
+    let lease = claim_connection_lease(dbc, stmt, statement_handle, op, budget, started, cancel)?;
+    match deduct_query_timeout(budget, started.elapsed()) {
+        Ok(remaining) => Ok((lease, remaining)),
+        Err(()) => Err(fail_with_tds(
+            dbc,
+            stmt,
+            statement_handle,
+            lease,
+            &query_timeout_expired_error(),
+        )),
+    }
+}
+
+/// [`claim_connection`] without a budget, for tests of the claim itself.
+#[cfg(test)]
+pub(super) fn claim_connection_unbounded(
+    dbc: &DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    op: &str,
+) -> Result<WireLease, SqlReturn> {
+    claim_connection(
+        dbc,
+        stmt,
+        statement_handle,
+        op,
+        0,
+        Instant::now(),
+        &CancelHandle::new(),
+    )
+    .map(|(lease, _)| lease)
+}
+
+fn claim_connection_lease(
+    dbc: &DbcHandle,
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    op: &str,
+    budget: u32,
+    started: Instant,
+    cancel: &CancelHandle,
 ) -> Result<WireLease, SqlReturn> {
     let Ok(mut dbc_state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned");
@@ -396,6 +446,63 @@ pub(super) fn claim_connection(
                 dbc_state.last_char_set = char_set;
             }
             Ok(lease)
+        }
+        Err(ClaimError::NeedsAsyncMars) => {
+            let Some(mars_handle) = dbc_state.wire.mars_handle() else {
+                post_claim_error(dbc_state, stmt, ClaimError::NoClient);
+                clear_exec_started(stmt);
+                return Err(SQL_ERROR);
+            };
+            // Drop DBC lock before awaiting MARS reset-wait / recovery / env-resync.
+            drop(dbc_state);
+            // The wait gets what is left of `budget` after the DBC lock, so it ends
+            // at the execution's deadline rather than a fresh one.
+            let admitted = match deduct_query_timeout(budget, started.elapsed()) {
+                Ok(remaining) => dbc.runtime.block_on(mars_handle.acquire_session(
+                    true,
+                    Some(remaining),
+                    Some(cancel),
+                )),
+                Err(()) => Err(query_timeout_expired_error()),
+            };
+            let session = match admitted {
+                Ok(session) => session,
+                Err(error) => {
+                    error!(%error, "{op}: async MARS session acquisition failed");
+                    if let Ok(mut stmt_state) = stmt.inner.lock() {
+                        crate::api::sqlstate::post_tds_error(
+                            &mut stmt_state,
+                            &error,
+                            crate::api::sqlstate::SQLSTATE_08S01,
+                        );
+                    }
+                    clear_exec_started(stmt);
+                    return Err(SQL_ERROR);
+                }
+            };
+            let Ok(mut dbc_state) = dbc.inner.lock() else {
+                error!("{op}: dbc mutex poisoned after MARS acquire");
+                clear_exec_started(stmt);
+                return Err(SQL_ERROR);
+            };
+            match dbc_state
+                .wire
+                .register_async_mars_lease(WireOwner::Statement(statement_handle), session)
+            {
+                Ok(lease) => {
+                    if let Some((code_page, char_set)) = cache {
+                        dbc_state.last_collation_code_page = code_page;
+                        dbc_state.last_char_set = char_set;
+                    }
+                    Ok(lease)
+                }
+                Err(claim_error) => {
+                    error!(?claim_error, "{op}: MARS lease registration failed");
+                    post_claim_error(dbc_state, stmt, claim_error);
+                    clear_exec_started(stmt);
+                    Err(SQL_ERROR)
+                }
+            }
         }
         Err(claim_error) => {
             error!(?claim_error, "{op}: connection is not available");
@@ -5140,7 +5247,7 @@ mod tests {
 
         let other_stmt = unsafe { handle_from_raw::<StmtHandle>(other) };
         assert!(matches!(
-            claim_connection(dbc, other_stmt, other, "SQLExecDirectW"),
+            claim_connection_unbounded(dbc, other_stmt, other, "SQLExecDirectW"),
             Err(SQL_ERROR)
         ));
         assert_last_diag(
@@ -5149,7 +5256,7 @@ mod tests {
         );
 
         unwind_dae_inner(dbc, stmt, h.stmt, None, true);
-        let lease = claim_connection(dbc, other_stmt, other, "SQLExecDirectW")
+        let lease = claim_connection_unbounded(dbc, other_stmt, other, "SQLExecDirectW")
             .expect("the wire is released when the sequence ends");
         return_client_idle(dbc, other, lease);
     }

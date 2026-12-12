@@ -11,7 +11,11 @@ use mssql_tds::{
 };
 use tokio::sync::Mutex;
 
-use crate::{connection::Connection, context::JsClientContext, ffidatatypes::CollationMetadata};
+use crate::{
+    connection::{Connection, MarsRequestRegistry},
+    context::JsClientContext,
+    ffidatatypes::CollationMetadata,
+};
 
 #[macro_use]
 extern crate napi_derive;
@@ -50,9 +54,12 @@ pub async fn connect(context: JsClientContext) -> napi::Result<Connection> {
     match tds_client {
         Ok(client) => {
             let collation = CollationMetadata::from(client.get_collation());
+            let mars_enabled = client.is_mars_enabled();
             let connection = Connection {
                 tds_client: Arc::new(Mutex::new(client)),
                 collation: Some(collation),
+                mars_enabled,
+                mars_requests: MarsRequestRegistry::new(),
             };
             Ok(connection)
         }

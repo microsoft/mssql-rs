@@ -89,12 +89,13 @@ impl CursorCleanup {
         let mut cleanup_guard =
             SessionOperationGuard::new(self.session_state.clone(), claim.operation_id);
         let (result, has_open_batch, info_messages) = {
-            let mut client = match self.client.lock_operation(claim.operation_id).await {
+            let mut client = match self.client.lock_cursor_operation(claim.operation_id).await {
                 Ok(client) => client,
                 Err(ClaimError::Closing | ClaimError::Closed) => {
                     cleanup_guard.settle(false);
                     self.clear_result_state();
                     self.closed.store(true, Ordering::Release);
+                    self.client.remove_mars_request(self.cursor_id);
                     return Ok(());
                 }
                 Err(error) => {
@@ -124,6 +125,7 @@ impl CursorCleanup {
         // Cleanup consumes the close attempt even when draining or unprepare fails.
         self.clear_result_state();
         self.closed.store(true, Ordering::Release);
+        self.client.remove_mars_request(self.cursor_id);
         result.map_err(|error| map_tds_error("Cursor close failed", error, info_messages))?;
         Ok(())
     }
@@ -804,6 +806,115 @@ asyncio.run(run())
                     .contains("Cannot commit a broken connection")
             );
             assert_eq!(transport.lock().unwrap().len(), initial_bytes);
+        });
+    }
+
+    /// The commit that closes a MARS connection, and whether any transaction
+    /// manager request (MS-TDS 2.2.6.9) reached the mock while another
+    /// request was pending, which SQL Server refuses with error 3981.
+    async fn close_with_commit(
+        connection: &Arc<LogicalConnection>,
+        store: &tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>,
+    ) -> (PyResult<()>, Vec<u16>, Vec<u16>) {
+        let closed = LogicalConnection::wait_closed(connection.start_close(
+            crate::async_handle::CloseMode::Commit,
+            crate::async_handle::CLOSE_TIMEOUT,
+            None,
+        ))
+        .await;
+        let sent = crate::async_handle::transaction_request_types(store).await;
+        let store = store.lock().await;
+        let beside_pending = store
+            .all()
+            .keys()
+            .filter_map(|&id| store.smp_details(id))
+            .flat_map(|smp| smp.tm_requests_beside_pending.iter().copied())
+            .collect();
+        (closed, sent, beside_pending)
+    }
+
+    /// The finalizer of a MARS cursor collected with unread rows inside a
+    /// transaction drains its request before giving it back, so the session
+    /// stays usable and the transaction commits with no request pending.
+    #[test]
+    fn mars_finalizer_drains_a_collected_cursor_inside_a_transaction() {
+        const TM_COMMIT_XACT: u16 = 7; // MS-TDS 2.2.6.9
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        runtime.block_on(async {
+            let (connection, store, shutdown) =
+                crate::async_handle::mars_connection_with_pending_cursor(
+                    mssql_mock_tds::SmpMockConfig::default(),
+                )
+                .await;
+            let state = connection.state.clone();
+            let cursor = PyAsyncCursor::new(
+                connection.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                state.clone(),
+                1,
+                0,
+            );
+            let claim = state.claim_cursor_close(1).unwrap();
+            assert!(claim.drain_previous);
+            super::FinalizerCleanup {
+                cleanup: Some(cursor.cleanup().unwrap()),
+                completion_guard: FinalizerCompletionGuard::new(state.clone(), 1),
+            }
+            .run(claim)
+            .await;
+            assert!(!state.is_broken());
+
+            let (closed, sent, beside_pending) = close_with_commit(&connection, &store).await;
+            assert!(closed.is_ok(), "{closed:?}");
+            assert_eq!(sent.last(), Some(&TM_COMMIT_XACT), "{sent:?}");
+            assert!(beside_pending.is_empty(), "{beside_pending:?}");
+            drop(cursor);
+            drop(connection);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
+            let _ = shutdown.send(());
+        });
+    }
+
+    /// A finalizer that finds its MARS cursor's fetch still running skips its
+    /// cleanup without breaking the session, and leaves the cursor's request to
+    /// the connection, whose close drains it before the COMMIT.
+    #[test]
+    fn mars_finalizer_skipped_while_busy_leaves_the_request_to_close() {
+        const TM_COMMIT_XACT: u16 = 7; // MS-TDS 2.2.6.9
+        let runtime = pyo3_async_runtimes::tokio::get_runtime();
+        runtime.block_on(async {
+            let (connection, store, shutdown) =
+                crate::async_handle::mars_connection_with_pending_cursor(
+                    mssql_mock_tds::SmpMockConfig::default(),
+                )
+                .await;
+            let state = connection.state.clone();
+            let cursor = PyAsyncCursor::new(
+                connection.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                state.clone(),
+                1,
+                0,
+            );
+            cursor.cleanup_required.store(true, Ordering::Release);
+            let fetch = state.claim_fetch(1).unwrap();
+            drop(cursor);
+            assert_eq!(state.lifecycle(), ConnectionLifecycle::Open);
+            assert!(!state.is_broken());
+            assert!(matches!(
+                state.finish_fetch(fetch.operation_id, fetch.fetch_id, false, true),
+                crate::async_session::FetchCompletion::Published
+            ));
+
+            let (closed, sent, beside_pending) = close_with_commit(&connection, &store).await;
+            assert!(closed.is_ok(), "{closed:?}");
+            assert_eq!(sent.last(), Some(&TM_COMMIT_XACT), "{sent:?}");
+            assert!(beside_pending.is_empty(), "{beside_pending:?}");
+            drop(connection);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
+            let _ = shutdown.send(());
         });
     }
 

@@ -31,9 +31,14 @@ Crate-specific rules for the `mssql-rs/` crate (high-level Tiberius-style Rust d
   [mssql-rs/docs/data-api-compatibility.md](../../mssql-rs/docs/data-api-compatibility.md).
 - Parameter conversions (`ToSql::to_sql`, `IntoSql::into_sql`, `Query::bind`, `IntoRow::into_row`)
   are fallible (`Result`) and must fail before starting wire I/O or invalidating the connection.
-- Preserve cancellation semantics: dropping an in-flight I/O future marks the connection dead so
+- Preserve cancellation semantics: dropping an in-flight `Client` I/O future marks the connection dead so
   `is_connection_dead()` reports true and deadpool `TdsManager` discards it rather than recycling
-  a desynchronized session.
+  a desynchronized session. On a MARS connection, dropping an in-flight `Request` operation poisons
+  that request, and dropping the `Request` settles its session when safe so the client and sibling
+  requests stay usable. An unfinished request that ran inside or changed the shared transaction,
+  carried a dispatched unacknowledged reset, or is already unsettleable retires the physical
+  connection immediately even if transport cleanup could otherwise succeed, as does failed or
+  timed-out settlement ([mssql-rs/README.md](../../mssql-rs/README.md)).
 - Keep `TdsManager` default recycling on native `RESETCONNECTION` (`reset_session()`), with
   `RecyclingMethod::Ping` remaining zero-I/O cached health check.
 - Redact secrets (passwords, access tokens) in `Debug` output for `Config` and `AuthMethod`.

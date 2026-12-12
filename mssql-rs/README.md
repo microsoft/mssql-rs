@@ -135,6 +135,29 @@ Unpolled futures, unused bulk builders, and buffered result streams do not poiso
 the connection. Completed SQL errors retain the native driver's liveness outcome.
 A failed or cancelled session reset always retires the connection.
 
+On a MARS connection, dropping an in-flight operation of a `Request` handle
+poisons that `Request`: its later operations fail with
+`Error::Tds(mssql_tds::error::Error::UsageError(...))`. Dropping the `Request`
+hands its unfinished session to the driver's cleanup. When the driver settles
+the session, the client and its other requests stay usable; drop the poisoned
+`Request` and create a new one. However, if the unfinished request ran inside
+or changed the shared transaction (including dropping a `Request` with unread
+stream rows without calling `close()`), carried a dispatched unacknowledged
+reset, or is already unsettleable (for example an `ATTENTION` is already
+outstanding), the driver retires the physical connection immediately even if
+transport cleanup could otherwise succeed. It also retires the physical
+connection if background cleanup cannot settle the session (for example an
+`ATTENTION` the server does not acknowledge in time, or a failed read or
+write): check `is_connection_dead()` on the client or any request, and discard
+the client.
+
+A MARS connection that broke while idle is recovered by the next statement that
+needs it (`Config::connect_retry_count`). The driver revokes every `Request`
+created before the recovery except the one that recovered it: a statement on a
+revoked request fails with `UsageError` before anything is sent, while
+`is_connection_dead()` stays `false`. This crate does not replace a revoked
+request; create a new one with `Client::request`.
+
 Cancellation does not guarantee that SQL stopped executing or rolled back, so
 do not automatically retry writes. Native cooperative cancellation requires
 polling through cleanup; an external timeout that drops the operation is different.

@@ -110,6 +110,8 @@ pub(crate) struct VendorConnOverrides {
     pub(crate) integrated_security: Option<u32>,
     /// `SQL_COPT_SS_MULTISUBNET_FAILOVER` (1248): `0` or `1`.
     pub(crate) multi_subnet_failover: Option<u32>,
+    /// `SQL_COPT_SS_MARS_ENABLED` (1224): `0` (`SQL_MARS_ENABLED_NO`) or `1` (`SQL_MARS_ENABLED_YES`).
+    pub(crate) mars_enabled: Option<u32>,
     /// Raw pointer-sized attribute; only SQL_XL_ON enables MAX. Get returns
     /// its low SQLUINTEGER, matching msodbcsql's dwOptions/GetParamValue pair.
     pub(crate) long_as_max: Option<usize>,
@@ -253,6 +255,13 @@ pub(crate) struct DbcState {
     pub(crate) stmt_max_length: usize,
     /// Last driver-issued TEXTSIZE (ODBC 0 = server -1); unknown after a failed SET.
     pub(crate) applied_max_length: Option<usize>,
+    /// Monotonic count of TEXTSIZE invalidations and resets on this connection.
+    ///
+    /// `apply_statement_options` clears [`applied_max_length`](Self::applied_max_length)
+    /// and bumps this count before sending `SET TEXTSIZE`, then publishes
+    /// `Some(requested)` only if the count is unchanged and `has_run_alone()`
+    /// holds under the same DBC lock.
+    pub(crate) textsize_generation: u64,
     /// Non-secret identity of the current session, answering `SQLGetInfo`'s
     /// `SQL_DATA_SOURCE_NAME` and `SQL_SERVER_NAME` without a round trip.
     /// Populated on a successful connect, cleared on disconnect.
@@ -515,6 +524,7 @@ impl DbcHandle {
                 stmt_query_timeout: 0,
                 stmt_max_length: 0,
                 applied_max_length: Some(0),
+                textsize_generation: 0,
                 identity: ConnectionIdentity::default(),
                 session_generation: 0,
                 catalog_procedures: Default::default(),

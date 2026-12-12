@@ -1469,3 +1469,614 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+/// A MARS mock with `queries` registered as `n` integer rows, and a factory
+/// that opens `clients` real MARS connections to it.
+async fn mars_pool_factory(
+    config: mssql_mock_tds::SmpMockConfig,
+    queries: &[(&str, usize)],
+    clients: usize,
+) -> (
+    Factory,
+    Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
+    Arc<tokio::sync::Mutex<mssql_mock_tds::QueryRegistry>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType,
+    };
+    use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use mssql_tds::core::EncryptionSetting;
+
+    let server = MockTdsServer::new("127.0.0.1:0")
+        .await
+        .unwrap()
+        .with_smp_config(config);
+    let address = server.local_addr();
+    {
+        let registry = server.query_registry();
+        let mut registry = registry.lock().await;
+        for &(sql, rows) in queries {
+            let rows = (0..rows)
+                .map(|n| Row::new(vec![ColumnValue::Int(n as i32)]))
+                .collect();
+            registry.register(
+                sql,
+                QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows),
+            );
+        }
+    }
+    let store = server.connection_store();
+    let registry = server.query_registry();
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(server.run_with_shutdown(shutdown_rx));
+    let mut opened = VecDeque::new();
+    for _ in 0..clients {
+        let mut context = ClientContext::default();
+        context.user_name = "sa".into();
+        context.password = "MockPass123!".into();
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+        context.mars_enabled = true;
+        let mut client = TdsConnectionProvider
+            .create_client(
+                context,
+                &format!("tcp:{},{}", address.ip(), address.port()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(client.is_mars_enabled());
+        client.wait_for_mars_idle(Some(10), None).await.unwrap();
+        opened.push_back(OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: spec().expected_auth().clone(),
+                expiry: TokenExpiry::NonToken,
+            },
+        ));
+    }
+    let factory = Factory {
+        clients: Mutex::new(opened),
+        calls: AtomicUsize::new(0),
+    };
+    (factory, store, registry, shutdown)
+}
+
+/// Executes `sql` on cursor `cursor_id`, leaving its results unread.
+async fn mars_execute(
+    connection: &LogicalConnection,
+    cursor_id: crate::async_session::CursorId,
+    sql: &str,
+) -> crate::async_session::OperationId {
+    let claim = connection.state.claim_execute(cursor_id).unwrap();
+    let mut cursor = connection
+        .lock_cursor_operation(claim.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        cursor
+            .execute(
+                sql.into(),
+                mssql_tds::connection::tds_client::ExecuteOptions::default()
+            )
+            .await
+            .unwrap(),
+        mssql_tds::connection::tds_client::StatementResult::Rows
+    );
+    drop(cursor);
+    assert!(connection.state.finish_execute(claim.operation_id, true));
+    claim.operation_id
+}
+
+/// Fetches one row of cursor `cursor_id`'s result set.
+async fn mars_fetch(
+    connection: &LogicalConnection,
+    cursor_id: crate::async_session::CursorId,
+) -> Option<i32> {
+    use mssql_tds::datatypes::column_values::ColumnValues;
+    use mssql_tds::datatypes::row_writer::DefaultRowWriter;
+
+    let claim = connection.state.claim_fetch(cursor_id).unwrap();
+    let mut cursor = connection
+        .lock_cursor_operation(claim.operation_id)
+        .await
+        .unwrap();
+    let mut writer = DefaultRowWriter::new(1);
+    let row = cursor.next_row_into(&mut writer).await.unwrap().then(|| {
+        match writer.take_row().as_slice() {
+            [ColumnValues::Int(n)] => *n,
+            other => panic!("unexpected row {other:?}"),
+        }
+    });
+    let has_open_batch = cursor.has_open_batch();
+    drop(cursor);
+    assert_eq!(
+        connection.state.finish_fetch(
+            claim.operation_id,
+            claim.fetch_id,
+            row.is_none(),
+            has_open_batch
+        ),
+        crate::async_session::FetchCompletion::Published
+    );
+    row
+}
+
+fn pooled(lease: crate::pool::session::PoolLease) -> Arc<LogicalConnection> {
+    Arc::new(LogicalConnection::from_handle(
+        ConnHandle::Pooled(Box::new(lease)),
+        CLOSE_TIMEOUT,
+    ))
+}
+
+/// Cursors of a pooled MARS connection run on requests of their own, and
+/// closing with results unread returns a quiescent physical connection that
+/// the next checkout reuses, with no stale request admitted.
+#[test]
+fn pooled_mars_cursors_overlap_and_release_for_reuse() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT A", 3), ("SELECT BIG", 50_000)],
+            1,
+        )
+        .await;
+        let mut lease = acquire(&manager, &factory).await;
+        let physical = lease.client_mut().client_connection_id();
+        let connection = pooled(lease);
+        assert!(connection.is_mars_enabled());
+
+        mars_execute(&connection, 1, "SELECT A").await;
+        assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+        // Cursor 2 runs while cursor 1 still has unread rows.
+        mars_execute(&connection, 2, "SELECT BIG").await;
+        assert_eq!(mars_fetch(&connection, 2).await, Some(0));
+        assert_eq!(mars_fetch(&connection, 1).await, Some(1));
+        assert_eq!(mars_fetch(&connection, 2).await, Some(1));
+
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .expect("close drains both cursors and returns the lease");
+
+        let mut next = acquire(&manager, &factory).await;
+        assert_eq!(next.client_mut().client_connection_id(), physical);
+        assert_eq!(next.client_mut().active_mars_request_count(), 0);
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        let reused = pooled(next);
+        mars_execute(&reused, 1, "SELECT A").await;
+        assert_eq!(mars_fetch(&reused, 1).await, Some(0));
+        LogicalConnection::wait_closed(reused.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// A request created from a lease is revoked when the lease is released, so
+/// it cannot run on the connection's next borrower.
+#[test]
+fn pooled_mars_release_revokes_requests_of_the_previous_borrower() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT A", 1)],
+            1,
+        )
+        .await;
+        let lease = acquire(&manager, &factory).await;
+        let mut stale = lease.create_mars_request().unwrap();
+        let connection = pooled(lease);
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+
+        let next = acquire(&manager, &factory).await;
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        assert!(stale.execute("SELECT A".into(), ()).await.is_err());
+        let reused = pooled(next);
+        mars_execute(&reused, 1, "SELECT A").await;
+        assert_eq!(mars_fetch(&reused, 1).await, Some(0));
+        LogicalConnection::wait_closed(reused.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        manager.shutdown().await.unwrap();
+        drop(stale);
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// Inside a transaction, close with COMMIT drains a cursor with unsent output
+/// and waits for a settling session before the COMMIT (either would fail with
+/// 3981), then returns the connection for reuse.
+#[test]
+fn pooled_mars_commit_on_close_drains_and_settles_before_reuse() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        for tail in [false, true] {
+            let manager = manager();
+            let (factory, store, _registry, shutdown) = mars_pool_factory(
+                mssql_mock_tds::SmpMockConfig {
+                    empty_eom_after_response: tail,
+                    empty_eom_delay: tail.then_some(Duration::from_millis(300)),
+                    ..Default::default()
+                },
+                &[("SELECT BIG", 50_000), ("SELECT A", 1)],
+                1,
+            )
+            .await;
+            let mut lease = acquire(&manager, &factory).await;
+            let physical = lease.client_mut().client_connection_id();
+            lease
+                .client_mut()
+                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .await
+                .unwrap();
+            lease
+                .client_mut()
+                .wait_for_mars_idle(Some(5), None)
+                .await
+                .unwrap();
+            let connection = pooled(lease);
+            if tail {
+                mars_execute(&connection, 1, "SELECT A").await;
+                assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+                assert_eq!(mars_fetch(&connection, 1).await, None);
+            } else {
+                mars_execute(&connection, 1, "SELECT BIG").await;
+                assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+            }
+            LogicalConnection::wait_closed(connection.start_close(
+                CloseMode::Commit,
+                CLOSE_TIMEOUT,
+                None,
+            ))
+            .await
+            .unwrap_or_else(|error| panic!("tail {tail}: {error}"));
+            assert_eq!(
+                crate::async_handle::transaction_request_types(&store).await,
+                vec![5, 7],
+                "tail {tail}: BEGIN, then one COMMIT"
+            );
+            let mut next = acquire(&manager, &factory).await;
+            assert_eq!(next.client_mut().client_connection_id(), physical);
+            assert!(!next.client_mut().has_active_transaction());
+            assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+            drop(next);
+            manager.shutdown().await.unwrap();
+            drop(factory);
+            crate::async_handle::assert_no_protocol_violations(&store).await;
+            let _ = shutdown.send(());
+        }
+    });
+}
+
+/// A cursor request dropped with unread results inside a transaction retires
+/// the physical MARS connection (`TdsRequest` drop): close must discard it,
+/// and the pool opens another.
+#[test]
+fn pooled_mars_dirty_drop_in_a_transaction_discards_the_connection() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT BIG", 50_000)],
+            2,
+        )
+        .await;
+        let mut lease = acquire(&manager, &factory).await;
+        let physical = lease.client_mut().client_connection_id();
+        lease
+            .client_mut()
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        let connection = pooled(lease);
+        mars_execute(&connection, 1, "SELECT BIG").await;
+        assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+        connection.remove_mars_request(1);
+        assert!(
+            !connection.state.is_broken(),
+            "only the physical connection retired"
+        );
+
+        // Whether cleanup reports the retired connection or not, it must not
+        // return it to the pool.
+        let _ = LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await;
+        let mut next = acquire(&manager, &factory).await;
+        assert_ne!(next.client_mut().client_connection_id(), physical);
+        assert_eq!(factory.calls.load(Ordering::SeqCst), 2);
+        drop(next);
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// Cleanup that cannot settle a cursor's session within its budget discards
+/// the connection, sends no COMMIT, and frees its pool capacity.
+#[test]
+fn pooled_mars_cleanup_past_its_budget_discards_and_frees_capacity() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(Duration::from_millis(1500)),
+                ..Default::default()
+            },
+            &[("SELECT A", 1)],
+            2,
+        )
+        .await;
+        let mut lease = acquire(&manager, &factory).await;
+        let physical = lease.client_mut().client_connection_id();
+        lease
+            .client_mut()
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await
+            .unwrap();
+        lease
+            .client_mut()
+            .wait_for_mars_idle(Some(5), None)
+            .await
+            .unwrap();
+        let connection = pooled(lease);
+        mars_execute(&connection, 1, "SELECT A").await;
+        assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+        assert_eq!(mars_fetch(&connection, 1).await, None);
+
+        let start = Instant::now();
+        let closed = LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Commit,
+            Duration::from_millis(300),
+            None,
+        ))
+        .await;
+        assert!(closed.is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            crate::async_handle::transaction_request_types(&store).await,
+            vec![5],
+            "no COMMIT sent"
+        );
+        let mut next = acquire(&manager, &factory).await;
+        assert_ne!(next.client_mut().client_connection_id(), physical);
+        drop(next);
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// A pooled lease creates MARS requests only on the pool's runtime.
+#[test]
+fn pooled_mars_request_creation_rejects_a_foreign_runtime() {
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    let (manager, factory, store, shutdown) = runtime.block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) =
+            mars_pool_factory(mssql_mock_tds::SmpMockConfig::default(), &[], 1).await;
+        (manager, factory, store, shutdown)
+    });
+    let lease = runtime.block_on(acquire(&manager, &factory));
+    let lease = std::thread::spawn(move || {
+        let foreign = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        foreign.block_on(async {
+            assert!(matches!(
+                lease.create_mars_request(),
+                Err(PoolError::InvalidRequest {
+                    field: "runtime",
+                    ..
+                })
+            ));
+        });
+        lease
+    })
+    .join()
+    .unwrap();
+    runtime.block_on(async {
+        assert!(lease.create_mars_request().is_ok());
+        drop(lease);
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+/// Close racing a cursor's first request creation never leaves a request
+/// that can run on a pooled connection: the late claim fails, and the next
+/// borrower gets an idle connection (close cancels the claim, so the
+/// conservative discard policy may open a fresh one).
+#[test]
+fn pooled_mars_close_racing_request_creation_returns_an_idle_connection() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT A", 1)],
+            2,
+        )
+        .await;
+        let lease = acquire(&manager, &factory).await;
+        let connection = pooled(lease);
+        let claim = connection.state.claim_execute(1).unwrap();
+        let close = connection.start_close(CloseMode::Rollback, CLOSE_TIMEOUT, None);
+        assert!(
+            connection
+                .lock_cursor_operation(claim.operation_id)
+                .await
+                .is_err()
+        );
+        let _ = LogicalConnection::wait_closed(close).await;
+
+        let mut next = acquire(&manager, &factory).await;
+        let client = next.client_mut();
+        assert!(!client.is_connection_dead());
+        assert_eq!(client.active_mars_request_count(), 0);
+        let reused = pooled(next);
+        mars_execute(&reused, 1, "SELECT A").await;
+        assert_eq!(mars_fetch(&reused, 1).await, Some(0));
+        LogicalConnection::wait_closed(reused.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// A server error on one cursor leaves its sibling streaming, and the pooled
+/// connection is reused afterwards.
+#[test]
+fn pooled_mars_sql_error_on_one_cursor_keeps_the_sibling_and_the_connection() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT BIG", 50_000)],
+            1,
+        )
+        .await;
+        registry.lock().await.register(
+            "SELECT FAILS",
+            mssql_mock_tds::QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50000,
+                16,
+                "cursor 2 failed",
+            )),
+        );
+        let mut lease = acquire(&manager, &factory).await;
+        let physical = lease.client_mut().client_connection_id();
+        let connection = pooled(lease);
+        mars_execute(&connection, 1, "SELECT BIG").await;
+        assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+
+        let claim = connection.state.claim_execute(2).unwrap();
+        let mut failing = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .unwrap();
+        let failed = failing
+            .execute(
+                "SELECT FAILS".into(),
+                mssql_tds::connection::tds_client::ExecuteOptions::default(),
+            )
+            .await;
+        assert!(
+            matches!(failed, Err(mssql_tds::error::Error::SqlServerError { .. })),
+            "{failed:?}"
+        );
+        drop(failing);
+        assert!(connection.state.finish_execute(claim.operation_id, false));
+
+        assert_eq!(mars_fetch(&connection, 1).await, Some(1));
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        let mut next = acquire(&manager, &factory).await;
+        assert_eq!(next.client_mut().client_connection_id(), physical);
+        drop(next);
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}
+
+/// An acknowledged ATTENTION on one cursor leaves its sibling streaming, and
+/// release returns the connection only once it is idle.
+#[test]
+fn pooled_mars_acknowledged_cancel_keeps_the_sibling_and_releases_idle() {
+    pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+        let manager = manager();
+        let (factory, store, _registry, shutdown) = mars_pool_factory(
+            mssql_mock_tds::SmpMockConfig::default(),
+            &[("SELECT BIG", 50_000), ("SELECT OTHER", 50_000)],
+            1,
+        )
+        .await;
+        let lease = acquire(&manager, &factory).await;
+        let connection = pooled(lease);
+        mars_execute(&connection, 1, "SELECT BIG").await;
+        mars_execute(&connection, 2, "SELECT OTHER").await;
+        assert_eq!(mars_fetch(&connection, 1).await, Some(0));
+        assert_eq!(mars_fetch(&connection, 2).await, Some(0));
+
+        let claim = connection.state.claim_fetch(2).unwrap();
+        let mut cancelled = connection
+            .lock_cursor_operation(claim.operation_id)
+            .await
+            .unwrap();
+        assert!(
+            cancelled
+                .send_attention_with_timeout(Duration::from_secs(5))
+                .await
+                .unwrap()
+        );
+        assert!(!cancelled.has_open_batch());
+        drop(cancelled);
+        connection.state.release_operation(claim.operation_id);
+
+        assert_eq!(mars_fetch(&connection, 1).await, Some(1));
+        LogicalConnection::wait_closed(connection.start_close(
+            CloseMode::Rollback,
+            CLOSE_TIMEOUT,
+            None,
+        ))
+        .await
+        .unwrap();
+        let mut next = acquire(&manager, &factory).await;
+        assert_eq!(next.client_mut().active_mars_request_count(), 0);
+        assert!(!next.client_mut().reset_pending());
+        drop(next);
+        manager.shutdown().await.unwrap();
+        drop(factory);
+        crate::async_handle::assert_no_protocol_violations(&store).await;
+        let _ = shutdown.send(());
+    });
+}

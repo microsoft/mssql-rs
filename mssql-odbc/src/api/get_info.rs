@@ -967,9 +967,10 @@ fn sql_get_info_w_safe(
             // While a data-at-execution sequence owns the client, fall back to
             // the value cached when that execution claimed it.
             let collation = match state.wire.client() {
-                Some(client) => {
-                    collation_seq_string(client.collation_code_page(), client.char_set())
-                }
+                Some(client) => collation_seq_string(
+                    client.collation_code_page(),
+                    client.current_char_set().as_deref(),
+                ),
                 None => collation_seq_string(
                     state.last_collation_code_page,
                     state.last_char_set.as_deref(),
@@ -987,6 +988,8 @@ fn sql_get_info_w_safe(
             // 0 means "no stated limit" per ODBC.
             write_u16(info_value_ptr, 0, string_length_ptr)
         }
+        // Measured on retail msodbcsql18 (SQL_DRIVER_VER=18.07.0001, direct DLL and
+        // Windows DM): SQL_ACTIVE_STATEMENTS returns 1 even when MARS_Connection=Yes.
         SQL_ACTIVE_STATEMENTS => write_u16(info_value_ptr, 1, string_length_ptr),
         SQL_DRIVER_NAME => write_wide_str(
             &mut state,
@@ -1280,7 +1283,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
     // leaves `DBUserName` untouched on a failed refresh and keeps answering
     // from it, retrying on the next call because `ExecImmediate` returning
     // `SQL_ERROR` skips the `CONN_ST_REFRESH_UDT` clear (`sqlccmd.cpp:10387`).
-    let (busy_fallback, timeout_secs) = {
+    let (busy_fallback, snapshot_generation, timeout_secs) = {
         let Ok(state) = dbc.inner.lock() else {
             error!("SQLGetInfoW(SQL_USER_NAME): dbc mutex poisoned");
             return String::new();
@@ -1305,10 +1308,12 @@ fn database_user_name(dbc: &DbcHandle) -> String {
             // case-sensitive instance can hold both `Sales` and `sales`.
             //
             // While another statement holds the client neither can be read, so
-            // the entry is taken as current.
+            // the entry is taken as current. Under MARS the key is only evidence
+            // while the environment is known (see `secondary_lookup::cache_is_current`).
             Some(cached)
                 if state.wire.client().is_none_or(|client| {
-                    client.database() == cached.catalog
+                    client.is_environment_known()
+                        && client.current_database() == cached.catalog
                         && client.database_change_count() == cached.database_change_count
                 }) =>
             {
@@ -1328,7 +1333,7 @@ fn database_user_name(dbc: &DbcHandle) -> String {
         // There is no statement here to take `SQL_ATTR_QUERY_TIMEOUT` from:
         // `SQLGetInfo` is a connection-level call, and msodbcsql reaches for
         // the connection timeout for exactly that reason.
-        (stale, dbc.connection_timeout())
+        (stale, state.session_generation, dbc.connection_timeout())
     };
 
     // The claim returns the cache entry with the client, read under its own
@@ -1339,9 +1344,11 @@ fn database_user_name(dbc: &DbcHandle) -> String {
     // that, since by then the claim has already read the new session's
     // generation. Reading it here means there is no window to catch: a fresh
     // connect clears the entry, so the claim simply finds nothing.
-    let Some((mut client, generation, fallback)) = try_claim_idle_dbc_client(dbc) else {
+    let Some((mut client, generation, fallback, timeout_secs)) =
+        try_claim_idle_dbc_client(dbc, timeout_secs)
+    else {
         debug!("SQLGetInfoW(SQL_USER_NAME): connection is busy; reporting the cached value");
-        return busy_fallback;
+        return cached_user_name_after_refusal(dbc, busy_fallback, snapshot_generation);
     };
     let outcome = dbc
         .runtime
@@ -1393,6 +1400,24 @@ fn database_user_name(dbc: &DbcHandle) -> String {
         cache,
         fallback,
     )
+}
+
+/// The value to report when the lookup could not claim the connection.
+///
+/// `fallback` was read before the claim, which may have waited for MARS
+/// admission with the lock released. If the session turned over meanwhile, that
+/// value describes a closed session; like [`publish_lookup`], report nothing
+/// rather than attach it to the new one.
+fn cached_user_name_after_refusal(dbc: &DbcHandle, fallback: String, generation: u64) -> String {
+    match dbc.inner.lock() {
+        Ok(state)
+            if state.session_generation == generation
+                && state.connection_state == ConnectionState::Connected =>
+        {
+            fallback
+        }
+        _ => String::new(),
+    }
 }
 
 /// Hands the claimed client back and installs the cache entry **in one critical
@@ -1680,7 +1705,7 @@ fn collation_seq_string(code_page: Option<u16>, char_set: Option<&str>) -> Strin
 pub(super) fn collation_cache_inputs(client: &TdsClient) -> (Option<u16>, Option<String>) {
     let code_page = client.collation_code_page();
     let char_set = if collation_seq_name(code_page).is_none() {
-        client.char_set().map(str::to_string)
+        client.current_char_set().map(std::borrow::Cow::into_owned)
     } else {
         None
     };
@@ -2806,6 +2831,27 @@ mod tests {
         );
     }
 
+    /// The value is database-scoped, so an answer read while a MARS switch held
+    /// is not reported once a batch that overlapped the switch copied `master`
+    /// back: the cache key still names `tempdb`.
+    #[test]
+    fn user_name_is_read_again_after_a_mars_copy_back() {
+        use crate::test_support::{MockServer, mars_switch_undone_by_a_sibling};
+
+        let server = MockServer::start();
+        server.register_query(DATABASE_USER_NAME_QUERY, user_name_row("tempdb_user"));
+        let mut h = TestHandles::with_env_dbc();
+        mars_switch_undone_by_a_sibling(&mut h, &server, |h| {
+            assert_eq!(get_wide_str(h.dbc, SQL_USER_NAME).1, "tempdb_user");
+        });
+        server.register_query(DATABASE_USER_NAME_QUERY, user_name_row("master_user"));
+
+        assert_eq!(
+            get_wide_str(h.dbc, SQL_USER_NAME),
+            (SQL_SUCCESS, "master_user".to_string(), 22)
+        );
+    }
+
     /// A `USE` the driver did not issue still reaches the client as an
     /// ENVCHANGE, so the catalog key — not just the attribute path — has to
     /// invalidate the entry. Driven directly here because the mock server does
@@ -3270,6 +3316,31 @@ mod tests {
         );
     }
 
+    /// A reset takes the client out of the DBC like any other claim, so
+    /// `SQL_COLLATION_SEQ` answers from the fallback fields while it runs. The
+    /// reset claim must refresh them first, as `try_claim_idle_dbc_client` does.
+    #[test]
+    fn collation_seq_stays_answerable_while_a_reset_holds_the_client() {
+        use crate::api::txn::{claim_dbc_client_for_reset, release_dbc_client};
+
+        let (h, _server) = user_name_fixture(user_name_row("dbo"));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let live = get_wide_str(h.dbc, odbc::SQL_COLLATION_SEQ).1;
+        dbc.inner.lock().unwrap().last_collation_code_page = Some(437);
+        assert_eq!(collation_seq_name(Some(437)), Some("Code page 437"));
+
+        let lease = claim_dbc_client_for_reset(dbc, "test").unwrap();
+        assert!(dbc.inner.lock().unwrap().wire.client().is_none());
+
+        assert_eq!(
+            get_wide_str(h.dbc, odbc::SQL_COLLATION_SEQ).1,
+            live,
+            "while the reset holds the client, SQL_COLLATION_SEQ must still describe this \
+             connection — not whatever was left in the fallback fields"
+        );
+        assert!(release_dbc_client(dbc, lease));
+    }
+
     /// A drain failure *after* the name was read must not throw the name away.
     /// msodbcsql has already written `DBUserName` in `SQLGetData` by the time
     /// it calls `SQLMoreResults`, so the value survives a later failure — the
@@ -3444,8 +3515,8 @@ mod tests {
         let (h, _server) = user_name_fixture(user_name_row("dbo"));
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
 
-        let (client, generation, _) =
-            try_claim_idle_dbc_client(dbc).expect("fixture leaves the connection idle");
+        let (client, generation, _, _) =
+            try_claim_idle_dbc_client(dbc, 0).expect("fixture leaves the connection idle");
         assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
 
         // The generation is deliberately unchanged — a disconnect alone does
@@ -3468,6 +3539,41 @@ mod tests {
         );
         assert_eq!(state.connection_state, ConnectionState::Disconnected);
         assert!(state.database_user_name.is_none());
+    }
+
+    /// The busy path's fallback is read before the claim, which can wait for
+    /// MARS admission with the lock released. If the session turned over
+    /// during that wait, the fallback names the old session's principal and
+    /// must not be reported for the new one; same session keeps it.
+    #[test]
+    fn user_name_busy_fallback_is_dropped_when_the_session_turned_over() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::test_support::connect_to_mock_with;
+
+        let (h, server) = user_name_fixture(user_name_row("dbo"));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let generation = dbc.inner.lock().unwrap().session_generation;
+        let fallback = || "dbo".to_string();
+
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "dbo"
+        );
+
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "",
+            "a disconnected handle reports no principal"
+        );
+
+        assert_eq!(connect_to_mock_with(&h, &server, ""), SQL_SUCCESS);
+        assert_ne!(dbc.inner.lock().unwrap().session_generation, generation);
+        assert_eq!(
+            super::cached_user_name_after_refusal(dbc, fallback(), generation),
+            "",
+            "the old session's principal must not describe the new one"
+        );
     }
 
     /// The internal query's INFO messages must not reach the application. They

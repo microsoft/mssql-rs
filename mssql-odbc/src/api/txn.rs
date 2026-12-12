@@ -11,12 +11,16 @@
 //! batch (`sqlcmisc.cpp:1760`), so the transaction-manager request carries
 //! `NoChange` and inherits the session setting.
 
+use std::time::{Duration, Instant};
+
 use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient};
 use mssql_tds::core::CancelHandle;
+use mssql_tds::error::{Error as TdsError, TimeoutErrorType};
 use mssql_tds::message::transaction_management::{CreateTxnParams, TransactionIsolationLevel};
 use tracing::{debug, error};
 
 use super::close_cursor::{Sweep, close_cursor_for_connection_op};
+use super::exec_common::deduct_query_timeout;
 use super::odbc_types::{
     SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_ERROR, SQL_RESET_CONNECTION_YES, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SQL_TXN_READ_COMMITTED, SQL_TXN_READ_UNCOMMITTED,
@@ -31,7 +35,7 @@ use super::sqlstate::{
 use crate::error::{HasDiagnostics, free_errors, post_sql_error};
 use crate::handles::DbcHandle;
 use crate::handles::dbc::{ConnectionState, DbcState};
-use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireLease, WireOwner};
+use crate::handles::wire::{ClaimError, ClaimPolicy, LeaseReturn, WireLease, WireOwner};
 use crate::handles::{StmtHandle, handle_from_raw, process_is_shutting_down};
 
 /// Maps an ODBC `SQL_TXN_*` bit to the T-SQL clause msodbcsql emits for it
@@ -67,12 +71,84 @@ fn fail_cursor_close(dbc: &DbcHandle, op: &str) -> SqlReturn {
     SQL_ERROR
 }
 
-/// Claims the connection's TDS client for a connection-scoped operation that no
-/// statement owns (commit, rollback, isolation change, autocommit change).
+/// Whether a connection-scoped operation under MARS may share the connection
+/// with concurrent statements or needs an exclusive admission fence.
+#[derive(Clone, Copy)]
+enum ConnectionLeaseAccess {
+    /// Shares the MARS connection with concurrent statements and metadata
+    /// lookups (catalog changes, metadata queries, autocommit isolation sets).
+    Shared,
+    /// Excludes all statement and other connection leases until restored.
+    /// Used by transaction-mode and transaction-ending operations whose
+    /// work-state decisions and `DbcState` publications must not race with
+    /// statement execution.
+    Exclusive,
+}
+
+enum PreClaimOutcome<T> {
+    Continue(T),
+    Return(SqlReturn),
+}
+
+/// Claims the connection's TDS client for a shared connection-scoped operation
+/// that no statement owns (catalog change, metadata query, autocommit isolation
+/// change).
 ///
-/// Requires an idle wire, not closed cursors: exhausted cursors may remain
-/// open. Returns `Err` with the diagnostic already posted to the DBC.
-pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, SqlReturn> {
+/// Requires an idle wire on non-MARS; under MARS shares the connection with
+/// concurrent statements. Returns `Err` with the diagnostic already posted to
+/// the DBC.
+///
+/// Waiting for a MARS session counts against `SQL_ATTR_CONNECTION_TIMEOUT`
+/// together with the request it precedes, as a statement's wait counts against
+/// its query timeout in [`claim_connection`](super::exec_common::claim_connection):
+/// the returned [`ConnectionClaim`] charges it to the operation's first request.
+pub(super) fn claim_dbc_client(
+    dbc: &DbcHandle,
+    op: &str,
+) -> Result<(WireLease, ConnectionClaim), SqlReturn> {
+    claim_dbc_client_inner(
+        dbc,
+        op,
+        ConnectionLeaseAccess::Shared,
+        ConnectionClaim::start(),
+        |_| PreClaimOutcome::Continue(()),
+    )
+    .map(|(lease, claim, ())| (lease, claim))
+}
+
+/// Claims the connection's TDS client exclusively (even under MARS) and runs
+/// `check_and_snapshot` under the exact same DBC lock that installs the fence,
+/// so the caller's work-state snapshot is atomic with excluding statements.
+fn claim_dbc_client_exclusive<T>(
+    dbc: &DbcHandle,
+    op: &str,
+    check_and_snapshot: impl FnMut(&mut DbcState) -> PreClaimOutcome<T>,
+) -> Result<(WireLease, ConnectionClaim, T), SqlReturn> {
+    claim_dbc_client_exclusive_with_claim(dbc, op, ConnectionClaim::start(), check_and_snapshot)
+}
+
+fn claim_dbc_client_exclusive_with_claim<T>(
+    dbc: &DbcHandle,
+    op: &str,
+    claim: ConnectionClaim,
+    check_and_snapshot: impl FnMut(&mut DbcState) -> PreClaimOutcome<T>,
+) -> Result<(WireLease, ConnectionClaim, T), SqlReturn> {
+    claim_dbc_client_inner(
+        dbc,
+        op,
+        ConnectionLeaseAccess::Exclusive,
+        claim,
+        check_and_snapshot,
+    )
+}
+
+fn claim_dbc_client_inner<T>(
+    dbc: &DbcHandle,
+    op: &str,
+    access: ConnectionLeaseAccess,
+    claim: ConnectionClaim,
+    mut check_and_snapshot: impl FnMut(&mut DbcState) -> PreClaimOutcome<T>,
+) -> Result<(WireLease, ConnectionClaim, T), SqlReturn> {
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned");
         return Err(SQL_ERROR);
@@ -82,13 +158,105 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, S
         post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
         return Err(SQL_ERROR);
     }
-    match state
-        .wire
-        .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
-    {
-        Ok(lease) => Ok(lease),
+    let snapshot = match check_and_snapshot(&mut state) {
+        PreClaimOutcome::Continue(snapshot) => snapshot,
+        PreClaimOutcome::Return(rc) => return Err(rc),
+    };
+    let attempt = match access {
+        ConnectionLeaseAccess::Shared => state
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly),
+        ConnectionLeaseAccess::Exclusive => state.wire.claim_exclusive_connection(),
+    };
+    match attempt {
+        Ok(lease) => Ok((lease, claim, snapshot)),
+        Err(ClaimError::NeedsAsyncMars) => {
+            let Some(mars_handle) = state.wire.mars_handle() else {
+                post_diag(&mut state, claim_error_diag(ClaimError::NoClient));
+                return Err(SQL_ERROR);
+            };
+            drop(state);
+            let admitted = match claim.remaining(dbc) {
+                Ok(budget) => {
+                    dbc.runtime
+                        .block_on(mars_handle.acquire_session(true, Some(budget), None))
+                }
+                Err(expired) => Err(expired),
+            };
+            let session = match admitted {
+                Ok(session) => session,
+                Err(error) => {
+                    error!(%error, "{op}: async MARS session acquisition failed");
+                    if let Ok(mut state) = dbc.inner.lock() {
+                        post_tds_error(&mut state, &error, SQLSTATE_08S01);
+                    }
+                    return Err(SQL_ERROR);
+                }
+            };
+            let Ok(mut state) = dbc.inner.lock() else {
+                error!("{op}: dbc mutex poisoned after MARS acquire");
+                return Err(SQL_ERROR);
+            };
+            let registered = match access {
+                ConnectionLeaseAccess::Shared => state
+                    .wire
+                    .register_async_mars_lease(WireOwner::Connection, session),
+                ConnectionLeaseAccess::Exclusive => {
+                    state.wire.register_async_mars_lease_exclusive(session)
+                }
+            };
+            match registered {
+                Ok(lease) => match check_and_snapshot(&mut state) {
+                    PreClaimOutcome::Continue(snapshot) => Ok((lease, claim, snapshot)),
+                    PreClaimOutcome::Return(rc) => {
+                        let _ = dbc.restore_lease(&mut state, lease, LeaseReturn::Release);
+                        Err(rc)
+                    }
+                },
+                Err(claim_error) => {
+                    error!(?claim_error, "{op}: MARS lease registration failed");
+                    post_diag(&mut state, claim_error_diag(claim_error));
+                    Err(SQL_ERROR)
+                }
+            }
+        }
         Err(claim_error) => {
             error!(?claim_error, "{op}: connection is not available");
+            post_diag(&mut state, claim_error_diag(claim_error));
+            Err(SQL_ERROR)
+        }
+    }
+}
+
+pub(super) fn claim_dbc_client_for_reset(
+    dbc: &DbcHandle,
+    op: &str,
+) -> Result<WireLease, SqlReturn> {
+    let Ok(mut state) = dbc.inner.lock() else {
+        error!("{op}: dbc mutex poisoned");
+        return Err(SQL_ERROR);
+    };
+    if state.connection_state != ConnectionState::Connected {
+        error!("{op}: DBC is not connected");
+        post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
+        return Err(SQL_ERROR);
+    }
+    // `claim_for_reset` takes the primary client out of the DBC, so
+    // `SQL_COLLATION_SEQ` answers from these fields until the reset returns it.
+    let cache = state
+        .wire
+        .client()
+        .map(super::get_info::collation_cache_inputs);
+    match state.wire.claim_for_reset() {
+        Ok(lease) => {
+            if let Some((code_page, char_set)) = cache {
+                state.last_collation_code_page = code_page;
+                state.last_char_set = char_set;
+            }
+            Ok(lease)
+        }
+        Err(claim_error) => {
+            error!(?claim_error, "{op}: connection is not available for reset");
             post_diag(&mut state, claim_error_diag(claim_error));
             Err(SQL_ERROR)
         }
@@ -111,17 +279,42 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, S
 /// lock: the caller uses it as the value to report if the lookup yields
 /// nothing, and reading it separately would let a session change land in
 /// between and attach one session's principal to another.
-pub(super) fn try_claim_idle_dbc_client(dbc: &DbcHandle) -> Option<(WireLease, u64, String)> {
-    let mut state = dbc.inner.lock().ok()?;
+///
+/// Under MARS a session that needs asynchronous admission (an environment
+/// resync after an abandoned response, idle-session recovery, a reset in
+/// flight) is waited for with the DBC lock released. That wait counts against
+/// `budget`, the lookup's connection timeout (`0` is unlimited), and the budget
+/// left for the lookup itself is the last element returned.
+pub(super) fn try_claim_idle_dbc_client(
+    dbc: &DbcHandle,
+    budget: u32,
+) -> Option<(WireLease, u64, String, u32)> {
+    claim_idle_dbc_client(dbc, budget).ok()
+}
+
+/// Why [`claim_idle_dbc_client`] returned no lease.
+pub(super) enum IdleClaimFailure {
+    /// Not connected, or the wire is reserved or checked out: contention, not
+    /// an error.
+    Unavailable,
+    /// Asynchronous MARS admission failed or exhausted `budget`. Callers that
+    /// report a failure surface this instead of calling it contention.
+    Admission(TdsError),
+}
+
+/// [`try_claim_idle_dbc_client`] that keeps the cause of a refusal.
+pub(super) fn claim_idle_dbc_client(
+    dbc: &DbcHandle,
+    budget: u32,
+) -> Result<(WireLease, u64, String, u32), IdleClaimFailure> {
+    use IdleClaimFailure::{Admission, Unavailable};
+
+    let started = Instant::now();
+    let mut state = dbc.inner.lock().map_err(|_| Unavailable)?;
     if state.connection_state != ConnectionState::Connected {
-        return None;
+        return Err(Unavailable);
     }
     let generation = state.session_generation;
-    let cached = state
-        .database_user_name
-        .as_ref()
-        .map(|entry| entry.value.clone())
-        .unwrap_or_default();
     // Snapshot the collation before the client leaves the DBC, exactly as
     // `claim_connection` does: `SQL_COLLATION_SEQ` reads the live client when it
     // is present and these fields when it is not, so a concurrent read during
@@ -131,15 +324,56 @@ pub(super) fn try_claim_idle_dbc_client(dbc: &DbcHandle) -> Option<(WireLease, u
         .wire
         .client()
         .map(super::get_info::collation_cache_inputs);
-    let lease = state
+    let lease = match state
         .wire
         .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
-        .ok()?;
+    {
+        Ok(lease) => lease,
+        Err(ClaimError::NeedsAsyncMars) => {
+            let mars_handle = state.wire.mars_handle().ok_or(Unavailable)?;
+            drop(state);
+            let remaining = deduct_query_timeout(budget, started.elapsed())
+                .map_err(|()| Admission(lookup_timeout_expired()))?;
+            let session = dbc
+                .runtime
+                .block_on(mars_handle.acquire_session(true, Some(remaining), None))
+                .inspect_err(|error| debug!(%error, "internal lookup: MARS admission failed"))
+                .map_err(Admission)?;
+            state = dbc.inner.lock().map_err(|_| Unavailable)?;
+            // A disconnect and reconnect can land while the lock is released;
+            // the session then belongs to a connection nobody is asking about.
+            if state.session_generation != generation
+                || state.connection_state != ConnectionState::Connected
+            {
+                return Err(Unavailable);
+            }
+            state
+                .wire
+                .register_async_mars_lease(WireOwner::Connection, session)
+                .map_err(|_| Unavailable)?
+        }
+        Err(_) => return Err(Unavailable),
+    };
+    let Ok(remaining) = deduct_query_timeout(budget, started.elapsed()) else {
+        let _ = dbc.restore_lease(&mut state, lease, LeaseReturn::Release);
+        return Err(Admission(lookup_timeout_expired()));
+    };
     if let Some((code_page, char_set)) = cache {
         state.last_collation_code_page = code_page;
         state.last_char_set = char_set;
     }
-    Some((lease, generation, cached))
+    let cached = state
+        .database_user_name
+        .as_ref()
+        .map(|entry| entry.value.clone())
+        .unwrap_or_default();
+    Ok((lease, generation, cached, remaining))
+}
+
+fn lookup_timeout_expired() -> TdsError {
+    TdsError::TimeoutError(TimeoutErrorType::String(
+        "SQL_ATTR_CONNECTION_TIMEOUT expired before the lookup could be sent".to_string(),
+    ))
 }
 
 /// Returns a lease claimed by [`claim_dbc_client`] or
@@ -182,13 +416,20 @@ struct ConnectionTimeout {
 
 impl ConnectionTimeout {
     fn new(dbc: &DbcHandle) -> Result<Self, mssql_tds::error::Error> {
+        Self::charged(dbc, Duration::ZERO)
+    }
+
+    /// [`Self::new`] less `waited`, in the whole seconds `deduct_query_timeout`
+    /// counts; a timeout `waited` used up fails before anything is sent.
+    fn charged(dbc: &DbcHandle, waited: Duration) -> Result<Self, mssql_tds::error::Error> {
         let Ok(_state) = dbc.inner.lock() else {
             error!("dbc mutex poisoned reading the connection timeout");
             return Err(mssql_tds::error::Error::ImplementationError(
                 "connection state is poisoned".to_string(),
             ));
         };
-        let seconds = dbc.connection_timeout();
+        let seconds = deduct_query_timeout(dbc.connection_timeout(), waited)
+            .map_err(|()| connection_timeout_expired())?;
         let mut cancel = CancelHandle::new();
         cancel.set_cancel_timeout_secs(dbc.cancel_timeout_secs());
         Ok(Self { seconds, cancel })
@@ -203,15 +444,56 @@ impl ConnectionTimeout {
     }
 }
 
-/// Runs `sql` as a language batch on an already-claimed client and drains the
-/// response. Draining matters: the TDS layer refuses a transaction-manager
-/// request while a batch is still open.
+/// The clock of a connection-scoped operation's claim; see [`claim_dbc_client`].
+pub(super) struct ConnectionClaim {
+    started: Instant,
+    charged: bool,
+}
+
+impl ConnectionClaim {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            charged: false,
+        }
+    }
+
+    /// What is left of `SQL_ATTR_CONNECTION_TIMEOUT` since the claim started,
+    /// for a wait that is not a request of its own.
+    fn remaining(&self, dbc: &DbcHandle) -> Result<u32, TdsError> {
+        deduct_query_timeout(dbc.connection_timeout(), self.started.elapsed())
+            .map_err(|()| connection_timeout_expired())
+    }
+
+    /// The timeout of the operation's next request. The first is charged the
+    /// claim's wait for a MARS session; each later one gets the whole
+    /// `SQL_ATTR_CONNECTION_TIMEOUT`, which msodbcsql applies per request.
+    fn timeout(&mut self, dbc: &DbcHandle) -> Result<ConnectionTimeout, TdsError> {
+        let waited = if std::mem::replace(&mut self.charged, true) {
+            Duration::ZERO
+        } else {
+            self.started.elapsed()
+        };
+        ConnectionTimeout::charged(dbc, waited)
+    }
+}
+
+fn connection_timeout_expired() -> TdsError {
+    TdsError::TimeoutError(TimeoutErrorType::String(
+        "SQL_ATTR_CONNECTION_TIMEOUT expired".to_string(),
+    ))
+}
+
+/// Runs `sql` as a language batch on an already-claimed client, as the next
+/// request of `claim`, and drains the response. Draining matters: the TDS layer
+/// refuses a transaction-manager request while a batch is still open.
 pub(super) fn exec_batch(
     dbc: &DbcHandle,
     client: &mut TdsClient,
     sql: &str,
+    claim: &mut ConnectionClaim,
 ) -> Result<(), mssql_tds::error::Error> {
-    let timeout = ConnectionTimeout::new(dbc)?;
+    let timeout = claim.timeout(dbc)?;
     dbc.runtime.block_on(async {
         client.execute(sql.to_string(), timeout.options()).await?;
         client.close_query().await
@@ -271,7 +553,7 @@ fn sweep_cursors(dbc: &DbcHandle, sweep: Sweep, mut spared: Option<&mut Vec<u64>
 /// transaction started there is no transaction-manager request and the result is
 /// a **silent success**, never a warning or error.
 pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlReturn {
-    let (started, begin_next) = {
+    let started = {
         let Ok(mut state) = dbc.inner.lock() else {
             error!("{op}: dbc mutex poisoned");
             return SQL_ERROR;
@@ -281,7 +563,7 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
             post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
             return SQL_ERROR;
         }
-        (state.local_tran_started, state.auto_begin_txn)
+        state.local_tran_started
     };
 
     // The sweep runs on every successful `SQLEndTran`, including the
@@ -316,8 +598,13 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
 
     #[cfg(test)]
     test_hooks::after_ending_sweep();
-    let mut client = match claim_dbc_client(dbc, op) {
-        Ok(c) => c,
+    let (mut client, mut claim, begin_next) = match claim_dbc_client_exclusive(dbc, op, |state| {
+        if !state.local_tran_started {
+            return PreClaimOutcome::Return(SQL_SUCCESS);
+        }
+        PreClaimOutcome::Continue(state.auto_begin_txn)
+    }) {
+        Ok(claimed) => claimed,
         Err(ret) => return ret,
     };
 
@@ -333,7 +620,7 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
             level: TransactionIsolationLevel::NoChange,
             name: None,
         });
-        match ConnectionTimeout::new(dbc) {
+        match claim.timeout(dbc) {
             Ok(timeout) => dbc.runtime.block_on(async {
                 if commit {
                     client
@@ -351,6 +638,8 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
         debug!("{op}: no server-side transaction active — clearing stale flag");
         Ok(())
     };
+    #[cfg(test)]
+    test_hooks::after_end_transaction_tm();
     end_transaction_for_work_since_sweep(dbc, op, &mut spared);
 
     release_dbc_client_and_publish(dbc, client, op, |state| {
@@ -405,7 +694,9 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
 ///
 /// With an unchanged TEXTSIZE, both steady states
 /// (autocommit on, and manual-commit with a transaction already open and
-/// recorded) cost exactly one lock and no network round trip. The DBC lock is
+/// recorded) cost exactly one lock and no network round trip. Under MARS a
+/// TEXTSIZE whose SET overlapped another request is sent again by the next
+/// statement (see below). The DBC lock is
 /// never held across the `begin_transaction` await.
 pub(super) fn apply_statement_options(
     dbc: &DbcHandle,
@@ -416,38 +707,74 @@ pub(super) fn apply_statement_options(
     started: std::time::Instant,
     cancel: &CancelHandle,
 ) -> Result<(), mssql_tds::error::Error> {
-    let (autocommit, already_recorded, generation, applied) = match dbc.inner.lock() {
-        Ok(state) => (
-            state.autocommit,
-            state.local_tran_started,
-            state.session_generation,
-            state.applied_max_length,
-        ),
-        Err(_) => {
-            error!("{op}: dbc mutex poisoned reading autocommit");
-            return Err(mssql_tds::error::Error::ImplementationError(
-                "connection state is poisoned".to_string(),
-            ));
-        }
-    };
+    enum TextsizePlan {
+        CheckAfterBegin,
+        Send {
+            remaining: u32,
+            textsize_generation: u64,
+        },
+    }
+
     let requested = stmt.max_length.load(std::sync::atomic::Ordering::Relaxed);
     // Charge each request from the start of the statement, including any deferred unprepare.
     let remaining = || {
         super::exec_common::deduct_query_timeout(budget, started.elapsed())
             .map_err(|()| super::exec_common::query_timeout_expired_error())
     };
-    if !(autocommit || already_recorded && client.has_active_transaction()) {
-        begin_manual_transaction(dbc, client, op, remaining()?, cancel, generation)?;
-    }
-    if applied == Some(requested) {
-        return Ok(());
-    }
+    let (generation, textsize_plan) = {
+        let Ok(mut state) = dbc.inner.lock() else {
+            error!("{op}: dbc mutex poisoned reading autocommit");
+            return Err(mssql_tds::error::Error::ImplementationError(
+                "connection state is poisoned".to_string(),
+            ));
+        };
+        let needs_begin =
+            !(state.autocommit || state.local_tran_started && client.has_active_transaction());
+        let plan = if needs_begin {
+            TextsizePlan::CheckAfterBegin
+        } else if state.applied_max_length == Some(requested) {
+            return Ok(());
+        } else {
+            let rem = remaining()?;
+            // Invalidate before sending so a concurrent MARS statement cannot
+            // take the same-value shortcut while this SET is in flight or has
+            // just copied the new TEXTSIZE back to the connection environment.
+            state.applied_max_length = None;
+            state.textsize_generation = state.textsize_generation.wrapping_add(1);
+            TextsizePlan::Send {
+                remaining: rem,
+                textsize_generation: state.textsize_generation,
+            }
+        };
+        (state.session_generation, plan)
+    };
+    let (remaining, textsize_generation) = match textsize_plan {
+        TextsizePlan::CheckAfterBegin => {
+            let Some(prepared) = begin_manual_transaction(
+                dbc,
+                client,
+                op,
+                remaining()?,
+                cancel,
+                generation,
+                requested,
+                remaining,
+            )?
+            else {
+                return Ok(());
+            };
+            prepared
+        }
+        TextsizePlan::Send {
+            remaining,
+            textsize_generation,
+        } => (remaining, textsize_generation),
+    };
 
     // CheckOptions sends one language batch for all changed SET options, after
     // any separate transaction-manager BEGIN. TEXTSIZE is currently our only
     // wire SET here (MAX_ROWS is enforced at fetch). Append future SET options
     // to this batch rather than issuing more requests.
-    let remaining = remaining()?;
     let sql = if requested == 0 {
         String::from("SET TEXTSIZE -1")
     } else {
@@ -462,6 +789,8 @@ pub(super) fn apply_statement_options(
             .await?;
         client.close_query().await
     });
+    #[cfg(test)]
+    test_hooks::before_textsize_publish();
     let mut state = dbc.inner.lock().map_err(|_| {
         mssql_tds::error::Error::ImplementationError("connection state is poisoned".to_owned())
     })?;
@@ -472,11 +801,20 @@ pub(super) fn apply_statement_options(
             "the session ended while setting TEXTSIZE".to_owned(),
         ));
     }
+    // Under MARS a request that overlapped this SET copies its older TEXTSIZE
+    // back when it ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9
+    // under MARS). Sample `has_run_alone()` under this same DBC lock and
+    // require `textsize_generation` unchanged so no statement that ran before
+    // publication can have its invalidation clobbered (parity-deviations.md, 50).
     // A cancelled SET may already have been applied on the server.
-    state.applied_max_length = result.is_ok().then_some(requested);
+    state.applied_max_length = (result.is_ok()
+        && state.textsize_generation == textsize_generation
+        && client.has_run_alone())
+    .then_some(requested);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_manual_transaction(
     dbc: &DbcHandle,
     client: &mut TdsClient,
@@ -484,24 +822,32 @@ fn begin_manual_transaction(
     timeout_secs: u32,
     cancel: &CancelHandle,
     generation: u64,
-) -> Result<(), mssql_tds::error::Error> {
+    requested: usize,
+    remaining: impl FnOnce() -> Result<u32, mssql_tds::error::Error>,
+) -> Result<Option<(u32, u64)>, mssql_tds::error::Error> {
     let result = if client.has_active_transaction() {
         Ok(())
     } else {
         debug!("{op}: manual-commit mode with no active transaction — beginning one");
-        dbc.runtime.block_on(
-            client.begin_transaction_with_options(
-                TransactionIsolationLevel::NoChange,
-                None,
-                ExecuteOptions::new()
-                    .timeout_secs(timeout_secs)
-                    .cancel(cancel),
-            ),
-        )
+        // Re-checked under the transaction lock: under MARS another statement
+        // may begin it first.
+        dbc.runtime
+            .block_on(
+                client.begin_transaction_if_none(
+                    TransactionIsolationLevel::NoChange,
+                    None,
+                    ExecuteOptions::new()
+                        .timeout_secs(timeout_secs)
+                        .cancel(cancel),
+                ),
+            )
+            .map(|_| ())
     };
 
     // ATTENTION may arrive after BEGIN succeeded. Preserve the transaction
     // state observed during settlement even when the owning statement is cancelled.
+    #[cfg(test)]
+    test_hooks::after_begin_manual_transaction();
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned recording transaction state");
         return Err(mssql_tds::error::Error::ImplementationError(
@@ -516,7 +862,14 @@ fn begin_manual_transaction(
         ));
     }
     state.local_tran_started = client.has_active_transaction();
-    result
+    result?;
+    if state.applied_max_length == Some(requested) {
+        return Ok(None);
+    }
+    let rem = remaining()?;
+    state.applied_max_length = None;
+    state.textsize_generation = state.textsize_generation.wrapping_add(1);
+    Ok(Some((rem, state.textsize_generation)))
 }
 
 /// Applies `SQL_ATTR_AUTOCOMMIT`.
@@ -586,6 +939,12 @@ pub(super) fn set_autocommit(dbc: &DbcHandle, value: u64) -> SqlReturn {
 /// The reset is armed without I/O. RESETCONNECTION is a TDS packet-header bit
 /// (MS-TDS 2.2.3.1.2), and the server resets the session before executing the
 /// request that carries it.
+///
+/// Under MARS the engine arms the reset only on an idle connection. A statement
+/// session dropped mid-response may still be settling in the background, so the
+/// reset waits for it within `SQL_ATTR_CONNECTION_TIMEOUT`. A reset that cannot
+/// be armed marks the connection dead and fails, so the pool discards it rather
+/// than handing out a session that was never reset.
 ///
 /// The two properties that would otherwise be lost to deferral are kept without
 /// the round trip:
@@ -680,11 +1039,11 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
         return fail_cursor_close(dbc, OP);
     }
 
-    // Claim the idle client: this rejects a busy connection (a reserved or
-    // checked-out wire) with ERR_CONNECTION_BUSY and a disconnected DBC with
-    // ERR_CONNECTION_DOES_NOT_EXIST (08003, D7). From here until
-    // `release_dbc_client` the DBC mutex is never taken again.
-    let mut client = match claim_dbc_client(dbc, OP) {
+    // Claim the quiescent primary client: this rejects a busy connection (any
+    // reserved or checked-out statement/MARS session) with ERR_CONNECTION_BUSY
+    // and a disconnected DBC with ERR_CONNECTION_DOES_NOT_EXIST (08003, D7).
+    let mut claim = ConnectionClaim::start();
+    let mut client = match claim_dbc_client_for_reset(dbc, OP) {
         Ok(c) => c,
         Err(ret) => return ret,
     };
@@ -693,9 +1052,9 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     // reset to discard it. This also makes a rollback failure observable here,
     // so the pool discards the connection rather than reusing an uncertain
     // session. The ODBC flag can be stale, hence the descriptor guard.
-    let result = if started && client.has_active_transaction() {
+    let rollback = if started && client.has_active_transaction() {
         debug!("{OP}: rolling back live local transaction before reset");
-        match ConnectionTimeout::new(dbc) {
+        match claim.timeout(dbc) {
             Ok(timeout) => dbc
                 .runtime
                 .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
@@ -704,26 +1063,46 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     } else {
         Ok(())
     };
+    let transaction_ended = rollback.is_ok();
 
     // Arm the reset. This costs no I/O: the bit rides the next request, and the
     // session-bound caches are dropped here so nothing stale can be used before
-    // then.
-    if result.is_ok() {
-        client.prepare_reset_connection(false);
-    }
+    // then. Under MARS the engine refuses to arm while anything else is active,
+    // and the claim above has already excluded every statement and connection
+    // lease, so all that can remain is a session settling in the background: a
+    // dropped statement's (ATTENTION, then DONE_ATTN) or the rollback's own
+    // response end. That settles on its own, so wait for it within what the
+    // rollback left of the connection timeout rather than discarding the
+    // connection; a fresh timeout would let the reset take twice as long.
+    let result = rollback.and_then(|()| {
+        if client.is_mars_enabled() {
+            let remaining = claim.remaining(dbc)?;
+            dbc.runtime
+                .block_on(client.wait_for_mars_idle(Some(remaining), None))?;
+            client.try_prepare_reset_connection(false)
+        } else {
+            client.prepare_reset_connection(false);
+            Ok(())
+        }
+    });
 
-    // A failed rollback leaves the session in an unknown state; poison the
-    // client so a subsequent SQL_ATTR_CONNECTION_DEAD read reports it dead and
-    // the pool discards it, then restore it so SQLDisconnect can still tear it
-    // down.
+    // A failed rollback or reset leaves the session in an unknown state; poison
+    // the client so a subsequent SQL_ATTR_CONNECTION_DEAD read reports it dead
+    // and the pool discards it, then restore it so SQLDisconnect can still tear
+    // it down.
     if result.is_err() {
         client.mark_connection_dead();
     }
     release_dbc_client_and_publish(dbc, client, OP, |state| {
         if let Err(e) = result {
-            // The rollback failed, so the reset was never armed and the server may
-            // still hold the transaction. Leave `local_tran_started` alone: claiming
-            // no transaction is open would be a lie the next operation acts on.
+            // After a failed rollback the server may still hold the transaction,
+            // so `local_tran_started` stays: claiming no transaction is open
+            // would be a lie the next operation acts on. Once the rollback stage
+            // passed, the transaction is known to have ended, and leaving the
+            // flag would make SQLDisconnect refuse to tear down a dead connection.
+            if transaction_ended {
+                state.local_tran_started = false;
+            }
             error!(%e, "{OP}: connection reset failed");
             post_tds_error(state, &e, SQLSTATE_08S01);
             return SQL_ERROR;
@@ -732,6 +1111,7 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
         // processes the carrying request, so the driver's view catches up here.
         state.local_tran_started = false;
         state.applied_max_length = Some(0);
+        state.textsize_generation = state.textsize_generation.wrapping_add(1);
         // The reset restores the login's defaults — security context included, so
         // an `EXECUTE AS` this borrower ran is undone — but the cached principal
         // would survive it. The catalog key cannot catch that: the reset returns
@@ -785,20 +1165,20 @@ fn switch_to_autocommit(dbc: &DbcHandle, op: &str) -> SqlReturn {
     }
     #[cfg(test)]
     test_hooks::after_ending_sweep();
-    let mut client = match claim_dbc_client(dbc, op) {
-        Ok(c) => c,
+    let (mut client, mut claim, had_user_txn) = match claim_dbc_client_exclusive(dbc, op, |state| {
+        if state.autocommit {
+            return PreClaimOutcome::Return(SQL_SUCCESS);
+        }
+        PreClaimOutcome::Continue(state.local_tran_started)
+    }) {
+        Ok(claimed) => claimed,
         Err(ret) => return ret,
     };
-    let had_user_txn = match dbc.inner.lock() {
-        Ok(state) => state.local_tran_started,
-        Err(_) => {
-            error!("{op}: dbc mutex poisoned");
-            return SQL_ERROR;
-        }
-    };
+    #[cfg(test)]
+    test_hooks::after_autocommit_decision();
     let result = if had_user_txn && client.has_active_transaction() {
         debug!("{op}: committing user transaction");
-        match ConnectionTimeout::new(dbc) {
+        match claim.timeout(dbc) {
             Ok(timeout) => dbc.runtime.block_on(client.commit_transaction_with_options(
                 None,
                 None,
@@ -808,7 +1188,7 @@ fn switch_to_autocommit(dbc: &DbcHandle, op: &str) -> SqlReturn {
         }
     } else if client.has_active_transaction() {
         debug!("{op}: rolling back driver-begun transaction");
-        match ConnectionTimeout::new(dbc) {
+        match claim.timeout(dbc) {
             Ok(timeout) => dbc
                 .runtime
                 .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
@@ -869,9 +1249,16 @@ pub(super) mod test_hooks {
 
     std::thread_local! {
         static AFTER_AUTOCOMMIT_SNAPSHOT: Hook = const { RefCell::new(None) };
+        static AFTER_AUTOCOMMIT_DECISION: Hook = const { RefCell::new(None) };
+        static AFTER_MANUAL_COMMIT_BEGIN: Hook = const { RefCell::new(None) };
+        static AFTER_END_TRANSACTION_TM: Hook = const { RefCell::new(None) };
+        static AFTER_ISOLATION_CLAIM: Hook = const { RefCell::new(None) };
         static AFTER_ENDING_SWEEP: Hook = const { RefCell::new(None) };
         static AFTER_CONNECTION_RELEASE: Hook = const { RefCell::new(None) };
         static AFTER_UNSENT_ARRAY_RELEASE: Hook = const { RefCell::new(None) };
+        static AFTER_ISOLATION_BATCH: Hook = const { RefCell::new(None) };
+        static BEFORE_TEXTSIZE_PUBLISH: Hook = const { RefCell::new(None) };
+        static AFTER_BEGIN_MANUAL_TRANSACTION: Hook = const { RefCell::new(None) };
     }
 
     fn set(slot: &'static LocalKey<Hook>, hook: impl FnOnce() + 'static) {
@@ -888,6 +1275,30 @@ pub(super) mod test_hooks {
     /// cursor sweep, on this thread.
     pub(in crate::api) fn set_after_autocommit_snapshot(hook: impl FnOnce() + 'static) {
         set(&AFTER_AUTOCOMMIT_SNAPSHOT, hook);
+    }
+
+    /// Runs `hook` once, right after `switch_to_autocommit` snapshots
+    /// `had_user_txn` and before it sends `COMMIT`/`ROLLBACK`, on this thread.
+    pub(super) fn set_after_autocommit_decision(hook: impl FnOnce() + 'static) {
+        set(&AFTER_AUTOCOMMIT_DECISION, hook);
+    }
+
+    /// Runs `hook` once, after `switch_to_manual_commit`'s `BEGIN` and before
+    /// it publishes `autocommit = false`, on this thread.
+    pub(super) fn set_after_manual_commit_begin(hook: impl FnOnce() + 'static) {
+        set(&AFTER_MANUAL_COMMIT_BEGIN, hook);
+    }
+
+    /// Runs `hook` once, after `end_transaction`'s `COMMIT`/`ROLLBACK` and
+    /// before it publishes `local_tran_started = false`, on this thread.
+    pub(super) fn set_after_end_transaction_tm(hook: impl FnOnce() + 'static) {
+        set(&AFTER_END_TRANSACTION_TM, hook);
+    }
+
+    /// Runs `hook` once, after `set_txn_isolation` claims the client and before
+    /// it rolls back an empty driver-begun transaction, on this thread.
+    pub(super) fn set_after_isolation_claim(hook: impl FnOnce() + 'static) {
+        set(&AFTER_ISOLATION_CLAIM, hook);
     }
 
     /// Runs `hook` once, between the cursor sweep of `switch_to_autocommit`, or
@@ -909,12 +1320,59 @@ pub(super) mod test_hooks {
         set(&AFTER_UNSENT_ARRAY_RELEASE, hook);
     }
 
+    /// Runs `hook` once, between an isolation change's SET batch and its reopening
+    /// of the driver's transaction, on this thread.
+    pub(in crate::api) fn set_after_isolation_batch(hook: impl FnOnce() + 'static) {
+        set(&AFTER_ISOLATION_BATCH, hook);
+    }
+
+    /// Runs `hook` once, right after `apply_statement_options`'s `SET TEXTSIZE`
+    /// batch finishes on the wire and before it acquires the DBC lock to
+    /// publish `applied_max_length`, on this thread.
+    pub(super) fn set_before_textsize_publish(hook: impl FnOnce() + 'static) {
+        set(&BEFORE_TEXTSIZE_PUBLISH, hook);
+    }
+
+    /// Runs `hook` once, after `begin_manual_transaction`'s `BEGIN` finishes
+    /// and before it acquires the DBC lock, on this thread.
+    pub(super) fn set_after_begin_manual_transaction(hook: impl FnOnce() + 'static) {
+        set(&AFTER_BEGIN_MANUAL_TRANSACTION, hook);
+    }
+
+    pub(super) fn after_isolation_batch() {
+        run(&AFTER_ISOLATION_BATCH);
+    }
+
+    pub(super) fn before_textsize_publish() {
+        run(&BEFORE_TEXTSIZE_PUBLISH);
+    }
+
+    pub(super) fn after_begin_manual_transaction() {
+        run(&AFTER_BEGIN_MANUAL_TRANSACTION);
+    }
+
     pub(in crate::api) fn after_unsent_array_release() {
         run(&AFTER_UNSENT_ARRAY_RELEASE);
     }
 
     pub(super) fn after_autocommit_snapshot() {
         run(&AFTER_AUTOCOMMIT_SNAPSHOT);
+    }
+
+    pub(super) fn after_autocommit_decision() {
+        run(&AFTER_AUTOCOMMIT_DECISION);
+    }
+
+    pub(super) fn after_manual_commit_begin() {
+        run(&AFTER_MANUAL_COMMIT_BEGIN);
+    }
+
+    pub(super) fn after_end_transaction_tm() {
+        run(&AFTER_END_TRANSACTION_TM);
+    }
+
+    pub(super) fn after_isolation_claim() {
+        run(&AFTER_ISOLATION_CLAIM);
     }
 
     pub(super) fn after_ending_sweep() {
@@ -940,37 +1398,55 @@ fn switch_to_manual_commit(dbc: &DbcHandle, op: &str) -> SqlReturn {
     if close_all_cursors(dbc) == SQL_ERROR {
         return fail_cursor_close(dbc, op);
     }
-    let mut client = match claim_dbc_client(dbc, op) {
-        Ok(c) => c,
+    let (mut client, mut claim, ()) = match claim_dbc_client_exclusive(dbc, op, |state| {
+        if !state.autocommit {
+            return PreClaimOutcome::Return(SQL_SUCCESS);
+        }
+        PreClaimOutcome::Continue(())
+    }) {
+        Ok(claimed) => claimed,
         Err(ret) => return ret,
     };
     let result = if client.has_active_transaction() {
         Ok(())
     } else {
-        let result = ConnectionTimeout::new(dbc).and_then(|timeout| {
-            dbc.runtime.block_on(client.begin_transaction_with_options(
+        // Re-checked under the transaction lock: under MARS another session may
+        // begin the transaction first, as a concurrent switch can.
+        let result = claim.timeout(dbc).and_then(|timeout| {
+            dbc.runtime.block_on(client.begin_transaction_if_none(
                 TransactionIsolationLevel::NoChange,
                 None,
                 timeout.options(),
             ))
         });
+        // Undo a transaction this BEGIN opened before it failed (its ENVCHANGE
+        // arrived before a timeout, say), so autocommit does not run inside it.
+        // Without MARS it is rolled back. Under MARS a statement on another
+        // session can run in it until a ROLLBACK reaches the server, which would
+        // then silently undo that work, so the connection is retired at once.
         if result.is_err()
-            && client.has_active_transaction()
+            && client.last_transaction_request_began()
             && !client.is_connection_dead()
-            && let Err(error) = ConnectionTimeout::new(dbc).and_then(|timeout| {
+        {
+            if client.is_mars_enabled() {
+                error!("{op}: a failed transaction begin left a MARS transaction; retiring");
+                client.mark_connection_dead();
+            } else if let Err(error) = claim.timeout(dbc).and_then(|timeout| {
                 dbc.runtime
                     .block_on(client.rollback_transaction_with_options(
                         None,
                         None,
                         timeout.options(),
                     ))
-            })
-        {
-            error!(%error, "{op}: rollback after a failed transaction begin failed");
-            client.mark_connection_dead();
+            }) {
+                error!(%error, "{op}: rollback after a failed transaction begin failed");
+                client.mark_connection_dead();
+            }
         }
-        result
+        result.map(|_| ())
     };
+    #[cfg(test)]
+    test_hooks::after_manual_commit_begin();
     release_dbc_client_and_publish(dbc, client, op, |state| {
         if let Err(e) = result {
             error!(%e, "{op}: could not begin transaction");
@@ -991,7 +1467,7 @@ fn switch_to_manual_commit(dbc: &DbcHandle, op: &str) -> SqlReturn {
 pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
     const OP: &str = "SQLSetConnectAttrW(SQL_ATTR_TXN_ISOLATION)";
 
-    let (level, tsql, reset_generation) = {
+    let (level, tsql, autocommit, reset_generation) = {
         let Ok(mut state) = dbc.inner.lock() else {
             error!("{OP}: dbc mutex poisoned");
             return SQL_ERROR;
@@ -1020,7 +1496,13 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         // never saw, so the cached value is no longer evidence about the server.
         // Forcing this batch to emit is what returns the session to the level
         // the new borrower asked for.
-        if level == state.txn_isolation && !state.server_isolation_unknown {
+        //
+        // It is never taken under MARS, as msodbcsql never takes one: a request
+        // that overlapped the SET copies its older isolation level back when it
+        // ends, with no ENVCHANGE (spec-ambiguities.md, MS-TDS 2.2.7.9 under
+        // MARS), so the cached level does not show what the session has (#980).
+        if level == state.txn_isolation && !state.server_isolation_unknown && !state.wire.is_mars()
+        {
             debug!(value, "{OP}: already at this isolation level");
             return SQL_SUCCESS;
         }
@@ -1042,27 +1524,66 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         // bumped, and this batch would then clear an invalidation it never
         // satisfied. `a_reset_armed_mid_flight_is_not_cleared_by_the_older_isolation_set`
         // pins the guard; keep the capture here.
-        (level, tsql, state.reset_generation)
+        (level, tsql, state.autocommit, state.reset_generation)
     };
 
     // msodbcsql closes only its private driver statement after the SET
     // (`sqlcmisc.cpp:1822`), never the application's statements.
     // Busy rejection retains the last applied isolation, unlike msodbcsql's
     // unconditional cache update (parity entry 38); #798 tracks the shortcut.
-    let mut client = match claim_dbc_client(dbc, OP) {
-        Ok(c) => c,
-        Err(ret) => return ret,
+    //
+    // In autocommit mode with no active transaction, keep the MARS lease shared
+    // so an isolation SET can still run beside open MARS rowsets. Whenever a
+    // transaction is already active or manual-commit mode is selected, take
+    // the exclusive fence. A shared MARS claim remains SET-only even if a
+    // sibling starts a transaction before the later check.
+    let (mut client, mut claim, reset_generation, may_rollback) = if autocommit {
+        let (client, claim) = match claim_dbc_client(dbc, OP) {
+            Ok(claimed) => claimed,
+            Err(ret) => return ret,
+        };
+        if client.has_active_transaction() {
+            let _ = release_dbc_client(dbc, client);
+            match claim_dbc_client_exclusive_with_claim(dbc, OP, claim, |state| {
+                if state.local_tran_started {
+                    error!("{OP}: a transaction is open");
+                    post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                    return PreClaimOutcome::Return(SQL_ERROR);
+                }
+                PreClaimOutcome::Continue(state.reset_generation)
+            }) {
+                Ok((client, claim, generation)) => (client, claim, generation, true),
+                Err(ret) => return ret,
+            }
+        } else {
+            let may_rollback = !client.is_mars_enabled();
+            (client, claim, reset_generation, may_rollback)
+        }
+    } else {
+        match claim_dbc_client_exclusive(dbc, OP, |state| {
+            if state.local_tran_started {
+                error!("{OP}: a transaction is open");
+                post_diag(state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                return PreClaimOutcome::Return(SQL_ERROR);
+            }
+            PreClaimOutcome::Continue(state.reset_generation)
+        }) {
+            Ok((client, claim, generation)) => (client, claim, generation, true),
+            Err(ret) => return ret,
+        }
     };
+    #[cfg(test)]
+    test_hooks::after_isolation_claim();
 
-    // `local_tran_started` was false above, so any transaction open here was
+    // Under an exclusive claim, `local_tran_started` was false above, so a transaction was
     // begun by the driver (autocommit switch or `SQLEndTran`) and carries no
     // user work. A SET to SNAPSHOT inside it makes the next data access fail
     // with 3951, so close it, apply the change, and reopen it under the new
     // level (parity entry 46). Rolling back loses nothing.
-    let reopen = client.has_active_transaction();
+    let reopen = may_rollback && client.has_active_transaction();
     let mut result = if reopen {
         debug!("{OP}: rolling back empty driver-begun transaction to apply isolation");
-        match ConnectionTimeout::new(dbc) {
+        match claim.timeout(dbc) {
             Ok(timeout) => dbc
                 .runtime
                 .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
@@ -1072,15 +1593,21 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         Ok(())
     };
     if result.is_ok() {
-        result = exec_batch(dbc, &mut client, tsql);
+        result = exec_batch(dbc, &mut client, tsql, &mut claim);
     }
+    #[cfg(test)]
+    test_hooks::after_isolation_batch();
     if result.is_ok() && reopen {
-        result = ConnectionTimeout::new(dbc).and_then(|timeout| {
-            dbc.runtime.block_on(client.begin_transaction_with_options(
-                TransactionIsolationLevel::NoChange,
-                None,
-                timeout.options(),
-            ))
+        // Atomic with the check: a manual-commit statement on another MARS
+        // session may begin the transaction while it is closed.
+        result = claim.timeout(dbc).and_then(|timeout| {
+            dbc.runtime
+                .block_on(client.begin_transaction_if_none(
+                    TransactionIsolationLevel::NoChange,
+                    None,
+                    timeout.options(),
+                ))
+                .map(|_| ())
         });
     }
     release_dbc_client_and_publish(dbc, client, OP, |state| {
@@ -1139,13 +1666,10 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
         return;
     }
 
-    // Read with the claim, which shuts out further executes.
+    // Read with the exclusive claim, which shuts out further executes.
     let (client, user_work) = match dbc.inner.lock() {
         Ok(mut state) => (
-            state
-                .wire
-                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
-                .ok(),
+            state.wire.claim_exclusive_connection().ok(),
             state.local_tran_started,
         ),
         Err(_) => {
@@ -1244,27 +1768,28 @@ pub(super) fn apply_post_connect_txn_settings(dbc: &DbcHandle) -> SqlReturn {
         return SQL_SUCCESS;
     }
 
-    let mut client = match claim_dbc_client(dbc, OP) {
-        Ok(c) => c,
-        Err(_) => {
-            // Unreachable right after a successful login, but the claim posts
-            // its own error record before failing. The connect itself
-            // succeeded, so returning SQL_SUCCESS with that record still on the
-            // handle would show an application a connect failure that never
-            // happened. Truncating rather than clearing keeps the server's
-            // login INFO messages, which a SQL_SUCCESS_WITH_INFO result needs.
-            if let Ok(mut state) = dbc.inner.lock() {
-                state.diag_records_mut().truncate(diag_len);
+    let (mut client, mut claim, ()) =
+        match claim_dbc_client_exclusive(dbc, OP, |_| PreClaimOutcome::Continue(())) {
+            Ok(claimed) => claimed,
+            Err(_) => {
+                // Unreachable right after a successful login, but the claim posts
+                // its own error record before failing. The connect itself
+                // succeeded, so returning SQL_SUCCESS with that record still on the
+                // handle would show an application a connect failure that never
+                // happened. Truncating rather than clearing keeps the server's
+                // login INFO messages, which a SQL_SUCCESS_WITH_INFO result needs.
+                if let Ok(mut state) = dbc.inner.lock() {
+                    state.diag_records_mut().truncate(diag_len);
+                }
+                return SQL_SUCCESS;
             }
-            return SQL_SUCCESS;
-        }
-    };
+        };
 
     let mut failure = None;
 
     if isolation != SQL_TXN_READ_COMMITTED
         && let Some(tsql) = txn_isolation_to_tsql(isolation)
-        && let Err(e) = exec_batch(dbc, &mut client, tsql)
+        && let Err(e) = exec_batch(dbc, &mut client, tsql, &mut claim)
     {
         error!(%e, "{OP}: could not apply pre-connect isolation level");
         let message = format!(
@@ -1275,11 +1800,13 @@ pub(super) fn apply_post_connect_txn_settings(dbc: &DbcHandle) -> SqlReturn {
     }
     let isolation_applied = failure.is_none();
 
+    // Atomic with the check: the connection is published as connected before
+    // these settings run, so a MARS statement may already begin a transaction.
     if !autocommit
         && !client.is_connection_dead()
         && !client.has_active_transaction()
-        && let Err(e) = ConnectionTimeout::new(dbc).and_then(|timeout| {
-            dbc.runtime.block_on(client.begin_transaction_with_options(
+        && let Err(e) = claim.timeout(dbc).and_then(|timeout| {
+            dbc.runtime.block_on(client.begin_transaction_if_none(
                 TransactionIsolationLevel::NoChange,
                 None,
                 timeout.options(),
@@ -1330,10 +1857,13 @@ mod tests {
     use super::*;
     use crate::api::odbc_types::{
         SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT,
-        SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_TRUE, SQL_COMMIT, SQL_HANDLE_DBC,
-        SQL_ROLLBACK, SqlInteger, SqlPointer,
+        SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_FALSE, SQL_CD_TRUE, SQL_COMMIT,
+        SQL_HANDLE_DBC, SQL_ROLLBACK, SqlHandle, SqlInteger, SqlPointer,
     };
-    use crate::test_support::{MockServer, TestHandles, connect_mock_server};
+    use crate::test_support::{
+        MockServer, TestHandles, connect_mock_server, connect_to_mock_with,
+        mars_dbc_awaiting_env_resync, mars_dbc_with_a_settling_session,
+    };
     use mssql_mock_tds::{ATTENTION_DELAY_KEY, QueryResponse, TM_ROLLBACK_DELAY_KEY};
     use std::time::{Duration, Instant};
 
@@ -1369,26 +1899,7 @@ mod tests {
     }
 
     fn connect_to_mock(h: &TestHandles, server: &MockServer) -> SqlReturn {
-        let address = server.local_addr();
-        let connection_string = crate::test_support::cs(&format!(
-            "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
-             Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0",
-            address.ip(),
-            address.port()
-        ));
-        let connection_string: Vec<u16> = connection_string.encode_utf16().collect();
-        unsafe {
-            crate::api::SQLDriverConnectW(
-                h.dbc,
-                std::ptr::null_mut(),
-                connection_string.as_ptr(),
-                connection_string.len().try_into().unwrap(),
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                crate::api::odbc_types::SQL_DRIVER_NOPROMPT,
-            )
-        }
+        connect_to_mock_with(h, server, "")
     }
 
     fn timeout_fixture(query: &str) -> (TestHandles, MockServer) {
@@ -2373,6 +2884,437 @@ mod tests {
         assert_eq!((value, length), (1, 4));
     }
 
+    fn exec_and_close(stmt: SqlHandle, sql: &str) {
+        let sql: Vec<u16> = sql.encode_utf16().collect();
+        let len = SqlInteger::try_from(sql.len()).unwrap();
+        assert_eq!(
+            unsafe { crate::api::SQLExecDirectW(stmt, sql.as_ptr(), len) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(stmt) }, SQL_SUCCESS);
+    }
+
+    /// Under MARS the SET runs beside the sibling's batch, which copies its own
+    /// isolation level back when it ends. Setting the level the driver still
+    /// reports must reach the server, as it does on msodbcsql, rather than take
+    /// the cached-value shortcut (#980).
+    #[test]
+    fn a_mars_isolation_set_is_sent_again_after_a_sibling_ends() {
+        use crate::test_support::mars_sibling_with_rows_pending;
+
+        let server = MockServer::start();
+        let mut h = TestHandles::with_env_dbc();
+        let sibling = mars_sibling_with_rows_pending(&mut h, &server, |_| {});
+
+        let sent = server.mars_sql_batch_count();
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(server.mars_sql_batch_count() - sent, 1);
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(sibling) }, SQL_SUCCESS);
+
+        let sent = server.mars_sql_batch_count();
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            1,
+            "the level the sibling's batch may have undone is set again"
+        );
+        assert_eq!(get_attr(&h, SQL_ATTR_TXN_ISOLATION), SQL_TXN_SERIALIZABLE);
+    }
+
+    /// Under MARS a statement's TEXTSIZE, sent beside another statement's
+    /// batch, can be undone when that batch ends and copies its own TEXTSIZE
+    /// back, so the next execute sends it again where msodbcsql trusts its
+    /// cache (#981; parity-deviations.md, 50).
+    #[test]
+    fn a_mars_textsize_is_sent_again_after_a_sibling_ends() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+        use crate::test_support::mars_sibling_with_rows_pending;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        let sibling = mars_sibling_with_rows_pending(&mut h, &server, |stmt| {
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetStmtAttrW(stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0)
+                },
+                SQL_SUCCESS
+            );
+        });
+        let batches_to_execute = || {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(h.stmt, "SELECT 1");
+            server.mars_sql_batch_count() - sent
+        };
+
+        assert_eq!(
+            batches_to_execute(),
+            2,
+            "SET TEXTSIZE -1 runs beside the sibling's batch, then SELECT 1"
+        );
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(sibling) }, SQL_SUCCESS);
+        assert_eq!(
+            batches_to_execute(),
+            2,
+            "the TEXTSIZE the sibling's batch may have copied back is set again"
+        );
+    }
+
+    /// A TEXTSIZE whose SET ran alone is final: nothing was running to copy an
+    /// older one back, so the next execute sends no SET, as on msodbcsql.
+    #[test]
+    fn a_mars_textsize_set_alone_is_not_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0) },
+            SQL_SUCCESS
+        );
+        let batches_to_execute = || {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(h.stmt, "SELECT 1");
+            server.mars_sql_batch_count() - sent
+        };
+
+        assert_eq!(batches_to_execute(), 2, "SET TEXTSIZE 8000, then SELECT 1");
+        assert_eq!(batches_to_execute(), 1, "the TEXTSIZE set alone is kept");
+    }
+
+    /// The SET is judged once its response has ended: a request admitted while
+    /// it still ran overlaps it too, so its TEXTSIZE is sent again.
+    #[test]
+    fn a_mars_textsize_overlapped_while_it_runs_is_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+
+        let server = MockServer::start();
+        server.register_query(
+            "SET TEXTSIZE 8000",
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(300)),
+        );
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::SQLSetStmtAttrW(h.stmt, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0) },
+            SQL_SUCCESS
+        );
+        let other = h.alloc_extra_stmt();
+
+        let sent = server.mars_sql_batch_count();
+        let raw = h.stmt as usize;
+        std::thread::scope(|scope| {
+            let setting = scope.spawn(move || exec_and_close(raw as SqlHandle, "SELECT 1"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.mars_sql_batch_count() == sent {
+                assert!(
+                    Instant::now() < deadline,
+                    "the SET never reached the server"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            exec_and_close(other, "SELECT 1");
+            setting.join().unwrap();
+        });
+
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            2,
+            "the SET another request overlapped while it ran is sent again"
+        );
+    }
+
+    /// Regression for TOCTOU between `SET TEXTSIZE` finishing on the wire and
+    /// publishing `applied_max_length` under the DBC lock:
+    /// 1. A sibling running `SET TEXTSIZE 8000` between `SET TEXTSIZE -1` and
+    ///    its cache publication must not have its invalidation clobbered by a
+    ///    stale `Some(0)` so later unlimited queries skip their `SET`.
+    /// 2. While `SET TEXTSIZE 8000` is in flight (before publication), the old
+    ///    `Some(0)` must already be invalidated so a concurrent unlimited query
+    ///    cannot skip `SET TEXTSIZE -1`.
+    /// 3. A sibling MARS request that does not touch `textsize_generation`
+    ///    (here an autocommit `SQL_ATTR_TXN_ISOLATION` SET) arriving before
+    ///    publication must still be observed by sampling `has_run_alone()`
+    ///    under the publication DBC lock.
+    #[test]
+    fn a_mars_textsize_overlapped_before_cache_publication_is_sent_again() {
+        use crate::api::odbc_types::SQL_ATTR_MAX_LENGTH;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let set_max_len = |stmt: SqlHandle, len: usize| {
+            assert_eq!(
+                unsafe { crate::api::SQLSetStmtAttrW(stmt, SQL_ATTR_MAX_LENGTH, len as _, 0) },
+                SQL_SUCCESS
+            );
+        };
+
+        // Sub-case 1: Statement 1 (unlimited 0) finishes `SET TEXTSIZE -1`
+        // alone, then Statement 2 (`max_length = 8000`) runs before Statement 1
+        // acquires the DBC lock to publish `applied_max_length`.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let stmt_16000 = h.alloc_extra_stmt();
+        let stmt_8000 = h.alloc_extra_stmt();
+        set_max_len(stmt_16000, 16000);
+        set_max_len(stmt_8000, 8000);
+        exec_and_close(stmt_16000, "SELECT 1");
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(16000));
+
+        let stmt_8000_raw = stmt_8000 as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            exec_and_close(stmt_8000_raw as SqlHandle, "SELECT 1");
+        });
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "stale Some(0) must not clobber sibling's TEXTSIZE 8000 invalidation"
+        );
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            server.mars_sql_batch_count() - sent,
+            2,
+            "later unlimited query must re-send SET TEXTSIZE -1"
+        );
+
+        // Sub-case 2: In-flight `SET TEXTSIZE 8000` must invalidate the prior
+        // `Some(0)` before sending so a concurrent unlimited statement does not
+        // skip `SET TEXTSIZE -1` after `SET TEXTSIZE 8000` finished on the wire.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(0));
+        let stmt_8000 = h.alloc_extra_stmt();
+        set_max_len(stmt_8000, 8000);
+        let stmt_0_raw = h.stmt as usize;
+        let stmt_0_batches = Rc::new(Cell::new(0usize));
+        let record_batches = Rc::clone(&stmt_0_batches);
+        // Capture server batch count inside the hook around stmt_0's execution.
+        let server_ptr = &server as *const MockServer as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            let server = unsafe { &*(server_ptr as *const MockServer) };
+            let before = server.mars_sql_batch_count();
+            exec_and_close(stmt_0_raw as SqlHandle, "SELECT 1");
+            record_batches.set(server.mars_sql_batch_count() - before);
+        });
+        exec_and_close(stmt_8000, "SELECT 1");
+        assert_eq!(
+            stmt_0_batches.get(),
+            2,
+            "concurrent unlimited statement must send SET TEXTSIZE -1 while TEXTSIZE 8000 is in flight"
+        );
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, None);
+
+        // Sub-case 3: A sibling MARS request that does not touch
+        // `textsize_generation` (autocommit isolation SET) arrives between
+        // `SET TEXTSIZE -1` and publication; sampling `has_run_alone()` under
+        // the publication DBC lock catches the overlap.
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let stmt_16000 = h.alloc_extra_stmt();
+        set_max_len(stmt_16000, 16000);
+        exec_and_close(stmt_16000, "SELECT 1");
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(16000));
+        let dbc_raw = h.dbc as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLSetConnectAttrW(
+                        dbc_raw as SqlHandle,
+                        SQL_ATTR_TXN_ISOLATION,
+                        usize::try_from(SQL_TXN_SERIALIZABLE).unwrap() as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+        });
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "overlap admitted before DBC lock must be observed under the publication lock"
+        );
+        let sent = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        assert_eq!(server.mars_sql_batch_count() - sent, 2);
+    }
+
+    /// Under MARS in manual-commit mode, if a sibling statement changes
+    /// `TEXTSIZE` while `begin_manual_transaction` is in flight, this statement
+    /// must re-read `applied_max_length` after `BEGIN` rather than skipping
+    /// `SET TEXTSIZE` on its stale pre-`BEGIN` snapshot.
+    #[test]
+    fn a_mars_textsize_changed_during_manual_begin_is_not_skipped() {
+        use crate::api::odbc_types::{SQL_ATTR_MAX_LENGTH, SQL_AUTOCOMMIT_OFF};
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime
+            .block_on(mars.execute_shared_transaction_request(
+                TransactionManagementType::Commit {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ExecuteOptions::default(),
+            ))
+            .unwrap();
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, Some(0));
+
+        let stmt_8000 = h.alloc_extra_stmt();
+        assert_eq!(
+            unsafe {
+                crate::api::SQLSetStmtAttrW(stmt_8000, SQL_ATTR_MAX_LENGTH, 8000usize as _, 0)
+            },
+            SQL_SUCCESS
+        );
+        let stmt_8000_raw = stmt_8000 as usize;
+        let sibling_batches = Rc::new(Cell::new(0usize));
+        let record_sibling = Rc::clone(&sibling_batches);
+        let server_ptr = &server as *const MockServer as usize;
+        test_hooks::set_after_begin_manual_transaction(move || {
+            let server = unsafe { &*(server_ptr as *const MockServer) };
+            let before = server.mars_sql_batch_count();
+            exec_and_close(stmt_8000_raw as SqlHandle, "SELECT 1");
+            record_sibling.set(server.mars_sql_batch_count() - before);
+        });
+        let total_before = server.mars_sql_batch_count();
+        exec_and_close(h.stmt, "SELECT 1");
+        let total_batches = server.mars_sql_batch_count() - total_before;
+        assert_eq!(
+            sibling_batches.get(),
+            2,
+            "sibling sent SET TEXTSIZE 8000 + SELECT 1"
+        );
+        assert_eq!(
+            total_batches - sibling_batches.get(),
+            2,
+            "statement must re-check applied_max_length after BEGIN and send SET TEXTSIZE -1"
+        );
+    }
+
+    /// Independently of MARS `has_run_alone()`, `textsize_generation` prevents
+    /// an earlier `apply_statement_options` from clobbering a later one that
+    /// ran between its wire batch and its DBC lock publication.
+    #[test]
+    fn textsize_generation_rejects_stale_publication_even_without_mars() {
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens};
+        use std::sync::atomic::Ordering;
+
+        let mut h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt_1 = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let stmt_2_raw = h.alloc_extra_stmt();
+        dbc.inner.lock().unwrap().applied_max_length = Some(4096);
+        stmt_1.max_length.store(0, Ordering::Relaxed);
+
+        let dbc_raw = h.dbc as usize;
+        let stmt_2_addr = stmt_2_raw as usize;
+        test_hooks::set_before_textsize_publish(move || {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            let stmt_2 = unsafe { handle_from_raw::<StmtHandle>(stmt_2_addr as SqlHandle) };
+            stmt_2.max_length.store(8000, Ordering::Relaxed);
+            let mut client_2 = tds_client_from_tokens(vec![done_no_more()]);
+            apply_statement_options(
+                dbc,
+                stmt_2,
+                &mut client_2,
+                "test-2",
+                0,
+                Instant::now(),
+                &CancelHandle::new(),
+            )
+            .unwrap();
+        });
+
+        let mut client_1 = tds_client_from_tokens(vec![done_no_more()]);
+        apply_statement_options(
+            dbc,
+            stmt_1,
+            &mut client_1,
+            "test-1",
+            0,
+            Instant::now(),
+            &CancelHandle::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            dbc.inner.lock().unwrap().applied_max_length,
+            None,
+            "earlier apply_statement_options must not publish stale Some(0) over a newer textsize_generation"
+        );
+    }
+
+    /// Only a TEXTSIZE the driver sent can be undone. Under MARS, statements
+    /// that keep the login's TEXTSIZE send no SET at all.
+    #[test]
+    fn mars_statements_at_the_login_textsize_send_no_set() {
+        let server = MockServer::start();
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let other = h.alloc_extra_stmt();
+        for stmt in [h.stmt, other, h.stmt] {
+            let sent = server.mars_sql_batch_count();
+            exec_and_close(stmt, "SELECT 1");
+            assert_eq!(server.mars_sql_batch_count() - sent, 1);
+        }
+    }
+
     #[test]
     fn implicit_begin_records_server_transaction_even_when_its_response_fails() {
         use mssql_tds::test_client_support::{
@@ -2966,6 +3908,1082 @@ mod tests {
         );
     }
 
+    /// A MARS session dropped mid-response may still be settling when the pool
+    /// resets the connection: the reset waits for it rather than retiring a
+    /// healthy connection, and the next request carries the reset.
+    #[test]
+    fn reset_connection_waits_for_a_settling_mars_session() {
+        let (h, server) = mars_dbc_with_a_settling_session(Duration::from_millis(500));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+
+        assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert!(state.diag_records().is_empty());
+            let client = state.wire.client().unwrap();
+            assert!(!client.is_connection_dead());
+            assert!(client.reset_pending());
+        }
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+        });
+        server.wait_for_mars_resets(1);
+    }
+
+    /// A MARS connection that broke beyond recovery cannot be reset: the reset
+    /// reports the broken link instead of claiming success.
+    #[test]
+    fn reset_connection_reports_a_broken_mars_connection() {
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .client()
+            .unwrap()
+            .abort_mars_transport();
+
+        assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records()[0].sql_state, *b"08S01");
+        assert!(state.wire.client().is_some(), "restored for teardown");
+        drop(state);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
+    /// A MARS reset that runs out of connection timeout waiting for a settling
+    /// session fails and discards the connection. Its transaction stage passed,
+    /// so no transaction is left recorded to block SQLDisconnect.
+    #[test]
+    fn failed_mars_reset_leaves_the_connection_disconnectable() {
+        let (h, _server) = mars_dbc_with_a_settling_session(Duration::from_secs(3));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        // Stale: the server has no transaction, so the rollback stage passes.
+        dbc.inner.lock().unwrap().local_tran_started = true;
+
+        let started = Instant::now();
+        assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.diag_records()[0].sql_state, *b"HYT00");
+            assert!(!state.local_tran_started);
+        }
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+    }
+
+    /// A MARS reset's wait for sessions to settle gets what its rollback left
+    /// of `SQL_ATTR_CONNECTION_TIMEOUT`: after a rollback answered in 1.2 of 2
+    /// seconds whose last packet the server sends 1.5 seconds later, the reset
+    /// fails with HYT00 at about 2.2 seconds and discards the connection,
+    /// instead of succeeding at 2.7; a last packet 0.3 seconds later fits, and
+    /// the next statement runs.
+    #[test]
+    fn mars_reset_waits_for_sessions_within_what_its_rollback_left() {
+        use crate::api::odbc_types::{
+            SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_SUCCESS_WITH_INFO,
+        };
+
+        for (tail, fits) in [
+            (Duration::from_millis(1500), false),
+            (Duration::from_millis(300), true),
+        ] {
+            let server = MockServer::start_with_smp_config(mssql_mock_tds::SmpMockConfig {
+                empty_eom_after_response: true,
+                empty_eom_delay: Some(tail),
+                ..Default::default()
+            });
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            let h = TestHandles::with_env_dbc_stmt();
+            assert_eq!(
+                connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+                SQL_SUCCESS
+            );
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+                SQL_SUCCESS
+            );
+            let settled = Instant::now() + Duration::from_secs(5);
+            while dbc
+                .inner
+                .lock()
+                .unwrap()
+                .wire
+                .client()
+                .unwrap()
+                .active_mars_request_count()
+                > 0
+            {
+                assert!(Instant::now() < settled, "the BEGIN never settled");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            server.set_tm_end_delay(false, Duration::from_millis(1200));
+            assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 2), SQL_SUCCESS);
+            dbc.inner.lock().unwrap().local_tran_started = true;
+
+            let started = Instant::now();
+            let rc = reset_connection(dbc, 1);
+            let elapsed = started.elapsed();
+
+            if fits {
+                assert_eq!(rc, SQL_SUCCESS, "{elapsed:?}");
+                exec_and_close(h.stmt, "SELECT 1");
+                assert_eq!(
+                    set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+                    SQL_SUCCESS_WITH_INFO,
+                    "commits the SELECT's transaction with 01000"
+                );
+            } else {
+                assert_eq!(rc, SQL_ERROR, "{elapsed:?}");
+                assert_eq!(
+                    dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                    *b"HYT00"
+                );
+                assert!(
+                    (Duration::from_secs(2)..Duration::from_millis(2600)).contains(&elapsed),
+                    "{elapsed:?}"
+                );
+                assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+            }
+            assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        }
+    }
+
+    /// A connection-scoped request's MARS admission counts against its
+    /// `SQL_ATTR_CONNECTION_TIMEOUT`, as a statement's counts against its query
+    /// timeout: admitted after 1.5 of 2 seconds, an isolation SET the server
+    /// answers 1.5 seconds later fails with HYT00 instead of getting a timeout of
+    /// its own, while one that fits what is left succeeds. The next request runs
+    /// after either.
+    #[test]
+    fn mars_connection_request_charges_its_admission_to_the_connection_timeout() {
+        for (answered_after, fits) in [
+            (Duration::from_millis(1500), false),
+            (Duration::from_millis(200), true),
+        ] {
+            let (h, server) = mars_dbc_awaiting_env_resync(Duration::from_millis(1500));
+            server.register_query(
+                ISOLATION_SQL,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(answered_after),
+            );
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 2), SQL_SUCCESS);
+
+            let started = Instant::now();
+            let rc = set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE);
+            let elapsed = started.elapsed();
+
+            if fits {
+                assert_eq!(rc, SQL_SUCCESS, "{elapsed:?}");
+            } else {
+                assert_eq!(rc, SQL_ERROR, "{elapsed:?}");
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                assert_eq!(
+                    dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                    *b"HYT00"
+                );
+                assert!(
+                    (Duration::from_secs(2)..Duration::from_millis(2900)).contains(&elapsed),
+                    "{elapsed:?}"
+                );
+            }
+            exec_and_close(h.stmt, "SELECT 1");
+        }
+    }
+
+    /// All three connection claims (shared, exclusive, and idle lookup) give
+    /// their wait for a MARS session what the connection timeout has left after
+    /// waiting for the DBC lock, so the wait ends at the operation's deadline:
+    /// with the lock held for 1.5 of 2 seconds and admission blocked behind a
+    /// resync, each fails with a timeout at about 2.5 seconds rather than 3.5,
+    /// while a resync that ends within the timeout admits it. Their callers
+    /// read the DBC under its lock before the claim's clock starts, so the test
+    /// calls the claims directly. A statement runs after each.
+    #[test]
+    fn mars_connection_claims_give_admission_what_the_dbc_lock_left() {
+        for (kind, resync, held, fits) in [
+            (
+                "shared",
+                Duration::from_secs(3),
+                Duration::from_millis(1500),
+                false,
+            ),
+            (
+                "exclusive",
+                Duration::from_secs(3),
+                Duration::from_millis(1500),
+                false,
+            ),
+            (
+                "lookup",
+                Duration::from_secs(3),
+                Duration::from_millis(1500),
+                false,
+            ),
+            (
+                "shared",
+                Duration::from_millis(500),
+                Duration::from_millis(300),
+                true,
+            ),
+            (
+                "exclusive",
+                Duration::from_millis(500),
+                Duration::from_millis(300),
+                true,
+            ),
+            (
+                "lookup",
+                Duration::from_millis(500),
+                Duration::from_millis(300),
+                true,
+            ),
+        ] {
+            let (h, server) = mars_dbc_awaiting_env_resync(resync);
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            dbc.set_connection_timeout(2);
+            let lock = dbc.inner.lock().unwrap();
+            let (outcome, elapsed) = std::thread::scope(|scope| {
+                let claiming = scope.spawn(|| {
+                    let started = Instant::now();
+                    let outcome = match kind {
+                        "lookup" => match claim_idle_dbc_client(dbc, 2) {
+                            Ok((lease, ..)) => Ok(release_dbc_client(dbc, lease)),
+                            Err(failure) => Err(matches!(
+                                failure,
+                                IdleClaimFailure::Admission(TdsError::TimeoutError(_))
+                            )),
+                        },
+                        "exclusive" => match claim_dbc_client_exclusive(dbc, "SQLEndTran", |_| {
+                            PreClaimOutcome::Continue(())
+                        }) {
+                            Ok((lease, _, ())) => Ok(release_dbc_client(dbc, lease)),
+                            Err(_) => {
+                                Err(dbc.inner.lock().unwrap().diag_records()[0].sql_state
+                                    == *b"HYT00")
+                            }
+                        },
+                        _ => match claim_dbc_client(dbc, "SQLSetConnectAttrW") {
+                            Ok((lease, _)) => Ok(release_dbc_client(dbc, lease)),
+                            Err(_) => {
+                                Err(dbc.inner.lock().unwrap().diag_records()[0].sql_state
+                                    == *b"HYT00")
+                            }
+                        },
+                    };
+                    (outcome, started.elapsed())
+                });
+                std::thread::sleep(held);
+                drop(lock);
+                claiming.join().unwrap()
+            });
+            if fits {
+                assert_eq!(outcome, Ok(true), "kind {kind}: {elapsed:?}");
+                assert!(elapsed < Duration::from_secs(2), "kind {kind}: {elapsed:?}");
+            } else {
+                assert_eq!(outcome, Err(true), "kind {kind}: {elapsed:?}");
+                assert!(
+                    (Duration::from_secs(2)..Duration::from_secs(3)).contains(&elapsed),
+                    "kind {kind}: {elapsed:?}"
+                );
+            }
+            exec_and_close(h.stmt, "SELECT 1");
+        }
+    }
+
+    /// In manual-commit mode each statement begins the transaction when the
+    /// server has none; two MARS statements doing so at once begin one between
+    /// them.
+    #[test]
+    fn mars_statements_begin_one_manual_commit_transaction_between_them() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SqlHandle};
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        let server = MockServer::start();
+        server.set_tm_begin_delay(Duration::from_millis(300));
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        // The transaction ends without the statements seeing it.
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime
+            .block_on(mars.execute_shared_transaction_request(
+                TransactionManagementType::Commit {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ExecuteOptions::default(),
+            ))
+            .unwrap();
+
+        let statements = [h.alloc_extra_stmt() as usize, h.alloc_extra_stmt() as usize];
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        std::thread::scope(|scope| {
+            let runs = statements.map(|stmt| {
+                let sql = &sql;
+                scope.spawn(move || unsafe {
+                    crate::api::SQLExecDirectW(
+                        stmt as SqlHandle,
+                        sql.as_ptr(),
+                        sql.len().try_into().unwrap(),
+                    )
+                })
+            });
+            for run in runs {
+                assert_eq!(run.join().unwrap(), SQL_SUCCESS);
+            }
+        });
+        let begins = server
+            .transaction_manager_requests()
+            .iter()
+            .filter(|(kind, _)| *kind == TM_BEGIN_XACT)
+            .count();
+        assert_eq!(
+            begins, 2,
+            "one for manual-commit mode, one for both statements"
+        );
+    }
+
+    /// A MARS statement fetched to its end hands its session back while the
+    /// server may still owe the packet that ends its response; SQLEndTran's
+    /// COMMIT waits for that, as SQL Server refuses it meanwhile with 3981
+    /// (spec-ambiguities.md, MS-TDS 2.2.5.3.2).
+    #[test]
+    fn mars_commit_waits_for_a_fetched_statements_response_end() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SQL_NO_DATA};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, Row, SqlDataType};
+
+        let server = MockServer::start_with_smp_config(mssql_mock_tds::SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(Duration::from_millis(300)),
+            ..Default::default()
+        });
+        server.register_query(
+            "SELECT V",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("v", SqlDataType::Int)],
+                vec![Row::new(vec![ColumnValue::Int(1)])],
+            ),
+        );
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let sql: Vec<u16> = "SELECT V".encode_utf16().collect();
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+        });
+        assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
+        assert_eq!(SQL_NO_DATA, unsafe { crate::api::SQLFetch(h.stmt) });
+
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLEndTran(SQL_HANDLE_DBC, h.dbc, SQL_COMMIT)
+        });
+        assert_eq!(server.tm_requests_beside_pending(), Vec::<u16>::new());
+    }
+
+    /// Switches to manual-commit mode made at once on a MARS connection begin
+    /// one transaction between them: the first switch holds the exclusive
+    /// admission fence so an overlapping second switch is rejected as busy
+    /// (`HY000`), and a switch arriving once it finishes is a no-op.
+    #[test]
+    fn concurrent_mars_manual_commit_switches_begin_one_transaction() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SqlHandle};
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+
+        let server = MockServer::start();
+        server.set_tm_begin_delay(Duration::from_millis(400));
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let dbc_raw = h.dbc as usize;
+        let (first_rc, second_rc) = std::thread::scope(|scope| {
+            let first = scope.spawn(move || unsafe {
+                crate::api::SQLSetConnectAttrW(
+                    dbc_raw as SqlHandle,
+                    SQL_ATTR_AUTOCOMMIT,
+                    usize::try_from(SQL_AUTOCOMMIT_OFF).unwrap() as SqlPointer,
+                    0,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dbc
+                .inner
+                .lock()
+                .unwrap()
+                .wire
+                .is_leased_to(WireOwner::Connection)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "first switch never claimed fence"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second_rc = set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF);
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                *b"HY000"
+            );
+            (first.join().unwrap(), second_rc)
+        });
+        assert_eq!((first_rc, second_rc), (SQL_SUCCESS, SQL_ERROR));
+        // A follow-up switch after publication is a free no-op.
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let begins = server
+            .transaction_manager_requests()
+            .iter()
+            .filter(|(kind, _)| *kind == TM_BEGIN_XACT)
+            .count();
+        assert_eq!(begins, 1);
+    }
+
+    /// An isolation change reopening the driver's empty transaction checks for
+    /// one under the transaction lock (`begin_transaction_if_none`): if another
+    /// MARS session begins one after the `SET` batch runs, the reopen finds it
+    /// instead of sending a second `BEGIN`. (ODBC statements are excluded by
+    /// the exclusive fence; see
+    /// `mars_manual_commit_isolation_change_fences_out_a_writer_before_rollback`.)
+    #[test]
+    fn mars_isolation_reopen_keeps_a_transaction_another_session_began() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SqlHandle};
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        let server = MockServer::start();
+        let h = TestHandles::with_env_dbc_stmt();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        let dbc_raw = h.dbc as usize;
+        test_hooks::set_after_isolation_batch(move || {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            dbc.runtime
+                .block_on(mars.execute_shared_transaction_request(
+                    TransactionManagementType::Begin(CreateTxnParams {
+                        level: TransactionIsolationLevel::NoChange,
+                        name: None,
+                    }),
+                    ExecuteOptions::default(),
+                ))
+                .unwrap();
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        let begins = server
+            .transaction_manager_requests()
+            .iter()
+            .filter(|(kind, _)| *kind == TM_BEGIN_XACT)
+            .count();
+        assert_eq!(
+            begins, 2,
+            "the switch's and the other session's, which the reopen found"
+        );
+    }
+
+    /// A switch whose BEGIN times out beside another session's successful one
+    /// leaves that transaction alone: under MARS a transaction active after a
+    /// failed BEGIN can be another session's, so it is neither rolled back nor
+    /// treated as a reason to retire the connection.
+    #[test]
+    fn mars_manual_commit_switch_that_times_out_keeps_another_sessions_transaction() {
+        use crate::api::odbc_types::{SQL_AUTOCOMMIT_OFF, SQL_CD_FALSE};
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        // Another MARS session's BEGIN answers after 1 s, and its session reads
+        // the packet ending that response 0.6 s later, holding the transaction
+        // lock; the ODBC switch, bounded by 1 s, times out waiting for the lock
+        // with HYT00 after that BEGIN succeeded.
+        let server = MockServer::start_with_smp_config(mssql_mock_tds::SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(Duration::from_millis(600)),
+            ..Default::default()
+        });
+        server.set_tm_begin_delay(Duration::from_millis(1000));
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        let (other_res, switch_rc) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                dbc.runtime
+                    .block_on(mars.execute_shared_transaction_request(
+                        TransactionManagementType::Begin(CreateTxnParams {
+                            level: TransactionIsolationLevel::NoChange,
+                            name: None,
+                        }),
+                        ExecuteOptions::default(),
+                    ))
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+            let switch_rc = set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF);
+            (first.join().unwrap(), switch_rc)
+        });
+        assert!(other_res.is_ok(), "{other_res:?}");
+        assert_eq!(switch_rc, SQL_ERROR);
+        assert_eq!(
+            dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+            *b"HYT00",
+            "switch must time out on the transaction lock, not divert to Busy"
+        );
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_FALSE);
+        let requests: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(requests, [TM_BEGIN_XACT], "no compensating ROLLBACK");
+    }
+
+    /// The MARS counterpart of
+    /// `failed_manual_mode_begin_rolls_back_or_retires_the_started_transaction`:
+    /// a switch whose BEGIN times out after its response began the transaction
+    /// retires the connection, so autocommit cannot run inside it, and sends
+    /// no ROLLBACK, which could silently undo another session's work in it.
+    /// One that times out before anything began keeps the connection.
+    #[test]
+    fn mars_manual_commit_switch_failing_after_its_begin_began_retires_the_connection() {
+        use crate::api::odbc_types::SQL_AUTOCOMMIT_OFF;
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+
+        for began in [false, true] {
+            let server = MockServer::start();
+            if began {
+                server.set_tm_begin_completion_delay(Duration::from_secs(3));
+            } else {
+                server.set_tm_begin_delay(Duration::from_secs(3));
+            }
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            let h = TestHandles::with_env_dbc_stmt();
+            assert_eq!(
+                connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+                SQL_SUCCESS
+            );
+            assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+            assert_eq!(
+                set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+                SQL_ERROR
+            );
+            {
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(state.diag_records()[0].sql_state, *b"HYT00", "{began}");
+                assert!(state.autocommit);
+                assert_eq!(
+                    state.wire.client().unwrap().is_connection_dead(),
+                    began,
+                    "{began}"
+                );
+            }
+            let requests: Vec<u16> = server
+                .transaction_manager_requests()
+                .iter()
+                .map(|(kind, _)| *kind)
+                .collect();
+            assert_eq!(
+                requests,
+                [TM_BEGIN_XACT],
+                "{began}: no compensating ROLLBACK"
+            );
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+                },
+                if began { SQL_ERROR } else { SQL_SUCCESS },
+                "{began}"
+            );
+        }
+    }
+
+    /// Under MARS, `switch_to_autocommit` holds an exclusive admission fence
+    /// from its `had_user_txn` snapshot through publishing `autocommit = true`:
+    /// a writer arriving after the `had_user_txn == false` snapshot is rejected
+    /// as busy (`HY000`) instead of completing an `INSERT` that the rollback
+    /// immediately undoes, and a writer already mid-execute causes the switch
+    /// itself to fail as busy without rolling back that writer's transaction.
+    #[test]
+    fn mars_autocommit_switch_fences_out_a_writer_after_its_work_state_snapshot() {
+        use crate::api::odbc_types::{
+            SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_SUCCESS_WITH_INFO, SqlHandle,
+        };
+        use mssql_mock_tds::protocol::{TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // Sub-case 1: writer arrives after `had_user_txn == false` snapshot,
+        // before `ROLLBACK` is sent.
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let writer = h.alloc_extra_stmt();
+        let writer_rc = Rc::new(Cell::new(None));
+        let writer_state = Rc::new(Cell::new([0u8; 5]));
+        let record_rc = Rc::clone(&writer_rc);
+        let record_state = Rc::clone(&writer_state);
+        let writer_raw = writer as usize;
+        let batches_before = server.mars_sql_batch_count();
+        test_hooks::set_after_autocommit_decision(move || {
+            let sql: Vec<u16> = "INSERT INTO t VALUES (1)".encode_utf16().collect();
+            let rc = unsafe {
+                crate::api::SQLExecDirectW(
+                    writer_raw as SqlHandle,
+                    sql.as_ptr(),
+                    sql.len().try_into().unwrap(),
+                )
+            };
+            record_rc.set(Some(rc));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(writer_raw as SqlHandle) };
+            let state = stmt.inner.lock().unwrap();
+            if let Some(diag) = state.diag_records.first() {
+                record_state.set(diag.sql_state);
+            }
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            writer_rc.get(),
+            Some(SQL_ERROR),
+            "writer must be fenced out instead of completing an INSERT that gets rolled back"
+        );
+        assert_eq!(writer_state.get(), *b"HY000");
+        assert_eq!(
+            server.mars_sql_batch_count() - batches_before,
+            0,
+            "fenced writer must send no INSERT batch during the switch"
+        );
+        let tm: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(tm, [TM_BEGIN_XACT, TM_ROLLBACK_XACT]);
+        assert_eq!(get_attr(&h, SQL_ATTR_AUTOCOMMIT), SQL_AUTOCOMMIT_ON);
+
+        // Retrying the INSERT after the switch runs in autocommit mode cleanly.
+        exec_and_close(writer, "INSERT INTO t VALUES (1)");
+        assert_eq!(server.mars_sql_batch_count() - batches_before, 1);
+
+        // Sub-case 2: a writer already holds a MARS statement lease (started
+        // right after `sweep_cursors` finished, before the exclusive claim)
+        // when `switch_to_autocommit` claims the wire; the switch is rejected
+        // as busy without rolling back, and once the writer finishes the next
+        // switch commits its work.
+        let server = MockServer::start();
+        server.register_query(
+            "INSERT SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_millis(600)),
+        );
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let dbc_raw = h.dbc as usize;
+        let writer = h.alloc_extra_stmt();
+        let writer_raw = writer as usize;
+        let writing_slot: Rc<std::cell::RefCell<Option<std::thread::JoinHandle<SqlReturn>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let slot_for_hook = Rc::clone(&writing_slot);
+        test_hooks::set_after_ending_sweep(move || {
+            let writing = std::thread::spawn(move || {
+                let sql: Vec<u16> = "INSERT SLOW".encode_utf16().collect();
+                unsafe {
+                    crate::api::SQLExecDirectW(
+                        writer_raw as SqlHandle,
+                        sql.as_ptr(),
+                        sql.len().try_into().unwrap(),
+                    )
+                }
+            });
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !dbc
+                .inner
+                .lock()
+                .unwrap()
+                .wire
+                .owns_statement(writer_raw as SqlHandle)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "writer never claimed its MARS slot"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *slot_for_hook.borrow_mut() = Some(writing);
+        });
+        let switch_rc = set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let switch_state = dbc
+            .inner
+            .lock()
+            .unwrap()
+            .diag_records()
+            .first()
+            .map(|d| d.sql_state);
+        let autocommit_after = get_attr(&h, SQL_ATTR_AUTOCOMMIT);
+        let writing = writing_slot
+            .borrow_mut()
+            .take()
+            .expect("after_ending_sweep hook must have run");
+        let writer_rc = writing.join().unwrap();
+        assert_eq!(
+            switch_rc, SQL_ERROR,
+            "switch must not roll back an in-flight writer's transaction"
+        );
+        assert_eq!(switch_state, Some(*b"HY000"));
+        assert_eq!(autocommit_after, SQL_AUTOCOMMIT_OFF);
+        assert_eq!(writer_rc, SQL_SUCCESS);
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(writer) }, SQL_SUCCESS);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS_WITH_INFO,
+            "after the writer completes, switching to autocommit commits its work"
+        );
+        let tm: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(tm, [TM_BEGIN_XACT, TM_COMMIT_XACT]);
+    }
+
+    /// Under MARS, `switch_to_manual_commit` holds the exclusive fence through
+    /// publishing `autocommit = false`, so a writer cannot run an `INSERT`
+    /// inside the newly opened transaction while `autocommit` still reads true
+    /// and then have `local_tran_started` published as `false`.
+    #[test]
+    fn mars_manual_commit_switch_fences_out_a_writer_before_publication() {
+        use crate::api::odbc_types::{
+            SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_SUCCESS_WITH_INFO, SqlHandle,
+        };
+        use mssql_mock_tds::protocol::{TM_BEGIN_XACT, TM_COMMIT_XACT};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let writer = h.alloc_extra_stmt();
+        let writer_rc = Rc::new(Cell::new(None));
+        let record_rc = Rc::clone(&writer_rc);
+        let writer_raw = writer as usize;
+        let batches_before = server.mars_sql_batch_count();
+        test_hooks::set_after_manual_commit_begin(move || {
+            let sql: Vec<u16> = "INSERT INTO t VALUES (1)".encode_utf16().collect();
+            record_rc.set(Some(unsafe {
+                crate::api::SQLExecDirectW(
+                    writer_raw as SqlHandle,
+                    sql.as_ptr(),
+                    sql.len().try_into().unwrap(),
+                )
+            }));
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        assert_eq!(writer_rc.get(), Some(SQL_ERROR));
+        assert_eq!(server.mars_sql_batch_count() - batches_before, 0);
+
+        exec_and_close(writer, "INSERT INTO t VALUES (1)");
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS_WITH_INFO
+        );
+        let tm: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(tm, [TM_BEGIN_XACT, TM_COMMIT_XACT]);
+    }
+
+    /// Under MARS, `SQLEndTran` holds the exclusive fence through publishing
+    /// `local_tran_started = false`, so a writer cannot run an `INSERT` into
+    /// the auto-begun next transaction and have `local_tran_started` wiped back
+    /// to `false` (which would cause a subsequent autocommit switch to silently
+    /// roll it back).
+    #[test]
+    fn mars_end_transaction_fences_out_a_writer_before_publication() {
+        use crate::api::odbc_types::{
+            SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_SUCCESS_WITH_INFO, SqlHandle,
+        };
+        use mssql_mock_tds::protocol::{TM_BEGIN_XACT, TM_COMMIT_XACT};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let first = h.alloc_extra_stmt();
+        let writer = h.alloc_extra_stmt();
+        exec_and_close(first, "INSERT INTO t VALUES (1)");
+
+        let writer_rc = Rc::new(Cell::new(None));
+        let record_rc = Rc::clone(&writer_rc);
+        let writer_raw = writer as usize;
+        let batches_before = server.mars_sql_batch_count();
+        test_hooks::set_after_end_transaction_tm(move || {
+            let sql: Vec<u16> = "INSERT INTO t VALUES (1)".encode_utf16().collect();
+            record_rc.set(Some(unsafe {
+                crate::api::SQLExecDirectW(
+                    writer_raw as SqlHandle,
+                    sql.as_ptr(),
+                    sql.len().try_into().unwrap(),
+                )
+            }));
+        });
+        assert_eq!(
+            unsafe { crate::api::SQLEndTran(SQL_HANDLE_DBC, h.dbc, SQL_COMMIT) },
+            SQL_SUCCESS
+        );
+        assert_eq!(writer_rc.get(), Some(SQL_ERROR));
+        assert_eq!(server.mars_sql_batch_count() - batches_before, 0);
+
+        exec_and_close(writer, "INSERT INTO t VALUES (1)");
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS_WITH_INFO
+        );
+        let tm: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(tm, [TM_BEGIN_XACT, TM_COMMIT_XACT, TM_COMMIT_XACT]);
+    }
+
+    /// Under MARS in manual-commit mode, `SQL_ATTR_TXN_ISOLATION` holds the
+    /// exclusive fence across rolling back the empty driver-begun transaction,
+    /// applying the `SET`, and reopening it, so a writer cannot complete an
+    /// `INSERT` after the `local_tran_started == false` check and have it
+    /// silently rolled back.
+    #[test]
+    fn mars_manual_commit_isolation_change_fences_out_a_writer_before_rollback() {
+        use crate::api::odbc_types::{
+            SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_SUCCESS_WITH_INFO, SqlHandle,
+        };
+        use mssql_mock_tds::protocol::{TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let writer = h.alloc_extra_stmt();
+        let writer_rc = Rc::new(Cell::new(None));
+        let record_rc = Rc::clone(&writer_rc);
+        let writer_raw = writer as usize;
+        let batches_before = server.mars_sql_batch_count();
+        test_hooks::set_after_isolation_claim(move || {
+            let sql: Vec<u16> = "INSERT INTO t VALUES (1)".encode_utf16().collect();
+            record_rc.set(Some(unsafe {
+                crate::api::SQLExecDirectW(
+                    writer_raw as SqlHandle,
+                    sql.as_ptr(),
+                    sql.len().try_into().unwrap(),
+                )
+            }));
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(writer_rc.get(), Some(SQL_ERROR));
+        // Only the SET TRANSACTION ISOLATION LEVEL batch ran, not the fenced INSERT.
+        assert_eq!(server.mars_sql_batch_count() - batches_before, 1);
+
+        exec_and_close(writer, "INSERT INTO t VALUES (1)");
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS_WITH_INFO
+        );
+        let tm: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            tm,
+            [
+                TM_BEGIN_XACT,
+                TM_ROLLBACK_XACT,
+                TM_BEGIN_XACT,
+                TM_COMMIT_XACT
+            ]
+        );
+
+        // Sub-case 2: autocommit mode where an active server transaction is
+        // already open (e.g. raw BEGIN TRAN or a switch that raced the initial
+        // lock); `set_txn_isolation` upgrades its shared lease to the exclusive
+        // fence before rolling back, still excluding a concurrent writer.
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().expect("MARS");
+        dbc.runtime
+            .block_on(mars.execute_shared_transaction_request(
+                TransactionManagementType::Begin(CreateTxnParams {
+                    level: TransactionIsolationLevel::NoChange,
+                    name: None,
+                }),
+                ExecuteOptions::default(),
+            ))
+            .unwrap();
+        let writer = h.alloc_extra_stmt();
+        let writer_rc = Rc::new(Cell::new(None));
+        let record_rc = Rc::clone(&writer_rc);
+        let writer_raw = writer as usize;
+        let batches_before = server.mars_sql_batch_count();
+        test_hooks::set_after_isolation_claim(move || {
+            let sql: Vec<u16> = "INSERT INTO t VALUES (1)".encode_utf16().collect();
+            record_rc.set(Some(unsafe {
+                crate::api::SQLExecDirectW(
+                    writer_raw as SqlHandle,
+                    sql.as_ptr(),
+                    sql.len().try_into().unwrap(),
+                )
+            }));
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(writer_rc.get(), Some(SQL_ERROR));
+        assert_eq!(server.mars_sql_batch_count() - batches_before, 1);
+    }
+
+    #[test]
+    fn mars_isolation_shared_claim_does_not_rollback_a_new_sibling_transaction() {
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().unwrap();
+        let dbc_raw = h.dbc as usize;
+        let writer_raw = h.alloc_extra_stmt() as usize;
+        test_hooks::set_after_isolation_claim(move || {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            dbc.runtime
+                .block_on(mars.execute_shared_transaction_request(
+                    TransactionManagementType::Begin(CreateTxnParams {
+                        level: TransactionIsolationLevel::NoChange,
+                        name: None,
+                    }),
+                    ExecuteOptions::default(),
+                ))
+                .unwrap();
+            exec_and_close(writer_raw as SqlHandle, "INSERT INTO t VALUES (1)");
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        let requests: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(requests, [TM_BEGIN_XACT]);
+        assert_eq!(server.mars_sql_batch_count(), 2);
+        server.assert_no_protocol_violations();
+    }
+
     #[test]
     fn unacknowledged_reset_poisons_client_on_the_carrying_request() {
         // The carrying request is where a failed reset surfaces, and `TdsClient`
@@ -3405,7 +5423,7 @@ mod tests {
 
     #[test]
     fn a_connection_operation_in_flight_reports_busy_to_an_execute() {
-        use crate::api::exec_common::{claim_connection, return_client_idle};
+        use crate::api::exec_common::{claim_connection_unbounded, return_client_idle};
         use crate::api::sqlstate::ERR_CONNECTION_BUSY;
         use crate::handles::wire::WireLease;
         use crate::test_support::TestHandles;
@@ -3414,10 +5432,10 @@ mod tests {
         type Claim = fn(&DbcHandle) -> WireLease;
         let claims: [(&str, Claim); 2] = [
             ("SQLEndTran", |dbc| {
-                claim_dbc_client(dbc, "SQLEndTran").unwrap()
+                claim_dbc_client(dbc, "SQLEndTran").unwrap().0
             }),
             ("SQL_USER_NAME / alias-type lookup", |dbc| {
-                try_claim_idle_dbc_client(dbc).unwrap().0
+                try_claim_idle_dbc_client(dbc, 0).unwrap().0
             }),
         ];
         for (name, claim) in claims {
@@ -3434,7 +5452,7 @@ mod tests {
             let lease = claim(dbc);
             assert!(
                 matches!(
-                    claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW"),
+                    claim_connection_unbounded(dbc, stmt, h.stmt, "SQLExecDirectW"),
                     Err(SQL_ERROR)
                 ),
                 "{name}"
@@ -3452,7 +5470,7 @@ mod tests {
             }
 
             assert!(release_dbc_client(dbc, lease));
-            let lease = claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW")
+            let lease = claim_connection_unbounded(dbc, stmt, h.stmt, "SQLExecDirectW")
                 .unwrap_or_else(|_| panic!("{name}: the released wire must be claimable"));
             return_client_idle(dbc, h.stmt, lease);
         }

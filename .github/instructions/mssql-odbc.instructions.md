@@ -23,6 +23,7 @@ Crate-specific requirements for changes under `mssql-odbc/`.
 - [7.1.2. Locking rules](#712-locking-rules-mirroring-msodbcsql)
 - [7.2. Descriptor writes during a fetch or execute](#72-descriptor-writes-during-a-fetch-or-execute)
 - [7.3. Prepared parameter definitions](#73-prepared-parameter-definitions)
+- [7.4. Cached server session state under MARS](#74-cached-server-session-state-under-mars)
 - [8. FFI boundary conventions](#8-ffi-boundary-conventions)
 - [9. Types and casts](#9-types-and-casts)
 - [10. Testing](#10-testing)
@@ -413,6 +414,50 @@ on; these guarantees were verified against msodbcsql's behavior.
   ([#441](https://github.com/microsoft/mssql-rs/issues/441)). unixODBC's
   `Threading=1` locks STMT and DESC independently, so Windows DM serialization
   is not a portable substitute for this guard.
+- **Revalidate after waiting without the DBC lock**: an operation that releases
+  the DBC mutex to wait (e.g. async MARS admission) can return to a handle that
+  was disconnected and reconnected meanwhile. Anything captured before the wait
+  (connection handles, sessions, cached values) must be checked against the
+  current connection at the shared point that adopts it, not in each caller —
+  `ConnectionWire::register_async_mars_lease` refuses sessions from a replaced
+  connection. Tests must perform a real reconnect *between* the off-lock
+  acquisition and that adoption point, not only after it.
+- **Trust the connection's database under MARS only while it is known**: SQL
+  Server copies each MARS request's whole environment back when it ends, with no
+  ENVCHANGE, so after a change that overlapped another request
+  `TdsClient::current_database()` and `database_change_count()` can name a
+  database the server has left
+  ([MS-TDS 2.2.7.9 under MARS](../../docs/protocols/spec-ambiguities.md)). Gate
+  any same-value shortcut or cache hit keyed on them with
+  `TdsClient::is_environment_known()`, as `SQL_ATTR_CURRENT_CATALOG` and
+  `secondary_lookup::cache_is_current` do, and test it inside that window
+  (`test_support::mars_switch_undone_by_a_sibling`), not only after the next
+  statement's resync.
+- **Do not trust a session SET the driver sent under MARS**: the same copy-back
+  restores SET options, which send no ENVCHANGE, so `is_environment_known()`
+  cannot vouch for them. Under MARS take no same-value shortcut or cache hit
+  for such a SET unless `TdsClient::has_run_alone()`, read once the SET's
+  response has ended, says it overlapped no other request:
+  `SQL_ATTR_TXN_ISOLATION` sends every SET, as msodbcsql does, and
+  `apply_statement_options` caches a TEXTSIZE only then
+  ([registry entry 50](../../mssql-odbc/docs/parity-deviations.md)).
+  Test it beside another request
+  (`test_support::mars_sibling_with_rows_pending`) and with one admitted
+  while the SET runs.
+- **Exclusive admission fence for MARS transaction-state changes**: shared
+  MARS connection leases (`ConnectionWire::claim(WireOwner::Connection, _)`)
+  admit concurrent statements and belong only to catalog, metadata, and
+  autocommit-isolation operations. Transaction-mode changes, `SQLEndTran`,
+  disconnect rollback, post-connect transaction settings, and any
+  `SQL_ATTR_TXN_ISOLATION` path that may roll back a transaction must claim an
+  exclusive fence (`ConnectionWire::claim_exclusive_connection` /
+  `register_async_mars_lease_exclusive`) and snapshot work-state (`autocommit`,
+  `local_tran_started`) under that same lock, holding the fence through
+  `DbcState` publication so no statement can execute inside a transaction being
+  rolled back or before its mode flag is published. If an initial check permits
+  shared admission, can a later check select a transaction-ending action after
+  a sibling starts work? Keep that path SET-only or upgrade and revalidate;
+  test a real sibling transaction between the checks and assert no rollback.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the
@@ -473,6 +518,32 @@ on; these guarantees were verified against msodbcsql's behavior.
   [diagnostic contract](https://learn.microsoft.com/sql/odbc/reference/syntax/sqlbindparameter-function#diagnostics)).
   Cover valid mutations before DAE starts or after it ends, not a new deferred
   invalidation protocol for out-of-contract rebinding.
+
+### 7.4. Cached server session state under MARS
+
+The driver may skip a round trip when a request asks for the value it believes
+the server already holds: the current catalog, language, isolation level,
+`TEXTSIZE` or another SET option. Under MARS that belief can go stale without
+notice. A request that overlapped the change can restore its own, older
+environment when it ends, and most SET options have no ENVCHANGE type to
+announce a change (MS-TDS 2.2.7.9).
+
+- For each cached value, list the server events that change it and confirm the
+  driver observes every one.
+- Once another request overlapped a change, distrust the cache: send the next
+  same-value request to the server, or ask the server before answering from the
+  cache.
+- Invalidate the cached value and advance a monotonic generation counter under
+  the DBC lock *before* sending a session SET, re-read the cache after any
+  preceding round trip (such as an implicit `BEGIN`), and sample
+  `TdsClient::has_run_alone()` together with the generation check *under the
+  same DBC lock* that publishes the new value — never off-lock before acquiring
+  it — so no concurrent statement running between wire completion and
+  publication can skip its own SET or have its invalidation clobbered.
+- Test both sides: an overlap row, with a sibling statement running across the
+  change (including between wire completion and cache publication), asserting
+  that the next statement re-sends; and a no-overlap row pinning the saved
+  round trip.
 
 ## 8. FFI boundary conventions
 

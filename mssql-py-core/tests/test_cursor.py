@@ -41,6 +41,34 @@ def test_cursor_execute(client_context):
     conn.close()
 
 
+@pytest.mark.parametrize("mars", [False, True])
+def test_mars_sequential_and_overlapping_cursors(mars_cursor_fixture, mars):
+    client_context, (left, right) = mars_cursor_fixture
+    conn = mssql_py_core.PyCoreConnection({**client_context, "mars_enabled": mars})
+    try:
+        assert conn.mars_enabled is mars
+        first = conn.cursor()
+        first.execute(left)
+        spid, n = first.fetchone()
+        assert spid > 0 and n == 11
+        if not mars:
+            assert first.fetchone() == (spid, 12)
+            assert first.fetchone() is None
+
+        second = conn.cursor()
+        second.execute(right)
+        assert second.fetchone() == (spid, 21)
+        if mars:
+            assert first.fetchone() == (spid, 12)
+            assert first.fetchone() is None
+        first.close()
+        assert second.fetchone() == (spid, 22)
+        assert second.fetchone() is None
+        second.close()
+    finally:
+        conn.close()
+
+
 @pytest.mark.integration
 def test_cursor_fetchall(client_context):
     """Test cursor fetchall method."""

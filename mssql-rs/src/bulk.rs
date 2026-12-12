@@ -545,7 +545,9 @@ impl<'a> BulkInsert<'a> {
 
     /// Wrap each batch in its own server-side transaction. Default off.
     ///
-    /// **Cannot be combined with an active client-level transaction.**
+    /// **Cannot be combined with an active client-level transaction.** With MARS
+    /// the transaction is connection-wide, so it also fails while another request
+    /// is active, and other requests fail while a batch runs.
     pub fn use_internal_transaction(mut self, enabled: bool) -> Self {
         self.options.use_internal_transaction = enabled;
         self

@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { SqlJsConnection } from '.';
+import { QueryExecutor, SqlJsConnection, SqlJsRequest } from './connection';
 import { DataType } from './datatypes';
 import { JsSqlDataTypes } from './datatypes/enums';
-import { SqlDataTypes, Parameter } from './generated';
+import { MARS_REQUEST_REVOKED, SqlDataTypes, Parameter } from './generated';
 import { decodeRawResult, RawResult } from './decode';
 
 type ColumnValue = number | string | boolean | Buffer | null | Date | bigint;
@@ -136,28 +136,50 @@ export class Request {
   }
 
   async query(command: string): Promise<IResult> {
+    if (this.connection.isMarsEnabled()) {
+      if (this.params.length === 0) {
+        return resultOfRaw(
+          await onceMoreIfRevoked(() =>
+            this.connection.queryRawOnNewRequest(command),
+          ),
+        );
+      }
+      return onNewMarsRequest(
+        this.connection,
+        (req) => req.execute(command, this.params),
+        async (req) => {
+          const result: IResult = await this.createResultFast(req);
+          await req.closeQuery();
+          return result;
+        },
+      );
+    }
     if (this.params.length === 0) {
-      return this.queryFast(command);
+      return resultOfRaw(await this.connection.queryRaw(command));
     }
     await this.connection.execute(command, this.params);
-    let result: IResult = await this.createResultFast();
+    let result: IResult = await this.createResultFast(this.connection);
     await this.connection.closeQuery();
     return result;
   }
 
-  private async queryFast(command: string): Promise<IResult> {
-    const buffers = await this.connection.queryRaw(command);
-    const rawResults = buffers.map((buf) => decodeRawResult(buf));
-    return reshapeRawToIResult(rawResults);
-  }
-
   async execute(storedProcName: string): Promise<IResult> {
+    if (this.connection.isMarsEnabled()) {
+      return onNewMarsRequest(
+        this.connection,
+        (req) => req.executeProc(storedProcName, this.params),
+        (req) => this.procResult(req),
+      );
+    }
     //will correctly run regardless if there are parameters or not
     await this.connection.executeProc(storedProcName, this.params);
+    return this.procResult(this.connection);
+  }
 
-    let result: IResult = await this.createResultFast();
+  private async procResult(target: QueryExecutor): Promise<IResult> {
+    let result: IResult = await this.createResultFast(target);
 
-    let returnValues = await this.connection.getReturnValues();
+    let returnValues = await target.getReturnValues();
     if (returnValues) {
       result.output = {};
       returnValues.forEach((rv) => {
@@ -171,12 +193,12 @@ export class Request {
         result.output[paramName] = transformedVal.rowVal;
       });
     }
-    await this.connection.closeQuery();
+    await target.closeQuery();
 
     return result;
   }
 
-  private async createResultFast(): Promise<IResult> {
+  private async createResultFast(target: QueryExecutor): Promise<IResult> {
     const BYTE_BUDGET = 256 * 1024;
     const rawResults: RawResult[] = [];
 
@@ -184,7 +206,7 @@ export class Request {
       let merged: RawResult | null = null;
 
       while (true) {
-        const chunk = await this.connection.fetchChunk(BYTE_BUDGET);
+        const chunk = await target.fetchChunk(BYTE_BUDGET);
         if (!chunk) break;
 
         const decoded = decodeRawResult(chunk.data);
@@ -204,14 +226,70 @@ export class Request {
         break;
       }
 
-      if (!(await this.connection.nextResultSet())) break;
+      if (!(await target.nextResultSet())) break;
     }
 
     return reshapeRawToIResult(rawResults);
   }
 }
 
+/**
+ * Whether `error` is the refusal of a MARS request that a sibling's recovery of
+ * the connection revoked. The request sent nothing, so the command can run
+ * once more on a new request.
+ */
+function isRevokedMarsRequest(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.message.startsWith(`${MARS_REQUEST_REVOKED}: `)
+  );
+}
+
+/** Runs `run`, and once more if its MARS request was revoked. */
+async function onceMoreIfRevoked<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!isRevokedMarsRequest(error)) {
+      throw error;
+    }
+    return run();
+  }
+}
+
+/**
+ * Runs `start` on a new MARS request, then `finish`, and closes the request.
+ * When `start` is refused because a sibling's recovery revoked the request, it
+ * runs once more on another new request.
+ */
+async function onNewMarsRequest<T>(
+  connection: SqlJsConnection,
+  start: (req: SqlJsRequest) => Promise<void>,
+  finish: (req: SqlJsRequest) => Promise<T>,
+): Promise<T> {
+  for (let retried = false; ; retried = true) {
+    const req: SqlJsRequest = await connection.createRequest();
+    try {
+      try {
+        await start(req);
+      } catch (error) {
+        if (!retried && isRevokedMarsRequest(error)) {
+          continue;
+        }
+        throw error;
+      }
+      return await finish(req);
+    } finally {
+      await req.close();
+    }
+  }
+}
+
 /** Convert decoded result sets into an `IResult`. */
+function resultOfRaw(buffers: Buffer[]): IResult {
+  return reshapeRawToIResult(buffers.map((buf) => decodeRawResult(buf)));
+}
+
 function reshapeRawToIResult(rawResults: RawResult[]): IResult {
   const recordSets: RecordSet[] = [];
   let totalRowCount = 0;

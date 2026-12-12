@@ -340,12 +340,20 @@ fn describe_param_operation(
         )
     };
 
-    let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLDescribeParam") {
-        Ok(client) => client,
-        Err(rc) => return rc,
-    };
     let budget = query_timeout;
     let started = Instant::now();
+    let (mut client, query_timeout) = match claim_connection(
+        dbc,
+        stmt,
+        statement_handle,
+        "SQLDescribeParam",
+        budget,
+        started,
+        &cancel_handle,
+    ) {
+        Ok(claimed) => claimed,
+        Err(rc) => return rc,
+    };
 
     // `sp_describe_undeclared_parameters` is a real server round trip, so
     // `SQL_ATTR_QUERY_TIMEOUT` bounds it. The ODBC reference page for

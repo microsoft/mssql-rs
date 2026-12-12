@@ -9,6 +9,7 @@ import {
   Connection,
   ChunkResult,
   JsClientContext,
+  MarsRequest,
   Metadata,
   NapiDecimalParts,
   NapiF64,
@@ -23,6 +24,65 @@ import {
 } from './generated';
 import { IsolationLevel } from './transactions';
 
+export interface QueryExecutor {
+  execute(query: string, params?: Array<Parameter>): Promise<void>;
+  executeProc(
+    storedProcName: string,
+    namedParams: Array<Parameter>,
+  ): Promise<void>;
+  nextResultSet(): Promise<boolean>;
+  closeQuery(): Promise<void>;
+  queryRaw(query: string): Promise<Buffer[]>;
+  fetchChunk(byteBudget: number): Promise<ChunkResult | null>;
+  getReturnValues(): Promise<Array<OutputParams> | null>;
+}
+
+/**
+ * Concurrent MARS request wrapper bound to a `SqlJsConnection`.
+ */
+export class SqlJsRequest implements QueryExecutor {
+  constructor(private internal_request: MarsRequest) {}
+
+  async execute(query: string, params?: Array<Parameter>): Promise<void> {
+    if (params && params.length > 0) {
+      return this.internal_request.executeWithParams(query, params);
+    } else {
+      return this.internal_request.execute(query);
+    }
+  }
+
+  async executeProc(
+    storedProcName: string,
+    namedParams: Array<Parameter>,
+  ): Promise<void> {
+    return this.internal_request.executeProc(storedProcName, namedParams);
+  }
+
+  async nextResultSet(): Promise<boolean> {
+    return this.internal_request.nextResultSet();
+  }
+
+  async closeQuery(): Promise<void> {
+    return this.internal_request.closeQuery();
+  }
+
+  async close(): Promise<void> {
+    return this.internal_request.close();
+  }
+
+  async queryRaw(query: string): Promise<Buffer[]> {
+    return this.internal_request.queryRaw(query);
+  }
+
+  async fetchChunk(byteBudget: number): Promise<ChunkResult | null> {
+    return this.internal_request.fetchChunk(byteBudget);
+  }
+
+  async getReturnValues(): Promise<Array<OutputParams> | null> {
+    return this.internal_request.getReturnValues();
+  }
+}
+
 export async function create_connection(
   context: JsClientContext,
 ): Promise<SqlJsConnection> {
@@ -30,9 +90,35 @@ export async function create_connection(
   return new SqlJsConnection(internal_connection);
 }
 
-export class SqlJsConnection {
+export class SqlJsConnection implements QueryExecutor {
   constructor(private internal_connection: Connection) {
     this.internal_connection = internal_connection;
+  }
+
+  isMarsEnabled(): boolean {
+    return this.internal_connection.isMarsEnabled();
+  }
+
+  /**
+   * Creates a MARS request on a session of its own. When a connection that
+   * broke while idle is recovered, the driver revokes every request created
+   * before the recovery except the one whose command recovered it. A revoked
+   * request refuses its commands before sending them, with an error whose
+   * message starts with `MARS request revoked: `; create a new request.
+   * `Request` runs such a command once more on a new request itself.
+   */
+  async createRequest(): Promise<SqlJsRequest> {
+    const internal_request = await this.internal_connection.createRequest();
+    return new SqlJsRequest(internal_request);
+  }
+
+  /**
+   * Runs a query on a MARS request of its own and closes the request, as
+   * `createRequest()` followed by `queryRaw()` and `close()` on it would, in
+   * one native call.
+   */
+  async queryRawOnNewRequest(query: string): Promise<Buffer[]> {
+    return this.internal_connection.queryRawOnNewRequest(query);
   }
 
   /**
@@ -136,7 +222,6 @@ export class SqlJsConnection {
       | null
       | NapiSqlDateTime
       | NapiSqlTime
-      | NapiSqlDateTime
       | NapiSqlDateTime2
       | NapiSqlDateTimeOffset
       | NapiSqlMoney

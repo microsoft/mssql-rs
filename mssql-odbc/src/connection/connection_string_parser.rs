@@ -51,7 +51,6 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
     "language",
     "network",
     "net",
-    "mars_connection",
     "failoverpartnerspn",
     "autotranslate",
     "querylog_on",
@@ -137,6 +136,7 @@ enum ConnAttrKey {
     App,
     ApplicationIntent,
     MultiSubnetFailover,
+    MarsConnection,
     FailoverPartner,
     TransparentNetworkIpResolution,
     ConnectRetryCount,
@@ -210,6 +210,7 @@ pub(crate) struct ConnectionParams {
     pub(crate) application_name: Option<String>,
     pub(crate) application_intent: Option<String>,
     pub(crate) multi_subnet_failover: Option<bool>,
+    pub(crate) mars_connection: Option<bool>,
     pub(crate) failover_partner: Option<String>,
     pub(crate) transparent_network_ip_resolution: Option<bool>,
     pub(crate) connect_retry_count: Option<u32>,
@@ -270,6 +271,12 @@ impl ConnectionParams {
             parts.push(format!(
                 "MultiSubnetFailover={}",
                 if multi_subnet_failover { "yes" } else { "no" }
+            ));
+        }
+        if let Some(mars_connection) = self.mars_connection {
+            parts.push(format!(
+                "MARS_Connection={}",
+                if mars_connection { "yes" } else { "no" }
             ));
         }
         if let Some(partner) = &self.failover_partner {
@@ -351,6 +358,7 @@ impl fmt::Debug for ConnectionParams {
             .field("application_name", &self.application_name)
             .field("application_intent", &self.application_intent)
             .field("multi_subnet_failover", &self.multi_subnet_failover)
+            .field("mars_connection", &self.mars_connection)
             .field("failover_partner", &self.failover_partner)
             .field(
                 "transparent_network_ip_resolution",
@@ -414,6 +422,7 @@ const MAPPED_KEYS: &[(&str, ConnAttrKey)] = &[
     ("app", ConnAttrKey::App),
     ("applicationintent", ConnAttrKey::ApplicationIntent),
     ("multisubnetfailover", ConnAttrKey::MultiSubnetFailover),
+    ("mars_connection", ConnAttrKey::MarsConnection),
     ("failover_partner", ConnAttrKey::FailoverPartner),
     ("failoverpartner", ConnAttrKey::FailoverPartner),
     (
@@ -496,6 +505,10 @@ fn assign_value(
         ConnAttrKey::MultiSubnetFailover => {
             validate_attr(lower, value, YES_NO)?;
             params.multi_subnet_failover = Some(is_yes(value));
+        }
+        ConnAttrKey::MarsConnection => {
+            validate_attr(lower, value, YES_NO)?;
+            params.mars_connection = Some(is_yes(value));
         }
         ConnAttrKey::FailoverPartner => params.failover_partner = Some(value.to_string()),
         ConnAttrKey::TransparentNetworkIpResolution => {
@@ -1376,7 +1389,6 @@ mod tests {
             "WSID",
             "Language",
             "Network",
-            "MARS_Connection",
             "AutoTranslate",
             "QuotedId",
             "ColumnEncryption",
@@ -1486,6 +1498,18 @@ mod tests {
         assert_eq!(p.multi_subnet_failover, Some(false));
         let err = parse_connection_string("Server=h;MultiSubnetFailover=maybe;UID=u").unwrap_err();
         assert_eq!(err.key, "multisubnetfailover");
+    }
+
+    #[test]
+    fn mars_connection_is_yes_no() {
+        let (p, warn) = parse_connection_string("Server=h;MARS_Connection=Yes;UID=u").unwrap();
+        assert!(!warn);
+        assert_eq!(p.mars_connection, Some(true));
+        let (p, warn) = parse_connection_string("Server=h;MARS_Connection=no;UID=u").unwrap();
+        assert!(!warn);
+        assert_eq!(p.mars_connection, Some(false));
+        let err = parse_connection_string("Server=h;MARS_Connection=maybe;UID=u").unwrap_err();
+        assert_eq!(err.key, "mars_connection");
     }
 
     /// msodbcsql accepts only Enabled/Disabled, in any case (`IsAttrStrValid`,

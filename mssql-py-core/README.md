@@ -91,10 +91,16 @@ For SDK authors integrating the native runtime:
   applies to `mssql_py_core`, not the ODBC backend.
 - Async cursors retain their logical connection when the connection wrapper is
   collected. Explicit `await connection.close()` revokes cursor access;
-  `await cursor.close()` leaves the parent and sibling cursors usable. The last
-  logical owner discards any remaining direct client. After parent revocation,
-  cursor close releases local results even if an earlier close attempt was
-  interrupted by connection shutdown.
+  `await cursor.close()` leaves the parent and sibling cursors usable when its
+  session is safely settled. Failed or timed-out MARS settlement retires the
+  physical connection. Abandoning an unfinished MARS request that ran inside or
+  changed the shared transaction also retires it because transaction state is
+  uncertain; a normal completed cursor close does not. After retirement, discard
+  the connection and establish a new one. See the
+  [MARS lifecycle design](https://github.com/microsoft/mssql-rs/blob/main/docs/mars-design.md).
+  The last logical owner discards any remaining direct client. After parent
+  revocation, cursor close releases local results even if an earlier close
+  attempt was interrupted by connection shutdown.
 - Native async execute, executemany, and streaming fetch/nextset awaitables
   expose an internal `_cancel_and_settle()` hook for SDK integration. Buffered
   and exhausted fetch/nextset paths and `fetchmany(size <= 0)` do not expose
@@ -162,6 +168,14 @@ For SDK authors integrating the native runtime:
   its outcome atomically with cancellation. Cancellation before commit authorization prevents
   the request; cancellation afterward reports failure with a potentially unknown
   transaction outcome, without retrying commit.
+- A MARS connection that broke while idle is recovered by its next command
+  (`connect_retry_count`); the TDS core then revokes every request created
+  before the recovery except that command's. Sync and async cursors with no
+  results pending take a new request on their next command instead of
+  failing. A break with results pending or a transaction open is not
+  recovered, and the cursors report it. A command that starts while a sibling
+  is still recovering the connection can fail once on its revoked request; the
+  cursor's next command runs.
 - A broken connection still needs `await connection.close()`. The `closed`
   property indicates teardown, not whether the connection is healthy.
   Cursor close reports a broken-session interruption as `InterfaceError`,
@@ -174,9 +188,10 @@ For SDK authors integrating the native runtime:
   starts, pending transactions and unread cursor results remain available.
 - Internal async SQL-password pooling uses a loop-bound native `_AsyncPool`
   adapter with explicit acquisition, cleanup and shutdown budgets. It does not
-  enable a public pooling API or change the sync pool. Trusted/Entra pooling,
-  MARS and Always Encrypted remain unsupported; pooled transparent recovery is
-  disabled. See the
+  enable a public pooling API or change the sync pool. Trusted/Entra pooling
+  and Always Encrypted remain unsupported; pooled transparent recovery is
+  disabled. `mars_enabled=True` pools MARS connections separately from
+  non-MARS ones. See the
   [native integration contract](https://github.com/microsoft/mssql-rs/blob/main/docs/async-connection-pooling-mssql-python-integration.md#84-native-sql-password-integration-ab50008)
   for SDK integration and release gates.
 - [Connection settings](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)

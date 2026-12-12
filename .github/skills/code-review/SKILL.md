@@ -324,6 +324,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A later transaction decision can invalidate an earlier admission check.**
+  Can a sibling start work between a shared claim and a rollback decision, or
+  can draining unread results end a transaction before a transaction request?
+  Require tests that force each interleaving and inspect the requests sent.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
@@ -445,6 +449,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and ask for a table test asserting each wrapper reports its inner stream's value, for every value
   it can take. Known gap: `Stream::abort` and `Stream::channel_binding_token` keep default bodies
   that several wrappers do not override (#998).
+- **A client cache of server session state is not trusted under MARS.** A same-value
+  shortcut that skips a round trip because the client "knows" the database, language,
+  isolation level, `TEXTSIZE` or another SET option goes stale once another request
+  overlapped: that request can change the state when it ends, and most SET options have
+  no ENVCHANGE type to announce it (MS-TDS 2.2.7.9). For each cache, list the server
+  events that change it; ask for an overlap row asserting the next statement re-sends
+  and a no-overlap row pinning the saved round trip.
 - **Callers must adopt the generation they were admitted under.** An operation that can
   trigger connection recovery, or race with a sibling's recovery between its validity
   check and its admission, must not keep using a handle or session from the old

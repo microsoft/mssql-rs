@@ -22,7 +22,7 @@ pub(super) enum Route {
 }
 
 pub(super) fn select_route(state: &DbcState, client: &TdsClient) -> Option<Route> {
-    if state.wire.statement_owner().is_none() {
+    if client.is_mars_enabled() || state.wire.statement_owner().is_none() {
         return Some(Route::Session);
     }
     let context = client.secondary_client_context()?;
@@ -31,17 +31,35 @@ pub(super) fn select_route(state: &DbcState, client: &TdsClient) -> Option<Route
     }
     Some(Route::Secondary {
         context: Box::new(context),
-        catalog: client.database().to_owned(),
+        catalog: client.current_database().into_owned(),
         database_change_count: client.database_change_count(),
     })
 }
 
+/// Whether a lookup answered for `catalog` at `database_change_count` may be
+/// served now. Under MARS the connection's database name and change count are
+/// only evidence while the environment is known: SQL Server copies a request's
+/// whole environment back when it ends, with no ENVCHANGE, so after a change
+/// that overlapped another request the server may be in a database these do not
+/// name (`docs/protocols/spec-ambiguities.md`, MS-TDS 2.2.7.9 under MARS).
 pub(super) fn cache_is_current(
     catalog: &str,
     database_change_count: u64,
     client: &TdsClient,
 ) -> bool {
-    catalog == client.database() && database_change_count == client.database_change_count()
+    client.is_environment_known() && cache_key_matches(catalog, database_change_count, client)
+}
+
+/// Whether `catalog` and `database_change_count` still name the database the
+/// driver last saw: a lookup's answer is kept only if no change reached the
+/// driver while it ran.
+pub(super) fn cache_key_matches(
+    catalog: &str,
+    database_change_count: u64,
+    client: &TdsClient,
+) -> bool {
+    catalog == client.current_database().as_ref()
+        && database_change_count == client.database_change_count()
 }
 
 // SpawnConnection does not replay Authentication, so metadata must not prompt.
