@@ -59,7 +59,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
-     combinations. Transport kind is a knob for any rule on what one write or read may hold,
+     combinations. Include server defaults that can match a live fixture's selected setting:
+     test both matching and different defaults and assert the resulting settings differ.
+     Transport kind is a knob for any rule on what one write or read may hold,
      such as coalescing or frame and record boundaries: TCP is a byte stream, while SQL Server
      reads each TLS record, and each message on its message-type named pipes, as one unit.
      Shared memory and LocalDB both connect over named pipes. A charge to a deadline is a knob

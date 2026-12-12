@@ -170,6 +170,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- For a live test requiring distinct server settings, ask whether a fixture value can equal the
+  server default. Select or create distinct settings explicitly, and test the selection with both
+  a matching and a different default; retain an assertion that the observed settings differ.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).
