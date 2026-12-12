@@ -141,7 +141,7 @@ stages:
     parameters:
       poolName: RUST-X64-WUS3
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-      artifactName: 'Odbc_Linux_x64'
+      artifactName: $[ stageDependencies.Build_Linux_Drops.Build_Odbc_Linux.outputs['odbcArtifact_Odbc_Linux_x64.artifactName'] ]
       nameSuffix: _glibc_stress
       jobDisplayName: ODBC stress Linux (glibc)
       mtProfile: $(odbcMtProfile)
@@ -172,7 +172,7 @@ stages:
     parameters:
       poolName: RUST-X64-WUS3
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-      artifactName: 'Odbc_Musl_x64'
+      artifactName: $[ stageDependencies.Build_Linux_Drops.Build_Odbc_Linux.outputs['odbcArtifact_Odbc_Musl_x64.artifactName'] ]
       nameSuffix: _musl_stress
       jobDisplayName: ODBC stress Linux (musl)
       mtProfile: $(odbcMtProfile)

@@ -13,6 +13,7 @@ import sys
 import time
 import tomllib
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +42,138 @@ def native_test_steps(template):
         for step in template["steps"]
         for item in step.get("${{ if eq(parameters.enableTests, true) }}", [])
     ]
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "build", "producers", "consumers"),
+    [
+        (
+            "templates/validation-stages.yml",
+            "Build",
+            {
+                "Build_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64", "Odbc_glibc228_x64"),
+                "Build_Linux_ARM": (
+                    "Odbc_Linux_arm64", "Odbc_Musl_arm64", "Odbc_glibc228_arm64",
+                ),
+            },
+            {
+                "Test_alpine": ("Odbc_Musl_x64",),
+                "Test_alpine_arm64": ("Odbc_Musl_arm64",) * 2,
+                "Test_amd64": ("Odbc_Linux_x64", "Odbc_glibc228_x64"),
+                "Test_arm64": ("Odbc_Linux_arm64", "Odbc_glibc228_arm64") * 2,
+            },
+        ),
+        (
+            "odbc-stress-pipeline.yml",
+            "Build_Linux_Drops",
+            {"Build_Odbc_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64")},
+            {"Stress_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64")},
+        ),
+    ],
+)
+def test_linux_odbc_consumers_select_exact_producer_outputs(pipeline, build, producers, consumers):
+    def calls(node, templates):
+        if isinstance(node, dict):
+            if Path(node.get("template", "")).name in templates:
+                yield node["parameters"]["artifactName"]
+            for value in node.values():
+                yield from calls(value, templates)
+        elif isinstance(node, list):
+            for value in node:
+                yield from calls(value, templates)
+
+    stages = {
+        stage["stage"]: stage
+        for stage in load_template(f"../{pipeline}")["stages"]
+        if "stage" in stage
+    }
+    jobs = {job["job"]: job for job in stages[build]["jobs"] if "job" in job}
+    publish_templates = {
+        "build-odbc-template.yml", "build-odbc-alpine-template.yml",
+        "build-odbc-glibc228-template.yml",
+    }
+    for job, artifacts in producers.items():
+        assert tuple(calls(jobs[job], publish_templates)) == artifacts
+
+    source = {artifact: job for job, artifacts in producers.items() for artifact in artifacts}
+    for stage, artifacts in consumers.items():
+        dependencies = stages[stage]["dependsOn"]
+        assert build in ([dependencies] if isinstance(dependencies, str) else dependencies)
+        assert Counter(calls(stages[stage]["jobs"], {
+            "test-matrix-odbc-template.yml", "test-matrix-odbc-template-arm64.yml",
+        })) == Counter(
+            f"$[ stageDependencies.{build}.{source[artifact]}"
+            f".outputs['odbcArtifact_{artifact}.artifactName'] ]"
+            for artifact in artifacts
+        )
+
+
+def test_linux_odbc_publishers_share_attempt_scoped_output():
+    for name in (
+        "build-odbc-template.yml", "build-odbc-alpine-template.yml",
+        "build-odbc-glibc228-template.yml",
+    ):
+        _, publish = load_template(name)["steps"]
+        assert publish == {"${{ if eq(parameters.publishArtifacts, true) }}": [{
+            "template": "publish-odbc-drop-template.yml",
+            "parameters": {"artifactName": "${{ parameters.artifactName }}"},
+        }]}
+
+    output, publish = load_template("publish-odbc-drop-template.yml")["steps"]
+    assert output["name"] == "odbcArtifact_${{ parameters.artifactName }}"
+    assert output["bash"].splitlines() == [
+        "set -euo pipefail",
+        'echo "##vso[task.setvariable variable=artifactName;isOutput=true]'
+        '${{ parameters.artifactName }}_$(System.StageAttempt)_$(System.JobAttempt)"',
+    ]
+    assert output["condition"] == publish["condition"] == _NON_PR
+    assert publish["task"] == "PublishPipelineArtifact@1"
+    assert publish["inputs"]["artifact"] == "$(odbcArtifact_${{ parameters.artifactName }}.artifactName)"
+
+
+def test_linux_odbc_matrix_jobs_validate_before_downloading_exact_output():
+    x64, = load_template("test-matrix-odbc-template.yml")["jobs"]
+    shared, per_job = load_template("test-matrix-odbc-template-arm64.yml")["jobs"]
+    shared_job = next(job for job in next(iter(shared.values())) if "job" in job)
+    each_target, = next(iter(per_job.values()))
+    per_job_test = next(job for job in next(iter(each_target.values())) if "job" in job)
+
+    for job in (x64, shared_job, per_job_test):
+        assert job["variables"]["odbcArtifactName"] == "${{ parameters.artifactName }}"
+        assert {"template": "download-odbc-drop-template.yml"} in job["steps"]
+
+    guard, download = load_template("download-odbc-drop-template.yml")["steps"]
+    assert guard["env"] == {"ODBC_ARTIFACT_NAME": "$(odbcArtifactName)"}
+    assert download["task"] == "DownloadPipelineArtifact@2"
+    assert download["inputs"] == {
+        "buildType": "current",
+        "artifactName": "$(odbcArtifactName)",
+        "targetPath": "$(Pipeline.Workspace)/odbc-drop",
+    }
+    assert "condition" not in download
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize(("name", "exit_code"), [
+    ("Odbc_Linux_x64_1_1", 0),
+    ("Odbc_Musl_arm64_2_2", 0),
+    ("Odbc_glibc228_x64_23_4", 0),
+    ("", 1),
+    ("$(odbcArtifactName)", 1),
+    ("Odbc_Linux_x64", 1),
+    ("Odbc_Linux_arm64_2", 1),
+    ("Odbc_Musl_arm64_2_2_extra", 1),
+])
+def test_linux_odbc_download_rejects_missing_or_malformed_artifact(name, exit_code):
+    guard, _ = load_template("download-odbc-drop-template.yml")["steps"]
+    result = subprocess.run(
+        [_BASH, "-c", guard["bash"]],
+        env=dict(os.environ, ODBC_ARTIFACT_NAME=name),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == exit_code, (result.stdout, result.stderr)
+    if exit_code:
+        assert f"Invalid or missing ODBC artifact name: '{name}'" in result.stdout
 
 
 def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
