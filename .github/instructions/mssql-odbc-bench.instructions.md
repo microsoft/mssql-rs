@@ -1,0 +1,14 @@
+---
+description: "Use when changing the Windows ODBC performance-lab PowerShell scripts."
+applyTo: "mssql-odbc-bench/perf-lab/*.ps1"
+---
+
+# Windows ODBC performance-lab scripts
+
+- For ODBC registry snapshot/restore changes, test through a unique scratch key under
+  `HKCU` rather than modifying machine registrations. Cover both an existing alias and
+  an initially absent alias. The existing case should include overwritten and missing
+  values, an extra custom value, and a sibling entry; assert exact values and key
+  existence after restore. The absent case should start without the `ODBC Drivers` key
+  while retaining a sibling driver key; assert that new empty keys are removed and the
+  sibling remains unchanged.
