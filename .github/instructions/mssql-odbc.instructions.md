@@ -454,7 +454,10 @@ on; these guarantees were verified against msodbcsql's behavior.
   `register_async_mars_lease_exclusive`) and snapshot work-state (`autocommit`,
   `local_tran_started`) under that same lock, holding the fence through
   `DbcState` publication so no statement can execute inside a transaction being
-  rolled back or before its mode flag is published.
+  rolled back or before its mode flag is published. If an initial check permits
+  shared admission, can a later check select a transaction-ending action after
+  a sibling starts work? Keep that path SET-only or upgrade and revalidate;
+  test a real sibling transaction between the checks and assert no rollback.
 - **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
   `exec_common::snapshot_bound_params` are the only places in this crate that
   hold two DESC locks at once. Both lock APD before IPD, and that must stay the

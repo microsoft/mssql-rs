@@ -170,15 +170,18 @@ impl PyCoreConnection {
             py.detach(|| {
                 handle.block_on(async {
                     let mut guard = client.lock().await;
-                    if !guard.has_active_transaction() {
-                        return Ok(());
-                    }
                     if is_mars {
-                        drain_mars_requests(&cursors).await?;
-                        guard.commit_transaction_shared(None, ()).await
+                        if guard.has_active_transaction() {
+                            drain_mars_requests(&cursors).await?;
+                            guard.commit_transaction_shared(None, ()).await?;
+                        }
                     } else {
-                        guard.commit_transaction(None, None).await
+                        guard.close_query().await?;
+                        if guard.has_active_transaction() {
+                            guard.commit_transaction(None, None).await?;
+                        }
                     }
+                    TdsResult::Ok(())
                 })
             })
             .map_err(|e| PyRuntimeError::new_err(format!("Failed to commit transaction: {e}")))?;
@@ -198,15 +201,18 @@ impl PyCoreConnection {
             py.detach(|| {
                 handle.block_on(async {
                     let mut guard = client.lock().await;
-                    if !guard.has_active_transaction() {
-                        return Ok(());
-                    }
                     if is_mars {
-                        drain_mars_requests(&cursors).await?;
-                        guard.rollback_transaction_shared(None, ()).await
+                        if guard.has_active_transaction() {
+                            drain_mars_requests(&cursors).await?;
+                            guard.rollback_transaction_shared(None, ()).await?;
+                        }
                     } else {
-                        guard.rollback_transaction(None, None).await
+                        guard.close_query().await?;
+                        if guard.has_active_transaction() {
+                            guard.rollback_transaction(None, None).await?;
+                        }
                     }
+                    TdsResult::Ok(())
                 })
             })
             .map_err(|e| {
@@ -937,6 +943,181 @@ mod tests {
                 .runtime()
                 .block_on(crate::async_handle::assert_no_protocol_violations(&store));
             drop(shutdown);
+        }
+    }
+
+    fn non_mars_transaction_drains_pending_cursor(commit: bool) {
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        const TM_BEGIN_XACT: u16 = 5;
+        const TM_COMMIT_XACT: u16 = 7;
+        const TM_ROLLBACK_XACT: u16 = 8;
+        let rows: Vec<i32> = (0..100_000).collect();
+        let expected = if commit {
+            TM_COMMIT_XACT
+        } else {
+            TM_ROLLBACK_XACT
+        };
+        let crate::cursor::SyncMarsMock {
+            runtime,
+            client,
+            store,
+            shutdown,
+        } = crate::cursor::SyncMarsMock::start_without_mars(|registry| {
+            registry.register("SELECT BIG", crate::cursor::mock_int_rows("n", &rows));
+        });
+        let mut connection = PyCoreConnection {
+            runtime: Some(runtime),
+            tds_client: Some(Arc::clone(&client)),
+            mars_enabled: false,
+            is_closed: false,
+            mars_requests: StdMutex::default(),
+        };
+        connection.runtime().block_on(async {
+            client
+                .lock()
+                .await
+                .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+                .await
+                .unwrap();
+        });
+        let ended = Python::attach(|py| {
+            let cursor = Py::new(py, connection.cursor(py).unwrap()).unwrap();
+            cursor.call_method1(py, "execute", ("SELECT BIG",)).unwrap();
+            assert!(!cursor.call_method0(py, "fetchone").unwrap().is_none(py));
+            let result = if commit {
+                connection.commit(py)
+            } else {
+                connection.rollback(py)
+            };
+            drop(cursor);
+            result.map_err(|error| error.to_string())
+        });
+        assert!(ended.is_ok(), "commit {commit}: {ended:?}");
+        let requests = connection.runtime().block_on(async {
+            store
+                .lock()
+                .await
+                .all()
+                .values()
+                .flat_map(|info| info.transaction_manager_requests.iter().map(|r| r.0))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(requests, [TM_BEGIN_XACT, expected]);
+        drop(connection.tds_client.take());
+        drop(client);
+        drop(shutdown);
+    }
+
+    #[test]
+    fn non_mars_commit_drains_pending_cursor() {
+        non_mars_transaction_drains_pending_cursor(true);
+    }
+
+    #[test]
+    fn non_mars_rollback_drains_pending_cursor() {
+        non_mars_transaction_drains_pending_cursor(false);
+    }
+
+    #[test]
+    fn non_mars_transaction_ending_in_pending_batch_is_not_ended_twice() {
+        use mssql_tds::connection::tds_client::ExecuteOptions;
+        use mssql_tds::test_client_support::{
+            col_metadata_empty, done_no_more, env_change_begin_transaction,
+            env_change_rollback_transaction, tds_client_from_tokens_capturing,
+        };
+        for commit in [true, false] {
+            let (mut client, sent) = tds_client_from_tokens_capturing(vec![
+                env_change_begin_transaction(7),
+                col_metadata_empty(),
+                env_change_rollback_transaction(),
+                done_no_more(),
+            ]);
+            let runtime = Runtime::new().unwrap();
+            runtime
+                .block_on(client.execute(
+                    "BEGIN TRAN; SELECT 1; ROLLBACK".into(),
+                    ExecuteOptions::default(),
+                ))
+                .unwrap();
+            assert!(client.has_active_transaction());
+            let before = sent.lock().unwrap().len();
+            let mut connection = PyCoreConnection {
+                runtime: Some(runtime),
+                tds_client: Some(Arc::new(Mutex::new(client))),
+                mars_enabled: false,
+                is_closed: false,
+                mars_requests: StdMutex::default(),
+            };
+            Python::attach(|py| {
+                if commit {
+                    connection.commit(py).unwrap();
+                } else {
+                    connection.rollback(py).unwrap();
+                }
+            });
+            assert_eq!(sent.lock().unwrap().len(), before);
+            assert!(!connection.runtime().block_on(async {
+                connection
+                    .tds_client
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .has_active_transaction()
+            }));
+        }
+    }
+
+    #[test]
+    fn non_mars_transaction_beginning_in_pending_batch_is_completed() {
+        use mssql_tds::connection::tds_client::ExecuteOptions;
+        use mssql_tds::test_client_support::{
+            col_metadata_empty, done_no_more, env_change_begin_transaction,
+            env_change_commit_transaction, env_change_rollback_transaction,
+            tds_client_from_tokens_capturing,
+        };
+        for commit in [true, false] {
+            let (mut client, sent) = tds_client_from_tokens_capturing(vec![
+                col_metadata_empty(),
+                env_change_begin_transaction(7),
+                done_no_more(),
+                if commit {
+                    env_change_commit_transaction()
+                } else {
+                    env_change_rollback_transaction()
+                },
+                done_no_more(),
+            ]);
+            let runtime = Runtime::new().unwrap();
+            runtime
+                .block_on(client.execute("SELECT 1; BEGIN TRAN".into(), ExecuteOptions::default()))
+                .unwrap();
+            assert!(!client.has_active_transaction());
+            let before = sent.lock().unwrap().len();
+            let mut connection = PyCoreConnection {
+                runtime: Some(runtime),
+                tds_client: Some(Arc::new(Mutex::new(client))),
+                mars_enabled: false,
+                is_closed: false,
+                mars_requests: StdMutex::default(),
+            };
+            Python::attach(|py| {
+                if commit {
+                    connection.commit(py).unwrap();
+                } else {
+                    connection.rollback(py).unwrap();
+                }
+            });
+            assert!(sent.lock().unwrap().len() > before);
+            assert!(!connection.runtime().block_on(async {
+                connection
+                    .tds_client
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .await
+                    .has_active_transaction()
+            }));
         }
     }
 

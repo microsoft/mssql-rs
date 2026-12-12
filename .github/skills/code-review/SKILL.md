@@ -324,6 +324,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A later transaction decision can invalidate an earlier admission check.**
+  Can a sibling start work between a shared claim and a rollback decision, or
+  can draining unread results end a transaction before a transaction request?
+  Require tests that force each interleaving and inspect the requests sent.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,

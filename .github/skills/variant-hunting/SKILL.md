@@ -72,8 +72,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      error).
    - **Interleaving / concurrency:** a sibling request, cancellation or reconnect landing between
      a check and the action that relies on it, and a hook installed after the event it observes
-     may already have fired. Include same-handle re-entry while a handle holds a shared barrier
-     guard or parked streamed operation across caller-driven steps: every `&self` and `&mut self`
+     may already have fired. Include a sibling transaction beginning between shared admission
+     and a later decision to end a transaction; assert the sibling's transaction is not ended.
+     Also cross unread result draining with transactions ended by the batch tail and with each
+     transaction-completion operation; assert whether a transaction request was sent.
+     Include same-handle re-entry while a handle holds a shared barrier guard or parked streamed
+     operation across caller-driven steps: every `&self` and `&mut self`
      entry point acquiring the exclusive side of that barrier or starting another command on the
      same session must reject immediately instead of self-deadlocking. Another test on the same server counts too: nextest runs tests in
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary

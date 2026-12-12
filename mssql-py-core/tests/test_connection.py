@@ -117,3 +117,27 @@ def test_connection_double_close(client_context):
     conn = mssql_py_core.PyCoreConnection(client_context)
     conn.close()
     conn.close()  # should be a no-op
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("method", ["commit", "rollback"])
+@pytest.mark.parametrize("transaction_position", ["before", "ended", "after"])
+def test_transaction_completion_with_unread_batch(
+    client_context, method, transaction_position
+):
+    conn = mssql_py_core.PyCoreConnection({**client_context, "mars_enabled": False})
+    try:
+        cursor = conn.cursor()
+        batch = {
+            "before": "BEGIN TRAN; SELECT 1",
+            "ended": "BEGIN TRAN; SELECT 1; ROLLBACK",
+            "after": "SELECT 1; BEGIN TRAN",
+        }[transaction_position]
+        cursor.execute(batch)
+        assert cursor.fetchone() == (1,)
+        getattr(conn, method)()
+        cursor.execute("SELECT @@TRANCOUNT")
+        assert cursor.fetchone() == (0,)
+        cursor.close()
+    finally:
+        conn.close()

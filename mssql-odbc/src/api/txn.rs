@@ -1534,11 +1534,10 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
     //
     // In autocommit mode with no active transaction, keep the MARS lease shared
     // so an isolation SET can still run beside open MARS rowsets. Whenever a
-    // transaction may be rolled back and reopened (manual-commit mode, or an
-    // active transaction observed after claiming), take the exclusive fence so
-    // no statement can run between the `local_tran_started == false` check and
-    // the rollback.
-    let (mut client, mut claim, reset_generation) = if autocommit {
+    // transaction is already active or manual-commit mode is selected, take
+    // the exclusive fence. A shared MARS claim remains SET-only even if a
+    // sibling starts a transaction before the later check.
+    let (mut client, mut claim, reset_generation, may_rollback) = if autocommit {
         let (client, claim) = match claim_dbc_client(dbc, OP) {
             Ok(claimed) => claimed,
             Err(ret) => return ret,
@@ -1553,11 +1552,12 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
                 }
                 PreClaimOutcome::Continue(state.reset_generation)
             }) {
-                Ok(claimed) => claimed,
+                Ok((client, claim, generation)) => (client, claim, generation, true),
                 Err(ret) => return ret,
             }
         } else {
-            (client, claim, reset_generation)
+            let may_rollback = !client.is_mars_enabled();
+            (client, claim, reset_generation, may_rollback)
         }
     } else {
         match claim_dbc_client_exclusive(dbc, OP, |state| {
@@ -1568,19 +1568,19 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
             }
             PreClaimOutcome::Continue(state.reset_generation)
         }) {
-            Ok(claimed) => claimed,
+            Ok((client, claim, generation)) => (client, claim, generation, true),
             Err(ret) => return ret,
         }
     };
     #[cfg(test)]
     test_hooks::after_isolation_claim();
 
-    // `local_tran_started` was false above, so any transaction open here was
+    // Under an exclusive claim, `local_tran_started` was false above, so a transaction was
     // begun by the driver (autocommit switch or `SQLEndTran`) and carries no
     // user work. A SET to SNAPSHOT inside it makes the next data access fail
     // with 3951, so close it, apply the change, and reopen it under the new
     // level (parity entry 46). Rolling back loses nothing.
-    let reopen = client.has_active_transaction();
+    let reopen = may_rollback && client.has_active_transaction();
     let mut result = if reopen {
         debug!("{OP}: rolling back empty driver-begun transaction to apply isolation");
         match claim.timeout(dbc) {
@@ -4939,6 +4939,49 @@ mod tests {
         );
         assert_eq!(writer_rc.get(), Some(SQL_ERROR));
         assert_eq!(server.mars_sql_batch_count() - batches_before, 1);
+    }
+
+    #[test]
+    fn mars_isolation_shared_claim_does_not_rollback_a_new_sibling_transaction() {
+        use mssql_mock_tds::protocol::TM_BEGIN_XACT;
+        use mssql_tds::message::transaction_management::TransactionManagementType;
+
+        let server = MockServer::start();
+        server.register_query("INSERT INTO t VALUES (1)", QueryResponse::select_one());
+        let mut h = TestHandles::with_env_dbc();
+        assert_eq!(
+            connect_to_mock_with(&h, &server, ";MARS_Connection=Yes"),
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mars = dbc.inner.lock().unwrap().wire.mars_handle().unwrap();
+        let dbc_raw = h.dbc as usize;
+        let writer_raw = h.alloc_extra_stmt() as usize;
+        test_hooks::set_after_isolation_claim(move || {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+            dbc.runtime
+                .block_on(mars.execute_shared_transaction_request(
+                    TransactionManagementType::Begin(CreateTxnParams {
+                        level: TransactionIsolationLevel::NoChange,
+                        name: None,
+                    }),
+                    ExecuteOptions::default(),
+                ))
+                .unwrap();
+            exec_and_close(writer_raw as SqlHandle, "INSERT INTO t VALUES (1)");
+        });
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        let requests: Vec<u16> = server
+            .transaction_manager_requests()
+            .iter()
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(requests, [TM_BEGIN_XACT]);
+        assert_eq!(server.mars_sql_batch_count(), 2);
+        server.assert_no_protocol_violations();
     }
 
     #[test]
