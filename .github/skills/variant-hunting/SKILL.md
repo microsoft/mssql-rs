@@ -32,6 +32,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
 1. **Classify the undertested axis.** Name the variable existing tests held constant:
    - **Shape / value-space:** flag or variant tested at one value (e.g., nullable vs `NOT NULL`,
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
+     For snapshot/restore logic, cross initially absent vs pre-existing state, missing vs
+     present values, and sibling entries that cleanup must preserve.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path

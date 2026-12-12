@@ -150,6 +150,94 @@ try {{
 
 
 @pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
+def test_driver_registration_restore_preserves_existing_state_and_cleans_new_keys():
+    root = f"HKCU:\\Software\\mssql-rs-tests\\{uuid.uuid4().hex}"
+    functions = powershell_functions(
+        ODBC_LAB_SCRIPT,
+        "Get-RegistryValueState",
+        "Save-DriverRegistration",
+        "Set-DriverRegistration",
+        "Restore-RegistryValue",
+        "Remove-EmptyRegistryKey",
+        "Restore-DriverRegistration",
+    )
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{functions}
+try {{
+    $script:OdbcInstRoot = '{root}\\existing\\ODBCINST.INI'
+    $script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
+    New-Item -Path $script:OdbcInstRoot -Force | Out-Null
+    New-Item -Path $script:DriversRegKey -Force | Out-Null
+    $existingName = 'existing alias'
+    $existingKey = "$script:OdbcInstRoot\\$existingName"
+    New-Item -Path $existingKey | Out-Null
+    Set-ItemProperty -LiteralPath $existingKey -Name 'Driver' -Value 'previous-driver'
+    Set-ItemProperty -LiteralPath $existingKey -Name 'Custom' -Value 'keep-custom-value'
+    Set-ItemProperty -LiteralPath $script:DriversRegKey -Name $existingName -Value 'Previous'
+    Set-ItemProperty -LiteralPath $script:DriversRegKey -Name 'sibling alias' -Value 'Installed'
+
+    $state = Save-DriverRegistration -Name $existingName
+    Set-DriverRegistration -Name $existingName -DriverPath 'replacement-driver' | Out-Null
+    Restore-DriverRegistration -State $state
+
+    if (-not (Test-Path -LiteralPath $existingKey)) {{
+        throw 'Restore removed a pre-existing driver key'
+    }}
+    if (-not (Test-Path -LiteralPath $script:DriversRegKey)) {{
+        throw 'Restore removed the pre-existing ODBC Drivers key'
+    }}
+    if ((Get-ItemPropertyValue -LiteralPath $existingKey -Name 'Driver') -cne 'previous-driver') {{
+        throw 'Restore did not restore the previous Driver value'
+    }}
+    if ((Get-ItemPropertyValue -LiteralPath $existingKey -Name 'Custom') -cne 'keep-custom-value') {{
+        throw 'Restore changed a custom driver value'
+    }}
+    if ((Get-ItemProperty -LiteralPath $existingKey).PSObject.Properties['Setup']) {{
+        throw 'Restore retained a Setup value that was absent before registration'
+    }}
+    if ((Get-ItemPropertyValue -LiteralPath $script:DriversRegKey -Name $existingName) -cne 'Previous') {{
+        throw 'Restore did not restore the existing ODBC Drivers entry'
+    }}
+    if ((Get-ItemPropertyValue -LiteralPath $script:DriversRegKey -Name 'sibling alias') -cne 'Installed') {{
+        throw 'Restore changed a sibling ODBC Drivers entry'
+    }}
+
+    $script:OdbcInstRoot = '{root}\\absent\\ODBCINST.INI'
+    $script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
+    New-Item -Path $script:OdbcInstRoot -Force | Out-Null
+    $siblingKey = "$script:OdbcInstRoot\\sibling driver"
+    New-Item -Path $siblingKey | Out-Null
+    Set-ItemProperty -LiteralPath $siblingKey -Name 'Driver' -Value 'sibling-driver'
+    $newName = 'new alias'
+    $newKey = "$script:OdbcInstRoot\\$newName"
+    $state = Save-DriverRegistration -Name $newName
+    Set-DriverRegistration -Name $newName -DriverPath 'new-driver' | Out-Null
+    Restore-DriverRegistration -State $state
+
+    if (Test-Path -LiteralPath $newKey) {{
+        throw 'Restore retained a newly created driver key'
+    }}
+    if (Test-Path -LiteralPath $script:DriversRegKey) {{
+        throw 'Restore retained the newly created ODBC Drivers key'
+    }}
+    if (-not (Test-Path -LiteralPath $siblingKey)) {{
+        throw 'Restore removed a sibling driver key'
+    }}
+    if ((Get-ItemPropertyValue -LiteralPath $siblingKey -Name 'Driver') -cne 'sibling-driver') {{
+        throw 'Restore changed the sibling driver registration'
+    }}
+    Write-Output 'RESULT:ok'
+}} finally {{
+    Remove-Item -LiteralPath '{root}' -Recurse -Force
+}}
+"""
+    )
+    assert "RESULT:ok" in stdout
+
+
+@pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
 def test_odbc_driver_path_reads_the_driver_managers_registration():
     stdout = run_powershell(
         f"""
