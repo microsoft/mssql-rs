@@ -46,7 +46,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    counts) but not the violations the mock recorded while answering is this smell: the mock may
    still answer deviations a server tolerates, so the evidence looks right for a broken client.
    *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it.
+   fail the check and name it. A **partial emitted-value oracle** is the same smell: asserting a
+   stable prefix or command marker in generated shell, CLI or YAML output can stay green after a
+   discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
+   still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
+   for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
+   accept an invalid input and confirm the test fails for that mutation.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero

@@ -65,18 +65,28 @@ def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
             "${{ if eq(parameters.osType, 'Windows') }}",
             "pwsh",
             "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                f'$artifactName = "{artifact}"',
+                'Write-Host "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]$artifactName"',
+            ],
         ),
         (
             "${{ if ne(parameters.osType, 'Windows') }}",
             "bash",
             "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                "set -euo pipefail",
+                f'artifact_name="{artifact}"',
+                'echo "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]${artifact_name}"',
+            ],
         ),
     )
-    for condition, shell, name in expected_steps:
+    for condition, shell, name, expected_lines in expected_steps:
         output = next(step[condition][0] for step in publish_steps if condition in step)
         assert output["name"] == name
-        assert "task.setvariable variable=artifactName;isOutput=true" in output[shell]
-        assert artifact in output[shell]
+        assert output[shell].splitlines() == expected_lines
 
 
 def test_private_link_consumes_the_exact_wheel_artifact_job_output():
@@ -144,6 +154,42 @@ def test_private_link_consumes_the_exact_wheel_artifact_job_output():
     private_link = find_stage(stages, "PrivateLink_Smoke")
     assert private_link is not None
     assert "Build" in private_link["dependsOn"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize(
+    ("artifact_name", "expected_exit"),
+    [
+        ("wheels_Linux_x64_1_1", 0),
+        ("wheels_Linux_x64_23_4", 0),
+        ("", 1),
+        ("wheels_Linux_x64", 1),
+        ("wheels_Linux_x64_1", 1),
+        ("wheels_Windows_x64_1_1", 1),
+        ("wheels_Linux_x64_one_1", 1),
+        ("wheels_Linux_x64_1_1_extra", 1),
+    ],
+)
+def test_private_link_wheel_artifact_guard(artifact_name, expected_exit):
+    template = load_template("private-link-smoke-template.yml")
+    guard = next(
+        step
+        for step in template["jobs"][0]["steps"]
+        if step.get("displayName") == "Validate wheel artifact name"
+    )
+    env = os.environ.copy()
+    env["WHEEL_ARTIFACT_NAME"] = artifact_name
+    result = subprocess.run(
+        [_BASH, "-c", guard["bash"]],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_exit:
+        assert "Invalid or missing wheel artifact name" in result.stdout
 
 
 def test_shared_validation_has_no_branch_specific_jobs():
