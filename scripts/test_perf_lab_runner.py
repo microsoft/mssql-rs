@@ -158,9 +158,11 @@ Write-Output "INBOX:$(Get-OdbcDriverPath -Name 'SQL Server')"
 Write-Output "ABSENT:$(Get-OdbcDriverPath -Name 'mssql-rs absent {uuid.uuid4().hex}')"
 """
     )
-    # Windows ships the legacy SQL Server ODBC driver in both registry views.
+    # Windows ships the legacy SQL Server ODBC driver in both registry views; the
+    # helper must resolve the x64 System32 registration, not the SysWOW64 copy.
     assert any(
-        line.startswith("INBOX:") and line.lower().endswith("\\sqlsrv32.dll")
+        line.startswith("INBOX:")
+        and line.lower().endswith("\\system32\\sqlsrv32.dll")
         for line in stdout
     ), stdout
     assert "ABSENT:" in stdout
