@@ -2205,6 +2205,27 @@ asyncio.run(run())",
                     )
                     .unwrap();
                 globals.set_item("prepared", prepared).unwrap();
+                let observed_store = Arc::clone(&store);
+                globals
+                    .set_item(
+                        "rpc_bytes",
+                        PyCFunction::new_closure(py, None, None, move |_, _| {
+                            let count = runtime.block_on(async {
+                                let store = observed_store.lock().await;
+                                store
+                                    .all()
+                                    .keys()
+                                    .filter_map(|&id| store.smp_details(id))
+                                    .flat_map(|details| details.tds_packets.iter())
+                                    .filter(|packet| packet.packet_type == 0x03)
+                                    .map(|packet| usize::from(packet.length))
+                                    .sum::<usize>()
+                            });
+                            Ok::<_, PyErr>(count)
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
                 globals
                     .set_item(
                         "TVP",
@@ -2244,6 +2265,10 @@ async def run():
         pending = cursor.execute('SELECT ?', TVP('dbo.T', [244], rows()), use_prepare=prepared)
         await asyncio.wait_for(parked.wait(), 10)
         assert pulled == [1] and len(held) == 1
+        async def flushed_row():
+            while rpc_bytes() < 16384:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(flushed_row(), 10)
         abort()
         try:
             await asyncio.wait_for(pending, 10)
