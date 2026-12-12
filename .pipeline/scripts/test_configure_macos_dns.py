@@ -159,9 +159,11 @@ echo "  curl OK   $url http=200 dns=0.004s total=0.030s"
 """
 
 SITECUSTOMIZE = """\
-import os, socket
+import os, socket, time
 _orig_getaddrinfo = socket.getaddrinfo
 def _fake_getaddrinfo(host, port, *args, **kwargs):
+    if os.environ.get("FAKE_GETADDRINFO_HANG") == "1":
+        time.sleep(60)
     if os.environ.get("FAKE_GETADDRINFO_FAIL") == "1":
         raise socket.gaierror(8, "nodename nor servname provided, or not known")
     if os.environ.get("FAKE_GETADDRINFO_STUB") == "1":
@@ -476,6 +478,36 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             self.setdns_calls(),
             [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]],
         )
+
+    def test_preserves_static_dns_when_scutil_and_resolv_conf_fail(self) -> None:
+        self.scutil_file.write_text("", encoding="utf-8", newline="\n")
+        self.resolv_file.unlink()
+        self.getdns_file.write_text("10.0.0.53\n10.0.0.54\n", encoding="utf-8", newline="\n")
+        res = self.run_script()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [["Ethernet", "1.1.1.1", "8.8.8.8", "10.0.0.53", "10.0.0.54"]],
+        )
+
+    def test_bounds_stalled_getaddrinfo_verification_and_rolls_back(self) -> None:
+        res = self.run_script(
+            {
+                "FAKE_GETADDRINFO_HANG": "1",
+                "MACOS_DNS_VERIFY_TIMEOUT_SECONDS": "2",
+            }
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [
+                ["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"],
+                ["Ethernet", "Empty"],
+            ],
+        )
+        self.assertIn("rolling back 'Ethernet' to DHCP DNS", res.stdout)
+        calls = self.call_log.read_text(encoding="utf-8")
+        self.assertNotIn("curl https://", calls)
 
 
 class HostedMacosWiringTests(unittest.TestCase):

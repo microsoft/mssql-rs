@@ -9,6 +9,9 @@
 
 set -euo pipefail
 
+# shellcheck source=.pipeline/scripts/run-bounded.sh
+. "$(dirname "$0")/run-bounded.sh"
+
 CANDIDATE_DNS=("1.1.1.1" "8.8.8.8")
 PROBE_HOSTS=(
   "static.rust-lang.org"
@@ -21,6 +24,7 @@ PROBE_HOSTS=(
 )
 RESOLV_CONF="${MACOS_DNS_RESOLV_CONF:-/etc/resolv.conf}"
 SETTLE_SECONDS="${MACOS_DNS_SETTLE_SECONDS:-1}"
+VERIFY_TIMEOUT_SECONDS="${MACOS_DNS_VERIFY_TIMEOUT_SECONDS:-20}"
 
 for cmd in dig networksetup scutil route python3 sudo curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -227,8 +231,9 @@ if [ "${#REACHABLE_DNS[@]}" -eq 0 ]; then
   exit 0
 fi
 
-# Build final server list: reachable public resolvers first, then existing DHCP
-# servers as fallback (deduplicated).
+# Build final server list: reachable public resolvers first, then any
+# explicitly configured static servers, then discovered DHCP resolvers
+# (deduplicated).
 TARGET_DNS=()
 add_unique() {
   local candidate="$1" item
@@ -243,6 +248,11 @@ add_unique() {
 for dns in "${REACHABLE_DNS[@]}"; do
   add_unique "$dns"
 done
+if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
+  for dns in "${ORIG_CONFIGURED_DNS[@]}"; do
+    add_unique "$dns"
+  done
+fi
 if [ -n "$EXISTING_DNS" ]; then
   read -r -a EXISTING_DNS_ARR <<< "$EXISTING_DNS"
   for dns in "${EXISTING_DNS_ARR[@]}"; do
@@ -273,8 +283,7 @@ echo "##[endgroup]"
 
 # Verify OS getaddrinfo resolution + HTTPS reachability; roll back if broken.
 echo "Verifying OS resolver and HTTPS connectivity after DNS change..."
-verify_ok=1
-if ! python3 - "${PROBE_HOSTS[@]}" <<'PY'
+read -r -d '' VERIFY_PY <<'PY' || true
 import socket, sys, time
 failed = []
 for host in sys.argv[1:]:
@@ -283,27 +292,31 @@ for host in sys.argv[1:]:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         ips = sorted({i[4][0] for i in infos})
         ms = (time.monotonic() - t0) * 1000.0
-        print(f"  getaddrinfo OK   {host:35s} {ms:6.1f}ms -> {', '.join(ips[:4])}")
+        print(f"  getaddrinfo OK   {host:35s} {ms:6.1f}ms -> {', '.join(ips[:4])}", flush=True)
     except Exception as exc:
         ms = (time.monotonic() - t0) * 1000.0
-        print(f"  getaddrinfo FAIL {host:35s} {ms:6.1f}ms -> {exc}")
+        print(f"  getaddrinfo FAIL {host:35s} {ms:6.1f}ms -> {exc}", flush=True)
         failed.append(host)
 sys.exit(1 if failed else 0)
 PY
-then
+
+verify_ok=1
+if ! run_bounded "$VERIFY_TIMEOUT_SECONDS" python3 -c "$VERIFY_PY" "${PROBE_HOSTS[@]}"; then
   verify_ok=0
 fi
 
-for url in \
-  "https://static.rust-lang.org/dist/channel-rust-1.99.toml.sha256" \
-  "https://index.crates.io/config.json"; do
-  if curl -fsSI --max-time 10 -o /dev/null -w "  curl OK   $url http=%{http_code} dns=%{time_namelookup}s total=%{time_total}s\n" "$url"; then
-    :
-  else
-    echo "  curl FAIL $url"
-    verify_ok=0
-  fi
-done
+if [ "$verify_ok" -eq 1 ]; then
+  for url in \
+    "https://static.rust-lang.org/dist/channel-rust-1.99.toml.sha256" \
+    "https://index.crates.io/config.json"; do
+    if curl -fsSI --max-time 10 -o /dev/null -w "  curl OK   $url http=%{http_code} dns=%{time_namelookup}s total=%{time_total}s\n" "$url"; then
+      :
+    else
+      echo "  curl FAIL $url"
+      verify_ok=0
+    fi
+  done
+fi
 
 if [ "$verify_ok" -ne 1 ]; then
   if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
