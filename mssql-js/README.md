@@ -24,12 +24,12 @@ $env:GIT_CONFIG_KEY_0 = 'core.longpaths'
 $env:GIT_CONFIG_VALUE_0 = 'true'
 ```
 
-The cross-spawn 7.1.0 security patch is pinned to its official release commit
-because the Microsoft npm mirror does not yet serve that version.
+cross-spawn is forced to 7.1.2 from the registry, which fixes the Windows
+command injection in [GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f).
 The tar 8.1.3 source is pinned to its official release commit because the registry
 does not serve the fixed package. The paired node-pre-gyp pin is the reviewed
 tar-8 migration in [mapbox/node-pre-gyp#1032](https://github.com/mapbox/node-pre-gyp/pull/1032),
-not a published release. All three source pins (cross-spawn, tar and node-pre-gyp)
+not a published release. Both source pins (tar and node-pre-gyp)
 need maintainer acceptance until compatible registry packages are available.
 Replace them when available; forcing tar 8 onto the unmodified caller is incompatible.
 This development prerequisite does not change the package's consumer Node.js

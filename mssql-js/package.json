@@ -29,7 +29,7 @@
     "@typescript-eslint/parser": "^8.74.0",
     "ava": "^7.0.0",
     "benchmark": "^2.1.4",
-    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
+    "cross-spawn": "7.1.2",
     "eslint": "^9.39.4",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.5",
@@ -61,14 +61,14 @@
   "packageManager": "yarn@4.12.0",
   "resolutions": {
     "@mapbox/node-pre-gyp": "https://github.com/hassoun86/node-pre-gyp/archive/c6f8ef9e491d3ba29a7df445f2e310ac41087afd.tar.gz",
-    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
+    "cross-spawn": "7.1.2",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
     "tar": "https://github.com/isaacs/node-tar.git#commit=56b568e6212d3ac8512e306d1069cf7094f83f05"
   },
   "overrides": {
     "@mapbox/node-pre-gyp": "https://github.com/hassoun86/node-pre-gyp/archive/c6f8ef9e491d3ba29a7df445f2e310ac41087afd.tar.gz",
-    "cross-spawn": "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz",
+    "cross-spawn": "7.1.2",
     "js-yaml": "4.3.2",
     "lodash": "4.18.1",
     "tar": "git+https://github.com/isaacs/node-tar.git#56b568e6212d3ac8512e306d1069cf7094f83f05"
