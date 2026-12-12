@@ -21,6 +21,8 @@ _TOKENS = tuple(f"CARGO_REGISTRIES_{name}_TOKEN" for name in _REGISTRIES)
 _PROVIDERS = tuple(f"CARGO_REGISTRIES_{name}_CREDENTIAL_PROVIDER" for name in _REGISTRIES)
 _NON_PR_ENV = "${{ if ne(variables['Build.Reason'], 'PullRequest') }}"
 _ARGS = ("--rm", "-v", "workspace with spaces:/workspace", "test-image", "cargo", "check")
+# Every container keeps Cargo's automatic cleanup off the registry mounted from the host.
+_NO_CACHE_CLEANUP = ("-e", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never")
 
 
 @pytest.fixture
@@ -111,7 +113,7 @@ def test_missing_tokens_are_optional_under_nounset(run_wrapper, reason, state):
         values.update({name: "" if state == "empty" else f"$({name})" for name in _TOKENS})
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == ["run", *_ARGS]
+    assert args == ["run", *_NO_CACHE_CLEANUP, *_ARGS]
     assert environment == ""
 
 
@@ -120,7 +122,7 @@ def test_pr_discards_populated_tokens_and_providers(run_wrapper):
     values.update({name: uuid.uuid4().hex for name in (*_TOKENS, *_PROVIDERS)})
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == ["run", *_ARGS]
+    assert args == ["run", *_NO_CACHE_CLEANUP, *_ARGS]
     assert environment == ""
 
 
@@ -135,7 +137,7 @@ def test_non_pr_forwards_each_available_feed(run_wrapper, reason, populated):
         expected.extend(("-e", _TOKENS[index], "-e", f"{_PROVIDERS[index]}=cargo:token"))
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == [*expected, *_ARGS]
+    assert args == [*expected, *_NO_CACHE_CLEANUP, *_ARGS]
     for index, name in enumerate(_TOKENS):
         if index in populated:
             assert f"run\0{name}\0{values[name]}\0" in environment
@@ -157,7 +159,7 @@ def test_unresolved_feed_does_not_disable_other_feed(run_wrapper, missing):
     assert result.returncode == 0, result.stderr
     assert args == [
         "run", "-e", _TOKENS[populated], "-e",
-        f"{_PROVIDERS[populated]}=cargo:token", *_ARGS,
+        f"{_PROVIDERS[populated]}=cargo:token", *_NO_CACHE_CLEANUP, *_ARGS,
     ]
     assert _TOKENS[missing] not in environment
     assert _PROVIDERS[missing] not in environment
@@ -287,5 +289,6 @@ def test_linux_job_enforces_bash_regressions():
     assert step["bash"].startswith("set -euo pipefail\n")
     command = next(line for line in step["bash"].splitlines() if "-m pytest" in line)
     assert "scripts/test_docker_cargo_run.py" in command.split()
+    assert "scripts/test_pre_commit_hook.py" in command.split()
     assert step.get("condition", "succeeded()") == "succeeded()"
     assert not step.get("continueOnError", False)

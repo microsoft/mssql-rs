@@ -92,10 +92,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     - the environment overrides the configuration the test requests: a server that forces
       encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
       encryption modes can run one transport twice;
+    - the host exposes multiple accepted outputs for mutually exclusive configurations (for
+      example, equivalent artifacts registered for two registry bitnesses), so a wrong selector
+      passes a smoke assertion by coincidence;
     - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
       also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
       can take the weaker arm and still pass.
 
+    **Audit question:** could the configuration or branch fail while the host-dependent outcome
+    still satisfies the assertion? **Required test shape:** pin the selector independently of
+    host state, with distinct fixtures or a platform-independent source/assertion check, and
+    retain the host-dependent check only as a separate integration smoke.
     *Fix:* drive the real state transition and verify both sides of the branch (hit vs. miss, fast
     path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
     frame trace — not only the outcome, and count wakes on the future's own waker. Removing the

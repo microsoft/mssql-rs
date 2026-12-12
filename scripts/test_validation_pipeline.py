@@ -224,6 +224,35 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
+def test_container_coverage_merges_profraw_instead_of_one_file_per_process():
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"^export LLVM_PROFILE_FILE_NAME='([^']+)'$", script, re.MULTILINE)
+    assert match, "per-process .profraw files exhaust the Linux agent disk"
+    name = match.group(1)
+    assert "%p" not in name
+    assert re.search(r"%[1-9]m", name)
+    assert name.endswith(".profraw")
+    assert match.start() < script.index("cargo llvm-cov nextest")
+
+
+def test_coverage_merge_fails_when_inputs_exist_but_merge_did_not_finish():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    names = [step.get("displayName") for step in steps]
+    merge = steps[names.index("Merge Cobertura reports")]
+    guard = steps[names.index("Merge Cobertura reports") + 1]
+    assert guard["displayName"] == "Fail when merged coverage is missing"
+    script = merge["bash"]
+    assert script.index("variable=coverageInputs") < script.index("merge-cobertura.py")
+    assert script.index("merge-cobertura.py") < script.index("variable=coverageMerged")
+    assert "eq(variables['coverageInputs'], 'true')" in guard["condition"]
+    assert "ne(variables['coverageMerged'], 'true')" in guard["condition"]
+    assert "exit 1" in guard["bash"]
+
+
 @pytest.mark.skipif(_BASH is None, reason="needs Bash")
 @pytest.mark.parametrize("fetch_exit", [0, 1])
 def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
@@ -2175,6 +2204,31 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
     assert found == expected.keys()
 
 
+def test_linux_x64_frees_dead_builds_before_the_alpine_build():
+    build = next(
+        stage for stage in load_template("validation-stages.yml")["stages"]
+        if stage["stage"] == "Build"
+    )
+    steps = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")["steps"]
+    publish = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Publish ODBC Miri test results (Linux x64)"
+    )
+    free = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Free disk space before the Alpine build"
+    )
+    alpine = next(
+        i for i, step in enumerate(steps) if step.get("template") == "build-template-alpine.yml"
+    )
+    assert publish < free < alpine
+    script = steps[free]["bash"]
+    assert "set -euo pipefail" in script
+    assert "target/llvm-cov-target" in script
+    assert "target/miri" in script
+    assert "target/nextest" not in script
+
+
 def test_shared_miri_filter_does_not_require_the_odbc_package():
     config = (_ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
     profile = config.split("[profile.miri-odbc]\n", 1)[1].split("\n[", 1)[0]
@@ -2373,7 +2427,7 @@ def test_non_windows_format_installs_rustfmt_first():
     install = next(step for step in branch if step.get("displayName") == "Install Rustfmt")
     fmt = next(
         step for step in branch
-        if step.get("displayName") == "Check Format (workspace + mssql-py-core)"
+        if step.get("displayName") == "Check Format (workspace, mssql-py-core, mssql-mock-tds-py)"
     )
     assert branch.index(install) < branch.index(fmt)
     assert install["script"] == "rustup component add rustfmt"

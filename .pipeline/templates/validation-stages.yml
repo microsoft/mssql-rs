@@ -386,7 +386,7 @@ stages:
           python3 -m venv "$AGENT_TEMPDIRECTORY/pipeline-script-tests"
           TEST_PYTHON="$AGENT_TEMPDIRECTORY/pipeline-script-tests/bin/python"
           "$TEST_PYTHON" -m pip install --quiet pytest pyyaml
-          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py -q
+          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py -q
         displayName: Unit test Bash pipeline scripts
       - bash: |
           set -euo pipefail
@@ -455,6 +455,15 @@ stages:
           testRunTitle: ODBC Miri (Linux x64)
           failTaskOnFailedTests: true
           failTaskOnMissingResultsFile: true
+      # The agent's single 98 GB disk holds the workspace and Docker storage, and
+      # the musl build below adds ~20 GB to the ~80% already used. Both builds
+      # dropped here are dead once their reports are published.
+      - bash: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf "$(Build.SourcesDirectory)/target/llvm-cov-target" "$(Build.SourcesDirectory)/target/miri"
+          df -h /
+        displayName: Free disk space before the Alpine build
       - template: build-template-alpine.yml
         parameters:
           osType: Linux
@@ -1466,11 +1475,20 @@ stages:
             echo "##vso[task.logissue type=warning]No coverage inputs found to merge"
             exit 0
           fi
+          echo "##vso[task.setvariable variable=coverageInputs]true"
           python3 .pipeline/scripts/merge-cobertura.py \
             --output "$(Build.SourcesDirectory)/target/cobertura.xml" \
             "${inputs[@]}"
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
+      # An agent that ends the merge step early still reports it as succeeded, which
+      # skips every publish step and leaves the GitHub coverage report waiting for an
+      # artifact that never arrives. Fail here instead.
+      - bash: |
+          echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
+          exit 1
+        condition: and(succeeded(), eq(variables['coverageInputs'], 'true'), ne(variables['coverageMerged'], 'true'))
+        displayName: Fail when merged coverage is missing
       - task: PublishPipelineArtifact@1
         condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
         displayName: Publish merged Cobertura coverage artifact

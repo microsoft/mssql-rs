@@ -1,0 +1,81 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""dev/hooks/pre-commit, run against a scratch repository with a mocked cargo."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).parents[1]
+_BASH = shutil.which("bash")
+_CRATES = (".", "mssql-py-core", "mssql-mock-tds-py")
+
+# Fails in the directory named by FAIL_IN and reformats lib.rs in the one named by
+# REFORMAT_IN, so each case drives one of the hook's outcomes.
+_CARGO = """#!/bin/bash
+here="$(basename "$PWD")"
+[ "$PWD" = "$REPO" ] && here=.
+[ "$here" = "${FAIL_IN:-}" ] && { echo "cargo fmt failed in $here" >&2; exit 1; }
+[ "$here" = "${REFORMAT_IN:-}" ] && printf 'fn main() {}\\n' > src/lib.rs
+exit 0
+"""
+
+
+@pytest.fixture
+def run_hook(tmp_path):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the pre-commit hook tests")
+    repo = tmp_path / "repo"
+    for crate in _CRATES:
+        (repo / crate / "src").mkdir(parents=True, exist_ok=True)
+        (repo / crate / "src" / "lib.rs").write_text("fn main(){}\n", encoding="utf-8")
+    hook = repo / "pre-commit"
+    shutil.copyfile(_ROOT / "dev" / "hooks" / "pre-commit", hook)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cargo = bin_dir / "cargo"
+    cargo.write_text(_CARGO, encoding="utf-8", newline="\n")
+    cargo.chmod(0o755)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
+        subprocess.run([*git, *args], cwd=repo, check=True)
+
+    def run(**env):
+        # cd converts the directory to Bash's own form, which Git Bash needs in PATH.
+        shell = 'export PATH="$(cd "$MOCK_BIN" && pwd):$PATH" REPO="$PWD"; bash ./pre-commit'
+        return subprocess.run(
+            [_BASH, "-c", shell],
+            cwd=repo,
+            env={**os.environ, "MOCK_BIN": str(bin_dir), **env},
+            capture_output=True,
+            text=True,
+        )
+
+    return run
+
+
+def test_a_clean_tree_passes(run_hook):
+    result = run_hook()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "formatting check passed" in result.stdout
+
+
+@pytest.mark.parametrize("crate", _CRATES)
+def test_a_failing_cargo_fmt_fails_the_hook(run_hook, crate):
+    result = run_hook(FAIL_IN=crate)
+    assert result.returncode != 0, result.stdout
+    assert f"cargo fmt failed in {crate}" in result.stderr
+    assert "formatting check passed" not in result.stdout
+
+
+@pytest.mark.parametrize("crate", _CRATES)
+def test_reformatted_files_fail_the_hook(run_hook, crate):
+    result = run_hook(REFORMAT_IN=crate)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert (Path(crate) / "src" / "lib.rs").as_posix() in result.stdout.splitlines()
