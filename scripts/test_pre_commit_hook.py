@@ -42,7 +42,10 @@ def run_hook(tmp_path):
     cargo = bin_dir / "cargo"
     cargo.write_text(_CARGO, encoding="utf-8", newline="\n")
     cargo.chmod(0o755)
-    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    git = [
+        "git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+        "-c", "commit.gpgsign=false",
+    ]
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
         subprocess.run([*git, *args], cwd=repo, check=True)
 

@@ -352,10 +352,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   failing assertion inside the child process reports only an exit code. Ask whether a failure
   shows the child's own message; assert on the return code with stderr as the failure message,
   and make the child fail once to confirm the message appears.
+- **Scratch Git repositories still inherit user configuration.** Can signing or a configured
+  hook stop setup before the test runs? Pin the relevant settings on fixture commands without
+  changing the user's configuration, and rerun with a conflicting setting injected.
 - **Changing a shared script's scope makes every description of that scope stale.** When a
-  diff changes what a check script, hook or alias covers, grep the repository for prose naming
-  its scope, including READMEs, instructions, skills and prompts, and update each in the same
-  change.
+  diff changes what a check script, hook or alias covers, search by both command name and each
+  added or removed target. Update stale recipes in READMEs, instructions, skills and prompts,
+  including recipes that never name the shared command.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
