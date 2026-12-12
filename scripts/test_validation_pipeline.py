@@ -76,7 +76,7 @@ def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
         output = next(step[condition][0] for step in publish_steps if condition in step)
         assert output["name"] == name
         assert "task.setvariable variable=artifactName;isOutput=true" in output[shell]
-        assert artifact.split("_$(System.StageAttempt)")[0] in output[shell]
+        assert artifact in output[shell]
 
 
 def test_private_link_consumes_the_exact_wheel_artifact_job_output():
