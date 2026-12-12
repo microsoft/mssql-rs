@@ -164,6 +164,7 @@ function ConvertTo-AffinityMask {
 }
 
 function Get-RegistryValueState {
+    # Preserve absence separately from an empty value so restoration is exact.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -178,6 +179,7 @@ function Get-RegistryValueState {
 }
 
 function Save-DriverRegistration {
+    # Snapshot every registry value the temporary benchmark registration can touch.
     param([Parameter(Mandatory)][string]$Name)
 
     $keyPath = "$script:OdbcInstRoot\$Name"
@@ -193,6 +195,8 @@ function Save-DriverRegistration {
 }
 
 function Set-DriverRegistration {
+    # Register candidate and baseline builds under private names without replacing
+    # the machine's Microsoft ODBC registration.
     param(
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string]$DriverPath
