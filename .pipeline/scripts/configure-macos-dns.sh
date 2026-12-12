@@ -130,8 +130,8 @@ probe_resolver() {
   else
     out="$(dig $proto_arg +time=3 +tries=1 +noall +comments +answer +stats "$host" A 2>&1 || true)"
   fi
-  status="$(printf '%s\n' "$out" | awk -F'status: |,' '/status:/{print $2; exit}')"
-  qtime="$(printf '%s\n' "$out" | awk -F': ' '/Query time:/{print $2; exit}')"
+  status="$(printf '%s\n' "$out" | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -n1)"
+  qtime="$(printf '%s\n' "$out" | sed -n 's/.*Query time: //p' | head -n1)"
   answers="$(printf '%s\n' "$out" | awk '$4 == "A" {print $5}' | paste -sd',' -)"
   if [ -z "$status" ]; then
     status="$(printf '%s\n' "$out" | grep -m1 '^;;' || echo 'no-response')"
