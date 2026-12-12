@@ -359,7 +359,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Scope changes can leave stale descriptions.** Which messages still describe the previous
   target set? Search by command name, old scope phrases and member names, and each added or
   removed target. Check installer output, READMEs, instructions, skills and prompts against
-  the actual scope. When installer output lists targets, test the advertised set.
+  the actual scope. When installer output lists targets, derive the expected list from the
+  target set the behavior tests exercise rather than a literal.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,

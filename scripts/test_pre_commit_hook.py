@@ -88,8 +88,9 @@ def test_installer_reports_all_format_targets(tmp_path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     scope = next(line for line in result.stdout.splitlines() if "'cargo fmt'" in line)
+    targets = ["the workspace" if crate == "." else crate for crate in _CRATES]
     assert scope.strip() == (
-        "- Run 'cargo fmt' on the workspace, mssql-py-core, and mssql-mock-tds-py before each commit"
+        f"- Run 'cargo fmt' on {', '.join(targets[:-1])}, and {targets[-1]} before each commit"
     )
 
 
