@@ -329,6 +329,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   artifact, registry view, transport or provider. Require a separate platform-independent
   selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
   alternative to verify the test fails.
+- **A refactor can remove an invariant comment while leaving the invariant in force.** When a
+  diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
+  the invariant still needs explanation at its new location; retain or move non-obvious rationale,
+  but omit comments that only restate a clear function or variable name.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
