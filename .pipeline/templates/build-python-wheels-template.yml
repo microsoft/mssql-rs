@@ -212,5 +212,20 @@ steps:
     displayName: 'Publish Python wheels'
     inputs:
       targetPath: '$(ob_outputDirectory)/wheels'
-      artifact: 'wheels_${{ parameters.osType }}_${{ parameters.architecture }}'
+      artifact: 'wheels_${{ parameters.osType }}_${{ parameters.architecture }}_$(System.StageAttempt)_$(System.JobAttempt)'
       publishLocation: 'pipeline'
+
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $artifactName = "wheels_${{ parameters.osType }}_${{ parameters.architecture }}_$(System.StageAttempt)_$(System.JobAttempt)"
+        Write-Host "##vso[task.setvariable variable=artifactName;isOutput=true]$artifactName"
+      name: wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}
+      displayName: 'Record Python wheel artifact name (${{ parameters.osType }} ${{ parameters.architecture }})'
+
+  - ${{ if ne(parameters.osType, 'Windows') }}:
+    - bash: |
+        set -euo pipefail
+        artifact_name="wheels_${{ parameters.osType }}_${{ parameters.architecture }}_$(System.StageAttempt)_$(System.JobAttempt)"
+        echo "##vso[task.setvariable variable=artifactName;isOutput=true]${artifact_name}"
+      name: wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}
+      displayName: 'Record Python wheel artifact name (${{ parameters.osType }} ${{ parameters.architecture }})'

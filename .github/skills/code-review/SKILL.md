@@ -470,6 +470,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   escapes `set -e` and runs the later checks in the wrong directory. Ask whether each
   verification reads what its consumer reads, or only reads back its own step's write
   through the channel that made it, which cannot fail.
+- **A partial assertion on emitted text is not an identity check.** For generated shell,
+  CLI or YAML output, compare the complete independently expected value in every
+  emitter branch, including retry, architecture, revision and quoting discriminators.
+  A prefix or command-marker assertion survives removal of the consumer-significant
+  suffix. Ask for the surgical mutation that must fail, and execute a validator with
+  accepted and rejected values rather than checking only that its source text exists.
 - **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
   cost through counters of different scope, and defaults to one of them, cannot see a cost
   outside that counter: a worker-scoped counter misses I/O work outside that worker pool,

@@ -43,6 +43,155 @@ def native_test_steps(template):
     ]
 
 
+def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
+    template = load_template("build-python-wheels-template.yml")
+    publish_steps = next(
+        step["${{ if eq(parameters.publishArtifacts, true) }}"]
+        for step in template["steps"]
+        if "${{ if eq(parameters.publishArtifacts, true) }}" in step
+    )
+    publish = next(
+        step for step in publish_steps
+        if step.get("task") == "PublishPipelineArtifact@1"
+    )
+    artifact = (
+        "wheels_${{ parameters.osType }}_${{ parameters.architecture }}"
+        "_$(System.StageAttempt)_$(System.JobAttempt)"
+    )
+    assert publish["inputs"]["artifact"] == artifact
+
+    expected_steps = (
+        (
+            "${{ if eq(parameters.osType, 'Windows') }}",
+            "pwsh",
+            "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                f'$artifactName = "{artifact}"',
+                'Write-Host "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]$artifactName"',
+            ],
+        ),
+        (
+            "${{ if ne(parameters.osType, 'Windows') }}",
+            "bash",
+            "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                "set -euo pipefail",
+                f'artifact_name="{artifact}"',
+                'echo "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]${artifact_name}"',
+            ],
+        ),
+    )
+    for condition, shell, name, expected_lines in expected_steps:
+        output = next(step[condition][0] for step in publish_steps if condition in step)
+        assert output["name"] == name
+        assert output[shell].splitlines() == expected_lines
+
+
+def test_private_link_consumes_the_exact_wheel_artifact_job_output():
+    template = load_template("private-link-smoke-template.yml")
+    parameters = {item["name"]: item for item in template["parameters"]}
+    assert "wheelArtifact" not in parameters
+    assert parameters["wheelProducerJob"]["default"] == "Build_Linux"
+    assert parameters["wheelArtifactStep"]["default"] == "wheelArtifact_Linux_x64"
+
+    job = template["jobs"][0]
+    expected_output = (
+        "$[ stageDependencies.Build.${{ parameters.wheelProducerJob }}."
+        "outputs['${{ parameters.wheelArtifactStep }}.artifactName'] ]"
+    )
+    assert job["variables"]["wheelArtifactName"] == expected_output
+
+    names = [step.get("displayName") for step in job["steps"]]
+    guard = job["steps"][names.index("Validate wheel artifact name")]
+    download = job["steps"][names.index("Download wheel artifact")]
+    assert names.index("Validate wheel artifact name") < names.index("Download wheel artifact")
+    assert guard["env"]["WHEEL_ARTIFACT_NAME"] == "$(wheelArtifactName)"
+    assert "wheels_Linux_x64_[0-9]+_[0-9]+" in guard["bash"]
+    assert download["inputs"]["artifact"] == "$(wheelArtifactName)"
+    assert download["inputs"]["path"] == "$(Pipeline.Workspace)/artifacts/wheels"
+
+    build = next(step for step in job["steps"] if step.get("task") == "AzureCLI@2")
+    assert "$(Pipeline.Workspace)/artifacts/wheels/${{ parameters.wheelPattern }}" in (
+        build["inputs"]["inlineScript"]
+    )
+
+    stages = load_template("validation-stages.yml")["stages"]
+    build_stage = next(stage for stage in stages if stage.get("stage") == "Build")
+    build_linux = next(job for job in build_stage["jobs"] if job.get("job") == "Build_Linux")
+
+    def template_steps(node):
+        if isinstance(node, list):
+            for item in node:
+                yield from template_steps(item)
+        elif isinstance(node, dict):
+            if node.get("template") == "build-python-wheels-template.yml":
+                yield node
+            for value in node.values():
+                yield from template_steps(value)
+
+    wheel_templates = list(template_steps(build_linux["steps"]))
+    assert any(
+        step.get("parameters", {}).get("osType") == "Linux"
+        and step.get("parameters", {}).get("architecture") == "x64"
+        for step in wheel_templates
+    )
+
+    def find_stage(node, name):
+        if isinstance(node, list):
+            for item in node:
+                if found := find_stage(item, name):
+                    return found
+        elif isinstance(node, dict):
+            if node.get("stage") == name:
+                return node
+            for value in node.values():
+                if found := find_stage(value, name):
+                    return found
+        return None
+
+    private_link = find_stage(stages, "PrivateLink_Smoke")
+    assert private_link is not None
+    assert "Build" in private_link["dependsOn"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize(
+    ("artifact_name", "expected_exit"),
+    [
+        ("wheels_Linux_x64_1_1", 0),
+        ("wheels_Linux_x64_23_4", 0),
+        ("", 1),
+        ("wheels_Linux_x64", 1),
+        ("wheels_Linux_x64_1", 1),
+        ("wheels_Windows_x64_1_1", 1),
+        ("wheels_Linux_x64_one_1", 1),
+        ("wheels_Linux_x64_1_1_extra", 1),
+    ],
+)
+def test_private_link_wheel_artifact_guard(artifact_name, expected_exit):
+    template = load_template("private-link-smoke-template.yml")
+    guard = next(
+        step
+        for step in template["jobs"][0]["steps"]
+        if step.get("displayName") == "Validate wheel artifact name"
+    )
+    env = os.environ.copy()
+    env["WHEEL_ARTIFACT_NAME"] = artifact_name
+    result = subprocess.run(
+        [_BASH, "-c", guard["bash"]],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_exit:
+        assert "Invalid or missing wheel artifact name" in result.stdout
+
+
 def test_shared_validation_has_no_branch_specific_jobs():
     pipeline = yaml.safe_load(
         (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
