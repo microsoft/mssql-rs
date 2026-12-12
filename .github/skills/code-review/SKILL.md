@@ -329,6 +329,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   every token insertion, including a wrapped length field in below/at/above boundary tests.
   When tests observe normalized configuration,
   check equivalent accepted spellings against canonical expectations, not raw environment text.
+- **A host-dependent smoke result may not distinguish mutually exclusive configurations.**
+  Ask whether a wrong selector can still produce an accepted output from another installed
+  artifact, registry view, transport or provider. Require a separate platform-independent
+  selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
+  alternative to verify the test fails.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
