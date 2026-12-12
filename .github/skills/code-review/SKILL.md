@@ -425,6 +425,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   applies to peer input: an error arm that only answers, or a fallback such as
   `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
   message unless it records it. The message grammar is part of the rules.
+- **Live fixtures can match server defaults.** When a test needs two distinct settings, can the
+  configured fixture equal the server's default? Require matching and different default cases
+  and assert the observed settings differ.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

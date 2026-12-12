@@ -135,6 +135,30 @@ mod mars_live_tests {
         }
     }
 
+    fn alternate_collation(master: &str) -> &'static str {
+        if master.eq_ignore_ascii_case("Japanese_CI_AS") {
+            "SQL_Latin1_General_CP1_CI_AS"
+        } else {
+            "Japanese_CI_AS"
+        }
+    }
+
+    #[test]
+    fn alternate_collation_differs_from_master() {
+        assert_eq!(
+            alternate_collation("Japanese_CI_AS"),
+            "SQL_Latin1_General_CP1_CI_AS"
+        );
+        assert_eq!(
+            alternate_collation("japanese_ci_as"),
+            "SQL_Latin1_General_CP1_CI_AS"
+        );
+        assert_eq!(
+            alternate_collation("SQL_Latin1_General_CP1_CI_AS"),
+            "Japanese_CI_AS"
+        );
+    }
+
     #[tokio::test]
     async fn live_mars_concurrent_interleaved_selects_and_large_window()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -818,9 +842,18 @@ mod mars_live_tests {
 
         let mut admin =
             connect_mars_with(EncryptionSetting::On, |ctx| ctx.mars_enabled = false).await?;
+        let master_name = expect_str(
+            &first_row(
+                &mut admin,
+                "SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX('master', 'Collation'))",
+            )
+            .await?,
+            0,
+        );
+        let target_collation = alternate_collation(&master_name);
         admin
             .execute(
-                format!("CREATE DATABASE [{database}] COLLATE Japanese_CI_AS"),
+                format!("CREATE DATABASE [{database}] COLLATE {target_collation}"),
                 (),
             )
             .await?;
@@ -828,13 +861,14 @@ mod mars_live_tests {
 
         // Caught, so a failed assertion still drops the database.
         let outcome = AssertUnwindSafe(async {
-            let japanese = collation_of(&mut admin, database).await?;
+            let alternate = collation_of(&mut admin, database).await?;
             let master = collation_of(&mut admin, "master").await?;
-            assert_ne!(japanese, master);
+            assert_ne!(alternate, master);
 
-            for (start, switched_to, collation) in
-                [("master", database, master), (database, "master", japanese)]
-            {
+            for (start, switched_to, collation) in [
+                ("master", database, master),
+                (database, "master", alternate),
+            ] {
                 let mut client =
                     connect_mars_with(EncryptionSetting::On, |ctx| ctx.database = start.into())
                         .await?;
