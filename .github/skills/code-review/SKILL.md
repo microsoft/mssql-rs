@@ -354,7 +354,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and make the child fail once to confirm the message appears.
 - **Scratch Git repositories still inherit user configuration.** Can signing or a configured
   hook stop setup before the test runs? Pin the relevant settings on fixture commands without
-  changing the user's configuration, and rerun with a conflicting setting injected.
+  changing the user's configuration. If the test runs its hook explicitly, use an empty scratch
+  hooks directory for setup and verify that setup still works with a failing hook configured.
 - **Changing a shared script's scope makes every description of that scope stale.** When a
   diff changes what a check script, hook or alias covers, search by both command name and each
   added or removed target. Update stale recipes in READMEs, instructions, skills and prompts,

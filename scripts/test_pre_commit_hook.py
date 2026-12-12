@@ -25,8 +25,7 @@ exit 0
 """
 
 
-@pytest.fixture
-def run_hook(tmp_path):
+def _make_hook_runner(tmp_path):
     if _BASH is None:
         if os.name == "nt":
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
@@ -42,9 +41,11 @@ def run_hook(tmp_path):
     cargo = bin_dir / "cargo"
     cargo.write_text(_CARGO, encoding="utf-8", newline="\n")
     cargo.chmod(0o755)
+    empty_hooks = tmp_path / "empty-hooks"
+    empty_hooks.mkdir()
     git = [
         "git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-        "-c", "commit.gpgsign=false",
+        "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={empty_hooks}",
     ]
     for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "init"]):
         subprocess.run([*git, *args], cwd=repo, check=True)
@@ -63,8 +64,35 @@ def run_hook(tmp_path):
     return run
 
 
+@pytest.fixture
+def run_hook(tmp_path):
+    return _make_hook_runner(tmp_path)
+
+
 def test_a_clean_tree_passes(run_hook):
     result = run_hook()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "formatting check passed" in result.stdout
+
+
+@pytest.mark.parametrize("use_template", [False, True], ids=["configured", "template"])
+def test_setup_ignores_inherited_pre_commit_hook(tmp_path, monkeypatch, use_template):
+    hooks_dir = tmp_path / "template" / "hooks" if use_template else tmp_path / "user-hooks"
+    hooks_dir.mkdir(parents=True)
+    hook = hooks_dir / "pre-commit"
+    hook.write_text(
+        "#!/bin/sh\necho 'inherited pre-commit ran' >&2\nexit 73\n",
+        encoding="ascii",
+        newline="\n",
+    )
+    hook.chmod(0o755)
+    if use_template:
+        monkeypatch.setenv("GIT_TEMPLATE_DIR", str(hooks_dir.parent))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", ".git/hooks" if use_template else str(hooks_dir))
+
+    result = _make_hook_runner(tmp_path)()
     assert result.returncode == 0, result.stdout + result.stderr
     assert "formatting check passed" in result.stdout
 
