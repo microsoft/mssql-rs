@@ -12,16 +12,6 @@ parameters:
   type: string
   default: 'RUST-X64-WUS3'
 
-- name: wheelProducerJob
-  displayName: Job that publishes the wheel artifact
-  type: string
-  default: Build_Linux
-
-- name: wheelArtifactStep
-  displayName: Step that records the wheel artifact name
-  type: string
-  default: wheelArtifact_Linux_x64
-
 - name: wheelPattern
   displayName: Glob to find the .whl inside the artifact
   type: string
@@ -87,7 +77,8 @@ jobs:
     demands:
       - ${{ parameters.poolImageOverride }}
   variables:
-    wheelArtifactName: $[ stageDependencies.Build.${{ parameters.wheelProducerJob }}.outputs['${{ parameters.wheelArtifactStep }}.artifactName'] ]
+    # The Linux x64 producer and the guard's wheels_Linux_x64 prefix must change together.
+    wheelArtifactName: $[ stageDependencies.Build.Build_Linux.outputs['wheelArtifact_Linux_x64.artifactName'] ]
   timeoutInMinutes: 30
   steps:
   # --- Login ---

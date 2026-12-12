@@ -476,6 +476,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   A prefix or command-marker assertion survives removal of the consumer-significant
   suffix. Ask for the surgical mutation that must fail, and execute a validator with
   accepted and rejected values rather than checking only that its source text exists.
+- **A configurable selector needs a guard that follows it.** When a template or function
+  makes an input selectable, such as a producer, output step or artifact family, while a
+  validator, pattern or path downstream still hard-codes the default, every override fails.
+  Tests that assert only parameter defaults stay green. Ask what happens when each selector
+  changes. Require either an inlined value or a test that derives the guard from the wired
+  selector and fails when either side changes.
 - **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
   cost through counters of different scope, and defaults to one of them, cannot see a cost
   outside that counter: a worker-scoped counter misses I/O work outside that worker pool,

@@ -224,24 +224,26 @@ def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
 
 def test_private_link_consumes_the_exact_wheel_artifact_job_output():
     template = load_template("private-link-smoke-template.yml")
-    parameters = {item["name"]: item for item in template["parameters"]}
-    assert "wheelArtifact" not in parameters
-    assert parameters["wheelProducerJob"]["default"] == "Build_Linux"
-    assert parameters["wheelArtifactStep"]["default"] == "wheelArtifact_Linux_x64"
+    parameters = {item["name"] for item in template["parameters"]}
+    # Producer-selecting knobs would be unused unless the guard below follows them.
+    assert not parameters & {"wheelArtifact", "wheelProducerJob", "wheelArtifactStep"}
+    assert "${{ parameters." not in json.dumps(template["jobs"][0]["variables"])
 
     job = template["jobs"][0]
-    expected_output = (
-        "$[ stageDependencies.Build.${{ parameters.wheelProducerJob }}."
-        "outputs['${{ parameters.wheelArtifactStep }}.artifactName'] ]"
+    match = re.fullmatch(
+        r"\$\[ stageDependencies\.Build\.(\w+)\.outputs\['wheelArtifact_(\w+?)_(\w+)\.artifactName'\] \]",
+        job["variables"]["wheelArtifactName"],
     )
-    assert job["variables"]["wheelArtifactName"] == expected_output
+    assert match, job["variables"]["wheelArtifactName"]
+    producer_job, os_type, architecture = match.groups()
+    assert (producer_job, os_type, architecture) == ("Build_Linux", "Linux", "x64")
 
     names = [step.get("displayName") for step in job["steps"]]
     guard = job["steps"][names.index("Validate wheel artifact name")]
     download = job["steps"][names.index("Download wheel artifact")]
     assert names.index("Validate wheel artifact name") < names.index("Download wheel artifact")
     assert guard["env"]["WHEEL_ARTIFACT_NAME"] == "$(wheelArtifactName)"
-    assert "wheels_Linux_x64_[0-9]+_[0-9]+" in guard["bash"]
+    assert f'=~ ^wheels_{os_type}_{architecture}_[0-9]+_[0-9]+$ ]]' in guard["bash"]
     assert download["inputs"]["artifact"] == "$(wheelArtifactName)"
     assert download["inputs"]["path"] == "$(Pipeline.Workspace)/artifacts/wheels"
 
@@ -252,7 +254,7 @@ def test_private_link_consumes_the_exact_wheel_artifact_job_output():
 
     stages = load_template("validation-stages.yml")["stages"]
     build_stage = next(stage for stage in stages if stage.get("stage") == "Build")
-    build_linux = next(job for job in build_stage["jobs"] if job.get("job") == "Build_Linux")
+    build_linux = next(job for job in build_stage["jobs"] if job.get("job") == producer_job)
 
     def template_steps(node):
         if isinstance(node, list):
@@ -266,8 +268,8 @@ def test_private_link_consumes_the_exact_wheel_artifact_job_output():
 
     wheel_templates = list(template_steps(build_linux["steps"]))
     assert any(
-        step.get("parameters", {}).get("osType") == "Linux"
-        and step.get("parameters", {}).get("architecture") == "x64"
+        step.get("parameters", {}).get("osType") == os_type
+        and step.get("parameters", {}).get("architecture") == architecture
         for step in wheel_templates
     )
 

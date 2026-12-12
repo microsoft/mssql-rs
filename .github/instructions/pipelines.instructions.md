@@ -1,5 +1,5 @@
 ---
-description: "Use when adding or changing Azure Pipelines jobs, pools or steps under .pipeline/. Covers agent pool selection and when to reuse existing jobs."
+description: "Use when adding or changing Azure Pipelines jobs, pools or steps under .pipeline/. Covers agent pool selection, when to reuse existing jobs, and keeping template parameters coupled to their guards."
 applyTo: ".pipeline/**"
 ---
 
@@ -34,3 +34,7 @@ Each new job pays for its own agent, checkout, toolchain setup and Rust build, w
 If a check must also run on non-PR builds, give its step a non-PR condition. Do not add a separate job for this. Give each extra nextest run its own profile so its JUnit file does not overwrite another run's results.
 
 Add a new job only for a different OS or architecture, isolation the existing jobs cannot provide, or work that would push a job past its timeout. Explain why in a YAML comment.
+
+## Template parameters and their guards
+
+A template parameter that selects an input (producer job, output step, artifact or path) must drive every guard, pattern and download that depends on that input. Otherwise, inline the value. A guard that hard-codes one value turns every non-default override into a failure. Pin the coupling with a test that derives the expected guard from the selector actually wired. Then mutate either side: the test must fail.
