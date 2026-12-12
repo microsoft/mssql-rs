@@ -26,12 +26,13 @@ def powershell_functions(path, *names):
 
 
 def run_powershell(command):
-    return subprocess.run(
+    result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
-        check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
@@ -85,10 +86,10 @@ Write-Output "RESULT:$script:installed"
     command = command.replace("$BLOCK", block)
     result = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
-        check=True,
         capture_output=True,
         text=True,
     )
+    assert result.returncode == 0, result.stderr
     assert f"RESULT:{expected}" in result.stdout
 
 

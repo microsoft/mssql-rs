@@ -4,6 +4,7 @@
 """Cargo credential forwarding contracts; no Docker daemon or feed access needed."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -168,6 +169,32 @@ def test_unresolved_feed_does_not_disable_other_feed(run_wrapper, missing):
 def test_docker_failure_is_preserved(run_wrapper):
     result, _, _ = run_wrapper({"BUILD_REASON": "PullRequest", "DOCKER_RUN_EXIT": "37"})
     assert result.returncode == 37
+
+
+def test_every_pipeline_registry_mount_disables_cache_cleanup():
+    launch = re.compile(r"docker-cargo-run\.sh|\bdocker\s+run\b")
+    checked = []
+    for path in sorted((_ROOT / ".pipeline").rglob("*")):
+        if path.suffix not in (".yml", ".yaml", ".sh", ".ps1"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in launch.finditer(text):
+            lines = text[match.start():].splitlines()
+            command_lines = []
+            for command_line in lines:
+                command_lines.append(command_line)
+                if not command_line.rstrip().endswith("\\"):
+                    break
+            command = "\n".join(command_lines)
+            if ".cargo/registry:" not in command:
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            checked.append(f"{path.relative_to(_ROOT)}:{line}")
+            assert (
+                match.group() == "docker-cargo-run.sh"
+                or "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never" in command
+            ), f"{checked[-1]} mounts the host Cargo registry without disabling cache cleanup"
+    assert any("test-longhaul-template.yml" in location for location in checked)
 
 
 def load_template(name):

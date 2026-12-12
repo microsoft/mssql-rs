@@ -85,6 +85,7 @@ steps:
       -v $HOME/.cargo/registry:/root/.cargo/registry \
       -v $HOME/.cargo/git:/root/.cargo/git \
       -v $PWD/ca.crt:/usr/local/share/ca-certificates/mssql-ca.crt:ro \
+      -e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never \
       -e SQL_PASSWORD="$(SQL_PASSWORD)" \
       -e DB_HOST="sql1" \
       -e DB_USERNAME="sa" \
