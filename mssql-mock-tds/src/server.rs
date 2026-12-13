@@ -5,8 +5,8 @@
 
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
-    FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketStatus, PacketType,
-    ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
+    FEATURE_EXT_SESSION_RECOVERY, MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketStatus,
+    PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
     build_attention_ack_packet, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
     build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
@@ -37,12 +37,13 @@ const FEDAUTH_CHALLENGE_SPN: &str = "https://database.windows.net/";
 
 fn prepend_reset_ack(packet: &mut BytesMut) -> Result<(), ProtocolError> {
     const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
-    let length = u16::from_be_bytes([packet[2], packet[3]])
-        .checked_add(RESET_ACK.len() as u16)
-        .ok_or_else(|| ProtocolError::Protocol("Reset response exceeds one packet".to_string()))?;
+    let length = usize::from(u16::from_be_bytes([packet[2], packet[3]])) + RESET_ACK.len();
+    if length > MAX_PACKET_SIZE {
+        return Err(ProtocolError::InvalidPacketSize(length));
+    }
     let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
     acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
-    acknowledged[2..4].copy_from_slice(&length.to_be_bytes());
+    acknowledged[2..4].copy_from_slice(&(length as u16).to_be_bytes());
     acknowledged.extend_from_slice(&RESET_ACK);
     acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
     *packet = acknowledged;
@@ -1911,6 +1912,48 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_ack_accepts_responses_through_the_advertised_packet_limit() {
+        for size in [4089, 4090] {
+            let body = vec![0xAD; size - PACKET_HEADER_SIZE];
+            let original = packet(PacketType::TabularResult, 0x01, &body);
+            let mut response = BytesMut::from(original.as_slice());
+
+            prepend_reset_ack(&mut response).unwrap();
+
+            assert_eq!(response.len(), size + 6);
+            assert_eq!(
+                usize::from(u16::from_be_bytes([response[2], response[3]])),
+                response.len()
+            );
+            assert_eq!(&response[..2], &original[..2]);
+            assert_eq!(
+                &response[4..PACKET_HEADER_SIZE],
+                &original[4..PACKET_HEADER_SIZE]
+            );
+            assert_eq!(
+                &response[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
+                &[0xE3, 3, 0, 0x12, 0, 0]
+            );
+            assert_eq!(&response[PACKET_HEADER_SIZE + 6..], body.as_slice());
+        }
+    }
+
+    #[test]
+    fn reset_ack_rejects_oversized_responses_without_mutating_them() {
+        for size in [4091, 4096, usize::from(u16::MAX)] {
+            let body = vec![0xAD; size - PACKET_HEADER_SIZE];
+            let original = packet(PacketType::TabularResult, 0x01, &body);
+            let mut response = BytesMut::from(original.as_slice());
+
+            assert!(matches!(
+                prepend_reset_ack(&mut response),
+                Err(ProtocolError::InvalidPacketSize(length)) if length == size + 6
+            ));
+            assert_eq!(&response[..], original.as_slice());
+        }
+    }
 
     #[tokio::test]
     async fn test_server_creation() {

@@ -259,7 +259,7 @@ so tests can still model a server that omits the acknowledgement.
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
 | Session reset | An opted-in RESETCONNECTION acknowledgement models the protocol response only; no session state is actually reset. |
 | Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. An enabled reset acknowledgement adds six bytes; expansion beyond this limit is rejected before sending. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 

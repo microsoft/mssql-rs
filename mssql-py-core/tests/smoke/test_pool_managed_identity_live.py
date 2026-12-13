@@ -10,6 +10,7 @@ AZURE_TENANT_ID, and must run on Azure compute with that identity attached.
 import asyncio
 import os
 import warnings
+from uuid import UUID
 
 import mssql_py_core
 import pytest
@@ -113,5 +114,5 @@ def test_live_user_assigned_identity_reuses_one_session(monkeypatch):
             assert len(requested) == 2
 
     asyncio.run(run())
-    assert set(selected) == {os.environ["MI_CLIENT_ID"]}
+    assert set(selected) == {str(UUID(os.environ["MI_CLIENT_ID"]))}
     assert len(closed) == len(selected)
