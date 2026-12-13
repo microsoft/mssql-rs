@@ -32,9 +32,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   every site that writes a packet — responses, acknowledgments, server-initiated close, timers,
   and background tasks included — stays conformant in every connection state and under every hold,
   stall, and delay option (for example, respecting the negotiated packet size in MS-TDS 2.2.3.1.3).
-- After prepending or appending response tokens, does the final header-inclusive length still
-  fit the advertised limit, not merely its integer field? Test immediately below, at and above
-  that transformed boundary; rejection must leave the unsent packet unchanged.
+- After prepending or appending response tokens, does the actual buffer's header-inclusive length
+  fit the advertised limit, not merely its decoded integer field? Test immediately below, at and
+  above that transformed boundary, including an oversized buffer with a wrapped length field;
+  rejection must leave the unsent packet unchanged.
 
 ## Combinations, not single knobs
 

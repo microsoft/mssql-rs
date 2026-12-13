@@ -325,8 +325,9 @@ The counterpart to the list above: not findings that were raised and were wrong,
 places a careful pass never examined. Each entry names the spot, not the PR.
 
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
-  Check final header-inclusive output against the advertised packet limit after every token
-  insertion, with below/at/above boundary tests. When tests observe normalized configuration,
+  Check the actual buffer's header-inclusive length against the advertised packet limit after
+  every token insertion, including a wrapped length field in below/at/above boundary tests.
+  When tests observe normalized configuration,
   check equivalent accepted spellings against canonical expectations, not raw environment text.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is

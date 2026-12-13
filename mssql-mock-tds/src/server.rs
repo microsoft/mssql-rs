@@ -37,7 +37,7 @@ const FEDAUTH_CHALLENGE_SPN: &str = "https://database.windows.net/";
 
 fn prepend_reset_ack(packet: &mut BytesMut) -> Result<(), ProtocolError> {
     const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
-    let length = usize::from(u16::from_be_bytes([packet[2], packet[3]])) + RESET_ACK.len();
+    let length = packet.len() + RESET_ACK.len();
     if length > MAX_PACKET_SIZE {
         return Err(ProtocolError::InvalidPacketSize(length));
     }
@@ -1942,9 +1942,16 @@ mod tests {
 
     #[test]
     fn reset_ack_rejects_oversized_responses_without_mutating_them() {
-        for size in [4091, 4096, usize::from(u16::MAX)] {
-            let body = vec![0xAD; size - PACKET_HEADER_SIZE];
-            let original = packet(PacketType::TabularResult, 0x01, &body);
+        for (size, header_length) in [
+            (4091, 4091u16),
+            (4096, 4096),
+            (65_535, 65_535),
+            (65_636, 100),
+        ] {
+            // The checked fixture helper cannot build a response whose length field wrapped.
+            let mut original = packet(PacketType::TabularResult, 0x01, &[]);
+            original.resize(size, 0xAD);
+            original[2..4].copy_from_slice(&header_length.to_be_bytes());
             let mut response = BytesMut::from(original.as_slice());
 
             assert!(matches!(
