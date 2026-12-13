@@ -55,7 +55,10 @@ jobs:
           instanceId: shared_musl
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
-          expectedSentinels: ${{ join(',', parameters.targets.*.name) }}
+          expectedConsumers:
+            - ${{ each target in parameters.targets }}:
+              - job: Test_Matrix_alpine_arm64.${{ target.name }}
+                sentinel: ${{ target.name }}
 
     - job: Test_Matrix_alpine_arm64
       displayName: Linux arm64 (musl)
@@ -176,7 +179,9 @@ jobs:
           instanceId: ${{ target.name }}_musl
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
-          expectedSentinels: ${{ target.name }}_musl
+          expectedConsumers:
+            - job: Test_${{ target.name }}_alpine_arm64.__default
+              sentinel: ${{ target.name }}_musl
 
       - job: Test_${{ target.name }}_alpine_arm64
         displayName: 'Linux arm64 (musl) ${{ target.name }}'

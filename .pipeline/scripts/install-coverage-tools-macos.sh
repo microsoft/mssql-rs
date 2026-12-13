@@ -1,5 +1,6 @@
 #!/bin/bash
 # Installs the pinned cargo-llvm-cov and cargo-nextest on the hosted macOS agent.
+# Pass --nextest-only for jobs that don't collect coverage.
 #
 # `cargo install` builds both tools from source, which took up to ~10 minutes
 # there and was a recurring cause of Test MacOS timeouts. Both projects publish
@@ -7,6 +8,11 @@
 # build if a download fails, so a GitHub outage degrades to the previous
 # behaviour rather than breaking the job.
 set -euo pipefail
+
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--nextest-only" ) ]]; then
+  echo "Usage: $0 [--nextest-only]" >&2
+  exit 2
+fi
 
 # Keep in sync with the non-macOS `cargo install` step in
 # .pipeline/templates/build-template.yml, which pins the same two versions for
@@ -75,8 +81,10 @@ install_tool() {
   cargo install "$binary" --version "$version" --locked
 }
 
-install_tool llvm-cov cargo-llvm-cov "$LLVM_COV_VERSION" "$LLVM_COV_SHA256" \
-  "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-universal-apple-darwin.tar.gz"
+if [[ $# -eq 0 ]]; then
+  install_tool llvm-cov cargo-llvm-cov "$LLVM_COV_VERSION" "$LLVM_COV_SHA256" \
+    "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-universal-apple-darwin.tar.gz"
+fi
 
 install_tool nextest cargo-nextest "$NEXTEST_VERSION" "$NEXTEST_SHA256" \
   "https://get.nexte.st/${NEXTEST_VERSION}/mac"

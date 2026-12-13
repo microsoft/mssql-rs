@@ -70,3 +70,6 @@ ghcookies.txt
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Local-only converted Open Specifications Markdown copies
+docs/protocols/.local/

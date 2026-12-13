@@ -29,8 +29,7 @@
 # Optional env:
 #   POLL_INTERVAL_SECONDS            default 10
 #   MAX_WAIT_SECONDS                 default 3600
-#   SYSTEM_STAGEATTEMPT              used to detect a partial "Rerun failed jobs"
-#   RERUN_HINT_AFTER_SECONDS         default 600
+#   SYSTEM_STAGEATTEMPT              used to validate this attempt's artifact names
 #   MIN_HOST_LIFE_REMAINING_SECONDS  default 300
 #   CREDENTIAL_WAIT_SECONDS          default 600; wait for the host's answer
 #                                    after the endpoint appears
@@ -51,7 +50,6 @@ $artifactName = $env:ARTIFACT_NAME
 $pollInterval = if ($env:POLL_INTERVAL_SECONDS) { [int]$env:POLL_INTERVAL_SECONDS } else { 10 }
 $maxWait = if ($env:MAX_WAIT_SECONDS) { [int]$env:MAX_WAIT_SECONDS } else { 3600 }
 $stageAttempt = if ($env:SYSTEM_STAGEATTEMPT) { [int]$env:SYSTEM_STAGEATTEMPT } else { 1 }
-$rerunHintAfter = if ($env:RERUN_HINT_AFTER_SECONDS) { [int]$env:RERUN_HINT_AFTER_SECONDS } else { 600 }
 $minHostLife = if ($env:MIN_HOST_LIFE_REMAINING_SECONDS) { [int]$env:MIN_HOST_LIFE_REMAINING_SECONDS } else { 300 }
 $credentialWait = if ($env:CREDENTIAL_WAIT_SECONDS) { [int]$env:CREDENTIAL_WAIT_SECONDS } else { 600 }
 
@@ -122,28 +120,14 @@ New-Item -ItemType Directory -Path $publicDir -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $publicDir 'key.pem'), ($pemLines -join "`n"))
 Write-Host "##vso[artifact.upload containerfolder=$keyArtifact;artifactname=$keyArtifact]$publicDir"
 
-# The SQL host is a sibling job released as soon as tests finish, so ADO's
-# "Rerun failed jobs" never restarts it and no host publishes a sentinel for the
-# new attempt. Surface that as actionable guidance rather than a timeout.
-function Write-PartialRerunGuidance {
-    Write-Host "##vso[task.logissue type=error]SQL host endpoint '$artifactName' never appeared for stage attempt $stageAttempt."
-    Write-Host "##vso[task.logissue type=error]The on-demand SQL host runs as a sibling job in this stage and is released once tests finish. 'Rerun failed jobs' does NOT restart it, so this rerun has no SQL server to connect to."
-    Write-Host "##vso[task.logissue type=error]Fix: use 'Rerun stage' (or re-queue the pipeline) instead of 'Rerun failed jobs' so the SQL host job runs again alongside the tests."
-}
-
 $start = Get-Date
 $deadline = $start.AddSeconds($maxWait)
 $downloadUrl = $null
-$rerunHinted = $false
 
 while ($true) {
     $now = Get-Date
     if ($now -ge $deadline) {
-        if ($stageAttempt -gt 1) {
-            Write-PartialRerunGuidance
-        } else {
-            Write-Host "##vso[task.logissue type=error]artifact $artifactName did not appear within ${maxWait}s (the SQL host job may have failed to start)."
-        }
+        Write-Host "##vso[task.logissue type=error]artifact $artifactName did not appear within ${maxWait}s (the SQL host job may have failed to start)."
         throw "artifact $artifactName did not appear within ${maxWait}s."
     }
 
@@ -157,11 +141,6 @@ while ($true) {
         Write-Warning "artifact list HTTP error: $_"
     }
 
-    $elapsed = ($now - $start).TotalSeconds
-    if (-not $rerunHinted -and $stageAttempt -gt 1 -and $elapsed -ge $rerunHintAfter) {
-        Write-Host "##vso[task.logissue type=warning]No SQL host endpoint after $([int]($elapsed / 60)) min on stage attempt $stageAttempt. If you used 'Rerun failed jobs', the SQL host job was NOT restarted and this will time out — cancel and use 'Rerun stage' instead."
-        $rerunHinted = $true
-    }
     Write-Host "$($now.ToUniversalTime().ToString('HH:mm:ss')) waiting for $artifactName; $([int]($deadline - $now).TotalSeconds)s left."
     Start-Sleep -Seconds $pollInterval
 }

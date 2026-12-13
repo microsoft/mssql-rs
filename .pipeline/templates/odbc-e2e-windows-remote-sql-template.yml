@@ -12,7 +12,8 @@
 #
 # Caller contract:
 #   * The consuming job must NOT add `dependsOn` on the SQL host job.
-#   * `sentinelName` must be listed in that host's `expectedSentinels`.
+#   * `sentinelName` must be mapped to this job in that host's
+#     `expectedConsumers`.
 #   * The host is PR-only (jobCondition), so these steps are PR-only too.
 
 parameters:
