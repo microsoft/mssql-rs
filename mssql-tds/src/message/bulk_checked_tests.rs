@@ -1,4 +1,7 @@
 use super::*;
+#[path = "bulk_binary_tests.rs"]
+mod bulk_binary_tests;
+
 use crate::connection::transport::network_transport::TransportSslHandler;
 use crate::core::NegotiatedEncryptionSetting;
 use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
