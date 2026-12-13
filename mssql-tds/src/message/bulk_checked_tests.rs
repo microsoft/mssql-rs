@@ -1,6 +1,8 @@
 use super::*;
 #[path = "bulk_binary_tests.rs"]
 mod bulk_binary_tests;
+#[path = "bulk_text_tests.rs"]
+mod bulk_text_tests;
 
 use crate::connection::transport::network_transport::TransportSslHandler;
 use crate::core::NegotiatedEncryptionSetting;
