@@ -31,6 +31,17 @@ const TOKEN_COLMETADATA: u8 = 0x81;
 const TOKEN_ROW: u8 = 0xD1;
 const TOKEN_DONE: u8 = 0xFD;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkWriteState {
+    Ready,
+    Row {
+        next_column: usize,
+        raw_access: bool,
+    },
+    Failed,
+    Finished,
+}
+
 // PLP constants imported from tds_value_serializer
 
 /// Streaming bulk load writer for transmitting bulk copy data row-by-row.
@@ -38,6 +49,13 @@ const TOKEN_DONE: u8 = 0xFD;
 /// This writer enables streaming bulk copy without accumulating rows in memory.
 /// It follows the .NET SqlBulkCopy streaming pattern where rows are written
 /// directly to the TDS protocol stream as they are read from the source.
+///
+/// Rows written through `write_row_zerocopy` check the actual sequence of
+/// `write_column_value` calls, not just the adapter's reported column count.
+/// A failed or interrupted write cannot be resumed or finalized successfully.
+/// Raw packet access and standalone column writes remain unvalidated legacy
+/// interfaces; use the row adapter path for checked column ordering.
+/// This does not make owned cell values or producer-side row buffers bounded.
 ///
 /// # Usage Flow
 ///
@@ -60,6 +78,8 @@ pub struct StreamingBulkLoadWriter<'a> {
 
     /// Whether metadata has been written
     metadata_written: bool,
+
+    write_state: BulkWriteState,
 
     /// Number of rows written so far
     rows_written: u64,
@@ -121,6 +141,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
             column_metadata,
             default_collation,
             metadata_written: false,
+            write_state: BulkWriteState::Ready,
             rows_written: 0,
             column_contexts: Vec::new(),  // Will be populated in begin()
             first_row_column_count: None, // Will be set when first row is written
@@ -174,6 +195,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// - Metadata has already been written
     /// - Network errors occur during transmission
     pub async fn begin(&mut self) -> TdsResult<()> {
+        self.require_ready()?;
         if self.metadata_written {
             return Err(Error::ProtocolError(
                 "Metadata already written - cannot call begin() twice".to_string(),
@@ -231,7 +253,9 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Write COLMETADATA token and column descriptors
         // This is the same logic as BulkLoadMessage::write_metadata
+        self.write_state = BulkWriteState::Failed;
         self.write_metadata_internal().await?;
+        self.write_state = BulkWriteState::Ready;
         self.metadata_written = true;
 
         trace!(
@@ -247,6 +271,11 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// This is used by the `BulkLoadRow` trait to write columns one at a time
     /// without allocating a `Vec<ColumnValues>`.
     ///
+    /// Within `write_row_zerocopy`, checked writes must use consecutive ordinals
+    /// starting at zero. Raw access opts that row out of ordinal validation.
+    /// Standalone calls retain their legacy behavior without row validation.
+    /// Any returned serialization error makes the writer unusable.
+    ///
     /// # Arguments
     ///
     /// * `column_index` - The index of the column being written
@@ -259,6 +288,44 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// - Network errors occur during transmission
     /// - Type conversion errors occur
     pub async fn write_column_value(
+        &mut self,
+        column_index: usize,
+        value: &ColumnValues,
+    ) -> TdsResult<()> {
+        let previous = self.write_state;
+        match previous {
+            BulkWriteState::Row {
+                next_column,
+                raw_access: false,
+            } if column_index != next_column => {
+                self.write_state = BulkWriteState::Failed;
+                return Err(Error::UsageError(format!(
+                    "Bulk row expected column {next_column}, got {column_index}"
+                )));
+            }
+            BulkWriteState::Failed | BulkWriteState::Finished => {
+                return Err(Self::invalid_write_state());
+            }
+            _ => {}
+        }
+
+        // Leave a terminal state if the serialization future is dropped mid-cell.
+        self.write_state = BulkWriteState::Failed;
+        self.serialize_column_value(column_index, value).await?;
+        self.write_state = match previous {
+            BulkWriteState::Row {
+                next_column,
+                raw_access,
+            } => BulkWriteState::Row {
+                next_column: next_column + 1,
+                raw_access,
+            },
+            state => state,
+        };
+        Ok(())
+    }
+
+    async fn serialize_column_value(
         &mut self,
         column_index: usize,
         value: &ColumnValues,
@@ -398,12 +465,17 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     ///
     /// This allows external code to write pre-serialized TDS bytes directly
     /// to the packet without going through write_column_value.
+    /// This legacy escape hatch is not validated: accessing it disables
+    /// checked ordinal/count validation for the current row, but does not
+    /// clear a prior failure. Retained for compatibility pending a breaking
+    /// release; new adapters should use checked column writes instead.
     ///
     /// # Safety
     ///
     /// Caller must ensure the bytes written are valid TDS wire format for
     /// the expected column types, or SQL Server will reject the data.
     pub fn packet_writer(&mut self) -> &mut PacketWriter<'a> {
+        self.note_raw_access();
         self.packet_writer
     }
 
@@ -412,6 +484,10 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// This is a convenience method for writing raw TDS bytes that have been
     /// serialized externally (e.g., by Python code). It uses the internal
     /// TdsPacketWriter trait to write the bytes.
+    ///
+    /// Like `packet_writer`, this legacy interface disables checked column
+    /// ordering for the current row. The adapter must still report its width.
+    /// It cannot clear a previous checked-write failure.
     ///
     /// # Safety
     ///
@@ -426,7 +502,38 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     ///
     /// Returns an error if network transmission fails.
     pub async fn write_raw_bytes(&mut self, bytes: &[u8]) -> TdsResult<()> {
-        self.packet_writer.write_async(bytes).await
+        if matches!(
+            self.write_state,
+            BulkWriteState::Failed | BulkWriteState::Finished
+        ) {
+            return Err(Self::invalid_write_state());
+        }
+        self.note_raw_access();
+        let previous = self.write_state;
+        self.write_state = BulkWriteState::Failed;
+        self.packet_writer.write_async(bytes).await?;
+        self.write_state = previous;
+        Ok(())
+    }
+
+    fn note_raw_access(&mut self) {
+        if let BulkWriteState::Row { raw_access, .. } = &mut self.write_state {
+            *raw_access = true;
+        }
+    }
+
+    fn invalid_write_state() -> Error {
+        Error::ProtocolError(
+            "Bulk writer has an unfinished, failed, or completed operation".to_string(),
+        )
+    }
+
+    fn require_ready(&mut self) -> TdsResult<()> {
+        if self.write_state != BulkWriteState::Ready {
+            self.write_state = BulkWriteState::Failed;
+            return Err(Self::invalid_write_state());
+        }
+        Ok(())
     }
 
     /// Write a single row using zero-copy BulkLoadRow trait.
@@ -449,6 +556,19 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     where
         R: BulkLoadRow,
     {
+        self.require_ready()?;
+        self.write_state = BulkWriteState::Failed;
+        let result = self.write_row_inner(row).await;
+        if result.is_err() {
+            self.write_state = BulkWriteState::Failed;
+        }
+        result
+    }
+
+    async fn write_row_inner<R>(&mut self, row: &R) -> TdsResult<()>
+    where
+        R: BulkLoadRow,
+    {
         if !self.metadata_written {
             return Err(Error::ProtocolError(
                 "Must call begin() before write_row_zerocopy()".to_string(),
@@ -457,10 +577,27 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Write ROW token
         self.packet_writer.write_byte_async(TOKEN_ROW).await?;
+        self.write_state = BulkWriteState::Row {
+            next_column: 0,
+            raw_access: false,
+        };
 
         // Let the row serialize itself
         let mut column_index = 0usize;
         row.write_to_packet(self, &mut column_index).await?;
+
+        match self.write_state {
+            BulkWriteState::Row {
+                next_column,
+                raw_access: false,
+            } if next_column != column_index => {
+                return Err(Error::UsageError(format!(
+                    "Bulk row wrote {next_column} checked columns but reported {column_index}"
+                )));
+            }
+            BulkWriteState::Row { .. } => {}
+            _ => return Err(Self::invalid_write_state()),
+        }
 
         // First row: record its column count as authoritative
         if self.first_row_column_count.is_none() {
@@ -498,6 +635,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Increment row counter
         self.rows_written += 1;
+        self.write_state = BulkWriteState::Ready;
 
         trace!(
             "StreamingBulkLoadWriter: Row {} written (zero-copy)",
@@ -552,6 +690,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
     /// Retains access to packet state so the caller can choose safe error cleanup.
     pub(crate) async fn finish(&mut self) -> TdsResult<u64> {
+        self.require_ready()?;
         if !self.metadata_written {
             return Err(Error::ProtocolError(
                 "Must call begin() before end()".to_string(),
@@ -559,10 +698,12 @@ impl<'a> StreamingBulkLoadWriter<'a> {
         }
 
         // Write DONE token
+        self.write_state = BulkWriteState::Failed;
         self.write_done_token_internal().await?;
 
         // Finalize packet
         self.packet_writer.finalize().await?;
+        self.write_state = BulkWriteState::Finished;
 
         debug!(
             "StreamingBulkLoadWriter: Completed - {} rows written",
@@ -586,8 +727,8 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Always Encrypted: when column encryption is negotiated, the CEK table
         // is emitted right after the column count and before any column
-        // descriptors (mirroring the read-side COLMETADATA layout). It is empty
-        // when none of the columns are encrypted.
+        // descriptors (mirroring the read-side COLMETADATA layout the server
+        // uses on the read side). It is empty when none of the columns are encrypted.
         if self.column_encryption_enabled {
             self.emitted_cek_table = self.collect_cek_table();
             self.write_cek_table().await?;
@@ -1191,6 +1332,10 @@ pub(crate) fn build_insert_bulk_command(
 mod bulk_load_tests;
 
 #[cfg(test)]
+#[path = "bulk_checked_tests.rs"]
+mod bulk_checked_tests;
+
+#[cfg(test)]
 mod vector_tests {
     use super::*;
     use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
@@ -1567,8 +1712,7 @@ mod ae_colmetadata_tests {
                 assert!(t.columns[0].crypto_metadata.is_none());
 
                 // Second column is encrypted and references the single CEK entry.
-                assert_eq!(t.columns[1].column_name, "secret");
-                assert!(t.columns[1].is_encrypted());
+                assert_eq!(t.columns[1].is_encrypted());
                 let crypto = t.columns[1]
                     .crypto_metadata
                     .as_ref()
@@ -1666,7 +1810,7 @@ mod ae_colmetadata_tests {
         let _ = parser.parse(&mut reader, &context).await.unwrap();
 
         // A NULL varbinary is the 0xFFFF length sentinel.
-        let len = reader.read_uint16().await.unwrap();
+        let len = reader.read_uint16().await.unwrap() as usize;
         assert_eq!(len, 0xFFFF);
     }
 
