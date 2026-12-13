@@ -98,10 +98,17 @@ case "$cmd" in
   -setdnsservers)
     python3 -c '
 import json, os, sys
-with open(os.environ["FAKE_SETDNS_LOG"], "a", encoding="utf-8") as fh:
+log_path = os.environ["FAKE_SETDNS_LOG"]
+with open(log_path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(sys.argv[1:]) + "\\n")
+with open(log_path, encoding="utf-8") as fh:
+    call_num = sum(1 for ln in fh if ln.strip())
+fail_call = os.environ.get("FAKE_SETDNS_FAIL_CALL", "")
+if fail_call and str(call_num) == fail_call:
+    print("simulated networksetup -setdnsservers failure", file=sys.stderr)
+    sys.exit(1)
+sys.exit(int(os.environ.get("FAKE_SETDNS_EXIT", "0")))
 ' "$@"
-    exit "${FAKE_SETDNS_EXIT:-0}"
     ;;
   *)
     echo "unexpected networksetup $cmd" >&2
@@ -512,6 +519,47 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             ],
         )
         self.assertIn("restoring original DNS servers on 'Thunderbolt Ethernet'", res.stdout)
+
+    def test_fails_closed_when_dhcp_rollback_fails(self) -> None:
+        res = self.run_script({"FAKE_CURL_FAIL": "1", "FAKE_SETDNS_FAIL_CALL": "2"})
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [
+                ["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"],
+                ["Ethernet", "Empty"],
+            ],
+        )
+        self.assertIn(
+            "##vso[task.logissue type=error]Failed to roll back 'Ethernet' to DHCP DNS",
+            res.stdout,
+        )
+
+    def test_fails_closed_when_static_rollback_fails(self) -> None:
+        self.service_order_file.write_text(
+            "(1) Thunderbolt Ethernet\n(Hardware Port: Thunderbolt, Device: en0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        self.getdns_file.write_text("10.0.0.53\n10.0.0.54\n", encoding="utf-8", newline="\n")
+        self.scutil_file.write_text(
+            "DNS configuration\n\nresolver #1\n  nameserver[0] : 10.0.0.53\n  nameserver[1] : 10.0.0.54\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        res = self.run_script({"FAKE_GETADDRINFO_FAIL": "1", "FAKE_SETDNS_FAIL_CALL": "2"})
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [
+                ["Thunderbolt Ethernet", "1.1.1.1", "8.8.8.8", "10.0.0.53", "10.0.0.54"],
+                ["Thunderbolt Ethernet", "10.0.0.53", "10.0.0.54"],
+            ],
+        )
+        self.assertIn(
+            "##vso[task.logissue type=error]Failed to restore original DNS servers on 'Thunderbolt Ethernet'",
+            res.stdout,
+        )
 
     def test_deduplicates_existing_dns_and_falls_back_to_resolv_conf(self) -> None:
         self.scutil_file.write_text("DNS configuration\n", encoding="utf-8", newline="\n")

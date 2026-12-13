@@ -5,7 +5,8 @@
 # Probes outbound DNS on Microsoft-hosted macOS runners and, when reachable,
 # configures public fallback resolvers (1.1.1.1, 8.8.8.8) ahead of the existing
 # DHCP-assigned DNS server(s) via `networksetup -setdnsservers`.
-# Fails open and restores DHCP DNS if post-change verification fails.
+# Fails open when rollback succeeds after verification failure; exits non-zero
+# if rollback itself fails so downstream steps never run on unverified DNS.
 
 set -euo pipefail
 
@@ -319,15 +320,25 @@ if [ "$verify_ok" -eq 1 ]; then
 fi
 
 if [ "$verify_ok" -ne 1 ]; then
+  rollback_ok=1
   if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
     echo "##[warning]Post-change DNS verification failed; restoring original DNS servers on '$SERVICE': ${ORIG_CONFIGURED_DNS[*]}"
-    sudo -n networksetup -setdnsservers "$SERVICE" "${ORIG_CONFIGURED_DNS[@]}" || true
+    if ! sudo -n networksetup -setdnsservers "$SERVICE" "${ORIG_CONFIGURED_DNS[@]}"; then
+      echo "##vso[task.logissue type=error]Failed to restore original DNS servers on '$SERVICE'; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
+      rollback_ok=0
+    fi
   else
     echo "##[warning]Post-change DNS verification failed; rolling back '$SERVICE' to DHCP DNS."
-    sudo -n networksetup -setdnsservers "$SERVICE" Empty || true
+    if ! sudo -n networksetup -setdnsservers "$SERVICE" Empty; then
+      echo "##vso[task.logissue type=error]Failed to roll back '$SERVICE' to DHCP DNS; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
+      rollback_ok=0
+    fi
   fi
   dscacheutil -flushcache 2>/dev/null || true
   sudo -n killall -HUP mDNSResponder 2>/dev/null || true
+  if [ "$rollback_ok" -ne 1 ]; then
+    exit 1
+  fi
   exit 0
 fi
 
