@@ -727,8 +727,8 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Always Encrypted: when column encryption is negotiated, the CEK table
         // is emitted right after the column count and before any column
-        // descriptors (mirroring the read-side COLMETADATA layout the server
-        // uses on the read side). It is empty when none of the columns are encrypted.
+        // descriptors (mirroring the read-side COLMETADATA layout). It is empty
+        // when none of the columns are encrypted.
         if self.column_encryption_enabled {
             self.emitted_cek_table = self.collect_cek_table();
             self.write_cek_table().await?;
@@ -1712,7 +1712,8 @@ mod ae_colmetadata_tests {
                 assert!(t.columns[0].crypto_metadata.is_none());
 
                 // Second column is encrypted and references the single CEK entry.
-                assert_eq!(t.columns[1].is_encrypted());
+                assert_eq!(t.columns[1].column_name, "secret");
+                assert!(t.columns[1].is_encrypted());
                 let crypto = t.columns[1]
                     .crypto_metadata
                     .as_ref()
@@ -1810,7 +1811,7 @@ mod ae_colmetadata_tests {
         let _ = parser.parse(&mut reader, &context).await.unwrap();
 
         // A NULL varbinary is the 0xFFFF length sentinel.
-        let len = reader.read_uint16().await.unwrap() as usize;
+        let len = reader.read_uint16().await.unwrap();
         assert_eq!(len, 0xFFFF);
     }
 
