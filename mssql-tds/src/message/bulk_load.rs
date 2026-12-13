@@ -26,6 +26,10 @@ use crate::datatypes::sqldatatypes::{TypeInfo, TypeInfoVariant, VariableLengthTy
 use crate::query::metadata::CekTableEntry;
 use crate::security::encryption::encrypt_cell_value;
 
+#[path = "bulk_binary.rs"]
+mod bulk_binary;
+pub use bulk_binary::{BinaryPlpSource, BulkLoadRowMut};
+
 // TDS Token types
 const TOKEN_COLMETADATA: u8 = 0x81;
 const TOKEN_ROW: u8 = 0xD1;
@@ -50,8 +54,9 @@ enum BulkWriteState {
 /// It follows the .NET SqlBulkCopy streaming pattern where rows are written
 /// directly to the TDS protocol stream as they are read from the source.
 ///
-/// Rows written through `write_row_zerocopy` check the actual sequence of
-/// `write_column_value` calls, not just the adapter's reported column count.
+/// Rows written through `write_row_zerocopy` or `write_row_mut` check the actual
+/// sequence of ready-value and binary streaming cell writes, not just the
+/// adapter's reported column count.
 /// A failed or interrupted write cannot be resumed or finalized successfully.
 /// Raw packet access and standalone column writes remain unvalidated legacy
 /// interfaces; use the row adapter path for checked column ordering.
@@ -292,6 +297,13 @@ impl<'a> StreamingBulkLoadWriter<'a> {
         column_index: usize,
         value: &ColumnValues,
     ) -> TdsResult<()> {
+        let previous = self.start_column(column_index)?;
+        self.serialize_column_value(column_index, value).await?;
+        self.complete_column(previous);
+        Ok(())
+    }
+
+    fn start_column(&mut self, column_index: usize) -> TdsResult<BulkWriteState> {
         let previous = self.write_state;
         match previous {
             BulkWriteState::Row {
@@ -311,7 +323,10 @@ impl<'a> StreamingBulkLoadWriter<'a> {
 
         // Leave a terminal state if the serialization future is dropped mid-cell.
         self.write_state = BulkWriteState::Failed;
-        self.serialize_column_value(column_index, value).await?;
+        Ok(previous)
+    }
+
+    fn complete_column(&mut self, previous: BulkWriteState) {
         self.write_state = match previous {
             BulkWriteState::Row {
                 next_column,
@@ -322,7 +337,6 @@ impl<'a> StreamingBulkLoadWriter<'a> {
             },
             state => state,
         };
-        Ok(())
     }
 
     async fn serialize_column_value(
@@ -569,6 +583,13 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     where
         R: BulkLoadRow,
     {
+        self.start_row().await?;
+        let mut column_index = 0usize;
+        row.write_to_packet(self, &mut column_index).await?;
+        self.complete_row(column_index)
+    }
+
+    async fn start_row(&mut self) -> TdsResult<()> {
         if !self.metadata_written {
             return Err(Error::ProtocolError(
                 "Must call begin() before write_row_zerocopy()".to_string(),
@@ -581,11 +602,10 @@ impl<'a> StreamingBulkLoadWriter<'a> {
             next_column: 0,
             raw_access: false,
         };
+        Ok(())
+    }
 
-        // Let the row serialize itself
-        let mut column_index = 0usize;
-        row.write_to_packet(self, &mut column_index).await?;
-
+    fn complete_row(&mut self, column_index: usize) -> TdsResult<()> {
         match self.write_state {
             BulkWriteState::Row {
                 next_column,
