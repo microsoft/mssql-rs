@@ -178,55 +178,163 @@ def _write_exec(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _extract_job_first_step(yaml_text: str, job_name: str) -> tuple[str | None, bool]:
-    """Return (first step script value, continueOnError) for a named job block."""
-    lines = yaml_text.splitlines()
-    job_re = re.compile(rf"^(\s*)-\s+job:\s+{re.escape(job_name)}\s*$")
-    job_indent = None
-    steps_indent = None
-    in_first_step = False
-    first_step_indent = None
-    script_val = None
+def _strip_yaml_scalar(raw: str) -> str:
+    """Strip inline comment (outside quotes) and surrounding quotes from a YAML scalar."""
+    val = raw.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1].strip()
+    if " #" in val:
+        val = val.split(" #", 1)[0].strip()
+    return val.strip("'\"")
+
+
+def _extract_first_step_from_lines(
+    lines: list[str], steps_idx: int, steps_indent: int
+) -> tuple[str | None, str | None, bool]:
+    """Return (kind, value, continue_on_error) for the first item under a steps: key."""
+    in_first = False
+    first_indent = None
+    kind: str | None = None
+    value: str | None = None
     continue_on_error = False
 
-    for line in lines:
-        if job_indent is None:
-            m = job_re.match(line)
-            if m:
-                job_indent = len(m.group(1))
-            continue
-
+    for line in lines[steps_idx + 1 :]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
-        if indent <= job_indent:
-            break
-
-        if steps_indent is None:
-            if stripped == "steps:":
-                steps_indent = indent
-            continue
-
-        if not in_first_step:
-            if indent < steps_indent:
-                break
-            if indent == steps_indent and not stripped.startswith("- "):
+        if not in_first:
+            if indent < steps_indent or (indent == steps_indent and not stripped.startswith("- ")):
                 break
             if stripped.startswith("- "):
-                in_first_step = True
-                first_step_indent = indent
-                m_s = re.match(r"^-\s+script:\s*(.+)$", stripped)
-                if m_s:
-                    script_val = m_s.group(1).strip().strip("'\"")
+                in_first = True
+                first_indent = indent
+                m_script = re.match(r"^-\s+script:\s*(.+)$", stripped)
+                m_tmpl = re.match(r"^-\s+template:\s*(.+)$", stripped)
+                if m_script:
+                    kind = "script"
+                    value = _strip_yaml_scalar(m_script.group(1))
+                elif m_tmpl:
+                    kind = "template"
+                    value = _strip_yaml_scalar(m_tmpl.group(1))
+                else:
+                    kind = "other"
+                    value = stripped
             continue
 
-        if indent <= first_step_indent:
+        assert first_indent is not None
+        if indent <= first_indent:
             break
         if stripped.startswith("continueOnError:"):
-            continue_on_error = stripped.split(":", 1)[1].strip().lower() == "true"
+            continue_on_error = _strip_yaml_scalar(stripped.split(":", 1)[1]).lower() == "true"
 
-    return script_val, continue_on_error
+    return kind, value, continue_on_error
+
+
+def _resolve_first_step(
+    yaml_path: Path,
+    repo_root: Path,
+    lines: list[str],
+    steps_idx: int,
+    steps_indent: int,
+    *,
+    _depth: int = 0,
+) -> tuple[str | None, bool]:
+    """Resolve the first executable script under steps:, following template delegations."""
+    kind, value, cont = _extract_first_step_from_lines(lines, steps_idx, steps_indent)
+    if kind == "script":
+        return value, cont
+    if kind == "template" and value and _depth < 5:
+        rel_ref = value.split("@", 1)[0]
+        target = (
+            repo_root / rel_ref.lstrip("/")
+            if rel_ref.startswith("/")
+            else yaml_path.parent / rel_ref
+        )
+        if not target.is_file():
+            return None, cont
+        t_lines = target.read_text(encoding="utf-8").splitlines()
+        for idx, t_line in enumerate(t_lines):
+            if t_line.strip() == "steps:":
+                t_indent = len(t_line) - len(t_line.lstrip(" "))
+                t_script, t_cont = _resolve_first_step(
+                    target, repo_root, t_lines, idx, t_indent, _depth=_depth + 1
+                )
+                return t_script, cont or t_cont
+    return None, cont
+
+
+def _discover_hosted_macos_jobs(
+    pipeline_dir: Path, repo_root: Path
+) -> list[dict[str, object]]:
+    """Scan all .pipeline/**/*.yml|yaml files for jobs using vmImage: macOS-*."""
+    job_re = re.compile(r"^(?P<lead>\s*)-\s+(?P<key>job|deployment):\s*(?P<name>.+?)\s*$")
+    yaml_files = sorted(
+        set(pipeline_dir.rglob("*.yml")) | set(pipeline_dir.rglob("*.yaml"))
+    )
+    discovered: list[dict[str, object]] = []
+
+    for yml in yaml_files:
+        lines = yml.read_text(encoding="utf-8").splitlines()
+        rel = yml.relative_to(repo_root).as_posix()
+        i = 0
+        while i < len(lines):
+            m = job_re.match(lines[i])
+            if not m:
+                i += 1
+                continue
+            job_indent = len(m.group("lead"))
+            key_indent = m.start("key")
+            job_name = _strip_yaml_scalar(m.group("name"))
+            pool_indent: int | None = None
+            vm_image: str | None = None
+            steps_idx: int | None = None
+            steps_indent: int | None = None
+
+            j = i + 1
+            while j < len(lines):
+                line = lines[j]
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    j += 1
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if indent <= job_indent:
+                    break
+
+                if pool_indent is not None and indent <= pool_indent:
+                    pool_indent = None
+
+                if indent == key_indent and stripped == "pool:":
+                    pool_indent = indent
+                elif pool_indent is not None and indent > pool_indent:
+                    m_vm = re.match(r"^vmImage:\s*(.+)$", stripped)
+                    if m_vm:
+                        vm_image = _strip_yaml_scalar(m_vm.group(1))
+                elif indent == key_indent and stripped == "steps:" and steps_idx is None:
+                    steps_idx = j
+                    steps_indent = indent
+                j += 1
+
+            if vm_image and vm_image.lower().startswith("macos-"):
+                if steps_idx is not None and steps_indent is not None:
+                    first_script, cont = _resolve_first_step(
+                        yml, repo_root, lines, steps_idx, steps_indent
+                    )
+                else:
+                    first_script, cont = None, False
+                discovered.append(
+                    {
+                        "file": rel,
+                        "job": job_name,
+                        "vm_image": vm_image,
+                        "first_script": first_script,
+                        "continue_on_error": cont,
+                    }
+                )
+            i = j
+
+    return discovered
 
 
 @unittest.skipIf(BASH is None, "needs Bash")
@@ -343,7 +451,7 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         calls = self.call_log.read_text(encoding="utf-8")
         self.assertIn("dscacheutil -flushcache", calls)
         self.assertIn("sudo killall -HUP mDNSResponder", calls)
-        self.assertIn("curl https://static.rust-lang.org/dist/channel-rust-1.99.toml.sha256", calls)
+        self.assertIn("curl https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256", calls)
         self.assertIn("curl https://index.crates.io/config.json", calls)
 
     def test_recovers_when_default_vmnet_resolver_is_blacked_out(self) -> None:
@@ -512,32 +620,117 @@ class ConfigureMacosDnsTests(unittest.TestCase):
 
 class HostedMacosWiringTests(unittest.TestCase):
     EXPECTED_CMD = "bash .pipeline/scripts/configure-macos-dns.sh"
+    # Documented exclusions: map (repo-relative posix path, job name) -> reason.
+    # Keep empty unless a hosted macOS job intentionally skips DNS setup.
+    ALLOWLIST: dict[tuple[str, str], str] = {}
 
-    def test_validation_macos_jobs_wire_dns_step_first(self) -> None:
-        stages_text = (REPO_ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(
-            encoding="utf-8"
+    def _assert_all_wired(
+        self,
+        discovered: list[dict[str, object]],
+        allowlist: dict[tuple[str, str], str] | None = None,
+    ) -> None:
+        excluded = self.ALLOWLIST if allowlist is None else allowlist
+        found_keys = {(str(entry["file"]), str(entry["job"])) for entry in discovered}
+        stale = sorted(set(excluded) - found_keys)
+        self.assertEqual(stale, [], f"Stale allowlist entries not found in .pipeline/: {stale}")
+        self.assertGreater(len(discovered), 0, "Expected at least one hosted macOS job")
+
+        failures: list[str] = []
+        for entry in discovered:
+            key = (str(entry["file"]), str(entry["job"]))
+            if key in excluded:
+                continue
+            if entry["first_script"] != self.EXPECTED_CMD:
+                failures.append(
+                    f"{key[0]}::{key[1]} ({entry['vm_image']}): "
+                    f"first step is {entry['first_script']!r}, expected {self.EXPECTED_CMD!r}"
+                )
+            if entry["continue_on_error"]:
+                failures.append(f"{key[0]}::{key[1]}: DNS step must not set continueOnError: true")
+        self.assertEqual(failures, [], "\n".join(failures))
+
+    def test_every_hosted_macos_job_in_pipeline_wires_dns_step_first(self) -> None:
+        discovered = _discover_hosted_macos_jobs(REPO_ROOT / ".pipeline", REPO_ROOT)
+        self._assert_all_wired(discovered)
+        # Sanity check: ensure the scanner actually found both validation and OneBranch files.
+        files = {str(entry["file"]) for entry in discovered}
+        self.assertIn(".pipeline/templates/validation-stages.yml", files)
+        self.assertIn(".pipeline/OneBranch/stages.yml", files)
+        self.assertIn(".pipeline/OneBranch/mssql-sqlcmd-jobs.yml", files)
+        self.assertIn(".pipeline/OneBranch/PublishFeeds-Sandbox.yml", files)
+
+    def test_probe_urls_do_not_hardcode_numeric_rust_channel(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256", text)
+        self.assertIsNone(
+            re.search(r"channel-rust-\d+\.\d+", text),
+            "configure-macos-dns.sh must not hard-code a numeric Rust toolchain channel",
         )
-        for job_name in ("Build_MacOS", "Test_MacOS"):
-            with self.subTest(job=job_name):
-                first_script, cont = _extract_job_first_step(stages_text, job_name)
-                self.assertEqual(first_script, self.EXPECTED_CMD)
-                self.assertFalse(cont)
 
-    def test_mssql_python_macos_template_wires_dns_step_first(self) -> None:
-        text = (
-            REPO_ROOT / ".pipeline" / "templates" / "test-mssql-python-macos-template.yml"
-        ).read_text(encoding="utf-8")
-        # Wrap as a synthetic job block to reuse the same indentation parser.
-        wrapped = "- job: synthetic\n" + "\n".join("  " + ln for ln in text.splitlines()) + "\n"
-        first_script, cont = _extract_job_first_step(wrapped, "synthetic")
-        self.assertEqual(first_script, self.EXPECTED_CMD)
-        self.assertFalse(cont)
-
-    def test_onebranch_hosted_macos_job_wires_dns_step_first(self) -> None:
-        text = (REPO_ROOT / ".pipeline" / "OneBranch" / "stages.yml").read_text(encoding="utf-8")
-        first_script, cont = _extract_job_first_step(text, "MacOS_universal2")
-        self.assertEqual(first_script, self.EXPECTED_CMD)
-        self.assertFalse(cont)
+    def test_scanner_catches_unwired_direct_and_template_macos_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe = root / ".pipeline"
+            (pipe / "templates").mkdir(parents=True)
+            (pipe / "templates" / "unwired-steps.yml").write_text(
+                "steps:\n- script: echo no-dns-here\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (pipe / "sample.yml").write_text(
+                """\
+jobs:
+- job: Linux_Ignored
+  pool:
+    vmImage: ubuntu-latest
+  steps:
+  - script: echo linux
+- job: Direct_Unwired
+  pool:
+    name: Azure Pipelines
+    vmImage: macOS-15
+  steps:
+  - script: echo build
+- job: Template_Unwired
+  pool:
+    name: Azure Pipelines
+    vmImage: macOS-latest
+  steps:
+  - template: templates/unwired-steps.yml
+- job: ContinueOnError_Bad
+  pool:
+    name: Azure Pipelines
+    vmImage: macOS-14
+  steps:
+  - script: bash .pipeline/scripts/configure-macos-dns.sh
+    continueOnError: true
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            discovered = _discover_hosted_macos_jobs(pipe, root)
+            names = [str(entry["job"]) for entry in discovered]
+            self.assertEqual(names, ["Direct_Unwired", "Template_Unwired", "ContinueOnError_Bad"])
+            with self.assertRaises(AssertionError) as ctx:
+                self._assert_all_wired(discovered, allowlist={})
+            msg = str(ctx.exception)
+            self.assertIn("Direct_Unwired", msg)
+            self.assertIn("Template_Unwired", msg)
+            self.assertIn("ContinueOnError_Bad", msg)
+            # Allowing all 3 passes, whereas a stale allowlist entry fails.
+            self._assert_all_wired(
+                discovered,
+                allowlist={
+                    (".pipeline/sample.yml", "Direct_Unwired"): "synthetic",
+                    (".pipeline/sample.yml", "Template_Unwired"): "synthetic",
+                    (".pipeline/sample.yml", "ContinueOnError_Bad"): "synthetic",
+                },
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_all_wired(
+                    discovered,
+                    allowlist={(".pipeline/sample.yml", "NonExistent"): "stale"},
+                )
 
 
 if __name__ == "__main__":

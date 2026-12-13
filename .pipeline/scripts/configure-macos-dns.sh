@@ -307,7 +307,7 @@ fi
 
 if [ "$verify_ok" -eq 1 ]; then
   for url in \
-    "https://static.rust-lang.org/dist/channel-rust-1.99.toml.sha256" \
+    "https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256" \
     "https://index.crates.io/config.json"; do
     if curl -fsSI --max-time 10 -o /dev/null -w "  curl OK   $url http=%{http_code} dns=%{time_namelookup}s total=%{time_total}s\n" "$url"; then
       :
