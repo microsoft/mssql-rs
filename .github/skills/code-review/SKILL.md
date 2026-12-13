@@ -448,6 +448,23 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   generation. A hook or callback must be installed before the work that can fire it
   starts. Ask for rows where the call itself triggers recovery, where a sibling recovers
   between check and admit, and where the operation fails before the hook would exist.
+- **Host-mutating setup scripts must snapshot cleanly, bound verification, and fail closed
+  on failed rollback.** Before a setup script mutates runner or OS configuration, ask
+  whether its rollback snapshot checks command exit status without `|| true` and validates
+  parsed values (rejecting diagnostic text), preserves validated authoritative static
+  settings in the fallback list independently of secondary discovery, bounds blocking
+  post-mutation verification probes with a process-level deadline, and fails closed
+  (`exit 1`) if rollback itself fails after failed verification rather than swallowing
+  rollback errors with `|| true`. Require unit tests for a failing or malformed snapshot,
+  failed secondary discovery with static config, a stalled verification probe, and each
+  rollback branch returning non-zero.
+- **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
+  must stay evergreen.** When a setup step covers every job on a pool or image family, a
+  hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`
+  (resolving delegated step templates) by the actual pool or image selector, keep any
+  intentional exclusions in a stale-checked allowlist, and falsify the scanner on unwired
+  fixtures. Also ask whether any network-reachability probe copies a pinned toolchain or
+  dependency version instead of hitting an evergreen endpoint on the same host.
 - **A check that never runs protects nothing.** For each new test target, script test
   or customization file, name the CI step that runs or validates it: a crate missing
   from every CI test list, or a skill whose frontmatter does not parse, is invisible. A

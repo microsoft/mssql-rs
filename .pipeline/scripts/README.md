@@ -398,6 +398,37 @@ background and killing them on overrun. Deadlines use elapsed wall-clock time,
 not the number of polling sleeps, so scheduling delays count too. Returns 124
 on timeout. On external SIGTERM, it stops the bounded process group before exiting.
 
+### configure-macos-dns.sh
+Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
+`192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
+resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
+`networksetup -setdnsservers`, flushing `mDNSResponder`, and verifying
+`socket.getaddrinfo` (bounded with `run-bounded.sh`) plus HTTPS reachability
+(`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
+`https://index.crates.io/config.json`).
+
+Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
+jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+(`.pipeline/templates/validation-stages.yml` /
+`test-mssql-python-macos-template.yml`), `MacOS_universal2`
+(`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
+(`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
+(`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+
+**Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
+required macOS tools are missing, no active network service is found, the
+pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
+output, external UDP port 53 is unreachable, `sudo -n` is denied, or
+post-change verification fails and rollback succeeds. Exits `1` (emitting
+`##vso[task.logissue type=error]`) only when post-change verification fails and
+restoring the original DNS configuration (original static servers or DHCP
+`Empty`) also fails, so downstream steps never run on unverified mutated DNS.
+
+**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (20),
+`MACOS_DNS_SETTLE_SECONDS` (1), `MACOS_DNS_RESOLV_CONF` (`/etc/resolv.conf`).
+Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
+wiring scanner).
+
 ### start-colima-macos.sh
 Boots a Colima VM on a hosted macOS agent from the packaged toolchain, retrying
 on transient lima hostagent boot failures and startup timeouts. VM size stays
@@ -623,15 +654,3 @@ Both scripts include comprehensive error handling and will:
 - Display clear status messages
 - Exit with non-zero code on critical failures
 - Provide troubleshooting information for common issues
-
-## Host-state mutations and rollback snapshots
-
-- **Pattern:** Capturing pre-mutation runner or OS state for rollback with `2>&1 || true` (or unchecked command substitution) masks snapshot failures and lets stderr or diagnostic text be stored as rollback arguments; omitting authoritative snapshot values when secondary discovery fails drops pre-existing static config; leaving post-mutation verification probes (such as blocking OS resolver lookups) without a process-level deadline delays rollback; and suppressing a rollback command's exit status with `|| true` followed by `exit 0` leaves the runner on a proven-unusable mutated configuration while reporting success.
-- **Audit question:** Before mutating host or runner configuration, does every rollback snapshot check command exit status without `|| true`, validate parsed values against the expected format, feed validated authoritative values directly into the fallback list, bound every post-mutation verification subprocess with a process-level deadline (`run_bounded`), and fail closed (`exit 1` with an error diagnostic) if rollback itself fails?
-- **Required test shape:** Add unit tests covering (1) a snapshot command exiting non-zero or emitting unexpected diagnostic text (asserting no mutation), (2) secondary discovery failing while authoritative static config exists (asserting static values are preserved), (3) a stalled verification probe (asserting process-level timeout triggers rollback), and (4) each rollback branch returning non-zero after failed verification (asserting the step fails closed with non-zero exit).
-
-## Pipeline-wide wiring guards and evergreen probes
-
-- **Pattern:** Checking pipeline-wide setup steps against a hand-maintained list of job names lets existing unwired jobs and future jobs on the same pool slip through unnoticed; similarly, copying a pinned toolchain or dependency version into a network-reachability probe silently drifts whenever the pin moves.
-- **Audit question:** Does every pipeline-wide wiring test discover matching jobs dynamically across `.pipeline/**/*.yml` (following `- template:` delegations) from their actual pool/image selector with any exclusions in a verified allowlist, and do reachability probes hit an evergreen host endpoint rather than a copied version pin?
-- **Required test shape:** Scan all `.pipeline/**/*.yml` files for the target pool/image selector, resolve delegated step templates, assert every non-allowlisted job wires the required step (failing on stale allowlist entries), unit-test the scanner on synthetic unwired fixtures, and assert reachability probe URLs do not hard-code numeric version pins.
