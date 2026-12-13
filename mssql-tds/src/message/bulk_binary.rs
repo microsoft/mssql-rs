@@ -108,8 +108,9 @@ pub trait BulkLoadRowMut {
     fn column_count(&self) -> usize;
 
     /// Validate descriptors known before writing, without advancing sources.
-    /// Call [`StreamingBulkLoadWriter::validate_binary_column`] for each known
-    /// binary stream. Dynamic descriptors are checked again by the cell writer.
+    /// Call the writer's `validate_binary_column`, `validate_text_column` or
+    /// `validate_xml_column` for each known stream. Dynamic descriptors are
+    /// checked again by the cell writer.
     fn validate(&self, writer: &StreamingBulkLoadWriter<'_>) -> TdsResult<()>;
 
     /// Produce and write cells in destination ordinal order. Only successful
@@ -180,27 +181,38 @@ impl StreamingBulkLoadWriter<'_> {
             self.complete_column(previous);
             return Ok(());
         };
+        self.write_plp_stream(&mut reader, source.encoded_length, MAX_BINARY_BYTES)
+            .await?;
+        self.complete_column(previous);
+        Ok(())
+    }
+
+    pub(super) async fn write_plp_stream<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        encoded_length: Option<u64>,
+        maximum: u64,
+    ) -> TdsResult<()> {
         self.packet_writer
-            .write_u64_async(source.encoded_length.unwrap_or(PLP_UNKNOWN_LEN))
+            .write_u64_async(encoded_length.unwrap_or(PLP_UNKNOWN_LEN))
             .await?;
 
         let mut buffer = vec![0u8; BINARY_BUFFER_SIZE].into_boxed_slice();
         let mut total = 0u64;
         loop {
-            let limit = source.encoded_length.unwrap_or(MAX_BINARY_BYTES);
+            let limit = encoded_length.unwrap_or(maximum);
             let capacity = (limit - total + 1).min(BINARY_BUFFER_SIZE as u64) as usize;
             let count = reader.read(&mut buffer[..capacity]).await?;
             if count == 0 {
-                if source.encoded_length.is_some_and(|length| total != length) {
+                if encoded_length.is_some_and(|length| total != length) {
                     return Err(Error::UsageError(format!(
-                        "Binary PLP source ended at {total} bytes before its declared length"
+                        "PLP source ended at {total} bytes before its declared length"
                     )));
                 }
                 self.packet_writer.write_u32_async(PLP_TERMINATOR).await?;
-                self.complete_column(previous);
                 return Ok(());
             }
-            total = checked_binary_total(total, count as u64, source.encoded_length)?;
+            total = checked_plp_total(total, count as u64, encoded_length, maximum)?;
             self.packet_writer.write_u32_async(count as u32).await?;
             self.packet_writer.write_async(&buffer[..count]).await?;
         }
@@ -236,17 +248,26 @@ impl StreamingBulkLoadWriter<'_> {
 }
 
 fn checked_binary_total(total: u64, count: u64, declared: Option<u64>) -> TdsResult<u64> {
+    checked_plp_total(total, count, declared, MAX_BINARY_BYTES)
+}
+
+pub(super) fn checked_plp_total(
+    total: u64,
+    count: u64,
+    declared: Option<u64>,
+    maximum: u64,
+) -> TdsResult<u64> {
     let total = total
         .checked_add(count)
-        .ok_or_else(|| Error::UsageError("Binary PLP byte count overflow".into()))?;
-    if total > MAX_BINARY_BYTES {
-        return Err(Error::UsageError(
-            "Binary PLP exceeds SQL Server's 2147483647 byte limit".into(),
-        ));
+        .ok_or_else(|| Error::UsageError("PLP byte count overflow".into()))?;
+    if total > maximum {
+        return Err(Error::UsageError(format!(
+            "PLP exceeds SQL Server's {maximum} byte limit"
+        )));
     }
     if declared.is_some_and(|length| total > length) {
         return Err(Error::UsageError(
-            "Binary PLP source exceeds its declared length".into(),
+            "PLP source exceeds its declared length".into(),
         ));
     }
     Ok(total)
