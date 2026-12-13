@@ -118,7 +118,16 @@ impl AsyncPythonEntraIdTokenFactory {
             }
             Ok(())
         })?;
-        self.acquire_token(spn, sts_url, true).await
+        self.acquire_token(spn, sts_url, true)
+            .await
+            .map_err(|error| {
+                if is_token_cancellation(&error) {
+                    error
+                } else {
+                    // Discard provider tracebacks, nested causes and notes before pool mapping.
+                    PyRuntimeError::new_err("Async Entra credential provider failed")
+                }
+            })
     }
 
     async fn acquire_token(
@@ -194,13 +203,16 @@ impl EntraIdTokenFactory for AsyncPythonEntraIdTokenFactory {
     }
 }
 
-pub(crate) fn token_error(error: PyErr) -> Error {
-    let cancelled = Python::attach(|py| {
+pub(crate) fn is_token_cancellation(error: &PyErr) -> bool {
+    Python::attach(|py| {
         py.import("asyncio")
             .and_then(|module| module.getattr("CancelledError"))
             .is_ok_and(|class| error.is_instance(py, &class))
-    });
-    if cancelled {
+    })
+}
+
+pub(crate) fn token_error(error: PyErr) -> Error {
+    if is_token_cancellation(&error) {
         Error::TokenAcquisitionCancelled
     } else {
         // Provider messages can contain credentials or tokens.

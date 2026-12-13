@@ -9,6 +9,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::async_entra_token_factory::is_token_cancellation;
 use crate::async_session::ClaimError;
 use crate::pool::error::{OpenError, PoolError};
 
@@ -62,14 +63,10 @@ pub(crate) fn map_pool_error(error: PoolError) -> PyErr {
         PoolError::Internal { .. } | PoolError::InvalidSession => InternalError::new_err(message),
         PoolError::Open(OpenError::Provider(source)) => match source.downcast::<PyErr>() {
             Ok(cause) => Python::attach(|py| {
-                let cancelled = py
-                    .import("asyncio")
-                    .and_then(|module| module.getattr("CancelledError"))
-                    .is_ok_and(|class| cause.is_instance(py, &class));
-                if cancelled {
+                if is_token_cancellation(&cause) {
                     return *cause;
                 }
-                // Chain the original provider exception; never copy its text.
+                // Login adapters replace provider exceptions with controlled causes.
                 let mapped = OperationalError::new_err(message);
                 mapped.set_cause(py, Some(*cause));
                 mapped

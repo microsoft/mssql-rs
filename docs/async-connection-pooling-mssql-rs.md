@@ -1082,7 +1082,10 @@ not a substitute for supervising the TDS connection attempt.
 
 **Invalid config/context/auth combination:** `InvalidConfig`/`InvalidRequest`; no network work
 
-**Factory/credential failure:** `Open`/`Provider`; preserve typed cause without logging secrets
+**Factory/credential failure:** `Open`/`Provider`; preserve typed internal causes
+without logging secrets. The Python credential adapter replaces arbitrary provider
+exceptions with controlled sanitized causes before crossing into the pool;
+Python cancellation and driver-generated validation diagnostics remain distinct.
 
 **Identity or credential-binding mismatch:** `IdentityMismatch`; fail closed
 

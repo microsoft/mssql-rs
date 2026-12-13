@@ -249,8 +249,10 @@ ends once login completes; idle clients keep only the weak callback. Healthy
 hits acquire no token. Checkout and final locked publication check the configured
 margin against the login's UTC and monotonic validity; an ineligible cached client
 is destroyed and replaced through the current call's factory, never refreshed in
-place. Owned credentials close after their task settles. Provider failures keep
-their Python cause chained but out of the message. A fresh token inside the
+place. Owned credentials close after their task settles. Provider failures chain
+a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
+nested chain or notes. Driver-generated tenant diagnostics remain available and
+`CancelledError` is preserved. A fresh token inside the
 margin fails closed; the pool cannot force the SDK to refresh its cache.
 
 The bridge retains a separate pool attempt through Python task completion and

@@ -10,6 +10,7 @@ import gc
 import sys
 import threading
 import time
+import traceback
 import warnings
 import weakref
 from types import SimpleNamespace
@@ -1151,19 +1152,59 @@ def test_idle_client_retains_no_owned_credential(context, monkeypatch):
     asyncio.run(run())
 
 
-def test_provider_failure_chains_its_cause_without_exposing_it(context, server, builtin_sdk):
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("failure", ["get-token", "constructor", "close", "spoofed-tenant"])
+def test_provider_failure_redacts_the_complete_exception_chain(
+    context, server, builtin_sdk, monkeypatch, disabled, failure
+):
+    def fail():
+        try:
+            raise RuntimeError("private-sdk-inner-diagnostic")
+        except RuntimeError as cause:
+            error = ValueError(
+                "Entra authority tenant changed"
+                if failure == "spoofed-tenant"
+                else "private-sdk-diagnostic"
+            )
+            if hasattr(error, "add_note"):
+                error.add_note("private-sdk-note")
+            if failure == "close":
+                raise error
+            raise error from cause
+
     async def run():
         async def token(instance):
-            raise ValueError("private-sdk-diagnostic")
+            if failure != "close":
+                fail()
+            return valid_token(instance)
+
+        async def close(instance):
+            fail()
+
+        if failure == "constructor":
+            import azure.identity.aio as aio
+
+            def construct(**kwargs):
+                fail()
+
+            monkeypatch.setattr(aio, "ManagedIdentityCredential", construct)
+        if failure == "close":
+            builtin_sdk.close_hook = close
 
         builtin_sdk.get_hook = token
         async with identity_pool() as active:
+            if disabled:
+                active.disable()
             with pytest.raises(mssql_py_core.OperationalError) as caught:
                 await pooled_connect(context, active)
-        assert "private-sdk-diagnostic" not in str(caught.value)
-        assert isinstance(caught.value.__cause__, ValueError)
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "private-sdk-" not in rendered
+        assert "Entra authority tenant changed" not in rendered
+        assert isinstance(caught.value.__cause__, RuntimeError)
+        assert str(caught.value.__cause__) == "Async Entra credential provider failed"
         assert server.get_last_access_token() is None
-        assert builtin_sdk.instances[0].close_finished
+        if failure != "constructor":
+            assert builtin_sdk.instances[0].close_finished
 
     asyncio.run(run())
 

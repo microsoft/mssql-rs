@@ -614,8 +614,12 @@ still prevents successful result delivery. Preserve original operation failures.
 
 Authentication metadata is per operation/login attempt, not a global mutable "last expiry". If login
 routes/retries internally, the returned metadata must belong to the successful
-physical login. Provider errors preserve cause for the caller but are redacted
-in telemetry; raw Python exception strings can themselves contain secrets.
+physical login. Python provider failures expose a newly constructed
+`RuntimeError("Async Entra credential provider failed")` as the chained cause,
+not the original exception, traceback, nested chain or notes. Full exception
+formatting and telemetry must not expose arbitrary provider diagnostics.
+Driver-generated validation causes, such as a tenant mismatch, remain available;
+provider cancellation preserves `asyncio.CancelledError`.
 
 ### 6.4 Cancellation and synchronous-provider compatibility
 
@@ -707,7 +711,7 @@ does not imply a clean protocol state or permission to retry.
 | Pool closed after admission, wrong loop, closed/broken logical connection | `InterfaceError` |
 | Invalid option/configuration, incompatible auth arguments | Existing appropriate DB-API configuration error (`InterfaceError`); consistently documented |
 | SQL server errors | Existing DB-API classification, preserving SQLSTATE/native error number |
-| Auth/provider failure | `OperationalError` with preserved chained cause; no secret-bearing telemetry |
+| Auth/provider failure | `OperationalError` with a controlled sanitized chained cause; no arbitrary provider diagnostics in the exception chain or telemetry |
 | Identity mismatch/expired known token | `OperationalError`; fail closed, no direct fallback |
 
 A busy same-connection operation keeps AQE's documented single-owner behavior;
