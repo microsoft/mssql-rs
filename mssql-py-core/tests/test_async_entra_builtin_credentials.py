@@ -1153,10 +1153,15 @@ def test_idle_client_retains_no_owned_credential(context, monkeypatch):
 
 
 @pytest.mark.parametrize("disabled", [False, True])
-@pytest.mark.parametrize("failure", ["get-token", "constructor", "close", "spoofed-tenant"])
+@pytest.mark.parametrize(
+    "failure",
+    ["get-token", "constructor", "close", "spoofed-tenant", "token-property", "expiry-property"],
+)
 def test_provider_failure_redacts_the_complete_exception_chain(
     context, server, builtin_sdk, monkeypatch, disabled, failure
 ):
+    read_properties = []
+
     def fail():
         try:
             raise RuntimeError("private-sdk-inner-diagnostic")
@@ -1174,6 +1179,21 @@ def test_provider_failure_redacts_the_complete_exception_chain(
 
     async def run():
         async def token(instance):
+            if failure in ("token-property", "expiry-property"):
+                class TokenResult:
+                    @property
+                    def token(self):
+                        read_properties.append("token")
+                        if failure == "token-property":
+                            fail()
+                        return instance.token
+
+                    @property
+                    def expires_on(self):
+                        read_properties.append("expires_on")
+                        fail()
+
+                return TokenResult()
             if failure != "close":
                 fail()
             return valid_token(instance)
@@ -1205,6 +1225,10 @@ def test_provider_failure_redacts_the_complete_exception_chain(
         assert server.get_last_access_token() is None
         if failure != "constructor":
             assert builtin_sdk.instances[0].close_finished
+        if failure in ("token-property", "expiry-property"):
+            assert read_properties == (
+                ["token"] if failure == "token-property" else ["token", "expires_on"]
+            )
 
     asyncio.run(run())
 

@@ -255,9 +255,11 @@ mod tests {
     use pyo3::types::PyAnyMethods;
     use pyo3::{Py, PyAny, Python};
 
+    use crate::pool::error::{OpenError, PoolError};
+
     use super::{
         DataError, DatabaseError, InternalError, NotSupportedError, OperationalError,
-        ProgrammingError, map_tds_error,
+        ProgrammingError, map_pool_error, map_tds_error,
     };
 
     #[test]
@@ -295,6 +297,35 @@ mod tests {
             );
             assert!(explicit.is_instance_of::<OperationalError>(py));
             assert!(!explicit.is_instance(py, &cancelled));
+        });
+    }
+
+    #[test]
+    fn native_provider_failure_maps_to_redacted_operational_error() {
+        let error = map_pool_error(PoolError::Open(OpenError::Provider(Box::new(
+            std::io::Error::other("private-native-provider-diagnostic"),
+        ))));
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<OperationalError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("pool_reason")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PoolError"
+            );
+            assert!(error.cause(py).is_none());
+            let rendered = py
+                .import("traceback")
+                .unwrap()
+                .call_method1("format_exception", (error.value(py),))
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+                .concat();
+            assert!(!rendered.contains("private-native-provider-diagnostic"));
         });
     }
 
