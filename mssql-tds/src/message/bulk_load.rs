@@ -30,6 +30,10 @@ use crate::security::encryption::encrypt_cell_value;
 mod bulk_binary;
 pub use bulk_binary::{BinaryPlpSource, BulkLoadRowMut};
 
+#[path = "bulk_text.rs"]
+mod bulk_text;
+pub use bulk_text::{TextEncoding, TextPlpSource, XmlPlpSource};
+
 // TDS Token types
 const TOKEN_COLMETADATA: u8 = 0x81;
 const TOKEN_ROW: u8 = 0xD1;
@@ -55,7 +59,7 @@ enum BulkWriteState {
 /// directly to the TDS protocol stream as they are read from the source.
 ///
 /// Rows written through `write_row_zerocopy` or `write_row_mut` check the actual
-/// sequence of ready-value and binary streaming cell writes, not just the
+/// sequence of ready-value and binary/text/XML streaming cell writes, not just the
 /// adapter's reported column count.
 /// A failed or interrupted write cannot be resumed or finalized successfully.
 /// Raw packet access and standalone column writes remain unvalidated legacy
@@ -904,7 +908,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
                 if let Some(collation) = col_meta.collation {
                     self.packet_writer.write_u32_async(collation.info).await?;
                     self.packet_writer
-                        .write_byte_async(collation.sort_id)
+                        .write_byte_async(coll_meta.sort_id)
                         .await?;
                 } else {
                     // Use connection's default collation (matches .NET SqlBulkCopy behavior)
