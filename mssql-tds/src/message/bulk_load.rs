@@ -908,7 +908,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
                 if let Some(collation) = col_meta.collation {
                     self.packet_writer.write_u32_async(collation.info).await?;
                     self.packet_writer
-                        .write_byte_async(coll_meta.sort_id)
+                        .write_byte_async(collation.sort_id)
                         .await?;
                 } else {
                     // Use connection's default collation (matches .NET SqlBulkCopy behavior)
