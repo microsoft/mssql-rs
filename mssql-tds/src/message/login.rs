@@ -1972,6 +1972,24 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_v2_serializes_unpadded_uppercase_hex_as_utf16le() {
+        // SqlClient UserAgent.FormatHex and GetUcs2Bytes: |A|FF and |10|B.
+        let mut context = ClientContext::default();
+        for (application_id, properties, suffix) in [
+            (10, 255, b"|\x00A\x00|\x00F\x00F\x00"),
+            (16, 11, b"|\x001\x000\x00|\x00B\x00"),
+        ] {
+            context.user_agent.application_id = application_id;
+            context.user_agent.driver_properties = properties;
+
+            let blocks = login7_feature_blocks(&context, None);
+            let (id, data) = &blocks[0];
+            assert_eq!(*id, USER_AGENT_ID);
+            assert_eq!(&data[data.len() - suffix.len()..], suffix);
+        }
+    }
+
+    #[test]
     fn user_agent_v2_on_initial_and_recovery_logins() {
         let mut context = ClientContext::default();
         context.user_agent.application_id = 0xC0DE;
