@@ -1,104 +1,116 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Scripted bulk-writer support for downstream adapter unit tests.
-//!
-//! Available only with `test-util` (or in this crate's own tests). This capture
-//! intentionally retains all emitted bytes; it is not a memory benchmark.
+//! Test-only bulk wire capture and send gating for downstream row adapters.
 
+use crate::connection::bulk_copy::BulkLoadRow;
+use crate::connection::transport::network_transport::TransportSslHandler;
+use crate::core::{NegotiatedEncryptionSetting, TdsResult};
+use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
+use crate::io::packet_writer::PacketWriter;
+use crate::io::reader_writer::NetworkWriter;
+use crate::message::bulk_load::StreamingBulkLoadWriter;
+use crate::message::messages::PacketType;
+use crate::token::tokens::SqlCollation;
+use async_trait::async_trait;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Semaphore;
 
-use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use tokio::sync::{Mutex, Semaphore};
-
-use crate::core::TdsResult;
-use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
-use crate::error::Error;
-use crate::io::packet_writer::PacketWriter;
-use crate::io::packet_writer::tds_packet_writer::PacketWriter as TdsPacketWriter;
-use crate::io::packet_writer::{PacketWriter as PacketWriterTrait, TdsPacketType};
-use crate::message::bulk_load::{BulkLoadRow, StreamingBulkLoadWriter};
-
-/// Captured payload and the metadata prefix length for one checked bulk stream.
+/// Captured TDS message bodies, excluding packet headers.
 pub struct BulkWire {
-    /// TDS packet payloads concatenated with transport headers removed.
+    /// COLMETADATA followed by ROWs and DONE.
     pub payload: Vec<u8>,
-    /// Number of bytes before the first ROW token.
+    /// Offset of the first ROW (or DONE for an empty iterator).
     pub metadata_len: usize,
-    /// Whether a ready/streamed conversion reported character loss.
+    /// Whether a successful cell reported lossy narrow encoding.
     pub conversion_loss: bool,
 }
 
-struct CaptureWriter {
-    inner: PacketWriter,
-    output: Arc<Mutex<Vec<u8>>>,
-    payload_len: Arc<AtomicUsize>,
-    send_gate: Option<Arc<Semaphore>>,
-}
-
-#[async_trait]
-impl TdsPacketWriter for CaptureWriter {
-    fn packet_writer(&mut self) -> &mut PacketWriter {
-        &mut self.inner
-    }
-
-    fn packet_writer_ref(&self) -> &PacketWriter {
-        &self.inner
-    }
-
-    async fn send_packet(&mut self, data: Bytes) -> TdsResult<()> {
-        if let Some(gate) = &self.send_gate {
-            gate.acquire()
-                .await
-                .map_err(|error| Error::ProtocolError(format!("test send gate closed: {error}")))?
-                .forget();
-        }
-        let payload = data
-            .get(8..)
-            .ok_or_else(|| Error::ProtocolError("test packet missing TDS header".into()))?;
-        self.output.lock().await.extend_from_slice(payload);
-        self.payload_len.fetch_add(payload.len(), Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-/// Write rows through the real checked writer and capture their packet payloads.
+/// Writes rows through the real checked writer without a live server.
 ///
-/// When provided, `send_gate` consumes one permit per packet send. A zero-permit
-/// gate deterministically parks a write without timers or scheduler assumptions.
+/// When provided, `send_gate` consumes one permit per packet send. An empty
+/// gate can deterministically pause a row while the test checks source demand.
+/// This capture intentionally retains all output and is not a memory benchmark.
 pub async fn bulk_rows_wire<R: BulkLoadRow>(
     rows: impl IntoIterator<Item = R>,
     columns: Vec<BulkCopyColumnMetadata>,
     send_gate: Option<Arc<Semaphore>>,
 ) -> TdsResult<BulkWire> {
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let payload_len = Arc::new(AtomicUsize::new(0));
-    let mut sink = CaptureWriter {
-        inner: PacketWriter::new(
-            4096,
-            TdsPacketType::BulkLoad,
-            BytesMut::new(),
-            "phase7-adapter-test".into(),
-        ),
-        output: Arc::clone(&output),
-        payload_len: Arc::clone(&payload_len),
+    let sent_payload = Arc::new(AtomicUsize::new(0));
+    let mut sink = BulkSink {
+        sent: Vec::new(),
         send_gate,
+        sent_payload: Arc::clone(&sent_payload),
     };
-    let mut writer = StreamingBulkLoadWriter::new(&mut sink, columns);
-    writer.begin().await?;
-    let buffered_metadata = writer.packet_writer().packet_writer_ref().packet.len() - 8;
-    let metadata_len = payload_len.load(Ordering::SeqCst) + buffered_metadata;
-    for row in rows {
-        writer.write_row(&row).await?;
+    let metadata_len;
+    let conversion_loss;
+    {
+        let mut packet = PacketWriter::new(PacketType::BulkLoad, &mut sink, None, None);
+        let mut writer =
+            StreamingBulkLoadWriter::new(&mut packet, "T".into(), columns, SqlCollation::default());
+        writer.begin().await?;
+        metadata_len = sent_payload.load(Ordering::SeqCst)
+            + writer.packet_writer().get_payload().position() as usize
+            - 8;
+        for row in rows {
+            writer.write_row_zerocopy(&row).await?;
+        }
+        conversion_loss = writer.code_page_conversion_loss();
+        writer.finish().await?;
     }
-    let conversion_loss = writer.has_conversion_loss();
-    writer.finalize().await?;
-    let payload = output.lock().await.clone();
+    let mut payload = Vec::new();
+    let mut packets = sink.sent.as_slice();
+    while !packets.is_empty() {
+        let size = usize::from(u16::from_be_bytes([packets[2], packets[3]]));
+        payload.extend_from_slice(&packets[8..size]);
+        packets = &packets[size..];
+    }
     Ok(BulkWire {
         payload,
         metadata_len,
         conversion_loss,
     })
+}
+
+struct BulkSink {
+    sent: Vec<u8>,
+    sent_payload: Arc<AtomicUsize>,
+    send_gate: Option<Arc<Semaphore>>,
+}
+
+#[async_trait]
+impl NetworkWriter for BulkSink {
+    async fn send(&mut self, bytes: &[u8]) -> TdsResult<()> {
+        if let Some(gate) = &self.send_gate {
+            gate.acquire()
+                .await
+                .map_err(|error| crate::error::Error::UsageError(error.to_string()))?
+                .forget();
+        }
+        self.sent_payload
+            .fetch_add(bytes.len() - 8, Ordering::SeqCst);
+        self.sent.extend_from_slice(bytes);
+        Ok(())
+    }
+    fn packet_size(&self) -> u32 {
+        4096
+    }
+    fn get_encryption_setting(&self) -> NegotiatedEncryptionSetting {
+        NegotiatedEncryptionSetting::NoEncryption
+    }
+    fn note_reset_dispatched(&mut self) {}
+    fn take_reset_dispatched(&mut self) -> bool {
+        false
+    }
+}
+
+#[async_trait]
+impl TransportSslHandler for BulkSink {
+    async fn enable_ssl(&mut self) -> TdsResult<()> {
+        Ok(())
+    }
+    async fn disable_ssl(&mut self) -> TdsResult<()> {
+        Ok(())
+    }
 }
