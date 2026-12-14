@@ -380,14 +380,15 @@ TEST_F(VectorTest, DataAtExecutionBothCTypesAndDeclaredLengthExcess) {
                                            size, static_cast<SQLSMALLINT>(base),
                                            reinterpret_cast<SQLPOINTER>(1), 0, &indicator),
                           SQL_HANDLE_STMT, stmt_);
-            SQLRETURN rc = Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
-                                          : "SELECT CAST(? AS VECTOR(3, FLOAT16))");
-            if (base == 1 && Float16Refused(rc)) continue;
-            ASSERT_EQ(SQL_NEED_DATA, rc);
+            ASSERT_EQ(SQL_NEED_DATA, Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                                    : "SELECT CAST(? AS VECTOR(3, FLOAT16))"));
             SQLPOINTER token = nullptr;
             ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
             ASSERT_SQL_OK(SQLPutData(stmt_, &source, size), SQL_HANDLE_STMT, stmt_);
-            ASSERT_SQL_OK(SQLParamData(stmt_, &token), SQL_HANDLE_STMT, stmt_);
+            // Data-at-execution defers the FLOAT16 check to the final SQLParamData.
+            SQLRETURN rc = SQLParamData(stmt_, &token);
+            if (base == 1 && Float16Refused(rc)) continue;
+            ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
             ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
             std::array<float, 3> output = {};
             SQL_SS_VECTOR_STRUCT target = {};
