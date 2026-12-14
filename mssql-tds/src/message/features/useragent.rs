@@ -155,7 +155,6 @@ impl UserAgentFeature {
         };
 
         // SqlClient UserAgent.BuildPayload: V2 always includes both unpadded hex fields.
-        // With eight separators and the field limits above, the payload is at most 173 ASCII characters.
         let payload = format!(
             "{}|{}|{}|{}|{}|{}|{}|{:X}|{:X}",
             FORMAT_VERSION,
@@ -169,6 +168,10 @@ impl UserAgentFeature {
             context.user_agent.driver_properties
         );
 
+        // The maximum length of the assembled V2 string is 1 (format version) + 12 + 24
+        // + 10 + 10 + 44 + 44 + 4 (application ID) + 16 (driver properties) + 8 (delimiters)
+        // = 173 characters, below SQL Server's 255-character limit. `sanitize_field` removes
+        // embedded '|' characters, so all eight delimiters are preserved without truncation.
         UserAgentFeature { payload }
     }
 }
