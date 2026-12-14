@@ -117,10 +117,10 @@ pub struct UserAgentFeature {
 impl UserAgentFeature {
     pub fn new(context: &ClientContext) -> Self {
         let env_info = SYSTEM_ENV_CACHE.get_or_init(SystemEnvironmentInfo::detect);
-        Self::build(context, env_info)
+        Self::with_environment(context, env_info)
     }
 
-    fn build(context: &ClientContext, env_info: &SystemEnvironmentInfo) -> Self {
+    fn with_environment(context: &ClientContext, env_info: &SystemEnvironmentInfo) -> Self {
         let driver_name = {
             let name = &context.user_agent.library_name;
             // Fallback to default if an FFI caller explicitly set an empty string
@@ -346,7 +346,7 @@ mod tests {
         context.user_agent.application_id = 10;
         context.user_agent.driver_properties = 255;
 
-        let feature = UserAgentFeature::build(&context, &environment);
+        let feature = UserAgentFeature::with_environment(&context, &environment);
         assert_eq!(
             feature.payload,
             "2|MS-PYTHON|1.2.3+rc|arm64|Linux|Linux 6.1.0+|CPython 3.12.3|A|FF"
@@ -378,7 +378,7 @@ mod tests {
             context.user_agent.application_id = id;
             context.user_agent.driver_properties = flags;
 
-            let feature = UserAgentFeature::build(&context, &environment);
+            let feature = UserAgentFeature::with_environment(&context, &environment);
             let parts: Vec<_> = feature.payload.split('|').collect();
 
             assert_eq!(parts.len(), 9);
