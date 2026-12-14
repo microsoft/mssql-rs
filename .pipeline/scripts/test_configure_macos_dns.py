@@ -9,14 +9,17 @@ in Build_Linux without external dependencies (stdlib only).
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -177,6 +180,11 @@ for arg in "$@"; do
   esac
 done
 printf 'curl %s\\n' "$url" >> "$FAKE_CALL_LOG"
+if [ "${FAKE_CURL_INT:-0}" = "1" ]; then
+  echo "simulated SIGINT during curl verification" >&2
+  kill -INT "$PPID"
+  exit 0
+fi
 if [ "${FAKE_CURL_FAIL:-0}" = "1" ]; then
   exit 6
 fi
@@ -184,10 +192,23 @@ echo "  curl OK   $url http=200 dns=0.004s total=0.030s"
 """
 
 SITECUSTOMIZE = """\
-import os, socket, time
+import os, signal, socket, time
 _orig_getaddrinfo = socket.getaddrinfo
 def _fake_getaddrinfo(host, port, *args, **kwargs):
+    pid_file = os.environ.get("FAKE_GETADDRINFO_PID_FILE")
+    if pid_file:
+        tmp = pid_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()) + "\\n")
+        os.replace(tmp, pid_file)
     if os.environ.get("FAKE_GETADDRINFO_HANG") == "1":
+        for sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    signal.signal(sig, signal.SIG_IGN)
+                except (OSError, ValueError):
+                    pass
         time.sleep(60)
     if os.environ.get("FAKE_GETADDRINFO_FAIL") == "1":
         raise socket.gaierror(8, "nodename nor servname provided, or not known")
@@ -196,6 +217,45 @@ def _fake_getaddrinfo(host, port, *args, **kwargs):
     return _orig_getaddrinfo(host, port, *args, **kwargs)
 socket.getaddrinfo = _fake_getaddrinfo
 """
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        process_query_limited_info = 0x1000
+        still_active = 259
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_info, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == still_active
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _force_kill_pid(pid: int) -> None:
+    if sys.platform == "win32":
+        process_terminate = 0x0001
+        handle = ctypes.windll.kernel32.OpenProcess(process_terminate, False, pid)
+        if handle:
+            try:
+                ctypes.windll.kernel32.TerminateProcess(handle, 1)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -418,7 +478,7 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             "nameserver 192.168.64.1\n", encoding="utf-8", newline="\n"
         )
 
-    def run_script(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _build_env(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
         existing_py = os.environ.get("PYTHONPATH", "")
         py_path = str(self.site_dir) + (os.pathsep + existing_py if existing_py else "")
         env = {
@@ -436,21 +496,46 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         }
         if extra_env:
             env.update(extra_env)
+        return env
+
+    def _launcher(self, record_shell_pid: bool = False) -> str:
         # Prepend FAKE_BIN inside Bash so Git Bash's own /ucrt64/bin:/usr/bin
         # cannot shadow stubs such as curl on Windows.
-        launcher = (
+        pid_step = (
+            'printf "%s\\n" "$$" > "${FAKE_SHELL_PID_FILE}.tmp"; '
+            'mv "${FAKE_SHELL_PID_FILE}.tmp" "$FAKE_SHELL_PID_FILE"; '
+            if record_shell_pid
+            else ""
+        )
+        return (
             'fake_bin="$FAKE_BIN"; '
             'command -v cygpath >/dev/null 2>&1 && fake_bin="$(cygpath -u "$fake_bin")"; '
             'export PATH="$fake_bin:$PATH"; '
-            'exec bash "$1"'
+            + pid_step
+            + 'exec bash "$1"'
         )
+
+    def run_script(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [BASH, "-c", launcher, "_", str(SCRIPT)],
+            [BASH, "-c", self._launcher(), "_", str(SCRIPT)],
             cwd=REPO_ROOT,
-            env=env,
+            env=self._build_env(extra_env),
             capture_output=True,
             text=True,
             timeout=60,
+        )
+
+    def start_script(
+        self, shell_pid_file: Path, extra_env: dict[str, str] | None = None
+    ) -> subprocess.Popen[str]:
+        env = self._build_env({**(extra_env or {}), "FAKE_SHELL_PID_FILE": str(shell_pid_file)})
+        return subprocess.Popen(
+            [BASH, "-c", self._launcher(record_shell_pid=True), "_", str(SCRIPT)],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
 
     def setdns_calls(self) -> list[list[str]]:
@@ -511,6 +596,45 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(self.setdns_calls(), [])
         self.assertIn("Invalid MACOS_DNS_RESOLV_CONF", res.stdout)
+
+    def _make_symlink(self, target: Path, link_path: Path) -> None:
+        try:
+            os.symlink(target, link_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unavailable on this host: {exc}")
+
+    def test_dangling_and_valid_symlink_resolv_conf_handling(self) -> None:
+        dangling = self.root / "dangling-resolv.conf"
+        self._make_symlink(self.root / "missing-resolv.conf", dangling)
+        res = self.run_script({"MACOS_DNS_RESOLV_CONF": str(dangling)})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]],
+        )
+        self.assertNotIn("Invalid MACOS_DNS_RESOLV_CONF", res.stdout)
+        self.assertIn("active and verified", res.stdout)
+
+        # Valid symlink to regular file: discovery must read through it when scutil is empty.
+        self.setdns_log.unlink(missing_ok=True)
+        self.scutil_file.write_text("DNS configuration\n", encoding="utf-8", newline="\n")
+        valid_link = self.root / "valid-resolv.conf"
+        self._make_symlink(self.resolv_file, valid_link)
+        res_valid = self.run_script({"MACOS_DNS_RESOLV_CONF": str(valid_link)})
+        self.assertEqual(res_valid.returncode, 0, res_valid.stdout + res_valid.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]],
+        )
+
+        # Symlink pointing to a directory must still be rejected without mutation.
+        self.setdns_log.unlink(missing_ok=True)
+        dir_link = self.root / "dir-resolv.conf"
+        self._make_symlink(self.root, dir_link)
+        res_dir = self.run_script({"MACOS_DNS_RESOLV_CONF": str(dir_link)})
+        self.assertEqual(res_dir.returncode, 0, res_dir.stdout + res_dir.stderr)
+        self.assertEqual(self.setdns_calls(), [])
+        self.assertIn("Invalid MACOS_DNS_RESOLV_CONF", res_dir.stdout)
 
     def test_accepts_timeout_boundaries_and_settle_upper_bound(self) -> None:
         for timeout in ("1", "300"):
@@ -588,6 +712,89 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             ],
         )
         self.assertIn("simulated cancellation after mutation", res.stderr)
+        self.assertNotIn("active and verified", res.stdout)
+
+    def _interrupt_during_verification(
+        self, sig_name: str, expected_exit: int, expected_restore: list[str]
+    ) -> None:
+        shell_pid_file = self.root / f"shell-{sig_name}.pid"
+        verifier_pid_file = self.root / f"verifier-{sig_name}.pid"
+        proc = self.start_script(
+            shell_pid_file,
+            {
+                "FAKE_GETADDRINFO_HANG": "1",
+                "FAKE_GETADDRINFO_PID_FILE": str(verifier_pid_file),
+                "MACOS_DNS_VERIFY_TIMEOUT_SECONDS": "60",
+            },
+        )
+        verifier_pid: int | None = None
+        eof_reached = False
+        stdout = ""
+        stderr = ""
+        try:
+            deadline = time.monotonic() + 30
+            while not verifier_pid_file.exists() and time.monotonic() < deadline:
+                self.assertIsNone(
+                    proc.poll(),
+                    "Script exited before reaching getaddrinfo verification",
+                )
+                time.sleep(0.05)
+            self.assertTrue(verifier_pid_file.exists(), "Verifier PID file was never written")
+            self.assertTrue(shell_pid_file.exists(), "Shell PID file was never written")
+            shell_pid = shell_pid_file.read_text(encoding="utf-8").strip()
+            verifier_pid = int(verifier_pid_file.read_text(encoding="utf-8").strip())
+
+            subprocess.run(
+                [BASH, "-c", 'kill -s "$1" "$2"', "_", sig_name, shell_pid],
+                check=True,
+                timeout=10,
+            )
+            rc = proc.wait(timeout=15)
+            alive_after = _is_pid_alive(verifier_pid)
+            try:
+                stdout, stderr = proc.communicate(timeout=3)
+                eof_reached = True
+            except subprocess.TimeoutExpired:
+                eof_reached = False
+        finally:
+            if verifier_pid is not None and _is_pid_alive(verifier_pid):
+                _force_kill_pid(verifier_pid)
+            if proc.poll() is None:
+                proc.kill()
+            if not eof_reached:
+                stdout, stderr = proc.communicate(timeout=10)
+
+        self.assertEqual(rc, expected_exit, stdout + stderr)
+        self.assertFalse(
+            alive_after,
+            f"Python verifier (pid {verifier_pid}) survived SIG{sig_name} during run_bounded",
+        )
+        self.assertTrue(
+            eof_reached,
+            f"Output pipes stayed open after SIG{sig_name} (orphaned verifier process group)",
+        )
+        self.assertEqual(len(self.setdns_calls()), 2, stdout + stderr)
+        self.assertEqual(self.setdns_calls()[-1], expected_restore, stdout + stderr)
+        self.assertNotIn("active and verified", stdout)
+
+    def test_sigint_during_verification_rolls_back_dns_and_kills_verifier(self) -> None:
+        self._interrupt_during_verification("INT", 130, ["Ethernet", "Empty"])
+
+    def test_sighup_during_verification_restores_static_dns_and_kills_verifier(self) -> None:
+        self.getdns_file.write_text("10.0.0.53\n", encoding="utf-8", newline="\n")
+        self._interrupt_during_verification("HUP", 129, ["Ethernet", "10.0.0.53"])
+
+    def test_sigint_during_curl_after_run_bounded_still_rolls_back_dns(self) -> None:
+        res = self.run_script({"FAKE_CURL_INT": "1"})
+        self.assertEqual(res.returncode, 130, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [
+                ["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"],
+                ["Ethernet", "Empty"],
+            ],
+        )
+        self.assertIn("simulated SIGINT during curl verification", res.stderr)
         self.assertNotIn("active and verified", res.stdout)
 
     def test_partial_candidate_reachability_uses_only_working_resolver(self) -> None:

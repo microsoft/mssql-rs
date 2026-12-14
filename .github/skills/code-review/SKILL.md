@@ -454,14 +454,21 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   parsed values (rejecting diagnostic text), preserves validated authoritative static
   settings in the fallback list independently of secondary discovery, bounds blocking
   post-mutation verification probes with a process-level deadline, validates all
-  overrides before mutation, arms cleanup before entering the mutation-to-verification
+  overrides before mutation (using symlink-following existence checks like `exists`, not
+  `lexists`, when an optional OS config path such as `/etc/resolv.conf` may be a
+  dangling symlink), arms cleanup before entering the mutation-to-verification
   window (including unexpected exits and handled signals), and fails closed
   (`exit 1`) if rollback itself fails after failed verification rather than swallowing
-  rollback errors with `|| true`. Require unit tests for a failing or malformed snapshot,
-  failed secondary discovery with static config, a stalled verification probe, and each
-  rollback branch returning non-zero. Inject invalid configuration and an unexpected
-  post-mutation abort: does the former avoid mutation and the latter restore the exact
-  snapshot, preserve failure status, and fail closed if restoration fails?
+  rollback errors with `|| true`. When a timeout or helper wrapper isolates a child in its
+  own process group, ask whether it cleans up that process group on every cancellation
+  signal the caller handles (`TERM`, `INT`, `HUP`) — preserving exit status and restoring
+  prior traps on return — rather than only `TERM`. Require unit tests for a failing or
+  malformed snapshot, failed secondary discovery with static config, a stalled
+  verification probe, each rollback branch returning non-zero, and signal interruption
+  during a bounded child asserting both rollback and child-group termination (plus pipe
+  EOF). Inject invalid configuration and an unexpected post-mutation abort: does the
+  former avoid mutation and the latter restore the exact snapshot, preserve failure
+  status, and fail closed if restoration fails?
 - **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
   must stay evergreen.** When a setup step covers every job on a pool or image family, a
   hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`

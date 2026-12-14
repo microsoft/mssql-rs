@@ -49,7 +49,7 @@ path = sys.argv[3]
 if not os.path.isabs(path) or "\n" in path or "\r" in path:
     print("##[warning]Invalid MACOS_DNS_RESOLV_CONF: expected an absolute file path; leaving DNS unchanged.")
     sys.exit(1)
-if os.path.lexists(path):
+if os.path.exists(path):
     try:
         if not os.path.isfile(path):
             raise OSError("not a regular file")
@@ -312,6 +312,7 @@ restore_dns() {
 cleanup_dns() {
   local status=$?
   trap - EXIT
+  trap '' TERM INT HUP
   # A failed diagnostic must not interrupt restoration during shell teardown.
   set +e
   if [ "$dns_pending" -eq 1 ]; then
@@ -328,6 +329,7 @@ dns_pending=1
 trap cleanup_dns EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+trap 'exit 129' HUP
 if ! sudo -n networksetup -setdnsservers "$SERVICE" "${TARGET_DNS[@]}"; then
   dns_pending=0
   echo "##[warning]sudo networksetup -setdnsservers failed; leaving DNS unchanged."
@@ -390,5 +392,5 @@ if [ "$verify_ok" -ne 1 ]; then
   exit 0
 fi
 
-trap - EXIT TERM INT
+trap - EXIT TERM INT HUP
 echo "macOS fallback DNS active and verified on '$SERVICE': ${TARGET_DNS[*]}"

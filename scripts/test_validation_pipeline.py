@@ -1511,6 +1511,124 @@ run_bounded 60 bash -c 'sleep 30'
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(("sig", "expected_exit"), [("TERM", 143), ("INT", 130), ("HUP", 129)])
+def test_run_bounded_stops_process_group_on_signal(tmp_path, sig, expected_exit):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    shell_pid_file = tmp_path / "shell.pid"
+    child_pid_file = tmp_path / "child.pid"
+    grand_pid_file = tmp_path / "grand.pid"
+    command = (
+        "set -euo pipefail; "
+        'printf "%s\\n" "$$" > shell.pid.tmp; mv shell.pid.tmp shell.pid; '
+        'trap \'echo "EXIT_RC=$?"\' EXIT; '
+        f"trap 'exit {expected_exit}' {sig}; "
+        ". ./run-bounded.sh; "
+        "run_bounded 60 bash -c '"
+        'trap "" TERM INT HUP; '
+        'printf "%s\\n" "$$" > child.pid.tmp; mv child.pid.tmp child.pid; '
+        'sleep 30 & printf "%s\\n" "$!" > grand.pid.tmp; mv grand.pid.tmp grand.pid; '
+        "wait'"
+    )
+    proc = subprocess.Popen(
+        [_BASH, "-c", command],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = ""
+    grand_pid = ""
+    eof_reached = False
+    stdout = ""
+    stderr = ""
+    try:
+        deadline = time.monotonic() + 10
+        while not grand_pid_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, "Shell exited before bounded child started"
+            time.sleep(0.05)
+        assert shell_pid_file.exists() and child_pid_file.exists() and grand_pid_file.exists()
+        shell_pid = shell_pid_file.read_text(encoding="utf-8").strip()
+        child_pid = child_pid_file.read_text(encoding="utf-8").strip()
+        grand_pid = grand_pid_file.read_text(encoding="utf-8").strip()
+        assert child_pid.isdecimal() and grand_pid.isdecimal()
+
+        subprocess.run(
+            [_BASH, "-c", 'kill -s "$1" "$2"', "_", sig, shell_pid],
+            check=True,
+            timeout=10,
+        )
+        rc = proc.wait(timeout=15)
+        child_alive = subprocess.run(
+            [_BASH, "-c", 'kill -0 "$1" 2>/dev/null', "_", child_pid],
+            capture_output=True, text=True, timeout=10,
+        ).returncode == 0
+        grand_alive = subprocess.run(
+            [_BASH, "-c", 'kill -0 "$1" 2>/dev/null', "_", grand_pid],
+            capture_output=True, text=True, timeout=10,
+        ).returncode == 0
+        try:
+            stdout, stderr = proc.communicate(timeout=3)
+            eof_reached = True
+        except subprocess.TimeoutExpired:
+            eof_reached = False
+    finally:
+        for pid in (child_pid, grand_pid):
+            if pid:
+                subprocess.run(
+                    [_BASH, "-c", 'kill -KILL -- "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null || true', "_", pid],
+                    capture_output=True, text=True, timeout=10,
+                )
+        if proc.poll() is None:
+            proc.kill()
+        if not eof_reached:
+            stdout, stderr = proc.communicate(timeout=10)
+
+    assert rc == expected_exit, stdout + stderr
+    assert not child_alive, f"Bounded child survived SIG{sig}"
+    assert not grand_alive, f"Bounded grandchild survived SIG{sig}"
+    assert eof_reached, f"Pipes stayed open after SIG{sig}"
+    assert f"EXIT_RC={expected_exit}" in stdout.splitlines(), stdout + stderr
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(("timed_out", "expected_rc"), [(False, 0), (False, 7), (True, 124)])
+def test_run_bounded_preserves_int_and_hup_traps(tmp_path, timed_out, expected_rc):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    body = "run_bounded 1 sleep 30" if timed_out else f"run_bounded 10 bash -c 'exit {expected_rc}'"
+    command = (
+        "set -euo pipefail; . ./run-bounded.sh; "
+        "trap 'echo prior-int' INT; trap 'echo prior-hup' HUP; "
+        f"if {body}; then rc=0; else rc=$?; fi; "
+        'kill -INT "$$"; kill -HUP "$$"; exit "$rc"'
+    )
+    result = subprocess.run(
+        [_BASH, "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == expected_rc, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert "prior-int" in lines, result.stdout + result.stderr
+    assert "prior-hup" in lines, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_run_bounded_clears_unset_signal_traps_on_return(tmp_path):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    command = (
+        "set -euo pipefail; . ./run-bounded.sh; "
+        "run_bounded 10 true; "
+        'printf "TERM=%s\\nINT=%s\\nHUP=%s\\n" "$(trap -p TERM)" "$(trap -p INT)" "$(trap -p HUP)"'
+    )
+    result = subprocess.run(
+        [_BASH, "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ["TERM=", "INT=", "HUP="]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("finished", [False, True])
 def test_background_step_stop_handles_missing_or_completed_work(tmp_path, finished):
     if finished:

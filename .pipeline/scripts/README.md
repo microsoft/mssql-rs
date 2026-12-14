@@ -396,7 +396,9 @@ Sourced helper providing `run_bounded <seconds> <command...>`. macOS ships no
 coreutils `timeout`, so long-running commands are bounded by running them in the
 background and killing them on overrun. Deadlines use elapsed wall-clock time,
 not the number of polling sleeps, so scheduling delays count too. Returns 124
-on timeout. On external SIGTERM, it stops the bounded process group before exiting.
+on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
+process group before exiting (`143`, `130`, or `129`), allowing any caller
+`EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
 
 ### configure-macos-dns.sh
 Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
@@ -421,7 +423,7 @@ pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
 output, external UDP port 53 is unreachable, `sudo -n` is denied, or
 post-change verification fails and rollback succeeds. An `EXIT` guard restores
 the original static servers or DHCP `Empty` on unexpected failures or handled
-`TERM`/`INT` signals before verification completes, preserving the failure status.
+`TERM`/`INT`/`HUP` signals before verification completes, preserving the failure status.
 Failed restoration emits `##vso[task.logissue type=error]` and exits `1`, so
 downstream steps never run on unverified mutated DNS. Forced termination (`KILL`)
 or loss of the agent cannot run shell cleanup.
@@ -430,8 +432,10 @@ or loss of the agent cannot run shell cleanup.
 range 1..300), `MACOS_DNS_SETTLE_SECONDS` (default 1, range 0..60) must be
 decimal integers without leading zeros. `MACOS_DNS_RESOLV_CONF` (default
 `/etc/resolv.conf`) must be an absolute path, without line breaks, to a readable
-UTF-8 regular file if present; a missing file is allowed because resolver
-discovery also uses `scutil` and the authoritative static-DNS snapshot.
+UTF-8 regular file if present; a missing file or dangling symlink (such as
+`/etc/resolv.conf -> /var/run/resolv.conf` on macOS when no resolver is
+configured) is allowed because resolver discovery also uses `scutil` and the
+authoritative static-DNS snapshot.
 Invalid overrides warn and exit `0` before any mutation.
 Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
 wiring scanner).
