@@ -823,7 +823,8 @@ mod tests {
         assert_eq!(parts[0], "2");
         assert_eq!(parts.get(1), Some(&ODBC_USER_AGENT_LIBRARY_NAME));
         assert_eq!(parts.get(2), Some(&ODBC_DRIVER_VERSION_STRING));
-        assert_eq!(&parts[7..], ["0", "0"]);
+        assert_eq!(parts[7], "0");
+        assert_eq!(parts[8], "0");
 
         let _ = shutdown_tx.send(());
         let _ = server_runtime

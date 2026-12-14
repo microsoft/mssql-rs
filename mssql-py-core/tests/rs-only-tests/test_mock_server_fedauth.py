@@ -289,7 +289,8 @@ class TestMockServerFedAuth:
             assert parts[0] == "2"
             assert parts[1] == "MS-PYTHON", f"Expected MS-PYTHON but got {parts[1]}"
             assert parts[6].startswith("Python "), f"Expected Python globally cached runtime details, but got {parts[6]}"
-            assert parts[7:] == ["0", "0"]
+            assert parts[7] == "0"
+            assert parts[8] == "0"
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

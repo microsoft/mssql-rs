@@ -321,7 +321,8 @@ mod tests {
         assert!(!parts[3].is_empty()); // Arch
         assert!(!parts[4].is_empty()); // OS Type
         assert!(!parts[6].is_empty()); // Runtime
-        assert_eq!(&parts[7..], ["0", "0"]);
+        assert_eq!(parts[7], "0");
+        assert_eq!(parts[8], "0");
     }
 
     #[test]
@@ -329,11 +330,11 @@ mod tests {
         let mut context = ClientContext::default();
         context.user_agent.set_runtime("|R".repeat(50));
 
-        for (id, flags, expected) in [
-            (10, 0, "A|0"),
-            (0, 15, "0|F"),
-            (u16::MAX, u64::MAX, "FFFF|FFFFFFFFFFFFFFFF"),
-            (0, 0, "0|0"),
+        for (id, flags, expected_id, expected_flags) in [
+            (10, 0, "A", "0"),
+            (0, 15, "0", "F"),
+            (u16::MAX, u64::MAX, "FFFF", "FFFFFFFFFFFFFFFF"),
+            (0, 0, "0", "0"),
         ] {
             context.user_agent.application_id = id;
             context.user_agent.driver_properties = flags;
@@ -341,7 +342,8 @@ mod tests {
             let parts: Vec<_> = feature.payload.split('|').collect();
             assert_eq!(parts.len(), 9);
             assert_eq!(parts[6], "R".repeat(44));
-            assert_eq!(parts[7..].join("|"), expected);
+            assert_eq!(parts[7], expected_id);
+            assert_eq!(parts[8], expected_flags);
         }
     }
 

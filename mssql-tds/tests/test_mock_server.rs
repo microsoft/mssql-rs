@@ -1118,7 +1118,7 @@ mod mock_server_tests {
     async fn check_user_agent(
         mut context: ClientContext,
         driver: &str,
-        metadata: [&str; 2],
+        [application_id, driver_properties]: [&str; 2],
     ) -> Result<(), Box<dyn std::error::Error>> {
         init_tracing();
 
@@ -1163,7 +1163,8 @@ mod mock_server_tests {
         let fields: Vec<_> = agent.split('|').collect();
         assert_eq!(fields.len(), 9);
         assert_eq!(&fields[..2], ["2", driver]);
-        assert_eq!(&fields[7..], metadata);
+        assert_eq!(fields[7], application_id);
+        assert_eq!(fields[8], driver_properties);
         drop(store);
 
         // Cleanup
