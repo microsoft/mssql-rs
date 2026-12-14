@@ -5035,24 +5035,29 @@ mod tests {
         assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_COLUMN);
     }
 
-    /// No `SQL_GD_BOUND`: a bound column is never returned again. This driver
-    /// answers `SQL_NO_DATA`, as for a column `SQLGetData` already finished;
-    /// msodbcsql answers `07009` (AB#51614).
+    /// No `SQL_GD_BOUND`: a bound column is not returned. A bound column
+    /// before the last one the fetch read is `07009`, as in msodbcsql. The last
+    /// bound column answers `SQL_NO_DATA`, as for a column `SQLGetData` already
+    /// finished; msodbcsql answers `07009` (AB#51614).
     #[test]
     fn getdata_extensions_bound_does_not_return_a_bound_column() {
         let h = TestHandles::with_env_dbc_stmt();
         let _server = getdata_extensions_server(&h);
-        let (mut bound, mut indicator) = ([-1_i32], [-99 as SqlLen]);
-        getdata_extensions_bind(&h, 1, &mut bound, &mut indicator);
+        let (mut first, mut first_indicator) = ([-1_i32], [-99 as SqlLen]);
+        let (mut second, mut second_indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 1, &mut first, &mut first_indicator);
+        getdata_extensions_bind(&h, 2, &mut second, &mut second_indicator);
         getdata_extensions_execute(&h);
         assert_eq!(
             unsafe { crate::api::exports::SQLFetch(h.stmt) },
             SQL_SUCCESS
         );
-        assert_eq!((bound, indicator), ([10], [4]));
+        assert_eq!((first, second), ([10], [20]));
 
-        assert_eq!(getdata_extensions_read(&h, 1), (SQL_NO_DATA, -1, -99));
-        assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_NO_DATA, -1, -99));
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
         assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BOUND);
     }
 

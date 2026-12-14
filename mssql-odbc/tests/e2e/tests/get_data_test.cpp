@@ -1920,11 +1920,43 @@ ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAColumnBeforeABoundOneIsReje
     EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
 }
 
-// No SQL_GD_BOUND: SQLGetData does not return a bound column. This driver
-// reports SQL_NO_DATA, as for a column SQLGetData already finished; msodbcsql
-// reports 07009, so the msodbcsql run is skipped until AB#51614 aligns them.
-// The next unbound column is still read.
-ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsABoundColumnIsNotReturned,
+// No SQL_GD_BOUND: SQLGetData does not return a bound column before the last
+// bound one; both drivers refuse it with 07009. The next unbound column is still
+// read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAnEarlierBoundColumnIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER first = -1;
+    SQLINTEGER second = -1;
+    SQLLEN firstIndicator = -99;
+    SQLLEN secondIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &first, 0, &firstIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_SLONG, &second, 0, &secondIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(10, first);
+    EXPECT_EQ(20, second);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 3);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(30, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// The last bound column is not returned either. This driver reports
+// SQL_NO_DATA, as for a column SQLGetData already finished; msodbcsql reports
+// 07009, so the msodbcsql run is skipped until AB#51614 aligns them. The next
+// unbound column is still read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsTheLastBoundColumnIsNotReturned,
                   odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 

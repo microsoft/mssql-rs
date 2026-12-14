@@ -197,7 +197,7 @@ defaults off (`sqlcconn.cpp:5780-5781`). Measured against retail msodbcsql18
 | Bit | msodbcsql default | mssql-odbc | Status |
 |---|---|---|---|
 | `SQL_GD_ANY_COLUMN`, `SQL_GD_ANY_ORDER` | Off; on with option 1404 | Not implemented. Option 1404 is refused with `HYC00`. | Both drivers refuse the access with `07009` by default, so neither advertises these bits. |
-| `SQL_GD_BOUND` | Off; on with option 1404 | Not implemented | Gap. A bound column read through `SQLGetData` returns `SQL_NO_DATA` here and `07009` from msodbcsql. [AB#51614](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51614) owns the SQLSTATE. |
+| `SQL_GD_BOUND` | Off; on with option 1404 | Not implemented | Gap. `SQLGetData` on the last bound column returns `SQL_NO_DATA` here and `07009` from msodbcsql; an earlier bound column already returns `07009` from both. [AB#51614](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51614) owns the SQLSTATE. |
 | `SQL_GD_BLOCK` | On | Not implemented | Gap owned by Phase 10 (scrollable cursors and `SQLSetPos`) in `plan.md`. With a multi-row rowset this driver returns `24000`; msodbcsql returns `HY109` on a forward-only cursor (`sqlcdata.cpp:275-281`). AB#51614 owns the SQLSTATE. |
 | `SQL_GD_OUTPUT_PARAMS` | On for ODBC 3.8 applications | Not implemented. Streamed output parameters are refused with `HYC00`. | Gap owned by the Phase 4 streamed-output limitation in `plan.md`. When implemented, report it only to ODBC 3.8 applications, as msodbcsql does. |
 
@@ -298,7 +298,7 @@ checks the option. The `getdata_extensions_*` tests in `get_data.rs` and
 missing extension's refusal and that the reported mask leaves its bit clear.
 In E2E, `GetDataExtensionsLeaveTheOptInBitsClear` runs on both drivers under
 ODBC 3.8 and 3.0, and `GetDataExtensionsDescribeThisDriver` pins this driver's
-`0`. The four `GetDataExtensions*` cases in `get_data_test.cpp` run in every
-connection mode. The any-order and any-column cases run on both drivers. The
-bound and block cases skip the msodbcsql run until AB#51614 aligns their
-results.
+`0`. The five `GetDataExtensions*` cases in `get_data_test.cpp` run in every
+connection mode. The any-order, any-column and earlier-bound-column cases run
+on both drivers. The last-bound-column and block cases skip the msodbcsql run
+until AB#51614 aligns their results.
