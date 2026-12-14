@@ -22,6 +22,7 @@ mod async_query_recovery;
 mod async_runtime;
 mod async_session;
 mod async_tracing;
+mod async_tvp;
 mod bulkcopy;
 mod connection;
 mod connection_key;
@@ -129,6 +130,9 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<async_pool::PyAsyncPool>()?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;
     m.add_class::<async_parameters::PyTableValuedParameter>()?;
+    m.add_class::<async_tvp::PyStreamingTableValuedParameter>()?;
+    m.add("_ASYNC_STREAMING_TVP_VERSION", 1)?;
+    m.add("_ASYNC_JSON_RESULT_VERSION", 1)?;
     async_errors::add_exceptions(m)?;
     // SQL Server-specific TDS type tokens accepted by setinputsizes().
     m.add("SQL_MONEY", 60)?;

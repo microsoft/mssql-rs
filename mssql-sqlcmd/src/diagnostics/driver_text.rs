@@ -23,8 +23,9 @@
 use super::target::Protocol;
 use super::{BROWSER_REQUEST, Check, CheckId, DAC_PORT, Encrypt, ErrorRecord, LocalizedText, Skip};
 
-/// The client that made the connection attempt, as sqlcmd's error lines name it.
-pub const CLIENT: &str = "mssql-tds";
+/// What sqlcmd's error lines name as the source of an error that comes from
+/// diagnose's own checks.
+pub const CLIENT: &str = "sqlcmd diagnose";
 
 /// SNI error 26, with the fixed status SNI shows when its SQL Server Browser
 /// lookup fails: no answer, an answer it cannot parse, or a host name that
@@ -308,7 +309,7 @@ fn text(
             pipe_text("Shared Memory Provider: ", record)
         }
         ("os", _) if protocol.is_none_or(Protocol::uses_tcp) => tcp_code(record, windows).map(tcp),
-        ("tls", _) => tls_text(&record.message.render("en-US"), windows)
+        ("tls", _) => tls_text(record.library_text.as_deref()?, windows)
             .map(|t| driver(format!("SSL Provider: {t}"))),
         _ => None,
     }
@@ -562,7 +563,10 @@ mod tests {
     use super::*;
 
     fn record(source: &'static str, check: CheckId, message: &str) -> ErrorRecord {
-        ErrorRecord::new(source, check, message)
+        let mut record = ErrorRecord::new(source, check, message);
+        // A TLS record's driver wording is read from the library's text.
+        record.library_text = (source == "tls").then(|| message.to_string());
+        record
     }
 
     fn os(check: CheckId, code: &str, os_error: Option<i32>, message: &str) -> ErrorRecord {
@@ -1230,14 +1234,14 @@ mod tests {
     }
 
     /// A LocalDB instance that did not start never reached its pipe: the
-    /// record keeps the client's message (the driver's LocalDB line takes its
-    /// text from LocalDB, empty for an instance that does not exist), and the
+    /// record keeps the client's message, in plain words (the driver's LocalDB
+    /// line takes its text from LocalDB, empty for an instance that does not
+    /// exist), and the
     /// driver's network summary follows, as for any transport that did not
     /// open. Checked live against ODBC Driver 18's sqlcmd.
     #[test]
     fn a_localdb_instance_that_did_not_start_gets_the_network_summary() {
-        let message = "IO error: LocalDBStartInstance failed for instance 'NoSuchInstance' \
-             with error code: 0x89C50107";
+        let message = "the LocalDB instance could not be started";
         // At the connection attempt, or below it (`networkReachability`),
         // where the failure is the reachability check's.
         for (id, windows) in [

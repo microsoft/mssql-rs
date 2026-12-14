@@ -84,6 +84,30 @@ while the feature is unreleased; there is no released-contract migration.
   `Sqlcmd: Error: <source> : <text>`, has `source` (e.g. `Microsoft ODBC Driver
   18 for SQL Server`, or `Sqlcmd`) and `text`. The ODBC SQLSTATE is not
   written, as the console does not show it.
+- **Server lists** (proposal, under 1.0 like the rest while unreleased).
+  `sqlcmd -L` and `-Lc` (which differ only in the text "Servers:" heading)
+  list the servers the platform's discovery found, without logging in or
+  running a query. A successful discovery is one entry,
+  `{ "type": "serverList", "servers": [ "HOST1", "HOST2\\INST" ] }`: the names
+  as strings, in the order found, duplicates and any empty names kept, one per
+  line. Nothing found is `"servers": []`, present and empty, which is not a
+  failure. A failed discovery has no `serverList`: the errors sqlcmd reports are
+  ordinary `error` entries, with the usual `exitCode` and `operationOutcome`.
+  The entry is not a result set or a batch and implies no connection, so
+  `connection` stays what the caller supplied (`null` for what is unknown).
+
+  ```json
+  { "type": "serverList", "servers": [ "HOST1", "HOST2\\INST", "Ünïcode" ] }
+  { "type": "serverList", "servers": [] }
+  ```
+
+  A failed discovery, in a document with `"operationOutcome": "failed"` and
+  `"exitCode": 1`:
+
+  ```json
+  { "type": "error", "source": "Microsoft ODBC Driver 18 for SQL Server",
+    "text": "Unable to browse for servers." }
+  ```
 
 `output` entries follow the order they began. A result set contains all its
 rows, so a message received between rows follows the entire result set rather

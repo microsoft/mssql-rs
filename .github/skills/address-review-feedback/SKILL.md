@@ -1,0 +1,134 @@
+---
+name: address-review-feedback
+description: >-
+  Address PR review comments (Copilot or human) in microsoft/mssql-rs through a fixed
+  protocol: triage, root-cause why the issue was missed, hunt variants, fix, prevent recurrence,
+  and reply with brief executive bullets. Use whenever acting on review threads, including across
+  a stacked PR series.
+---
+
+# Address Review Feedback
+
+A review finding is evidence that a bug class escaped every earlier check. Fixing only the flagged
+line leaves both the class and the blind spot open. Process every thread through the same six
+steps, and answer with the evidence.
+
+## When to use
+
+- Acting on review threads on any mssql-rs PR, from Copilot or a human.
+- Batches of threads across stacked PRs: handle them in one bottom-up round.
+
+## When NOT to use
+
+- Reviewing someone else's PR: use [`code-review`](../code-review/SKILL.md).
+- A question that needs an answer, not a change: reply directly.
+
+## Steps
+
+### 1. Triage
+
+Record one row per thread before touching code (session SQL table `review_triage`, or a scratch
+table in your notes if the host has no session SQL tool: thread id, PR, file:line, class,
+severity, owner, decision).
+
+- **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
+  included, are sometimes wrong, so never fix a claim you haven't reproduced.
+- **Decision:**
+  - `fix`;
+  - `dedupe` (the same class as another thread, so link that thread);
+  - `track` (out of scope: open an issue with a repro);
+  - `decline` (evidence required).
+- **Severity:**
+  - High: wrong results, a hang, a panic, data loss, or security.
+  - Medium: incorrect edge behavior or misleading docs.
+  - Low: test quality or style.
+- **Owner:** the lowest layer that introduced the code. In a stack, fix it there and let the change
+  flow up. Never patch a higher layer for a lower layer's defect.
+
+### 2. Root cause and why it was missed
+
+Two sentences, per [`harvest-lesson`](../harvest-lesson/SKILL.md) step 1:
+
+- **Root cause:** the concrete mechanism.
+- **Escape:** which test, gate or review should have caught it, and why it did not. Classify it as
+  one of these:
+  - *test gap*: the axis or path was never exercised;
+  - *weak oracle*: a test ran the path but could not fail
+    ([`audit-test-honesty`](../audit-test-honesty/SKILL.md));
+  - *gate gap*: a check existed but its scope excluded this case;
+  - *environment gap*: the path is only reachable in CI, on live SQL Server, or on another platform;
+  - *spec ambiguity*: see [`spec-ambiguity-ledger`](../spec-ambiguity-ledger/SKILL.md);
+  - *carve/merge defect*: introduced while splitting, rebasing, or resolving a merge.
+
+### 3. Hunt variants
+
+Run [`variant-hunting`](../variant-hunting/SKILL.md) on the class, not on the line. Look for the same
+mechanism in sibling request paths, crates and bindings, and in every layer of a stack. Record
+each candidate as covered, gap (add a test), or bug (fix now, or track with a repro).
+
+### 4. Fix
+
+- Make the smallest change that fixes the class at its owner, with an independent-oracle regression
+  test that fails on the pre-fix code (falsify it).
+- Fix every in-scope variant in the same change.
+- Validate with `.\scripts\bfmt.ps1`, `.\scripts\bclippy.ps1` and the targeted `cargo nextest`
+  suites. In a stack, rebase the upper layers bottom-up and re-run their checks.
+- Quote each check's exit code from its full log, run on the final head. A filtered or remembered
+  pass is not evidence.
+
+### 5. Prevent recurrence
+
+A **prevention** is a durable change to guidance (a skill, instruction, agent or prompt) or to an
+automated gate, so the next author, reviewer or agent recognizes the *class* and writes the right
+tests up front. It names four things:
+
+- the generic **pattern**, with no function, test or PR names;
+- the **audit question** that exposes it;
+- the **required test shape** that pins it;
+- its **home**: the file and section, plus the commit.
+
+The step-4 regression test is evidence that this fix works, not prevention. In the same change,
+land the guidance in the home for the escape class
+([`harvest-lesson`](../harvest-lesson/SKILL.md) step 4):
+
+| Escape | Guidance home |
+|---|---|
+| Test gap | The crate's `.github/instructions/` file (the rule and its test shape), and the missed axis in [`variant-hunting`](../variant-hunting/SKILL.md) step 1 |
+| Weak oracle | The smell and its mutant in [`audit-test-honesty`](../audit-test-honesty/SKILL.md) |
+| Gate gap | The CI step, lint or script check, widened; the evidence it requires in [`definition-of-done`](../definition-of-done/SKILL.md) |
+| Environment gap | A local or CI job that reaches the path, named in the crate's instructions; the transport axis in [`variant-hunting`](../variant-hunting/SKILL.md) step 1; a test leg per transport, or a named gap, in [`definition-of-done`](../definition-of-done/SKILL.md) |
+| Spec ambiguity | A [`spec-ambiguity-ledger`](../spec-ambiguity-ledger/SKILL.md) entry plus a spec-cited comment |
+| Process or carve defect | The skill or instruction that owns the step that failed |
+
+When a reviewer could have caught the class, also add its audit question to
+[`code-review`](../code-review/SKILL.md) "Where Reviews Have Failed to Look".
+
+Before pushing, apply each prevention that lands in the round to the round's own diff: audit all of
+the changed code for the pattern the new guidance names, not only the spot the finding named.
+
+### 6. Reply
+
+Reply inside the thread, not as a top-level PR comment. Use brief, technical, executive bullets:
+one line each, at most six.
+
+- **Fix:** what changed (`sha`)
+- **Root cause:** the mechanism
+- **Why missed:** escape class, then the specific gap
+- **Variants:** how many were found, then fixed / tracked #issue / none
+- **Regression test:** the test that failed before the fix, and how it was falsified
+- **Prevention:** pattern → home § section (`sha`)
+
+For `decline`, give only **Decision** and **Evidence** bullets. For `dedupe`, link the owning
+thread. Resolve the thread only after the fix is pushed and its validation is green.
+
+After a round, give the author one summary: per PR, counts by decision and escape class, plus the
+preventions that landed, listed by home (file and section).
+
+## Validate
+
+- Every thread has a triage row and a decision. No thread is resolved without a pushed fix or a
+  stated reason.
+- Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
+- A prevention landed in the same change for every escaped class.
+- Prevention names a pattern and a guidance home, never a specific test or function.
+- Replies follow the template and link the commits, tests and issues.

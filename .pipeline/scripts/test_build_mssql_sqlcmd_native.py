@@ -47,11 +47,14 @@ elif args and args[0] == "rustc":
 # Stand in for the link check's tools. cc records the libraries it links and
 # fails with FAKE_CC_FAIL; nm fails with FAKE_NM_FAIL or lists no API with
 # FAKE_NM_EMPTY; readelf reports FAKE_NEEDED as a needed library and fails with
-# FAKE_READELF_FAIL.
+# FAKE_READELF_FAIL. cc ignores calls without -o: CodeQL's C/C++ tracer probes
+# the compiler (--version, -version --help, ...) after the link, and those must
+# not overwrite the recorded link.
 FAKE_CC = """\
 #!/usr/bin/env bash
 out=""; prev=""
 for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] || exit 0
 printf '%s\\n' "$*" > "$FAKE_CC_LOG"
 [ -n "${FAKE_CC_FAIL:-}" ] && { echo "undefined reference to \\`SSL_new'" >&2; exit 1; }
 : > "$out"
@@ -149,6 +152,15 @@ class StagesFromCargosTargetDirectory(unittest.TestCase):
         self.assertIn(str(native / "libmssql_sqlcmd.a"), linked)
         self.assertTrue(linked.rstrip().endswith("-lgcc_s -lpthread -ldl -lc"), linked)
         self.assertNotIn("-lssl", linked)
+
+    def test_compiler_probes_keep_the_recorded_link(self):
+        self.assert_staged_fresh(self.build())
+        log = self.root / "cc.log"
+        linked = log.read_text(encoding="utf-8")
+        cc = self.root / "bin" / "cc"
+        for probe in (["--version"], ["--help"], ["-version", "--help"]):
+            subprocess.run([str(cc), *probe], env=self.env, check=True, cwd=self.root)
+        self.assertEqual(log.read_text(encoding="utf-8"), linked)
 
     def test_fails_when_the_archive_does_not_link_without_openssl(self):
         result = self.build(FAKE_CC_FAIL="1")

@@ -169,6 +169,20 @@ def test_recovery_account_switch_during_token_acquisition_prevents_publication(r
     asyncio.run(run())
 
 
+def test_recovery_tenant_comparison_ignores_ascii_case(recovery_auth):
+    async def run():
+        class Credential:
+            async def get_token(self, scope):
+                return SimpleNamespace(token="opaque", expires_on=int(time.time()) + 3600)
+
+        result = await recovery_auth().invoke(
+            Credential(), SPN, STS.replace("tenant", "TENANT")
+        )
+        assert result[0] == "opaque".encode("utf-16-le")
+
+    asyncio.run(run())
+
+
 def test_recovery_cancellation_cancels_task_and_ignores_late_token(recovery_auth):
     async def run():
         retained = recovery_auth()

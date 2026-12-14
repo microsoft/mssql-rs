@@ -8,6 +8,175 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
+  TLS stack reports (Security.framework's messages for an invalid or untrusted
+  certificate chain, an expired or not yet valid certificate, and a host name
+  mismatch, or their `error code <N>` form), so the Connection attempt row,
+  the finding and the JSON `tlsFailure` name the reason on macOS as on other
+  platforms. A certificate valid for longer than macOS's trust policy allows
+  (more than 825 days, or 398 for a certificate from a root that ships with
+  macOS) reads "the server's certificate is
+  valid for longer than this computer accepts" and "TLS failure: certificate
+  valid for longer than allowed", with the JSON `tlsFailure` `trustChain`.
+  The status's symbolic name (for example `errSSLXCertChainInvalid`)
+  is shown like `SEC_E_UNTRUSTED_ROOT`, never the number.
+
+- `mssql-sqlcmd`: the JSON `tlsFailure` of sqlcmd diagnose follows the TLS
+  failure's reason, never the user's input: a certificate file that is missing
+  or unreadable has no `tlsFailure` and no status `code` whatever its path says (a path with
+  "self-signed certificate" no longer reads `trustChain`), and a host name
+  that holds a status or phrase no longer changes the reason, the `code` or
+  the wording.
+
+- `mssql-sqlcmd`: sqlcmd diagnose words the client library's own I/O errors in
+  plain words, in the text and the JSON `errors[].message`: a LocalDB instance
+  that could not be started or queried, or LocalDB that could not be loaded
+  (for example `sqlcmd diagnose -S "(localdb)\typo"`), no longer show the
+  library function names or the hex error code ("the LocalDB instance could
+  not be started"), and any other I/O text naming a library function or a hex
+  code reads "an input or output operation failed". The LocalDB statuses a
+  user can act on (nine, documented for the start and query calls) say why
+  (for example "the LocalDB instance does not exist; check the instance
+  name", "LocalDB is not installed on this
+  computer"), and the JSON `os` record's `code` is the status's name (such as
+  `LOCALDB_ERROR_UNKNOWN_INSTANCE`), never the hex value; other statuses keep
+  the generic sentence and the `code` `failed`. The operating system's own
+  words are unchanged. New message ids are appended to the catalog.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's Connection attempt row no longer calls a
+  pinned certificate that differs from the server's, or a server that
+  presented none, an "untrusted certificate chain": it says "TLS failure:
+  certificate differs from the certificate file" or "TLS failure: no server
+  certificate presented" (the JSON `tlsFailure` stays `trustChain`, unchanged).
+  A server certificate file that could not be read now reads "the server
+  certificate file that was given could not be read: <the operating system's
+  reason>" instead of "the check could not be completed", in the text and JSON
+  reports. New message ids are appended to the catalog.
+
+- `mssql-sqlcmd`: sqlcmd diagnose no longer records the errors of its own
+  evidence attempts after sqlcmd's own connection failed. The evidence login
+  and the TLS-only handshake still add their findings (for example "The TLS
+  handshake failed: ... (SEC_E_UNTRUSTED_ROOT)."), the connection attempt's
+  `tlsFailure`, `failedPhase`, `diagnosticClient` and phases, the
+  classification and the limitations, but their errors no longer appear in
+  the JSON `errors` as `superseded` records: it lists the errors the text
+  report prints (the driver's records and the preliminary checks' own). Keys,
+  values and `contractVersion` (`1.0`) are unchanged; other `superseded`
+  records (a transport sqlcmd moved past) are kept as before.
+
+- `mssql-sqlcmd`: sqlcmd diagnose shows TLS and client failures in plain
+  words. A TLS failure reads "The TLS handshake failed: the server's
+  certificate chain was issued by an authority that is not trusted
+  (SEC_E_UNTRUSTED_ROOT)." instead of echoing the client library's text (a
+  Windows function name, the hex status and `for 'host'`), with one sentence
+  per kind of failure; the Connection attempt row says "TLS failure: untrusted
+  certificate chain" instead of the `trustChain` token; the finding that a TLS
+  handshake of diagnose's own did not complete, and every other failure of
+  diagnose's own checks, is worded from its type (the operating system's own
+  message without Rust's `IO error:` and `(os error N)`, no platform function
+  names). The Client line no longer names the driver, and neither does any
+  JSON key (the `driver` field of the connection attempt is removed). No
+  period is added after a URL a message ends with. The JSON keeps
+  `tlsFailure` and the phases; `errors[].message` of an operating system
+  error no longer carries Rust's wrappers or its closing period.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's JSON report no longer carries the client
+  library's text. The `errors[].message` of a record of diagnose's own checks
+  (`tls`, `client`, `sspi` and `gssapi`, including the ones kept `superseded`)
+  is the plain wording the text report uses, for example "the server's
+  certificate chain was issued by an authority that is not trusted
+  (SEC_E_UNTRUSTED_ROOT)" instead of "TLS handshake failed for '127.0.0.1':
+  InitializeSecurityContextW failed: SEC_E_UNTRUSTED_ROOT
+  (status=0x80090325)", and a `tls` record's `code` is now the platform's
+  symbolic status (`SEC_E_UNTRUSTED_ROOT`) when the client gives one. A phase
+  of a transport sqlcmd moved past is worded the same way. Keys, values,
+  `superseded`, `fromMessageText` and `contractVersion` (`1.0`) are unchanged;
+  the driver's, SQL Server's and the operating system's own messages stay as
+  they are, and the text report is unchanged.
+
+- `mssql-sqlcmd`: in sqlcmd diagnose's text report, the Connection attempt row
+  shows the phases of diagnose's own evidence login as an ordinary row does,
+  whatever its outcome, without the "diagnose's own check: ..." wrapper (and,
+  when it connected, without the login time; with no phases, nothing): for
+  example "pre-login 1 ms, TLS 5 ms FAILED; TLS failure: untrusted certificate
+  chain". The Limitations say once that this evidence comes from diagnose's own
+  connection whenever the row shows such details. The JSON keeps every phase.
+  The finding "A separate connection made by diagnose reached the same
+  server with the same settings while sqlcmd's own connection failed..." is
+  removed from the text and JSON reports; the classification, errors and exit
+  code are unchanged. The catalog entries stay, unused.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's connection attempt now also shows the
+  server certificate and the pre-login and TLS times after a driver failure
+  that diagnose does not repeat with a login of its own: SQL Server refusing
+  the login (18456) or the database (4060), or a login method diagnose does
+  not model, whenever the TCP connection was reached. diagnose makes one more
+  connection that stops after the TLS handshake, as it does after a successful
+  connection, and sends no login or password. The classification, findings,
+  errors and exit code are unchanged; the limitation that this evidence is of
+  diagnose's own connection is now given for these runs too. When that
+  handshake fails or runs out of time, after a driver failure or a success,
+  the connection attempt gets one informational finding ("A TLS handshake made
+  by diagnose itself did not complete: <reason>." or "... within the time
+  limit."), which claims no cause and does not change the driver's result.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's report messages that named internals
+  (`mssql-tds`, "the diagnostic client", "the ODBC driver") now speak of
+  "sqlcmd's own connection" and "diagnose's own check" or "a separate
+  connection made by diagnose", with the same meaning and attribution; ids,
+  placeholders and JSON keys are unchanged, and no translation of them
+  existed yet.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's JSON `reviewBeforeSharing` has one note,
+  never both: the errors note whenever the JSON holds any error (it keeps and
+  shows superseded errors and driver records the text report does not print),
+  otherwise the findings note when a finding quotes a message. The text
+  report prints its notes by what it prints, as before.
+
+- `mssql-sqlcmd`: sqlcmd diagnose's text report is in plain words: the
+  outcome ("issue detected"), execution status, login result ("Integrated:
+  succeeded") and specialist area ("not determined (could be: driver,
+  network, SQL Server)") instead of the JSON document's tokens, which stay
+  unchanged in JSON; an error of diagnose's own checks is named
+  "sqlcmd diagnose" instead of `mssql-tds`; an error line ends in one period
+  without stray whitespace; the review note stands on its own line after the
+  list; and the line about how database and user names are shown is printed
+  only when the run has one. New message ids are appended to the catalog; the
+  ActiveDirectoryIntegrated limitation uses a new id and wording ("sqlcmd does
+  not say whether this -G login used Microsoft Entra or Windows authentication
+  (Kerberos on Linux and macOS)").
+
+- `mssql-sqlcmd`: sqlcmd diagnose no longer reports an SPN, a Kerberos ticket
+  cache or the Kerberos limitations (SPN, encryption types, KDC time) for an
+  integrated login whose endpoint is this computer over shared memory, or, on
+  Windows only, the loopback over TCP (the final host after a routing
+  redirect), where the login ends on NTLM, unless diagnose's own login to it
+  negotiated Kerberos with the SPN. Off Windows a loopback login
+  still uses Kerberos and keeps them. No limitation about the clock is
+  shown for such an endpoint, as a clock difference matters only to Kerberos.
+  Remote endpoints, and this computer's own
+  name over TCP, are unchanged.
+
+- `mssql-sqlcmd`: a data source that sets `Authentication` (a login method
+  outside the modeled ones, e.g. `ActiveDirectoryMsi`) or `ClientCertificate`
+  can be reported by the library, which states a limitation; the library does
+  not evaluate either. Native sqlcmd still refuses these data sources until
+  its own change passes the new fields (pending). The
+  C request struct gains the appended `authentication_name` and
+  `client_certificate_set` and `MSSQL_SQLCMD_AUTH_OTHER` (5); the name of a
+  method the library evaluates (`SqlPassword`, `ActiveDirectoryPassword`,
+  `ActiveDirectoryIntegrated`, in any case) is rejected with
+  `MSSQL_SQLCMD_INVALID_ARGUMENT` as an `AUTH_OTHER` name. The library
+  makes no login of its own with such a method and no TLS handshake of its own
+  with a client certificate (only whether it is set is given, never its
+  value); sqlcmd's own connection attempt shows whether it works (AB#50978).
+
+- `mssql-sqlcmd`: a `serverList` output entry and the C function
+  `mssql_sqlcmd_json_add_server_list` for `sqlcmd -L`/`-Lc` with `--format
+  json`: the discovered server names in order, an empty list for none found,
+  and no entry (only `error` entries) for a failed discovery. A proposal under
+  contract version 1.0; native sqlcmd does not call it yet (AB#49012).
+
 - `mssql-sqlcmd`/`mssql-tds`: sqlcmd diagnose reports the endpoint a routing
   redirect sent the client to and the TCP connect there; the server
   certificate's validity (by the client's clock), name match, validation
