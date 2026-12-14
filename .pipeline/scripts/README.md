@@ -594,6 +594,24 @@ runs, and a healthy readiness wait maxes out at 157s over 97 runs. An earlier
 `READY_TIMEOUT_SECONDS` (240), `MAX_START_ATTEMPTS` (3),
 `PROBE_LOGIN_TIMEOUT_SECONDS` (5), `PROBE_INTERVAL_SECONDS` (3).
 
+### start-sql-server-linux.sh
+Pulls and starts the Linux x64 SQL Server test container in
+`build-template-container.yml` via two subcommands:
+
+```bash
+start-sql-server-linux.sh pull
+start-sql-server-linux.sh start
+```
+
+`pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
+(default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`.
+`start` verifies required certificate/config files, local image presence, and
+the Docker network, launches the container with `--pull=never` so an overlapped
+pull can never silently repeat, and probes `SELECT 1` via `sqlcmd -b` until
+ready (dumping container diagnostics and removing failed containers on error).
+Covered by `test_start_sql_server_linux.py`.
+
 ### background-step.sh
 Runs a command detached from one pipeline step and joins it in a later one:
 
@@ -625,6 +643,10 @@ The macOS jobs use it to overlap infrastructure, builds, and reporting:
 - `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
   Cobertura report while the ODBC e2e suite runs. The job then joins and
   publishes it.
+- `build-template-container.yml` (Linux x64 PRs) overlaps
+  `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
+  `Check Format`, joins before `Start SQL Server in Docker`, and stops any
+  unfinished pull in `Cleanup Docker resources`.
 
 ## Pipeline Integration
 

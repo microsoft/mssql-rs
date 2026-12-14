@@ -1,0 +1,897 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Unit and pipeline-wiring tests for Linux SQL pull overlap and job timeouts.
+
+Runs under `python3 -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v`
+in Build_Linux using Python stdlib only (no pytest or PyYAML required).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+try:
+    import yaml  # type: ignore[import-not-found]
+except ImportError:
+    yaml = None
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+TEMPLATES = REPO_ROOT / ".pipeline" / "templates"
+VALIDATION_STAGES = TEMPLATES / "validation-stages.yml"
+CONTAINER_TEMPLATE = TEMPLATES / "build-template-container.yml"
+SCRIPT = HERE / "start-sql-server-linux.sh"
+BACKGROUND_SCRIPT = HERE / "background-step.sh"
+RUN_BOUNDED_SCRIPT = HERE / "run-bounded.sh"
+BASH = shutil.which("bash")
+
+PR_CONDITION = "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
+STATE_DIR_EXPR = '"$(Agent.TempDirectory)/linux-sql-pull"'
+
+
+def _parse_job_blocks(yaml_text: str) -> dict[str, dict[str, str]]:
+    """Extract top-level scalar fields of every `- job:` entry in a YAML file."""
+    lines = yaml_text.splitlines()
+    jobs: dict[str, dict[str, str]] = {}
+    i = 0
+    while i < len(lines):
+        match = re.match(r"^(\s*)- job:\s*(\S+)\s*$", lines[i])
+        if not match:
+            i += 1
+            continue
+        indent = len(match.group(1))
+        job_name = match.group(2)
+        field_indent = indent + 2
+        fields: dict[str, str] = {"job": job_name}
+        i += 1
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            cur_indent = len(line) - len(line.lstrip(" "))
+            if cur_indent <= indent:
+                break
+            if cur_indent == field_indent:
+                kv = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", stripped)
+                if kv:
+                    fields[kv.group(1)] = kv.group(2).strip().strip("'\"")
+            i += 1
+        jobs[job_name] = fields
+    return jobs
+
+
+def _parse_container_steps(yaml_text: str) -> list[dict[str, object]]:
+    """Extract steps (including `${{ if ... }}:` branches) from build-template-container.yml."""
+    lines = yaml_text.splitlines()
+    steps_start = next(
+        idx for idx, line in enumerate(lines) if line.strip() == "steps:"
+    )
+    steps: list[dict[str, object]] = []
+
+    def parse_step_list(start: int, item_indent: int, branch: str | None) -> int:
+        i = start
+        while i < len(lines):
+            line = lines[i]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                i += 1
+                continue
+            cur_indent = len(line) - len(line.lstrip(" "))
+            if cur_indent < item_indent:
+                return i
+            if cur_indent != item_indent or not stripped.startswith("- "):
+                i += 1
+                continue
+
+            if_match = re.match(r"^- (\$\{\{\s*if\s+[^}]+\}\}):\s*$", stripped)
+            if if_match:
+                i = parse_step_list(i + 1, item_indent + 2, if_match.group(1))
+                continue
+
+            step: dict[str, object] = {"branch": branch, "env": {}}
+            field_indent = item_indent + 2
+            first = stripped[2:]
+            i += 1
+            first_kv = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", first)
+            if first_kv:
+                key, val = first_kv.group(1), first_kv.group(2)
+                if val == "|":
+                    block: list[str] = []
+                    while i < len(lines):
+                        bl = lines[i]
+                        if bl.strip() == "":
+                            block.append("")
+                            i += 1
+                            continue
+                        bl_indent = len(bl) - len(bl.lstrip(" "))
+                        if bl_indent <= field_indent:
+                            break
+                        block.append(bl[field_indent + 2 :])
+                        i += 1
+                    step[key] = "\n".join(block)
+                else:
+                    step[key] = val.strip().strip("'\"")
+
+            while i < len(lines):
+                bl = lines[i]
+                bstripped = bl.strip()
+                if not bstripped or bstripped.startswith("#"):
+                    i += 1
+                    continue
+                bl_indent = len(bl) - len(bl.lstrip(" "))
+                if bl_indent < field_indent:
+                    break
+                if bl_indent == field_indent:
+                    kv = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", bstripped)
+                    if kv:
+                        key, val = kv.group(1), kv.group(2)
+                        i += 1
+                        if key == "env":
+                            env_map: dict[str, str] = {}
+                            while i < len(lines):
+                                el = lines[i]
+                                estripped = el.strip()
+                                if not estripped or estripped.startswith("#"):
+                                    i += 1
+                                    continue
+                                el_indent = len(el) - len(el.lstrip(" "))
+                                if el_indent <= field_indent:
+                                    break
+                                ekv = re.match(r"^([A-Za-z0-9_]+):\s*(.*)$", estripped)
+                                if ekv:
+                                    env_map[ekv.group(1)] = ekv.group(2).strip().strip("'\"")
+                                i += 1
+                            step["env"] = env_map
+                            continue
+                        if val == "|":
+                            block = []
+                            while i < len(lines):
+                                sl = lines[i]
+                                if sl.strip() == "":
+                                    block.append("")
+                                    i += 1
+                                    continue
+                                sl_indent = len(sl) - len(sl.lstrip(" "))
+                                if sl_indent <= field_indent:
+                                    break
+                                block.append(sl[field_indent + 2 :])
+                                i += 1
+                            step[key] = "\n".join(block)
+                            continue
+                        step[key] = val.strip().strip("'\"")
+                        continue
+                i += 1
+            steps.append(step)
+        return i
+
+    parse_step_list(steps_start + 1, 0, None)
+    return steps
+
+
+def _script_default(name: str) -> int:
+    text = SCRIPT.read_text(encoding="utf-8")
+    match = re.search(rf"^{name}=\$\{{{name}:-([0-9]+)\}}$", text, re.MULTILINE)
+    if not match:
+        raise AssertionError(f"Default for {name} not found in {SCRIPT}")
+    return int(match.group(1))
+
+
+class PipelineTimeoutAndWiringTests(unittest.TestCase):
+    def test_script_has_lf_line_endings(self) -> None:
+        raw = SCRIPT.read_bytes()
+        self.assertNotIn(b"\r", raw, "Bash script must use LF line endings")
+        self.assertTrue(raw.startswith(b"#!/bin/bash\n"))
+
+    def test_build_jobs_approaching_60m_have_explicit_timeouts(self) -> None:
+        text = VALIDATION_STAGES.read_text(encoding="utf-8")
+        jobs = _parse_job_blocks(text)
+        expected = {
+            "Build_Windows": 90,
+            "Build_Linux": 90,
+            "Build_Linux_ARM": 90,
+            "Build_MacOS": 90,
+            "Test_MacOS": 120,
+        }
+        for job_name, expected_minutes in expected.items():
+            self.assertIn(job_name, jobs)
+            self.assertIn(
+                "timeoutInMinutes",
+                jobs[job_name],
+                f"{job_name} must not fall back to the default 60m timeout",
+            )
+            self.assertEqual(int(jobs[job_name]["timeoutInMinutes"]), expected_minutes)
+
+        if yaml is not None:
+            doc = yaml.safe_load(text)
+            build_stage = next(s for s in doc["stages"] if s.get("stage") == "Build")
+            yaml_jobs = {
+                j["job"]: j for j in build_stage["jobs"] if isinstance(j, dict) and "job" in j
+            }
+            for job_name, expected_minutes in expected.items():
+                self.assertEqual(yaml_jobs[job_name].get("timeoutInMinutes"), expected_minutes)
+
+    def test_build_linux_discovers_pipeline_script_unittests_before_container_build(self) -> None:
+        text = VALIDATION_STAGES.read_text(encoding="utf-8")
+        build_linux_pos = text.index("- job: Build_Linux\n")
+        build_arm_pos = text.index("- job: Build_Linux_ARM\n")
+        linux_block = text[build_linux_pos:build_arm_pos]
+        discover_cmd = "python3 -m unittest discover -s .pipeline/scripts -p 'test_*.py' -v"
+        self.assertIn(discover_cmd, linux_block)
+        self.assertLess(
+            linux_block.index(discover_cmd),
+            linux_block.index("template: build-template-container.yml"),
+        )
+
+    def test_x64_overlaps_sql_pull_and_skips_sql_on_non_pr(self) -> None:
+        text = CONTAINER_TEMPLATE.read_text(encoding="utf-8")
+        self.assertNotIn("Setup SQL Server in Docker", text)
+        self.assertNotIn("sleep 10", text)
+
+        steps = _parse_container_steps(text)
+        if yaml is not None:
+            # Anchor our stdlib parser against PyYAML when available.
+            parsed_yaml = yaml.safe_load(text)
+            yaml_flat: list[tuple[str | None, str | None, str | None]] = []
+            for entry in parsed_yaml["steps"]:
+                if len(entry) == 1 and next(iter(entry)).startswith("${{ if "):
+                    br, inner = next(iter(entry.items()))
+                    for item in inner:
+                        yaml_flat.append((br, item.get("displayName"), item.get("condition")))
+                else:
+                    yaml_flat.append((None, entry.get("displayName"), entry.get("condition")))
+            stdlib_flat = [
+                (s.get("branch"), s.get("displayName"), s.get("condition")) for s in steps
+            ]
+            self.assertEqual(stdlib_flat, yaml_flat)
+
+        def find_step(display_name: str, branch: str | None = None) -> tuple[int, dict[str, object]]:
+            matches = [
+                (idx, step)
+                for idx, step in enumerate(steps)
+                if step.get("displayName") == display_name
+                and (branch is None or step.get("branch") == branch)
+            ]
+            self.assertEqual(
+                len(matches),
+                1,
+                f"Expected 1 step {display_name!r} (branch={branch!r}), found {len(matches)}",
+            )
+            return matches[0]
+
+        x64 = "${{ if ne(parameters.architecture, 'ARM64') }}"
+        idx_relocate, _ = find_step("Relocate Docker storage to work folder disk")
+        idx_pull_build, _ = find_step("Pull build image")
+        idx_certs, certs = find_step("Prepare certs and docker network")
+        idx_bg_start, bg_start = find_step("Start SQL Server image pull in background", x64)
+        idx_build, _ = find_step("Build in Container")
+        idx_clippy, _ = find_step("Run Clippy")
+        idx_fmt, _ = find_step("Check Format")
+        idx_bg_wait, bg_wait = find_step("Wait for SQL Server image pull", x64)
+        idx_sql_start, sql_start = find_step("Start SQL Server in Docker", x64)
+        idx_tests, _ = find_step("Run Tests and Coverage", x64)
+        idx_odbc, _ = find_step("Run ODBC e2e tests (with msodbcsql parity comparison)", x64)
+        idx_cleanup, cleanup = find_step("Cleanup Docker resources")
+
+        order = [
+            idx_relocate,
+            idx_pull_build,
+            idx_certs,
+            idx_bg_start,
+            idx_build,
+            idx_clippy,
+            idx_fmt,
+            idx_bg_wait,
+            idx_sql_start,
+            idx_tests,
+            idx_odbc,
+            idx_cleanup,
+        ]
+        self.assertEqual(order, sorted(order))
+
+        # Certs + network stay unconditional so non-PR Build in Container still works.
+        self.assertIsNone(certs["branch"])
+        self.assertNotIn("condition", certs)
+
+        # Non-PR x64 runs skip SQL pull and startup altogether.
+        for step in (bg_start, bg_wait, sql_start):
+            self.assertEqual(step.get("condition"), PR_CONDITION)
+
+        # Pull step never handles SQL_PASSWORD; start step passes it only via env:.
+        self.assertEqual(bg_start["env"], {})
+        self.assertNotIn("SQL_PASSWORD", str(bg_start.get("script", "")))
+        self.assertEqual(sql_start["env"], {"SQL_PASSWORD": "$(SQL_PASSWORD)"})
+        self.assertNotIn("$(SQL_PASSWORD)", str(sql_start.get("script", "")))
+
+        # All three background-step.sh actions share the exact same state directory.
+        self.assertIn(
+            f"bash .pipeline/scripts/background-step.sh start {STATE_DIR_EXPR}",
+            str(bg_start["script"]),
+        )
+        self.assertIn("bash .pipeline/scripts/start-sql-server-linux.sh pull", str(bg_start["script"]))
+        self.assertIn("bash .pipeline/scripts/start-sql-server-linux.sh start", str(sql_start["script"]))
+
+        wait_script = str(bg_wait["script"]).strip()
+        wait_match = re.fullmatch(
+            rf"bash \.pipeline/scripts/background-step\.sh wait {re.escape(STATE_DIR_EXPR)} ([0-9]+)",
+            wait_script,
+        )
+        self.assertIsNotNone(wait_match, f"Unexpected wait command: {wait_script!r}")
+        wait_seconds = int(wait_match.group(1))
+
+        # Inner script budgets must nest cleanly inside background-step wait and step timeouts.
+        pull_budget = _script_default("PULL_BUDGET_SECONDS")
+        self.assertGreaterEqual(pull_budget, 1500)
+        self.assertGreaterEqual(wait_seconds, pull_budget + 60)
+        self.assertGreater(int(str(bg_wait["timeoutInMinutes"])) * 60, wait_seconds)
+
+        ready_timeout = _script_default("READY_TIMEOUT_SECONDS")
+        start_attempts = _script_default("MAX_START_ATTEMPTS")
+        start_budget = _script_default("START_BUDGET_SECONDS")
+        self.assertGreaterEqual(start_attempts, 2)
+        self.assertGreaterEqual(start_budget, start_attempts * ready_timeout)
+        self.assertGreater(int(str(sql_start["timeoutInMinutes"])) * 60, start_budget)
+
+        # Cleanup always stops any unfinished pull before tearing down container/network.
+        self.assertEqual(cleanup.get("condition"), "always()")
+        cleanup_script = str(cleanup["script"])
+        stop_cmd = f"bash .pipeline/scripts/background-step.sh stop {STATE_DIR_EXPR}"
+        self.assertIn(stop_cmd, cleanup_script)
+        self.assertLess(cleanup_script.index(stop_cmd), cleanup_script.index("docker stop sqlserver"))
+
+    def test_arm64_overlaps_sql_host_poll_behind_build_clippy_format(self) -> None:
+        steps = _parse_container_steps(CONTAINER_TEMPLATE.read_text(encoding="utf-8"))
+        arm64 = "${{ if eq(parameters.architecture, 'ARM64') }}"
+
+        def idx_of(display_name: str, branch: str | None = None) -> int:
+            matches = [
+                idx
+                for idx, step in enumerate(steps)
+                if step.get("displayName") == display_name
+                and (branch is None or step.get("branch") == branch)
+            ]
+            self.assertEqual(len(matches), 1, f"Expected 1 {display_name!r} ({branch!r})")
+            return matches[0]
+
+        idx_certs = idx_of("Prepare certs and docker network")
+        idx_build = idx_of("Build in Container")
+        idx_clippy = idx_of("Run Clippy")
+        idx_fmt = idx_of("Check Format")
+        idx_poll = idx_of("Wait for cross-pool SQL host endpoint and credential", arm64)
+        idx_tests = idx_of("Run Tests and Coverage", arm64)
+        idx_teardown = idx_of("Publish teardown sentinel (release SQL host)", arm64)
+
+        self.assertEqual(
+            [idx_certs, idx_build, idx_clippy, idx_fmt, idx_poll, idx_tests, idx_teardown],
+            sorted([idx_certs, idx_build, idx_clippy, idx_fmt, idx_poll, idx_tests, idx_teardown]),
+        )
+        self.assertEqual(steps[idx_poll].get("condition"), PR_CONDITION)
+
+
+# Mock `docker` CLI driven by environment variables and state files under $MOCK_STATE.
+_MOCK_DOCKER = r"""#!/bin/bash
+set -euo pipefail
+state="${MOCK_STATE:?}"
+printf '%s\0' "$@" >> "$state/calls.bin"
+printf '\n' >> "$state/calls.bin"
+printf '%s\n' "$*" >> "$state/calls.txt"
+
+cmd="${1:-}"
+shift || true
+
+next_count() {
+  local f="$state/count_$1" n=0
+  if [ -f "$f" ]; then n=$(cat "$f"); fi
+  n=$((n + 1))
+  echo "$n" > "$f"
+  echo "$n"
+}
+
+case "$cmd" in
+  pull)
+    n=$(next_count pull)
+    if [ "${MOCK_PULL_HANG_SECONDS:-0}" -gt 0 ]; then
+      bash -c "
+        trap '' TERM
+        echo \$\$ > '$state/pull-child.pid.tmp'
+        mv '$state/pull-child.pid.tmp' '$state/pull-child.pid'
+        sleep '${MOCK_PULL_HANG_SECONDS}'
+        echo escaped > '$state/escaped'
+      " &
+      wait
+    fi
+    if [ "${MOCK_PULL_SLEEP_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_PULL_SLEEP_SECONDS}"
+    fi
+    fail_before="${MOCK_PULL_FAIL_BEFORE:-0}"
+    if [ "$n" -le "$fail_before" ]; then
+      echo "Error response from daemon: transient pull failure #$n" >&2
+      exit "${MOCK_PULL_FAIL_EXIT:-1}"
+    fi
+    echo "Status: Downloaded newer image for $1"
+    touch "$state/image_present"
+    exit 0
+    ;;
+  image)
+    if [ "${1:-}" = "inspect" ]; then
+      [ -f "$state/image_present" ] && exit 0
+      echo "Error: No such image: ${2:-}" >&2
+      exit 1
+    fi
+    ;;
+  network)
+    if [ "${1:-}" = "inspect" ]; then
+      [ -f "$state/network_present" ] && exit 0
+      echo "Error: No such network: ${2:-}" >&2
+      exit 1
+    fi
+    ;;
+  rm)
+    rm -f "$state/container_running"
+    touch "$state/container_removed"
+    exit 0
+    ;;
+  run)
+    n=$(next_count run)
+    if [ "${MOCK_RUN_FAIL_ATTEMPTS:-0}" -ge "$n" ]; then
+      echo "docker: Error response from daemon: run failed #$n" >&2
+      exit 125
+    fi
+    rm -f "$state/container_removed"
+    echo "$n" > "$state/run_attempt"
+    echo "true" > "$state/container_running"
+    echo "mock-container-id-$n"
+    exit 0
+    ;;
+  inspect)
+    if [ "${1:-}" = "-f" ] && [ "${2:-}" = "{{.State.Running}}" ]; then
+      run_attempt=$(cat "$state/run_attempt" 2>/dev/null || echo 0)
+      crash_until="${MOCK_CRASH_UNTIL_ATTEMPT:-0}"
+      if [ "$run_attempt" -le "$crash_until" ] && [ "$run_attempt" -gt 0 ]; then
+        echo "false"
+        exit 0
+      fi
+      cat "$state/container_running" 2>/dev/null || echo "false"
+      exit 0
+    fi
+    echo "status=exited exit=1 oom=false error=mock"
+    exit 0
+    ;;
+  exec)
+    n=$(next_count exec)
+    if [ "${MOCK_EXEC_HANG_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_EXEC_HANG_SECONDS}"
+      exit 1
+    fi
+    fail_probes="${MOCK_EXEC_FAIL_BEFORE:-0}"
+    if [ "$n" -le "$fail_probes" ]; then
+      echo "Sqlcmd: Error: Connection refused (probe #$n)" >&2
+      exit 1
+    fi
+    echo "1"
+    exit 0
+    ;;
+  ps)
+    echo "CONTAINER ID   IMAGE   STATUS   NAMES"
+    exit 0
+    ;;
+  logs)
+    echo "SQL Server mock log output"
+    exit 0
+    ;;
+esac
+echo "Unexpected mock docker invocation: $cmd $*" >&2
+exit 99
+"""
+
+
+def _require_bash(test: unittest.TestCase) -> str:
+    if BASH is None:
+        if sys.platform.startswith("linux"):
+            test.fail("Bash is required on Linux CI to verify start-sql-server-linux.sh")
+        test.skipTest("Bash is required")
+    return BASH
+
+
+class StartSqlServerLinuxScriptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="sql-linux-test-")
+        self.root = Path(self._tmp.name)
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        for src in (SCRIPT, BACKGROUND_SCRIPT, RUN_BOUNDED_SCRIPT):
+            dst = self.scripts / src.name
+            shutil.copyfile(src, dst)
+            dst.chmod(0o755)
+
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        mock_docker = self.bin_dir / "docker"
+        mock_docker.write_text(_MOCK_DOCKER, encoding="utf-8", newline="\n")
+        mock_docker.chmod(0o755)
+
+        self.state = self.root / "mock-state"
+        self.state.mkdir()
+
+        self.workspace = self.root / "workspace"
+        (self.workspace / "conf").mkdir(parents=True)
+        (self.workspace / "conf" / "mssql.conf").write_text("[network]\n", encoding="utf-8")
+        (self.workspace / "mssql.pem").write_text("CERT", encoding="utf-8")
+        (self.workspace / "mssql.key").write_text("KEY", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_bash(
+        self,
+        command: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout: int = 30,
+    ) -> subprocess.CompletedProcess[str]:
+        bash = _require_bash(self)
+        env = dict(os.environ)
+        for key in list(env):
+            if key.startswith(("SQL_", "PULL_", "READY_", "MAX_", "MIN_", "START_", "PROBE_", "MOCK_")):
+                env.pop(key, None)
+        if extra_env:
+            env.update(extra_env)
+        wrapper = self.root / f"invoke-{secrets.token_hex(4)}.sh"
+        # Use $PWD inside Bash so Windows Git Bash / WSL avoid drive-letter colons in PATH.
+        wrapper.write_text(
+            'export PATH="$PWD/bin:$PATH"\n'
+            'export MOCK_STATE="$PWD/mock-state"\n'
+            'export SQL_WORKSPACE="$PWD/workspace"\n'
+            f"{command}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        return subprocess.run(
+            [bash, wrapper.name],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def _docker_calls(self) -> list[list[str]]:
+        calls_file = self.state / "calls.bin"
+        if not calls_file.exists():
+            return []
+        records = []
+        for raw_line in calls_file.read_bytes().split(b"\n"):
+            if not raw_line:
+                continue
+            parts = [p.decode("utf-8") for p in raw_line.split(b"\0") if p]
+            if parts:
+                records.append(parts)
+        return records
+
+    def test_usage_rejects_invalid_arguments(self) -> None:
+        for args in ("", "unknown", "pull extra"):
+            res = self._run_bash(f"bash scripts/start-sql-server-linux.sh {args}")
+            self.assertEqual(res.returncode, 2, (args, res.stdout, res.stderr))
+            self.assertIn("usage:", res.stderr)
+            self.assertEqual(self._docker_calls(), [])
+
+    def test_rejects_invalid_numeric_env_overrides(self) -> None:
+        cases = [
+            ("pull", {"PULL_BUDGET_SECONDS": "0"}),
+            ("pull", {"MAX_PULL_ATTEMPTS": "abc"}),
+            ("pull", {"PULL_RETRY_DELAY_SECONDS": "-1"}),
+            ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "0"}),
+            ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "65536"}),
+            ("start", {"SQL_PASSWORD": "TestPassword!1", "READY_TIMEOUT_SECONDS": "10s"}),
+        ]
+        for action, overrides in cases:
+            res = self._run_bash(
+                f"bash scripts/start-sql-server-linux.sh {action}",
+                extra_env=overrides,
+            )
+            self.assertEqual(res.returncode, 2, (action, overrides, res.stdout, res.stderr))
+            self.assertEqual(self._docker_calls(), [])
+
+    def test_pull_succeeds_first_attempt(self) -> None:
+        res = self._run_bash("bash scripts/start-sql-server-linux.sh pull")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self._docker_calls(),
+            [["pull", "mcr.microsoft.com/mssql/server:2025-latest"]],
+        )
+        self.assertIn("attempt 1/5", res.stdout)
+        self.assertTrue((self.state / "image_present").exists())
+
+    def test_pull_retries_transient_failures_and_succeeds(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh pull",
+            extra_env={
+                "MOCK_PULL_FAIL_BEFORE": "2",
+                "PULL_RETRY_DELAY_SECONDS": "0",
+                "MIN_PULL_ATTEMPT_SECONDS": "1",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        pulls = [c for c in self._docker_calls() if c[0] == "pull"]
+        self.assertEqual(len(pulls), 3)
+        self.assertEqual(res.stdout.count("##[warning]docker pull"), 2)
+        self.assertIn("attempt 3/5", res.stdout)
+
+    def test_pull_fails_fast_when_max_attempts_exhausted(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh pull",
+            extra_env={
+                "MOCK_PULL_FAIL_BEFORE": "10",
+                "MAX_PULL_ATTEMPTS": "3",
+                "PULL_RETRY_DELAY_SECONDS": "0",
+                "MIN_PULL_ATTEMPT_SECONDS": "1",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        pulls = [c for c in self._docker_calls() if c[0] == "pull"]
+        self.assertEqual(len(pulls), 3)
+        self.assertIn("##[error]Unable to pull", res.stdout)
+        self.assertIn("after 3 attempts", res.stdout)
+
+    def test_pull_stops_retrying_when_remaining_budget_is_too_small(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh pull",
+            extra_env={
+                "MOCK_PULL_FAIL_BEFORE": "5",
+                "PULL_BUDGET_SECONDS": "10",
+                "PULL_RETRY_DELAY_SECONDS": "5",
+                "MIN_PULL_ATTEMPT_SECONDS": "8",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        pulls = [c for c in self._docker_calls() if c[0] == "pull"]
+        self.assertEqual(len(pulls), 1)
+        self.assertIn("budget left after attempt 1", res.stdout)
+
+    def test_pull_bounds_hung_docker_pull_and_kills_process_group(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh pull",
+            extra_env={
+                "MOCK_PULL_HANG_SECONDS": "15",
+                "PULL_BUDGET_SECONDS": "3",
+                "MAX_PULL_ATTEMPTS": "3",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("timed out", res.stdout)
+        self.assertIn("'docker' exceeded", res.stdout)
+        pulls = [c for c in self._docker_calls() if c[0] == "pull"]
+        self.assertEqual(len(pulls), 1)
+        time.sleep(1.0)
+        self.assertFalse((self.state / "escaped").exists())
+
+    def test_start_requires_sql_password_before_touching_docker(self) -> None:
+        res = self._run_bash("bash scripts/start-sql-server-linux.sh start")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("SQL_PASSWORD must be set", res.stderr)
+        self.assertEqual(self._docker_calls(), [])
+
+    def test_start_fails_fast_when_required_files_are_missing(self) -> None:
+        for rel in ("conf/mssql.conf", "mssql.pem", "mssql.key"):
+            with self.subTest(missing=rel):
+                target = self.workspace / rel
+                backup = target.read_text(encoding="utf-8")
+                target.unlink()
+                try:
+                    res = self._run_bash(
+                        "bash scripts/start-sql-server-linux.sh start",
+                        extra_env={"SQL_PASSWORD": "Secret!Password123"},
+                    )
+                    self.assertEqual(res.returncode, 1)
+                    self.assertIn(rel, res.stdout)
+                    self.assertEqual(self._docker_calls(), [])
+                finally:
+                    target.write_text(backup, encoding="utf-8")
+
+    def test_start_fails_when_image_or_network_missing(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={"SQL_PASSWORD": "Secret!Password123"},
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not present locally", res.stdout)
+        self.assertFalse(any(c[0] == "run" for c in self._docker_calls()))
+
+        (self.state / "image_present").touch()
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={"SQL_PASSWORD": "Secret!Password123"},
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("does not exist", res.stdout)
+        self.assertFalse(any(c[0] == "run" for c in self._docker_calls()))
+
+    def test_start_launches_with_pull_never_verifies_sqlcmd_and_hides_password(self) -> None:
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        password = "Aa1!" + secrets.token_hex(11)
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_EXEC_FAIL_BEFORE": "2",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(password, res.stdout + res.stderr)
+        self.assertIn("is ready after", res.stdout)
+        self.assertIn("probe 3", res.stdout)
+
+        calls = self._docker_calls()
+        run_calls = [c for c in calls if c[0] == "run"]
+        self.assertEqual(len(run_calls), 1)
+        run_args = run_calls[0]
+        self.assertIn("--pull=never", run_args)
+        self.assertIn("ACCEPT_EULA=Y", run_args)
+        self.assertIn(f"MSSQL_SA_PASSWORD={password}", run_args)
+        self.assertIn("1433:1433", run_args)
+        self.assertIn("sql1", run_args)
+        self.assertIn("testnet", run_args)
+        self.assertIn("sqlserver", run_args)
+        mounts = [run_args[i + 1] for i, arg in enumerate(run_args) if arg == "-v"]
+        self.assertEqual(len(mounts), 3)
+        self.assertTrue(mounts[0].endswith("/workspace/conf/mssql.conf:/var/opt/mssql/mssql.conf"), mounts)
+        self.assertTrue(mounts[1].endswith("/workspace/mssql.pem:/etc/ssl/certs/mssql.pem"), mounts)
+        self.assertTrue(mounts[2].endswith("/workspace/mssql.key:/etc/ssl/private/mssql.key"), mounts)
+        self.assertEqual(run_args[-2:], ["-d", "mcr.microsoft.com/mssql/server:2025-latest"])
+
+        exec_calls = [c for c in calls if c[0] == "exec"]
+        self.assertEqual(len(exec_calls), 3)
+        for exec_args in exec_calls:
+            self.assertEqual(exec_args[1:3], ["sqlserver", "/opt/mssql-tools18/bin/sqlcmd"])
+            self.assertIn("-C", exec_args)
+            self.assertIn("-b", exec_args)
+            self.assertIn("SELECT 1", exec_args)
+            self.assertIn(password, exec_args)
+
+    def test_start_retries_after_container_exit_and_dumps_diagnostics(self) -> None:
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        password = "Aa1!" + secrets.token_hex(11)
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_CRASH_UNTIL_ATTEMPT": "1",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(password, res.stdout + res.stderr)
+        self.assertIn("no longer running", res.stdout)
+        self.assertIn("SQL Server mock log output", res.stdout)
+        self.assertIn("attempt 2, probe 1", res.stdout)
+        run_calls = [c for c in self._docker_calls() if c[0] == "run"]
+        self.assertEqual(len(run_calls), 2)
+
+    def test_start_cleans_up_container_after_exhausting_attempts(self) -> None:
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        password = "Aa1!" + secrets.token_hex(11)
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_CRASH_UNTIL_ATTEMPT": "5",
+                "MAX_START_ATTEMPTS": "2",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertNotIn(password, res.stdout + res.stderr)
+        self.assertIn("##[error]SQL Server (sqlserver) did not become ready after 2 attempts", res.stdout)
+        self.assertIn("SQL Server mock log output", res.stdout)
+        self.assertTrue((self.state / "container_removed").exists())
+
+    def test_start_bounds_hung_sqlcmd_probe(self) -> None:
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        started = time.monotonic()
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": "Aa1!Password1234567890ab",
+                "MOCK_EXEC_HANG_SECONDS": "20",
+                "READY_TIMEOUT_SECONDS": "2",
+                "START_BUDGET_SECONDS": "10",
+                "MAX_START_ATTEMPTS": "1",
+                "PROBE_EXEC_TIMEOUT_SECONDS": "2",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=15,
+        )
+        duration = time.monotonic() - started
+        self.assertEqual(res.returncode, 1)
+        self.assertLess(duration, 15.0)
+        self.assertIn("did not answer within 2s", res.stdout)
+        self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
+        self.assertTrue((self.state / "container_removed").exists())
+
+    def test_background_step_overlaps_pull_and_hands_off_to_start(self) -> None:
+        (self.state / "network_present").touch()
+        password = "Aa1!" + secrets.token_hex(11)
+        res = self._run_bash(
+            """
+            set -euo pipefail
+            bash scripts/background-step.sh start bg-sql bash scripts/start-sql-server-linux.sh pull
+            echo "simulated-build-step-finished"
+            bash scripts/background-step.sh wait bg-sql 20
+            bash scripts/start-sql-server-linux.sh start
+            bash scripts/background-step.sh stop bg-sql
+            """,
+            extra_env={
+                "SQL_PASSWORD": password,
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(password, res.stdout + res.stderr)
+        self.assertIn("simulated-build-step-finished", res.stdout)
+        self.assertIn("The background command ran for", res.stdout)
+        self.assertIn("SQL Server (sqlserver) is ready after", res.stdout)
+        self.assertIn("already finished", res.stdout)
+
+    def test_background_step_propagates_pull_failure_before_start(self) -> None:
+        res = self._run_bash(
+            """
+            set -euo pipefail
+            bash scripts/background-step.sh start bg-sql bash scripts/start-sql-server-linux.sh pull
+            bash scripts/background-step.sh wait bg-sql 20
+            """,
+            extra_env={
+                "MOCK_PULL_FAIL_BEFORE": "5",
+                "MAX_PULL_ATTEMPTS": "2",
+                "PULL_RETRY_DELAY_SECONDS": "0",
+                "MIN_PULL_ATTEMPT_SECONDS": "1",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("##[error]Unable to pull", res.stdout)
+
+    def test_background_step_stop_aborts_in_flight_pull_on_build_failure(self) -> None:
+        res = self._run_bash(
+            """
+            set -euo pipefail
+            bash scripts/background-step.sh start bg-sql bash scripts/start-sql-server-linux.sh pull
+            deadline=$(( $(date +%s) + 10 ))
+            while [ ! -f "$MOCK_STATE/pull-child.pid" ] && [ "$(date +%s)" -lt "$deadline" ]; do
+              sleep 0.05
+            done
+            [ -f "$MOCK_STATE/pull-child.pid" ]
+            bash scripts/background-step.sh stop bg-sql
+            """,
+            extra_env={"MOCK_PULL_HANG_SECONDS": "15"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Stopped background process group", res.stdout)
+        child_pid = (self.state / "pull-child.pid").read_text(encoding="utf-8").strip()
+        probe = self._run_bash(f'kill -0 "{child_pid}" 2>/dev/null')
+        self.assertNotEqual(probe.returncode, 0, "Nested docker pull child survived stop")
+        time.sleep(0.5)
+        self.assertFalse((self.state / "escaped").exists())
+
+    def test_background_step_stop_is_safe_when_pull_never_started(self) -> None:
+        res = self._run_bash("bash scripts/background-step.sh stop bg-never-started")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("No background command was started", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
