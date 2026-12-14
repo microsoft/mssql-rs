@@ -605,11 +605,16 @@ start-sql-server-linux.sh start
 
 `pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
 (default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
-and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`.
-`start` verifies required certificate/config files, local image presence, and
-the Docker network, launches the container with `--pull=never` so an overlapped
-pull can never silently repeat, and probes `SELECT 1` via `sqlcmd -b` until
-ready (dumping container diagnostics and removing failed containers on error).
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`,
+and pins the pulled image with a stopped `sqlserver-image-hold` container
+(`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
+prunes (`docker image prune -af`) cannot delete it before `start` runs.
+`start` charges preflight file/image/network checks, `docker rm`/`docker run
+--pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
+absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
+`DIAGNOSTICS_TIMEOUT_SECONDS` and `CLEANUP_TIMEOUT_SECONDS`, and releases
+`sqlserver-image-hold` once `sqlserver` is ready (or on failure; `Cleanup Docker
+resources` also removes it on early step failures).
 Covered by `test_start_sql_server_linux.py`.
 
 ### background-step.sh

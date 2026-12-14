@@ -33,6 +33,7 @@ CONTAINER_TEMPLATE = TEMPLATES / "build-template-container.yml"
 SCRIPT = HERE / "start-sql-server-linux.sh"
 BACKGROUND_SCRIPT = HERE / "background-step.sh"
 RUN_BOUNDED_SCRIPT = HERE / "run-bounded.sh"
+DOCKER_CARGO_RUN_SCRIPT = HERE / "docker-cargo-run.sh"
 BASH = shutil.which("bash")
 
 PR_CONDITION = "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
@@ -339,16 +340,28 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
         ready_timeout = _script_default("READY_TIMEOUT_SECONDS")
         start_attempts = _script_default("MAX_START_ATTEMPTS")
         start_budget = _script_default("START_BUDGET_SECONDS")
+        diag_timeout = _script_default("DIAGNOSTICS_TIMEOUT_SECONDS")
+        cleanup_timeout = _script_default("CLEANUP_TIMEOUT_SECONDS")
         self.assertGreaterEqual(start_attempts, 2)
         self.assertGreaterEqual(start_budget, start_attempts * ready_timeout)
-        self.assertGreater(int(str(sql_start["timeoutInMinutes"])) * 60, start_budget)
+        # Outer step timeout must cover the full start budget plus bounded
+        # final diagnostics (ps + inspect + logs) and cleanup (sqlserver + hold).
+        self.assertGreater(
+            int(str(sql_start["timeoutInMinutes"])) * 60,
+            start_budget + 3 * diag_timeout + 2 * cleanup_timeout,
+        )
 
-        # Cleanup always stops any unfinished pull before tearing down container/network.
+        # Cleanup always stops any unfinished pull before tearing down containers/network.
         self.assertEqual(cleanup.get("condition"), "always()")
         cleanup_script = str(cleanup["script"])
         stop_cmd = f"bash .pipeline/scripts/background-step.sh stop {STATE_DIR_EXPR}"
         self.assertIn(stop_cmd, cleanup_script)
+        self.assertIn("docker rm -f sqlserver-image-hold || true", cleanup_script)
         self.assertLess(cleanup_script.index(stop_cmd), cleanup_script.index("docker stop sqlserver"))
+        self.assertLess(
+            cleanup_script.index(stop_cmd),
+            cleanup_script.index("docker rm -f sqlserver-image-hold"),
+        )
 
     def test_arm64_overlaps_sql_host_poll_behind_build_clippy_format(self) -> None:
         steps = _parse_container_steps(CONTAINER_TEMPLATE.read_text(encoding="utf-8"))
@@ -380,9 +393,13 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
 
 
 # Mock `docker` CLI driven by environment variables and state files under $MOCK_STATE.
+# Tracks container references under $MOCK_STATE/containers/<name> so
+# `docker image prune -af` truthfully deletes unreferenced images while
+# preserving images pinned by a running or created container.
 _MOCK_DOCKER = r"""#!/bin/bash
 set -euo pipefail
 state="${MOCK_STATE:?}"
+mkdir -p "$state/containers"
 printf '%s\0' "$@" >> "$state/calls.bin"
 printf '\n' >> "$state/calls.bin"
 printf '%s\n' "$*" >> "$state/calls.txt"
@@ -399,6 +416,10 @@ next_count() {
 }
 
 case "$cmd" in
+  info)
+    printf '/mock-docker-root\n'
+    exit 0
+    ;;
   pull)
     n=$(next_count pull)
     if [ "${MOCK_PULL_HANG_SECONDS:-0}" -gt 0 ]; then
@@ -423,11 +444,62 @@ case "$cmd" in
     touch "$state/image_present"
     exit 0
     ;;
+  create)
+    n=$(next_count create)
+    cname=""
+    pull_policy=""
+    args=("$@")
+    idx=0
+    while [ "$idx" -lt "${#args[@]}" ]; do
+      case "${args[$idx]}" in
+        --name)
+          cname="${args[$((idx + 1))]}"
+          idx=$((idx + 2))
+          ;;
+        --pull=*)
+          pull_policy="${args[$idx]#--pull=}"
+          idx=$((idx + 1))
+          ;;
+        *)
+          idx=$((idx + 1))
+          ;;
+      esac
+    done
+    if [ "${MOCK_CREATE_FAIL_BEFORE:-0}" -ge "$n" ]; then
+      echo "Error response from daemon: create failed #$n" >&2
+      exit 1
+    fi
+    if [ "$pull_policy" = "never" ] && [ ! -f "$state/image_present" ]; then
+      echo "Unable to find image locally" >&2
+      exit 125
+    fi
+    img="${args[$((${#args[@]} - 1))]}"
+    [ -n "$cname" ] && echo "$img" > "$state/containers/$cname"
+    echo "mock-created-$cname"
+    exit 0
+    ;;
   image)
     if [ "${1:-}" = "inspect" ]; then
+      if [ "${MOCK_IMAGE_INSPECT_HANG_SECONDS:-0}" -gt 0 ]; then
+        sleep "${MOCK_IMAGE_INSPECT_HANG_SECONDS}"
+        exit 1
+      fi
       [ -f "$state/image_present" ] && exit 0
       echo "Error: No such image: ${2:-}" >&2
       exit 1
+    elif [ "${1:-}" = "prune" ]; then
+      touch "$state/prune_called"
+      sql_pinned=0
+      for ref in "$state"/containers/*; do
+        if [ -f "$ref" ] && grep -Fq "mcr.microsoft.com/mssql/server" "$ref"; then
+          sql_pinned=1
+          break
+        fi
+      done
+      if [ "$sql_pinned" -eq 0 ]; then
+        rm -f "$state/image_present"
+      fi
+      exit 0
     fi
     ;;
   network)
@@ -438,17 +510,73 @@ case "$cmd" in
     fi
     ;;
   rm)
-    rm -f "$state/container_running"
-    touch "$state/container_removed"
+    if [ "${MOCK_RM_HANG_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_RM_HANG_SECONDS}"
+      exit 1
+    fi
+    target=""
+    for arg in "$@"; do
+      case "$arg" in
+        -f|--force) ;;
+        *) target="$arg" ;;
+      esac
+    done
+    if [ -n "$target" ]; then
+      rm -f "$state/containers/$target"
+      if [ "$target" = "sqlserver" ]; then
+        rm -f "$state/container_running"
+        touch "$state/container_removed"
+      fi
+    fi
     exit 0
     ;;
   run)
+    # Non-SQL container runs (e.g. from real docker-cargo-run.sh) succeed cleanly.
+    is_sql=0
+    cname=""
+    pull_policy=""
+    args=("$@")
+    idx=0
+    while [ "$idx" -lt "${#args[@]}" ]; do
+      case "${args[$idx]}" in
+        --name)
+          cname="${args[$((idx + 1))]}"
+          idx=$((idx + 2))
+          ;;
+        --pull=*)
+          pull_policy="${args[$idx]#--pull=}"
+          idx=$((idx + 1))
+          ;;
+        *mcr.microsoft.com/mssql/server*)
+          is_sql=1
+          idx=$((idx + 1))
+          ;;
+        *)
+          idx=$((idx + 1))
+          ;;
+      esac
+    done
+    if [ "$is_sql" -eq 0 ]; then
+      exit 0
+    fi
     n=$(next_count run)
+    if [ "${MOCK_RUN_HANG_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_RUN_HANG_SECONDS}"
+      exit 1
+    fi
+    if [ "${MOCK_RUN_SLEEP_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_RUN_SLEEP_SECONDS}"
+    fi
+    if [ "$pull_policy" = "never" ] && [ ! -f "$state/image_present" ]; then
+      echo "Unable to find image locally" >&2
+      exit 125
+    fi
     if [ "${MOCK_RUN_FAIL_ATTEMPTS:-0}" -ge "$n" ]; then
       echo "docker: Error response from daemon: run failed #$n" >&2
       exit 125
     fi
     rm -f "$state/container_removed"
+    [ -n "$cname" ] && echo "mcr.microsoft.com/mssql/server:2025-latest" > "$state/containers/$cname"
     echo "$n" > "$state/run_attempt"
     echo "true" > "$state/container_running"
     echo "mock-container-id-$n"
@@ -474,6 +602,9 @@ case "$cmd" in
       sleep "${MOCK_EXEC_HANG_SECONDS}"
       exit 1
     fi
+    if [ "${MOCK_EXEC_SLEEP_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_EXEC_SLEEP_SECONDS}"
+    fi
     fail_probes="${MOCK_EXEC_FAIL_BEFORE:-0}"
     if [ "$n" -le "$fail_probes" ]; then
       echo "Sqlcmd: Error: Connection refused (probe #$n)" >&2
@@ -487,6 +618,10 @@ case "$cmd" in
     exit 0
     ;;
   logs)
+    if [ "${MOCK_LOGS_HANG_SECONDS:-0}" -gt 0 ]; then
+      sleep "${MOCK_LOGS_HANG_SECONDS}"
+      exit 1
+    fi
     echo "SQL Server mock log output"
     exit 0
     ;;
@@ -510,7 +645,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.scripts = self.root / "scripts"
         self.scripts.mkdir()
-        for src in (SCRIPT, BACKGROUND_SCRIPT, RUN_BOUNDED_SCRIPT):
+        for src in (SCRIPT, BACKGROUND_SCRIPT, RUN_BOUNDED_SCRIPT, DOCKER_CARGO_RUN_SCRIPT):
             dst = self.scripts / src.name
             shutil.copyfile(src, dst)
             dst.chmod(0o755)
@@ -538,12 +673,15 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         command: str,
         *,
         extra_env: dict[str, str] | None = None,
-        timeout: int = 30,
+        timeout: int = 60,
     ) -> subprocess.CompletedProcess[str]:
         bash = _require_bash(self)
         env = dict(os.environ)
         for key in list(env):
-            if key.startswith(("SQL_", "PULL_", "READY_", "MAX_", "MIN_", "START_", "PROBE_", "MOCK_")):
+            if key.startswith((
+                "SQL_", "PULL_", "READY_", "MAX_", "MIN_", "START_", "PROBE_",
+                "DOCKER_OP_", "DIAGNOSTICS_", "CLEANUP_", "MOCK_",
+            )):
                 env.pop(key, None)
         if extra_env:
             env.update(extra_env)
@@ -591,9 +729,13 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             ("pull", {"PULL_BUDGET_SECONDS": "0"}),
             ("pull", {"MAX_PULL_ATTEMPTS": "abc"}),
             ("pull", {"PULL_RETRY_DELAY_SECONDS": "-1"}),
+            ("pull", {"SQL_CONTAINER": "sqlserver", "SQL_IMAGE_HOLD_CONTAINER": "sqlserver"}),
+            ("pull", {"DOCKER_OP_TIMEOUT_SECONDS": "0"}),
             ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "0"}),
             ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "65536"}),
             ("start", {"SQL_PASSWORD": "TestPassword!1", "READY_TIMEOUT_SECONDS": "10s"}),
+            ("start", {"SQL_PASSWORD": "TestPassword!1", "DIAGNOSTICS_TIMEOUT_SECONDS": "0"}),
+            ("start", {"SQL_PASSWORD": "TestPassword!1", "CLEANUP_TIMEOUT_SECONDS": "0"}),
         ]
         for action, overrides in cases:
             res = self._run_bash(
@@ -606,12 +748,36 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def test_pull_succeeds_first_attempt(self) -> None:
         res = self._run_bash("bash scripts/start-sql-server-linux.sh pull")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(
-            self._docker_calls(),
-            [["pull", "mcr.microsoft.com/mssql/server:2025-latest"]],
+        calls = self._docker_calls()
+        self.assertEqual(calls[0], ["pull", "mcr.microsoft.com/mssql/server:2025-latest"])
+        self.assertIn(
+            [
+                "create",
+                "--pull=never",
+                "--name",
+                "sqlserver-image-hold",
+                "mcr.microsoft.com/mssql/server:2025-latest",
+            ],
+            calls,
         )
         self.assertIn("attempt 1/5", res.stdout)
         self.assertTrue((self.state / "image_present").exists())
+        self.assertTrue((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_pull_retries_when_concurrent_prune_races_before_docker_create(self) -> None:
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh pull",
+            extra_env={
+                "MOCK_CREATE_FAIL_BEFORE": "1",
+                "PULL_RETRY_DELAY_SECONDS": "0",
+                "MIN_PULL_ATTEMPT_SECONDS": "1",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        pulls = [c for c in self._docker_calls() if c[0] == "pull"]
+        self.assertEqual(len(pulls), 2)
+        self.assertIn("Pinning", res.stdout)
+        self.assertTrue((self.state / "containers" / "sqlserver-image-hold").exists())
 
     def test_pull_retries_transient_failures_and_succeeds(self) -> None:
         res = self._run_bash(
@@ -808,21 +974,214 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": "Aa1!Password1234567890ab",
-                "MOCK_EXEC_HANG_SECONDS": "20",
-                "READY_TIMEOUT_SECONDS": "2",
-                "START_BUDGET_SECONDS": "10",
+                "MOCK_EXEC_HANG_SECONDS": "45",
+                "READY_TIMEOUT_SECONDS": "12",
+                "START_BUDGET_SECONDS": "25",
                 "MAX_START_ATTEMPTS": "1",
                 "PROBE_EXEC_TIMEOUT_SECONDS": "2",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=15,
+            timeout=40,
         )
         duration = time.monotonic() - started
-        self.assertEqual(res.returncode, 1)
-        self.assertLess(duration, 15.0)
-        self.assertIn("did not answer within 2s", res.stdout)
-        self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertLess(duration, 40.0)
+        self.assertIn("did not answer before attempt 1 deadline", res.stdout)
+        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
         self.assertTrue((self.state / "container_removed").exists())
+
+    def test_start_charges_launch_delay_against_absolute_start_budget(self) -> None:
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        (self.state / "containers").mkdir(exist_ok=True)
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
+        password = "Aa1!" + secrets.token_hex(11)
+
+        # Preflight (~6s) + delayed launch (6s) leaves ~8s before the 20s absolute
+        # START_BUDGET_SECONDS deadline, so docker run succeeds and enters
+        # wait_until_ready; the 10s sqlcmd probe then crosses the shared deadline
+        # and must fail (whereas resetting readiness to a fresh 20s deadline would pass).
+        over_budget = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "START_BUDGET_SECONDS": "20",
+                "READY_TIMEOUT_SECONDS": "20",
+                "MAX_START_ATTEMPTS": "1",
+                "MOCK_RUN_SLEEP_SECONDS": "6",
+                "MOCK_EXEC_SLEEP_SECONDS": "10",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=45,
+        )
+        self.assertEqual(over_budget.returncode, 1, over_budget.stdout + over_budget.stderr)
+        self.assertIn("Waiting for SQL Server", over_budget.stdout)
+        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
+        self.assertNotIn(password, over_budget.stdout + over_budget.stderr)
+        self.assertTrue((self.state / "container_removed").exists())
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+
+        # Within-budget delayed launch (1s) + quick probe succeeds.
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
+        within_budget = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "START_BUDGET_SECONDS": "30",
+                "READY_TIMEOUT_SECONDS": "30",
+                "MAX_START_ATTEMPTS": "1",
+                "MOCK_RUN_SLEEP_SECONDS": "1",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=45,
+        )
+        self.assertEqual(within_budget.returncode, 0, within_budget.stdout + within_budget.stderr)
+        self.assertIn("is ready after", within_budget.stdout)
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_start_bounds_hung_preflight(self) -> None:
+        password = "Aa1!" + secrets.token_hex(11)
+        (self.state / "containers").mkdir(exist_ok=True)
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
+        started = time.monotonic()
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_IMAGE_INSPECT_HANG_SECONDS": "35",
+                "DOCKER_OP_TIMEOUT_SECONDS": "1",
+                "START_BUDGET_SECONDS": "10",
+            },
+            timeout=25,
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertLess(time.monotonic() - started, 25.0)
+        self.assertIn("image inspect", res.stdout)
+        self.assertIn("timed out", res.stdout)
+        self.assertFalse(any(c[0] == "run" for c in self._docker_calls()))
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_start_bounds_hung_launch(self) -> None:
+        password = "Aa1!" + secrets.token_hex(11)
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        (self.state / "containers").mkdir(exist_ok=True)
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
+        started = time.monotonic()
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_RUN_HANG_SECONDS": "35",
+                "READY_TIMEOUT_SECONDS": "4",
+                "START_BUDGET_SECONDS": "20",
+                "MAX_START_ATTEMPTS": "1",
+            },
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertLess(time.monotonic() - started, 30.0)
+        self.assertIn("docker run timed out", res.stdout)
+        self.assertTrue((self.state / "container_removed").exists())
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_start_bounds_hung_diagnostics_and_cleanup(self) -> None:
+        password = "Aa1!" + secrets.token_hex(11)
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        started = time.monotonic()
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": password,
+                "MOCK_CRASH_UNTIL_ATTEMPT": "1",
+                "MOCK_LOGS_HANG_SECONDS": "60",
+                "MOCK_RM_HANG_SECONDS": "60",
+                "DOCKER_OP_TIMEOUT_SECONDS": "1",
+                "DIAGNOSTICS_TIMEOUT_SECONDS": "1",
+                "CLEANUP_TIMEOUT_SECONDS": "1",
+                "START_BUDGET_SECONDS": "30",
+                "MAX_START_ATTEMPTS": "1",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=55,
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertLess(time.monotonic() - started, 55.0)
+        self.assertIn("no longer running", res.stdout)
+        self.assertIn("'docker' exceeded", res.stdout)
+
+    def test_disk_pressure_prune_during_docker_cargo_run_preserves_pulled_sql_image(self) -> None:
+        (self.state / "network_present").touch()
+        # Simulate >75% disk usage so real docker-cargo-run.sh triggers `docker image prune -af`.
+        mock_df = self.bin_dir / "df"
+        mock_df.write_text(
+            "#!/bin/bash\n"
+            "printf 'Filesystem 1K-blocks Used Available Use%% Mounted\\n"
+            "mock 100 82 18 82%% /\\n'\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        mock_df.chmod(0o755)
+        password = "Aa1!" + secrets.token_hex(11)
+        res = self._run_bash(
+            """
+            set -euo pipefail
+            bash scripts/background-step.sh start bg-sql bash scripts/start-sql-server-linux.sh pull
+            # Wait for the pull to finish BEFORE the intervening build step runs prune.
+            deadline=$(( $(date +%s) + 15 ))
+            while [ ! -f bg-sql/status ] && [ "$(date +%s)" -lt "$deadline" ]; do
+              sleep 0.05
+            done
+            [ -f bg-sql/status ]
+            BUILD_REASON=PullRequest bash scripts/docker-cargo-run.sh --rm \
+              ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04 true
+            bash scripts/background-step.sh wait bg-sql 20
+            bash scripts/start-sql-server-linux.sh start
+            """,
+            extra_env={
+                "SQL_PASSWORD": password,
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((self.state / "prune_called").exists(), "docker-cargo-run.sh must have pruned")
+        self.assertIn("Pruning Docker images", res.stdout)
+        self.assertIn("SQL Server (sqlserver) is ready after", res.stdout)
+        # Hold container was released once sqlserver took ownership of the image reference.
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+        self.assertTrue((self.state / "containers" / "sqlserver").exists())
+
+    def test_cleanup_releases_image_hold_so_later_prune_reclaims_sql_image(self) -> None:
+        res = self._run_bash(
+            """
+            set -euo pipefail
+            bash scripts/background-step.sh start bg-sql bash scripts/start-sql-server-linux.sh pull
+            bash scripts/background-step.sh wait bg-sql 20
+            # Simulate failure before `start` runs: Cleanup Docker resources runs instead.
+            bash scripts/background-step.sh stop bg-sql || true
+            docker rm -f sqlserver || true
+            docker rm -f sqlserver-image-hold || true
+            docker image prune -af
+            """,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue((self.state / "prune_called").exists())
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+        self.assertFalse(
+            (self.state / "image_present").exists(),
+            "After cleanup removes the hold container, pruning must be able to reclaim the SQL image",
+        )
 
     def test_background_step_overlaps_pull_and_hands_off_to_start(self) -> None:
         (self.state / "network_present").touch()

@@ -635,7 +635,8 @@ steps:
 - script: |
     bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/linux-sql-pull" || true
     docker stop sqlserver || true
-    docker rm sqlserver || true
+    docker rm -f sqlserver || true
+    docker rm -f sqlserver-image-hold || true
     docker network rm testnet || true
   displayName: Cleanup Docker resources
   condition: always()

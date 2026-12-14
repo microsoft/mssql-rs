@@ -578,6 +578,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   mode branches it applies to and check every sibling branch and `Validate` bullet for
   contradictions. Also verify conditional requirements state their trigger rather than calling
   the field `optional`, which reads as discretionary.
+- **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded CLI calls bypass scripted teardown.**
+  When a pipeline change moves a pull or setup step ahead of intervening wrapper steps (such as
+  container runners that prune unused images under disk pressure), ask whether the resource stays
+  referenced until the consumer step and is released on both success and early failure. In CI
+  startup helpers, check that preflight, launch, readiness, diagnostics, and cleanup are all
+  bounded and share one absolute deadline capped inside the outer step timeout, tested with a
+  real pruning trigger and delayed/stalled CLI calls.
 
 ## Reviewing Alongside Other Reviewers
 
