@@ -585,7 +585,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   startup helpers, check that preflight, launch, readiness, diagnostics, and cleanup are all
   bounded and share one absolute deadline capped inside the outer step timeout, tested with a
   real pruning trigger and delayed/stalled CLI calls whose injected delays alone exceed the
-  budget without relying on incidental polling overhead.
+  budget without relying on incidental polling overhead. Also audit the wall-clock cost of new
+  serial CI helper tests: mocked tests hitting production poll/kill-grace sleeps (`sleep 2` /
+  `sleep 5`) can add minutes to the job's critical path instead of using validated fast overrides
+  and minimal budget-exceeding delays.
 
 ## Reviewing Alongside Other Reviewers
 

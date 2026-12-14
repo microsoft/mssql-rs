@@ -400,6 +400,11 @@ on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
 process group before exiting (`143`, `130`, or `129`), allowing any caller
 `EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
 
+**Environment overrides (for tests):** `RUN_BOUNDED_POLL_SECONDS` (default `2`)
+and `RUN_BOUNDED_KILL_GRACE_SECONDS` (default `5`) accept positive decimal
+seconds and fail closed with exit `2` before spawning the command or mutating
+signal traps when invalid. Covered by `test_run_bounded.py`.
+
 ### configure-macos-dns.sh
 Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
 `192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
@@ -636,7 +641,7 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-The macOS jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure, builds, and reporting:
 
 - `sql-setup-template.yml` boots Colima and SQL Server in the background while
   the Rust test binaries compile. The job joins them
