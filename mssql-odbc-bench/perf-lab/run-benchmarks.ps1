@@ -225,6 +225,33 @@ function Set-DriverRegistration {
     Write-Host ">>> Registered '$Name': $DriverPath"
 }
 
+function Open-WritableRegistryKey {
+    # Open the key in the same registry view as the provider paths used to snapshot and write it.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $providerKey = Get-Item -LiteralPath $Path
+    try {
+        $hiveName, $subKeyPath = $providerKey.Name -split '\\', 2
+    } finally {
+        $providerKey.Dispose()
+    }
+    $hive = switch ($hiveName) {
+        'HKEY_LOCAL_MACHINE' { [Microsoft.Win32.RegistryHive]::LocalMachine }
+        'HKEY_CURRENT_USER' { [Microsoft.Win32.RegistryHive]::CurrentUser }
+        default { throw "Unsupported registry hive in '$Path'." }
+    }
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Default)
+    try {
+        $key = $root.OpenSubKey($subKeyPath, $true)
+    } finally {
+        $root.Dispose()
+    }
+    if ($null -eq $key) {
+        throw "Registry key '$Path' could not be opened for writing."
+    }
+    return $key
+}
+
 function Restore-RegistryValue {
     # Restore both the prior value and the prior existence state.
     param(
@@ -234,7 +261,12 @@ function Restore-RegistryValue {
     )
 
     if ($State.Exists) {
-        Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value -Type $State.Kind
+        $key = Open-WritableRegistryKey -Path $Path
+        try {
+            $key.SetValue($Name, $State.Value, $State.Kind)
+        } finally {
+            $key.Dispose()
+        }
     } elseif ((Get-RegistryValueState -Path $Path -Name $Name).Exists) {
         Remove-ItemProperty -LiteralPath $Path -Name $Name
     }
