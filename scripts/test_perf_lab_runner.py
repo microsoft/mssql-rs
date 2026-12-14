@@ -262,6 +262,60 @@ try {{
 
 
 @pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
+def test_driver_registration_restore_preserves_raw_values_and_kinds():
+    root = f"HKCU:\\Software\\mssql-rs-tests\\{uuid.uuid4().hex}"
+    functions = powershell_functions(
+        ODBC_LAB_SCRIPT,
+        "Get-RegistryValueState",
+        "Save-DriverRegistration",
+        "Set-DriverRegistration",
+        "Restore-RegistryValue",
+        "Remove-EmptyRegistryKey",
+        "Restore-DriverRegistration",
+    )
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+{functions}
+function Assert-RawValue($Path, $Name, $Kind, $Expected) {{
+    $key = Get-Item -LiteralPath $Path
+    try {{
+        $actualKind = $key.GetValueKind($Name)
+        $raw = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    }} finally {{
+        $key.Dispose()
+    }}
+    if ($actualKind -ne $Kind) {{ throw "$Name restored as $actualKind, not $Kind" }}
+    if (($raw -join '|') -cne ($Expected -join '|')) {{ throw "$Name restored as '$raw', not '$Expected'" }}
+}}
+try {{
+    $script:OdbcInstRoot = '{root}\\ODBCINST.INI'
+    $script:DriversRegKey = "$script:OdbcInstRoot\\ODBC Drivers"
+    $name = 'typed alias'
+    $key = "$script:OdbcInstRoot\\$name"
+    New-Item -Path $key -Force | Out-Null
+    New-Item -Path $script:DriversRegKey | Out-Null
+    New-ItemProperty -LiteralPath $key -Name 'Driver' -PropertyType ExpandString -Value '%TEMP%\\driver.dll' | Out-Null
+    New-ItemProperty -LiteralPath $key -Name 'Setup' -PropertyType MultiString -Value @('first', '%TEMP%') | Out-Null
+    New-ItemProperty -LiteralPath $script:DriversRegKey -Name $name -PropertyType DWord -Value 7 | Out-Null
+
+    $state = Save-DriverRegistration -Name $name
+    Set-DriverRegistration -Name $name -DriverPath 'replacement-driver' | Out-Null
+    Restore-DriverRegistration -State $state
+
+    Assert-RawValue $key 'Driver' ExpandString '%TEMP%\\driver.dll'
+    Assert-RawValue $key 'Setup' MultiString @('first', '%TEMP%')
+    Assert-RawValue $script:DriversRegKey $name DWord 7
+    Write-Output 'RESULT:ok'
+}} finally {{
+    Remove-Item -LiteralPath '{root}' -Recurse -Force
+}}
+"""
+    )
+    assert "RESULT:ok" in stdout
+
+
+@pytest.mark.skipif(not ON_WINDOWS, reason="needs PowerShell and the Windows registry")
 def test_odbc_driver_path_reads_the_driver_managers_registration():
     stdout = run_powershell(
         f"""

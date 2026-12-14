@@ -165,17 +165,27 @@ function ConvertTo-AffinityMask {
 
 function Get-RegistryValueState {
     # Preserve absence separately from an empty value so restoration is exact.
+    # Read raw data and kind: Get-ItemProperty expands REG_EXPAND_SZ references.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
 
+    $absent = [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null }
     if (-not (Test-Path -LiteralPath $Path)) {
-        return [pscustomobject]@{ Exists = $false; Value = $null }
+        return $absent
     }
-    $item = Get-ItemProperty -LiteralPath $Path
-    $property = $item.PSObject.Properties[$Name]
-    if ($null -eq $property) {
-        return [pscustomobject]@{ Exists = $false; Value = $null }
+    $key = Get-Item -LiteralPath $Path
+    try {
+        if ($key.GetValueNames() -notcontains $Name) {
+            return $absent
+        }
+        return [pscustomobject]@{
+            Exists = $true
+            Value = $key.GetValue(
+                $Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            Kind = $key.GetValueKind($Name)
+        }
+    } finally {
+        $key.Dispose()
     }
-    return [pscustomobject]@{ Exists = $true; Value = $property.Value }
 }
 
 function Save-DriverRegistration {
@@ -224,7 +234,7 @@ function Restore-RegistryValue {
     )
 
     if ($State.Exists) {
-        Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value
+        Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value -Type $State.Kind
     } elseif ((Get-RegistryValueState -Path $Path -Name $Name).Exists) {
         Remove-ItemProperty -LiteralPath $Path -Name $Name
     }

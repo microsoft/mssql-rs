@@ -15,3 +15,8 @@ applyTo: "mssql-odbc-bench/perf-lab/*.ps1"
   populates every pre-existing key cannot detect a lost existence snapshot, because restored
   values keep the key non-empty. Assert those keys remain present and empty, and mutate each
   existence flag to `$false` to confirm the test fails.
+- Snapshot registry values with their raw data and `RegistryValueKind`, and restore both.
+  `Get-ItemProperty` expands `%VAR%` in `REG_EXPAND_SZ` values, and writing a value without
+  its kind turns it into `REG_SZ`. Read with `GetValue(..., DoNotExpandEnvironmentNames)` and
+  `GetValueKind`. Include an expandable string plus non-string values in the restore test, and
+  assert the raw data and kind after restore.
