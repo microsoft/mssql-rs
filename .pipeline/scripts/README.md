@@ -419,13 +419,20 @@ jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
 required macOS tools are missing, no active network service is found, the
 pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
 output, external UDP port 53 is unreachable, `sudo -n` is denied, or
-post-change verification fails and rollback succeeds. Exits `1` (emitting
-`##vso[task.logissue type=error]`) only when post-change verification fails and
-restoring the original DNS configuration (original static servers or DHCP
-`Empty`) also fails, so downstream steps never run on unverified mutated DNS.
+post-change verification fails and rollback succeeds. An `EXIT` guard restores
+the original static servers or DHCP `Empty` on unexpected failures or handled
+`TERM`/`INT` signals before verification completes, preserving the failure status.
+Failed restoration emits `##vso[task.logissue type=error]` and exits `1`, so
+downstream steps never run on unverified mutated DNS. Forced termination (`KILL`)
+or loss of the agent cannot run shell cleanup.
 
-**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (20),
-`MACOS_DNS_SETTLE_SECONDS` (1), `MACOS_DNS_RESOLV_CONF` (`/etc/resolv.conf`).
+**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (default 20,
+range 1..300), `MACOS_DNS_SETTLE_SECONDS` (default 1, range 0..60) must be
+decimal integers without leading zeros. `MACOS_DNS_RESOLV_CONF` (default
+`/etc/resolv.conf`) must be an absolute path, without line breaks, to a readable
+UTF-8 regular file if present; a missing file is allowed because resolver
+discovery also uses `scutil` and the authoritative static-DNS snapshot.
+Invalid overrides warn and exit `0` before any mutation.
 Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
 wiring scanner).
 

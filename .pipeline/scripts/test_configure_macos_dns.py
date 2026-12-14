@@ -83,6 +83,24 @@ FAKE_KILLALL = """\
 printf 'killall %s\\n' "$*" >> "$FAKE_CALL_LOG"
 """
 
+FAKE_SLEEP = """\
+#!/usr/bin/env bash
+printf 'sleep %s\\n' "$*" >> "$FAKE_CALL_LOG"
+if [ "${FAKE_SETTLE_TERM:-0}" = "1" ] && [ "$1" = "1" ]; then
+  echo "simulated cancellation after mutation" >&2
+  kill -TERM "$PPID"
+  exit 0
+fi
+if [ "${FAKE_SETTLE_ABORT:-0}" = "1" ] && [ "$1" = "1" ]; then
+  echo "simulated unexpected settle failure" >&2
+  exit 23
+fi
+if [ "${FAKE_SETTLE_SKIP:-0}" = "1" ]; then
+  exit 0
+fi
+exec /bin/sleep "$@"
+"""
+
 FAKE_NETWORKSETUP = """\
 #!/usr/bin/env bash
 cmd="${1:-}"
@@ -366,6 +384,7 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             ("sw_vers", FAKE_SW_VERS),
             ("dscacheutil", FAKE_DSCACHEUTIL),
             ("killall", FAKE_KILLALL),
+            ("sleep", FAKE_SLEEP),
             ("networksetup", FAKE_NETWORKSETUP),
             ("sudo", FAKE_SUDO),
             ("dig", FAKE_DIG),
@@ -469,6 +488,107 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]],
         )
         self.assertNotIn("##[warning]", res.stdout + res.stderr)
+
+    def test_invalid_overrides_leave_dns_unchanged(self) -> None:
+        cases = {
+            "MACOS_DNS_SETTLE_SECONDS": ("bogus", "-1", "1.5", "61", "99999999999999999999", ""),
+            "MACOS_DNS_VERIFY_TIMEOUT_SECONDS": ("bogus", "0", "-1", "301", "08", ""),
+            "MACOS_DNS_RESOLV_CONF": ("", str(self.root), "relative.conf", "bad\npath"),
+        }
+        for name, values in cases.items():
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.setdns_log.unlink(missing_ok=True)
+                    res = self.run_script({name: value, "FAKE_SETTLE_SKIP": "1"})
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertEqual(self.setdns_calls(), [], res.stdout + res.stderr)
+                    self.assertIn(f"Invalid {name}", res.stdout)
+                    self.assertNotIn("active and verified", res.stdout)
+
+    def test_invalid_resolver_file_encoding_leaves_dns_unchanged(self) -> None:
+        self.resolv_file.write_bytes(b"\xff")
+        res = self.run_script()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.setdns_calls(), [])
+        self.assertIn("Invalid MACOS_DNS_RESOLV_CONF", res.stdout)
+
+    def test_accepts_timeout_boundaries_and_settle_upper_bound(self) -> None:
+        for timeout in ("1", "300"):
+            with self.subTest(timeout=timeout):
+                self.setdns_log.unlink(missing_ok=True)
+                res = self.run_script({
+                    "MACOS_DNS_SETTLE_SECONDS": "60",
+                    "MACOS_DNS_VERIFY_TIMEOUT_SECONDS": timeout,
+                    "FAKE_SETTLE_SKIP": "1",
+                    "FAKE_GETADDRINFO_FAIL": "1" if timeout == "1" else "0",
+                })
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(
+                    self.setdns_calls(),
+                    [["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"]]
+                    + ([["Ethernet", "Empty"]] if timeout == "1" else []),
+                )
+                self.assertNotIn("Invalid MACOS_DNS", res.stdout)
+                self.assertIn("sleep 60", self.call_log.read_text(encoding="utf-8"))
+                if timeout == "300":
+                    self.assertIn("active and verified", res.stdout)
+
+    def test_unexpected_post_mutation_exit_restores_dns(self) -> None:
+        for static in (False, True):
+            with self.subTest(static=static):
+                self.setdns_log.unlink(missing_ok=True)
+                if static:
+                    self.getdns_file.write_text("10.0.0.53\n", encoding="utf-8")
+                res = self.run_script({
+                    "MACOS_DNS_SETTLE_SECONDS": "1",
+                    "FAKE_SETTLE_ABORT": "1",
+                })
+                self.assertEqual(res.returncode, 23, res.stdout + res.stderr)
+                self.assertEqual(
+                    self.setdns_calls(),
+                    [
+                        ["Ethernet", "1.1.1.1", "8.8.8.8"]
+                        + (["10.0.0.53"] if static else []) + ["192.168.64.1"],
+                        ["Ethernet", "10.0.0.53" if static else "Empty"],
+                    ],
+                )
+                self.assertIn("simulated unexpected settle failure", res.stderr)
+                self.assertNotIn("active and verified", res.stdout)
+
+    def test_unexpected_exit_fails_closed_when_cleanup_fails(self) -> None:
+        for static in (False, True):
+            with self.subTest(static=static):
+                self.setdns_log.unlink(missing_ok=True)
+                if static:
+                    self.getdns_file.write_text("10.0.0.53\n", encoding="utf-8")
+                res = self.run_script({
+                    "MACOS_DNS_SETTLE_SECONDS": "1",
+                    "FAKE_SETTLE_ABORT": "1",
+                    "FAKE_SETDNS_FAIL_CALL": "2",
+                })
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertEqual(
+                    self.setdns_calls()[-1], ["Ethernet", "10.0.0.53" if static else "Empty"]
+                )
+                self.assertEqual(len(self.setdns_calls()), 2)
+                self.assertIn("##vso[task.logissue type=error]Failed to", res.stdout)
+                self.assertNotIn("active and verified", res.stdout)
+
+    def test_term_after_mutation_restores_dns_and_preserves_signal_status(self) -> None:
+        res = self.run_script({
+            "MACOS_DNS_SETTLE_SECONDS": "1",
+            "FAKE_SETTLE_TERM": "1",
+        })
+        self.assertEqual(res.returncode, 143, res.stdout + res.stderr)
+        self.assertEqual(
+            self.setdns_calls(),
+            [
+                ["Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1"],
+                ["Ethernet", "Empty"],
+            ],
+        )
+        self.assertIn("simulated cancellation after mutation", res.stderr)
+        self.assertNotIn("active and verified", res.stdout)
 
     def test_partial_candidate_reachability_uses_only_working_resolver(self) -> None:
         res = self.run_script({"FAKE_DIG_BLOCKED": "1.1.1.1"})

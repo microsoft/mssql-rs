@@ -23,9 +23,9 @@ PROBE_HOSTS=(
   "pypi.org"
   "mcr.microsoft.com"
 )
-RESOLV_CONF="${MACOS_DNS_RESOLV_CONF:-/etc/resolv.conf}"
-SETTLE_SECONDS="${MACOS_DNS_SETTLE_SECONDS:-1}"
-VERIFY_TIMEOUT_SECONDS="${MACOS_DNS_VERIFY_TIMEOUT_SECONDS:-20}"
+RESOLV_CONF="${MACOS_DNS_RESOLV_CONF-/etc/resolv.conf}"
+SETTLE_SECONDS="${MACOS_DNS_SETTLE_SECONDS-1}"
+VERIFY_TIMEOUT_SECONDS="${MACOS_DNS_VERIFY_TIMEOUT_SECONDS-20}"
 
 for cmd in dig networksetup scutil route python3 sudo curl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -33,6 +33,35 @@ for cmd in dig networksetup scutil route python3 sudo curl; do
     exit 0
   fi
 done
+
+if ! python3 - "$SETTLE_SECONDS" "$VERIFY_TIMEOUT_SECONDS" "$RESOLV_CONF" <<'PY'
+import os, re, sys
+
+for name, value, minimum, maximum in (
+    ("MACOS_DNS_SETTLE_SECONDS", sys.argv[1], 0, 60),
+    ("MACOS_DNS_VERIFY_TIMEOUT_SECONDS", sys.argv[2], 1, 300),
+):
+    if not re.fullmatch(r"0|[1-9][0-9]{0,2}", value) or not minimum <= int(value) <= maximum:
+        print(f"##[warning]Invalid {name}: expected a decimal integer {minimum}..{maximum}; leaving DNS unchanged.")
+        sys.exit(1)
+
+path = sys.argv[3]
+if not os.path.isabs(path) or "\n" in path or "\r" in path:
+    print("##[warning]Invalid MACOS_DNS_RESOLV_CONF: expected an absolute file path; leaving DNS unchanged.")
+    sys.exit(1)
+if os.path.lexists(path):
+    try:
+        if not os.path.isfile(path):
+            raise OSError("not a regular file")
+        with open(path, encoding="utf-8") as fh:
+            fh.read()
+    except (OSError, UnicodeError) as exc:
+        print(f"##[warning]Invalid MACOS_DNS_RESOLV_CONF: {exc}; leaving DNS unchanged.")
+        sys.exit(1)
+PY
+then
+  exit 0
+fi
 
 echo "##[group]macOS DNS environment (before)"
 echo "Host: $(hostname) | OS: $(sw_vers -productName 2>/dev/null || uname -s) $(sw_vers -productVersion 2>/dev/null || uname -r) ($(uname -m)) | UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -261,8 +290,46 @@ if [ -n "$EXISTING_DNS" ]; then
   done
 fi
 
+restore_dns() {
+  if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
+    echo "##[warning]Post-change DNS verification failed or was interrupted; restoring original DNS servers on '$SERVICE': ${ORIG_CONFIGURED_DNS[*]}"
+    if ! sudo -n networksetup -setdnsservers "$SERVICE" "${ORIG_CONFIGURED_DNS[@]}"; then
+      echo "##vso[task.logissue type=error]Failed to restore original DNS servers on '$SERVICE'; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
+      return 1
+    fi
+  else
+    echo "##[warning]Post-change DNS verification failed or was interrupted; rolling back '$SERVICE' to DHCP DNS."
+    if ! sudo -n networksetup -setdnsservers "$SERVICE" Empty; then
+      echo "##vso[task.logissue type=error]Failed to roll back '$SERVICE' to DHCP DNS; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
+      return 1
+    fi
+  fi
+  dscacheutil -flushcache 2>/dev/null || true
+  sudo -n killall -HUP mDNSResponder 2>/dev/null || true
+  return 0
+}
+
+cleanup_dns() {
+  local status=$?
+  trap - EXIT
+  # A failed diagnostic must not interrupt restoration during shell teardown.
+  set +e
+  if [ "$dns_pending" -eq 1 ]; then
+    if ! restore_dns; then
+      status=1
+    fi
+  fi
+  exit "$status"
+}
+
 echo "Applying DNS servers on '$SERVICE': ${TARGET_DNS[*]}"
+# Arm before the command so cancellation while it runs also restores the snapshot.
+dns_pending=1
+trap cleanup_dns EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 if ! sudo -n networksetup -setdnsservers "$SERVICE" "${TARGET_DNS[@]}"; then
+  dns_pending=0
   echo "##[warning]sudo networksetup -setdnsservers failed; leaving DNS unchanged."
   exit 0
 fi
@@ -320,26 +387,8 @@ if [ "$verify_ok" -eq 1 ]; then
 fi
 
 if [ "$verify_ok" -ne 1 ]; then
-  rollback_ok=1
-  if [ "${#ORIG_CONFIGURED_DNS[@]}" -gt 0 ]; then
-    echo "##[warning]Post-change DNS verification failed; restoring original DNS servers on '$SERVICE': ${ORIG_CONFIGURED_DNS[*]}"
-    if ! sudo -n networksetup -setdnsservers "$SERVICE" "${ORIG_CONFIGURED_DNS[@]}"; then
-      echo "##vso[task.logissue type=error]Failed to restore original DNS servers on '$SERVICE'; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
-      rollback_ok=0
-    fi
-  else
-    echo "##[warning]Post-change DNS verification failed; rolling back '$SERVICE' to DHCP DNS."
-    if ! sudo -n networksetup -setdnsservers "$SERVICE" Empty; then
-      echo "##vso[task.logissue type=error]Failed to roll back '$SERVICE' to DHCP DNS; runner left with unverified DNS configuration (${TARGET_DNS[*]})."
-      rollback_ok=0
-    fi
-  fi
-  dscacheutil -flushcache 2>/dev/null || true
-  sudo -n killall -HUP mDNSResponder 2>/dev/null || true
-  if [ "$rollback_ok" -ne 1 ]; then
-    exit 1
-  fi
   exit 0
 fi
 
+trap - EXIT TERM INT
 echo "macOS fallback DNS active and verified on '$SERVICE': ${TARGET_DNS[*]}"

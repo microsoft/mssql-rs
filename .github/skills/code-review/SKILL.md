@@ -453,11 +453,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   whether its rollback snapshot checks command exit status without `|| true` and validates
   parsed values (rejecting diagnostic text), preserves validated authoritative static
   settings in the fallback list independently of secondary discovery, bounds blocking
-  post-mutation verification probes with a process-level deadline, and fails closed
+  post-mutation verification probes with a process-level deadline, validates all
+  overrides before mutation, arms cleanup before entering the mutation-to-verification
+  window (including unexpected exits and handled signals), and fails closed
   (`exit 1`) if rollback itself fails after failed verification rather than swallowing
   rollback errors with `|| true`. Require unit tests for a failing or malformed snapshot,
   failed secondary discovery with static config, a stalled verification probe, and each
-  rollback branch returning non-zero.
+  rollback branch returning non-zero. Inject invalid configuration and an unexpected
+  post-mutation abort: does the former avoid mutation and the latter restore the exact
+  snapshot, preserve failure status, and fail closed if restoration fails?
 - **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
   must stay evergreen.** When a setup step covers every job on a pool or image family, a
   hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`
