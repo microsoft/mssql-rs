@@ -196,19 +196,6 @@ Check these in addition to the general areas above.
   MIT license header.
 - **Protocol layering**: changes respect Transport → IO → Token stream → Message →
   Client API. Flag a layer reaching past its neighbor.
-- **Framed-stream reassembly & EOF boundaries**: a framed reader (`AsyncRead` or
-  packet reader) must accumulate header and payload offsets across partial reads,
-  reset per-frame counters between consecutive frames, keep polling while the inner
-  stream is ready (never returning `Pending` without a registered waker), return
-  clean EOF (`Ok(0)`) only at a frame boundary — when zero header and zero payload
-  bytes are pending — or for a zero-capacity caller buffer, and return
-  `UnexpectedEof` on an underlying 0-byte read mid-header or mid-payload. Ask which
-  state fields hold in-flight frame progress, where they are accumulated and reset,
-  and whether a 2-chunk split test actually distinguishes `+=` from `=`; require
-  3+ / 1-byte-per-read tests (ready and `Pending`-interleaved) across consecutive
-  frames (including header-only frames) plus peer close mid-header, mid-payload
-  (including `read_to_end`), after a header-only frame, and cleanly at a frame
-  boundary.
 - **Module layout**: `foo.rs` declares `pub mod` items with implementations under
   `foo/`.
 - **Errors**: `thiserror` derives and `TdsResult<T>`; no `unwrap`/`expect`/`panic!`
@@ -443,6 +430,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   applies to peer input: an error arm that only answers, or a fallback such as
   `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
   message unless it records it. The message grammar is part of the rules.
+- **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
+  split passes `=` in place of `+=`, and closing only after complete frames hides
+  clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
+  one-byte-per-read tests span consecutive frames.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
