@@ -481,7 +481,11 @@ attempt's errors in the error chain), a limitation says so. Only the tickets of
 the cache's own principal count, and whether one has ended is by the library's
 clock: this computer's, moved by the KDC's offset from it that a `FILE` cache
 can hold in its own header (another cache's in the collection does not move
-it). On macOS, whose library is another
+it). A ticket has ended once its end time has passed, as the library judges it
+when it presents a ticket, without the clock skew a server allows. A thread
+keyring (`KEYRING:thread:`) is not read: only the thread that holds it can read
+it, and the credentials are read on a thread of their own; a limitation says
+so. On macOS, whose library is another
 implementation, the cache is not read, and a limitation says so: GSSAPI, the
 interface the two share, finds the default credentials only by acquiring them,
 which can get tickets with a keytab. On Windows,
@@ -498,7 +502,7 @@ postdated ticket not validated yet, flagged invalid), `absent`, `unreadable`
 Kerberos library's own words, a system error it passed on labeled as the
 operating system's, or, from the LSA, what Windows did not return, with its
 `NTSTATUS` as the code), `unavailable` (no Kerberos library) or `notChecked`
-(no time left, or macOS),
+(no time left, macOS, or a thread keyring),
 with `kerberosPrincipal` (a label), `tgtEndTime` and the ticket's encryption
 types; `serviceTicket` is `found` or `notFound` for the SPN, in its realm when
 it names one, with its encryption types and key version
@@ -514,6 +518,11 @@ They are read for the SPN shown: sqlcmd's own driver check shows one read, the
 diagnostic client's evidence login's when that login requested the SPN the
 check shows (after a routing redirect, say, another than the check's own read
 was for), else the check's own, each with its own records and limitations.
+A read, and the SPN made for the endpoint before it, have what is left of the
+time limit of the attempt they follow, not a fresh one: what diagnose's own
+login left, or, for sqlcmd's own driver, what its connect left (its query is
+session validation's), or the evidence login's once that ran; the time they
+take is the check's.
 `kerberosTicketCache`
 keeps its meaning: `found`, `notFound`, `unverified` when the cache could not
 be read, `notChecked`, and `notApplicable` on Windows. When the client's own
@@ -533,8 +542,8 @@ driver runs in the same process with the same credentials: its failed login
 gets the finding when the server answered none of it and the diagnostic
 client's evidence login failed at its own login.
 Windows gets tickets when it needs them, so a logon session without one is
-evidence only. A service ticket with DES, triple DES or RC4 is an informational
-finding. The encryption types are those of the tickets found, not every type
+evidence only. A service ticket encrypted with DES, triple DES or RC4, or whose
+session key uses one of them, is an informational finding that says which. The encryption types are those of the tickets found, not every type
 the account allows, and a limitation says so.
 A security package's failure keeps its codes in the error chain, outer first:
 SSPI's `SECURITY_STATUS` (`"source": "sspi"`), or GSSAPI's major status

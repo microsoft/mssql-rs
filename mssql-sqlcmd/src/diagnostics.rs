@@ -4461,8 +4461,19 @@ impl Diagnosis {
             .saturating_add(i64::try_from(outcome.connect_ms).unwrap_or(i64::MAX))
             .saturating_add(i64::try_from(outcome.query_ms / 2).unwrap_or(i64::MAX));
         let mut check = Check::new(CheckId::ConnectionAttempt, Coverage::Passed);
-        check.duration_ms = Some(outcome.connect_ms.min(millis(started)));
+        let connect_ms = outcome.connect_ms.min(millis(started));
+        check.duration_ms = Some(connect_ms);
         check.deadline_ms = Some(self.request.timeout_ms());
+        // What diagnose reads for the driver's check runs within what is left
+        // of the time limit of the attempt it follows: what the driver's
+        // connect left (its query after it is session validation's, which has
+        // a time limit of its own), or, once the diagnostic client logged in
+        // for evidence, what that login left. The time it takes is the
+        // check's.
+        let connect_left = self
+            .request
+            .timeout()
+            .saturating_sub(Duration::from_millis(connect_ms));
         self.local_endpoint = self.endpoint_is_local(
             outcome
                 .cell(driver::column::TRANSPORT)
@@ -4529,8 +4540,10 @@ impl Diagnosis {
                     }
                 }
             }
-            self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
+            let reading = Instant::now();
+            self.enrich_driver_check(driver_check, endpoint.as_ref(), reading + connect_left)
                 .await;
+            self.add_check_time(driver_check, reading.elapsed());
             // The driver reports its result, not the certificate it saw: read
             // the server's certificate with a handshake of our own, over TCP.
             if endpoint.is_some() && on_the_tcp_path(transport, preliminary) {
@@ -4736,12 +4749,16 @@ impl Diagnosis {
             Skip::BlockedBy(CheckId::ConnectionAttempt)
         };
         self.skip_rest(CheckId::ConnectionAttempt, &skip);
+        let mut deadline = Instant::now() + connect_left;
+        let mut inspecting = Duration::ZERO;
         // With `-E` the driver's check reads the credentials of its own, for
         // the SPN it shows: what that read gave, and its records, which the
         // diagnostic client's read for the SPN shown replaces below.
         let own_records = self.errors.len();
-        self.enrich_driver_check(driver_check, endpoint.as_ref(), self.request.timeout())
+        let reading = Instant::now();
+        self.enrich_driver_check(driver_check, endpoint.as_ref(), deadline)
             .await;
+        inspecting += reading.elapsed();
         let own_records = own_records..self.errors.len();
         check = self.checks[driver_check].clone();
         let mut own_read = check
@@ -4760,9 +4777,6 @@ impl Diagnosis {
         // Whether the diagnostic client's login followed a routing redirect:
         // the SPN made for the endpoint is then the gateway's.
         let mut evidence_redirected = false;
-        // What that login, with its ticket cache lookup, left of the time
-        // limit.
-        let mut evidence_left = self.request.timeout();
         if evidence && !cancel_requested() {
             let (checks, errors) = (self.checks.len(), self.errors.len());
             // The driver's check keeps its own transport. Its SPN is the one
@@ -4827,8 +4841,13 @@ impl Diagnosis {
             self.server = None;
             if let Some(tds) = tds {
                 evidence_redirected = tds.field("redirected") == Some("true");
-                evidence_left = evidence_left
-                    .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
+                // What that login, with its credentials read, left of its
+                // own time limit.
+                deadline = Instant::now()
+                    + self
+                        .request
+                        .timeout()
+                        .saturating_sub(Duration::from_millis(tds.duration_ms.unwrap_or_default()));
                 // The client's SSPI login read the Kerberos credentials, which
                 // can be slow, within what was left of its time limit, for the
                 // SPN it requested. The driver's check shows one read, the one
@@ -4978,9 +4997,12 @@ impl Diagnosis {
         // time limit.
         if choice_open && self.logs_in_with_sspi() {
             let endpoint = endpoint.as_ref().filter(|_| !evidence_redirected);
-            self.enrich_driver_check(driver_check, endpoint, evidence_left)
+            let reading = Instant::now();
+            self.enrich_driver_check(driver_check, endpoint, deadline)
                 .await;
+            inspecting += reading.elapsed();
         }
+        self.add_check_time(driver_check, inspecting);
     }
 
     /// Whether the login's endpoint is this computer in a way Kerberos does
@@ -5161,7 +5183,7 @@ impl Diagnosis {
         &mut self,
         index: usize,
         endpoint: Option<&(String, u16)>,
-        budget: Duration,
+        deadline: Instant,
     ) {
         // Where Kerberos does not apply (a local endpoint) no SPN is
         // requested and no ticket cache or KDC is involved: nothing to add.
@@ -5178,14 +5200,24 @@ impl Diagnosis {
             && let Some((host, port)) = endpoint
         {
             // The SPN the diagnostic client recorded requesting, when it
-            // logged in, or the one made for the endpoint.
-            let spn = self.requested_spn(host, *port, budget).await;
+            // logged in, or the one made for the endpoint. It shares the
+            // deadline with the credentials read after it.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let spn = self.requested_spn(host, *port, left).await;
             self.spn = Some(platform_spn(&spn));
             self.spn_source = SPN_DERIVED;
         }
-        let records = self.kerberos_evidence(&mut check, budget).await;
+        let records = self.kerberos_evidence(&mut check, deadline).await;
         self.errors.extend(records);
         self.checks[index] = check;
+    }
+
+    /// Adds `taken`, the time diagnose took reading for the check at
+    /// `index`, to the check's own.
+    fn add_check_time(&mut self, index: usize, taken: Duration) {
+        if let Some(ms) = &mut self.checks[index].duration_ms {
+            *ms = ms.saturating_add(u64::try_from(taken.as_millis()).unwrap_or(u64::MAX));
+        }
     }
 
     /// Session validation from the driver's query.
@@ -6565,12 +6597,13 @@ impl Diagnosis {
         // The credentials are read within what is left of the attempt's time
         // limit, not a fresh one, and the time it takes is the check's.
         let credential_records = if self.logs_in_with_sspi() {
-            let budget = self
-                .request
-                .timeout()
-                .saturating_sub(Duration::from_millis(attempt_ms));
+            let deadline = Instant::now()
+                + self
+                    .request
+                    .timeout()
+                    .saturating_sub(Duration::from_millis(attempt_ms));
             let looking = Instant::now();
-            let records = self.kerberos_evidence(&mut check, budget).await;
+            let records = self.kerberos_evidence(&mut check, deadline).await;
             check.duration_ms = Some(attempt_ms.saturating_add(millis(looking)));
             records
         } else {
@@ -6791,12 +6824,16 @@ impl Diagnosis {
     /// the client's own Kerberos credentials, read where its Kerberos library
     /// or Windows keeps them. A cache may be on a slow (network) path or a
     /// daemon that does not answer, so the credentials are read on a thread
-    /// of their own within `budget`, what is left of the attempt's time
-    /// limit, and not again for a check that shows them. Where Kerberos does
-    /// not apply (shared memory, loopback), none of it is shown or read. The
-    /// error-chain records of a read that failed, for the caller to add after
-    /// the attempt's own.
-    async fn kerberos_evidence(&mut self, check: &mut Check, budget: Duration) -> Vec<ErrorRecord> {
+    /// of their own by `deadline`, the end of what is left of the attempt's
+    /// time limit, and not again for a check that shows them. Where Kerberos
+    /// does not apply (shared memory, loopback), none of it is shown or read.
+    /// The error-chain records of a read that failed, for the caller to add
+    /// after the attempt's own.
+    async fn kerberos_evidence(
+        &mut self,
+        check: &mut Check,
+        deadline: Instant,
+    ) -> Vec<ErrorRecord> {
         // Where Kerberos does not apply (shared memory, loopback), no SPN is
         // requested and no ticket cache or KDC is involved: none of it is
         // shown.
@@ -6864,6 +6901,7 @@ impl Diagnosis {
                 // Read on a thread of its own as the identity this one has:
                 // the client it impersonates, whose login they are for.
                 let caller = identity::CallerIdentity::capture();
+                let budget = deadline.saturating_duration_since(Instant::now());
                 match within(budget, move || lookup.read_as(caller, spn)).await {
                     Some(credentials) => {
                         check.fields.extend(credentials.fields());
@@ -15978,6 +16016,74 @@ pub(crate) mod tests {
         assert!(attempt.duration_ms.unwrap() >= 200, "{attempt:#?}");
     }
 
+    /// The credentials read for sqlcmd's own driver, and the SPN made before
+    /// it, have what the driver's connect left of the time limit, not a fresh
+    /// one, whether the driver connected or failed, and the time they take
+    /// is the check's.
+    #[test]
+    fn a_driver_checks_read_has_only_what_its_connect_left() {
+        let slow: fn(Option<String>) -> kerberos::Credentials = |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            cache_credentials(kerberos::State::Valid, true)
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let refused = driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        );
+        let connected = driver::DriverOutcome {
+            connected: true,
+            row: driver_row("TCP"),
+            ..driver::DriverOutcome::default()
+        };
+        // The driver takes 600 ms of the 1 s time limit. The connected one's
+        // check has no endpoint, so diagnose makes no handshake of its own
+        // after the read.
+        for (outcome, endpoint) in [
+            (refused, Some(("db01.contoso.com".to_string(), 1433))),
+            (connected, None),
+        ] {
+            let hook = driver::DriverHook::new(move |_, _| {
+                std::thread::sleep(Duration::from_millis(600));
+                driver::DriverOutcome {
+                    connect_ms: 600,
+                    ..outcome.clone()
+                }
+            });
+            let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+            integrated.authentication = Authentication::Integrated;
+            integrated.login_timeout_seconds = 1;
+            integrated.driver = Some(hook.clone());
+            let mut diagnosis = Diagnosis::new(integrated);
+            diagnosis.credentials_lookup = Some(cache_lookup(slow));
+            let target = input(&mut diagnosis).unwrap();
+            let started = Instant::now();
+            runtime.block_on(diagnosis.driver_attempt(hook, &target, endpoint, &[]));
+            assert!(
+                started.elapsed() < Duration::from_millis(1400),
+                "{:?}",
+                started.elapsed()
+            );
+            let report = diagnosis.finish(0, 0);
+            let attempt = checked(&report, CheckId::ConnectionAttempt);
+            assert_eq!(
+                attempt.field("kerberosTicketCache"),
+                Some("notChecked"),
+                "{attempt:#?}"
+            );
+            // The driver's 600 ms, then the read until the time limit.
+            assert!(
+                attempt.duration_ms.is_some_and(|ms| ms >= 900),
+                "{attempt:#?}"
+            );
+        }
+    }
+
     /// A login with integrated authentication that ended with `error`,
     /// replayed with the credentials read giving no cache where `KRB5CCNAME`
     /// names it (`state` `notFound`) or a valid ticket-granting ticket,
@@ -20924,7 +21030,11 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(diagnosis.enrich_driver_check(0, Some(&endpoint), Duration::from_secs(8)));
+            .block_on(diagnosis.enrich_driver_check(
+                0,
+                Some(&endpoint),
+                Instant::now() + Duration::from_secs(8),
+            ));
         assert_eq!(
             diagnosis.spn.as_deref(),
             Some("MSSQLSvc/alias.contoso.com:1433")

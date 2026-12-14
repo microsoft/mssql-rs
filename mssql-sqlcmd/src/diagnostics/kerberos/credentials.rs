@@ -77,6 +77,10 @@ pub(crate) enum State {
     /// The cache is not read on this platform (macOS).
     #[cfg_attr(not(unix), allow(dead_code))]
     NotRead,
+    /// The cache is a thread keyring (`KEYRING:thread:`), which only the
+    /// thread that holds it can read: not the one reading the credentials.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ThreadKeyring,
 }
 
 impl State {
@@ -88,7 +92,7 @@ impl State {
             Self::NoTicket | Self::NoCache => "absent",
             Self::Unreadable => "unreadable",
             Self::Unavailable => "unavailable",
-            Self::NotRead => "notChecked",
+            Self::NotRead | Self::ThreadKeyring => "notChecked",
         }
     }
 }
@@ -349,7 +353,7 @@ impl Credentials {
                     match self.state {
                         State::NoCache => "notFound",
                         State::Unreadable | State::Unavailable => "unverified",
-                        State::NotRead => "notChecked",
+                        State::NotRead | State::ThreadKeyring => "notChecked",
                         State::Valid | State::Expired | State::NotYetValid | State::NoTicket => {
                             "found"
                         }
@@ -453,6 +457,13 @@ impl Credentials {
                 "diagnose.limitation.kerberos_cache_not_read",
                 "The Kerberos credentials cache is not read on this platform, so whether a valid \
                  ticket was available is not known.",
+                vec![],
+            )),
+            State::ThreadKeyring => limitations.push(LocalizedText::new(
+                "diagnose.limitation.kerberos_thread_keyring_not_read",
+                "The Kerberos credentials cache is a thread keyring, which only the thread that \
+                 holds it can read, and diagnose reads the credentials on a thread of its own, so \
+                 whether a valid ticket was available is not known.",
                 vec![],
             )),
             State::Valid
@@ -656,29 +667,57 @@ impl Credentials {
                  valid Kerberos credentials to present.",
                 vec![],
             ),
-            State::Valid | State::Unreadable | State::Unavailable | State::NotRead => return None,
+            State::Valid
+            | State::Unreadable
+            | State::Unavailable
+            | State::NotRead
+            | State::ThreadKeyring => return None,
         };
         Some(text)
     }
 
-    /// The finding when the service ticket for the SPN is encrypted with a
-    /// type Kerberos has deprecated (RFC 6649, RFC 8429): DES, triple DES or
-    /// RC4.
+    /// The finding when the service ticket for the SPN is encrypted with, or
+    /// its session key uses, a type Kerberos has deprecated (RFC 6649,
+    /// RFC 8429): DES, triple DES or RC4. It says which of the two does.
     pub(crate) fn deprecated_encryption_finding(&self) -> Option<LocalizedText> {
-        let encryption = self
-            .service_ticket
-            .flatten()
-            .and_then(|t| t.encryption)
-            .filter(|etype| matches!(etype, 1 | 2 | 3 | 5 | 7 | 16 | 23 | 24))?;
-        let encryption = encryption_type_name(encryption);
-        Some(LocalizedText::new(
-            "diagnose.finding.kerberos_service_ticket_deprecated_etype",
-            format!(
-                "The service ticket for the SPN is encrypted with {encryption}, an encryption \
-                 type Kerberos has deprecated."
-            ),
-            vec![("encryption", encryption)],
-        ))
+        let ticket = self.service_ticket.flatten()?;
+        let deprecated = |etype: Option<i32>| {
+            etype
+                .filter(|etype| matches!(etype, 1 | 2 | 3 | 5 | 7 | 16 | 23 | 24))
+                .map(encryption_type_name)
+        };
+        Some(
+            match (
+                deprecated(ticket.encryption),
+                deprecated(ticket.session_key),
+            ) {
+                (None, None) => return None,
+                (Some(encryption), None) => LocalizedText::new(
+                    "diagnose.finding.kerberos_service_ticket_deprecated_etype",
+                    format!(
+                        "The service ticket for the SPN is encrypted with {encryption}, an \
+                         encryption type Kerberos has deprecated."
+                    ),
+                    vec![("encryption", encryption)],
+                ),
+                (None, Some(session_key)) => LocalizedText::new(
+                    "diagnose.finding.kerberos_session_key_deprecated_etype",
+                    format!(
+                        "The session key of the service ticket for the SPN uses {session_key}, \
+                         an encryption type Kerberos has deprecated."
+                    ),
+                    vec![("session_key", session_key)],
+                ),
+                (Some(encryption), Some(session_key)) => LocalizedText::new(
+                    "diagnose.finding.kerberos_service_ticket_and_session_key_deprecated_etype",
+                    format!(
+                        "The service ticket for the SPN is encrypted with {encryption} and its \
+                         session key uses {session_key}; Kerberos has deprecated both."
+                    ),
+                    vec![("encryption", encryption), ("session_key", session_key)],
+                ),
+            },
+        )
     }
 }
 
@@ -1323,6 +1362,7 @@ mod tests {
             (State::Unreadable, "unverified", "unreadable"),
             (State::Unavailable, "unverified", "unavailable"),
             (State::NotRead, "notChecked", "notChecked"),
+            (State::ThreadKeyring, "notChecked", "notChecked"),
         ] {
             let mut read = cache(false);
             read.state = state;
@@ -1505,6 +1545,7 @@ mod tests {
             State::Unreadable,
             State::Unavailable,
             State::NotRead,
+            State::ThreadKeyring,
         ] {
             assert_eq!(finding(state, false), None, "{state:?}");
         }
@@ -1771,31 +1812,66 @@ mod tests {
 
     #[test]
     fn a_service_ticket_with_a_deprecated_type_is_a_finding() {
-        let with = |etype: i32| {
+        let with = |encryption: i32, session_key: i32| {
+            let mut ticket = listed("MSSQLSvc/sql:1433@EXAMPLE.LOCAL", 200, false, encryption);
+            ticket.ticket.session_key = Some(session_key);
             let mut read = cache(false);
-            read.read_tickets(
-                &[listed("MSSQLSvc/sql:1433@EXAMPLE.LOCAL", 200, false, etype)],
-                Some("MSSQLSvc/sql:1433"),
-            );
+            read.read_tickets(&[ticket], Some("MSSQLSvc/sql:1433"));
             read.deprecated_encryption_finding()
         };
-        let rc4 = with(23).unwrap();
-        assert!(rc4.contains("encrypted with rc4-hmac"), "{rc4:?}");
-        assert!(with(3).is_some());
+        let finding = |encryption: i32, session_key: i32| {
+            let found = with(encryption, session_key).unwrap();
+            (found.id.unwrap(), found.render("en-US"))
+        };
+        // The ticket's own type, with an AES session key.
+        let (id, rc4) = finding(23, 18);
+        assert_eq!(
+            id,
+            "diagnose.finding.kerberos_service_ticket_deprecated_etype"
+        );
+        assert!(rc4.contains("encrypted with rc4-hmac,"), "{rc4}");
+        assert!(!rc4.contains("session key"), "{rc4}");
+        assert!(with(3, 18).is_some());
         // RFC 8429's triple DES types, with and without a key derivation.
         for (etype, name) in [
             (5, "des3-cbc-md5"),
             (7, "des3-cbc-sha1"),
             (16, "des3-cbc-sha1-kd"),
         ] {
-            let found = with(etype).unwrap();
+            let (_, found) = finding(etype, 18);
             assert!(
                 found.contains(&format!("encrypted with {name},")),
-                "{found:?}"
+                "{found}"
             );
         }
-        assert_eq!(with(18), None);
-        assert_eq!(with(17), None);
+        // An AES ticket whose session key is RC4 or triple DES.
+        for (etype, name) in [(23, "rc4-hmac"), (16, "des3-cbc-sha1-kd")] {
+            let (id, found) = finding(18, etype);
+            assert_eq!(id, "diagnose.finding.kerberos_session_key_deprecated_etype");
+            assert!(
+                found.starts_with(&format!(
+                    "The session key of the service ticket for the SPN uses {name},"
+                )),
+                "{found}"
+            );
+        }
+        // Both, of one type or two.
+        let (id, both) = finding(23, 23);
+        assert_eq!(
+            id,
+            "diagnose.finding.kerberos_service_ticket_and_session_key_deprecated_etype"
+        );
+        assert!(
+            both.contains("encrypted with rc4-hmac and its session key uses rc4-hmac;"),
+            "{both}"
+        );
+        let (_, mixed) = finding(16, 23);
+        assert!(
+            mixed.contains("encrypted with des3-cbc-sha1-kd and its session key uses rc4-hmac;"),
+            "{mixed}"
+        );
+        assert_eq!(with(18, 18), None);
+        assert_eq!(with(17, 18), None);
     }
 
     #[test]
@@ -1872,6 +1948,7 @@ mod tests {
             State::Unreadable,
             State::Unavailable,
             State::NotRead,
+            State::ThreadKeyring,
         ];
         let mut values: Vec<(&str, String)> = states
             .iter()

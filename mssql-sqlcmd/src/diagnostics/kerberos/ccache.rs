@@ -228,10 +228,7 @@ mod mit {
     /// is not installed; `named`, the cache `KRB5CCNAME` names.
     pub(super) fn read(spn: Option<&str>, named: Option<&str>) -> Option<Credentials> {
         let library = library()?;
-        Some(read_cache(library, spn, named, |library, context, raw| {
-            // SAFETY: a live context; `raw` receives the default cache.
-            unsafe { (library.cc_default)(context, raw) }
-        }))
+        Some(read_cache(library, spn, named, Opening::Default(None)))
     }
 
     /// The credentials of the cache `name` (`TYPE:residual`).
@@ -300,10 +297,7 @@ mod mit {
     /// The credentials of the cache `name`, read with `library`.
     #[cfg(test)]
     fn read_named_with(library: &'static Library, spn: Option<&str>, name: &CStr) -> Credentials {
-        read_cache(library, spn, None, |library, context, raw| {
-            // SAFETY: a live context and a C string; `raw` receives the cache.
-            unsafe { (library.cc_resolve)(context, name.as_ptr(), raw) }
-        })
+        read_cache(library, spn, None, Opening::Named(name))
     }
 
     /// The credentials of the default cache where the default cache name is
@@ -314,24 +308,36 @@ mod mit {
             library()?,
             spn,
             None,
-            |library, context, raw| {
-                // SAFETY: a live context and a C string, which the library copies.
-                let code = unsafe { (library.cc_set_default_name)(context, collection.as_ptr()) };
-                if code != 0 {
-                    return code;
-                }
-                // SAFETY: a live context; `raw` receives the default cache.
-                unsafe { (library.cc_default)(context, raw) }
-            },
+            Opening::Default(Some(collection)),
         ))
     }
 
-    /// The credentials of the cache `open` gives, read with `library`.
+    /// The cache a read opens.
+    #[derive(Clone, Copy)]
+    enum Opening<'a> {
+        /// The default cache: the one `KRB5CCNAME` names, else the
+        /// configured one, or, in a test, the one a default cache name of
+        /// its own makes it.
+        Default(Option<&'a CStr>),
+        /// The cache `name` (`TYPE:residual`).
+        #[cfg(test)]
+        Named(&'a CStr),
+    }
+
+    /// Whether the cache `name` is a thread keyring, as MIT krb5 resolves
+    /// the name: `KEYRING:thread:collection`.
+    fn thread_keyring(name: &str) -> bool {
+        name.strip_prefix("KEYRING:")
+            .and_then(|residual| residual.split_once(':'))
+            .is_some_and(|(anchor, _)| anchor == "thread")
+    }
+
+    /// The credentials of the cache `opening` names, read with `library`.
     fn read_cache(
         library: &'static Library,
         spn: Option<&str>,
         named: Option<&str>,
-        open: impl FnOnce(&Library, Context, &mut Ccache) -> Code,
+        opening: Opening,
     ) -> Credentials {
         // Until the library resolves the cache, its name says what it is.
         let mut credentials = Credentials::new(named_store(named), State::Unreadable);
@@ -346,8 +352,42 @@ mod mit {
             }
         };
         let context = krb5.context;
+        let name = match opening {
+            Opening::Default(default) => {
+                if let Some(default) = default {
+                    // SAFETY: a live context and a C string, which the
+                    // library copies.
+                    let code = unsafe { (library.cc_set_default_name)(context, default.as_ptr()) };
+                    if code != 0 {
+                        credentials.failure = Some(krb5.failure(code));
+                        return credentials;
+                    }
+                }
+                krb5.default_name()
+            }
+            #[cfg(test)]
+            Opening::Named(name) => name.to_str().ok().map(str::to_string),
+        };
+        // A thread keyring is its thread's own. This thread reads for the
+        // one the login ran on, and its own keyring is not that one's: what
+        // it would find there is not the login's, so it is not opened.
+        if let Some(name) = name.as_deref()
+            && thread_keyring(name)
+        {
+            credentials.store = name_store(name, named.is_some());
+            credentials.state = State::ThreadKeyring;
+            return credentials;
+        }
         let mut raw: Ccache = null_mut();
-        let code = open(library, context, &mut raw);
+        let code = match opening {
+            // SAFETY: a live context; `raw` receives the default cache.
+            Opening::Default(_) => unsafe { (library.cc_default)(context, &mut raw) },
+            // SAFETY: a live context and a C string; `raw` receives the cache.
+            #[cfg(test)]
+            Opening::Named(name) => unsafe {
+                (library.cc_resolve)(context, name.as_ptr(), &mut raw)
+            },
+        };
         if code != 0 {
             // A default cache that does not open is still the configured
             // one, as its name shows it: its file is then labeled wherever
@@ -693,7 +733,10 @@ mod mit {
                 server,
                 ticket: Ticket {
                     ends,
-                    expired: end <= now,
+                    // Ended as the library judges it when it presents a
+                    // ticket: after its end, with none of the clock skew a
+                    // server allows.
+                    expired: end < now,
                     // MIT's flags are the RFC's, as a signed integer.
                     invalid: creds.ticket_flags as u32 & TICKET_FLAG_INVALID != 0,
                     encryption,
@@ -887,6 +930,32 @@ mod tests {
             None,
             "{credentials:#?}"
         );
+    }
+
+    /// A thread keyring is the keyring of the thread that reads it, and the
+    /// credentials are read on a thread of their own: it is not opened,
+    /// whether it is named or the default cache. A keyring of another anchor
+    /// is opened. Where the library is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_keyring_is_not_read_on_another_thread() {
+        let Some(named) = mit::read_named(None, c"KEYRING:thread:sqlcmd-diagnose") else {
+            return;
+        };
+        assert_eq!(named.state, State::ThreadKeyring, "{named:#?}");
+        assert_eq!(
+            named.store,
+            Store::Cache {
+                kind: Some("KEYRING".to_string()),
+                path: None,
+                named: false,
+            }
+        );
+        assert!(named.failure.is_none(), "{named:#?}");
+        let default = mit::read_in_collection(None, c"KEYRING:thread:sqlcmd-diagnose").unwrap();
+        assert_eq!(default.state, State::ThreadKeyring, "{default:#?}");
+        let process = mit::read_named(None, c"KEYRING:process:sqlcmd-diagnose").unwrap();
+        assert_ne!(process.state, State::ThreadKeyring, "{process:#?}");
     }
 
     /// A cache whose principal the library cannot name is a read that

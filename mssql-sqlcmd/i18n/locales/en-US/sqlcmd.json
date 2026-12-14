@@ -6035,6 +6035,50 @@
       "message": "The Kerberos credentials could not be read as the client the calling thread impersonates.",
       "translation": "The Kerberos credentials could not be read as the client the calling thread impersonates.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.finding.kerberos_session_key_deprecated_etype",
+      "message": "The session key of the service ticket for the SPN uses {session_key}, an encryption type Kerberos has deprecated.",
+      "translation": "The session key of the service ticket for the SPN uses {session_key}, an encryption type Kerberos has deprecated.",
+      "placeholders": [
+        {
+          "id": "session_key",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "session_key"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.finding.kerberos_service_ticket_and_session_key_deprecated_etype",
+      "message": "The service ticket for the SPN is encrypted with {encryption} and its session key uses {session_key}; Kerberos has deprecated both.",
+      "translation": "The service ticket for the SPN is encrypted with {encryption} and its session key uses {session_key}; Kerberos has deprecated both.",
+      "placeholders": [
+        {
+          "id": "encryption",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "encryption"
+        },
+        {
+          "id": "session_key",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "session_key"
+        }
+      ]
+    },
+    {
+      "id": "diagnose.limitation.kerberos_thread_keyring_not_read",
+      "message": "The Kerberos credentials cache is a thread keyring, which only the thread that holds it can read, and diagnose reads the credentials on a thread of its own, so whether a valid ticket was available is not known.",
+      "translation": "The Kerberos credentials cache is a thread keyring, which only the thread that holds it can read, and diagnose reads the credentials on a thread of its own, so whether a valid ticket was available is not known.",
+      "placeholders": []
     }
   ]
 }
