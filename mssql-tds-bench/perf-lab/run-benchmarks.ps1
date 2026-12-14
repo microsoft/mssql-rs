@@ -483,39 +483,48 @@ function Restore-CandidateSource {
     Move-Item $script:StashedSrc $script:CandidateSrc
 }
 
-Write-Host '>>> Building candidate bench binaries (target/)...'
-Invoke-CompileBenches (Join-Path $RepoRoot 'target') 'candidate'
-$script:CandBins = Get-BenchBinaries (Join-Path $RepoRoot 'target')
-if ($script:CandBins.Count -eq 0) { throw 'no candidate bench binaries found' }
-
-# A stash here means an earlier run died before restoring (only reachable outside the
-# lab, where the VM is rebuilt per run). Refuse rather than proceed: Move-Item moves
-# INTO an existing directory, so the live source would nest inside the stale stash and
-# the restore would then put the stale tree back without throwing - silent corruption.
-# Checked before the worktree is created so a refusal leaves nothing to clean up.
-if (Test-Path -LiteralPath $StashedSrc) {
-    throw "$StashedSrc already exists - an earlier run did not finish restoring. Move the real mssql-tds source back out of it, remove it, then re-run."
-}
-
-Write-Host ">>> Adding baseline worktree for $BaselineCommit at $BaselineTree..."
-Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
-Write-Host '>>> Building baseline bench binaries (target-base/)...'
-# Set-BaselineSource runs INSIDE the try: it is itself fallible (the version stamping
-# can throw), and from the moment the source moves, any throw must still reach the
-# finally. Restore-CandidateSource is a no-op until the stash exists.
+# Cargo resolves every workspace member even with -p. Keep unrelated consumers'
+# newer feature requirements out of BOTH builds, retaining profiles and lints.
+$WorkspaceManifest = Join-Path $RepoRoot 'Cargo.toml'
+$WorkspaceBytes = [System.IO.File]::ReadAllBytes($WorkspaceManifest)
 try {
-    Set-BaselineSource
-    Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
-    $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base')
-} finally {
-    Restore-CandidateSource
-    git worktree remove --force $BaselineTree 2>&1 | Out-Null
-}
-if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
+    $workspace = [System.Text.Encoding]::UTF8.GetString($WorkspaceBytes)
+    $membersPattern = '(?m)^members\s*=\s*\[[^\]]*\]'
+    if ([regex]::Matches($workspace, $membersPattern).Count -ne 1) {
+        throw 'expected exactly one workspace members array'
+    }
+    $workspace = [regex]::Replace($workspace, $membersPattern, 'members = ["mssql-tds", "mssql-tds-bench", "mssql-mock-tds"]')
+    [System.IO.File]::WriteAllText($WorkspaceManifest, $workspace, (New-Object System.Text.UTF8Encoding($false)))
 
-# Warm-up once; interleaving keeps each candidate/baseline pair adjacent so one
-# warm-up is enough to prime SQL Server / the OS caches.
-Invoke-WarmupPass
+    Write-Host '>>> Building candidate bench binaries (target/)...'
+    Invoke-CompileBenches (Join-Path $RepoRoot 'target') 'candidate'
+    $script:CandBins = Get-BenchBinaries (Join-Path $RepoRoot 'target')
+    if ($script:CandBins.Count -eq 0) { throw 'no candidate bench binaries found' }
+
+    # Refuse a stale stash: Move-Item would nest the live source inside it.
+    if (Test-Path -LiteralPath $StashedSrc) {
+        throw "$StashedSrc already exists - an earlier run did not finish restoring. Move the real mssql-tds source back out of it, remove it, then re-run."
+    }
+
+    Write-Host ">>> Adding baseline worktree for $BaselineCommit at $BaselineTree..."
+    Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
+    Write-Host '>>> Building baseline bench binaries (target-base/)...'
+    # Arm source cleanup before the fallible swap and version stamping.
+    try {
+        Set-BaselineSource
+        Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
+        $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base')
+    } finally {
+        Restore-CandidateSource
+        git worktree remove --force $BaselineTree 2>&1 | Out-Null
+    }
+    if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
+
+    # Warm-up once; interleaving keeps each candidate/baseline pair adjacent.
+    Invoke-WarmupPass
+} finally {
+    [System.IO.File]::WriteAllBytes($WorkspaceManifest, $WorkspaceBytes)
+}
 
 Write-Host '>>> Interleaving candidate/baseline per bench binary...'
 Write-CpuSample 'interleave-start'

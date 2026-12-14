@@ -315,38 +315,51 @@ restore_candidate() {
     mv "$REPO_ROOT/.mssql-tds-candidate" "$REPO_ROOT/mssql-tds"
 }
 
+# Cargo resolves every workspace member even with -p. Keep unrelated consumers'
+# newer feature requirements out of BOTH builds, retaining profiles and lints.
+if [ -e "$REPO_ROOT/.mssql-tds-candidate" ]; then
+    echo "ERROR: $REPO_ROOT/.mssql-tds-candidate already exists - an earlier run did not finish restoring." >&2
+    exit 1
+fi
+BASELINE_TREE=""
+WORKSPACE_MANIFEST="$(mktemp)"
+cp "$REPO_ROOT/Cargo.toml" "$WORKSPACE_MANIFEST"
+restore_workspace() {
+    cp "$WORKSPACE_MANIFEST" "$REPO_ROOT/Cargo.toml"
+    rm "$WORKSPACE_MANIFEST"
+}
+trap 'restore_candidate; restore_workspace; if [ -n "${BASELINE_TREE:-}" ]; then git worktree remove --force "$BASELINE_TREE"; fi' EXIT
+python3 - "$REPO_ROOT/Cargo.toml" <<'PY'
+import pathlib
+import re
+import sys
+
+manifest = pathlib.Path(sys.argv[1])
+text, count = re.subn(
+    r"(?m)^members\s*=\s*\[[^\]]*\]",
+    'members = ["mssql-tds", "mssql-tds-bench", "mssql-mock-tds"]',
+    manifest.read_text(encoding="utf-8"),
+)
+if count != 1:
+    raise SystemExit("ERROR: expected exactly one workspace members array")
+manifest.write_text(text, encoding="utf-8")
+PY
+
 echo ">>> Building candidate bench binaries (target/)..."
 compile_benches "$REPO_ROOT/target" "candidate"
 CAND_BINS="$(bench_bins "$REPO_ROOT/target")"
 [ -n "$CAND_BINS" ] || { echo "ERROR: no candidate bench binaries found"; exit 1; }
 
-# A stash here means an earlier run died before restoring (only reachable outside the
-# lab, where the VM is rebuilt per run). Refuse rather than proceed: `mv` moves INTO an
-# existing directory, so the live source would nest inside the stale stash and the
-# restore would then put the stale tree back with exit 0 — silent corruption. Checked
-# before the worktree is created so a refusal leaves nothing to clean up.
-if [ -e "$REPO_ROOT/.mssql-tds-candidate" ]; then
-    echo "ERROR: $REPO_ROOT/.mssql-tds-candidate already exists — an earlier run did not finish restoring." >&2
-    echo "       Move the real mssql-tds source back out of it, remove it, then re-run." >&2
-    exit 1
-fi
-
 BASELINE_TREE="$(mktemp -d)/perf-baseline"
 echo ">>> Adding baseline worktree for ${BASELINE_COMMIT} at ${BASELINE_TREE}..."
 git worktree add --detach "$BASELINE_TREE" "$BASELINE_COMMIT"
 echo ">>> Building baseline bench binaries (target-base/)..."
-# Arm the cleanup BEFORE the swap. swap_to_baseline is itself fallible (the version
-# stamping can exit non-zero), and from the moment the source moves, any exit would
-# otherwise leave mssql-tds/ holding the baseline copy with the candidate stranded in
-# .mssql-tds-candidate. restore_candidate is a no-op until the stash exists, so arming
-# it ahead of the swap is safe.
-trap 'restore_candidate 2>/dev/null || true; git worktree remove --force "$BASELINE_TREE" 2>/dev/null || true' EXIT
 swap_to_baseline
 compile_benches "$REPO_ROOT/target-base" "baseline"
 BASE_BINS="$(bench_bins "$REPO_ROOT/target-base")"
 restore_candidate
 git worktree remove --force "$BASELINE_TREE" || true
-trap - EXIT
+BASELINE_TREE=""
 [ -n "$BASE_BINS" ] || { echo "ERROR: no baseline bench binaries found"; exit 1; }
 
 # Run every bench binary once per side, candidate then baseline back-to-back,
@@ -371,6 +384,8 @@ interleave_run() {
 # Warm-up once to prime SQL Server's buffer pool and the OS page cache; because
 # interleaving keeps each candidate/baseline pair adjacent, one warm-up suffices.
 warmup_pass
+restore_workspace
+trap - EXIT
 
 echo ">>> Interleaving candidate/baseline per bench binary..."
 cpu_sample "interleave-start" || true
