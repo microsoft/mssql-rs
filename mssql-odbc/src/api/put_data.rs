@@ -393,27 +393,27 @@ unsafe fn sql_put_data_operation(
             // msodbcsql counts every contribution against a declared
             // `SQL_LEN_DATA_AT_EXEC(n)` total before anything else
             // (`sqlccmd.cpp:4539-4553`), so an excess is 22026 rather than
-            // HY019, and the final SQLParamData reports the mismatch again.
+            // HY019. A Driver Manager ends the sequence after either error,
+            // so the driver ends it too (parity registry entry 54).
             if strlen_or_ind > 0
                 && let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
-            {
-                let total = dae
+                && dae
                     .progress
                     .bytes_sent
-                    .saturating_add(strlen_or_ind.unsigned_abs());
-                if total > expected {
-                    dae.progress.bytes_sent = total;
-                    post_diag(&mut state, ERR_DAE_LENGTH_MISMATCH);
-                    return SQL_ERROR;
-                }
+                    .saturating_add(strlen_or_ind.unsigned_abs())
+                    > expected
+            {
+                drop(state);
+                return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_DAE_LENGTH_MISMATCH);
             }
             if dae.progress.put_data_called {
-                // msodbcsql reports HY019 and keeps the sequence, so the final
-                // SQLParamData sends the first contribution (`sqlccmd.cpp:4731-4738`,
-                // `:11220-11225`). It then corrupts the request; this driver
-                // keeps the collected value intact (parity registry entry 54).
-                post_diag(&mut state, ERR_NON_CHARACTER_DATA_IN_PIECES);
-                return SQL_ERROR;
+                drop(state);
+                return abort_dae_with_diag(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    ERR_NON_CHARACTER_DATA_IN_PIECES,
+                );
             }
             // SAFETY: the SQLPutData vector contract supplies a readable struct and array.
             let header =
@@ -1058,19 +1058,17 @@ mod tests {
             );
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, expected_diag.state);
-            // A NULL concatenation ends the sequence; an excess over the
-            // declared total keeps it for SQLParamData to report again.
-            assert_eq!(state.dae.is_none(), mark_null);
+            assert!(state.dae.is_none());
         }
     }
 
     /// A second contribution to a vector is HY019, as in msodbcsql
-    /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`); the sequence stays open with
-    /// the first contribution collected. Under `SQL_LEN_DATA_AT_EXEC(n)` the
-    /// running total is checked first, so the second put is 22026 instead and
-    /// SQLParamData reports the mismatch again (`:4539-4553`, measured).
+    /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`). Under
+    /// `SQL_LEN_DATA_AT_EXEC(n)` the running total is checked first, so it is
+    /// 22026 instead (`:4539-4553`). Either error ends the sequence, as a
+    /// Driver Manager does, so the statement and connection stay usable.
     #[test]
-    fn a_second_vector_put_is_hy019_and_keeps_the_first() {
+    fn a_second_vector_put_fails_and_ends_the_sequence() {
         use crate::api::odbc_types::{
             SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
         };
@@ -1107,20 +1105,7 @@ mod tests {
                 ERR_NON_CHARACTER_DATA_IN_PIECES.state
             };
             assert_eq!(state.diag_records[0].sql_state, expected, "{declared:?}");
-            let dae = state.dae.as_ref().expect("the sequence stays open");
-            if let Some(declared) = declared {
-                assert_eq!(dae.progress.bytes_sent, 2 * declared);
-            }
-            let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
-                &dae.current_param().unwrap().binding,
-                &dae.progress.buffer,
-                false,
-            )
-            .unwrap();
-            let mssql_tds::datatypes::sqltypes::SqlType::Vector(Some(value), ..) = value else {
-                panic!("expected native vector");
-            };
-            assert_eq!(value.as_f32(), Some(&[1.0, 2.0, 3.0][..]));
+            assert!(state.dae.is_none(), "{declared:?}");
         }
     }
 

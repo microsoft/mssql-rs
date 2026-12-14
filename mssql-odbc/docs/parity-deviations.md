@@ -1701,12 +1701,17 @@ msodbcsql build is measured.
     `vector` with the `ColumnSize`/`DecimalDigits` shape, so `SELECT ?`
     describes as a vector and the IPD keeps reporting 0. A NULL with a struct
     is declared from the struct in both drivers, without reading
-    `ColumnSize`/`DecimalDigits`. Inserting the NULL into a
-    vector column works in both. mssql-python always binds a struct, so it
-    never takes this path.
+    `ColumnSize`/`DecimalDigits`. Inserting the NULL into a vector column
+    works in msodbcsql for any `ColumnSize`/`DecimalDigits`; here it needs a
+    valid vector shape, so `0, 0` fails with `22027` and a `DecimalDigits` of
+    7 with `22029`. mssql-python always binds a struct, so it never takes
+    this path. Tracked for a fix in
+    [AB#52019](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52019).
 
     **Evidence level: measured.** Same environment as entry 48:
     `SQLDescribeCol` on `SELECT ?` reports column size 0 there and 28 here.
+    The insert results were measured in review against SQL Server 2025
+    RTM-CU11 with `VectorTypeSupport=v1`.
     Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
@@ -1834,33 +1839,34 @@ msodbcsql build is measured.
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
 
-54. **A second `SQLPutData` for a data-at-execution vector is refused with
-    `HY019` and the first contribution is sent intact.** Both drivers refuse
-    the second contribution with `HY019` ("Non-character and non-binary data
-    sent in pieces"; `ValidatePutDataLength`, `odbc/sqlccmd.cpp:11220-11225`,
-    suppressed only for the first call at `:4731-4738`) and keep the
-    data-at-execution sequence open, so the final `SQLParamData` succeeds.
-    msodbcsql then sends a request the server cannot parse: the statement
-    has no result (`24000` on `SQLFetch`), and the next request on the
-    connection fails with `42000` (4009, "The incoming tabular data stream
-    (TDS) protocol stream is incorrect"). This driver keeps the first
-    contribution, so `SELECT ?` returns it and the connection stays usable.
+54. **A second `SQLPutData` for a data-at-execution vector fails and ends the
+    sequence.** Both drivers refuse the second contribution with `HY019`
+    ("Non-character and non-binary data sent in pieces";
+    `ValidatePutDataLength`, `odbc/sqlccmd.cpp:11220-11225`, suppressed only
+    for the first call at `:4731-4738`). With a declared length
+    (`SQL_LEN_DATA_AT_EXEC(n)`) the running total is checked first, so a
+    contribution that takes the total past `n` fails with `22026` instead
+    (`:4539-4553`). Through a Driver Manager, a failed `SQLPutData` ends the
+    sequence: the final `SQLParamData` gets `HY010` from the Driver Manager,
+    and in both drivers the statement can be executed again and another
+    statement on the connection runs. This driver ends its own sequence on
+    either error, as it does for every other `SQLPutData` failure, so it
+    releases the connection.
 
-    With a declared length (`SQL_LEN_DATA_AT_EXEC(n)`), the running total is
-    checked first: a second contribution that takes the total past `n` fails
-    with `22026` in both drivers rather than `HY019`. Loaded directly,
-    msodbcsql's final `SQLParamData` then also returns `22026`, and this
-    driver returns the same. Through the Windows Driver Manager, a failed
-    `SQLPutData` ends the sequence, so the final `SQLParamData` returns
-    `HY010` from the Driver Manager for both drivers.
+    Loaded without a Driver Manager, msodbcsql keeps the sequence open
+    instead. After `HY019` its final `SQLParamData` succeeds but sends a
+    request the server cannot parse (`24000` on `SQLFetch`, then `42000`
+    4009 on the next request); after `22026` its final `SQLParamData`
+    returns `22026` again. Here the final `SQLParamData` returns `HY010`.
 
     **Evidence level: measured.** Same environment as entry 48,
     `SQLExecDirect("SELECT ?")` with a `SQL_DATA_AT_EXEC` or
     `SQL_LEN_DATA_AT_EXEC(28)` vector bound as `SQL_C_SS_VECTOR` and as
-    `SQL_C_BINARY`, two `SQLPutData` calls, the final `SQLParamData`,
-    `SQLFetch`, and then `SELECT 42` on the same connection, each on a
-    fresh connection, loaded directly and through the Windows Driver
-    Manager. Pinned by `a_second_vector_put_is_hy019_and_keeps_the_first`,
+    `SQL_C_BINARY`, two `SQLPutData` calls, the final `SQLParamData`, then
+    `SELECT 1` on the same statement without `SQLCancel` and on a second
+    statement, each on a fresh connection, loaded directly and through the
+    Windows Driver Manager. Pinned by
+    `a_second_vector_put_fails_and_ends_the_sequence`,
     `vector_dae_rejects_null_concatenation_and_excess_declared_length`
     (`mssql-odbc/src/api/put_data.rs`), and
     `VectorTest.DataAtExecutionBothCTypesAndDeclaredLengthExcess`

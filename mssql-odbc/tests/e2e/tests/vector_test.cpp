@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -400,18 +401,31 @@ TEST_F(VectorTest, DataAtExecutionBothCTypesAndDeclaredLengthExcess) {
             EXPECT_EQ(base, target.type);
             ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
 
-            // A second put exceeds the declared total: 22026 on the put. The
-            // Driver Manager then ends the sequence, so the final
-            // SQLParamData fails too (parity registry entry 54).
-            ASSERT_EQ(SQL_NEED_DATA, Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
-                                                    : "SELECT CAST(? AS VECTOR(3, FLOAT16))"));
-            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
-            ASSERT_SQL_OK(SQLPutData(stmt_, &source, size), SQL_HANDLE_STMT, stmt_);
-            EXPECT_EQ(SQL_ERROR, SQLPutData(stmt_, &source, size));
-            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22026");
-            EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &token));
-            SQLCancel(stmt_);
-            SQLFreeStmt(stmt_, SQL_CLOSE);
+            // A second put is 22026 past a declared total and HY019 without
+            // one. The Driver Manager then ends the sequence, and both drivers
+            // leave the statement and the connection usable (parity entry 54).
+            for (const auto& [declared, sqlstate] :
+                 {std::pair<SQLLEN, const char*>{SQL_LEN_DATA_AT_EXEC(size), "22026"},
+                  std::pair<SQLLEN, const char*>{SQL_DATA_AT_EXEC, "HY019"}}) {
+                SCOPED_TRACE(sqlstate);
+                indicator = declared;
+                ASSERT_EQ(SQL_NEED_DATA, Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                                        : "SELECT CAST(? AS VECTOR(3, FLOAT16))"));
+                ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
+                ASSERT_SQL_OK(SQLPutData(stmt_, &source, size), SQL_HANDLE_STMT, stmt_);
+                EXPECT_EQ(SQL_ERROR, SQLPutData(stmt_, &source, size));
+                EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, sqlstate);
+                EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &token));
+                ASSERT_SQL_OK(Exec("SELECT 1"), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+                SQLHSTMT other = nullptr;
+                ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &other), SQL_HANDLE_DBC, dbc_);
+                auto one = ODBCTestUtils::ToSqlTStr("SELECT 1");
+                EXPECT_SQL_OK(SQLExecDirect(other, const_cast<SQLTCHAR*>(one.c_str()), SQL_NTS),
+                              SQL_HANDLE_STMT, other);
+                SQLFreeHandle(SQL_HANDLE_STMT, other);
+            }
             ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
         }
     }
