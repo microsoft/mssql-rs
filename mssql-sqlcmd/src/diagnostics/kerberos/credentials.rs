@@ -845,12 +845,14 @@ pub(crate) fn no_cache(code: i32) -> bool {
 }
 
 /// The realm a ticket-granting service principal (`krbtgt/REALM@...`)
-/// grants tickets for.
+/// grants tickets for. `krbtgt` compares as the platform's library compares
+/// names: MIT krb5 takes those bytes alone (`IS_TGS_PRINC`), so a
+/// `KRBTGT/...` ticket is a service ticket to it; Windows ignores case.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn tgs_realm(server: &str) -> Option<&str> {
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     let (service, realm) = name.split_once('/')?;
-    (service.eq_ignore_ascii_case("krbtgt") && !realm.is_empty()).then_some(realm)
+    (same_name(service, "krbtgt") && !realm.is_empty()).then_some(realm)
 }
 
 /// Whether `server`, a ticket's service principal, is SQL Server's service
@@ -1371,6 +1373,26 @@ mod tests {
         );
         assert_eq!(none.state, State::NoTicket);
         assert!(none.service_ticket.flatten().is_some());
+
+        // To MIT krb5, `KRBTGT/...` is no ticket-granting ticket: it leaves
+        // the cache without one, and the finding stands. Windows ignores case.
+        let mut upper = cache(false);
+        upper.principal = Some("testuser@EXAMPLE.LOCAL".to_string());
+        upper.read_tickets(
+            &[listed("KRBTGT/EXAMPLE.LOCAL@EXAMPLE.LOCAL", 200, false, 18)],
+            None,
+        );
+        let (state, finding) = if cfg!(windows) {
+            (State::Valid, false)
+        } else {
+            (State::NoTicket, true)
+        };
+        assert_eq!(upper.state, state, "{upper:#?}");
+        assert_eq!(
+            upper.missing_ticket_finding().is_some(),
+            finding,
+            "{upper:#?}"
+        );
     }
 
     fn value<'a>(fields: &'a [Field], key: &str) -> Option<&'a str> {
