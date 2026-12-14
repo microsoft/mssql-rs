@@ -628,6 +628,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   ending the handshake as if the server had closed the connection (#983).
 
 - `mssql-tds`: a TDS 7.x TLS handshake now completes when the network splits a
-  server packet's 8-byte header across reads. Before, the client panicked:
-  debug builds on an integer underflow, release builds on a failed assertion
-  after the partial header was overwritten.
+  server packet's 8-byte header across reads, and fails with `UnexpectedEof` if
+  the peer closes mid-header or mid-payload. Before, a split header panicked
+  (integer underflow in debug, failed assertion in release after overwriting
+  earlier bytes), and a mid-packet close returned a clean EOF that silently
+  truncated the framed packet.

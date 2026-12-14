@@ -196,6 +196,13 @@ Check these in addition to the general areas above.
   MIT license header.
 - **Protocol layering**: changes respect Transport → IO → Token stream → Message →
   Client API. Flag a layer reaching past its neighbor.
+- **Framed-stream EOF boundaries**: a framed reader (`AsyncRead` or packet reader)
+  must return clean EOF (`Ok(0)`) only at a frame boundary — when zero header and
+  zero payload bytes are pending — and `UnexpectedEof` whenever an underlying 0-byte
+  read arrives mid-header or mid-payload (while still returning `Ok(0)` for a
+  zero-capacity caller buffer). Ask which state fields hold in-flight frame progress
+  and verify tests cover peer close mid-header, mid-payload (including `read_to_end`),
+  after a header-only frame, and cleanly at a frame boundary.
 - **Module layout**: `foo.rs` declares `pub mod` items with implementations under
   `foo/`.
 - **Errors**: `thiserror` derives and `TdsResult<T>`; no `unwrap`/`expect`/`panic!`
