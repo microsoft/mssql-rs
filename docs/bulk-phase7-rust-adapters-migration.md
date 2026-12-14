@@ -18,6 +18,11 @@ snapshot is introduced. Each cell completes before the next is converted.
 | TokenRow XML -> unencrypted XML with NVARCHAR(MAX) bulk metadata | Borrowed UTF-8, `XmlPlpSource`, existing one-leading-BOM policy |
 | NULL, non-MAX, encrypted, specialized or other cells | Existing ready conversion and validation |
 
+Materialized text and typed XML with at most 64 KiB of UTF-8 input stay on the
+ready path, avoiding the streaming path's two 64 KiB staging allocations for
+short cells. Larger eligible text/XML cells stream as above. This internal
+cutoff is not a measured optimal crossover or a change to explicit PLP sources.
+
 Eligibility checks logical SQL type, matching wire type, PLP metadata and both
 encryption indicators. JSON and UDT are not ordinary MAX merely because their
 wire type looks similar. String-to-XML stays on its existing ready path: it
