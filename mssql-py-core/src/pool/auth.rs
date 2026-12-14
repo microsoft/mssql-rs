@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(test)]
 use chrono::{DateTime, Utc};
 use mssql_tds::connection::client_context::{EntraIdTokenFactory, TdsAuthenticationMethod};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
@@ -13,14 +14,32 @@ use mssql_tds::core::CancelHandle;
 use mssql_tds::core::TdsResult;
 use mssql_tds::error::Error;
 use mssql_tds::security::SecurityError;
-use tokio::time::Instant;
 
 use crate::async_entra_token_factory::{AsyncPythonEntraIdTokenFactory, token_error};
 
 use super::connection::{
     AuthBinding, AuthMetadata, ConnectSpec, ConnectionFactory, OpenedConnection, TokenExpiry,
+    TokenValidity,
 };
 use super::error::{OpenError, PoolError, PoolResult};
+
+/// Multi-tenant aliases would let the server choose which tenant receives credentials.
+pub(crate) fn validate_tenant(tenant: &str) -> PoolResult<()> {
+    if tenant.is_empty()
+        || !tenant
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+        || ["common", "organizations", "consumers"]
+            .iter()
+            .any(|value| tenant.eq_ignore_ascii_case(value))
+    {
+        return Err(PoolError::InvalidRequest {
+            field: "tenant",
+            reason: "a verified concrete Azure Public tenant is required",
+        });
+    }
+    Ok(())
+}
 
 /// One physical context's callback. Never put this on a per-key manager.
 #[derive(Clone)]
@@ -37,19 +56,7 @@ impl RecoveryAuth {
 
     /// Binding and tenant must come from verified preparation, not token claims.
     pub(crate) fn new(binding: AuthBinding, tenant: String) -> PoolResult<Self> {
-        if tenant.is_empty()
-            || !tenant
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
-            || ["common", "organizations", "consumers"]
-                .iter()
-                .any(|value| tenant.eq_ignore_ascii_case(value))
-        {
-            return Err(PoolError::InvalidRequest {
-                field: "tenant",
-                reason: "a verified concrete Azure Public tenant is required",
-            });
-        }
+        validate_tenant(&tenant)?;
         Ok(Self {
             binding,
             tenant: tenant.into(),
@@ -76,6 +83,7 @@ impl RecoveryAuth {
             factory,
             enabled: AtomicBool::new(true),
             login: Mutex::new(None),
+            provider_failure: Mutex::new(None),
             margin,
             current_binding: Box::new(current_binding),
         });
@@ -101,38 +109,11 @@ impl RecoveryAuth {
 struct ActiveAuth {
     factory: AsyncPythonEntraIdTokenFactory,
     enabled: AtomicBool,
-    login: Mutex<Option<LoginExpiry>>,
+    login: Mutex<Option<TokenValidity>>,
+    // Kept per operation so the typed cause survives TDS's redacted error.
+    provider_failure: Mutex<Option<pyo3::PyErr>>,
     margin: Duration,
     current_binding: Box<dyn Fn() -> PoolResult<AuthBinding> + Send + Sync>,
-}
-
-struct LoginExpiry {
-    utc: DateTime<Utc>,
-    deadline: Instant,
-}
-
-impl LoginExpiry {
-    fn new(utc: DateTime<Utc>, margin: Duration) -> PoolResult<Self> {
-        let now = Instant::now();
-        let remaining = (utc - Utc::now())
-            .to_std()
-            .map_err(|_| PoolError::TokenExpired)?;
-        let deadline = now.checked_add(remaining).ok_or(PoolError::TokenExpired)?;
-        let expiry = Self { utc, deadline };
-        expiry.verify(margin)?;
-        Ok(expiry)
-    }
-
-    fn verify(&self, margin: Duration) -> PoolResult<()> {
-        if !(self.utc - Utc::now())
-            .to_std()
-            .is_ok_and(|left| left > margin)
-            || self.deadline.saturating_duration_since(Instant::now()) <= margin
-        {
-            return Err(PoolError::TokenExpired);
-        }
-        Ok(())
-    }
 }
 
 /// Strong Python ownership ends when this operation scope is dropped.
@@ -144,7 +125,7 @@ pub(crate) struct OperationAuth {
 impl OperationAuth {
     #[cfg(test)]
     pub(super) fn record_test_login(&self, expiry: DateTime<Utc>) -> PoolResult<()> {
-        *self.inner.login.lock().unwrap() = Some(LoginExpiry::new(expiry, self.inner.margin)?);
+        *self.inner.login.lock().unwrap() = Some(TokenValidity::new(expiry, self.inner.margin)?);
         Ok(())
     }
 
@@ -168,7 +149,7 @@ impl OperationAuth {
                 login.verify(self.inner.margin)?;
                 Ok(AuthMetadata {
                     binding: self.retained.binding.clone(),
-                    expiry: TokenExpiry::Known(login.utc),
+                    expiry: TokenExpiry::Known(login.clone()),
                 })
             })
             .transpose()
@@ -187,6 +168,12 @@ impl ConnectionFactory for OperationAuth {
             .map_err(|error| OpenError::Provider(Box::new(error)))?;
         self.check_binding()
             .map_err(|error| OpenError::Provider(Box::new(error)))?;
+        if spec
+            .managed_identity_tenant()
+            .is_some_and(|tenant| !tenant.eq_ignore_ascii_case(&self.retained.tenant))
+        {
+            return Err(OpenError::Provider(Box::new(PoolError::IdentityMismatch)));
+        }
         let mut context = spec.context().clone();
         if !context.auth_method_map.is_empty()
             || context.access_token.is_some()
@@ -211,7 +198,12 @@ impl ConnectionFactory for OperationAuth {
         let client = TdsConnectionProvider {}
             .create_client(context, &spec.context().data_source, Some(cancel))
             .await
-            .map_err(|error| OpenError::Tds(Box::new(error)))?;
+            .map_err(
+                |error| match self.inner.provider_failure.lock().unwrap().take() {
+                    Some(provider) => OpenError::Provider(Box::new(provider)),
+                    None => OpenError::Tds(Box::new(error)),
+                },
+            )?;
         let auth = self
             .metadata()
             .map_err(|error| OpenError::Provider(Box::new(error)))?
@@ -253,17 +245,25 @@ impl EntraIdTokenFactory for RecoveryAuth {
             .map_err(|_| binding_changed())?;
         // A routed/retried login must not inherit a previous attempt's expiry.
         active.login.lock().unwrap().take();
-        let token = active
+        active.provider_failure.lock().unwrap().take();
+        let token = match active
             .factory
             .acquire_login_token(&spn, &sts_url, &self.tenant)
             .await
-            .map_err(token_error)?;
+        {
+            Ok(token) => token,
+            Err(error) => {
+                let redacted = pyo3::Python::attach(|py| token_error(error.clone_ref(py)));
+                *active.provider_failure.lock().unwrap() = Some(error);
+                return Err(redacted);
+            }
+        };
         if !active.enabled.load(Ordering::Acquire) {
             return Err(inactive());
         }
         self.verify_active_binding(&active)
             .map_err(|_| binding_changed())?;
-        let expiry = LoginExpiry::new(token.expires_on.ok_or_else(inactive)?, active.margin)
+        let expiry = TokenValidity::new(token.expires_on.ok_or_else(inactive)?, active.margin)
             .map_err(|_| {
                 Error::Security(SecurityError::AuthenticationDenied(
                     "Entra token is expired or inside the refresh margin".into(),
@@ -365,7 +365,7 @@ impl RecoveryAuthHarness {
             pyo3::Python::attach(|py| {
                 Ok((
                     pyo3::types::PyBytes::new(py, &bytes).unbind(),
-                    expiry.timestamp(),
+                    expiry.utc.timestamp(),
                 ))
             })
         })
@@ -419,17 +419,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn expiry_checks_utc_margin_and_monotonic_elapsed_time() {
         assert!(matches!(
-            LoginExpiry::new(Utc::now(), Duration::ZERO),
+            TokenValidity::new(Utc::now(), Duration::ZERO),
             Err(PoolError::TokenExpired)
         ));
         assert!(matches!(
-            LoginExpiry::new(
+            TokenValidity::new(
                 Utc::now() + chrono::Duration::seconds(10),
                 Duration::from_secs(30)
             ),
             Err(PoolError::TokenExpired)
         ));
-        let expiry = LoginExpiry::new(
+        let expiry = TokenValidity::new(
             Utc::now() + chrono::Duration::seconds(60),
             Duration::from_secs(5),
         )

@@ -107,6 +107,13 @@ impl PoolLease {
             .client_mut()
     }
 
+    pub(crate) fn token_validity(&mut self) -> Option<super::connection::TokenValidity> {
+        self.slot
+            .value_mut()
+            .expect("published client")
+            .token_validity()
+    }
+
     pub(crate) fn mark_discard(&mut self) {
         self.discard = true;
     }
@@ -393,8 +400,9 @@ async fn initialize(
     spec: &ConnectSpec,
     isolation: &Isolation,
     reuse: bool,
+    margin: Duration,
 ) -> PoolResult<OpenedConnection> {
-    connection.verify_auth(spec)?;
+    connection.verify_auth(spec, margin)?;
     let client = connection.client_mut();
     if !quiescent(client) {
         return Err(PoolError::InvalidSession);
@@ -423,24 +431,33 @@ impl AsyncPoolManager {
             return Ok(None);
         };
         let mut remaining = slot.candidate_limit()?;
+        let margin = slot.token_refresh_margin();
         while let Some(connection) = slot.take_value() {
             let result = slot
                 .run(
                     AcquireStage::Reset,
-                    initialize(connection, spec, &isolation, true),
+                    initialize(connection, spec, &isolation, true, margin),
                 )
-                .await;
-            match result {
-                Ok(connection) => {
+                .await
+                .and_then(|connection| {
                     slot.install(connection)?;
-                    slot.publish()?;
+                    slot.publish_checked(|connection| connection.verify_auth(spec, margin))
+                });
+            match result {
+                Ok(()) => {
                     return Ok(Some(PoolLease {
                         slot,
                         discard: false,
                     }));
                 }
-                Err(error @ (PoolError::Initialize(_) | PoolError::InvalidSession)) => {
+                Err(
+                    error @ (PoolError::Initialize(_)
+                    | PoolError::InvalidSession
+                    | PoolError::TokenExpired),
+                ) => {
                     tracing::debug!(%error, "discarding invalid pool candidate");
+                    // An expired candidate may still be installed after the final check.
+                    drop(slot.take_value());
                 }
                 Err(error) => return Err(error),
             }
@@ -462,11 +479,11 @@ impl AsyncPoolManager {
         let connection = slot
             .run(
                 AcquireStage::Isolation,
-                initialize(connection, spec, &isolation, false),
+                initialize(connection, spec, &isolation, false, margin),
             )
             .await?;
         slot.install(connection)?;
-        slot.publish()?;
+        slot.publish_checked(|connection| connection.verify_auth(spec, margin))?;
         Ok(Some(PoolLease {
             slot,
             discard: false,

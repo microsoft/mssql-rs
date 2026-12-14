@@ -51,7 +51,11 @@ pub(crate) struct AsyncPythonEntraIdTokenFactory {
     locals: TaskLocals,
     dispatch: tracing::Dispatch,
     connect_cancellation: Arc<ConnectCancellationState>,
+    cleanup_guard: Option<CleanupGuard>,
 }
+
+/// Held until a token attempt's Python work, including owned-credential close, settles.
+pub(crate) type CleanupGuard = Arc<dyn Send + Sync>;
 
 impl AsyncPythonEntraIdTokenFactory {
     pub(crate) fn new(py: Python<'_>, provider: Py<PyAny>) -> PyResult<Self> {
@@ -68,6 +72,7 @@ impl AsyncPythonEntraIdTokenFactory {
             locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             connect_cancellation: Arc::default(),
+            cleanup_guard: None,
         })
     }
 
@@ -78,7 +83,14 @@ impl AsyncPythonEntraIdTokenFactory {
             locals: pyo3_async_runtimes::tokio::get_current_locals(py)?,
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             connect_cancellation: Arc::default(),
+            cleanup_guard: None,
         })
+    }
+
+    /// Lets an owner such as a pool wait for cleanup that outlives a cancelled connect.
+    pub(crate) fn with_cleanup_guard(mut self, guard: CleanupGuard) -> Self {
+        self.cleanup_guard = Some(guard);
+        self
     }
 
     pub(crate) fn connection_cancellation_callback(
@@ -101,12 +113,21 @@ impl AsyncPythonEntraIdTokenFactory {
     ) -> PyResult<AcquiredToken> {
         let scope = token_scope(spn)?;
         Python::attach(|py| {
-            if validate_public_target(py, &scope, sts_url)? != tenant {
+            if !validate_public_target(py, &scope, sts_url)?.eq_ignore_ascii_case(tenant) {
                 return Err(PyValueError::new_err("Entra authority tenant changed"));
             }
             Ok(())
         })?;
-        self.acquire_token(spn, sts_url, true).await
+        self.acquire_token(spn, sts_url, true)
+            .await
+            .map_err(|error| {
+                if is_token_cancellation(&error) {
+                    error
+                } else {
+                    // Discard provider tracebacks, nested causes and notes before pool mapping.
+                    PyRuntimeError::new_err("Async Entra credential provider failed")
+                }
+            })
     }
 
     async fn acquire_token(
@@ -127,6 +148,7 @@ impl AsyncPythonEntraIdTokenFactory {
                     dispatch: self.dispatch.clone(),
                     connect_cancellation: self.connect_cancellation.clone(),
                     require_expiry,
+                    cleanup_guard: self.cleanup_guard.clone(),
                 },
             )?;
             let request = Py::new(
@@ -181,13 +203,16 @@ impl EntraIdTokenFactory for AsyncPythonEntraIdTokenFactory {
     }
 }
 
-pub(crate) fn token_error(error: PyErr) -> Error {
-    let cancelled = Python::attach(|py| {
+pub(crate) fn is_token_cancellation(error: &PyErr) -> bool {
+    Python::attach(|py| {
         py.import("asyncio")
             .and_then(|module| module.getattr("CancelledError"))
             .is_ok_and(|class| error.is_instance(py, &class))
-    });
-    if cancelled {
+    })
+}
+
+pub(crate) fn token_error(error: PyErr) -> Error {
+    if is_token_cancellation(&error) {
         Error::TokenAcquisitionCancelled
     } else {
         // Provider messages can contain credentials or tokens.
@@ -319,6 +344,7 @@ impl TokenRequest {
                 .as_ref()
                 .is_none_or(|sender| sender.is_closed())
         {
+            self.completion.borrow_mut(py).cleanup_guard.take();
             return;
         }
         tracing::debug!(
@@ -382,6 +408,7 @@ struct TokenCompletion {
     dispatch: tracing::Dispatch,
     connect_cancellation: Arc<ConnectCancellationState>,
     require_expiry: bool,
+    cleanup_guard: Option<CleanupGuard>,
 }
 
 impl TokenCompletion {
@@ -399,6 +426,7 @@ impl TokenCompletion {
                         timer: None,
                         dispatch: self.dispatch.clone(),
                         connect_cancellation: self.connect_cancellation.clone(),
+                        cleanup_guard: None,
                     },
                 )?;
                 let close = provider.call_method0(py, "close")?;
@@ -424,6 +452,7 @@ impl TokenCompletion {
                     completion.sender = self.sender.take();
                     completion.result = Some(result);
                     completion.provider = Some(provider);
+                    completion.cleanup_guard = self.cleanup_guard.take();
                     return;
                 }
                 Err(error) => {
@@ -437,6 +466,7 @@ impl TokenCompletion {
     }
 
     fn send(&mut self, py: Python<'_>, result: PyResult<AcquiredToken>) {
+        self.cleanup_guard.take();
         if let Some(sender) = self.sender.take() {
             // A dropped receiver means the native operation was cancelled.
             let _ = sender.send(self.connect_cancellation.before_publish(py, result));
@@ -517,6 +547,8 @@ struct CredentialCloseCompletion {
     timer: Option<Py<PyAny>>,
     dispatch: tracing::Dispatch,
     connect_cancellation: Arc<ConnectCancellationState>,
+    // Released only when close actually finishes, not at the publication timeout.
+    cleanup_guard: Option<CleanupGuard>,
 }
 
 impl CredentialCloseCompletion {
@@ -571,6 +603,7 @@ impl CredentialCloseCompletion {
         }
         self.provider.take();
         self.finish(task.py(), closed);
+        self.cleanup_guard.take();
     }
 }
 
