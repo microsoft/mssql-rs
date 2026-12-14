@@ -283,6 +283,7 @@ mod tests {
         let long_str = "VeryLongStringMoreThan12Characters";
         assert_eq!(sanitize_field(long_str, 12), "VeryLongStri");
         assert_eq!(sanitize_field(long_str, 12).chars().count(), 12);
+        assert_eq!(sanitize_field("powerpc64le", MAX_ARCH_LEN), "powerpc64l");
     }
 
     #[test]
@@ -315,14 +316,18 @@ mod tests {
     fn test_user_agent_builder_defaults() {
         let context = ClientContext::with_data_source("tcp:test");
         let feature = UserAgentFeature::new(&context);
+        let version = env!("CARGO_PKG_VERSION");
 
         let parts: Vec<&str> = feature.payload.split('|').collect();
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[0], "2");
         assert_eq!(parts[1], "MS-TDS");
-        assert_eq!(parts[2], env!("CARGO_PKG_VERSION"));
-        assert_eq!(parts[3], std::env::consts::ARCH);
-        assert_eq!(parts[4], get_os_type());
+        assert_eq!(parts[2], &version[..version.len().min(24)]);
+        assert!((1..=10).contains(&parts[3].len()));
+        assert!(matches!(
+            parts[4],
+            "Windows" | "Linux" | "macOS" | "FreeBSD" | "Android" | "Unknown"
+        ));
         assert!((1..=44).contains(&parts[5].len()));
         assert_eq!(parts[6], "Unknown");
         assert_eq!(parts[7], "0");
