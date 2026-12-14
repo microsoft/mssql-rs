@@ -1682,6 +1682,84 @@ def test_odbc_wheel_installation(tmp_path, count):
         assert "\t" not in result.stdout
 
 
+# Homebrew no longer bottles CMake, krb5 or openssl@4 for Intel macOS, so a
+# `brew install` that installs or upgrades one of them compiles it from source.
+# These run a step's script with only stub tools on PATH; the stub `brew`
+# records every call and knows which formulae the image already has.
+_BREW_STUB = """#!/bin/sh
+printf '%s\\n' "$*" >> "$BREW_LOG"
+case "$1" in
+  list) case " $BREW_INSTALLED " in *" $3 "*) echo "$3 1.0"; exit 0 ;; esac; exit 1 ;;
+  --prefix) echo "/brew/opt/$2" ;;
+  install)
+    if [ "$2" = cmake ]; then
+      printf '#!/bin/sh\\necho "cmake version 4.4.3"\\n' > "$BREW_BIN/cmake"
+      chmod +x "$BREW_BIN/cmake"
+    fi ;;
+esac
+"""
+
+
+def _run_with_stub_brew(tmp_path, script, installed, extra_tools=()):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    tools = {"brew": _BREW_STUB, **dict(extra_tools)}
+    if "cmake" in installed:
+        tools["cmake"] = '#!/bin/sh\necho "cmake version 4.4.3"\n'
+    for name, body in tools.items():
+        path = bin_dir / name
+        path.write_text(body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+    log = tmp_path / "brew.log"
+    log.touch()
+    result = subprocess.run(
+        [_BASH, "-s"], cwd=tmp_path, capture_output=True, text=True, input=script,
+        env={**os.environ, "PATH": str(bin_dir), "BREW_LOG": str(log),
+             "BREW_BIN": str(bin_dir), "BREW_INSTALLED": " ".join(installed)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result, log.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("installed", [True, False])
+def test_mssql_python_macos_reuses_the_image_cmake(tmp_path, installed):
+    steps = load_template("test-mssql-python-macos-template.yml")["steps"]
+    script = next(step["script"] for step in steps if step.get("displayName") == "Install CMake")
+    result, calls = _run_with_stub_brew(tmp_path, script, ["cmake"] if installed else [])
+    assert calls == ([] if installed else ["install cmake"])
+    assert "cmake version" in result.stdout
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("installed", [True, False])
+def test_macos_dependencies_reuse_the_image_krb5(tmp_path, installed):
+    template = load_template("install-dependencies.yml")
+    macos = next(
+        steps
+        for item in template["steps"]
+        for key, steps in item.items()
+        if key == "${{ if eq(parameters.osType, 'MacOS') }}"
+    )
+    script = next(
+        step["script"] for step in macos if step.get("displayName") == "Install MacOS dependencies"
+    )
+    rustup = tmp_path / ".pipeline" / "scripts" / "install-rustup.sh"
+    rustup.parent.mkdir(parents=True)
+    rustup.write_text("#!/bin/sh\n", encoding="utf-8", newline="\n")
+    rustup.chmod(0o755)
+    tools = {
+        "python": '#!/bin/sh\necho /python\n',
+        "pip": "#!/bin/sh\n",
+    }
+    result, calls = _run_with_stub_brew(
+        tmp_path, script, ["krb5"] if installed else [], tools.items()
+    )
+    assert ("install krb5" in calls) is not installed
+    assert not any(call.startswith(("upgrade", "reinstall")) for call in calls)
+    assert "##vso[task.setvariable variable=LDFLAGS]-L/brew/opt/krb5/lib" in result.stdout
+
+
 @pytest.fixture
 def installed_runtime(tmp_path, monkeypatch):
     driver = tmp_path / "driver.dylib"

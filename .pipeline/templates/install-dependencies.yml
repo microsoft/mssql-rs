@@ -69,8 +69,13 @@ steps:
         brew install python
       fi
 
-      # Install Kerberos (krb5) for GSSAPI support
-      brew install krb5
+      # Kerberos (krb5) for GSSAPI support. Use the image's copy when present:
+      # `brew install` upgrades an outdated formula, and Homebrew no longer
+      # bottles krb5 or its openssl@4 dependency for Intel macOS, so the
+      # upgrade compiled both from source (about 25 minutes per job).
+      if ! brew list --versions krb5 >/dev/null 2>&1; then
+        brew install krb5
+      fi
       echo "##vso[task.setvariable variable=PATH]$(brew --prefix krb5)/bin:$PATH"
       echo "##vso[task.setvariable variable=LDFLAGS]-L$(brew --prefix krb5)/lib"
       echo "##vso[task.setvariable variable=CPPFLAGS]-I$(brew --prefix krb5)/include"

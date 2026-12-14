@@ -20,8 +20,14 @@ steps:
     osType: MacOS
 
 - script: |
-    brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-    brew install cmake
+    set -euo pipefail
+    # Reuse the image's CMake: mssql-python needs 3.15 or later, and Homebrew
+    # no longer bottles CMake for Intel macOS, so reinstalling it compiled the
+    # latest release from source (25-90 minutes).
+    if ! command -v cmake >/dev/null 2>&1; then
+      brew install cmake
+    fi
+    cmake --version
   displayName: 'Install CMake'
 
 # ── 2. Clone mssql-python ────────────────────────────────────────────────────
