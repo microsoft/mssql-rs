@@ -24,8 +24,12 @@ impl<'a> BorrowedCell<'a> {
     }
 
     fn eligible(&self, column: &BulkCopyColumnMetadata) -> bool {
-        // Small materialized text does not justify two 64 KiB staging buffers.
-        if matches!(self, Self::Text(text) | Self::Xml(text) if text.len() <= 64 * 1024) {
+        // Keep small materialized cells out of the fixed-size staging buffers.
+        let length = match self {
+            Self::Binary(bytes) => bytes.len(),
+            Self::Text(text) | Self::Xml(text) => text.len(),
+        };
+        if length <= 64 * 1024 {
             return false;
         }
         !column.is_encrypted
