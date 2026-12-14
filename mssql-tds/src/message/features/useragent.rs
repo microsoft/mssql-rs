@@ -115,11 +115,12 @@ pub struct UserAgentFeature {
 }
 
 impl UserAgentFeature {
-    /// Builds a sanitized user agent payload exactly dynamically merging
-    /// cached process environment info + dynamic FFI context info.
     pub fn new(context: &ClientContext) -> Self {
         let env_info = SYSTEM_ENV_CACHE.get_or_init(SystemEnvironmentInfo::detect);
+        Self::build(context, env_info)
+    }
 
+    fn build(context: &ClientContext, env_info: &SystemEnvironmentInfo) -> Self {
         let driver_name = {
             let name = &context.user_agent.library_name;
             // Fallback to default if an FFI caller explicitly set an empty string
@@ -316,21 +317,43 @@ mod tests {
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[0], "2");
         assert_eq!(parts[1], "MS-TDS");
-
-        // Assert that at least some known environment values appeared.
-        assert!(!parts[3].is_empty()); // Arch
-        assert!(!parts[4].is_empty()); // OS Type
-        assert!(!parts[6].is_empty()); // Runtime
+        assert_eq!(parts[2], env!("CARGO_PKG_VERSION"));
+        assert_eq!(parts[3], std::env::consts::ARCH);
+        assert_eq!(parts[4], get_os_type());
+        assert!((1..=44).contains(&parts[5].len()));
+        assert_eq!(parts[6], "Unknown");
         assert_eq!(parts[7], "0");
         assert_eq!(parts[8], "0");
     }
 
     #[test]
-    fn user_agent_v2_preserves_full_width_and_independent_fields() {
-        let mut context = ClientContext::default();
+    fn test_user_agent_builder_custom_ffi() {
+        let environment = SystemEnvironmentInfo {
+            architecture: "arm64".into(),
+            os_type: "Linux".into(),
+            os_details: "Linux 6.1.0+".into(),
+            fallback_runtime: "Unknown".into(),
+        };
+        let mut context = ClientContext::with_data_source("tcp:test");
+        context.library_name = "mssql-python".into();
+        context.user_agent.set_library_name(" MS-|PYTHON ".into());
+        context.user_agent.set_driver_version("1.2.3+rc".into());
+        context.user_agent.set_runtime("CPython 3.12.3".into());
+        context.user_agent.application_id = 10;
+        context.user_agent.driver_properties = 255;
+
+        let feature = UserAgentFeature::build(&context, &environment);
+        assert_eq!(
+            feature.payload,
+            "2|MS-PYTHON|1.2.3+rc|arm64|Linux|Linux 6.1.0+|CPython 3.12.3|A|FF"
+        );
+
+        context.user_agent.set_library_name("D".repeat(13));
+        context.user_agent.set_driver_version("V".repeat(25));
         context.user_agent.set_runtime("|R".repeat(50));
 
         for (id, flags, expected_id, expected_flags) in [
+            (16, 11, "10", "B"),
             (10, 0, "A", "0"),
             (0, 15, "0", "F"),
             (u16::MAX, u64::MAX, "FFFF", "FFFFFFFFFFFFFFFF"),
@@ -338,27 +361,21 @@ mod tests {
         ] {
             context.user_agent.application_id = id;
             context.user_agent.driver_properties = flags;
-            let feature = UserAgentFeature::new(&context);
+
+            let feature = UserAgentFeature::build(&context, &environment);
             let parts: Vec<_> = feature.payload.split('|').collect();
+
             assert_eq!(parts.len(), 9);
+            assert_eq!(parts[0], "2");
+            assert_eq!(parts[1], "D".repeat(12));
+            assert_eq!(parts[2], "V".repeat(24));
+            assert_eq!(parts[3], "arm64");
+            assert_eq!(parts[4], "Linux");
+            assert_eq!(parts[5], "Linux 6.1.0+");
             assert_eq!(parts[6], "R".repeat(44));
             assert_eq!(parts[7], expected_id);
             assert_eq!(parts[8], expected_flags);
         }
-    }
-
-    #[test]
-    fn test_user_agent_builder_custom_ffi() {
-        let mut context = ClientContext::with_data_source("tcp:test");
-        context.library_name = "mssql-python".to_string();
-        context.user_agent.set_library_name("MS-PYTHON".to_string());
-        context.user_agent.set_runtime("CPython 3.12.3".to_string());
-
-        let feature = UserAgentFeature::new(&context);
-        let parts: Vec<&str> = feature.payload.split('|').collect();
-
-        assert_eq!(parts[1], "MS-PYTHON"); // Driver Name overrides library_name
-        assert_eq!(parts[6], "CPython 3.12.3"); // Dynamic FFI runtime mapped
     }
 
     #[test]

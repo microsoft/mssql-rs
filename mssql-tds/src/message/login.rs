@@ -1972,41 +1972,46 @@ mod tests {
     }
 
     #[test]
-    fn user_agent_v2_serializes_unpadded_uppercase_hex_as_utf16le() {
-        // SqlClient UserAgent.FormatHex and GetUcs2Bytes: |A|FF and |10|B.
+    fn user_agent_on_initial_and_recovery_logins() {
         let mut context = ClientContext::default();
-        for (application_id, properties, suffix) in [
-            (10, 255, b"|\x00A\x00|\x00F\x00F\x00"),
-            (16, 11, b"|\x001\x000\x00|\x00B\x00"),
-        ] {
-            context.user_agent.application_id = application_id;
-            context.user_agent.driver_properties = properties;
-
-            let blocks = login7_feature_blocks(&context, None);
-            let (id, data) = &blocks[0];
-            assert_eq!(*id, USER_AGENT_ID);
-            assert_eq!(&data[data.len() - suffix.len()..], suffix);
-        }
-    }
-
-    #[test]
-    fn user_agent_v2_on_initial_and_recovery_logins() {
-        let mut context = ClientContext::default();
-        context.user_agent.application_id = 0xC0DE;
-        context.user_agent.driver_properties = 1 << 63;
+        context.user_agent.set_library_name("TestDriver".into());
+        context.user_agent.set_driver_version("1.2.3".into());
+        context.user_agent.set_runtime("TestRuntime".into());
         let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
-        let suffix: Vec<_> = "|C0DE|8000000000000000"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
 
         // MS-TDS 2.2.6.4 LOGIN7 FeatureExt; SqlClient UserAgent.BuildPayload V2.
-        for recovery_data in [None, Some(recovery.as_ref())] {
-            let blocks = login7_feature_blocks(&context.clone(), recovery_data);
-            let (id, data) = &blocks[0];
+        for (id, flags, expected_id, expected_flags) in [
+            (10, 255, "A", "FF"),
+            (16, 11, "10", "B"),
+            (0xC0DE, 1 << 63, "C0DE", "8000000000000000"),
+        ] {
+            context.user_agent.application_id = id;
+            context.user_agent.driver_properties = flags;
+
+            let initial = login7_feature_blocks(&context, None);
+            let (id, data) = &initial[0];
             assert_eq!(*id, USER_AGENT_ID);
-            assert!(data.starts_with(b"2\0|\0M\0S\0-\0T\0D\0S\0|\0"));
-            assert!(data.ends_with(&suffix));
+            assert!(data.starts_with(b"2\0|\0T\0"));
+
+            let (pairs, remainder) = data.as_chunks::<2>();
+            assert!(remainder.is_empty());
+            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+            let payload = String::from_utf16(&units).unwrap();
+            let fields: Vec<_> = payload.split('|').collect();
+
+            assert_eq!(fields.len(), 9);
+            assert_eq!(fields[0], "2");
+            assert_eq!(fields[1], "TestDriver");
+            assert_eq!(fields[2], "1.2.3");
+            assert!((1..=10).contains(&fields[3].len()));
+            assert!((1..=10).contains(&fields[4].len()));
+            assert!((1..=44).contains(&fields[5].len()));
+            assert_eq!(fields[6], "TestRuntime");
+            assert_eq!(fields[7], expected_id);
+            assert_eq!(fields[8], expected_flags);
+
+            let recovered = login7_feature_blocks(&context.clone(), Some(recovery.as_ref()));
+            assert_eq!(recovered[0], initial[0]);
         }
     }
 
