@@ -5059,7 +5059,10 @@ impl Diagnosis {
     /// ticket-granting ticket explains the driver's failure too: a server
     /// that answered was presented credentials, a failure before the login
     /// presented none, and a code, such as an SPN the KDC does not know,
-    /// says more.
+    /// says more. The driver forms its own SPN, which it does not report
+    /// (on Linux, `MSSQLSvc/host:port`), unless it was given one
+    /// (ServerSPN): any valid service ticket may then be the one it
+    /// presented, whichever SPN the read shown was for.
     fn note_driver_credentials(&mut self, check: &Check, server_answered: bool) {
         if server_answered
             || !self.unexplained_login_failure
@@ -5067,11 +5070,14 @@ impl Diagnosis {
         {
             return;
         }
-        if let Some(text) = self
-            .kerberos_credentials
-            .as_ref()
-            .and_then(kerberos::Credentials::missing_ticket_finding)
-        {
+        let spn_given = self.request.server_spn.is_some();
+        if let Some(text) = self.kerberos_credentials.as_ref().and_then(|read| {
+            if spn_given {
+                read.missing_ticket_finding()
+            } else {
+                read.missing_ticket_finding_spn_unknown()
+            }
+        }) {
             self.finding_once(Certainty::Confirmed, CheckId::ConnectionAttempt, text);
         }
     }
@@ -24994,6 +25000,83 @@ pub(crate) mod tests {
             "{:#?}",
             unexplained.findings
         );
+    }
+
+    /// sqlcmd's own driver forms its own SPN, which diagnose does not know
+    /// (on Linux `MSSQLSvc/host:port`, not the host-based form the check
+    /// shows): with no valid ticket-granting ticket, a valid service ticket
+    /// cached may be the one it presented, so its unexplained failure is not
+    /// put down to missing credentials, whichever read the check shows. Here
+    /// the evidence login fails before it requests an SPN, and the check
+    /// keeps its own read. A ServerSPN is the driver's own: a ticket for
+    /// another SPN does not stand for it.
+    #[test]
+    fn a_driver_that_forms_its_own_spn_may_have_presented_any_service_ticket() {
+        struct Unexplained;
+        impl mssql_tds::security::SecurityContextProvider for Unexplained {
+            fn create_context(
+                &self,
+                _config: &mssql_tds::security::IntegratedAuthConfig,
+                _server: &str,
+                _port: u16,
+            ) -> Result<
+                Box<dyn mssql_tds::security::SecurityContext>,
+                mssql_tds::security::SecurityError,
+            > {
+                Err(mssql_tds::security::SecurityError::InternalError(
+                    "unexpected".to_string(),
+                ))
+            }
+        }
+        // No ticket-granting ticket, and a valid service ticket for another
+        // SPN than any the check shows.
+        fn delegated(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::NoTicket, false);
+            credentials.principal = Some("alice@CONTOSO.COM".to_string());
+            credentials.service_ticket = spn.map(|_| None);
+            credentials.usable_service_ticket = true;
+            credentials
+        }
+        let run = |server_spn: Option<&str>| {
+            let server = EntraServer::start();
+            let (hook, _) = fake_driver(driver_failure("HY000", 0, "Cannot generate SSPI context"));
+            let mut request = server.request(Depth::ConnectionAttempt, Authentication::Integrated);
+            request.driver = Some(hook);
+            request.server_spn = server_spn.map(str::to_string);
+            run_with(request, |diagnosis| {
+                diagnosis.endpoint_classifier = remote_unless_redirected;
+                diagnosis.security_context_provider = Some(std::sync::Arc::new(Unexplained));
+                diagnosis.credentials_lookup = Some(cache_lookup(delegated));
+            })
+        };
+        let says_no_tgt = |report: &Report| {
+            report
+                .findings
+                .iter()
+                .any(|f| f.text.id == Some("diagnose.finding.kerberos_no_tgt"))
+        };
+
+        let derived = run(None);
+        let attempt = checked(&derived, CheckId::ConnectionAttempt);
+        assert_eq!(
+            (
+                attempt.field("diagnosticClient"),
+                attempt.field("failedPhase"),
+                attempt.field("spnSource"),
+                attempt.field("serviceTicket"),
+            ),
+            (
+                Some("failed"),
+                Some("login"),
+                Some("derived"),
+                Some("notFound")
+            ),
+            "{derived:#?}"
+        );
+        assert!(!says_no_tgt(&derived), "{:#?}", derived.findings);
+
+        let given = run(Some("MSSQLSvc/alias.contoso.com:1433"));
+        assert!(says_no_tgt(&given), "{:#?}", given.findings);
     }
 
     /// The diagnostic client logs an ActiveDirectoryIntegrated login in as the

@@ -222,6 +222,10 @@ pub(crate) struct Credentials {
     /// usable, a usable service ticket was cached, which the login may have
     /// used.
     pub(crate) usable_service_ticket_spn_unknown: bool,
+    /// Whether, with the ticket-granting ticket shown not usable, a usable
+    /// service ticket for any service was cached, which a login whose SPN is
+    /// not known, such as sqlcmd's own driver's, may have presented.
+    pub(crate) usable_service_ticket: bool,
     /// The other caches with a principal in the collection this cache is the
     /// primary one of (`DIR`, `KCM`, `KEYRING`): for a login that does not
     /// name its credentials, the Kerberos library can choose one of those
@@ -246,6 +250,7 @@ impl Credentials {
             valid_ticket_for_another_host: false,
             usable_tgt_for_another_realm: false,
             usable_service_ticket_spn_unknown: false,
+            usable_service_ticket: false,
             other_caches: 0,
             collection_failure: None,
             failure: None,
@@ -307,9 +312,9 @@ impl Credentials {
             .or_else(|| last(tickets, tgs));
         self.usable_tgt_for_another_realm = tgt.is_some_and(|t| !t.ticket.usable())
             && tickets.iter().any(|t| tgs(t) && t.ticket.usable());
-        self.usable_service_ticket_spn_unknown = spn.is_none()
-            && tgt.is_none_or(|t| !t.ticket.usable())
+        self.usable_service_ticket = tgt.is_none_or(|t| !t.ticket.usable())
             && tickets.iter().any(|t| !tgs(t) && t.ticket.usable());
+        self.usable_service_ticket_spn_unknown = spn.is_none() && self.usable_service_ticket;
         match tgt {
             Some(tgt) => {
                 if self.principal.is_none() {
@@ -596,6 +601,16 @@ impl Credentials {
                 }
             })
             .collect()
+    }
+
+    /// [`Self::missing_ticket_finding`] for a login whose SPN is not known,
+    /// such as sqlcmd's own driver's, which forms its own: any valid service
+    /// ticket cached may be the one it presented.
+    pub(crate) fn missing_ticket_finding_spn_unknown(&self) -> Option<LocalizedText> {
+        if self.usable_service_ticket {
+            return None;
+        }
+        self.missing_ticket_finding()
     }
 
     /// The finding, confirmed, when a credentials cache held no valid
@@ -1749,8 +1764,12 @@ mod tests {
         );
         assert!(another.missing_ticket_finding().is_some());
         assert!(!ids(&another.limitations()).contains(&unknown));
+        // A login whose SPN is not known, though the read's is (sqlcmd's own
+        // driver), may have presented any usable service ticket.
+        assert!(another.missing_ticket_finding_spn_unknown().is_none());
         let ended = read(&[expired, service(true)], None);
         assert!(ended.missing_ticket_finding().is_some());
+        assert!(ended.missing_ticket_finding_spn_unknown().is_some());
         assert!(!ids(&ended.limitations()).contains(&unknown));
     }
 

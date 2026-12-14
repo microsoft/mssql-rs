@@ -540,11 +540,15 @@ says more, and a server that
 answered the login was presented credentials, so neither gets it. sqlcmd's own
 driver runs in the same process with the same credentials: its failed login
 gets the finding when the server answered none of it and the diagnostic
-client's evidence login failed at its own login.
+client's evidence login failed at its own login. The driver forms its own SPN,
+which it does not report (on Linux `MSSQLSvc/host:port`), unless it is given
+one (`ServerSPN`): any valid service ticket cached may then be the one it
+presented, so none may be.
 Windows gets tickets when it needs them, so a logon session without one is
 evidence only. A service ticket encrypted with DES, triple DES or RC4, or whose
-session key uses one of them, is an informational finding that says which. The encryption types are those of the tickets found, not every type
-the account allows, and a limitation says so.
+session key uses one of them, is an informational finding that says which. The
+encryption types are those of the tickets found, not every type the account
+allows, and a limitation says so.
 A security package's failure keeps its codes in the error chain, outer first:
 SSPI's `SECURITY_STATUS` (`"source": "sspi"`), or GSSAPI's major status
 (`gssapi`) and the Kerberos library's code beneath it (`kerberos`), each with
