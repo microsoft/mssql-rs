@@ -18,7 +18,7 @@ The installer expects a `.git` directory; it does not support linked worktrees.
 
 - **Purpose**: Ensures code is properly formatted before commits
 - **What it does**: 
-  - Runs `cargo fmt` for the workspace and the excluded `mssql-py-core` crate
+  - Runs `cargo fmt` for the workspace and the excluded `mssql-py-core` and `mssql-mock-tds-py` crates
   - Prevents commit if formatting changes are needed
   - Shows which files need to be reviewed and re-staged
 

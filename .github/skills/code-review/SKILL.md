@@ -214,8 +214,8 @@ Check these in addition to the general areas above.
   tests under `tests/`. Reuse existing fixtures and env helpers (`conftest.py` for
   Python) rather than inventing new patterns. Prefer `mssql-mock-tds` over requiring
   a live server.
-- **Excluded crate**: `mssql-py-core` is outside the workspace — if it changed,
-  confirm fmt/clippy were run against it separately.
+- **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
+  If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
   `cargo btest` pass. Flag a checked box that the CI run contradicts.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
@@ -329,6 +329,38 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   every token insertion, including a wrapped length field in below/at/above boundary tests.
   When tests observe normalized configuration,
   check equivalent accepted spellings against canonical expectations, not raw environment text.
+- **A host-dependent smoke result may not distinguish mutually exclusive configurations.**
+  Ask whether a wrong selector can still produce an accepted output from another installed
+  artifact, registry view, transport or provider. Require a separate platform-independent
+  selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
+  alternative to verify the test fails.
+- **A refactor can remove an invariant comment while leaving the invariant in force.** When a
+  diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
+  the invariant still needs explanation at its new location; retain or move non-obvious rationale,
+  but omit comments that only restate a clear function or variable name.
+- **A fail-closed guard misses every exit taken before its trigger is set.** When a guard step
+  or check fires on a flag or output that an earlier step sets, list every way that earlier
+  step can end successfully before setting it, such as a no-input early exit. Require a test
+  that executes the step for each such exit, including a no-input case, rather than asserting
+  source order.
+- **A protection added in a wrapper covers only callers that use it.** When a fix moves a
+  safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
+  resource without it. Require a repository-wide sweep test that fails on any unprotected call
+  site, and falsify it by removing the protection from one caller.
+- **A test helper can capture the diagnostic it then hides.** A subprocess helper using
+  `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
+  failing assertion inside the child process reports only an exit code. Ask whether a failure
+  shows the child's own message; assert on the return code with stderr as the failure message,
+  and make the child fail once to confirm the message appears.
+- **Scratch Git repositories still inherit user configuration.** Can signing or a configured
+  hook stop setup before the test runs? Pin the relevant settings on fixture commands without
+  changing the user's configuration. If the test runs its hook explicitly, use an empty scratch
+  hooks directory for setup and verify that setup still works with a failing hook configured.
+- **Scope changes can leave stale descriptions.** Which messages still describe the previous
+  target set? Search by command name, old scope phrases and member names, and each added or
+  removed target. Check installer output, READMEs, instructions, skills and prompts against
+  the actual scope. When installer output lists targets, derive the expected list from the
+  target set the behavior tests exercise rather than a literal.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,

@@ -1,4 +1,4 @@
-# PowerShell script for running cargo clippy on workspace and mssql-py-core
+# PowerShell script for running cargo clippy on the workspace, mssql-py-core and mssql-mock-tds-py
 # Windows equivalent of bclippy.sh
 
 $ErrorActionPreference = "Stop"
@@ -24,6 +24,20 @@ try {
     cargo clippy --frozen --all-features --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) {
         Write-Error "mssql-py-core clippy failed"
+        exit $LASTEXITCODE
+    }
+}
+finally {
+    Pop-Location
+}
+
+Write-Host "Running cargo clippy on mssql-mock-tds-py..."
+Push-Location mssql-mock-tds-py
+try {
+    cargo fetch
+    cargo clippy --frozen --all-features --all-targets -- -D warnings
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "mssql-mock-tds-py clippy failed"
         exit $LASTEXITCODE
     }
 }

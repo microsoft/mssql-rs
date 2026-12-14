@@ -9,4 +9,9 @@ cd mssql-py-core
 cargo fetch
 cargo fmt -- --check
 
+echo "Running cargo fmt on mssql-mock-tds-py..."
+cd ../mssql-mock-tds-py
+cargo fetch
+cargo fmt -- --check
+
 echo "✓ All formatting checks passed!"
