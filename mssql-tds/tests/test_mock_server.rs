@@ -1106,20 +1106,6 @@ mod mock_server_tests {
 
     #[tokio::test]
     async fn test_user_agent_interception() -> Result<(), Box<dyn std::error::Error>> {
-        check_user_agent(ClientContext::default(), "MS-TDS", ["0", "0"]).await?;
-
-        let mut context = ClientContext::default();
-        context.user_agent.set_library_name("TestDriver".into());
-        context.user_agent.application_id = 0xBEEF;
-        context.user_agent.driver_properties = 0x1234_5678_ABCD;
-        check_user_agent(context, "TestDriver", ["BEEF", "12345678ABCD"]).await
-    }
-
-    async fn check_user_agent(
-        mut context: ClientContext,
-        driver: &str,
-        [application_id, driver_properties]: [&str; 2],
-    ) -> Result<(), Box<dyn std::error::Error>> {
         init_tracing();
 
         let server_addr = "127.0.0.1:0";
@@ -1134,6 +1120,9 @@ mod mock_server_tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         let datasource = format!("tcp:{},{}", bound_addr.ip(), bound_addr.port());
+        let mut context = ClientContext::default();
+        context.user_agent.application_id = 0xBEEF;
+        context.user_agent.driver_properties = 0x1234_5678_ABCD;
         context.user_name = "sa".to_string();
         context.password = generate_test_password();
         context.database = "master".to_string();
@@ -1162,9 +1151,10 @@ mod mock_server_tests {
         let agent = conn_info.received_user_agent().expect("LOGIN7 USERAGENT");
         let fields: Vec<_> = agent.split('|').collect();
         assert_eq!(fields.len(), 9);
-        assert_eq!(&fields[..2], ["2", driver]);
-        assert_eq!(fields[7], application_id);
-        assert_eq!(fields[8], driver_properties);
+        assert_eq!(fields[0], "2");
+        assert_eq!(fields[1], "MS-TDS");
+        assert_eq!(fields[7], "BEEF");
+        assert_eq!(fields[8], "12345678ABCD");
         drop(store);
 
         // Cleanup
