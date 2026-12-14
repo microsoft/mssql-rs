@@ -219,12 +219,13 @@ pub(crate) struct Credentials {
     /// can get its service ticket with it.
     pub(crate) usable_tgt_for_another_realm: bool,
     /// Whether, with no SPN known and the ticket-granting ticket shown not
-    /// usable, a usable service ticket was cached, which the login may have
-    /// used.
+    /// usable, a usable ticket for SQL Server's service was cached, which
+    /// the login may have used.
     pub(crate) usable_service_ticket_spn_unknown: bool,
     /// Whether, with the ticket-granting ticket shown not usable, a usable
-    /// service ticket for any service was cached, which a login whose SPN is
-    /// not known, such as sqlcmd's own driver's, may have presented.
+    /// ticket for SQL Server's service (`MSSQLSvc`) was cached, whatever its
+    /// host or port: a login whose SPN is not known, such as sqlcmd's own
+    /// driver's, may have presented it.
     pub(crate) usable_service_ticket: bool,
     /// The other caches with a principal in the collection this cache is the
     /// primary one of (`DIR`, `KCM`, `KEYRING`): for a login that does not
@@ -313,7 +314,9 @@ impl Credentials {
         self.usable_tgt_for_another_realm = tgt.is_some_and(|t| !t.ticket.usable())
             && tickets.iter().any(|t| tgs(t) && t.ticket.usable());
         self.usable_service_ticket = tgt.is_none_or(|t| !t.ticket.usable())
-            && tickets.iter().any(|t| !tgs(t) && t.ticket.usable());
+            && tickets
+                .iter()
+                .any(|t| for_sql_server(&t.server) && t.ticket.usable());
         self.usable_service_ticket_spn_unknown = spn.is_none() && self.usable_service_ticket;
         match tgt {
             Some(tgt) => {
@@ -604,8 +607,8 @@ impl Credentials {
     }
 
     /// [`Self::missing_ticket_finding`] for a login whose SPN is not known,
-    /// such as sqlcmd's own driver's, which forms its own: any valid service
-    /// ticket cached may be the one it presented.
+    /// such as sqlcmd's own driver's, which forms its own: any valid ticket
+    /// for SQL Server's service cached may be the one it presented.
     pub(crate) fn missing_ticket_finding_spn_unknown(&self) -> Option<LocalizedText> {
         if self.usable_service_ticket {
             return None;
@@ -848,6 +851,16 @@ fn tgs_realm(server: &str) -> Option<&str> {
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     let (service, realm) = name.split_once('/')?;
     (service.eq_ignore_ascii_case("krbtgt") && !realm.is_empty()).then_some(realm)
+}
+
+/// Whether `server`, a ticket's service principal, is SQL Server's service
+/// (`MSSQLSvc/...`), whatever its host or port: the SPN a login to SQL
+/// Server forms is, when none is given.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn for_sql_server(server: &str) -> bool {
+    server
+        .split_once('/')
+        .is_some_and(|(service, _)| same_name(service, "MSSQLSvc"))
 }
 
 /// Whether two parts of Kerberos names are the same to the platform's
@@ -1765,8 +1778,17 @@ mod tests {
         assert!(another.missing_ticket_finding().is_some());
         assert!(!ids(&another.limitations()).contains(&unknown));
         // A login whose SPN is not known, though the read's is (sqlcmd's own
-        // driver), may have presented any usable service ticket.
+        // driver), may have presented any usable ticket for SQL Server's
+        // service.
         assert!(another.missing_ticket_finding_spn_unknown().is_none());
+        // A ticket for another service than SQL Server's is not one a login
+        // to SQL Server presented.
+        let web = listed("HTTP/web@EXAMPLE.LOCAL", 200, false, 18);
+        let elsewhere = read(&[expired.clone(), web.clone()], None);
+        assert!(elsewhere.missing_ticket_finding().is_some());
+        assert!(!ids(&elsewhere.limitations()).contains(&unknown));
+        let elsewhere = read(&[expired.clone(), web], Some("MSSQLSvc/other:1433"));
+        assert!(elsewhere.missing_ticket_finding_spn_unknown().is_some());
         let ended = read(&[expired, service(true)], None);
         assert!(ended.missing_ticket_finding().is_some());
         assert!(ended.missing_ticket_finding_spn_unknown().is_some());

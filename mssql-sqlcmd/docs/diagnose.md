@@ -532,7 +532,8 @@ SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
 a host-based SPN's service on another host name (`service/host`, without a
 port or another component), which the Kerberos library can
-canonicalize the SPN's host name to, a valid service ticket when the SPN the
+canonicalize the SPN's host name to, a valid ticket for SQL Server's service
+(`MSSQLSvc/...`, any host or port) when the SPN the
 login requested is not known, a valid ticket-granting ticket for another
 realm, which a login to a server in that realm can use (a limitation says
 each), or another cache in the collection, or one not listed. A code
@@ -542,8 +543,8 @@ driver runs in the same process with the same credentials: its failed login
 gets the finding when the server answered none of it and the diagnostic
 client's evidence login failed at its own login. The driver forms its own SPN,
 which it does not report (on Linux `MSSQLSvc/host:port`), unless it is given
-one (`ServerSPN`): any valid service ticket cached may then be the one it
-presented, so none may be.
+one (`ServerSPN`): any valid ticket for SQL Server's service cached may then be
+the one it presented, so none may be; a ticket for another service may not.
 Windows gets tickets when it needs them, so a logon session without one is
 evidence only. A service ticket encrypted with DES, triple DES or RC4, or whose
 session key uses one of them, is an informational finding that says which. The
