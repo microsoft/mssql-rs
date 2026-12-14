@@ -177,7 +177,8 @@ For SDK authors integrating the native runtime:
   and explicit user-assigned managed identity with a trusted tenant
   (`managed_identity_tenant`). Provider failures raise `OperationalError` with
   a sanitized cause; SDK exception messages, tracebacks and notes are not exposed.
-  Cancellation and driver-generated tenant diagnostics remain distinct.
+  Driver-detected malformed token/expiry metadata retains controlled
+  `TypeError`/`ValueError` causes. Cancellation and tenant diagnostics remain distinct.
   It does not enable a public pooling API or change
   the sync pool. Trusted and other Entra pooling, MARS and Always Encrypted
   remain unsupported; pooled transparent recovery is disabled. See the

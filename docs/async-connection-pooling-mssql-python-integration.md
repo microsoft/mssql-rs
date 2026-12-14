@@ -618,8 +618,10 @@ physical login. Python provider failures expose a newly constructed
 `RuntimeError("Async Entra credential provider failed")` as the chained cause,
 not the original exception, traceback, nested chain or notes. Full exception
 formatting and telemetry must not expose arbitrary provider diagnostics.
-Driver-generated validation causes, such as a tenant mismatch, remain available;
-provider cancellation preserves `asyncio.CancelledError`.
+Driver-generated validation causes remain available: tenant mismatch and malformed
+token/expiry metadata expose controlled `TypeError`/`ValueError` diagnostics.
+The bridge retains error origin internally; an SDK exception with the same type
+or message is still redacted. Provider cancellation preserves `asyncio.CancelledError`.
 
 ### 6.4 Cancellation and synchronous-provider compatibility
 
