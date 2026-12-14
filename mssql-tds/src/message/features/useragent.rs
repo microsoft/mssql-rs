@@ -330,14 +330,17 @@ mod tests {
         assert_eq!(parts[8], "0");
     }
 
-    #[test]
-    fn test_user_agent_builder_custom_ffi() {
-        let environment = SystemEnvironmentInfo {
+    fn fixed_environment() -> SystemEnvironmentInfo {
+        SystemEnvironmentInfo {
             architecture: "arm64".into(),
             os_type: "Linux".into(),
             os_details: "Linux 6.1.0+".into(),
             fallback_runtime: "Unknown".into(),
-        };
+        }
+    }
+
+    #[test]
+    fn test_user_agent_builder_custom_ffi() {
         let mut context = ClientContext::with_data_source("tcp:test");
         context.library_name = "mssql-python".into();
         context.user_agent.set_library_name(" MS-|PYTHON ".into());
@@ -346,12 +349,17 @@ mod tests {
         context.user_agent.application_id = 10;
         context.user_agent.driver_properties = 255;
 
-        let feature = UserAgentFeature::build(&context, &environment);
+        let feature = UserAgentFeature::build(&context, &fixed_environment());
         assert_eq!(
             feature.payload,
             "2|MS-PYTHON|1.2.3+rc|arm64|Linux|Linux 6.1.0+|CPython 3.12.3|A|FF"
         );
+    }
 
+    #[test]
+    fn test_user_agent_builder_field_limits() {
+        let environment = fixed_environment();
+        let mut context = ClientContext::default();
         context.user_agent.set_library_name("D".repeat(13));
         context.user_agent.set_driver_version("V".repeat(25));
         context.user_agent.set_runtime("|R".repeat(50));
