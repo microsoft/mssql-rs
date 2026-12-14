@@ -1155,7 +1155,10 @@ def test_idle_client_retains_no_owned_credential(context, monkeypatch):
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize(
     "failure",
-    ["get-token", "constructor", "close", "spoofed-tenant", "token-property", "expiry-property"],
+    [
+        "get-token", "constructor", "close", "spoofed-tenant", "token-property",
+        "expiry-property", "spoofed-validation-type", "spoofed-validation-value",
+    ],
 )
 def test_provider_failure_redacts_the_complete_exception_chain(
     context, server, builtin_sdk, monkeypatch, disabled, failure
@@ -1166,11 +1169,16 @@ def test_provider_failure_redacts_the_complete_exception_chain(
         try:
             raise RuntimeError("private-sdk-inner-diagnostic")
         except RuntimeError as cause:
-            error = ValueError(
-                "Entra authority tenant changed"
-                if failure == "spoofed-tenant"
-                else "private-sdk-diagnostic"
-            )
+            error_type, message = {
+                "spoofed-tenant": (ValueError, "Entra authority tenant changed"),
+                "spoofed-validation-type": (
+                    TypeError, "Async token provider must return integer expires_on"
+                ),
+                "spoofed-validation-value": (
+                    ValueError, "Async token provider returned an empty token"
+                ),
+            }.get(failure, (ValueError, "private-sdk-diagnostic"))
+            error = error_type(message)
             if hasattr(error, "add_note"):
                 error.add_note("private-sdk-note")
             if failure == "close":
@@ -1469,9 +1477,23 @@ def test_incomplete_shutdown_can_rejoin_pending_credential_cleanup(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("expiry", [Ellipsis, None, True, 0, "near-expiry"])
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "expiry,cause_type,cause_message",
+    [
+        (Ellipsis, TypeError, "Async token provider must return integer expires_on"),
+        (None, TypeError, "Async token provider must return integer expires_on"),
+        (True, TypeError, "Async token provider must return integer expires_on"),
+        (1.5, TypeError, "Async token provider must return integer expires_on"),
+        ("invalid", TypeError, "Async token provider must return integer expires_on"),
+        (2**63 - 1, ValueError, "Async token provider returned invalid expires_on"),
+        (2**100, ValueError, "Async token provider returned invalid expires_on"),
+        (0, None, None),
+        ("near-expiry", None, None),
+    ],
+)
 def test_ineligible_token_metadata_fails_without_sending_the_token(
-    context, server, builtin_sdk, expiry
+    context, server, builtin_sdk, expiry, cause_type, cause_message, disabled
 ):
     async def run():
         async def token(instance):
@@ -1483,10 +1505,99 @@ def test_ineligible_token_metadata_fails_without_sending_the_token(
 
         builtin_sdk.get_hook = token
         async with identity_pool() as active:
-            with pytest.raises(mssql_py_core.OperationalError):
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
                 await pooled_connect(context, active)
+        if cause_type is None:
+            assert caught.value.__cause__ is None
+        else:
+            assert isinstance(caught.value.__cause__, cause_type)
+            assert str(caught.value.__cause__) == cause_message
         assert server.get_last_access_token() is None
         assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "token,cause_type,cause_message",
+    [
+        (Ellipsis, TypeError, "Async token provider must return an object with a non-empty string token"),
+        (None, TypeError, "Async token provider must return an object with a non-empty string token"),
+        ("", ValueError, "Async token provider returned an empty token"),
+        (" \t ", ValueError, "Async token provider returned an empty token"),
+    ],
+)
+def test_invalid_token_preserves_controlled_validation_cause(
+    context, server, builtin_sdk, token, cause_type, cause_message, disabled
+):
+    async def run():
+        async def acquire(instance):
+            result = valid_token(instance)
+            if token is Ellipsis:
+                del result.token
+            else:
+                result.token = token
+            return result
+
+        builtin_sdk.get_hook = acquire
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        cause = caught.value.__cause__
+        assert isinstance(cause, cause_type)
+        assert str(cause) == cause_message
+        assert cause.__cause__ is None and cause.__context__ is None
+        assert server.get_last_access_token() is None
+        assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("cleanup_failure", ["close", "scheduling"])
+def test_driver_validation_cause_survives_credential_close_failure(
+    context, server, builtin_sdk, monkeypatch, disabled, cleanup_failure
+):
+    async def run():
+        async def token(instance):
+            return SimpleNamespace(token=instance.token)
+
+        async def close(instance):
+            raise RuntimeError("private-sdk-close-diagnostic")
+
+        rejected_close = []
+        if cleanup_failure == "scheduling":
+            schedule = asyncio.ensure_future
+
+            def reject_close(awaitable, **kwargs):
+                if getattr(getattr(awaitable, "cr_code", None), "co_name", "") == "close":
+                    rejected_close.append(True)
+                    raise RuntimeError("private-scheduler-diagnostic")
+                return schedule(awaitable, **kwargs)
+
+            monkeypatch.setattr(asyncio, "ensure_future", reject_close)
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        assert isinstance(caught.value.__cause__, TypeError)
+        assert str(caught.value.__cause__) == "Async token provider must return integer expires_on"
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "private-sdk-close-diagnostic" not in rendered
+        assert "private-scheduler-diagnostic" not in rendered
+        assert server.get_last_access_token() is None
+        assert rejected_close == ([True] if cleanup_failure == "scheduling" else [])
+        if cleanup_failure == "close":
+            assert builtin_sdk.instances[0].close_finished
 
     asyncio.run(run())
 
