@@ -1684,8 +1684,10 @@ def test_odbc_wheel_installation(tmp_path, count):
 
 # Homebrew no longer bottles CMake, krb5 or openssl@4 for Intel macOS, so a
 # `brew install` that installs or upgrades one of them compiles it from source.
-# These run a step's script with only stub tools on PATH; the stub `brew`
-# records every call and knows which formulae the image already has.
+# These run a step's script with only stub tools on PATH, so a real CMake on the
+# host cannot satisfy the "not installed" case; the stub `brew` therefore finds
+# `chmod` through `command -p`. It records every call and knows which formulae
+# the image already has.
 _BREW_STUB = """#!/bin/sh
 printf '%s\\n' "$*" >> "$BREW_LOG"
 case "$1" in
@@ -1694,7 +1696,7 @@ case "$1" in
   install)
     if [ "$2" = cmake ]; then
       printf '#!/bin/sh\\necho "cmake version 4.4.3"\\n' > "$BREW_BIN/cmake"
-      chmod +x "$BREW_BIN/cmake"
+      command -p chmod +x "$BREW_BIN/cmake"
     fi ;;
 esac
 """
