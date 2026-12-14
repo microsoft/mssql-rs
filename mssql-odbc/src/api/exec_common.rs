@@ -1114,10 +1114,13 @@ pub(super) type SentVectorDimensions = Vec<(usize, u16)>;
 
 /// Writes `dimensions` to the IPD. Call only once an execution holds the wire:
 /// msodbcsql records them while building the request, so an execute refused
-/// before that (a busy connection), or another snapshot reader such as
-/// `SQLMoreResults`, leaves the IPD unchanged. A later refusal while the
-/// request is built (`22031` for FLOAT16 on a v1 session) keeps them, as
-/// msodbcsql's `SendParamList` does (`sqlccmd.cpp:7755`, `:7779`).
+/// for a busy connection, or another snapshot reader such as `SQLMoreResults`,
+/// leaves the IPD unchanged. A later refusal while the request is built
+/// (`22031` for FLOAT16 on a v1 session) keeps them, as msodbcsql's
+/// `SendParamList` does (`sqlccmd.cpp:7755`, `:7779`). A failure after the
+/// claim but before the request is admitted (statement options, a dead
+/// connection without recovery) still keeps them here; msodbcsql does not
+/// (AB#52024).
 ///
 /// A poisoned IPD fails the execute before anything is sent: `client` goes
 /// back idle, the claim is cleared, and `HY000` is posted.

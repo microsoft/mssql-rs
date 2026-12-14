@@ -8545,6 +8545,7 @@ mod tests {
 
     #[test]
     fn vector_parameter_arrays_use_struct_stride_with_null_rows() {
+        use mssql_tds::test_client_support::rpc_parameter_value;
         for c_type in [SQL_C_SS_VECTOR, SQL_C_BINARY] {
             let mut values = [[1.0f32, -2.0], [99.0, 99.0], [3.5, 4.0]];
             let mut headers = values.each_mut().map(|data| SqlSsVectorLayout {
@@ -8552,7 +8553,6 @@ mod tests {
                 base_type: 1,
                 data: data.as_mut_ptr(),
             });
-            headers[1].data = std::ptr::null_mut();
             let size = crate::conversion::vector::buffer_size(2);
             let mut indicators = [size as SqlLen, SQL_NULL_DATA, size as SqlLen];
             let mut binding = param(c_type, headers.as_mut_ptr().cast(), indicators.as_mut_ptr());
@@ -8563,6 +8563,10 @@ mod tests {
             for (row, expected) in values.iter().enumerate() {
                 let positioned = binding.for_row(row, 0, SQL_BIND_BY_COLUMN).unwrap();
                 let (value, _) = unsafe { bound_param_to_value(&positioned) }.unwrap();
+                let (rpc, _) =
+                    unsafe { bound_param_to_rpc(None::<String>, &positioned, None, false) }
+                        .unwrap_or_else(|error| panic!("row {row}: {error:?}"));
+                assert_eq!(rpc_parameter_value(&rpc).unwrap(), &value, "row {row}");
                 let SqlType::Vector(value, dimensions, base) = value else {
                     panic!("expected vector parameter");
                 };
