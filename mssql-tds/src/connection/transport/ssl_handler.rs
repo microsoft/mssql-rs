@@ -264,15 +264,22 @@ impl<S: Stream> TlsOverTdsStream<S> {
     ) -> Poll<std::io::Result<()>> {
         let wanted_count =
             std::cmp::min(buf.remaining(), self.remaining_read_packet_payload_length);
-        let mut read_buffer = buf.take(wanted_count);
+        // `buf.advance` below panics past `buf`'s initialized bytes, so read into initialized ones.
+        let mut read_buffer = ReadBuf::new(buf.initialize_unfilled_to(wanted_count));
         let result = AsyncRead::poll_read(Pin::new(&mut self.wrapped_stream), cx, &mut read_buffer);
         match result {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {
                 if read_buffer.filled().is_empty() {
-                    // Report EOF to caller.
-                    error!("Got EOF reading payload");
-                    Poll::Ready(Ok(()))
+                    let message = format!(
+                        "EOF while reading TDS TLS handshake payload ({} bytes remaining)",
+                        self.remaining_read_packet_payload_length
+                    );
+                    error!("TLS handshake: {message}");
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        message,
+                    )))
                 } else {
                     let length_read = read_buffer.filled().len();
                     debug!("Payload bytes read: {:?}", length_read);
@@ -294,6 +301,8 @@ impl<S: Stream> AsyncRead for TlsOverTdsStream<S> {
     ) -> Poll<std::io::Result<()>> {
         if self.has_completed_tls_handshake {
             AsyncRead::poll_read(Pin::new(&mut self.wrapped_stream), cx, buf)
+        } else if buf.remaining() == 0 {
+            Poll::Ready(Ok(()))
         } else if self.remaining_read_packet_payload_length > 0 {
             self.read_requested(cx, buf)
         } else {
@@ -310,14 +319,12 @@ impl<S: Stream> AsyncRead for TlsOverTdsStream<S> {
                 // This might be a continuation of reading the header. An earlier loop iteration may have only
                 // partially retrieved the header. This function also may have returned pending.
                 // Use the bytes_of_packet_header_read field to pick up where we left off.
-                assert!(
-                    self.remaining_read_packet_payload_length < PacketWriter::PACKET_HEADER_SIZE
-                );
+                assert!(self.bytes_of_packet_header_read < PacketWriter::PACKET_HEADER_SIZE);
 
                 // Try to read the length of the header, potentially in chunks. If the read call returns Ok,
                 // but read_buffer.remaining() > 0, there's more of the header to read.
                 let mut read_buffer = ReadBuf::new(
-                    &mut packet_header_receive_bytes[self.remaining_read_packet_payload_length..],
+                    &mut packet_header_receive_bytes[self.bytes_of_packet_header_read..],
                 );
                 let header_read_result =
                     AsyncRead::poll_read(Pin::new(&mut self.wrapped_stream), cx, &mut read_buffer);
@@ -337,14 +344,26 @@ impl<S: Stream> AsyncRead for TlsOverTdsStream<S> {
                     Poll::Ready(Ok(())) => {
                         debug!("Read bytes read {:?}", read_buffer.filled().len());
                         if read_buffer.filled().is_empty() {
-                            // Report EOF to caller.
+                            if self.bytes_of_packet_header_read > 0 {
+                                let message = format!(
+                                    "EOF while reading TDS TLS handshake header ({} of {} bytes read)",
+                                    self.bytes_of_packet_header_read,
+                                    PacketWriter::PACKET_HEADER_SIZE
+                                );
+                                error!("TLS handshake: {message}");
+                                break Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    message,
+                                )));
+                            }
+                            // Clean EOF at a packet boundary.
                             error!("Got EOF reading header");
                             break Poll::Ready(Ok(()));
                         } else if read_buffer.remaining() > 0 {
-                            // Update the cached read_buffer and returning pending so the caller will
-                            // try to get more of the header.
-                            debug!("Header bytes read {:?}", read_buffer.filled().len());
-                            self.bytes_of_packet_header_read -= read_buffer.filled().len();
+                            // Keep the bytes read so far; the rest of the header follows in this
+                            // call or, after Pending, in a later one.
+                            self.bytes_of_packet_header_read += read_buffer.filled().len();
+                            debug!("Header bytes read {:?}", self.bytes_of_packet_header_read);
                             continue;
                         } else {
                             // The whole header should have been read exactly.
@@ -357,10 +376,31 @@ impl<S: Stream> AsyncRead for TlsOverTdsStream<S> {
                             // Got the whole packet header. Reset the packet header byte read counter.
                             self.bytes_of_packet_header_read = 0;
 
-                            // Get the packet size from the header and store it for possibly subsequent calls.
-                            self.remaining_read_packet_payload_length =
-                                BigEndian::read_u16(&packet_header_receive_bytes[2..4]) as usize
-                                    - PacketWriter::PACKET_HEADER_SIZE;
+                            // MS-TDS 2.2.3.1.3: Length counts the 8-byte header itself.
+                            let packet_length = usize::from(BigEndian::read_u16(
+                                &packet_header_receive_bytes[2..4],
+                            ));
+                            let Some(payload_length) =
+                                packet_length.checked_sub(PacketWriter::PACKET_HEADER_SIZE)
+                            else {
+                                let message = format!(
+                                    "Invalid TDS packet length {}: must be at least {} bytes (header size)",
+                                    packet_length,
+                                    PacketWriter::PACKET_HEADER_SIZE
+                                );
+                                error!("TLS handshake: {message}");
+                                break Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    crate::error::Error::ProtocolError(message),
+                                )));
+                            };
+                            if payload_length == 0 {
+                                // No TLS bytes, but not the end of the stream either.
+                                continue;
+                            }
+
+                            // Store the payload size for possibly subsequent calls.
+                            self.remaining_read_packet_payload_length = payload_length;
 
                             // Also return ownership of the packet header buffer so that it can be used for the next packet.
                             self.packet_header_receive_bytes = Some(packet_header_receive_bytes);
@@ -704,6 +744,7 @@ impl AsyncWrite for BufferedTdsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
     fn default_options() -> EncryptionOptions {
         EncryptionOptions {
@@ -827,5 +868,369 @@ mod tests {
         assert!(config.use_alpn);
         assert!(config.accept_invalid_certs);
         assert!(config.accept_invalid_hostnames);
+    }
+
+    /// A TDS 7.x handshake stream whose peer sent `wire` and then closed.
+    async fn handshake_stream_after(wire: &[u8]) -> TlsOverTdsStream<DuplexStream> {
+        let (client, mut peer) = duplex(64);
+        peer.write_all(wire).await.unwrap();
+        let mut stream = TlsOverTdsStream::new(client);
+        stream.tls_handshake_starting();
+        stream
+    }
+
+    /// MS-TDS 2.2.3.1.3: Length counts the 8-byte header, so a shorter Length is malformed.
+    #[tokio::test]
+    async fn handshake_read_rejects_length_shorter_than_header() {
+        for (header, length) in [
+            ([0x12, 0x01, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00], 4),
+            ([0x12, 0x01, 0x00, 0x07, 0x00, 0x00, 0x01, 0x00], 7),
+        ] {
+            let mut stream = handshake_stream_after(&header).await;
+
+            let error = stream
+                .read(&mut [0; 32])
+                .await
+                .expect_err("a Length below the header size must fail the read");
+
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let expected = format!(
+                "Invalid TDS packet length {length}: must be at least 8 bytes (header size)"
+            );
+            assert!(
+                matches!(
+                    error.get_ref().and_then(|e| e.downcast_ref::<crate::error::Error>()),
+                    Some(crate::error::Error::ProtocolError(message)) if *message == expected
+                ),
+                "Length {length}: {error:?}"
+            );
+        }
+    }
+
+    /// MS-TDS 2.2.3.1.3: Length 8 is a header with an empty payload, not the end of the stream.
+    #[tokio::test]
+    async fn handshake_read_skips_packet_with_empty_payload() {
+        let mut stream = handshake_stream_after(&[
+            0x12, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00, // Length 8
+            0x12, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x02, 0x00, 0x16, 0x03, 0x03,
+        ])
+        .await;
+
+        let mut tls_bytes = [0; 32];
+        let read = stream.read(&mut tls_bytes).await.unwrap();
+
+        assert_eq!(tls_bytes[..read], [0x16, 0x03, 0x03]);
+    }
+
+    const HANDSHAKE_PACKET: [u8; 11] = [
+        0x12, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x01, 0x00, 0x16, 0x03, 0x03,
+    ];
+
+    /// Reads the TLS bytes of `wire`, which the peer writes in two parts split at `split`. The
+    /// second part follows only once the stream is waiting for it, as with TCP segments.
+    async fn read_split_handshake(wire: &[u8], split: usize) -> Vec<u8> {
+        let (client, mut peer) = duplex(64);
+        let mut stream = TlsOverTdsStream::new(client);
+        stream.tls_handshake_starting();
+        let mut tls_bytes = Vec::new();
+        let mut buf = [0; 32];
+
+        peer.write_all(&wire[..split]).await.unwrap();
+        loop {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            let polled = std::future::poll_fn(|cx| {
+                Poll::Ready(Pin::new(&mut stream).poll_read(cx, &mut read_buf))
+            })
+            .await;
+            match polled {
+                Poll::Pending => break,
+                Poll::Ready(result) => {
+                    result.unwrap();
+                    assert!(!read_buf.filled().is_empty(), "EOF before the second part");
+                    tls_bytes.extend_from_slice(read_buf.filled());
+                }
+            }
+        }
+
+        peer.write_all(&wire[split..]).await.unwrap();
+        drop(peer);
+        loop {
+            let read = stream.read(&mut buf).await.unwrap();
+            if read == 0 {
+                return tls_bytes;
+            }
+            tls_bytes.extend_from_slice(&buf[..read]);
+        }
+    }
+
+    /// MS-TDS 2.2.3.1: the 8-byte header can arrive over several reads; reading resumes after
+    /// the header bytes already received.
+    #[tokio::test]
+    async fn handshake_read_resumes_a_header_split_across_reads() {
+        for split in 1..PacketWriter::PACKET_HEADER_SIZE {
+            assert_eq!(
+                read_split_handshake(&HANDSHAKE_PACKET, split).await,
+                [0x16, 0x03, 0x03],
+                "header split after {split} bytes"
+            );
+        }
+    }
+
+    /// The payload after a whole header can arrive over several reads too.
+    #[tokio::test]
+    async fn handshake_read_resumes_a_payload_split_across_reads() {
+        for split in PacketWriter::PACKET_HEADER_SIZE..HANDSHAKE_PACKET.len() {
+            assert_eq!(
+                read_split_handshake(&HANDSHAKE_PACKET, split).await,
+                [0x16, 0x03, 0x03],
+                "packet split after {split} bytes"
+            );
+        }
+    }
+
+    /// `read_to_end` passes a `ReadBuf` whose unfilled part is uninitialized.
+    #[tokio::test]
+    async fn handshake_read_fills_an_uninitialized_buffer() {
+        let mut stream = handshake_stream_after(&HANDSHAKE_PACKET).await;
+
+        let mut tls_bytes = Vec::new();
+        stream.read_to_end(&mut tls_bytes).await.unwrap();
+
+        assert_eq!(tls_bytes, [0x16, 0x03, 0x03]);
+    }
+
+    const EMPTY_HANDSHAKE_PACKET: [u8; 8] = [0x12, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
+
+    /// MS-TDS 2.2.3.1: closing the stream after partial header bytes must fail with UnexpectedEof
+    /// rather than reporting clean EOF.
+    #[tokio::test]
+    async fn handshake_read_rejects_eof_mid_header() {
+        for partial_len in 1..PacketWriter::PACKET_HEADER_SIZE {
+            // Immediate EOF after partial header.
+            let mut stream = handshake_stream_after(&HANDSHAKE_PACKET[..partial_len]).await;
+            let error = stream
+                .read(&mut [0; 32])
+                .await
+                .expect_err("EOF mid-header must fail");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "immediate EOF after {partial_len} header bytes: {error:?}"
+            );
+
+            // EOF after Pending between partial header and peer close.
+            let (client, mut peer) = duplex(64);
+            let mut stream = TlsOverTdsStream::new(client);
+            stream.tls_handshake_starting();
+            peer.write_all(&HANDSHAKE_PACKET[..partial_len])
+                .await
+                .unwrap();
+            let mut buf = [0; 32];
+            let mut read_buf = ReadBuf::new(&mut buf);
+            let polled = std::future::poll_fn(|cx| {
+                Poll::Ready(Pin::new(&mut stream).poll_read(cx, &mut read_buf))
+            })
+            .await;
+            assert!(
+                matches!(polled, Poll::Pending),
+                "expected Pending after {partial_len} header bytes"
+            );
+            drop(peer);
+            let error = stream
+                .read(&mut buf)
+                .await
+                .expect_err("EOF after Pending mid-header must fail");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF after Pending at {partial_len} header bytes: {error:?}"
+            );
+
+            // Header-only Length == 8 packet followed by a truncated second header.
+            let mut after_empty = EMPTY_HANDSHAKE_PACKET.to_vec();
+            after_empty.extend_from_slice(&HANDSHAKE_PACKET[..partial_len]);
+            let mut stream = handshake_stream_after(&after_empty).await;
+            let error = stream
+                .read(&mut [0; 32])
+                .await
+                .expect_err("EOF mid-header after empty packet must fail");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF after empty packet + {partial_len} header bytes: {error:?}"
+            );
+        }
+    }
+
+    /// MS-TDS 2.2.3.1.3: closing the stream before all declared payload bytes arrive must fail
+    /// with UnexpectedEof instead of silently truncating the packet.
+    #[tokio::test]
+    async fn handshake_read_rejects_eof_mid_payload() {
+        // Header with 0 of 3 payload bytes before EOF.
+        let mut stream = handshake_stream_after(&HANDSHAKE_PACKET[..8]).await;
+        let error = stream
+            .read(&mut [0; 32])
+            .await
+            .expect_err("EOF with 0 of 3 payload bytes must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Partial payload (1 and 2 of 3 bytes) via read_to_end must fail rather than truncate.
+        for truncated_len in (PacketWriter::PACKET_HEADER_SIZE + 1)..HANDSHAKE_PACKET.len() {
+            let mut stream = handshake_stream_after(&HANDSHAKE_PACKET[..truncated_len]).await;
+            let mut tls_bytes = Vec::new();
+            let error = stream
+                .read_to_end(&mut tls_bytes)
+                .await
+                .expect_err("read_to_end on truncated payload must fail");
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated packet of {truncated_len} bytes: {error:?}"
+            );
+        }
+
+        // Header-only Length == 8 packet followed by a truncated payload.
+        let mut after_empty = EMPTY_HANDSHAKE_PACKET.to_vec();
+        after_empty.extend_from_slice(&HANDSHAKE_PACKET[..9]);
+        let mut stream = handshake_stream_after(&after_empty).await;
+        let mut tls_bytes = Vec::new();
+        let error = stream
+            .read_to_end(&mut tls_bytes)
+            .await
+            .expect_err("EOF mid-payload after empty packet must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // A zero-capacity read mid-payload must return Ok(0), not a false UnexpectedEof.
+        let mut stream = handshake_stream_after(&HANDSHAKE_PACKET).await;
+        let mut one = [0; 1];
+        assert_eq!(stream.read(&mut one).await.unwrap(), 1);
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        let mut rest = [0; 2];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!([one[0], rest[0], rest[1]], [0x16, 0x03, 0x03]);
+    }
+
+    /// Clean EOF (Ok(0)) is preserved strictly at a packet boundary, including after a complete
+    /// header-only (Length == 8) packet.
+    #[tokio::test]
+    async fn handshake_read_returns_clean_eof_at_packet_boundary() {
+        // Immediate EOF before any header.
+        let mut stream = handshake_stream_after(&[]).await;
+        assert_eq!(stream.read(&mut [0; 32]).await.unwrap(), 0);
+
+        // EOF after a complete packet.
+        let mut stream = handshake_stream_after(&HANDSHAKE_PACKET).await;
+        let mut buf = [0; 32];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &[0x16, 0x03, 0x03]);
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+
+        // EOF immediately after a complete header-only (Length == 8) packet.
+        let mut stream = handshake_stream_after(&EMPTY_HANDSHAKE_PACKET).await;
+        assert_eq!(stream.read(&mut [0; 32]).await.unwrap(), 0);
+    }
+
+    /// Stream yielding one byte per `poll_read`, optionally returning `Pending` (after waking)
+    /// before each byte to exercise multi-chunk resumption across `Pending` boundaries too.
+    struct OneBytePerRead {
+        bytes: std::collections::VecDeque<u8>,
+        pending_before_byte: bool,
+        yield_pending: bool,
+    }
+
+    impl OneBytePerRead {
+        fn ready(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes: bytes.into(),
+                pending_before_byte: false,
+                yield_pending: false,
+            }
+        }
+
+        fn with_pending(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes: bytes.into(),
+                pending_before_byte: true,
+                yield_pending: true,
+            }
+        }
+    }
+
+    impl AsyncRead for OneBytePerRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.pending_before_byte && self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yield_pending = self.pending_before_byte;
+            if let Some(byte) = self.bytes.pop_front() {
+                buf.put_slice(&[byte]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for OneBytePerRead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for OneBytePerRead {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    /// MS-TDS 2.2.3.1: headers and payloads arriving one byte per read across consecutive packets
+    /// (including a header-only Length == 8 packet) must accumulate offsets, reset between packets,
+    /// and not return `Pending` while the inner stream is ready.
+    #[tokio::test]
+    async fn handshake_read_reassembles_a_header_from_one_byte_reads() {
+        let second_packet: [u8; 12] = [
+            0x12, 0x01, 0x00, 0x0C, 0x00, 0x00, 0x02, 0x00, 0x14, 0x03, 0x03, 0x01,
+        ];
+        let wire = [
+            &HANDSHAKE_PACKET[..],
+            &EMPTY_HANDSHAKE_PACKET[..],
+            &second_packet[..],
+        ]
+        .concat();
+        let expected = [0x16, 0x03, 0x03, 0x14, 0x03, 0x03, 0x01];
+
+        for (label, inner) in [
+            ("ready", OneBytePerRead::ready(wire.clone())),
+            ("pending", OneBytePerRead::with_pending(wire)),
+        ] {
+            let mut stream = TlsOverTdsStream::new(inner);
+            stream.tls_handshake_starting();
+
+            let mut tls_bytes = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_to_end(&mut tls_bytes),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: 1-byte handshake read stalled"))
+            .unwrap();
+
+            assert_eq!(tls_bytes, expected, "{label} 1-byte stream");
+        }
     }
 }
