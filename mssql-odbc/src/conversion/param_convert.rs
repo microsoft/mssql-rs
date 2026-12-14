@@ -8557,25 +8557,28 @@ mod tests {
             let mut indicators = [size as SqlLen, SQL_NULL_DATA, size as SqlLen];
             let mut binding = param(c_type, headers.as_mut_ptr().cast(), indicators.as_mut_ptr());
             binding.sql_type = SQL_SS_VECTOR;
-            binding.column_size = size;
-            binding.decimal_digits = 1;
+            // A different shape from the structs: every row, the NULL included,
+            // must be declared from its struct, as msodbcsql does.
+            binding.column_size = crate::conversion::vector::buffer_size(3);
+            binding.decimal_digits = 0;
             binding.buffer_length = size as SqlLen;
             for (row, expected) in values.iter().enumerate() {
                 let positioned = binding.for_row(row, 0, SQL_BIND_BY_COLUMN).unwrap();
-                let (value, _) = unsafe { bound_param_to_value(&positioned) }.unwrap();
                 let (rpc, _) =
                     unsafe { bound_param_to_rpc(None::<String>, &positioned, None, false) }
                         .unwrap_or_else(|error| panic!("row {row}: {error:?}"));
-                assert_eq!(rpc_parameter_value(&rpc).unwrap(), &value, "row {row}");
-                let SqlType::Vector(value, dimensions, base) = value else {
+                let Ok(SqlType::Vector(value, dimensions, base)) = rpc_parameter_value(&rpc) else {
                     panic!("expected vector parameter");
                 };
-                assert_eq!(dimensions, 2);
-                assert_eq!(base, VectorBaseType::Float16);
+                assert_eq!(
+                    (*dimensions, *base),
+                    (2, VectorBaseType::Float16),
+                    "row {row}"
+                );
                 if row == 1 {
                     assert!(value.is_none());
                 } else {
-                    assert_eq!(value.unwrap().as_f32(), Some(expected.as_slice()));
+                    assert_eq!(value.as_ref().unwrap().as_f32(), Some(expected.as_slice()));
                 }
             }
         }
