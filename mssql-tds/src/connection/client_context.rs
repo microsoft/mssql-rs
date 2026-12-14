@@ -437,10 +437,6 @@ pub struct ClientContext {
         Option<crate::token::data_classification::DataClassificationVersion>,
     /// UserAgent telemetry payload components.
     pub user_agent: UserAgent,
-    /// USERAGENT V2 middleware identifier. Zero means unknown; unregistered IDs are valid.
-    pub user_agent_application_id: u16,
-    /// USERAGENT V2 feature bits defined by the driver. Defaults to zero.
-    pub user_agent_driver_properties: u64,
 }
 
 const DEFAULT_LIBRARY_NAME: &str = "MS-TDS";
@@ -455,6 +451,10 @@ pub struct UserAgent {
     pub driver_version: String,
     /// Custom runtime details (e.g. `CPython 3.12.3`).
     pub runtime: String,
+    /// USERAGENT V2 middleware identifier. Zero means unknown; unregistered IDs are valid.
+    pub application_id: u16,
+    /// USERAGENT V2 feature bits defined by the driver. Defaults to zero.
+    pub driver_properties: u64,
 }
 
 impl Default for UserAgent {
@@ -463,6 +463,8 @@ impl Default for UserAgent {
             library_name: DEFAULT_LIBRARY_NAME.to_string(),
             driver_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime: UNKNOWN_RUNTIME.to_string(),
+            application_id: 0,
+            driver_properties: 0,
         }
     }
 }
@@ -626,8 +628,6 @@ impl ClientContext {
             trusted_master_key_paths: None,
             requested_data_classification_version: None,
             user_agent: UserAgent::default(),
-            user_agent_application_id: 0,
-            user_agent_driver_properties: 0,
         }
     }
 
@@ -696,8 +696,6 @@ impl ClientContext {
             trusted_master_key_paths: None,
             requested_data_classification_version: None,
             user_agent: UserAgent::default(),
-            user_agent_application_id: 0,
-            user_agent_driver_properties: 0,
         }
     }
 
@@ -1022,8 +1020,6 @@ impl Clone for ClientContext {
             trusted_master_key_paths: self.trusted_master_key_paths.clone(),
             requested_data_classification_version: self.requested_data_classification_version,
             user_agent: self.user_agent.clone(),
-            user_agent_application_id: self.user_agent_application_id,
-            user_agent_driver_properties: self.user_agent_driver_properties,
         }
     }
 }

@@ -1973,11 +1973,9 @@ mod tests {
 
     #[test]
     fn user_agent_v2_on_initial_and_recovery_logins() {
-        let context = ClientContext {
-            user_agent_application_id: 0xC0DE,
-            user_agent_driver_properties: 1 << 63,
-            ..ClientContext::default()
-        };
+        let mut context = ClientContext::default();
+        context.user_agent.application_id = 0xC0DE;
+        context.user_agent.driver_properties = 1 << 63;
         let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
         let suffix: Vec<_> = "|C0DE|8000000000000000"
             .encode_utf16()

@@ -1110,8 +1110,8 @@ mod mock_server_tests {
 
         let mut context = ClientContext::default();
         context.user_agent.set_library_name("TestDriver".into());
-        context.user_agent_application_id = 0xBEEF;
-        context.user_agent_driver_properties = 0x1234_5678_ABCD;
+        context.user_agent.application_id = 0xBEEF;
+        context.user_agent.driver_properties = 0x1234_5678_ABCD;
         check_user_agent(context, "TestDriver", ["BEEF", "12345678ABCD"]).await
     }
 

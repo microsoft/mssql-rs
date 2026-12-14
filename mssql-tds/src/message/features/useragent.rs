@@ -164,8 +164,8 @@ impl UserAgentFeature {
             env_info.os_type,
             env_info.os_details,
             runtime_details,
-            context.user_agent_application_id,
-            context.user_agent_driver_properties
+            context.user_agent.application_id,
+            context.user_agent.driver_properties
         );
 
         UserAgentFeature { payload }
@@ -335,8 +335,8 @@ mod tests {
             (u16::MAX, u64::MAX, "FFFF|FFFFFFFFFFFFFFFF"),
             (0, 0, "0|0"),
         ] {
-            context.user_agent_application_id = id;
-            context.user_agent_driver_properties = flags;
+            context.user_agent.application_id = id;
+            context.user_agent.driver_properties = flags;
             let feature = UserAgentFeature::new(&context);
             let parts: Vec<_> = feature.payload.split('|').collect();
             assert_eq!(parts.len(), 9);
