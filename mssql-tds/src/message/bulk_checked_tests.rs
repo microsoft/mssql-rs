@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 use super::*;
 use crate::connection::transport::network_transport::TransportSslHandler;
 use crate::core::NegotiatedEncryptionSetting;
