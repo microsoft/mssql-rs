@@ -999,22 +999,23 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         )
         password = "Aa1!" + secrets.token_hex(11)
 
-        # Preflight (~6s) + delayed launch (6s) leaves ~8s before the 20s absolute
-        # START_BUDGET_SECONDS deadline, so docker run succeeds and enters
-        # wait_until_ready; the 10s sqlcmd probe then crosses the shared deadline
-        # and must fail (whereas resetting readiness to a fresh 20s deadline would pass).
+        # Launch (12s) + probe (15s) = 27s exceeds the 24s absolute
+        # START_BUDGET_SECONDS independently of any run_bounded polling overhead,
+        # while launch fits inside 24s (entering wait_until_ready even with ~6s
+        # preflight overhead on slower shells) and the 15s probe alone stays well
+        # below a freshly reset 24s READY_TIMEOUT_SECONDS (killing drift mutants).
         over_budget = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": password,
-                "START_BUDGET_SECONDS": "20",
-                "READY_TIMEOUT_SECONDS": "20",
+                "START_BUDGET_SECONDS": "24",
+                "READY_TIMEOUT_SECONDS": "24",
                 "MAX_START_ATTEMPTS": "1",
-                "MOCK_RUN_SLEEP_SECONDS": "6",
-                "MOCK_EXEC_SLEEP_SECONDS": "10",
+                "MOCK_RUN_SLEEP_SECONDS": "12",
+                "MOCK_EXEC_SLEEP_SECONDS": "15",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=45,
+            timeout=50,
         )
         self.assertEqual(over_budget.returncode, 1, over_budget.stdout + over_budget.stderr)
         self.assertIn("Waiting for SQL Server", over_budget.stdout)
@@ -1037,7 +1038,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "MOCK_RUN_SLEEP_SECONDS": "1",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=45,
+            timeout=50,
         )
         self.assertEqual(within_budget.returncode, 0, within_budget.stdout + within_budget.stderr)
         self.assertIn("is ready after", within_budget.stdout)

@@ -584,7 +584,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   referenced until the consumer step and is released on both success and early failure. In CI
   startup helpers, check that preflight, launch, readiness, diagnostics, and cleanup are all
   bounded and share one absolute deadline capped inside the outer step timeout, tested with a
-  real pruning trigger and delayed/stalled CLI calls.
+  real pruning trigger and delayed/stalled CLI calls whose injected delays alone exceed the
+  budget without relying on incidental polling overhead.
 
 ## Reviewing Alongside Other Reviewers
 

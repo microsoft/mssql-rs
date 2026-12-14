@@ -147,6 +147,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     starts and stops, and make an untimed request fail while a counter window is open. *Falsify:*
     a scripted counter that advances only between windows must leave the total unchanged, and an
     untimed request moved inside a window must fail the sample.
+    Likewise, a multi-phase timeout test whose injected delays sum to less than the budget relies
+    on incidental polling or process-spawn overhead to cross the deadline and can validly succeed
+    on a faster host. *Audit question:* do the injected phase delays alone exceed the total budget
+    with zero polling overhead while each phase remains below a freshly reset per-phase limit?
+    *Fix:* size injected delays so their sum exceeds the budget independently of polling latency,
+    and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
+    deadline to a fresh per-phase budget and confirm the test catches it.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
