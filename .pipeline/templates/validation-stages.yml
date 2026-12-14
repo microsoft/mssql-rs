@@ -982,7 +982,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Musl_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Musl_x64.artifactName'] ]
         nameSuffix: _musl
         matrix:
           Alpine3_18:
@@ -1049,7 +1049,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1085,7 +1085,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1136,7 +1136,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Linux_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Linux_x64.artifactName'] ]
         matrix:
           DebianBookworm:
             container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1157,7 +1157,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_glibc228_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_glibc228_x64.artifactName'] ]
         nameSuffix: _glibc228
         matrix:
           RHEL8:
@@ -1251,7 +1251,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1281,7 +1281,7 @@ stages:
           nameSuffix: _glibc228
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
@@ -1328,7 +1328,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1354,7 +1354,7 @@ stages:
           sentinelPrefix: 'odbc_'
           nameSuffix: _glibc228
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest

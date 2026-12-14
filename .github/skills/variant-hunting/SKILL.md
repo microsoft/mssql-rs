@@ -58,7 +58,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      reads each TLS record, and each message on its message-type named pipes, as one unit.
      Shared memory and LocalDB both connect over named pipes. A charge to a deadline is a knob
      too: cross each charge source (admission, recovery, a lock wait) with each path that
-     carries it and with each point the clock starts (before the wait, after it, none).
+     carries it and with each point the clock starts (before the wait, after it, none). A
+     template or function parameter tested only at its default is a knob too: change it and
+     ask whether every guard, pattern or path that depends on it follows.
    - **Every emitting site:** each place that writes to the wire or the peer, timers and
      background tasks included, in every state (open, closing, after its own close, after an
      error).

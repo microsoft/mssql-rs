@@ -41,9 +41,6 @@ steps:
       CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
   - ${{ if eq(parameters.publishArtifacts, true) }}:
-    - task: PublishPipelineArtifact@1
-      displayName: 'Publish ${{ parameters.artifactName }}'
-      condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
-      inputs:
-        targetPath: '$(Build.SourcesDirectory)/odbc-drop'
-        artifact: ${{ parameters.artifactName }}
+    - template: publish-odbc-drop-template.yml
+      parameters:
+        artifactName: ${{ parameters.artifactName }}

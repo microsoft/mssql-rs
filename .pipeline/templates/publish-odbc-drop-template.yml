@@ -1,0 +1,18 @@
+parameters:
+  - name: artifactName
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      echo "##vso[task.setvariable variable=artifactName;isOutput=true]${{ parameters.artifactName }}_$(System.StageAttempt)_$(System.JobAttempt)"
+    name: odbcArtifact_${{ parameters.artifactName }}
+    displayName: Record ${{ parameters.artifactName }} artifact name
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  - task: PublishPipelineArtifact@1
+    displayName: Publish ${{ parameters.artifactName }}
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+    inputs:
+      targetPath: '$(Build.SourcesDirectory)/odbc-drop'
+      artifact: $(odbcArtifact_${{ parameters.artifactName }}.artifactName)
