@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `ClientContext::liveness_check_interval`, zero by default
+  (probe the socket before every request, unchanged). A nonzero interval
+  probes at most once per interval; a server close inside it fails that
+  request, and the next request recovers. `mssql-odbc` uses 5 ms, matching
+  msodbcsql (AB#51038).
+
 - `mssql-odbc`: native FLOAT32 and FLOAT16 `vector` support, consistent with
   Microsoft ODBC Driver 18.7.1.1. Negotiation is off by default; enable it with
   `VectorTypeSupport=v1|v2` or `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405). Covers

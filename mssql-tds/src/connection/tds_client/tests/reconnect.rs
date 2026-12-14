@@ -247,6 +247,107 @@ async fn check_and_reconnect_skips_when_no_client_context() {
     assert_eq!(elapsed, Duration::ZERO);
 }
 
+fn assert_reconnect_attempted(result: TdsResult<Duration>) {
+    assert!(
+        matches!(result, Err(crate::error::Error::ImplementationError(_))),
+        "Expected a reconnect attempt's configuration error, got: {result:?}"
+    );
+}
+
+const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
+
+fn create_throttled_test_client() -> TdsClient {
+    let mut client = create_test_client();
+    client.recovery_context.session_recovery_negotiated = true;
+    client
+        .recovery_context
+        .client_context
+        .as_mut()
+        .unwrap()
+        .liveness_check_interval = TEST_LIVENESS_INTERVAL;
+    client
+}
+
+#[test]
+fn liveness_probe_is_due_only_after_the_interval() {
+    let client = create_test_client();
+    let last = client.last_liveness_check;
+    let interval = TEST_LIVENESS_INTERVAL;
+    assert!(!client.liveness_probe_due(last, interval));
+    assert!(!client.liveness_probe_due(last + interval, interval));
+    assert!(client.liveness_probe_due(last + interval + Duration::from_nanos(1), interval));
+}
+
+#[tokio::test]
+async fn zero_liveness_interval_probes_every_request() {
+    let mut client = create_test_client();
+    client.recovery_context.session_recovery_negotiated = true;
+    client.transport.close_transport().await.unwrap();
+    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+}
+
+#[tokio::test]
+async fn liveness_probe_is_skipped_within_the_interval() {
+    let mut client = create_throttled_test_client();
+    client.transport.close_transport().await.unwrap();
+    // Hold the window open regardless of scheduling delays.
+    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+
+    let elapsed = client.check_and_reconnect(Some(1), None).await.unwrap();
+    assert_eq!(elapsed, Duration::ZERO);
+    assert_eq!(client.requests_admitted(), 1);
+
+    client.expire_liveness_check_for_test();
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+    assert_eq!(client.requests_admitted(), 1);
+}
+
+#[tokio::test]
+async fn throttled_dead_verdict_rejects_requests_inside_the_interval() {
+    let mut client = create_throttled_test_client();
+    client.transport.close_transport().await.unwrap();
+    client.execution_context.set_transaction_descriptor(42);
+    client.expire_liveness_check_for_test();
+    assert!(matches!(
+        client.check_and_reconnect(Some(1), None).await,
+        Err(crate::error::Error::ConnectionClosed(_))
+    ));
+
+    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+    assert!(matches!(
+        client.check_and_reconnect(Some(1), None).await,
+        Err(crate::error::Error::ConnectionClosed(_))
+    ));
+    assert_eq!(client.requests_admitted(), 0);
+}
+
+#[tokio::test]
+async fn liveness_interval_restarts_at_login_probe_and_recovery() {
+    let before = Instant::now();
+    let mut client = create_throttled_test_client();
+    assert!(client.last_liveness_check >= before, "login");
+
+    client.expire_liveness_check_for_test();
+    let before = Instant::now();
+    client.check_and_reconnect(Some(1), None).await.unwrap();
+    assert!(client.last_liveness_check >= before, "probe");
+
+    client.expire_liveness_check_for_test();
+    let before = Instant::now();
+    client
+        .adopt_recovered_session(
+            AnyTransport::dynamic(TestTransport::new()),
+            crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+    assert!(client.last_liveness_check >= before, "recovery");
+}
+
 // ── deduct_timeout tests ──
 
 #[test]

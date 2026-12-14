@@ -678,6 +678,9 @@ pub struct TdsClient {
     count_map: HashMap<CurrentCommand, u64>,
     /// See [`requests_admitted`](Self::requests_admitted).
     requests_admitted: u64,
+    /// When liveness was last established; see
+    /// [`ClientContext::liveness_check_interval`].
+    last_liveness_check: Instant,
     /// Rows affected by the most recent statement; see [`last_rows_affected`](Self::last_rows_affected).
     last_rows_affected: i64,
     /// Per-statement affected-row counts captured (in order) from every counted
@@ -906,6 +909,7 @@ impl TdsClient {
             buffered_row_support: None,
             count_map: HashMap::new(),
             requests_admitted: 0,
+            last_liveness_check: Instant::now(),
             last_rows_affected: -1,
             dml_result_counts: Vec::new(),
             prepared_batch: None,
@@ -1137,6 +1141,7 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.last_liveness_check = Instant::now();
         let database_changes = self.negotiated_settings.database_change_count;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
@@ -1691,7 +1696,12 @@ impl TdsClient {
     /// returns `Duration::ZERO`:
     /// - session recovery was negotiated at login, and the server offered a
     ///   retry count (`connect_retry_count > 0`); and
-    /// - the underlying socket is actually dead (a non-blocking poll).
+    /// - the underlying socket is actually dead (a non-blocking poll), or the
+    ///   connection is already known dead.
+    ///
+    /// With a nonzero [`ClientContext::liveness_check_interval`] the poll runs at
+    /// most once per interval since the last poll, login or recovery, as
+    /// msodbcsql does; inside that window a live connection is assumed.
     ///
     /// `timeout_sec` is the overall budget for recovery **and** the subsequent
     /// execution, matching ODBC's `CheckOrRecoverConnection` (which deducts
@@ -1783,6 +1793,12 @@ impl TdsClient {
             return Ok(self.admit(elapsed));
         }
 
+        let liveness_check_interval = self
+            .recovery_context
+            .client_context
+            .as_ref()
+            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval);
+
         // A cached dead verdict is authoritative. Without this gate, callers
         // with recovery disabled (including intentionally closed clients and
         // clients retired after protocol desynchronization) would fall through
@@ -1799,11 +1815,30 @@ impl TdsClient {
             return Ok(self.admit(Duration::ZERO));
         }
 
-        // Non-blocking poll — returns immediately. Skipped once the verdict is
-        // already in: a session retired by a fatal ERROR token or a failed drain
-        // stays unusable however healthy its socket still looks.
-        if !known_dead && !self.transport.is_connection_dead() {
-            return Ok(self.admit(Duration::ZERO));
+        // Non-blocking poll, at most once per `liveness_check_interval`.
+        // Skipped once the verdict is already in: a session retired by a fatal
+        // ERROR token or a failed drain stays unusable however healthy its
+        // socket still looks.
+        if !known_dead {
+            if liveness_check_interval.is_zero() {
+                if !self.transport.is_connection_dead() {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+            } else {
+                let now = Instant::now();
+                if !self.liveness_probe_due(now, liveness_check_interval) {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+                let dead = self.transport.is_connection_dead();
+                self.last_liveness_check = now;
+                if !dead {
+                    return Ok(self.admit(Duration::ZERO));
+                }
+                // Cache the verdict, as msodbcsql's `SetFIsDead`: a request
+                // inside the next interval skips the probe and must not reach
+                // this socket.
+                self.transport.mark_known_dead();
+            }
         }
 
         // Connection is dead. Check if recovery is possible.
@@ -1858,6 +1893,10 @@ impl TdsClient {
         elapsed
     }
 
+    fn liveness_probe_due(&self, now: Instant, interval: Duration) -> bool {
+        now.duration_since(self.last_liveness_check) > interval
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub async fn check_and_reconnect_for_test(
@@ -1866,6 +1905,21 @@ impl TdsClient {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Duration> {
         self.check_and_reconnect(timeout_sec, cancel_handle).await
+    }
+
+    /// Makes the next pre-request check probe the socket, as if the liveness
+    /// check interval had passed since the last one.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn expire_liveness_check_for_test(&mut self) {
+        let interval = self
+            .recovery_context
+            .client_context
+            .as_ref()
+            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval);
+        self.last_liveness_check = Instant::now()
+            .checked_sub(interval + Duration::from_millis(1))
+            .expect("the monotonic clock predates the probe interval");
     }
 
     /// Charges whole elapsed seconds against a command-timeout budget.
