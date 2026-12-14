@@ -39,6 +39,58 @@ pub(crate) struct AcquiredToken {
     pub(crate) expires_on: Option<DateTime<Utc>>,
 }
 
+type TokenResult = Result<AcquiredToken, TokenAcquisitionError>;
+
+// Only Rust-created validation kinds may bypass pooled provider redaction.
+enum TokenAcquisitionError {
+    Python(PyErr),
+    InvalidToken,
+    EmptyToken,
+    InvalidExpiryType,
+    InvalidExpiryValue,
+}
+
+impl TokenAcquisitionError {
+    fn into_login_error(self) -> PyErr {
+        match self {
+            Self::Python(error) => {
+                if is_token_cancellation(&error) {
+                    error
+                } else {
+                    PyRuntimeError::new_err("Async Entra credential provider failed")
+                }
+            }
+            validation => validation.into(),
+        }
+    }
+}
+
+impl From<PyErr> for TokenAcquisitionError {
+    fn from(error: PyErr) -> Self {
+        Self::Python(error)
+    }
+}
+
+impl From<TokenAcquisitionError> for PyErr {
+    fn from(error: TokenAcquisitionError) -> Self {
+        match error {
+            TokenAcquisitionError::Python(error) => error,
+            TokenAcquisitionError::InvalidToken => PyTypeError::new_err(
+                "Async token provider must return an object with a non-empty string token",
+            ),
+            TokenAcquisitionError::EmptyToken => {
+                PyValueError::new_err("Async token provider returned an empty token")
+            }
+            TokenAcquisitionError::InvalidExpiryType => {
+                PyTypeError::new_err("Async token provider must return integer expires_on")
+            }
+            TokenAcquisitionError::InvalidExpiryValue => {
+                PyValueError::new_err("Async token provider returned invalid expires_on")
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum TokenProvider {
     Custom(Arc<Py<PyAny>>),
@@ -120,22 +172,10 @@ impl AsyncPythonEntraIdTokenFactory {
         })?;
         self.acquire_token(spn, sts_url, true)
             .await
-            .map_err(|error| {
-                if is_token_cancellation(&error) {
-                    error
-                } else {
-                    // Discard provider tracebacks, nested causes and notes before pool mapping.
-                    PyRuntimeError::new_err("Async Entra credential provider failed")
-                }
-            })
+            .map_err(TokenAcquisitionError::into_login_error)
     }
 
-    async fn acquire_token(
-        &self,
-        spn: &str,
-        sts_url: &str,
-        require_expiry: bool,
-    ) -> PyResult<AcquiredToken> {
+    async fn acquire_token(&self, spn: &str, sts_url: &str, require_expiry: bool) -> TokenResult {
         let scope = token_scope(spn)?;
         let (sender, receiver) = oneshot::channel();
         let mut cancellation = Python::attach(|py| {
@@ -199,7 +239,9 @@ impl EntraIdTokenFactory for AsyncPythonEntraIdTokenFactory {
                 "Async Entra token acquisition cancelled".into(),
             ));
         }
-        result.map(|token| token.bytes).map_err(token_error)
+        result
+            .map(|token| token.bytes)
+            .map_err(|error| token_error(error.into()))
     }
 }
 
@@ -230,11 +272,7 @@ struct ConnectCancellationState {
 }
 
 impl ConnectCancellationState {
-    fn before_publish(
-        &self,
-        py: Python<'_>,
-        result: PyResult<AcquiredToken>,
-    ) -> PyResult<AcquiredToken> {
+    fn before_publish(&self, py: Python<'_>, result: TokenResult) -> TokenResult {
         result.and_then(|bytes| {
             if let Some(reference) = self.future.get() {
                 let future = reference.bind(py).call0()?;
@@ -245,7 +283,8 @@ impl ConnectCancellationState {
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(PyErr::from_value(
                     py.import("asyncio")?.getattr("CancelledError")?.call0()?,
-                ));
+                )
+                .into());
             }
             Ok(bytes)
         })
@@ -379,7 +418,9 @@ impl TokenRequest {
         })();
         if let Err(error) = result {
             self.cancel(py);
-            self.completion.borrow_mut(py).complete(py, Err(error));
+            self.completion
+                .borrow_mut(py)
+                .complete(py, Err(error.into()));
         }
     }
 
@@ -401,7 +442,7 @@ impl TokenRequest {
 
 #[pyclass]
 struct TokenCompletion {
-    sender: Option<oneshot::Sender<PyResult<AcquiredToken>>>,
+    sender: Option<oneshot::Sender<TokenResult>>,
     owned_provider: Option<Py<PyAny>>,
     // asyncio keeps only weak references to tasks, including cancelled ones.
     task: Option<Py<PyAny>>,
@@ -412,7 +453,7 @@ struct TokenCompletion {
 }
 
 impl TokenCompletion {
-    fn complete(&mut self, py: Python<'_>, result: PyResult<AcquiredToken>) {
+    fn complete(&mut self, py: Python<'_>, result: TokenResult) {
         if let Some(provider) = self.owned_provider.take() {
             tracing::debug!("Closing driver-owned async Entra credential");
             let cleanup = (|| {
@@ -457,7 +498,7 @@ impl TokenCompletion {
                 }
                 Err(error) => {
                     tracing::warn!("Failed to schedule driver-owned Entra credential cleanup");
-                    self.send(py, result.and(Err(error)));
+                    self.send(py, result.and(Err(error.into())));
                     return;
                 }
             }
@@ -465,7 +506,7 @@ impl TokenCompletion {
         self.send(py, result);
     }
 
-    fn send(&mut self, py: Python<'_>, result: PyResult<AcquiredToken>) {
+    fn send(&mut self, py: Python<'_>, result: TokenResult) {
         self.cleanup_guard.take();
         if let Some(sender) = self.sender.take() {
             // A dropped receiver means the native operation was cancelled.
@@ -481,46 +522,43 @@ impl TokenCompletion {
         let _guard = tracing::dispatcher::set_default(&dispatch);
         self.task.take();
         // Always retrieve the outcome, even after the Rust receiver is dropped.
-        let result = task.call_method0("result").and_then(|value| {
+        let provider_result = task
+            .call_method0("result")
+            .map_err(TokenAcquisitionError::Python);
+        let result = provider_result.and_then(|value| {
             let py = value.py();
             let token = value
                 .getattr("token")
                 .map_err(|error| {
                     if error.is_instance_of::<PyAttributeError>(py) {
-                        PyTypeError::new_err(
-                            "Async token provider must return an object with a non-empty string token",
-                        )
+                        TokenAcquisitionError::InvalidToken
                     } else {
-                        error
+                        error.into()
                     }
                 })?
                 .extract::<String>()
-                .map_err(|_| {
-                    PyTypeError::new_err(
-                        "Async token provider must return an object with a non-empty string token",
-                    )
-                })?;
+                .map_err(|_| TokenAcquisitionError::InvalidToken)?;
             if token.trim().is_empty() {
-                return Err(PyValueError::new_err(
-                    "Async token provider returned an empty token",
-                ));
+                return Err(TokenAcquisitionError::EmptyToken);
             }
             let expires_on = if self.require_expiry {
                 let expiry = value.getattr("expires_on").map_err(|error| {
                     if error.is_instance_of::<PyAttributeError>(py) {
-                        PyTypeError::new_err("Async token provider must return integer expires_on")
+                        TokenAcquisitionError::InvalidExpiryType
                     } else {
-                        error
+                        error.into()
                     }
                 })?;
                 if expiry.is_instance_of::<PyBool>() || !expiry.is_instance_of::<PyInt>() {
-                    return Err(PyTypeError::new_err(
-                        "Async token provider must return integer expires_on",
-                    ));
+                    return Err(TokenAcquisitionError::InvalidExpiryType);
                 }
-                Some(DateTime::from_timestamp(expiry.extract::<i64>()?, 0).ok_or_else(|| {
-                    PyValueError::new_err("Async token provider returned invalid expires_on")
-                })?)
+                let expiry = expiry
+                    .extract::<i64>()
+                    .map_err(|_| TokenAcquisitionError::InvalidExpiryValue)?;
+                Some(
+                    DateTime::from_timestamp(expiry, 0)
+                        .ok_or(TokenAcquisitionError::InvalidExpiryValue)?,
+                )
             } else {
                 None
             };
@@ -540,8 +578,8 @@ impl TokenCompletion {
 
 #[pyclass]
 struct CredentialCloseCompletion {
-    sender: Option<oneshot::Sender<PyResult<AcquiredToken>>>,
-    result: Option<PyResult<AcquiredToken>>,
+    sender: Option<oneshot::Sender<TokenResult>>,
+    result: Option<TokenResult>,
     provider: Option<Py<PyAny>>,
     task: Option<Py<PyAny>>,
     timer: Option<Py<PyAny>>,
@@ -556,7 +594,7 @@ impl CredentialCloseCompletion {
         if let Some(sender) = self.sender.take()
             && let Some(result) = self.result.take()
         {
-            let result = result.and_then(|bytes| closed.map(|_| bytes));
+            let result = result.and_then(|bytes| closed.map(|_| bytes).map_err(Into::into));
             let _ = sender.send(self.connect_cancellation.before_publish(py, result));
         }
     }
