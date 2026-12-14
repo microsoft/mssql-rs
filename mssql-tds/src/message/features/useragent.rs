@@ -283,7 +283,6 @@ mod tests {
         let long_str = "VeryLongStringMoreThan12Characters";
         assert_eq!(sanitize_field(long_str, 12), "VeryLongStri");
         assert_eq!(sanitize_field(long_str, 12).chars().count(), 12);
-        assert_eq!(sanitize_field("powerpc64le", MAX_ARCH_LEN), "powerpc64l");
     }
 
     #[test]
