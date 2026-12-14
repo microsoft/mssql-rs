@@ -39,5 +39,8 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
 
 - Reuse existing pytest fixtures and environment helpers from `conftest.py` and sibling test files;
   do not invent new connection-setup patterns.
+- When asserting observed configuration, does the expectation use the driver's canonical form?
+  Exercise accepted equivalent spellings, such as uppercase and compact UUIDs, rather than
+  comparing normalized values with raw environment text.
 - Run Python suites via `./dev/test-python.sh` (or `--skip-integration` / `--mssql-python` as
   needed) and Rust unit tests via `cargo nextest` inside `mssql-py-core/`.

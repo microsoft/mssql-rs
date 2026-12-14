@@ -216,9 +216,12 @@ impl PyAsyncConnection {
     /// or credential-close completions.
     /// TDS connect failures use DB-API exceptions regardless of authentication
     /// mode; async Entra cancellation raises asyncio.CancelledError.
+    /// With `pool`, `managed_identity_tenant` is the trusted concrete tenant for
+    /// explicit user-assigned `ActiveDirectoryMSI` (client ID in `user_name`).
+    /// It is part of the pool key; FEDAUTHINFO authorities must match it.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None))]
+    #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, managed_identity_tenant=None))]
     fn connect<'py>(
         cls: &Bound<'py, PyType>,
         client_context_dict: &Bound<'_, PyDict>,
@@ -228,6 +231,7 @@ impl PyAsyncConnection {
         pool: Option<PyRef<'_, PyAsyncPool>>,
         acquire_timeout: Option<&Bound<'_, PyAny>>,
         isolation_level: Option<String>,
+        managed_identity_tenant: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let started = Instant::now();
         let py = cls.py();
@@ -246,10 +250,16 @@ impl PyAsyncConnection {
                 acquire_timeout,
                 isolation_level.as_deref(),
                 token_provider.is_some(),
+                managed_identity_tenant.as_deref(),
                 autocommit,
                 dispatch.clone(),
                 started,
             );
+        }
+        if managed_identity_tenant.is_some() {
+            return Err(InterfaceError::new_err(
+                "managed_identity_tenant requires a private async pool",
+            ));
         }
         let budget = acquire_timeout
             .map(|value| async_pool::duration(value, "acquire_timeout", false))
