@@ -351,6 +351,12 @@ impl<R> Transcoder<R> {
                     self.pending_end += 2;
                 }
             }
+            Target::Narrow(_) if text.is_ascii() => {
+                // All supported narrow encodings preserve ASCII; avoid allocating
+                // conversion scratch for each four-byte decoded chunk.
+                self.pending[..text.len()].copy_from_slice(text.as_bytes());
+                self.pending_end = text.len();
+            }
             Target::Narrow(Some(encoding)) => {
                 // Reuse the ready serializer's OEM/encoding_rs substitution
                 // policy on at most four UTF-8 bytes, never on a whole value.
