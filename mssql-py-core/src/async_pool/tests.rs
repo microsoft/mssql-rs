@@ -1421,6 +1421,57 @@ fn pool_errors_keep_dbapi_categories_and_native_reasons() {
 }
 
 #[test]
+fn token_validity_is_rechecked_before_public_python_delivery() {
+    let (client, transport) = tds_client_from_tokens_capturing(vec![]);
+    let logical = Arc::new(LogicalConnection::new(client));
+    let delivery = ConnectDelivery::new(None, None);
+    delivery.store(logical.clone()).unwrap();
+    let validity = TokenValidity::new(
+        chrono::Utc::now() + chrono::Duration::seconds(30),
+        Duration::ZERO,
+    )
+    .unwrap();
+    // Valid at native publication, inside the margin by the time Python delivers.
+    delivery
+        .require_token(validity, Duration::from_secs(60))
+        .unwrap();
+    Python::attach(|py| {
+        let globals = PyDict::new(py);
+        globals
+            .set_item("OperationalError", py.get_type::<OperationalError>())
+            .unwrap();
+        let bind = PyCFunction::new_closure(py, None, None, move |args, _| {
+            let future = pyo3_async_runtimes::tokio::into_future(args.get_item(0)?)?;
+            delivery
+                .bind(args.py(), Box::pin(future))
+                .map(Bound::unbind)
+        })
+        .unwrap();
+        globals.set_item("bind", bind).unwrap();
+        py.run(
+            cr"
+import asyncio
+async def run():
+    native = asyncio.get_running_loop().create_future()
+    public = bind(native)
+    native.set_result(object())
+    try:
+        await public
+    except OperationalError as error:
+        assert 'token' in str(error).lower()
+    else:
+        raise AssertionError('Connection inside the refresh margin was delivered')
+asyncio.run(run())
+",
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+    assert_eq!(Arc::strong_count(&transport), 1);
+}
+
+#[test]
 fn original_deadline_is_checked_before_public_python_delivery() {
     let (client, transport) = tds_client_from_tokens_capturing(vec![]);
     let logical = Arc::new(LogicalConnection::new(client));

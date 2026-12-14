@@ -15,7 +15,7 @@ use crate::api::odbc_types::{
     SQL_CURSOR_ROLLBACK_BEHAVIOR, SQL_DATA_SOURCE_NAME, SQL_DATA_SOURCE_READ_ONLY,
     SQL_DATABASE_NAME, SQL_DBMS_NAME, SQL_DBMS_VER, SQL_DEFAULT_TXN_ISOLATION, SQL_DM_VER,
     SQL_DRIVER_NAME, SQL_DRIVER_ODBC_VER, SQL_DRIVER_VER, SQL_ERROR, SQL_EXPRESSIONS_IN_ORDERBY,
-    SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER, SQL_GETDATA_EXTENSIONS, SQL_IDENTIFIER_QUOTE_CHAR,
+    SQL_GETDATA_EXTENSIONS, SQL_GETDATA_EXTENSIONS_SUPPORTED, SQL_IDENTIFIER_QUOTE_CHAR,
     SQL_INVALID_HANDLE, SQL_KEYWORDS, SQL_LIKE_ESCAPE_CLAUSE, SQL_MAX_COLUMN_NAME_LEN,
     SQL_MAX_DRIVER_CONNECTIONS, SQL_MAX_SCHEMA_NAME_LEN, SQL_MAX_STATEMENT_LEN,
     SQL_MAX_TABLE_NAME_LEN, SQL_MULTIPLE_ACTIVE_TXN, SQL_NEED_LONG_DATA_LEN, SQL_NUMERIC_FUNCTIONS,
@@ -1034,7 +1034,7 @@ fn sql_get_info_w_safe(
         ),
         SQL_GETDATA_EXTENSIONS => write_u32(
             info_value_ptr,
-            SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER,
+            SQL_GETDATA_EXTENSIONS_SUPPORTED,
             string_length_ptr,
         ),
         SQL_DBMS_NAME => write_wide_str(
@@ -1702,6 +1702,26 @@ fn char_set_display_name(char_set: &str) -> String {
     }
 }
 
+/// Asserts `SQLGetInfoW(SQL_GETDATA_EXTENSIONS)` leaves `extension` clear. A
+/// test that pins an extension's refusal calls this, so implementing the
+/// behavior and advertising its bit must change together.
+#[cfg(test)]
+pub(super) fn assert_getdata_extension_not_advertised(dbc: SqlHandle, extension: u32) {
+    let mut mask = u32::MAX;
+    let mut len: SqlSmallInt = -1;
+    let rc = unsafe {
+        sql_get_info_w(
+            dbc,
+            SQL_GETDATA_EXTENSIONS,
+            (&raw mut mask).cast(),
+            0,
+            &mut len,
+        )
+    };
+    assert_eq!((rc, len), (SQL_SUCCESS, 4));
+    assert_eq!(mask & extension, 0, "SQL_GETDATA_EXTENSIONS = {mask:#x}");
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1986,7 +2006,6 @@ mod tests {
     fn u32_info_types_report_expected_values() {
         let h = TestHandles::with_env_dbc();
         for (info_type, expected) in [
-            (SQL_GETDATA_EXTENSIONS, SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER),
             (SQL_ASYNC_DBC_FUNCTIONS, SQL_ASYNC_DBC_NOT_CAPABLE),
             (SQL_ASYNC_NOTIFICATION, SQL_ASYNC_NOTIFICATION_NOT_CAPABLE),
             (SQL_DEFAULT_TXN_ISOLATION, SQL_TXN_READ_COMMITTED),
@@ -2022,6 +2041,47 @@ mod tests {
             assert_eq!(val, expected, "info_type {info_type}");
             assert_eq!(len, 4, "info_type {info_type}");
         }
+    }
+
+    /// AB#49810: no `SQL_GD_*` extension is implemented, so the mask is empty
+    /// under both supported ODBC versions. msodbcsql's answer, `SQL_GD_BLOCK`
+    /// plus `SQL_GD_OUTPUT_PARAMS` for an ODBC 3.8 application, is in the
+    /// capability ledger of `docs/sql-get-info-plan.md`.
+    #[test]
+    fn getdata_extensions_advertises_no_extension() {
+        for version in [odbc::SQL_OV_ODBC3, odbc::SQL_OV_ODBC3_80] {
+            let h = TestHandles::with_env_dbc_version(version);
+            assert_eq!(
+                get_u32(h.dbc, SQL_GETDATA_EXTENSIONS),
+                (SQL_SUCCESS, 0, 4),
+                "ODBC version {version}"
+            );
+        }
+    }
+
+    /// msodbcsql adds `SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND`
+    /// when an application sets `SQL_COPT_SS_GETDATA_EXTENSIONS`. This driver
+    /// implements none of them, so it refuses the option with `HYC00` and the
+    /// mask stays empty; accepting the option needs the behavior first.
+    #[test]
+    fn getdata_extensions_option_is_refused_and_leaves_the_mask_empty() {
+        let h = TestHandles::with_env_dbc();
+        let rc = unsafe {
+            crate::api::exports::SQLSetConnectAttrW(
+                h.dbc,
+                odbc::SQL_COPT_SS_GETDATA_EXTENSIONS,
+                std::ptr::without_provenance_mut(1),
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        {
+            let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc_ref.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            assert_eq!(state.diag_records[0].sql_state, *b"HYC00");
+        }
+        assert_eq!(get_u32(h.dbc, SQL_GETDATA_EXTENSIONS), (SQL_SUCCESS, 0, 4));
     }
 
     #[test]

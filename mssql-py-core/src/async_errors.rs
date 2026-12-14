@@ -9,6 +9,7 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::async_entra_token_factory::is_token_cancellation;
 use crate::async_session::ClaimError;
 use crate::pool::error::{OpenError, PoolError};
 
@@ -60,6 +61,18 @@ pub(crate) fn map_pool_error(error: PoolError) -> PyErr {
             map_tds_error("Async pool operation failed", *error, Vec::new())
         }
         PoolError::Internal { .. } | PoolError::InvalidSession => InternalError::new_err(message),
+        PoolError::Open(OpenError::Provider(source)) => match source.downcast::<PyErr>() {
+            Ok(cause) => Python::attach(|py| {
+                if is_token_cancellation(&cause) {
+                    return *cause;
+                }
+                // Login adapters replace provider exceptions with controlled causes.
+                let mapped = OperationalError::new_err(message);
+                mapped.set_cause(py, Some(*cause));
+                mapped
+            }),
+            Err(_) => OperationalError::new_err(message),
+        },
         _ => OperationalError::new_err(message),
     };
     Python::attach(|py| mapped.value(py).setattr("pool_reason", reason))
@@ -242,9 +255,11 @@ mod tests {
     use pyo3::types::PyAnyMethods;
     use pyo3::{Py, PyAny, Python};
 
+    use crate::pool::error::{OpenError, PoolError};
+
     use super::{
         DataError, DatabaseError, InternalError, NotSupportedError, OperationalError,
-        ProgrammingError, map_tds_error,
+        ProgrammingError, map_pool_error, map_tds_error,
     };
 
     #[test]
@@ -282,6 +297,35 @@ mod tests {
             );
             assert!(explicit.is_instance_of::<OperationalError>(py));
             assert!(!explicit.is_instance(py, &cancelled));
+        });
+    }
+
+    #[test]
+    fn native_provider_failure_maps_to_redacted_operational_error() {
+        let error = map_pool_error(PoolError::Open(OpenError::Provider(Box::new(
+            std::io::Error::other("private-native-provider-diagnostic"),
+        ))));
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<OperationalError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("pool_reason")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PoolError"
+            );
+            assert!(error.cause(py).is_none());
+            let rendered = py
+                .import("traceback")
+                .unwrap()
+                .call_method1("format_exception", (error.value(py),))
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+                .concat();
+            assert!(!rendered.contains("private-native-provider-diagnostic"));
         });
     }
 

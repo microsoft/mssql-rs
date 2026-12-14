@@ -822,14 +822,14 @@ __metadata:
   languageName: node
   linkType: hard
 
-"cross-spawn@https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz":
-  version: 7.1.0
-  resolution: "cross-spawn@https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz"
+"cross-spawn@npm:7.1.2":
+  version: 7.1.2
+  resolution: "cross-spawn@npm:7.1.2"
   dependencies:
     path-key: "npm:^3.1.0"
     shebang-command: "npm:^2.0.0"
     which: "npm:^2.0.1"
-  checksum: 10c0/86e5335eb3697e96c3c4bc41351a57410255920b391ed761a2e61bb4bd19eacfa77c47705df7196a661c687ac78f6a6d088b8149b5f5c6b075df0ce473579de6
+  checksum: 10c0/cecdc14aceff68436dd7472d0a64dc26c7e60bdd976089380c0ec2fccb8fe6ac31a9c4832f573f28b4b6e4c8c091baae8ea93ce4254ad26934b590cad26680d1
   languageName: node
   linkType: hard
 
@@ -1645,7 +1645,7 @@ __metadata:
     "@typescript-eslint/parser": "npm:^8.74.0"
     ava: "npm:^7.0.0"
     benchmark: "npm:^2.1.4"
-    cross-spawn: "https://github.com/moxystudio/node-cross-spawn/archive/515dc55a97592a3d96745b8ed47d084baff00f1f.tar.gz"
+    cross-spawn: "npm:7.1.2"
     eslint: "npm:^9.39.4"
     eslint-config-prettier: "npm:^10.1.8"
     eslint-plugin-prettier: "npm:^5.5.5"

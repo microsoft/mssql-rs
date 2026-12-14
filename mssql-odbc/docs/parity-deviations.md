@@ -63,7 +63,10 @@ msodbcsql build is measured.
    is **not** a deviation. `DefaultCTypeWideCharParam` and
    `DefaultCTypeGuidRoundTrips` carry `SKIP_IF_COMPARING_MSODBCSQL()` for the
    two parameter-side halves. Tracked in AB#47365.
-3. Input `SQL_C_CHAR` parameters remain **UTF-8** pending AB#47565.
+3. Input `SQL_C_CHAR` parameters remain **UTF-8** pending AB#47565,
+   except native JSON (`SQL_SS_JSON`), which uses the connection's client
+   encoding before transmission as UTF-8; see the
+   [JSON driver guide](driver-guide.md#json-feature-negotiation).
    msodbcsql uses the client code page -
    `dwClientCodePage = SystemLocale::Singleton().AnsiCP()`
    (`odbc/sqlcprot.h:2830`), which is `GetACP()` on Windows

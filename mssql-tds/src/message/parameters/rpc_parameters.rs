@@ -130,6 +130,8 @@ pub enum StreamedSqlType {
     /// XML data. Chunks must contain UTF-16LE bytes; the streaming client adds
     /// a BOM when absent and preserves exactly one when present.
     Xml,
+    /// Native JSON data. Chunks contain UTF-8 bytes without a BOM.
+    Json,
     /// CLR user-defined type data. Chunks are the opaque CLR-serialized payload.
     Udt(UdtTypeName),
 }
@@ -146,6 +148,7 @@ impl StreamedSqlType {
             Self::VarcharMax => SqlType::VarcharMax(None),
             Self::VarBinaryMax => SqlType::VarBinaryMax(None),
             Self::Xml => SqlType::Xml(None),
+            Self::Json => SqlType::Json(None),
             Self::Udt(type_name) => SqlType::Udt(type_name.clone(), None),
         }
     }
@@ -1449,6 +1452,7 @@ impl From<&SqlType> for TdsDataType {
 mod tests {
     use std::borrow::Cow;
 
+    use super::PLP_UNKNOWN_LEN;
     use crate::datatypes::sql_string::{EncodingType, SqlString};
     use crate::datatypes::sqltypes::SqlType;
     use crate::error::Error;
@@ -2492,6 +2496,47 @@ mod tests {
         assert_eq!(streamed_header_bytes(&param, false), expected);
     }
 
+    #[test]
+    fn serialize_empty_json_preserves_following_parameter_framing() {
+        let parameters = [
+            RpcParameter::new(
+                None,
+                StatusFlags::NONE,
+                SqlType::Json(Some(String::new().into())),
+            ),
+            RpcParameter::new(None, StatusFlags::NONE, SqlType::Int(Some(42))),
+        ];
+        let mut mock = MockNetworkWriter::new(256);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        for parameter in &parameters {
+            block_on(parameter.serialize(
+                &mut writer,
+                &SqlCollation::default(),
+                true,
+                &GenericEncoder {},
+            ))
+            .unwrap();
+        }
+        let mut expected = vec![0, 0, 0xf4];
+        expected.extend_from_slice(&PLP_UNKNOWN_LEN.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&[0, 0, 0x26, 4, 4, 42, 0, 0, 0]);
+        assert_eq!(payload(&writer), expected);
+    }
+
+    #[test]
+    fn serialize_data_at_exec_json_has_no_collation_or_schema() {
+        let param = RpcParameter::data_at_exec(
+            Some("@p".to_string()),
+            StatusFlags::BY_REF_VALUE,
+            StreamedSqlType::Json,
+        );
+        assert_eq!(
+            streamed_header_bytes(&param, false),
+            vec![2, 0x40, 0, 0x70, 0, 1, 0xf4]
+        );
+    }
+
     /// Every streamed type declares itself in the `sp_executesql` `@params`
     /// string under its own T-SQL name, so the server binds the same type it
     /// sees in TYPE_INFO.
@@ -2502,6 +2547,7 @@ mod tests {
             (StreamedSqlType::VarcharMax, "varchar(max)"),
             (StreamedSqlType::VarBinaryMax, "varbinary(max)"),
             (StreamedSqlType::Xml, "xml"),
+            (StreamedSqlType::Json, "json"),
             (
                 StreamedSqlType::Udt(UdtTypeName::new(
                     None,

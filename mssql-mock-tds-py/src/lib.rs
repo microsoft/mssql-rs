@@ -252,6 +252,16 @@ impl PyMockTdsServer {
         });
     }
 
+    /// Acknowledge RESETCONNECTION requests, enabling pooled-session reuse tests.
+    pub fn set_reset_connection_ack(&self, enabled: bool) {
+        self.runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .set_reset_connection_ack(enabled);
+        });
+    }
+
     /// Return SELECT 1 for this batch, then close its connection.
     pub fn close_connection_after(&self, query: &str) {
         self.runtime.block_on(async {
