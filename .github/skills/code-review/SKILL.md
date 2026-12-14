@@ -324,9 +324,6 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
-- **Redaction needs error provenance, not exception whitelists.** When a bridge carries both
-  callback failures and controlled driver validation, preserve the origin until mapping.
-  Test both origins with identical exception types/messages and inspect the complete chain.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.

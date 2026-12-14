@@ -39,8 +39,6 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      buffer whose serialized length field has wrapped.
    - **Canonical representation:** compare observed options with normalized expectations across
      accepted spellings (including case and separators), not only the spelling used by CI.
-   - **Error origin:** callback failures versus driver validation, including callback exceptions
-     that imitate a driver's exception type and fixed message. Check the full formatted chain.
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path
      used by another request type or another crate (`mssql-tds`, `mssql-odbc`, `mssql-py-core`,
      `mssql-js`, `mssql-rs`, `mssql-sqlcmd`). Harnesses that share a measurement mechanism are

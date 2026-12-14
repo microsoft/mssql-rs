@@ -255,9 +255,7 @@ margin against the login's UTC and monotonic validity; an ineligible cached clie
 is destroyed and replaced through the current call's factory, never refreshed in
 place. Owned credentials close after their task settles. Provider failures chain
 a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
-nested chain or notes. Driver-generated tenant diagnostics and controlled
-`TypeError`/`ValueError` causes for malformed token/expiry metadata remain available;
-matching SDK exception types or messages do not bypass redaction.
+nested chain or notes. Driver-generated tenant diagnostics remain available and
 `CancelledError` is preserved. A fresh token inside the
 margin fails closed; the pool cannot force the SDK to refresh its cache.
 
