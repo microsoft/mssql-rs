@@ -142,6 +142,9 @@ There is no "silently partial" bucket:
   referencing host-specific sub-agents or tools name a fallback, feature-specific crate
   instructions land with (not ahead of) the feature they describe, and every count or measurement
   names its revision.
+- Every rule added to a multi-branch skill or instruction is scoped to its applicable branches in
+  both the body and `Validate` without contradicting sibling branches, and conditional requirements
+  state their trigger rather than using a discretionary label such as `optional`.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.
