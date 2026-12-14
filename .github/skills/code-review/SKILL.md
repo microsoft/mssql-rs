@@ -462,6 +462,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   applies to peer input: an error arm that only answers, or a fallback such as
   `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
   message unless it records it. The message grammar is part of the rules.
+- **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
+  split passes `=` in place of `+=`, and closing only after complete frames hides
+  clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
+  one-byte-per-read tests span consecutive frames.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
