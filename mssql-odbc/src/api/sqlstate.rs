@@ -57,6 +57,7 @@ pub(crate) const SQLSTATE_HY010: [u8; 5] = *b"HY010";
 pub(crate) const SQLSTATE_HY011: [u8; 5] = *b"HY011";
 pub(crate) const SQLSTATE_HY016: [u8; 5] = *b"HY016";
 pub(crate) const SQLSTATE_HY017: [u8; 5] = *b"HY017";
+pub(crate) const SQLSTATE_HY019: [u8; 5] = *b"HY019";
 pub(crate) const SQLSTATE_HY020: [u8; 5] = *b"HY020";
 pub(crate) const SQLSTATE_HY021: [u8; 5] = *b"HY021";
 pub(crate) const SQLSTATE_HY024: [u8; 5] = *b"HY024";
@@ -290,6 +291,12 @@ diag_msgs! {
     // two in one `SQL_NEED_DATA` window has no representation on the wire
     // (msodbcsql `sqlccmd.cpp` -> IDS_HY_020).
     ERR_ATTEMPT_TO_CONCATENATE_NULL = (SQLSTATE_HY020, "Attempt to concatenate a null value");
+    // A fixed-length target takes one `SQLPutData` (msodbcsql `ValidatePutDataLength`,
+    // `sqlccmd.cpp:11220-11231`).
+    ERR_NON_CHARACTER_DATA_IN_PIECES = (
+        SQLSTATE_HY019,
+        "Non-character and non-binary data sent in pieces"
+    );
     WARN_FRACTIONAL_TRUNCATION = (SQLSTATE_01S07, "Fractional truncation");
     /// Inbound truncation of a bound parameter. Distinct from
     /// [`WARN_STRING_TRUNCATION`], which is the benign `01004` the fetch

@@ -391,8 +391,12 @@ unsafe fn sql_put_data_operation(
                 );
             }
             if dae.progress.put_data_called {
-                drop(state);
-                return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_FUNCTION_SEQUENCE);
+                // msodbcsql reports HY019 and keeps the sequence, so the final
+                // SQLParamData sends the first contribution (`sqlccmd.cpp:4731-4738`,
+                // `:11220-11225`). It then corrupts the request; this driver
+                // keeps the collected value intact (parity registry entry 54).
+                post_diag(&mut state, ERR_NON_CHARACTER_DATA_IN_PIECES);
+                return SQL_ERROR;
             }
             // SAFETY: the SQLPutData vector contract supplies a readable struct and array.
             let header =
@@ -1046,6 +1050,53 @@ mod tests {
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, expected_diag.state);
             assert!(state.dae.is_none());
+        }
+    }
+
+    /// A second contribution to a vector is HY019, as in msodbcsql
+    /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`); the sequence stays open with
+    /// the first contribution collected.
+    #[test]
+    fn a_second_vector_put_is_hy019_and_keeps_the_first() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        for c_type in [SQL_C_SS_VECTOR, SQL_C_BINARY] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(c_type, SQL_SS_VECTOR);
+            param.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
+            let length = crate::conversion::vector::buffer_size(3) as SqlLen;
+            let mut first = [1.0f32, 2.0, 3.0];
+            let mut second = [7.0f32, 8.0, 9.0];
+            let put = |elements: &mut [f32; 3]| {
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 3,
+                    base_type: 0,
+                    data: elements.as_mut_ptr(),
+                };
+                unsafe { sql_put_data(h.stmt, (&raw mut header).cast(), length) }
+            };
+            assert_eq!(put(&mut first), SQL_SUCCESS);
+            assert_eq!(put(&mut second), SQL_ERROR, "C type {c_type}");
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(
+                state.diag_records[0].sql_state,
+                ERR_NON_CHARACTER_DATA_IN_PIECES.state
+            );
+            let dae = state.dae.as_ref().expect("the sequence stays open");
+            let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
+                &dae.current_param().unwrap().binding,
+                &dae.progress.buffer,
+                false,
+            )
+            .unwrap();
+            let mssql_tds::datatypes::sqltypes::SqlType::Vector(Some(value), ..) = value else {
+                panic!("expected native vector");
+            };
+            assert_eq!(value.as_f32(), Some(&[1.0, 2.0, 3.0][..]));
         }
     }
 

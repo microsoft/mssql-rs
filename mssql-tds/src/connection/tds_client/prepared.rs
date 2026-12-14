@@ -24,16 +24,10 @@ impl TdsClient {
     }
 
     /// The recovery condition of the pre-send connection check
-    /// (`check_connection`): session recovery negotiated, a retry allowed, and
-    /// the connection dead by verdict or by its non-blocking poll.
+    /// (`check_connection`): recovery allowed, and the connection dead by
+    /// verdict or by its non-blocking poll.
     fn recovers_before_send(&self) -> bool {
-        let connect_retry_count = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .map_or(0, |context| context.connect_retry_count);
-        self.recovery_context.session_recovery_negotiated
-            && connect_retry_count > 0
+        self.recovery_allowed()
             && (self.transport.connection_known_dead() || self.transport.is_connection_dead())
     }
 

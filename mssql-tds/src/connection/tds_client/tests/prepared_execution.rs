@@ -126,6 +126,29 @@ fn reuses_prepared_does_not_poll_a_busy_connection() {
     client.execution_context.set_has_open_batch(true);
     assert!(!client.reuses_prepared(&statement));
 }
+
+#[tokio::test]
+async fn reuses_prepared_does_not_poll_during_a_streamed_write() {
+    let (mut client, _sent) = create_capturing_client(Vec::new());
+    let live = client.issue_statement_id();
+    client.prepared_handles.insert(live, 5);
+    let reused = PreparedStatement::materialized_for_test("SELECT @p", live);
+    assert!(client.reuses_prepared(&reused));
+    let mut streaming = PreparedStatement::new("INSERT INTO t(v) VALUES (@v)");
+    let mut orphaned = None;
+    let status = client
+        .begin_execute_prepared(
+            &mut streaming,
+            vec![streamed_varbinary("@v")],
+            &mut orphaned,
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+    assert!(!client.reuses_prepared(&reused));
+}
+
 #[tokio::test]
 async fn unprepare_releases_live_handle() {
     // A handle the client still holds is released via sp_unprepare. Asserting

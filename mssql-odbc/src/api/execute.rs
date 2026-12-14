@@ -1810,6 +1810,7 @@ mod tests {
             );
         }
     }
+
     /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
     /// `DecimalDigits` changes; this driver re-prepares, as for every other
     /// type (parity registry entry 53).
@@ -3961,6 +3962,7 @@ mod tests {
             }
         }
     }
+
     /// Stages four good rows, then invalidates some the way an application can
     /// between validation and execution - the only way a row still fails once
     /// the batch is under way.

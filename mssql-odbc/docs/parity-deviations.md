@@ -1833,3 +1833,25 @@ msodbcsql build is measured.
     (`mssql-tds/src/connection/tds_client/tests/prepared_execution.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+
+54. **A second `SQLPutData` for a data-at-execution vector is refused with
+    `HY019` and the first contribution is sent intact.** Both drivers refuse
+    the second contribution with `HY019` ("Non-character and non-binary data
+    sent in pieces"; `ValidatePutDataLength`, `odbc/sqlccmd.cpp:11220-11225`,
+    suppressed only for the first call at `:4731-4738`) and keep the
+    data-at-execution sequence open, so the final `SQLParamData` succeeds.
+    msodbcsql then sends a request the server cannot parse: the statement
+    has no result (`24000` on `SQLFetch`), and the next request on the
+    connection fails with `42000` (4009, "The incoming tabular data stream
+    (TDS) protocol stream is incorrect"). This driver keeps the first
+    contribution, so `SELECT ?` returns it and the connection stays usable.
+
+    **Evidence level: measured.** Same environment as entry 48,
+    `SQLExecDirect("SELECT ?")` with a `SQL_DATA_AT_EXEC` vector bound as
+    `SQL_C_SS_VECTOR` and as `SQL_C_BINARY`, two `SQLPutData` calls, the
+    final `SQLParamData`, `SQLFetch`, and then `SELECT 42` on the same
+    connection, each on a fresh connection. Pinned by
+    `a_second_vector_put_is_hy019_and_keeps_the_first`
+    (`mssql-odbc/src/api/put_data.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.

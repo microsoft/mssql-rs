@@ -2804,14 +2804,15 @@ pub(crate) unsafe fn tvp_row_count(
 /// server-side base type, so the element width is
 /// [`SQL_SS_VECTOR_ELEMENT_SIZE`] and not the base type's own width.
 /// `DecimalDigits` carries the base type (`0` = float32, `1` = float16),
-/// mirroring `SQL_SS_VECTOR`'s scale descriptor field.
+/// mirroring `SQL_SS_VECTOR`'s scale descriptor field. A partial element
+/// rounds down, as msodbcsql's integer division does for output and
+/// data-at-execution parameters (`sqlccmd.cpp:7685`, `:7707-7708`).
 fn vector_metadata(
     column_size: usize,
     base_type: SqlSmallInt,
 ) -> Result<(u16, VectorBaseType), ParamBuildError> {
     let payload_size = column_size
         .checked_sub(std::mem::size_of::<SqlSsVectorLayout>())
-        .filter(|size| size % SQL_SS_VECTOR_ELEMENT_SIZE == 0)
         .ok_or(ParamBuildError::Vector(
             crate::conversion::vector::VectorError::BufferSize,
         ))?;
@@ -8233,15 +8234,21 @@ mod tests {
             vector_metadata(header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE, 1).unwrap(),
             (3, VectorBaseType::Float16)
         );
-        // Too small for the header, and a payload that is not a whole number of
-        // elements, are both rejected.
+        // Too small for the header is rejected; a partial element rounds down,
+        // so 3 payload bytes are no element at all.
         assert_eq!(
             vector_metadata(1, 0).unwrap_err(),
             ParamBuildError::Vector(crate::conversion::vector::VectorError::BufferSize)
         );
+        for extra in 1..SQL_SS_VECTOR_ELEMENT_SIZE {
+            assert_eq!(
+                vector_metadata(header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE + extra, 0).unwrap(),
+                (3, VectorBaseType::Float32)
+            );
+        }
         assert_eq!(
             vector_metadata(header + 3, 0).unwrap_err(),
-            ParamBuildError::Vector(crate::conversion::vector::VectorError::BufferSize)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension)
         );
         assert_eq!(
             vector_metadata(header, 2).unwrap_err(),
