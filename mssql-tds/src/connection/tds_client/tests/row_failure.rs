@@ -1534,6 +1534,55 @@ async fn sync_rpc_tail_closes_a_prepared_batch_parameter_set_like_async() {
     assert!(results.complete);
 }
 
+/// A client whose row set ended on DONEINPROC MORE, with a buffered RPC tail
+/// (RETURNSTATUS and a final DONEPROC) that the sync path could read whole.
+async fn client_before_buffered_rpc_tail() -> TdsClient {
+    let mut payload = vec![0xff, TokenType::ReturnStatus as u8];
+    payload.extend_from_slice(&0_i32.to_le_bytes());
+    payload.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.current_result_set_has_been_read_till_end = true;
+    client.current_result_ended_with_done_in_proc = true;
+    client
+}
+
+/// A token parked by an earlier look-ahead precedes the buffered bytes, so the
+/// tail behind it must not be settled first.
+#[tokio::test]
+async fn sync_rpc_tail_leaves_a_parked_token_to_async() {
+    let mut client = client_before_buffered_rpc_tail().await;
+    client.parked_token = Some(Box::new(Tokens::DoneInProc(DoneToken {
+        status: DoneStatus::MORE,
+        cur_cmd: CurrentCommand::Select,
+        row_count: 0,
+    })));
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert!(client.parked_token.is_some());
+    assert!(!client.complete_current_result().await.unwrap());
+    assert!(client.has_open_batch());
+    assert_eq!(client.get_return_status(), None);
+}
+
+/// A cancelled request must take the ATTENTION settlement path, even when its
+/// tail is already buffered.
+#[tokio::test]
+async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
+    let mut client = client_before_buffered_rpc_tail().await;
+    let cancellation = CancelHandle::new();
+    client.cancel_handle = Some(cancellation.child_handle());
+    cancellation.cancel();
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert_eq!(client.get_return_status(), None);
+    assert!(client.has_open_batch());
+}
 
 #[tokio::test]
 async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
