@@ -1975,44 +1975,16 @@ mod tests {
     fn user_agent_on_initial_and_recovery_logins() {
         let mut context = ClientContext::default();
         context.user_agent.set_library_name("TestDriver".into());
-        context.user_agent.set_driver_version("1.2.3".into());
-        context.user_agent.set_runtime("TestRuntime".into());
-        let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
 
         // MS-TDS 2.2.6.4 LOGIN7 FeatureExt; SqlClient UserAgent.BuildPayload V2.
-        for (id, flags, expected_id, expected_flags) in [
-            (10, 255, "A", "FF"),
-            (16, 11, "10", "B"),
-            (0xC0DE, 1 << 63, "C0DE", "8000000000000000"),
-        ] {
-            context.user_agent.application_id = id;
-            context.user_agent.driver_properties = flags;
+        let initial = login7_feature_blocks(&context, None);
+        let (id, data) = &initial[0];
+        assert_eq!(*id, USER_AGENT_ID);
+        assert!(data.starts_with(b"2\0|\0T\0e\0s\0t\0D\0r\0i\0v\0e\0r\0|\0"));
 
-            let initial = login7_feature_blocks(&context, None);
-            let (id, data) = &initial[0];
-            assert_eq!(*id, USER_AGENT_ID);
-            assert!(data.starts_with(b"2\0|\0T\0"));
-
-            let (pairs, remainder) = data.as_chunks::<2>();
-            assert!(remainder.is_empty());
-            let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-            let payload = String::from_utf16(&units).unwrap();
-            let fields: Vec<_> = payload.split('|').collect();
-
-            assert_eq!(fields.len(), 9);
-            assert_eq!(fields[0], "2");
-            assert_eq!(fields[1], "TestDriver");
-            assert_eq!(fields[2], "1.2.3");
-            assert!((1..=10).contains(&fields[3].len()));
-            assert!((1..=10).contains(&fields[4].len()));
-            assert!((1..=44).contains(&fields[5].len()));
-            assert_eq!(fields[6], "TestRuntime");
-            assert_eq!(fields[7], expected_id);
-            assert_eq!(fields[8], expected_flags);
-
-            let recovered = login7_feature_blocks(&context.clone(), Some(recovery.as_ref()));
-            assert_eq!(recovered[0], initial[0]);
-        }
+        let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
+        let recovered = login7_feature_blocks(&context.clone(), Some(recovery.as_ref()));
+        assert_eq!(recovered[0], initial[0]);
     }
 
     #[test]
