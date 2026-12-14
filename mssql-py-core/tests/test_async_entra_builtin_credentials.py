@@ -1559,8 +1559,9 @@ def test_invalid_token_preserves_controlled_validation_cause(
 
 
 @pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("cleanup_failure", ["close", "scheduling"])
 def test_driver_validation_cause_survives_credential_close_failure(
-    context, server, builtin_sdk, disabled
+    context, server, builtin_sdk, monkeypatch, disabled, cleanup_failure
 ):
     async def run():
         async def token(instance):
@@ -1568,6 +1569,18 @@ def test_driver_validation_cause_survives_credential_close_failure(
 
         async def close(instance):
             raise RuntimeError("private-sdk-close-diagnostic")
+
+        rejected_close = []
+        if cleanup_failure == "scheduling":
+            schedule = asyncio.ensure_future
+
+            def reject_close(awaitable, **kwargs):
+                if getattr(getattr(awaitable, "cr_code", None), "co_name", "") == "close":
+                    rejected_close.append(True)
+                    raise RuntimeError("private-scheduler-diagnostic")
+                return schedule(awaitable, **kwargs)
+
+            monkeypatch.setattr(asyncio, "ensure_future", reject_close)
 
         builtin_sdk.get_hook = token
         builtin_sdk.close_hook = close
@@ -1578,9 +1591,13 @@ def test_driver_validation_cause_survives_credential_close_failure(
                 await pooled_connect(context, active)
         assert isinstance(caught.value.__cause__, TypeError)
         assert str(caught.value.__cause__) == "Async token provider must return integer expires_on"
-        assert "private-sdk-" not in "".join(traceback.format_exception(caught.value))
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "private-sdk-close-diagnostic" not in rendered
+        assert "private-scheduler-diagnostic" not in rendered
         assert server.get_last_access_token() is None
-        assert builtin_sdk.instances[0].close_finished
+        assert rejected_close == ([True] if cleanup_failure == "scheduling" else [])
+        if cleanup_failure == "close":
+            assert builtin_sdk.instances[0].close_finished
 
     asyncio.run(run())
 
