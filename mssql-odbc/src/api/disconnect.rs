@@ -171,6 +171,7 @@ pub(super) fn clear_session(dbc: &DbcHandle, state: &mut DbcState) {
     state.last_collation_code_page = None;
     state.last_char_set = None;
     state.server_version = None;
+    state.case_sensitive_collation_seen = false;
     state.connection_state = ConnectionState::Disconnected;
 }
 
