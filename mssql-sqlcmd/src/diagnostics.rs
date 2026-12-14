@@ -19970,6 +19970,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// A `DIR` collection named with a trailing separator
+    /// (`KRB5CCNAME=DIR:/home/alice/cache/`) is quoted by MIT krb5 with its
+    /// primary file right after it: the report labels the directory there
+    /// too, in text and JSON alike, and keeps the file's name.
+    #[test]
+    fn a_directory_named_with_a_trailing_separator_is_labelled_in_the_librarys_words() {
+        fn dir_cache(_: Option<String>) -> kerberos::Credentials {
+            let mut credentials = kerberos::Credentials::new(
+                kerberos::Store::Cache {
+                    kind: Some("DIR".to_string()),
+                    path: Some("/home/alice/cache/".to_string()),
+                    named: true,
+                },
+                kerberos::State::Unreadable,
+            );
+            credentials.failure = Some(kerberos::Failure::Krb5 {
+                code: -1_765_328_185,
+                message: Some("/home/alice/cache/primary contains invalid filename".to_string()),
+            });
+            credentials
+        }
+        let report = integrated_login_with_cache(
+            &[(cs::SPN, "MSSQLSvc/db01.contoso.com:1433")],
+            Ended::Failed(server_error(18456, "Login failed for user ''.")),
+            Some(cache_lookup(dir_cache)),
+        );
+        let json = report::json(&report).unwrap();
+        let text = report::text(&report);
+        assert!(json.contains("\"kerberosCache\": \"path-1\""), "{json}");
+        for shown in [&json, &text] {
+            assert!(!shown.contains("alice"), "{shown}");
+            assert!(
+                shown.contains("path-1/primary contains invalid filename"),
+                "{shown}"
+            );
+        }
+    }
+
     /// sqlcmd's own driver runs in this process and uses the same
     /// credentials: when the server answered none of its login and the
     /// evidence login failed at its own, without a code that explains it, a

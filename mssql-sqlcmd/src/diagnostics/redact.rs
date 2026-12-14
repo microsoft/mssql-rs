@@ -198,7 +198,12 @@ fn fold(value: &str) -> String {
 
 /// The length in bytes of the start of `text` that is `value`,
 /// case-insensitively, when a word boundary follows it. It is measured in
-/// `text`, as a case form of `value` may differ from it in length.
+/// `text`, as a case form of `value` may differ from it in length. A value
+/// ending with a path separator, as a directory given with one does
+/// (`DIR:/home/alice/cache/`), is matched before a name in it too, as the
+/// Kerberos library quotes a file there (`/home/alice/cache/primary`): the
+/// length is then the directory's alone, so that its label is followed by
+/// the separator and the name.
 fn word_at_start(text: &str, value: &str) -> Option<usize> {
     let target: Vec<char> = value.chars().flat_map(folded).collect();
     if target.is_empty() {
@@ -214,11 +219,11 @@ fn word_at_start(text: &str, value: &str) -> Option<usize> {
         }
         if matched == target.len() {
             let end = at + c.len_utf8();
-            return text[end..]
-                .chars()
-                .next()
-                .is_none_or(|n| !is_word(n))
-                .then_some(end);
+            if text[end..].chars().next().is_none_or(|n| !is_word(n)) {
+                return Some(end);
+            }
+            let directory = text[..end].trim_end_matches(std::path::is_separator);
+            return (directory.len() < end && !directory.is_empty()).then_some(directory.len());
         }
     }
     None
@@ -371,6 +376,36 @@ mod tests {
         assert_eq!(
             r.text("Credentials cache permissions incorrect (filename: /---)"),
             "Credentials cache permissions incorrect (filename: path-1)"
+        );
+    }
+
+    /// A directory given with a trailing separator (`DIR:/home/alice/cache/`)
+    /// is quoted with a file name right after it, as MIT krb5 quotes a
+    /// collection's primary file: the directory gets its label, and the
+    /// separator and the name follow it. The directory's name alone, without
+    /// its separator, is a word of the message's own and stays.
+    #[test]
+    fn a_directory_with_a_trailing_separator_is_matched_before_a_file_in_it() {
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "/home/alice/cache/"), "path-1");
+        assert_eq!(
+            r.text("/home/alice/cache/primary contains invalid filename"),
+            "path-1/primary contains invalid filename"
+        );
+        assert_eq!(
+            r.text("Credential cache directory /home/alice/cache/ does not exist"),
+            "Credential cache directory path-1 does not exist"
+        );
+        assert_eq!(
+            r.text("/home/alice/cachet/primary"),
+            "/home/alice/cachet/primary"
+        );
+
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "cache/"), "path-1");
+        assert_eq!(
+            r.text("No credentials cache found (filename: cache/primary)"),
+            "No credentials cache found (filename: path-1/primary)"
         );
     }
 

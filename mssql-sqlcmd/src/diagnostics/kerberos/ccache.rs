@@ -67,10 +67,14 @@ fn split_name(name: &str) -> (String, &str) {
 }
 
 /// The file a `FILE` or `DIR` cache's residual names, absolute or relative
-/// to the working directory. A `DIR` cache's own residual is its subsidiary
-/// file after a `:`.
+/// to the working directory, as MIT krb5 resolves it: a `FILE` cache's
+/// residual is its file as it is, even one starting with `:`; a `DIR`
+/// cache's is its subsidiary file after a `:`, else its directory.
 fn cache_path(kind: &str, residual: &str) -> Option<String> {
-    let path = residual.strip_prefix(':').unwrap_or(residual);
+    let path = match kind {
+        "DIR" => residual.strip_prefix(':').unwrap_or(residual),
+        _ => residual,
+    };
     (matches!(kind, "FILE" | "DIR") && !path.is_empty()).then(|| path.to_string())
 }
 
@@ -788,6 +792,10 @@ mod tests {
         );
         assert_eq!(cache_path("DIR", "krb5cc").as_deref(), Some("krb5cc"));
         assert_eq!(cache_path("FILE", ""), None);
+        // Only a DIR cache's residual marks a subsidiary file with a `:`:
+        // `FILE::cache` is the file `:cache`.
+        assert_eq!(split_name("FILE::cache"), ("FILE".to_string(), ":cache"));
+        assert_eq!(cache_path("FILE", ":cache").as_deref(), Some(":cache"));
     }
 
     /// A version 4 `FILE` cache, as MIT krb5 writes it, of `principal`, its
@@ -929,6 +937,29 @@ mod tests {
             credentials.tgt.and_then(|t| t.ends),
             None,
             "{credentials:#?}"
+        );
+    }
+
+    /// A `FILE` cache named with a leading `:` is that file, as MIT krb5
+    /// names it back: the report shows, and labels in the library's words,
+    /// the file the login read. One that is not there is no cache. Where the
+    /// library is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_cache_keeps_a_leading_colon() {
+        let file = format!(":sqlcmd-diagnose-ccache-colon-{}", std::process::id());
+        let name = std::ffi::CString::new(format!("FILE:{file}")).unwrap();
+        let Some(credentials) = mit::read_named(None, &name) else {
+            return;
+        };
+        assert_eq!(credentials.state, State::NoCache, "{credentials:#?}");
+        assert_eq!(
+            credentials.store,
+            Store::Cache {
+                kind: Some("FILE".to_string()),
+                path: Some(file),
+                named: false,
+            }
         );
     }
 
