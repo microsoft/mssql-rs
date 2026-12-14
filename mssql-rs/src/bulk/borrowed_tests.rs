@@ -94,10 +94,16 @@ pub(crate) fn plp(mut bytes: &[u8], bounded: bool) -> (bool, Vec<u8>) {
 #[tokio::test]
 async fn token_borrowed_max_matches_ready_null_empty_and_unicode() {
     let large = format!("{}\u{1f600}\u{65e5}", "a".repeat(70_000));
+    let below = "a".repeat(64 * 1024 - 1);
+    let at = "a".repeat(64 * 1024);
+    let above = "a".repeat(64 * 1024 + 1);
     for value in [
         None,
         Some(""),
         Some("a\u{e9}\u{1f600}"),
+        Some(below.as_str()),
+        Some(at.as_str()),
+        Some(above.as_str()),
         Some(large.as_str()),
         Some("\u{feff}<x/>"),
     ] {
@@ -133,7 +139,12 @@ async fn token_borrowed_max_matches_ready_null_empty_and_unicode() {
                 actual.payload.get(..actual.metadata_len),
                 expected.payload.get(..expected.metadata_len)
             );
-            assert_eq!(plp(cell(&actual), true), plp(cell(&expected), false));
+            let streams =
+                kind == SqlDbType::VarBinary || value.is_some_and(|text| text.len() > 64 * 1024);
+            assert_eq!(plp(cell(&actual), streams), plp(cell(&expected), false));
+            if !streams {
+                assert_eq!(actual.payload, expected.payload);
+            }
             assert_eq!(actual.conversion_loss, expected.conversion_loss);
         }
     }
@@ -141,9 +152,10 @@ async fn token_borrowed_max_matches_ready_null_empty_and_unicode() {
 
 #[test]
 fn eligibility_requires_logical_type_wire_type_plp_and_no_encryption() {
-    let text = BorrowedCell::Text("x");
+    let large = "x".repeat(64 * 1024 + 1);
+    let text = BorrowedCell::Text(&large);
     let binary = BorrowedCell::Binary(b"x");
-    let xml = BorrowedCell::Xml("<x/>");
+    let xml = BorrowedCell::Xml(&large);
     for kind in [
         SqlDbType::Json,
         SqlDbType::Xml,
@@ -171,6 +183,27 @@ fn eligibility_requires_logical_type_wire_type_plp_and_no_encryption() {
         metadata.length_type = TypeLength::Plp;
         metadata.tds_type = 0x26;
         assert!(!cell.eligible(&metadata));
+    }
+}
+
+#[test]
+fn materialized_text_streams_only_above_one_input_buffer() {
+    for (text, streams) in [
+        (String::new(), false),
+        ("x".to_string(), false),
+        ("a".repeat(64 * 1024 - 1), false),
+        ("a".repeat(64 * 1024), false),
+        ("a".repeat(64 * 1024 + 1), true),
+        ("\u{1f600}".repeat(16 * 1024), false),
+        (format!("{}x", "\u{1f600}".repeat(16 * 1024)), true),
+    ] {
+        for kind in [SqlDbType::VarChar, SqlDbType::NVarChar] {
+            assert_eq!(BorrowedCell::Text(&text).eligible(&column(kind)), streams);
+        }
+        assert_eq!(
+            BorrowedCell::Xml(&text).eligible(&column(SqlDbType::Xml)),
+            streams
+        );
     }
 }
 
