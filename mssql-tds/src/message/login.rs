@@ -1972,6 +1972,29 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_v2_on_initial_and_recovery_logins() {
+        let context = ClientContext {
+            user_agent_application_id: 0xC0DE,
+            user_agent_driver_properties: 1 << 63,
+            ..ClientContext::default()
+        };
+        let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
+        let suffix: Vec<_> = "|C0DE|8000000000000000"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        // MS-TDS 2.2.6.4 LOGIN7 FeatureExt; SqlClient UserAgent.BuildPayload V2.
+        for recovery_data in [None, Some(recovery.as_ref())] {
+            let blocks = login7_feature_blocks(&context.clone(), recovery_data);
+            let (id, data) = &blocks[0];
+            assert_eq!(*id, USER_AGENT_ID);
+            assert!(data.starts_with(b"2\0|\0M\0S\0-\0T\0D\0S\0|\0"));
+            assert!(data.ends_with(&suffix));
+        }
+    }
+
+    #[test]
     fn json_login7_request_is_version_one_on_initial_and_recovery_logins() {
         let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
         for recovery_data in [None, Some(recovery.as_ref())] {
@@ -2394,9 +2417,15 @@ mod tests {
             "not allowed before a login acknowledges"
         );
 
-        login_with_feature_ext_ack(host, vec![(FeatureExtension::SqlDnsCaching, vec![0x01])])
-            .await
-            .unwrap();
+        login_with_feature_ext_ack(
+            host,
+            vec![
+                (FeatureExtension::UserAgent, vec![]),
+                (FeatureExtension::SqlDnsCaching, vec![0x01]),
+            ],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             cached(host).await,
             Some(login_resolution(host)),

@@ -11,7 +11,7 @@ use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
 use crate::message::login::{Feature, FeatureExtension};
 
 const UNKNOWN_VAL: &str = "Unknown";
-const FORMAT_VERSION: &str = "1";
+const FORMAT_VERSION: &str = "2";
 const DEFAULT_DRIVER_NAME: &str = "MS-TDS";
 
 // Field length limits following MS driver standards
@@ -153,22 +153,21 @@ impl UserAgentFeature {
             }
         };
 
-        // Format is strictly: {Format Version}|{Driver Name}|{Driver Version}|{Architecture}|{OS Type}|{OS Details}|{Runtime Identifier}
+        // SqlClient UserAgent.BuildPayload: V2 always includes both unpadded hex fields.
+        // With eight separators and the field limits above, the payload is at most 173 ASCII characters.
         let payload = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{:X}|{:X}",
             FORMAT_VERSION,
             driver_name,
             driver_version,
             env_info.architecture,
             env_info.os_type,
             env_info.os_details,
-            runtime_details
+            runtime_details,
+            context.user_agent_application_id,
+            context.user_agent_driver_properties
         );
 
-        // We mathematically guarantee the maximum length of this assembled string is
-        // 2 (format version) + 12 + 24 + 10 + 10 + 44 + 44 + 6 (delimiters) = 152 chars.
-        // Because 152 <= 255 (the SQL Server limit) and `sanitize_field` strips out all '|'
-        // from the inputs, we are guaranteed to never truncate delimiters or exceed limits.
         UserAgentFeature { payload }
     }
 }
@@ -314,19 +313,36 @@ mod tests {
         let feature = UserAgentFeature::new(&context);
 
         let parts: Vec<&str> = feature.payload.split('|').collect();
-        assert_eq!(
-            parts.len(),
-            7,
-            "User payload must contain exactly 7 pipe-delimited fields"
-        );
-
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts[0], "2");
+        assert_eq!(&parts[7..], ["0", "0"]);
         assert_eq!(parts[1], "MS-TDS");
 
         // Assert that at least some known environment values appeared.
         assert!(!parts[3].is_empty()); // Arch
         assert!(!parts[4].is_empty()); // OS Type
         assert!(!parts[6].is_empty()); // Runtime
+    }
+
+    #[test]
+    fn user_agent_v2_preserves_full_width_and_independent_fields() {
+        let mut context = ClientContext::default();
+        context.user_agent.set_runtime("|R".repeat(50));
+
+        for (id, flags, expected) in [
+            (10, 0, "A|0"),
+            (0, 15, "0|F"),
+            (u16::MAX, u64::MAX, "FFFF|FFFFFFFFFFFFFFFF"),
+            (0, 0, "0|0"),
+        ] {
+            context.user_agent_application_id = id;
+            context.user_agent_driver_properties = flags;
+            let feature = UserAgentFeature::new(&context);
+            let parts: Vec<_> = feature.payload.split('|').collect();
+            assert_eq!(parts.len(), 9);
+            assert_eq!(parts[6], "R".repeat(44));
+            assert_eq!(parts[7..].join("|"), expected);
+        }
     }
 
     #[test]

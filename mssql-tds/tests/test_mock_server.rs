@@ -1106,6 +1106,20 @@ mod mock_server_tests {
 
     #[tokio::test]
     async fn test_user_agent_interception() -> Result<(), Box<dyn std::error::Error>> {
+        check_user_agent(ClientContext::default(), "MS-TDS", ["0", "0"]).await?;
+
+        let mut context = ClientContext::default();
+        context.user_agent.set_library_name("TestDriver".into());
+        context.user_agent_application_id = 0xBEEF;
+        context.user_agent_driver_properties = 0x1234_5678_ABCD;
+        check_user_agent(context, "TestDriver", ["BEEF", "12345678ABCD"]).await
+    }
+
+    async fn check_user_agent(
+        mut context: ClientContext,
+        driver: &str,
+        metadata: [&str; 2],
+    ) -> Result<(), Box<dyn std::error::Error>> {
         init_tracing();
 
         let server_addr = "127.0.0.1:0";
@@ -1120,7 +1134,6 @@ mod mock_server_tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         let datasource = format!("tcp:{},{}", bound_addr.ip(), bound_addr.port());
-        let mut context = ClientContext::default();
         context.user_name = "sa".to_string();
         context.password = generate_test_password();
         context.database = "master".to_string();
@@ -1146,13 +1159,12 @@ mod mock_server_tests {
             .next()
             .expect("Should have at least one connection");
 
-        let returned_agent = conn_info.received_user_agent().unwrap_or_default();
-        println!("Intercepted User Agent: {}", returned_agent);
-        assert!(
-            returned_agent.contains("MS-TDS"),
-            "Expected formatted MS-TDS, got {}",
-            returned_agent
-        );
+        let agent = conn_info.received_user_agent().expect("LOGIN7 USERAGENT");
+        let fields: Vec<_> = agent.split('|').collect();
+        assert_eq!(fields.len(), 9);
+        assert_eq!(&fields[..2], ["2", driver]);
+        assert_eq!(&fields[7..], metadata);
+        drop(store);
 
         // Cleanup
         let _ = shutdown_tx.send(());
