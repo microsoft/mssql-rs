@@ -1129,4 +1129,108 @@ mod tests {
         let mut stream = handshake_stream_after(&EMPTY_HANDSHAKE_PACKET).await;
         assert_eq!(stream.read(&mut [0; 32]).await.unwrap(), 0);
     }
+
+    /// Stream yielding one byte per `poll_read`, optionally returning `Pending` (after waking)
+    /// before each byte to exercise multi-chunk resumption across `Pending` boundaries too.
+    struct OneBytePerRead {
+        bytes: std::collections::VecDeque<u8>,
+        pending_before_byte: bool,
+        yield_pending: bool,
+    }
+
+    impl OneBytePerRead {
+        fn ready(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes: bytes.into(),
+                pending_before_byte: false,
+                yield_pending: false,
+            }
+        }
+
+        fn with_pending(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes: bytes.into(),
+                pending_before_byte: true,
+                yield_pending: true,
+            }
+        }
+    }
+
+    impl AsyncRead for OneBytePerRead {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.pending_before_byte && self.yield_pending {
+                self.yield_pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yield_pending = self.pending_before_byte;
+            if let Some(byte) = self.bytes.pop_front() {
+                buf.put_slice(&[byte]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for OneBytePerRead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(b.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for OneBytePerRead {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+    }
+
+    /// MS-TDS 2.2.3.1: headers and payloads arriving one byte per read across consecutive packets
+    /// (including a header-only Length == 8 packet) must accumulate offsets, reset between packets,
+    /// and not return `Pending` while the inner stream is ready.
+    #[tokio::test]
+    async fn handshake_read_reassembles_a_header_from_one_byte_reads() {
+        let second_packet: [u8; 12] = [
+            0x12, 0x01, 0x00, 0x0C, 0x00, 0x00, 0x02, 0x00, 0x14, 0x03, 0x03, 0x01,
+        ];
+        let wire = [
+            &HANDSHAKE_PACKET[..],
+            &EMPTY_HANDSHAKE_PACKET[..],
+            &second_packet[..],
+        ]
+        .concat();
+        let expected = [0x16, 0x03, 0x03, 0x14, 0x03, 0x03, 0x01];
+
+        for (label, inner) in [
+            ("ready", OneBytePerRead::ready(wire.clone())),
+            ("pending", OneBytePerRead::with_pending(wire)),
+        ] {
+            let mut stream = TlsOverTdsStream::new(inner);
+            stream.tls_handshake_starting();
+
+            let mut tls_bytes = Vec::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_to_end(&mut tls_bytes),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: 1-byte handshake read stalled"))
+            .unwrap();
+
+            assert_eq!(tls_bytes, expected, "{label} 1-byte stream");
+        }
+    }
 }

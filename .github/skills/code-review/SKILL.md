@@ -196,13 +196,19 @@ Check these in addition to the general areas above.
   MIT license header.
 - **Protocol layering**: changes respect Transport → IO → Token stream → Message →
   Client API. Flag a layer reaching past its neighbor.
-- **Framed-stream EOF boundaries**: a framed reader (`AsyncRead` or packet reader)
-  must return clean EOF (`Ok(0)`) only at a frame boundary — when zero header and
-  zero payload bytes are pending — and `UnexpectedEof` whenever an underlying 0-byte
-  read arrives mid-header or mid-payload (while still returning `Ok(0)` for a
-  zero-capacity caller buffer). Ask which state fields hold in-flight frame progress
-  and verify tests cover peer close mid-header, mid-payload (including `read_to_end`),
-  after a header-only frame, and cleanly at a frame boundary.
+- **Framed-stream reassembly & EOF boundaries**: a framed reader (`AsyncRead` or
+  packet reader) must accumulate header and payload offsets across partial reads,
+  reset per-frame counters between consecutive frames, keep polling while the inner
+  stream is ready (never returning `Pending` without a registered waker), return
+  clean EOF (`Ok(0)`) only at a frame boundary — when zero header and zero payload
+  bytes are pending — or for a zero-capacity caller buffer, and return
+  `UnexpectedEof` on an underlying 0-byte read mid-header or mid-payload. Ask which
+  state fields hold in-flight frame progress, where they are accumulated and reset,
+  and whether a 2-chunk split test actually distinguishes `+=` from `=`; require
+  3+ / 1-byte-per-read tests (ready and `Pending`-interleaved) across consecutive
+  frames (including header-only frames) plus peer close mid-header, mid-payload
+  (including `read_to_end`), after a header-only frame, and cleanly at a frame
+  boundary.
 - **Module layout**: `foo.rs` declares `pub mod` items with implementations under
   `foo/`.
 - **Errors**: `thiserror` derives and `TdsResult<T>`; no `unwrap`/`expect`/`panic!`
