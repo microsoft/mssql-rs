@@ -274,10 +274,13 @@ impl TdsClient {
 
     /// Attempts to position the cursor from bytes already buffered by the transport.
     /// A row parked by lookahead is claimed without reading from the transport.
+    /// When the row set's INFO and DONE tokens are buffered instead of a row,
+    /// they are read and the row set ends with [`CursorPoll::Ready`]`(false)`.
     ///
     /// Returns [`CursorPoll::Pending`] without consuming bytes or cursor state
     /// when the current row must first be drained, the next token needs async
-    /// parsing, encryption keys need resolving, or the row header is incomplete.
+    /// parsing, encryption keys need resolving, or a row header or the row
+    /// set's ending tokens are incomplete.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
         let result = self.try_next_row_cursor_inner();
         self.end_walk_on_try_read_error(result)

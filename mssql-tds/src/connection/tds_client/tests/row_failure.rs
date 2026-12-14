@@ -1477,6 +1477,63 @@ async fn sync_tail_leaves_other_tokens_to_async() {
     assert!(client.has_open_batch());
 }
 
+/// A parameter-array row set ends through `observe_prepared_batch_done`, which
+/// closes its parameter set. The buffered row-end path must not skip it.
+#[tokio::test]
+async fn sync_tail_closes_a_prepared_batch_parameter_set_like_async() {
+    let payload = [
+        [0xff].as_slice(),
+        &tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL),
+    ]
+    .concat();
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.prepared_batch = Some(Box::new(PreparedBatchReadState {
+        current: Some(PreparedBatchReadState::next_row(0)),
+        remaining: Vec::new().into_iter(),
+        completed: Vec::new(),
+        discarded: None,
+    }));
+
+    let has_row = match client.try_peek_past_current_row().unwrap() {
+        CursorPoll::Ready(has_row) => has_row,
+        CursorPoll::Pending => client.peek_past_current_row().await.unwrap(),
+    };
+
+    assert!(!has_row);
+    let results = client.take_prepared_batch_results().unwrap();
+    assert_eq!(results.rows.len(), 1, "the parameter set was never closed");
+    assert!(results.complete);
+}
+
+/// The same for the RPC tail after a parameter set's DONEINPROC.
+#[tokio::test]
+async fn sync_rpc_tail_closes_a_prepared_batch_parameter_set_like_async() {
+    let payload = [
+        [0xff].as_slice(),
+        &tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL),
+    ]
+    .concat();
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.current_result_set_has_been_read_till_end = true;
+    client.current_result_ended_with_done_in_proc = true;
+    client.prepared_batch = Some(Box::new(PreparedBatchReadState {
+        current: Some(PreparedBatchReadState::next_row(0)),
+        remaining: Vec::new().into_iter(),
+        completed: Vec::new(),
+        discarded: None,
+    }));
+
+    let batch_done = match client.try_complete_current_result().unwrap() {
+        CursorPoll::Ready(done) => done,
+        CursorPoll::Pending => client.complete_current_result().await.unwrap(),
+    };
+
+    assert!(batch_done);
+    let results = client.take_prepared_batch_results().unwrap();
+    assert_eq!(results.rows.len(), 1, "the parameter set was never closed");
+    assert!(results.complete);
+}
+
 
 #[tokio::test]
 async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
