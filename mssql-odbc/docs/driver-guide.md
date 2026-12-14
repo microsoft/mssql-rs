@@ -138,8 +138,9 @@ or cancel the data-at-execution sequence before changing bindings.
 Native vector negotiation is disabled by default. Set
 `VectorTypeSupport=v1` for FLOAT32 or `VectorTypeSupport=v2` for FLOAT32 and
 FLOAT16 before connecting. The case-insensitive keyword also accepts `off`.
-Alternatively, set `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405) with a
-NUL-terminated WCHAR string; an explicit attribute overrides the keyword.
+Alternatively, set `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405) with a wide
+string given by an explicit byte length or `SQL_NTS` (another negative length
+reports `HY090`); an explicit attribute overrides the keyword.
 The getter returns the selected mode as a four-byte integer (`off=0`,
 `v1=1`, `v2=2`), not the server's negotiated capability. Invalid modes report
 `HY024`; changes after connecting report `HY011`.

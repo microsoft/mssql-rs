@@ -59,7 +59,9 @@ const MAX_LOGIN_TIMEOUT_SECS: u64 = 0xfffe;
 ///   readable bytes of UTF-16, or to a NUL-terminated wide string when
 ///   `string_length` is `SQL_NTS`.
 /// - For `SQL_COPT_SS_VECTOR_TYPE_SUPPORT`, `value_ptr` must be null or point
-///   to a NUL-terminated WCHAR string: off, v1, or v2. NULL selects off.
+///   to `string_length` readable bytes of UTF-16 (off, v1, or v2), or to a
+///   NUL-terminated wide string when `string_length` is `SQL_NTS`. NULL
+///   selects off.
 pub(crate) unsafe fn sql_set_connect_attr_w(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -160,12 +162,9 @@ unsafe fn sql_set_connect_attr_impl(
     let text = String::from_utf8_lossy(bytes);
     // More than SYSNAMELEN units is rejected by the shared wide implementation;
     // retaining one extra unit preserves that decision without a large allocation.
-    let mut wide: Vec<SqlWChar> = text.encode_utf16().take(SYSNAMELEN + 1).collect();
+    let wide: Vec<SqlWChar> = text.encode_utf16().take(SYSNAMELEN + 1).collect();
     let wide_byte_len =
         SqlInteger::try_from(wide.len() * std::mem::size_of::<SqlWChar>()).unwrap_or_default();
-    // Terminated for setters that read to NUL, such as the vector mode; the
-    // byte length still excludes it.
-    wide.push(0);
 
     unsafe {
         sql_set_connect_attr_w_impl(
