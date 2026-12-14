@@ -35,7 +35,7 @@ async fn arrow_borrowed_views_match_public_ready_conversion() {
         Some(long.as_str()),
     ];
     let bytes: Vec<_> = text.iter().map(|s| s.map(str::as_bytes)).collect();
-    let arrays: Vec<(Arc<dyn Array>, SqlDbType)> = vec![
+    let mut arrays: Vec<(Arc<dyn Array>, SqlDbType)> = vec![
         (
             Arc::new(StringArray::from(text.clone())),
             SqlDbType::NVarChar,
@@ -63,6 +63,15 @@ async fn arrow_borrowed_views_match_public_ready_conversion() {
             SqlDbType::VarBinary,
         ),
     ];
+    for size in [1, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1] {
+        let bytes = vec![0xA5; size];
+        let array = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [None, Some(bytes.as_slice())].into_iter(),
+            size as i32,
+        )
+        .expect("fixed binary boundary");
+        arrays.push((Arc::new(array), SqlDbType::VarBinary));
+    }
     for (array, kind) in arrays {
         for index in 0..array.len() {
             let row = ArrowBulkRow {
@@ -88,12 +97,12 @@ async fn arrow_borrowed_views_match_public_ready_conversion() {
                 actual.payload.get(..actual.metadata_len),
                 expected.payload.get(..expected.metadata_len)
             );
-            let streams = kind == SqlDbType::VarBinary
-                || arrow_borrowed_cell(array.as_ref(), index)
-                    .expect("cell")
-                    .is_some_and(
-                        |cell| matches!(cell, BorrowedCell::Text(text) if text.len() > 64 * 1024),
-                    );
+            let streams = arrow_borrowed_cell(array.as_ref(), index)
+                .expect("cell")
+                .is_some_and(|cell| match cell {
+                    BorrowedCell::Binary(bytes) => bytes.len() > 64 * 1024,
+                    BorrowedCell::Text(text) | BorrowedCell::Xml(text) => text.len() > 64 * 1024,
+                });
             assert_eq!(plp(cell(&actual), streams), plp(cell(&expected), false));
             if !streams {
                 assert_eq!(actual.payload, expected.payload);
