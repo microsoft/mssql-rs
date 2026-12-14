@@ -86,6 +86,7 @@ pub const DATACLASSIFICATION_VERSION_MAX: u8 = 2;
 
 pub const SQL_COPT_SS_AUTOBEGINTXN: SqlInteger = 1402;
 pub const SQL_COPT_SS_LONGASMAX: SqlInteger = 1403;
+pub const SQL_COPT_SS_GETDATA_EXTENSIONS: SqlInteger = 1404;
 pub const SQL_XL_OFF: usize = 0;
 pub const SQL_XL_ON: usize = 1;
 
@@ -541,6 +542,16 @@ pub const SQL_TXN_ISOLATION_OPTION_SPT: u32 = SQL_TXN_READ_UNCOMMITTED
     | SQL_TXN_SS_SNAPSHOT;
 pub const SQL_GD_ANY_COLUMN: u32 = 0x00000001;
 pub const SQL_GD_ANY_ORDER: u32 = 0x00000002;
+pub const SQL_GD_BLOCK: u32 = 0x00000004;
+pub const SQL_GD_BOUND: u32 = 0x00000008;
+pub const SQL_GD_OUTPUT_PARAMS: u32 = 0x00000010;
+/// `SQL_GETDATA_EXTENSIONS`: none of the extensions is implemented (AB#49810).
+/// `SQLGetData` reads only unbound columns, in increasing order and after every
+/// bound column, and only with a one-row rowset; `SQLBindParameter` refuses
+/// streamed output parameters. Set a bit only together with the behavior it
+/// names: `get_data.rs`'s `getdata_extensions_*` tests and `bind_param.rs`'s
+/// `streamed_output_directions_are_refused` pin each refusal.
+pub const SQL_GETDATA_EXTENSIONS_SUPPORTED: u32 = 0;
 pub const SQL_ASYNC_DBC_NOT_CAPABLE: u32 = 0x00000000;
 pub const SQL_ASYNC_NOTIFICATION_NOT_CAPABLE: u32 = 0x00000000;
 /// `SQL_PARAM_ARRAY_ROW_COUNTS`: one rolled-up `SQLRowCount` for the whole
