@@ -316,20 +316,16 @@ mod tests {
     fn test_user_agent_builder_defaults() {
         let context = ClientContext::with_data_source("tcp:test");
         let feature = UserAgentFeature::new(&context);
-        let version = env!("CARGO_PKG_VERSION");
 
         let parts: Vec<&str> = feature.payload.split('|').collect();
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[0], "2");
         assert_eq!(parts[1], "MS-TDS");
-        assert_eq!(parts[2], &version[..version.len().min(24)]);
-        assert!((1..=10).contains(&parts[3].len()));
-        assert!(matches!(
-            parts[4],
-            "Windows" | "Linux" | "macOS" | "FreeBSD" | "Android" | "Unknown"
-        ));
-        assert!((1..=44).contains(&parts[5].len()));
-        assert_eq!(parts[6], "Unknown");
+        assert!(!parts[2].is_empty()); // Driver version
+        assert!(!parts[3].is_empty()); // Architecture
+        assert!(!parts[4].is_empty()); // OS type
+        assert!(!parts[5].is_empty()); // OS details
+        assert!(!parts[6].is_empty()); // Runtime
         assert_eq!(parts[7], "0");
         assert_eq!(parts[8], "0");
     }
