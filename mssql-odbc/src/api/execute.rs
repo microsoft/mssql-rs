@@ -240,11 +240,14 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
     // (parity registry entry 53).
     let record_dimensions = |client: crate::handles::wire::WireLease,
                              statement: &PreparedStatement| {
-        let dimensions: &[(usize, u16)] = if client.reuses_prepared(statement) {
-            &[]
-        } else {
-            &sent_dimensions
-        };
+        // Only asked when there is something to record: the question may
+        // poll the socket.
+        let dimensions: &[(usize, u16)] =
+            if sent_dimensions.is_empty() || client.reuses_prepared(statement) {
+                &[]
+            } else {
+                &sent_dimensions
+            };
         super::exec_common::record_sent_vector_dimensions(
             dbc,
             stmt,

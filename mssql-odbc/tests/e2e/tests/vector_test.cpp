@@ -362,6 +362,142 @@ TEST_F(VectorTest, TableValuedParameterVectorColumnWithNullRow) {
     Exec("IF TYPE_ID('dbo." + type_name + "') IS NOT NULL DROP TYPE dbo." + type_name);
 }
 
+TEST_F(VectorTest, DataAtExecutionBothCTypesAndDeclaredLengthExcess) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    for (SQLSMALLINT c_type : std::array<SQLSMALLINT, 2>{SQL_C_SS_VECTOR, SQL_C_BINARY}) {
+        for (SQLINTEGER base : {0, 1}) {
+            SCOPED_TRACE(c_type);
+            SCOPED_TRACE(base);
+            std::array<float, 3> input = {1.0f, -2.0f, 3.5f};
+            SQL_SS_VECTOR_STRUCT source = {};
+            source.dimension = 3;
+            source.type = base;
+            source.data.f32 = input.data();
+            SQLLEN indicator = SQL_LEN_DATA_AT_EXEC(size);
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, c_type, SQL_SS_VECTOR,
+                                           size, static_cast<SQLSMALLINT>(base),
+                                           reinterpret_cast<SQLPOINTER>(1), 0, &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            SQLRETURN rc = Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                          : "SELECT CAST(? AS VECTOR(3, FLOAT16))");
+            if (base == 1 && Float16Refused(rc)) continue;
+            ASSERT_EQ(SQL_NEED_DATA, rc);
+            SQLPOINTER token = nullptr;
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
+            ASSERT_SQL_OK(SQLPutData(stmt_, &source, size), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLParamData(stmt_, &token), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            std::array<float, 3> output = {};
+            SQL_SS_VECTOR_STRUCT target = {};
+            target.data.f32 = output.data();
+            SQLLEN out_ind = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SS_VECTOR, &target, size, &out_ind),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(input, output);
+            EXPECT_EQ(base, target.type);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+            // A second put exceeds the declared total: 22026 on the put. The
+            // Driver Manager then ends the sequence, so the final
+            // SQLParamData fails too (parity registry entry 54).
+            ASSERT_EQ(SQL_NEED_DATA, Exec(base == 0 ? "SELECT CAST(? AS VECTOR(3))"
+                                                    : "SELECT CAST(? AS VECTOR(3, FLOAT16))"));
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
+            ASSERT_SQL_OK(SQLPutData(stmt_, &source, size), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(SQL_ERROR, SQLPutData(stmt_, &source, size));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22026");
+            EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &token));
+            SQLCancel(stmt_);
+            SQLFreeStmt(stmt_, SQL_CLOSE);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+        }
+    }
+}
+
+TEST_F(VectorTest, OutputParametersRoundSizesDownAndFloat16InputOutput) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::string suffix = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000);
+    const std::string out_proc = "VecOut_" + suffix;
+    const std::string null_proc = "VecNullOut_" + suffix;
+    const std::string inout_proc = "VecInOut16_" + suffix;
+    const std::array<std::string, 3> procs = {out_proc, null_proc, inout_proc};
+    auto drop = [&](const std::string& name) {
+        Exec("IF OBJECT_ID('dbo." + name + "') IS NOT NULL DROP PROCEDURE dbo." + name);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+    };
+    for (const auto& name : procs) drop(name);
+    ExecDirect("CREATE PROCEDURE dbo." + out_proc +
+               " @v VECTOR(3) OUTPUT AS SET @v = CAST('[1,2,3]' AS VECTOR(3))");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ExecDirect("CREATE PROCEDURE dbo." + null_proc + " @v VECTOR(3) OUTPUT AS SET @v = NULL");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+
+    // ColumnSize 30 is the struct, three elements and part of a fourth; both
+    // drivers round it down to VECTOR(3).
+    const SQLLEN size = sizeof(SQL_SS_VECTOR_STRUCT) + 3 * sizeof(float);
+    std::array<float, 4> output = {9, 9, 9, 9};
+    SQL_SS_VECTOR_STRUCT target = {};
+    target.data.f32 = output.data();
+    SQLLEN indicator = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size + 2, 0, &target, size + sizeof(float), &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ExecDirect("{call dbo." + out_proc + "(?)}");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    while (SQL_SUCCEEDED(SQLMoreResults(stmt_))) {
+    }
+    EXPECT_EQ(3, target.dimension);
+    EXPECT_EQ(size, indicator);
+    EXPECT_EQ((std::array<float, 4>{1, 2, 3, 9}), output);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+
+    indicator = 0;
+    ExecDirect("{call dbo." + null_proc + "(?)}");
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    while (SQL_SUCCEEDED(SQLMoreResults(stmt_))) {
+    }
+    EXPECT_EQ(SQL_NULL_DATA, indicator);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+    std::array<float, 3> inout = {7, 8, 9};
+    SQL_SS_VECTOR_STRUCT value = {};
+    value.dimension = 3;
+    value.type = 1;
+    value.data.f32 = inout.data();
+    SQLLEN inout_ind = size;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SS_VECTOR, SQL_SS_VECTOR,
+                                   size, 1, &value, size, &inout_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    if (!Float16Refused(Exec("SELECT ?"))) {
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+        ExecDirect("CREATE PROCEDURE dbo." + inout_proc +
+                   " @v VECTOR(3, FLOAT16) OUTPUT AS SET @v = CAST('[1,2,3]' AS VECTOR(3, FLOAT16))");
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT_OUTPUT, SQL_C_SS_VECTOR,
+                                       SQL_SS_VECTOR, size, 1, &value, size, &inout_ind),
+                      SQL_HANDLE_STMT, stmt_);
+        ExecDirect("{call dbo." + inout_proc + "(?)}");
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        while (SQL_SUCCEEDED(SQLMoreResults(stmt_))) {
+        }
+        EXPECT_EQ(3, value.dimension);
+        EXPECT_EQ(1, value.type);
+        EXPECT_EQ((std::array<float, 3>{1, 2, 3}), inout);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        SQLFreeStmt(stmt_, SQL_RESET_PARAMS);
+    }
+    for (const auto& name : procs) drop(name);
+}
+
 TEST_F(VectorTest, DescriptorDimensionIsExplicitAndRecordsTheSentShape) {
     RequireVectorType();
     if (IsSkipped()) return;

@@ -1846,12 +1846,24 @@ msodbcsql build is measured.
     (TDS) protocol stream is incorrect"). This driver keeps the first
     contribution, so `SELECT ?` returns it and the connection stays usable.
 
+    With a declared length (`SQL_LEN_DATA_AT_EXEC(n)`), the running total is
+    checked first: a second contribution that takes the total past `n` fails
+    with `22026` in both drivers rather than `HY019`. Loaded directly,
+    msodbcsql's final `SQLParamData` then also returns `22026`, and this
+    driver returns the same. Through the Windows Driver Manager, a failed
+    `SQLPutData` ends the sequence, so the final `SQLParamData` returns
+    `HY010` from the Driver Manager for both drivers.
+
     **Evidence level: measured.** Same environment as entry 48,
-    `SQLExecDirect("SELECT ?")` with a `SQL_DATA_AT_EXEC` vector bound as
-    `SQL_C_SS_VECTOR` and as `SQL_C_BINARY`, two `SQLPutData` calls, the
-    final `SQLParamData`, `SQLFetch`, and then `SELECT 42` on the same
-    connection, each on a fresh connection. Pinned by
-    `a_second_vector_put_is_hy019_and_keeps_the_first`
-    (`mssql-odbc/src/api/put_data.rs`). Decided by the change author for
+    `SQLExecDirect("SELECT ?")` with a `SQL_DATA_AT_EXEC` or
+    `SQL_LEN_DATA_AT_EXEC(28)` vector bound as `SQL_C_SS_VECTOR` and as
+    `SQL_C_BINARY`, two `SQLPutData` calls, the final `SQLParamData`,
+    `SQLFetch`, and then `SELECT 42` on the same connection, each on a
+    fresh connection, loaded directly and through the Windows Driver
+    Manager. Pinned by `a_second_vector_put_is_hy019_and_keeps_the_first`,
+    `vector_dae_rejects_null_concatenation_and_excess_declared_length`
+    (`mssql-odbc/src/api/put_data.rs`), and
+    `VectorTest.DataAtExecutionBothCTypesAndDeclaredLengthExcess`
+    (`mssql-odbc/tests/e2e/tests/vector_test.cpp`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.

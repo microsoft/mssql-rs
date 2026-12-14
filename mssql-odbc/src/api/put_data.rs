@@ -390,6 +390,23 @@ unsafe fn sql_put_data_operation(
                     ERR_ATTEMPT_TO_CONCATENATE_NULL,
                 );
             }
+            // msodbcsql counts every contribution against a declared
+            // `SQL_LEN_DATA_AT_EXEC(n)` total before anything else
+            // (`sqlccmd.cpp:4539-4553`), so an excess is 22026 rather than
+            // HY019, and the final SQLParamData reports the mismatch again.
+            if strlen_or_ind > 0
+                && let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
+            {
+                let total = dae
+                    .progress
+                    .bytes_sent
+                    .saturating_add(strlen_or_ind.unsigned_abs());
+                if total > expected {
+                    dae.progress.bytes_sent = total;
+                    post_diag(&mut state, ERR_DAE_LENGTH_MISMATCH);
+                    return SQL_ERROR;
+                }
+            }
             if dae.progress.put_data_called {
                 // msodbcsql reports HY019 and keeps the sequence, so the final
                 // SQLParamData sends the first contribution (`sqlccmd.cpp:4731-4738`,
@@ -419,14 +436,6 @@ unsafe fn sql_put_data_operation(
                     );
                 }
             };
-            if dae
-                .current_param()
-                .and_then(|param| param.expected_len)
-                .is_some_and(|expected| byte_count > expected)
-            {
-                drop(state);
-                return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_DAE_LENGTH_MISMATCH);
-            }
             if let Err(error) = reserve_dae_buffer(&mut dae.progress.buffer, byte_count) {
                 drop(state);
                 return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
@@ -1049,26 +1058,36 @@ mod tests {
             );
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, expected_diag.state);
-            assert!(state.dae.is_none());
+            // A NULL concatenation ends the sequence; an excess over the
+            // declared total keeps it for SQLParamData to report again.
+            assert_eq!(state.dae.is_none(), mark_null);
         }
     }
 
     /// A second contribution to a vector is HY019, as in msodbcsql
     /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`); the sequence stays open with
-    /// the first contribution collected.
+    /// the first contribution collected. Under `SQL_LEN_DATA_AT_EXEC(n)` the
+    /// running total is checked first, so the second put is 22026 instead and
+    /// SQLParamData reports the mismatch again (`:4539-4553`, measured).
     #[test]
     fn a_second_vector_put_is_hy019_and_keeps_the_first() {
         use crate::api::odbc_types::{
             SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
         };
-        for c_type in [SQL_C_SS_VECTOR, SQL_C_BINARY] {
+        let length = crate::conversion::vector::buffer_size(3);
+        for (c_type, declared) in [
+            (SQL_C_SS_VECTOR, None),
+            (SQL_C_BINARY, None),
+            (SQL_C_SS_VECTOR, Some(length)),
+            (SQL_C_BINARY, Some(length)),
+        ] {
             let h = TestHandles::with_env_dbc_stmt();
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), declared)
                 .with_binding_types(c_type, SQL_SS_VECTOR);
             param.set_buffered(true);
             stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
-            let length = crate::conversion::vector::buffer_size(3) as SqlLen;
+            let length = length as SqlLen;
             let mut first = [1.0f32, 2.0, 3.0];
             let mut second = [7.0f32, 8.0, 9.0];
             let put = |elements: &mut [f32; 3]| {
@@ -1082,11 +1101,16 @@ mod tests {
             assert_eq!(put(&mut first), SQL_SUCCESS);
             assert_eq!(put(&mut second), SQL_ERROR, "C type {c_type}");
             let state = stmt.inner.lock().unwrap();
-            assert_eq!(
-                state.diag_records[0].sql_state,
+            let expected = if declared.is_some() {
+                ERR_DAE_LENGTH_MISMATCH.state
+            } else {
                 ERR_NON_CHARACTER_DATA_IN_PIECES.state
-            );
+            };
+            assert_eq!(state.diag_records[0].sql_state, expected, "{declared:?}");
             let dae = state.dae.as_ref().expect("the sequence stays open");
+            if let Some(declared) = declared {
+                assert_eq!(dae.progress.bytes_sent, 2 * declared);
+            }
             let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
                 &dae.current_param().unwrap().binding,
                 &dae.progress.buffer,
