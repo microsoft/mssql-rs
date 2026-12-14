@@ -1163,7 +1163,6 @@ mod mock_server_tests {
         assert_eq!(fields[6], "TestRuntime");
         assert_eq!(fields[7], "BEEF");
         assert_eq!(fields[8], "12345678ABCD");
-        drop(store);
 
         // Cleanup
         let _ = shutdown_tx.send(());
