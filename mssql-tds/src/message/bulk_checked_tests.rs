@@ -1,3 +1,6 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
 use super::*;
 #[path = "bulk_binary_tests.rs"]
 mod bulk_binary_tests;
