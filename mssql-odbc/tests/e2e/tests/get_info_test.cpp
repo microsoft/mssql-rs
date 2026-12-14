@@ -241,6 +241,58 @@ struct ProbeConnection {
     }
 };
 
+// "1" when the current database's collation ignores case, "0" when it does not
+// (_CS_ and _BIN2). Bit 0 of ComparisonStyle is IgnoreCase.
+constexpr const char* kIgnoresCaseQuery =
+    "SELECT CONVERT(int, COLLATIONPROPERTY(CONVERT(sysname, "
+    "DATABASEPROPERTYEX(DB_NAME(), 'Collation')), 'ComparisonStyle')) & 1";
+
+void ExecOrFail(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString wide = ODBCTestUtils::ToSqlTStr(sql);
+    EXPECT_SQL_OK(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(wide.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt);
+    SQLFreeStmt(stmt, SQL_CLOSE);
+}
+
+// A database with |collation| under a name unique to this process (see
+// UniqueSuffix), dropped on scope exit. `created` is false, with the server's
+// reason in `error`, when the login may not CREATE DATABASE.
+struct CollatedDatabase {
+    SQLHSTMT stmt;
+    std::string name = "odbc_idcase_" + UniqueSuffix();
+    bool created = false;
+    std::string error;
+
+    CollatedDatabase(SQLHSTMT statement, const std::string& collation) : stmt(statement) {
+        SqlTString sql =
+            ODBCTestUtils::ToSqlTStr("CREATE DATABASE [" + name + "] COLLATE " + collation);
+        created = SQL_SUCCEEDED(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
+        if (!created) error = ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+        SQLFreeStmt(stmt, SQL_CLOSE);
+    }
+
+    ~CollatedDatabase() {
+        if (!created) return;
+        ExecIgnore(stmt, "USE [master]");
+        // Safe to force only because the name is unique to this process.
+        ExecIgnore(stmt, "ALTER DATABASE [" + name + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
+        ExecIgnore(stmt, "DROP DATABASE IF EXISTS [" + name + "]");
+    }
+};
+
+// SQL_IDENTIFIER_CASE and SQL_QUOTED_IDENTIFIER_CASE agree for both drivers
+// while quoted identifiers are on.
+void ExpectIdentifierCase(SQLHDBC dbc, SQLUSMALLINT expected, const char* when) {
+    for (SQLUSMALLINT infoType : {SQL_IDENTIFIER_CASE, SQL_QUOTED_IDENTIFIER_CASE}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(expected, GetInfoU16(dbc, infoType, &rc, &len))
+            << when << ", info type " << infoType;
+        EXPECT_EQ(SQL_SUCCESS, rc) << when << ", info type " << infoType;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUSMALLINT)), len) << when;
+    }
+}
+
 }  // namespace
 
 class GetInfoLiveTest : public ODBCTest {
@@ -1235,6 +1287,55 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
                   SQL_HANDLE_DBC, dbc_);
     EXPECT_EQ(target, GetInfoString(dbc_, SQL_DATABASE_NAME, &rc, nullptr));
     EXPECT_EQ(SQL_SUCCESS, rc);
+}
+
+// AB#49812: both drivers answer SQL_IC_SENSITIVE once the connection has used a
+// database whose collation compares case-sensitively, and keep answering it
+// after moving back: msodbcsql sets the flag from each database collation and
+// never clears it (sqlcinfo.cpp:1082-1094, sqlctokn.cpp:2994-2998). The flag
+// belongs to the connection, so a fresh one starts case-insensitive again.
+TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
+    if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
+        GTEST_SKIP() << "the login database is case-sensitive, so every connection "
+                        "starts at SQL_IC_SENSITIVE";
+    }
+    const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
+    CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
+    if (!cs.created) GTEST_SKIP() << "CREATE DATABASE unavailable: " << cs.error;
+    ExpectIdentifierCase(dbc_, SQL_IC_MIXED, "case-insensitive login database");
+
+    ExecOrFail(stmt_, "USE [" + cs.name + "]");
+    EXPECT_EQ("0", QueryScalarString(stmt_, kIgnoresCaseQuery));
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after USE of a _CS_ database");
+
+    ExecOrFail(stmt_, "USE [" + loginDatabase + "]");
+    ExpectIdentifierCase(dbc_, SQL_IC_SENSITIVE, "after USE back to the login database");
+
+    ProbeConnection other;
+    ASSERT_TRUE(other.Open(ODBCTestUtils::BuildConnectionString()))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, other.dbc);
+    ExpectIdentifierCase(other.dbc, SQL_IC_MIXED, "a fresh connection");
+    SqlTString catalog = ODBCTestUtils::ToSqlTStr(cs.name);
+    ASSERT_SQL_OK(SQLSetConnectAttr(other.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                    const_cast<SQLTCHAR*>(catalog.c_str()), SQL_NTS),
+                  SQL_HANDLE_DBC, other.dbc);
+    ExpectIdentifierCase(other.dbc, SQL_IC_SENSITIVE, "after SQL_ATTR_CURRENT_CATALOG");
+}
+
+// A connection that logs in to a binary-collation (_BIN2) database reports
+// SQL_IC_SENSITIVE before it runs anything. Asked before the first query, so
+// the answer comes from the login collation alone.
+TEST_F(GetInfoLiveTest, IdentifierCaseIsSensitiveOnLoginToABinaryDatabase) {
+    CollatedDatabase bin2(stmt_, "Latin1_General_BIN2");
+    if (!bin2.created) GTEST_SKIP() << "CREATE DATABASE unavailable: " << bin2.error;
+
+    // The first Database= keyword wins, per SQLDriverConnect.
+    ProbeConnection direct;
+    ASSERT_TRUE(direct.Open(ODBCTestUtils::ToSqlTStr("Database=" + bin2.name + ";") +
+                            ODBCTestUtils::BuildConnectionString()))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, direct.dbc);
+    ExpectIdentifierCase(direct.dbc, SQL_IC_SENSITIVE, "login to a _BIN2 database");
+    EXPECT_EQ(bin2.name, QueryScalarString(direct.stmt, "SELECT DB_NAME()"));
 }
 
 // ===================================================================

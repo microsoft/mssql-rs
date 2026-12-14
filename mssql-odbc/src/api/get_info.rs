@@ -372,16 +372,8 @@ const STATIC_INFO: &[InfoEntry] = &[
         value: InfoValue::U16(odbc::SQL_GB_GROUP_BY_CONTAINS_SELECT),
     },
     InfoEntry {
-        info_type: odbc::SQL_IDENTIFIER_CASE,
-        value: InfoValue::U16(odbc::SQL_IC_MIXED),
-    },
-    InfoEntry {
         info_type: odbc::SQL_ORDER_BY_COLUMNS_IN_SELECT,
         value: InfoValue::String("N"),
-    },
-    InfoEntry {
-        info_type: odbc::SQL_QUOTED_IDENTIFIER_CASE,
-        value: InfoValue::U16(odbc::SQL_IC_MIXED),
     },
     InfoEntry {
         info_type: odbc::SQL_SCHEMA_USAGE,
@@ -982,6 +974,24 @@ fn sql_get_info_w_safe(
                 string_length_ptr,
                 &collation,
             )
+        }
+        // msodbcsql answers from DBC flags that any case-sensitive database
+        // collation sets and nothing clears (`sqlcinfo.cpp:1082-1094`,
+        // `sqlctokn.cpp:2994-2998`). Its `QuotedId=No` branch, which leaves
+        // `SQL_QUOTED_IDENTIFIER_CASE` at 0, has no counterpart here: this
+        // driver keeps quoted identifiers on.
+        odbc::SQL_IDENTIFIER_CASE | odbc::SQL_QUOTED_IDENTIFIER_CASE => {
+            let case_sensitive = state.case_sensitive_collation_seen
+                || state
+                    .wire
+                    .client()
+                    .is_some_and(|client| client.case_sensitive_collation_seen());
+            let value = if case_sensitive {
+                odbc::SQL_IC_SENSITIVE
+            } else {
+                odbc::SQL_IC_MIXED
+            };
+            write_u16(info_value_ptr, value, string_length_ptr)
         }
         SQL_MAX_DRIVER_CONNECTIONS => {
             // 0 means "no stated limit" per ODBC.
@@ -1810,8 +1820,6 @@ mod tests {
         odbc::SQL_NULL_COLLATION,
         odbc::SQL_CORRELATION_NAME,
         odbc::SQL_GROUP_BY,
-        odbc::SQL_IDENTIFIER_CASE,
-        odbc::SQL_QUOTED_IDENTIFIER_CASE,
         odbc::SQL_MAX_CATALOG_NAME_LEN,
         odbc::SQL_MAX_COLUMNS_IN_GROUP_BY,
         odbc::SQL_MAX_COLUMNS_IN_INDEX,
@@ -1834,7 +1842,7 @@ mod tests {
         let h = TestHandles::with_env_dbc();
         let mut seen = HashSet::new();
 
-        assert_eq!(STATIC_INFO.len(), 123);
+        assert_eq!(STATIC_INFO.len(), 121);
         for entry in STATIC_INFO {
             assert!(
                 seen.insert(entry.info_type),
@@ -2627,6 +2635,146 @@ mod tests {
 
         shutdown.send(()).unwrap();
         runtime.block_on(server_task).unwrap().unwrap();
+    }
+
+    fn identifier_cases(dbc: SqlHandle) -> [(SqlReturn, u16, SqlSmallInt); 2] {
+        [
+            get_u16(dbc, odbc::SQL_IDENTIFIER_CASE),
+            get_u16(dbc, odbc::SQL_QUOTED_IDENTIFIER_CASE),
+        ]
+    }
+
+    const MIXED: [(SqlReturn, u16, SqlSmallInt); 2] = [(SQL_SUCCESS, odbc::SQL_IC_MIXED, 2); 2];
+    const SENSITIVE: [(SqlReturn, u16, SqlSmallInt); 2] =
+        [(SQL_SUCCESS, odbc::SQL_IC_SENSITIVE, 2); 2];
+
+    /// `Latin1_General_CS_AS` in TDS form: `fIgnoreCase` (bit 20) clear.
+    fn case_sensitive_collation() -> mssql_tds::token::tokens::SqlCollation {
+        mssql_tds::token::tokens::SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..])
+            .unwrap()
+    }
+
+    /// `SQL_Latin1_General_CP1_CI_AS` in TDS form.
+    fn case_insensitive_collation() -> mssql_tds::token::tokens::SqlCollation {
+        mssql_tds::token::tokens::SqlCollation::try_from(&[0x09, 0x04, 0xD0, 0x00, 0x34][..])
+            .unwrap()
+    }
+
+    /// AB#49812: msodbcsql answers `SQL_IC_SENSITIVE` once the connection has
+    /// reported a case-sensitive database collation, and never reverts
+    /// (`sqlcinfo.cpp:1082-1094`, `sqlctokn.cpp:2994-2998`). The mock server
+    /// logs in with a case-insensitive collation; a collation applied to the
+    /// leased client stands in for a database-change `ENVCHANGE`.
+    #[test]
+    fn identifier_case_follows_the_session_across_leases_and_disconnect() {
+        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
+        use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO};
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, shutdown, task)
+        });
+
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(identifier_cases(h.dbc), MIXED, "before connect");
+
+        let input: Vec<u16> = crate::test_support::cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
+            address.ip(),
+            address.port()
+        ))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+        let rc = unsafe {
+            SQLDriverConnectW(
+                h.dbc,
+                ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS as SqlSmallInt,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert!(
+            matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+            "connect: {rc}"
+        );
+        assert_eq!(identifier_cases(h.dbc), MIXED, "case-insensitive login");
+
+        let claim = || {
+            dbc_ref
+                .inner
+                .lock()
+                .unwrap()
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .expect("the client is idle")
+        };
+        let mut lease = claim();
+        lease.set_database_collation_for_test(case_sensitive_collation());
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+        assert_eq!(identifier_cases(h.dbc), SENSITIVE);
+
+        let lease = claim();
+        assert_eq!(
+            identifier_cases(h.dbc),
+            SENSITIVE,
+            "answered from the DBC while another call holds the client"
+        );
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+
+        let mut lease = claim();
+        lease.set_database_collation_for_test(case_insensitive_collation());
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+        assert_eq!(
+            identifier_cases(h.dbc),
+            SENSITIVE,
+            "a later case-insensitive database does not clear it"
+        );
+
+        assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(identifier_cases(h.dbc), MIXED, "after disconnect");
+        assert!(!dbc_ref.inner.lock().unwrap().case_sensitive_collation_seen);
+
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
+    }
+
+    /// A connection that logs straight in to a case-sensitive database has
+    /// returned no lease yet, so the parked client answers for itself.
+    #[test]
+    fn identifier_case_reads_the_parked_client() {
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc_ref
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(tds_client_from_tokens(Vec::new()));
+        assert_eq!(identifier_cases(h.dbc), MIXED);
+
+        let mut client = tds_client_from_tokens(Vec::new());
+        client.set_database_collation_for_test(case_sensitive_collation());
+        {
+            let mut state = dbc_ref.inner.lock().unwrap();
+            drop(state.wire.clear_client_for_test());
+            state.wire.put_client_for_test(client);
+            assert!(!state.case_sensitive_collation_seen);
+        }
+        assert_eq!(identifier_cases(h.dbc), SENSITIVE);
     }
 
     #[test]

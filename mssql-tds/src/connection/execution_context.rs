@@ -158,6 +158,8 @@ impl ExecutionContext {
                     info!("Collation change detected: {:?}", collation_change);
                     if let Some(collation) = *collation_change.new_value() {
                         negotiated_settings.database_collation = collation;
+                        negotiated_settings.case_sensitive_collation_seen |=
+                            !collation.ignore_case();
                     }
                     Ok(())
                 } else {
@@ -473,6 +475,78 @@ mod tests {
         };
         ctx.capture_change_property(&change_token, &mut ns).unwrap();
         assert_eq!(ns.database_collation.lcid_language_id, 1036);
+    }
+
+    /// TDS collation bytes: a little-endian LCID-and-flags word, then the SQL
+    /// sort ID. Bit 20 of the word is `fIgnoreCase`.
+    fn collation(bytes: [u8; 5]) -> SqlCollation {
+        SqlCollation::try_from(&bytes[..]).unwrap()
+    }
+
+    const CI_AS: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34]; // SQL_Latin1_General_CP1_CI_AS
+    const CS_AS: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x00]; // Latin1_General_CS_AS
+    const BIN2: [u8; 5] = [0x09, 0x04, 0x00, 0x02, 0x00]; // Latin1_General_BIN2
+    const SQL_CS_AS: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x33]; // SQL_Latin1_General_CP1_CS_AS
+
+    fn capture_collation(ctx: &mut ExecutionContext, ns: &mut NegotiatedSettings, bytes: [u8; 5]) {
+        let change_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::SqlCollation,
+            change_type: EnvChangeContainer::from((
+                Some(ns.database_collation),
+                Some(collation(bytes)),
+            )),
+        };
+        ctx.capture_change_property(&change_token, ns).unwrap();
+    }
+
+    fn ns_with_case_insensitive_collation() -> NegotiatedSettings {
+        let mut ns = new_ns();
+        ns.database_collation = collation(CI_AS);
+        ns.case_sensitive_collation_seen = false;
+        ns
+    }
+
+    #[test]
+    fn a_case_insensitive_collation_change_leaves_the_flag_clear() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = ns_with_case_insensitive_collation();
+        capture_collation(&mut ctx, &mut ns, CI_AS);
+        assert!(!ns.case_sensitive_collation_seen);
+    }
+
+    #[test]
+    fn each_case_sensitive_collation_sets_the_flag() {
+        for bytes in [CS_AS, BIN2, SQL_CS_AS] {
+            let mut ctx = ExecutionContext::new();
+            let mut ns = ns_with_case_insensitive_collation();
+            capture_collation(&mut ctx, &mut ns, bytes);
+            assert!(ns.case_sensitive_collation_seen, "{bytes:02x?}");
+        }
+    }
+
+    /// msodbcsql only ever sets `SERVCAP_ANSICASESENSITIVE`
+    /// (`sqlctokn.cpp:2994-2998`): `USE` back to a case-insensitive database
+    /// keeps the connection case-sensitive.
+    #[test]
+    fn the_flag_survives_a_change_back_to_a_case_insensitive_collation() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = ns_with_case_insensitive_collation();
+        capture_collation(&mut ctx, &mut ns, CS_AS);
+        capture_collation(&mut ctx, &mut ns, CI_AS);
+        assert!(ns.database_collation.ignore_case());
+        assert!(ns.case_sensitive_collation_seen);
+    }
+
+    #[test]
+    fn a_collation_change_without_a_new_value_leaves_the_flag_clear() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = ns_with_case_insensitive_collation();
+        let change_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::SqlCollation,
+            change_type: EnvChangeContainer::from((Some(collation(CS_AS)), None)),
+        };
+        ctx.capture_change_property(&change_token, &mut ns).unwrap();
+        assert!(!ns.case_sensitive_collation_seen);
     }
 
     #[test]

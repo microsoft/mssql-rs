@@ -13,8 +13,9 @@ not as a database or authentication service.
 
 ## Features
 
-- **Connection setup:** PreLogin and Login7, with database, collation, and
-  4096-byte packet-size ENVCHANGE responses.
+- **Connection setup:** PreLogin and Login7, with database,
+  `SQL_Latin1_General_CP1_CI_AS` collation, and 4096-byte packet-size
+  ENVCHANGE responses.
 - **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
   host's supported TLS versions. SQL Server requires
   [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
