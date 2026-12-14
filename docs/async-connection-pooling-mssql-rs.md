@@ -1010,6 +1010,13 @@ session exactly when its login token expires. An already published lease is not 
 interrupted by wall-clock token expiry. Do not parse unverified token claims to establish
 identity or authoritative expiry.
 
+Explicit user-assigned managed identity is the first enabled stable-binding mode.
+Its binding is the trusted tenant plus immutable client ID, provider, authority and
+SQL scope, established before lookup. Known validity keeps the successful login's
+UTC expiry and original monotonic deadline through idle storage; checkout and
+final locked publication both apply the margin. Doc 2 section 8.4 describes the
+private connect seam and its test boundary.
+
 ### 7.4 Retained callbacks and secrets
 
 Idle clients must not retain strong Python callable, event-loop, or credential references
@@ -1075,7 +1082,10 @@ not a substitute for supervising the TDS connection attempt.
 
 **Invalid config/context/auth combination:** `InvalidConfig`/`InvalidRequest`; no network work
 
-**Factory/credential failure:** `Open`/`Provider`; preserve typed cause without logging secrets
+**Factory/credential failure:** `Open`/`Provider`; preserve typed internal causes
+without logging secrets. The Python credential adapter replaces arbitrary provider
+exceptions with controlled sanitized causes before crossing into the pool;
+Python cancellation and driver-generated validation diagnostics remain distinct.
 
 **Identity or credential-binding mismatch:** `IdentityMismatch`; fail closed
 

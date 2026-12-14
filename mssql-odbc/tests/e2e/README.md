@@ -108,6 +108,10 @@ still asserts native metadata and conversions. Such a skip is not native parity
 evidence. Its length probes use non-null, terminator-only text buffers because
 the Windows Driver Manager rejects null target pointers.
 
+`json_parameter_test` uses the same native-metadata probe for the reference
+driver. A downlevel retail leg is skipped, not counted as native parameter
+parity.
+
 `run_e2e.sh` can rerun the same gtest suite against the Microsoft C++ driver
 and print a parity table — useful for spotting behavioral divergence between
 the two drivers.
