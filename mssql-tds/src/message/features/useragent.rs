@@ -315,13 +315,13 @@ mod tests {
         let parts: Vec<&str> = feature.payload.split('|').collect();
         assert_eq!(parts.len(), 9);
         assert_eq!(parts[0], "2");
-        assert_eq!(&parts[7..], ["0", "0"]);
         assert_eq!(parts[1], "MS-TDS");
 
         // Assert that at least some known environment values appeared.
         assert!(!parts[3].is_empty()); // Arch
         assert!(!parts[4].is_empty()); // OS Type
         assert!(!parts[6].is_empty()); // Runtime
+        assert_eq!(&parts[7..], ["0", "0"]);
     }
 
     #[test]
