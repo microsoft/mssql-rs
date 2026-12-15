@@ -90,10 +90,20 @@ steps:
           $dev = @('-S', 'localhost\SQLDEV', '-C')
           Wait-ForSql -ConnArgs $dev -Label 'SQLDEV'
           Invoke-Sql -Description 'SQLDEV mixed-mode auth' -Arguments ($dev + @('-Q', "EXEC xp_instance_regwrite N'HKEY_LOCAL_MACHINE', N'Software\Microsoft\MSSQLServer\MSSQLServer', N'LoginMode', REG_DWORD, 2"))
+          # Named Pipes, so that SQL Server Browser lists SQLDEV's pipe: for
+          # np:localhost\SQLDEV a client opens only the pipe the Browser lists, as
+          # the ODBC driver does (test_np_prefix_uses_named_pipe_transport).
+          Invoke-Sql -Description 'SQLDEV named pipes' -Arguments ($dev + @('-Q', "EXEC xp_instance_regwrite N'HKEY_LOCAL_MACHINE', N'Software\Microsoft\MSSQLServer\MSSQLServer\SuperSocketNetLib\Np', N'Enabled', REG_DWORD, 1"))
           Invoke-Sql -Description 'SQLDEV logins' -Arguments ($dev + @('-Q', "ALTER LOGIN sa ENABLE; ALTER LOGIN sa WITH CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF; ALTER LOGIN sa WITH PASSWORD = '$pw'; IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = 'testuser') CREATE LOGIN testuser WITH PASSWORD = '$pw', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF; ALTER LOGIN testuser WITH CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF; ALTER LOGIN testuser WITH PASSWORD = '$pw'; ALTER LOGIN testuser ENABLE; ALTER SERVER ROLE sysadmin ADD MEMBER testuser;"))
           Restart-Service -Name 'MSSQL$SQLDEV' -Force
           Wait-ForSql -ConnArgs $dev -Label 'SQLDEV'
           Invoke-Sql -Description 'Verify SQLDEV sa login' -Arguments ($dev + @('-U', 'sa', '-P', $pw, '-Q', 'SELECT @@VERSION'))
+          # A Browser that is already running reads SQLDEV's protocols again when
+          # it restarts; one that is not is started below with them.
+          $browser = Get-Service -Name 'SQLBrowser' -ErrorAction SilentlyContinue
+          if ($browser -and $browser.Status -eq 'Running') {
+            Restart-Service -Name 'SQLBrowser' -Force
+          }
           echo "SQLDEV instance configured."
         } else {
           echo "SQLDEV instance not found or not running — skipping."

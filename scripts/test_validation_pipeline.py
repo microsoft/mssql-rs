@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 import tomllib
+import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +34,311 @@ _SPEC.loader.exec_module(verify_python)
 
 def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
+
+
+def native_test_steps(template):
+    return [
+        item
+        for step in template["steps"]
+        for item in step.get("${{ if eq(parameters.enableTests, true) }}", [])
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "build", "producers", "consumers"),
+    [
+        (
+            "templates/validation-stages.yml",
+            "Build",
+            {
+                "Build_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64", "Odbc_glibc228_x64"),
+                "Build_Linux_ARM": (
+                    "Odbc_Linux_arm64", "Odbc_Musl_arm64", "Odbc_glibc228_arm64",
+                ),
+            },
+            {
+                "Test_alpine": ("Odbc_Musl_x64",),
+                "Test_alpine_arm64": ("Odbc_Musl_arm64",) * 2,
+                "Test_amd64": ("Odbc_Linux_x64", "Odbc_glibc228_x64"),
+                "Test_arm64": ("Odbc_Linux_arm64", "Odbc_glibc228_arm64") * 2,
+            },
+        ),
+        (
+            "odbc-stress-pipeline.yml",
+            "Build_Linux_Drops",
+            {"Build_Odbc_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64")},
+            {"Stress_Linux": ("Odbc_Linux_x64", "Odbc_Musl_x64")},
+        ),
+    ],
+)
+def test_linux_odbc_consumers_select_exact_producer_outputs(pipeline, build, producers, consumers):
+    def calls(node, templates):
+        if isinstance(node, dict):
+            if Path(node.get("template", "")).name in templates:
+                yield node["parameters"]["artifactName"]
+            for value in node.values():
+                yield from calls(value, templates)
+        elif isinstance(node, list):
+            for value in node:
+                yield from calls(value, templates)
+
+    stages = {
+        stage["stage"]: stage
+        for stage in load_template(f"../{pipeline}")["stages"]
+        if "stage" in stage
+    }
+    jobs = {job["job"]: job for job in stages[build]["jobs"] if "job" in job}
+    publish_templates = {
+        "build-odbc-template.yml", "build-odbc-alpine-template.yml",
+        "build-odbc-glibc228-template.yml",
+    }
+    for job, artifacts in producers.items():
+        assert tuple(calls(jobs[job], publish_templates)) == artifacts
+
+    source = {artifact: job for job, artifacts in producers.items() for artifact in artifacts}
+    for stage, artifacts in consumers.items():
+        dependencies = stages[stage]["dependsOn"]
+        assert build in ([dependencies] if isinstance(dependencies, str) else dependencies)
+        assert Counter(calls(stages[stage]["jobs"], {
+            "test-matrix-odbc-template.yml", "test-matrix-odbc-template-arm64.yml",
+        })) == Counter(
+            f"$[ stageDependencies.{build}.{source[artifact]}"
+            f".outputs['odbcArtifact_{artifact}.artifactName'] ]"
+            for artifact in artifacts
+        )
+
+
+def test_linux_odbc_publishers_share_attempt_scoped_output():
+    for name in (
+        "build-odbc-template.yml", "build-odbc-alpine-template.yml",
+        "build-odbc-glibc228-template.yml",
+    ):
+        _, publish = load_template(name)["steps"]
+        assert publish == {"${{ if eq(parameters.publishArtifacts, true) }}": [{
+            "template": "publish-odbc-drop-template.yml",
+            "parameters": {"artifactName": "${{ parameters.artifactName }}"},
+        }]}
+
+    output, publish = load_template("publish-odbc-drop-template.yml")["steps"]
+    assert output["name"] == "odbcArtifact_${{ parameters.artifactName }}"
+    assert output["bash"].splitlines() == [
+        "set -euo pipefail",
+        'echo "##vso[task.setvariable variable=artifactName;isOutput=true]'
+        '${{ parameters.artifactName }}_$(System.StageAttempt)_$(System.JobAttempt)"',
+    ]
+    assert output["condition"] == publish["condition"] == _NON_PR
+    assert publish["task"] == "PublishPipelineArtifact@1"
+    assert publish["inputs"]["artifact"] == "$(odbcArtifact_${{ parameters.artifactName }}.artifactName)"
+
+
+def test_linux_odbc_matrix_jobs_validate_before_downloading_exact_output():
+    x64, = load_template("test-matrix-odbc-template.yml")["jobs"]
+    shared, per_job = load_template("test-matrix-odbc-template-arm64.yml")["jobs"]
+    shared_job = next(job for job in next(iter(shared.values())) if "job" in job)
+    each_target, = next(iter(per_job.values()))
+    per_job_test = next(job for job in next(iter(each_target.values())) if "job" in job)
+
+    for job in (x64, shared_job, per_job_test):
+        assert job["variables"]["odbcArtifactName"] == "${{ parameters.artifactName }}"
+        assert {"template": "download-odbc-drop-template.yml"} in job["steps"]
+
+    guard, download = load_template("download-odbc-drop-template.yml")["steps"]
+    assert guard["env"] == {"ODBC_ARTIFACT_NAME": "$(odbcArtifactName)"}
+    assert download["task"] == "DownloadPipelineArtifact@2"
+    assert download["inputs"] == {
+        "buildType": "current",
+        "artifactName": "$(odbcArtifactName)",
+        "targetPath": "$(Pipeline.Workspace)/odbc-drop",
+    }
+    assert "condition" not in download
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize(("name", "exit_code"), [
+    ("Odbc_Linux_x64_1_1", 0),
+    ("Odbc_Musl_arm64_2_2", 0),
+    ("Odbc_glibc228_x64_23_4", 0),
+    ("", 1),
+    ("$(odbcArtifactName)", 1),
+    ("Odbc_Linux_x64", 1),
+    ("Odbc_Linux_arm64_2", 1),
+    ("Odbc_Musl_arm64_2_2_extra", 1),
+])
+def test_linux_odbc_download_rejects_missing_or_malformed_artifact(name, exit_code):
+    guard, _ = load_template("download-odbc-drop-template.yml")["steps"]
+    result = subprocess.run(
+        [_BASH, "-c", guard["bash"]],
+        env=dict(os.environ, ODBC_ARTIFACT_NAME=name),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == exit_code, (result.stdout, result.stderr)
+    if exit_code:
+        assert f"Invalid or missing ODBC artifact name: '{name}'" in result.stdout
+
+
+def test_python_wheel_artifacts_are_attempt_scoped_and_exported():
+    template = load_template("build-python-wheels-template.yml")
+    publish_steps = next(
+        step["${{ if eq(parameters.publishArtifacts, true) }}"]
+        for step in template["steps"]
+        if "${{ if eq(parameters.publishArtifacts, true) }}" in step
+    )
+    publish = next(
+        step for step in publish_steps
+        if step.get("task") == "PublishPipelineArtifact@1"
+    )
+    artifact = (
+        "wheels_${{ parameters.osType }}_${{ parameters.architecture }}"
+        "_$(System.StageAttempt)_$(System.JobAttempt)"
+    )
+    assert publish["inputs"]["artifact"] == artifact
+
+    expected_steps = (
+        (
+            "${{ if eq(parameters.osType, 'Windows') }}",
+            "pwsh",
+            "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                f'$artifactName = "{artifact}"',
+                'Write-Host "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]$artifactName"',
+            ],
+        ),
+        (
+            "${{ if ne(parameters.osType, 'Windows') }}",
+            "bash",
+            "wheelArtifact_${{ parameters.osType }}_${{ parameters.architecture }}",
+            [
+                "set -euo pipefail",
+                f'artifact_name="{artifact}"',
+                'echo "##vso[task.setvariable '
+                'variable=artifactName;isOutput=true]${artifact_name}"',
+            ],
+        ),
+    )
+    for condition, shell, name, expected_lines in expected_steps:
+        output = next(step[condition][0] for step in publish_steps if condition in step)
+        assert output["name"] == name
+        assert output[shell].splitlines() == expected_lines
+
+
+def test_private_link_consumes_the_exact_wheel_artifact_job_output():
+    template = load_template("private-link-smoke-template.yml")
+    parameters = {item["name"] for item in template["parameters"]}
+    # Producer-selecting knobs would be unused unless the guard below follows them.
+    assert not parameters & {"wheelArtifact", "wheelProducerJob", "wheelArtifactStep"}
+    assert "${{ parameters." not in json.dumps(template["jobs"][0]["variables"])
+
+    job = template["jobs"][0]
+    match = re.fullmatch(
+        r"\$\[ stageDependencies\.Build\.(\w+)\.outputs\['wheelArtifact_(\w+?)_(\w+)\.artifactName'\] \]",
+        job["variables"]["wheelArtifactName"],
+    )
+    assert match, job["variables"]["wheelArtifactName"]
+    producer_job, os_type, architecture = match.groups()
+    assert (producer_job, os_type, architecture) == ("Build_Linux", "Linux", "x64")
+
+    names = [step.get("displayName") for step in job["steps"]]
+    guard = job["steps"][names.index("Validate wheel artifact name")]
+    download = job["steps"][names.index("Download wheel artifact")]
+    assert names.index("Validate wheel artifact name") < names.index("Download wheel artifact")
+    assert guard["env"]["WHEEL_ARTIFACT_NAME"] == "$(wheelArtifactName)"
+    assert f'=~ ^wheels_{os_type}_{architecture}_[0-9]+_[0-9]+$ ]]' in guard["bash"]
+    assert download["inputs"]["artifact"] == "$(wheelArtifactName)"
+    assert download["inputs"]["path"] == "$(Pipeline.Workspace)/artifacts/wheels"
+
+    build = next(step for step in job["steps"] if step.get("task") == "AzureCLI@2")
+    assert "$(Pipeline.Workspace)/artifacts/wheels/${{ parameters.wheelPattern }}" in (
+        build["inputs"]["inlineScript"]
+    )
+
+    stages = load_template("validation-stages.yml")["stages"]
+    build_stage = next(stage for stage in stages if stage.get("stage") == "Build")
+    build_linux = next(job for job in build_stage["jobs"] if job.get("job") == producer_job)
+
+    def template_steps(node):
+        if isinstance(node, list):
+            for item in node:
+                yield from template_steps(item)
+        elif isinstance(node, dict):
+            if node.get("template") == "build-python-wheels-template.yml":
+                yield node
+            for value in node.values():
+                yield from template_steps(value)
+
+    wheel_templates = list(template_steps(build_linux["steps"]))
+    assert any(
+        step.get("parameters", {}).get("osType") == os_type
+        and step.get("parameters", {}).get("architecture") == architecture
+        for step in wheel_templates
+    )
+
+    def find_stage(node, name):
+        if isinstance(node, list):
+            for item in node:
+                if found := find_stage(item, name):
+                    return found
+        elif isinstance(node, dict):
+            if node.get("stage") == name:
+                return node
+            for value in node.values():
+                if found := find_stage(value, name):
+                    return found
+        return None
+
+    private_link = find_stage(stages, "PrivateLink_Smoke")
+    assert private_link is not None
+    assert "Build" in private_link["dependsOn"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize(
+    ("artifact_name", "expected_exit"),
+    [
+        ("wheels_Linux_x64_1_1", 0),
+        ("wheels_Linux_x64_23_4", 0),
+        ("", 1),
+        ("wheels_Linux_x64", 1),
+        ("wheels_Linux_x64_1", 1),
+        ("wheels_Windows_x64_1_1", 1),
+        ("wheels_Linux_x64_one_1", 1),
+        ("wheels_Linux_x64_1_1_extra", 1),
+    ],
+)
+def test_private_link_wheel_artifact_guard(artifact_name, expected_exit):
+    template = load_template("private-link-smoke-template.yml")
+    guard = next(
+        step
+        for step in template["jobs"][0]["steps"]
+        if step.get("displayName") == "Validate wheel artifact name"
+    )
+    env = os.environ.copy()
+    env["WHEEL_ARTIFACT_NAME"] = artifact_name
+    result = subprocess.run(
+        [_BASH, "-c", guard["bash"]],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_exit:
+        assert "Invalid or missing wheel artifact name" in result.stdout
+
+
+def test_shared_validation_has_no_branch_specific_jobs():
+    pipeline = yaml.safe_load(
+        (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
+    )
+    assert len(pipeline["stages"]) == 1
+    assert pipeline["stages"][0]["template"] == "templates/validation-stages.yml"
+    fuzz = yaml.safe_load(
+        (_ROOT / ".pipeline" / "fuzz-pipeline.yml").read_text(encoding="utf-8")
+    )
+    assert fuzz["extends"]["template"] == "validation-pipeline.yml"
+    assert fuzz["extends"]["parameters"]["RunFuzz"] is True
+    assert pipeline["stages"][0]["parameters"]["RunFuzz"] == "${{ parameters.RunFuzz }}"
 
 
 @pytest.fixture
@@ -201,23 +508,128 @@ def test_rust_coverage_publishes_only_cobertura():
         assert "--cobertura" in content, path
 
 
-def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"]
-        for step in load_template("build-template.yml")["steps"]
-        if "${{ if eq(parameters.enableTests, true) }}" in step
+def test_container_coverage_merges_profraw_instead_of_one_file_per_process():
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
     )
+    match = re.search(r"^export LLVM_PROFILE_FILE_NAME='([^']+)'$", script, re.MULTILINE)
+    assert match, "per-process .profraw files exhaust the Linux agent disk"
+    name = match.group(1)
+    assert "%p" not in name
+    assert re.search(r"%[1-9]m", name)
+    assert name.endswith(".profraw")
+    assert match.start() < script.index("cargo llvm-cov nextest")
+
+
+def test_coverage_merge_fails_when_inputs_exist_but_merge_did_not_finish():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    names = [step.get("displayName") for step in steps]
+    merge = steps[names.index("Merge Cobertura reports")]
+    guard = steps[names.index("Merge Cobertura reports") + 1]
+    assert guard["displayName"] == "Fail when merged coverage is missing"
+    script = merge["bash"]
+    assert script.index("variable=coverageInputs") < script.index("merge-cobertura.py")
+    assert script.index("merge-cobertura.py") < script.index("variable=coverageMerged")
+    assert "eq(variables['coverageInputs'], 'true')" in guard["condition"]
+    assert "ne(variables['coverageMerged'], 'true')" in guard["condition"]
+    assert "exit 1" in guard["bash"]
+
+
+def merge_coverage_script():
+    stages = load_template("validation-stages.yml")["stages"]
+    coverage = next(stage for stage in stages if stage["stage"] == "Coverage")
+    steps = next(job for job in coverage["jobs"] if job["job"] == "Merge_Coverage")["steps"]
+    return next(step for step in steps if step.get("displayName") == "Merge Cobertura reports")["bash"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("present", [(), ("cov-rust-linux/cobertura.xml",)])
+def test_coverage_merge_runs_with_any_input_and_fails_with_none(tmp_path, present):
+    for directory in (
+        "cov-rust-windows", "cov-rust-linux", "cov-rust-macos", "cov-odbc-e2e-linux",
+        "cov-odbc-e2e-windows", "cov-python", "cov-pycore-rust",
+    ):
+        (tmp_path / "ws" / directory).mkdir(parents=True)
+    for report in present:
+        (tmp_path / "ws" / report).write_text("<coverage/>", encoding="utf-8")
+    script = merge_coverage_script()
+    script = script.replace("$(Pipeline.Workspace)", "ws").replace("$(Build.SourcesDirectory)", "src")
+    (tmp_path / "run.sh").write_text(
+        "python3() { printf '%s\\n' \"$@\" > merge-args; }\n" + script,
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    if present:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "variable=coverageMerged]true" in result.stdout
+        args = (tmp_path / "merge-args").read_text(encoding="utf-8").splitlines()
+        assert args[-1] == "ws/cov-rust-linux/cobertura.xml"
+    else:
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "task.logissue type=error]No coverage inputs" in result.stdout
+        assert "variable=coverageInputs" not in result.stdout
+        assert not (tmp_path / "merge-args").exists()
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs Bash")
+@pytest.mark.parametrize("fetch_exit", [0, 1])
+def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, fetch_exit):
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-test.sh").read_text(
+        encoding="utf-8"
+    )
+    script = script.replace("source ~/.cargo/env", ":")
+    script = script.replace("update-ca-certificates", ":")
+    script = script.replace("/workspace/scripts/generate_mock_tds_server_certs.sh", ":")
+    script = script.replace("/workspace", ".")
+    (tmp_path / "run.sh").write_text(
+        f"""cargo() {{
+    printf '%s\\n' "$*" >> calls
+    if [ "$1" = fetch ]; then
+        [ "$*" = "fetch --locked" ] || return 90
+        [ {fetch_exit} -eq 0 ] || return {fetch_exit}
+        touch fetched
+    elif [ "$2" = nextest ]; then
+        [ -f fetched ] || return 91
+        case " $* " in *" --frozen "*) ;; *) return 92 ;; esac
+    fi
+}}
+{script}""",
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "run.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == fetch_exit, result.stdout + result.stderr
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[0] == "fetch --locked"
+    if fetch_exit:
+        assert calls == ["fetch --locked"]
+    else:
+        assert len(calls) == 3
+        assert calls[1].startswith("llvm-cov nextest ")
+        assert calls[2].startswith("llvm-cov report ")
+
+
+def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
+    steps = native_test_steps(load_template("build-template.yml"))
     run = next(
         step for step in steps
         if isinstance(step, dict)
-        and step.get("displayName") == "Run pool contracts and live SQL tests (mssql-py-core)"
+        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
     )
     assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
     command = run["script"]
     assert command.startswith("cargo fetch && cargo nextest run --frozen ")
     assert '--lib -E "test(pool::)" --profile ci' in command
     assert " && cargo nextest run " in command
-    assert '--test pool_sql -E "test(live_)" --run-ignored only --profile pool-sql' in command
+    assert (
+        '--test pool_sql -E "test(live_) | test(mock_recovery_keeps)" '
+        '--run-ignored all --profile pool-sql'
+    ) in command
     assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
     assert run["condition"] == _PR
     assert run["env"] == {
@@ -226,6 +638,9 @@ def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
         "DB_PORT": "1433",
         "DB_USERNAME": "sa",
         "TRUST_SERVER_CERTIFICATE": "true",
+        "${{ if eq(parameters.runSqlPoolKeyTests, true) }}": {
+            "PYO3_PYTHON": "$(POOL_KEY_PYTHON)"
+        },
     }
     publish = next(
         step for step in steps
@@ -256,6 +671,10 @@ def test_container_pool_validation_receives_sql_and_preserves_unit_results():
         encoding="utf-8"
     )
     assert "set -e\n" in script
+    # mssql-py-core is outside the workspace the build fetched: its crates are
+    # fetched before any offline (--frozen) run.
+    assert "\ncargo fetch\n" in script
+    assert script.index("\ncargo fetch\n") < script.index("nextest --frozen")
     assert "--test pool_sql -E 'test(live_)'" in script
     assert "--run-ignored only --profile pool-sql" in script
     assert script.index("--profile ci") < script.index("--profile pool-sql")
@@ -510,8 +929,13 @@ def test_e2e_ctest_registration_protects_shared_resources(tmp_path):
     any(shutil.which(tool) is None for tool in ("pwsh", "ctest")),
     reason="needs PowerShell and CTest",
 )
-@pytest.mark.parametrize("test_jobs", [1, 2, 4])
-def test_windows_ctest_workers_preserve_isolation_retries_and_results(tmp_path, test_jobs):
+@pytest.mark.parametrize(
+    ("test_jobs", "full_output"),
+    [(1, False), (2, False), (4, False), (1, True)],
+)
+def test_windows_ctest_workers_preserve_isolation_retries_and_results(
+    tmp_path, test_jobs, full_output
+):
     build = tmp_path / "build"
     build.mkdir()
     worker = tmp_path / "worker.py"
@@ -530,6 +954,9 @@ def test_windows_ctest_workers_preserve_isolation_retries_and_results(tmp_path, 
         "    target=target, driver=os.environ['ODBC_TEST_DRIVER'],\n"
         "    dll=os.environ.get('MSSQL_ODBC_DLL', ''),\n"
         "    threads=os.environ['MSSQL_ODBC_MT_THREADS'])))\n"
+        "if not retry:\n"
+        "    print('x' * 2048)\n"
+        "    print('[  PASSED  ] 1 test.')\n"
         "sys.exit(1 if retry else 0)\n",
         encoding="utf-8",
     )
@@ -575,7 +1002,8 @@ foreach ($leg in @('mssql-odbc', 'msodbcsql')) {
 }
 """
     env = {**os.environ, "RUNNER": str(_WINDOWS_E2E), "FIXTURE": str(tmp_path),
-           "TEST_JOBS": str(test_jobs), "CTEST_PARALLEL_LEVEL": "64"}
+           "TEST_JOBS": str(test_jobs), "CTEST_PARALLEL_LEVEL": "64",
+           "ODBC_E2E_FULL_TEST_OUTPUT": str(int(full_output))}
     result = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", command], env=env,
         capture_output=True, text=True, timeout=30,
@@ -585,6 +1013,10 @@ foreach ($leg in @('mssql-odbc', 'msodbcsql')) {
     for leg in ("mssql-odbc", "msodbcsql"):
         assert f"{leg} leg executed 5 test(s)" in result.stdout
         assert (build / f"junit-{leg}.xml").is_file()
+        output = ET.parse(build / f"junit-{leg}.xml").findtext(
+            ".//testcase[@name='one']/system-out", ""
+        )
+        assert ("[  PASSED  ] 1 test." in output) == full_output
         records = {
             name: json.loads((build / f"{leg}-{name}.json").read_text(encoding="utf-8"))
             for name in names
@@ -1064,6 +1496,9 @@ printf "concurrent:%s\\n" "${{ODBC_E2E_CONCURRENT:-}}"
         "scripts/test_bump_released_versions.py",
         "scripts/test_bump_mssql_python_release.py",
         "scripts/test_validation_pipeline.py",
+        "scripts/test_perf_lab_runner.py",
+        "scripts/test_github_frontmatter.py",
+        "scripts/test_protocol_docs.py",
     ],
 )
 def test_pipeline_tests_run_in_shared_validation(selector):
@@ -1269,19 +1704,6 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
     python = load_template("test-mssql-python-macos-template.yml")["steps"]
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["timeoutInMinutes"] == 15
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
     joins = [
         next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
         next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
@@ -1440,6 +1862,124 @@ run_bounded 60 bash -c 'sleep 30'
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(("sig", "expected_exit"), [("TERM", 143), ("INT", 130), ("HUP", 129)])
+def test_run_bounded_stops_process_group_on_signal(tmp_path, sig, expected_exit):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    shell_pid_file = tmp_path / "shell.pid"
+    child_pid_file = tmp_path / "child.pid"
+    grand_pid_file = tmp_path / "grand.pid"
+    command = (
+        "set -euo pipefail; "
+        'printf "%s\\n" "$$" > shell.pid.tmp; mv shell.pid.tmp shell.pid; '
+        'trap \'echo "EXIT_RC=$?"\' EXIT; '
+        f"trap 'exit {expected_exit}' {sig}; "
+        ". ./run-bounded.sh; "
+        "run_bounded 60 bash -c '"
+        'trap "" TERM INT HUP; '
+        'printf "%s\\n" "$$" > child.pid.tmp; mv child.pid.tmp child.pid; '
+        'sleep 30 & printf "%s\\n" "$!" > grand.pid.tmp; mv grand.pid.tmp grand.pid; '
+        "wait'"
+    )
+    proc = subprocess.Popen(
+        [_BASH, "-c", command],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    child_pid = ""
+    grand_pid = ""
+    eof_reached = False
+    stdout = ""
+    stderr = ""
+    try:
+        deadline = time.monotonic() + 10
+        while not grand_pid_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, "Shell exited before bounded child started"
+            time.sleep(0.05)
+        assert shell_pid_file.exists() and child_pid_file.exists() and grand_pid_file.exists()
+        shell_pid = shell_pid_file.read_text(encoding="utf-8").strip()
+        child_pid = child_pid_file.read_text(encoding="utf-8").strip()
+        grand_pid = grand_pid_file.read_text(encoding="utf-8").strip()
+        assert child_pid.isdecimal() and grand_pid.isdecimal()
+
+        subprocess.run(
+            [_BASH, "-c", 'kill -s "$1" "$2"', "_", sig, shell_pid],
+            check=True,
+            timeout=10,
+        )
+        rc = proc.wait(timeout=15)
+        child_alive = subprocess.run(
+            [_BASH, "-c", 'kill -0 "$1" 2>/dev/null', "_", child_pid],
+            capture_output=True, text=True, timeout=10,
+        ).returncode == 0
+        grand_alive = subprocess.run(
+            [_BASH, "-c", 'kill -0 "$1" 2>/dev/null', "_", grand_pid],
+            capture_output=True, text=True, timeout=10,
+        ).returncode == 0
+        try:
+            stdout, stderr = proc.communicate(timeout=3)
+            eof_reached = True
+        except subprocess.TimeoutExpired:
+            eof_reached = False
+    finally:
+        for pid in (child_pid, grand_pid):
+            if pid:
+                subprocess.run(
+                    [_BASH, "-c", 'kill -KILL -- "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null || true', "_", pid],
+                    capture_output=True, text=True, timeout=10,
+                )
+        if proc.poll() is None:
+            proc.kill()
+        if not eof_reached:
+            stdout, stderr = proc.communicate(timeout=10)
+
+    assert rc == expected_exit, stdout + stderr
+    assert not child_alive, f"Bounded child survived SIG{sig}"
+    assert not grand_alive, f"Bounded grandchild survived SIG{sig}"
+    assert eof_reached, f"Pipes stayed open after SIG{sig}"
+    assert f"EXIT_RC={expected_exit}" in stdout.splitlines(), stdout + stderr
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(("timed_out", "expected_rc"), [(False, 0), (False, 7), (True, 124)])
+def test_run_bounded_preserves_int_and_hup_traps(tmp_path, timed_out, expected_rc):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    body = "run_bounded 1 sleep 30" if timed_out else f"run_bounded 10 bash -c 'exit {expected_rc}'"
+    command = (
+        "set -euo pipefail; . ./run-bounded.sh; "
+        "trap 'echo prior-int' INT; trap 'echo prior-hup' HUP; "
+        f"if {body}; then rc=0; else rc=$?; fi; "
+        'kill -INT "$$"; kill -HUP "$$"; exit "$rc"'
+    )
+    result = subprocess.run(
+        [_BASH, "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == expected_rc, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert "prior-int" in lines, result.stdout + result.stderr
+    assert "prior-hup" in lines, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_run_bounded_clears_unset_signal_traps_on_return(tmp_path):
+    shutil.copyfile(_ROOT / ".pipeline" / "scripts" / "run-bounded.sh",
+                    tmp_path / "run-bounded.sh")
+    command = (
+        "set -euo pipefail; . ./run-bounded.sh; "
+        "run_bounded 10 true; "
+        'printf "TERM=%s\\nINT=%s\\nHUP=%s\\n" "$(trap -p TERM)" "$(trap -p INT)" "$(trap -p HUP)"'
+    )
+    result = subprocess.run(
+        [_BASH, "-c", command], cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ["TERM=", "INT=", "HUP="]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("finished", [False, True])
 def test_background_step_stop_handles_missing_or_completed_work(tmp_path, finished):
     if finished:
@@ -1507,10 +2047,7 @@ def test_build_template_test_overlap_parameters():
     assert params["backgroundCoverageReport"] == {
         "name": "backgroundCoverageReport", "type": "boolean", "default": False,
     }
-    steps = next(
-        step["${{ if eq(parameters.enableTests, true) }}"] for step in template["steps"]
-        if isinstance(step, dict) and "${{ if eq(parameters.enableTests, true) }}" in step
-    )
+    steps = native_test_steps(template)
     keys = [
         step if isinstance(step, str) else next(iter(step)) if len(step) == 1 else None
         for step in steps
@@ -2068,9 +2605,14 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         command = run[shell]
         assert "rustup toolchain install $(miriToolchain)" in command
         assert "--component miri,rust-src" in command
-        assert f"cargo +$(miriToolchain) miri setup --target {target}" in command
-        assert "cargo +$(miriToolchain) miri nextest run" in command
-        assert command.count("$(miriToolchain)") == 3
+        setup = f"cargo +$(miriToolchain) miri setup --target {target}"
+        fetch = "cargo +$(miriToolchain) fetch"
+        test = "cargo +$(miriToolchain) miri nextest run"
+        assert setup in command
+        assert fetch in command
+        assert test in command
+        assert command.index(setup) < command.index(fetch) < command.index(test)
+        assert command.count("$(miriToolchain)") == 4
         assert "nightly-" not in command
         assert f"--target {target}" in command
         for argument in (
@@ -2079,7 +2621,7 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         ):
             assert argument in command
         if shell == "pwsh":
-            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 3
+            assert command.count("if ($LASTEXITCODE -ne 0) { throw ") == 4
             assert run["env"]["MIRIFLAGS"] == "-Zmiri-seed=0"
         else:
             assert command.count("set -euo pipefail") == 2
@@ -2100,6 +2642,31 @@ def test_miri_is_limited_to_windows_and_linux_x64_pr_jobs():
         assert publish["inputs"]["failTaskOnFailedTests"] is True
         assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
     assert found == expected.keys()
+
+
+def test_linux_x64_frees_dead_builds_before_the_alpine_build():
+    build = next(
+        stage for stage in load_template("validation-stages.yml")["stages"]
+        if stage["stage"] == "Build"
+    )
+    steps = next(job for job in build["jobs"] if job.get("job") == "Build_Linux")["steps"]
+    publish = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Publish ODBC Miri test results (Linux x64)"
+    )
+    free = next(
+        i for i, step in enumerate(steps)
+        if step.get("displayName") == "Free disk space before the Alpine build"
+    )
+    alpine = next(
+        i for i, step in enumerate(steps) if step.get("template") == "build-template-alpine.yml"
+    )
+    assert publish < free < alpine
+    script = steps[free]["bash"]
+    assert "set -euo pipefail" in script
+    assert "target/llvm-cov-target" in script
+    assert "target/miri" in script
+    assert "target/nextest" not in script
 
 
 def test_shared_miri_filter_does_not_require_the_odbc_package():
@@ -2124,10 +2691,6 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert rust["parameters"]["prebuildTests"] is True
     assert rust["parameters"]["backgroundCoverageReport"] is True
     before_test_steps = rust["parameters"]["beforeTestSteps"]
-    cancellation_tests = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
     join_sql = next(
         step for step in before_test_steps
         if step.get("displayName") == "Wait for Colima and SQL Server"
@@ -2136,15 +2699,7 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         step for step in before_test_steps
         if step.get("displayName") == "Verify macOS SQL Server before tests"
     )
-    assert cancellation_tests["displayName"] == (
-        "Run deterministic transport cancellation tests (macOS, pre-SQL)"
-    )
-    assert cancellation_tests["condition"] == _PR
-    assert "cancellation_preserves_a_parser_paused_mid_row" in cancellation_tests["script"]
-    assert (
-        "attention_timeout_while_draining_after_a_partial_row_retires_the_connection"
-        in cancellation_tests["script"]
-    )
+    assert before_test_steps == [join_sql, verify]
     assert join_sql["script"] == (
         'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
     )
@@ -2228,40 +2783,54 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     build = next(stage for stage in stages if stage["stage"] == "Build")
     jobs = {job.get("job"): job for job in build["jobs"]}
 
-    for job_name, display_name, publish_name, command_key in (
-        (
-            "Build_Windows",
-            "Run Python lifecycle tests (Windows)",
-            "Publish Python lifecycle test results (Windows)",
-            "pwsh",
-        ),
-        (
-            "Test_MacOS",
-            "Run Python lifecycle tests (macOS)",
-            "Publish Python lifecycle test results (macOS)",
-            "script",
-        ),
-    ):
-        step = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == display_name
-        )
-        publish = next(
-            item for item in jobs[job_name]["steps"]
-            if item.get("displayName") == publish_name
-        )
-        assert command_key in step
-        assert "tests/run_platform_lifecycle_tests.py" in step[command_key]
-        assert step["condition"] == _PR
-        assert step["timeoutInMinutes"] == 20
-        assert step["env"] == {
-            "SQL_SERVER": "localhost,1433",
-            "SQL_DATABASE": "master",
-            "DB_USERNAME": "sa",
-            "SQL_PASSWORD": "$(SQL_PASSWORD)",
-            "TRUST_SERVER_CERTIFICATE": "true",
-        }
-        assert jobs[job_name]["steps"].index(step) < jobs[job_name]["steps"].index(publish)
+    windows = jobs["Build_Windows"]["steps"]
+    step = next(
+        item for item in windows
+        if item.get("displayName") == "Run Python lifecycle tests (Windows)"
+    )
+    assert "tests/run_platform_lifecycle_tests.py" in step["pwsh"]
+    assert step["condition"] == _PR
+    assert step["timeoutInMinutes"] == 20
+    assert step["env"] == {
+        "SQL_SERVER": "localhost,1433",
+        "SQL_DATABASE": "master",
+        "DB_USERNAME": "sa",
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "TRUST_SERVER_CERTIFICATE": "true",
+    }
+    windows_publish = next(
+        item for item in windows
+        if item.get("displayName") == "Publish Python lifecycle test results (Windows)"
+    )
+    assert windows.index(step) < windows.index(windows_publish)
+
+    macos = jobs["Test_MacOS"]["steps"]
+    template = next(item for item in macos if item.get("template") == "build-template.yml")
+    assert template["parameters"]["runRecoveryAuthTests"] is True
+    assert template["parameters"]["includePythonLifecycleTests"] is True
+    assert all("maturin develop" not in item.get("script", "") for item in macos)
+    recovery = next(
+        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
+        for group in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
+    )
+    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
+    pr_lifecycle = (
+        "${{ if and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(variables['Build.Reason'], 'PullRequest')) }}"
+    )
+    assert combined[pr_lifecycle]["env"] == {
+        "RUN_PLATFORM_LIFECYCLE_TESTS": "true",
+        "LIFECYCLE_SQL_PASSWORD": "$(SQL_PASSWORD)",
+    }
+    assert "env" not in combined
+    assert "env" not in combined["${{ else }}"]
+    lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
+    publish_step = next(item for item in recovery if lifecycle_publish in item)
+    assert recovery.index(combined) < recovery.index(publish_step)
+    macos_publish, = publish_step[lifecycle_publish]
+
+    for publish in (windows_publish, macos_publish):
         assert publish["task"] == "PublishTestResults@2"
         assert publish["condition"] == (
             "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
@@ -2298,12 +2867,36 @@ def test_non_windows_format_installs_rustfmt_first():
     install = next(step for step in branch if step.get("displayName") == "Install Rustfmt")
     fmt = next(
         step for step in branch
-        if step.get("displayName") == "Check Format (workspace + mssql-py-core)"
+        if step.get("displayName") == "Check Format (workspace, mssql-py-core, mssql-mock-tds-py)"
     )
     assert branch.index(install) < branch.index(fmt)
     assert install["script"] == "rustup component add rustfmt"
     assert install["condition"] == fmt["condition"]
     assert install["retryCountOnTaskFailure"] == 3
+
+
+def test_macos_pr_validation_builds_and_exercises_native_js_tooling():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    macos = next(job for job in build["jobs"] if job.get("job") == "Build_MacOS")
+    template = next(
+        step for step in macos["steps"]
+        if step.get("template") == "build-template.yml"
+    )
+    assert template["parameters"]["enableJsBuild"] is True
+    group = next(
+        step["${{ if eq(parameters.enableJsBuild, true) }}"]
+        for step in load_template("build-template.yml")["steps"]
+        if "${{ if eq(parameters.enableJsBuild, true) }}" in step
+    )
+    step = next(step for step in group if step.get("displayName") == "Build JS Integration")
+    command = step["bash"]
+    assert command.startswith("set -e\n")
+    assert command.index("corepack yarn install --immutable") < command.index("corepack yarn build\n")
+    test = "corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs"
+    assert command.index("corepack yarn buildapi") < command.index(test)
+    assert not step.get("continueOnError", False)
+    assert step.get("condition", "succeeded()") == "succeeded()"
 
 
 def test_macos_builds_set_a_supported_deployment_target():

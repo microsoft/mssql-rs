@@ -17,6 +17,7 @@ use tokio_native_tls::TlsStream;
 use tracing::{debug, error, info};
 
 use super::{TlsConnectParams, TlsEngine};
+use crate::connection::connect_stage;
 use crate::connection::transport::certificate_validator;
 use crate::connection::transport::network_transport::Stream;
 use crate::core::{TDS_8_ALPN_PROTOCOL, TdsResult};
@@ -109,17 +110,51 @@ impl TlsEngine for NativeTlsEngine {
                     }
                 }
 
+                // For a diagnostic connection: the certificate the server
+                // presented, whether or not the stack validated it. The stage
+                // is disabled, and the certificate not fetched, unless
+                // something listens. With certificate validation off (`-C`),
+                // OpenSSL verifies neither the chain nor the name, whatever the
+                // hostname setting says.
+                let verified = !params.validation.accept_invalid_certs;
+                let certificate_stage = connect_stage::certificate_stage(
+                    params.host_name,
+                    connect_stage::CertificateChecks {
+                        chain_validated: verified,
+                        name_validated: verified && !params.validation.accept_invalid_hostnames,
+                        pinned: params.server_certificate_path.is_some(),
+                    },
+                );
+                if !certificate_stage.is_disabled() && params.server_certificate_path.is_none() {
+                    match stream
+                        .get_ref()
+                        .peer_certificate()
+                        .ok()
+                        .flatten()
+                        .and_then(|certificate| certificate.to_der().ok())
+                    {
+                        Some(der) => certificate_stage.record(&der),
+                        None => certificate_stage.record_unreadable(),
+                    }
+                }
+
                 if let Some(cert_path) = params.server_certificate_path {
                     info!("Validating server certificate using: {cert_path:?}",);
 
-                    let peer_cert = stream
+                    let server_cert_der = stream
                         .get_ref()
                         .peer_certificate()
-                        .map_err(crate::error::Error::TlsError)?
-                        .ok_or(crate::error::Error::NoServerCertificate)?;
+                        .map_err(crate::error::Error::TlsError)
+                        .and_then(|certificate| {
+                            certificate.ok_or(crate::error::Error::NoServerCertificate)
+                        })
+                        .and_then(|certificate| {
+                            certificate.to_der().map_err(crate::error::Error::TlsError)
+                        })
+                        .inspect_err(|_| certificate_stage.record_unreadable())?;
 
-                    let server_cert_der =
-                        peer_cert.to_der().map_err(crate::error::Error::TlsError)?;
+                    // Recorded before the comparison, so a mismatch has it.
+                    certificate_stage.record(&server_cert_der);
 
                     certificate_validator::validate_server_certificate(
                         cert_path,

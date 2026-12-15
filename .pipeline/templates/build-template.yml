@@ -36,6 +36,11 @@ parameters:
   type: boolean
   default: true
 
+- name: runSqlPoolKeyTests
+  displayName: Run SQL-auth pool-key contracts
+  type: boolean
+  default: false
+
 # Compiles the test binaries in their own step so beforeTestSteps can run
 # between compiling and executing them; the test run then reuses the build.
 - name: prebuildTests
@@ -66,6 +71,16 @@ parameters:
   type: boolean
   default: false
 
+- name: runRecoveryAuthTests
+  displayName: Run Python recovery authentication tests
+  type: boolean
+  default: false
+
+# Requires runRecoveryAuthTests and a job with live SQL Server.
+- name: includePythonLifecycleTests
+  type: boolean
+  default: false
+
 steps:
 - template: coverage-attempt-template.yml
   parameters:
@@ -91,7 +106,7 @@ steps:
 
 - ${{ if and(eq(parameters.enableClippy, true), eq(parameters.osType, 'Windows')) }}:
   - pwsh: ./scripts/bclippy.ps1
-    displayName: Rust Clippy Lint (workspace + mssql-py-core)
+    displayName: Rust Clippy Lint (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if and(eq(parameters.enableClippy, true), eq(parameters.osType, 'MacOS')) }}:
@@ -102,12 +117,12 @@ steps:
 
 - ${{ if and(eq(parameters.enableClippy, true), ne(parameters.osType, 'Windows')) }}:
   - script: ./scripts/bclippy.sh
-    displayName: Rust Clippy Lint (workspace + mssql-py-core)
+    displayName: Rust Clippy Lint (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.osType, 'Windows') }}:
   - pwsh: ./scripts/bfmt.ps1
-    displayName: Check Format (workspace + mssql-py-core)
+    displayName: Check Format (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Debug'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if ne(parameters.osType, 'Windows') }}:
@@ -119,7 +134,7 @@ steps:
     retryCountOnTaskFailure: 3
 
   - script: ./scripts/bfmt.sh
-    displayName: Check Format (workspace + mssql-py-core)
+    displayName: Check Format (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Debug'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.osType, 'Linux') }}:
@@ -147,6 +162,10 @@ steps:
     displayName: Build ODBC Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.enableTests, false), eq(parameters.runSqlPoolKeyTests, true)) }}:
+  - script: ./.pipeline/scripts/install-coverage-tools-macos.sh --nextest-only
+    displayName: Install nextest (SQL-auth pool-key contracts)
+
 - ${{ if eq(parameters.enableTests, true) }}:
   # The hosted macOS agent took up to ~10 minutes to compile these from source
   # and would sometimes time out, so install the published prebuilt binaries
@@ -154,12 +173,18 @@ steps:
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - script: ./.pipeline/scripts/install-coverage-tools-macos.sh
       displayName: Install llvm-cov and nextest
-      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+      ${{ if eq(parameters.runSqlPoolKeyTests, false) }}:
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ if ne(parameters.osType, 'MacOS') }}:
     - script: cargo install cargo-llvm-cov --version 0.6.16 --locked && cargo install cargo-nextest --version 0.9.99 --locked
       displayName: Install llvm-cov and nextest 
       condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+
+    - ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+      - script: cargo install cargo-nextest --version 0.9.99 --locked
+        displayName: Install nextest (SQL-auth pool-key contracts)
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
 
   # Generate test certificates for mock TDS server TLS tests
   - ${{ if eq(parameters.osType, 'Windows') }}:
@@ -201,11 +226,36 @@ steps:
       testResultsFiles: $(Build.SourcesDirectory)/target/nextest/ci/junit.xml
       testRunTitle: $(System.PhaseName)
 
-  - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_)" --run-ignored only --profile pool-sql --no-fail-fast
+- ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+  # When both suites run in one job, share the interpreter to reuse the Rust build.
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pool-key-venv'
+        python -m venv $venv
+        if ($LASTEXITCODE -ne 0) { throw "Python virtualenv creation failed (exit $LASTEXITCODE)" }
+        $python = Join-Path $venv 'Scripts\python.exe'
+        & $python -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        if ($LASTEXITCODE -ne 0) { throw "mssql-python install failed (exit $LASTEXITCODE)" }
+        Write-Host "##vso[task.setvariable variable=POOL_KEY_PYTHON]$python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
+  - ${{ else }}:
+    - script: |
+        set -euo pipefail
+        venv="$(Agent.TempDirectory)/pool-key-venv"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        echo "##vso[task.setvariable variable=POOL_KEY_PYTHON]$venv/bin/python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
+
+- ${{ if eq(parameters.enableTests, true) }}:
+  - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql --no-fail-fast
     workingDirectory: "$(Build.SourcesDirectory)/mssql-py-core"
-    displayName: Run pool contracts and live SQL tests (mssql-py-core)
+    displayName: Run pool contracts, stack regression and live SQL tests (mssql-py-core)
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
+      ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+        PYO3_PYTHON: $(POOL_KEY_PYTHON)
       SQL_PASSWORD: $(SQL_PASSWORD)
       DB_HOST: localhost
       DB_PORT: '1433'
@@ -223,6 +273,23 @@ steps:
       testRunTitle: $(System.PhaseName)-PyCore-Pool
       failTaskOnFailedTests: true
 
+- ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+  # Runs on PR and CI builds; it needs no SQL Server.
+  - script: $(POOL_KEY_PYTHON) .pipeline/scripts/run-sql-pool-keys.py
+    displayName: Run SQL-auth pool-key contracts (mssql-py-core)
+    condition: succeeded()
+
+  - task: PublishTestResults@2
+    displayName: Publish SQL-auth pool-key contract results (mssql-py-core)
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-key/junit.xml
+      testRunTitle: $(System.PhaseName)-PyCore-PoolKey
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+
+- ${{ if eq(parameters.enableTests, true) }}:
   - ${{ if eq(parameters.osType, 'Linux') }}:
     - bash: |
         echo "Running Python tests for mssql-py-core..."
@@ -331,7 +398,25 @@ steps:
       artifactName: "CoberturaCoverageOdbcE2E_Windows_$(coverageAttempt.value)"
 
 - ${{ if eq(parameters.enableJsBuild, true) }}:
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $cmake = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.CMake.Project -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+          if (-not $cmake) { throw 'CMake not found on PATH or in Visual Studio.' }
+          Write-Host "##vso[task.prependpath]$(Split-Path $cmake)"
+        }
+      displayName: Expose CMake for JS source dependencies
+  - ${{ if eq(parameters.osType, 'MacOS') }}:
+    - bash: |
+        set -e
+        if ! command -v cmake >/dev/null 2>&1; then
+          brew install cmake
+        fi
+      displayName: Install CMake for JS source dependencies
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -339,23 +424,30 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm install 22.23.5 || exit $?
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       pwd
-      yarn install
-      yarn build
+      corepack yarn install --immutable
+      corepack yarn build
       echo "Generated files:"
       ls lib/generated
       echo "Check for formatting"
-      yarn format:check
+      corepack yarn format:check
       echo "Compiling Typescript files"
-      yarn buildapi 
+      corepack yarn buildapi
+      corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs
     displayName: Build JS Integration
     env:
       RUST_BACKTRACE: full
+      ${{ if eq(parameters.osType, 'Windows') }}:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.longpaths
+        GIT_CONFIG_VALUE_0: 'true'
 
 - ${{ if eq(parameters.enableJsTest, true) }}:
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -363,10 +455,10 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       echo "Run Tests"
-      yarn testci > junit.xml 
+      corepack yarn testci > junit.xml
     displayName: Test JS Integration
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
@@ -380,3 +472,43 @@ steps:
       testResultsFormat: "JUnit"
       testResultsFiles: $(Build.SourcesDirectory)/mssql-js/junit.xml
       testRunTitle: $(System.PhaseName)-Js
+
+- ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.13'
+      addToPath: true
+    displayName: Use Python 3.13 for recovery authentication tests
+
+  - pwsh: |
+      $ErrorActionPreference = 'Stop'
+      python .pipeline/scripts/run_recovery_auth_tests.py
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ${{ if and(eq(parameters.includePythonLifecycleTests, true), eq(variables['Build.Reason'], 'PullRequest')) }}:
+      displayName: Build extensions and run Python recovery and lifecycle tests
+      env:
+        RUN_PLATFORM_LIFECYCLE_TESTS: 'true'
+        LIFECYCLE_SQL_PASSWORD: $(SQL_PASSWORD)
+    ${{ else }}:
+      displayName: Build extensions and verify Python recovery authentication
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    displayName: Publish Python recovery-authentication results
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/recovery-auth-junit.xml
+      testRunTitle: $(System.PhaseName)-PythonRecoveryAuth
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+
+  - ${{ if eq(parameters.includePythonLifecycleTests, true) }}:
+    - task: PublishTestResults@2
+      displayName: Publish Python lifecycle test results (macOS)
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
+        testRunTitle: $(System.PhaseName)-PythonLifecycle
+        failTaskOnFailedTests: true
+        failTaskOnMissingResultsFile: false

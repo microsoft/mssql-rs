@@ -168,15 +168,16 @@ Localized, in the effective locale:
   message);
 - the prose of the **JSON report** (`--format json`) that sqlcmd owns: the
   top-level `sharingWarning`, `exitCategory.meaning`, `checks[].detail`,
-  `findings[].text`, `limitations`, `specialistDomain.note`, the wording of
-  `client.osVersion`, and sqlcmd's own `errors[].message`.
+  `findings[].text`, `limitations`, `reviewBeforeSharing`, `specialistDomain.note`, the wording of
+  `client.osVersion`, and sqlcmd's own `errors[].message` (including the
+  plain wording of diagnose's own TLS, client and security errors).
 
 Not localized:
 
 - JSON keys, enum and status values, check and depth ids, codes, exit codes
   and `contractVersion`: tools match on these, in every locale.
-- Text from SQL Server, the operating system or `mssql-tds`, which arrives in
-  its own language (as `errors[].message` in JSON).
+- Text from SQL Server or the operating system, which arrives in its own
+  language (as `errors[].message` in JSON).
 - The ODBC driver's wording the error lines reuse (`TCP Provider: ...`,
   `Named Pipes Provider: ...`, SNI's errors, the driver's summaries, in text and
   in `errors[].text`): it stays the en-US driver's, verbatim, in every locale.

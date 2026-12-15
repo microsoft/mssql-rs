@@ -128,7 +128,11 @@ stages:
       poolName: ${{ parameters.poolName }}
       poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
       instanceId: build_arm
-      expectedSentinels: build_arm,build_win_arm
+      expectedConsumers:
+        - job: Build_Linux_ARM.__default
+          sentinel: build_arm
+        - job: Build_Windows_Arm.__default
+          sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
   - job: Build_Windows
@@ -153,10 +157,11 @@ stages:
       - template: install-dependencies.yml
         parameters:
           osType: Windows
+          enableJsDeps: false
       # Packaging and artifact gates must be tested even when PR runs skip them.
       - pwsh: |
           python -m pip install --quiet pytest pyyaml packaging
-          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py -q
+          python -m pytest scripts/test_inject_odbc.py scripts/test_verify_python_wheels.py scripts/test_release_pipeline.py scripts/test_validation_pipeline.py scripts/test_macos_deployment_target.py scripts/test_shared_sql_credentials.py scripts/test_repair_glibc_wheels.py scripts/test_bump_released_versions.py scripts/test_bump_mssql_python_release.py scripts/test_python_wheel_install.py scripts/test_coverage_report.py scripts/test_ghcr_parameters.py scripts/test_sync_pipeline.py scripts/test_benchmark_pipeline.py scripts/test_docker_cargo_run.py scripts/test_sql_pool_keys_runner.py scripts/test_perf_lab_runner.py scripts/test_github_frontmatter.py scripts/test_protocol_docs.py -q
         displayName: 'Unit test packaging scripts and pipeline configuration'
       - template: build-template.yml
         parameters:
@@ -164,6 +169,8 @@ stages:
           buildType: ${{ parameters.buildType }}
           testFilter: -E "not (test(connectivity))"
           enableOdbcE2E: true
+          runSqlPoolKeyTests: true
+          runRecoveryAuthTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
@@ -209,6 +216,8 @@ stages:
           if ($LASTEXITCODE -ne 0) { throw "Miri toolchain installation failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri setup --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Miri sysroot setup failed (exit $LASTEXITCODE)" }
+          cargo +$(miriToolchain) fetch
+          if ($LASTEXITCODE -ne 0) { throw "Cargo dependency fetch failed (exit $LASTEXITCODE)" }
           cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib `
             --target x86_64-pc-windows-msvc --profile miri-odbc --no-fail-fast --no-tests=fail
           if ($LASTEXITCODE -ne 0) { throw "ODBC Miri tests failed (exit $LASTEXITCODE)" }
@@ -377,7 +386,7 @@ stages:
           python3 -m venv "$AGENT_TEMPDIRECTORY/pipeline-script-tests"
           TEST_PYTHON="$AGENT_TEMPDIRECTORY/pipeline-script-tests/bin/python"
           "$TEST_PYTHON" -m pip install --quiet pytest pyyaml
-          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py -q
+          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py -q
         displayName: Unit test Bash pipeline scripts
       - bash: |
           set -euo pipefail
@@ -411,6 +420,7 @@ stages:
           architecture: x64
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
+          runRecoveryAuthTests: true
           enableJsBuild: true
           enableJsTest: true
           additionalPythonTestArgs: '--coverage'
@@ -430,6 +440,7 @@ stages:
               source "$HOME/.cargo/env"
               rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
               cargo +$(miriToolchain) miri setup --target x86_64-unknown-linux-gnu
+              cargo +$(miriToolchain) fetch
               cargo +$(miriToolchain) miri nextest run --frozen --package mssqlodbc --lib \
                 --target x86_64-unknown-linux-gnu --profile miri-odbc --no-fail-fast --no-tests=fail
             '
@@ -444,6 +455,15 @@ stages:
           testRunTitle: ODBC Miri (Linux x64)
           failTaskOnFailedTests: true
           failTaskOnMissingResultsFile: true
+      # The agent's single 98 GB disk holds the workspace and Docker storage, and
+      # the musl build below adds ~20 GB to the ~80% already used. Both builds
+      # dropped here are dead once their reports are published.
+      - bash: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf "$(Build.SourcesDirectory)/target/llvm-cov-target" "$(Build.SourcesDirectory)/target/miri"
+          df -h /
+        displayName: Free disk space before the Alpine build
       - template: build-template-alpine.yml
         parameters:
           osType: Linux
@@ -528,7 +548,7 @@ stages:
           buildImage: 'ghcr.io/microsoft/mssql-rs/python-build/manylinux_2_28_aarch64_rust:latest'
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
-    displayName: Build MacOS
+    displayName: Build and test macOS (no SQL Server)
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest
@@ -537,6 +557,8 @@ stages:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       - template: cargo-authenticate-template.yml
         parameters:
           osType: MacOS
@@ -548,10 +570,10 @@ stages:
           osType: MacOS
           buildType: ${{ parameters.buildType }}
           testFilter: -E 'not (test(connectivity))'
-          # JS build and macOS wheels dominate this job's runtime and nothing in a
-          # PR run consumes their output, so they only run on CI (non-PR) builds.
-          enableJsBuild: ${{ ne(variables['Build.Reason'], 'PullRequest') }}
+          # Git-prepared JS security dependencies need actual macOS qualification.
+          enableJsBuild: true
           enableTests: false
+          runSqlPoolKeyTests: true
       - ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         - template: build-python-wheels-template.yml
           parameters:
@@ -572,6 +594,8 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
       TRUST_SERVER_CERTIFICATE: 'true'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       # Colima and SQL Server come up in the background while the Rust tests
       # compile; beforeTestSteps joins them once the binaries are built.
       - template: sql-setup-template.yml
@@ -583,6 +607,7 @@ stages:
       - template: install-dependencies.yml
         parameters:
           osType: MacOS
+          enableJsDeps: false
       - template: build-template.yml
         parameters:
           osType: MacOS
@@ -590,17 +615,12 @@ stages:
           testFilter: -E 'not (test(connectivity))'
           enableClippy: false
           prebuildTests: true
+          runRecoveryAuthTests: true
+          includePythonLifecycleTests: true
           # The report takes ~12 minutes here and needs only the Rust test
           # data, so it runs alongside the ODBC e2e suite below.
           backgroundCoverageReport: true
           beforeTestSteps:
-            - script: |
-                set -euo pipefail
-                cargo nextest run --frozen --package mssql-tds --all-features --lib \
-                  -E 'test(cancellation_preserves_a_parser_paused_mid_row) | test(attention_timeout_while_draining_after_a_partial_row_retires_the_connection)'
-              displayName: Run deterministic transport cancellation tests (macOS, pre-SQL)
-              condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-              timeoutInMinutes: 15
             # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
             - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
               displayName: 'Wait for Colima and SQL Server'
@@ -619,32 +639,6 @@ stages:
               displayName: 'Verify macOS SQL Server before tests'
               env:
                 SQL_PASSWORD: $(SQL_PASSWORD)
-      - script: |
-          set -euo pipefail
-          python -m venv "$AGENT_TEMPDIRECTORY/pycore-platform-venv"
-          source "$AGENT_TEMPDIRECTORY/pycore-platform-venv/bin/activate"
-          python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
-          cd mssql-py-core
-          maturin develop
-          python tests/run_platform_lifecycle_tests.py
-        displayName: Run Python lifecycle tests (macOS)
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        timeoutInMinutes: 20
-        env:
-          SQL_SERVER: localhost,1433
-          SQL_DATABASE: master
-          DB_USERNAME: sa
-          SQL_PASSWORD: $(SQL_PASSWORD)
-          TRUST_SERVER_CERTIFICATE: 'true'
-      - task: PublishTestResults@2
-        displayName: Publish Python lifecycle test results (macOS)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
-          testRunTitle: $(System.PhaseName)-PythonLifecycle
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: false
       - script: |
           set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
@@ -935,53 +929,6 @@ stages:
   condition: and(not(canceled()), eq(dependencies.InitializeValidation.result, 'Succeeded'), eq('${{ parameters.RunFuzz }}', 'false'), eq('${{ parameters.RunLongHaul }}', 'false'), or(ne(variables['Build.Reason'], 'PullRequest'), ne(dependencies.InitializeValidation.outputs['Initialize.SetDuplicateState.skipDuplicate'], 'true')))
   displayName: Build mssql-python
   jobs:
-  - job: Test_SQL_Pool_Keys
-    displayName: SQL-auth pool-key contracts
-    timeoutInMinutes: 90
-    strategy:
-      matrix:
-        Windows:
-          poolKeyImage: windows-latest
-        Linux:
-          poolKeyImage: ubuntu-latest
-        MacOS:
-          poolKeyImage: macOS-latest
-    pool:
-      name: Azure Pipelines
-      vmImage: $(poolKeyImage)
-    steps:
-      - task: UsePythonVersion@0
-        inputs:
-          versionSpec: '3.13'
-          addToPath: true
-        displayName: Use Python 3.13
-      - script: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-        condition: and(succeeded(), eq(variables['Agent.OS'], 'Linux'))
-        displayName: Install Linux native crypto dependencies
-      - pwsh: |
-          $cargoHome = $env:CARGO_HOME
-          if ([string]::IsNullOrWhiteSpace($cargoHome)) {
-            $cargoHome = Join-Path $HOME '.cargo'
-          }
-          $cargoBin = Join-Path $cargoHome 'bin'
-          Write-Host "##vso[task.prependpath]$cargoBin"
-        displayName: Add Rust tools to PATH
-      - script: cargo install cargo-nextest --version 0.9.99 --locked
-        displayName: Install nextest
-      - script: python -m pip install --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
-        displayName: Install latest supported Python consumer
-      - script: python .pipeline/scripts/run-sql-pool-keys.py
-        displayName: Verify native and real-parser key contracts
-      - task: PublishTestResults@2
-        condition: succeededOrFailed()
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: '**/nextest/ci/junit.xml'
-          testRunTitle: SQL pool-key contracts $(Agent.OS)
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: true
-        displayName: Publish key-contract test results
-
   - job: Build_mssql_python_MacOS
     displayName: Build mssql-python macOS (cross-repo)
     timeoutInMinutes: 120
@@ -1048,7 +995,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Musl_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Musl_x64.artifactName'] ]
         nameSuffix: _musl
         matrix:
           Alpine3_18:
@@ -1069,7 +1016,8 @@ stages:
     # host. In shared mode this stage owns ONE host (shared_musl) that both
     # matrices consume, so we don't allocate a second SQL host agent. Each
     # matrix publishes its own teardown sentinels (ODBC prefixed 'odbc_'); the
-    # host releases once every expected sentinel arrives.
+    # host tracks job results and fails with any failed consumer so failed-job
+    # reruns restart it.
     - ${{ if eq(parameters.sqlInstanceMode, 'shared') }}:
       - template: sql-host-template.yml
         parameters:
@@ -1077,7 +1025,15 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared_musl
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'Alpine3_18,Alpine3_21,odbc_Alpine3_18,odbc_Alpine3_21'
+          expectedConsumers:
+            - job: Test_Matrix_alpine_arm64.Alpine3_18
+              sentinel: Alpine3_18
+            - job: Test_Matrix_alpine_arm64.Alpine3_21
+              sentinel: Alpine3_21
+            - job: Test_Odbc_Matrix_arm64.Alpine3_18
+              sentinel: odbc_Alpine3_18
+            - job: Test_Odbc_Matrix_arm64.Alpine3_21
+              sentinel: odbc_Alpine3_21
       - template: test-matrix-template-alpine_arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1106,7 +1062,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1142,7 +1098,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1193,7 +1149,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Linux_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Linux_x64.artifactName'] ]
         matrix:
           DebianBookworm:
             container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1214,7 +1170,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_glibc228_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_glibc228_x64.artifactName'] ]
         nameSuffix: _glibc228
         matrix:
           RHEL8:
@@ -1241,7 +1197,31 @@ stages:
           poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
           instanceId: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          expectedSentinels: 'DebianBookworm,AzLinux3,RHEL9,OracleLinux9,SLES15,Ubuntu22,Ubuntu24,odbc_DebianBookworm,odbc_Ubuntu22,odbc_Ubuntu24,odbc_AzLinux3,odbc_RHEL8'
+          expectedConsumers:
+            - job: Test_Matrix_arm64.DebianBookworm
+              sentinel: DebianBookworm
+            - job: Test_Matrix_arm64.AzLinux3
+              sentinel: AzLinux3
+            - job: Test_Matrix_arm64.RHEL9
+              sentinel: RHEL9
+            - job: Test_Matrix_arm64.OracleLinux9
+              sentinel: OracleLinux9
+            - job: Test_Matrix_arm64.SLES15
+              sentinel: SLES15
+            - job: Test_Matrix_arm64.Ubuntu22
+              sentinel: Ubuntu22
+            - job: Test_Matrix_arm64.Ubuntu24
+              sentinel: Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.DebianBookworm
+              sentinel: odbc_DebianBookworm
+            - job: Test_Odbc_Matrix_arm64.Ubuntu22
+              sentinel: odbc_Ubuntu22
+            - job: Test_Odbc_Matrix_arm64.Ubuntu24
+              sentinel: odbc_Ubuntu24
+            - job: Test_Odbc_Matrix_arm64.AzLinux3
+              sentinel: odbc_AzLinux3
+            - job: Test_Odbc_Matrix_glibc228_arm64.RHEL8
+              sentinel: odbc_RHEL8
       - template: test-matrix-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1284,7 +1264,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1301,7 +1281,7 @@ stages:
       # glibc-2.28 arm64 track: driver + ctest prebuilt on manylinux_2_28 aarch64
       # (glibc 2.28, OpenSSL 1.1) so they load on RHEL 8 / UBI 8 arm64. Shares the
       # same cross-pool x64 SQL host; teardown sentinel odbc_RHEL8 is enumerated
-      # in the shared host's expectedSentinels above.
+      # in the shared host's expectedConsumers above.
       - template: test-matrix-odbc-template-arm64.yml
         parameters:
           sqlHostPoolName: ${{ parameters.poolName }}
@@ -1314,7 +1294,7 @@ stages:
           nameSuffix: _glibc228
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
@@ -1361,7 +1341,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1387,7 +1367,7 @@ stages:
           sentinelPrefix: 'odbc_'
           nameSuffix: _glibc228
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
@@ -1495,15 +1475,26 @@ stages:
           [ -f "$py" ] && inputs+=("$py::mssql-py-core")
           pyrust="$(Pipeline.Workspace)/cov-pycore-rust/pycore-rust-cobertura.xml"
           [ -f "$pyrust" ] && inputs+=("$pyrust::mssql-py-core")
+          # Coverage runs only after a successful PR Build, which always produces the
+          # Windows Rust report, so no inputs at all means broken artifact plumbing.
           if [ ${#inputs[@]} -eq 0 ]; then
-            echo "##vso[task.logissue type=warning]No coverage inputs found to merge"
-            exit 0
+            echo "##vso[task.logissue type=error]No coverage inputs found to merge"
+            exit 1
           fi
+          echo "##vso[task.setvariable variable=coverageInputs]true"
           python3 .pipeline/scripts/merge-cobertura.py \
             --output "$(Build.SourcesDirectory)/target/cobertura.xml" \
             "${inputs[@]}"
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
+      # An agent that ends the merge step early still reports it as succeeded, which
+      # skips every publish step and leaves the GitHub coverage report waiting for an
+      # artifact that never arrives. Fail here instead.
+      - bash: |
+          echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
+          exit 1
+        condition: and(succeeded(), eq(variables['coverageInputs'], 'true'), ne(variables['coverageMerged'], 'true'))
+        displayName: Fail when merged coverage is missing
       - task: PublishPipelineArtifact@1
         condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
         displayName: Publish merged Cobertura coverage artifact

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -11,7 +12,9 @@ use mssql_tds::connection::{
 };
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::CancelHandle;
+use tokio::time::Instant;
 
+use super::auth::RecoveryAuth;
 use super::error::{OpenError, PoolError, PoolResult};
 
 /// Accepts the key adapter's fingerprint, never a connection string or token.
@@ -65,10 +68,42 @@ impl fmt::Debug for AuthBinding {
 pub(crate) enum TokenExpiry {
     /// No token-expiry policy applies to this authentication method.
     NonToken,
-    /// Known UTC expiry supplied by the authentication adapter.
-    Known(DateTime<Utc>),
+    /// Known validity captured from the successful login attempt.
+    Known(TokenValidity),
     /// A raw token's expiry is unknown, not unlimited.
     UnknownRawToken,
+}
+
+/// Keeps the original monotonic bound through idle storage, so a wall-clock
+/// rollback cannot extend reuse.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TokenValidity {
+    pub(crate) utc: DateTime<Utc>,
+    deadline: Instant,
+}
+
+impl TokenValidity {
+    pub(crate) fn new(utc: DateTime<Utc>, margin: Duration) -> PoolResult<Self> {
+        let now = Instant::now();
+        let remaining = (utc - Utc::now())
+            .to_std()
+            .map_err(|_| PoolError::TokenExpired)?;
+        let deadline = now.checked_add(remaining).ok_or(PoolError::TokenExpired)?;
+        let validity = Self { utc, deadline };
+        validity.verify(margin)?;
+        Ok(validity)
+    }
+
+    pub(crate) fn verify(&self, margin: Duration) -> PoolResult<()> {
+        if !(self.utc - Utc::now())
+            .to_std()
+            .is_ok_and(|remaining| remaining > margin)
+            || self.deadline.saturating_duration_since(Instant::now()) <= margin
+        {
+            return Err(PoolError::TokenExpired);
+        }
+        Ok(())
+    }
 }
 
 /// Authentication binding and expiry reported by a physical open.
@@ -92,6 +127,7 @@ impl AuthMetadata {
 pub(crate) struct ConnectSpec {
     context: ClientContext,
     expected_auth: AuthBinding,
+    managed_identity_tenant: Option<String>,
 }
 
 impl ConnectSpec {
@@ -100,7 +136,25 @@ impl ConnectSpec {
         Self {
             context,
             expected_auth,
+            managed_identity_tenant: None,
         }
+    }
+
+    /// The tenant must come from trusted configuration, not FEDAUTHINFO or token claims.
+    pub(crate) fn user_assigned_identity(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        tenant: String,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            managed_identity_tenant: Some(tenant),
+        }
+    }
+
+    pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
+        self.managed_identity_tenant.as_deref()
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -112,20 +166,23 @@ impl ConnectSpec {
 
     pub(super) fn validate_pool(&self) -> PoolResult<()> {
         let context = self.context();
-        if context.connect_retry_count != 0 {
-            return Err(PoolError::InvalidRequest {
-                field: "connect_retry_count",
-                reason: "pooled sessions require zero",
-            });
-        }
-        if context.tds_authentication_method != TdsAuthenticationMethod::Password
+        let supported = match context.tds_authentication_method {
+            TdsAuthenticationMethod::Password => self.managed_identity_tenant.is_none(),
+            TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
+                self.managed_identity_tenant.is_some()
+                    && uuid::Uuid::try_parse(&context.user_name).is_ok()
+                    && context.password.is_empty()
+            }
+            _ => false,
+        };
+        if !supported
             || context.access_token.is_some()
             || !context.auth_method_map.is_empty()
             || !context.change_password.is_empty()
         {
             return Err(PoolError::InvalidRequest {
                 field: "authentication",
-                reason: "only SQL password login is enabled for pooled sessions",
+                reason: "only SQL password or prepared user-assigned managed identity is enabled",
             });
         }
         if context.column_encryption_setting != ColumnEncryptionSetting::Disabled {
@@ -144,11 +201,32 @@ impl ConnectSpec {
 pub(crate) struct OpenedConnection {
     client: TdsClient,
     auth: AuthMetadata,
+    recovery: Option<RecoveryAuth>,
 }
 
 impl OpenedConnection {
     pub(crate) fn new(client: TdsClient, auth: AuthMetadata) -> Self {
-        Self { client, auth }
+        Self {
+            client,
+            auth,
+            recovery: None,
+        }
+    }
+
+    pub(super) fn with_recovery(
+        client: TdsClient,
+        auth: AuthMetadata,
+        recovery: RecoveryAuth,
+    ) -> Self {
+        Self {
+            client,
+            auth,
+            recovery: Some(recovery),
+        }
+    }
+
+    pub(super) fn recovery_auth(&self) -> Option<&RecoveryAuth> {
+        self.recovery.as_ref()
     }
 
     /// Transfers the client and authentication metadata to their next owner.
@@ -160,15 +238,31 @@ impl OpenedConnection {
         &mut self.client
     }
 
-    pub(super) fn verify_auth(&self, spec: &ConnectSpec) -> PoolResult<()> {
-        self.auth.verify_binding(spec.expected_auth())?;
-        if self.auth.expiry != TokenExpiry::NonToken {
-            return Err(PoolError::InvalidRequest {
-                field: "authentication",
-                reason: "token pooling is not enabled",
-            });
+    pub(crate) fn token_validity(&self) -> Option<TokenValidity> {
+        match &self.auth.expiry {
+            TokenExpiry::Known(validity) => Some(validity.clone()),
+            TokenExpiry::NonToken | TokenExpiry::UnknownRawToken => None,
         }
+    }
+
+    pub(super) fn record_auth(&mut self, auth: AuthMetadata) -> PoolResult<()> {
+        auth.verify_binding(&self.auth.binding)?;
+        self.auth = auth;
         Ok(())
+    }
+
+    pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
+        self.auth.verify_binding(spec.expected_auth())?;
+        match (&self.auth.expiry, spec.managed_identity_tenant()) {
+            (TokenExpiry::NonToken, None) => Ok(()),
+            (TokenExpiry::Known(validity), Some(_)) if self.recovery.is_some() => {
+                validity.verify(margin)
+            }
+            _ => Err(PoolError::InvalidRequest {
+                field: "authentication",
+                reason: "login metadata does not match the prepared authentication mode",
+            }),
+        }
     }
 }
 
@@ -246,7 +340,10 @@ mod tests {
         let other = AuthBinding::new(vec![2].into_boxed_slice()).unwrap();
         for expiry in [
             TokenExpiry::NonToken,
-            TokenExpiry::Known(Utc::now()),
+            TokenExpiry::Known(
+                TokenValidity::new(Utc::now() + chrono::Duration::hours(1), Duration::ZERO)
+                    .unwrap(),
+            ),
             TokenExpiry::UnknownRawToken,
         ] {
             let metadata = AuthMetadata {
@@ -301,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn sql_factory_honors_cancelled_login_without_opening_a_transport() {
-        let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+        let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Cancellation fixture never opens a transport.
         context.user_name = "test-user".into();
         context.password = "test-password".into();
         context.connect_retry_count = 0;
@@ -334,7 +431,10 @@ mod tests {
         client.mark_connection_dead();
         let auth = AuthMetadata {
             binding: AuthBinding::new(vec![0, 255, 0].into_boxed_slice()).unwrap(),
-            expiry: TokenExpiry::Known(DateTime::UNIX_EPOCH),
+            expiry: TokenExpiry::Known(
+                TokenValidity::new(Utc::now() + chrono::Duration::hours(1), Duration::ZERO)
+                    .unwrap(),
+            ),
         };
         let opened = OpenedConnection::new(client, auth.clone());
         let (client, returned_auth) = opened.into_parts();

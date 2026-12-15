@@ -9,11 +9,19 @@ import contextvars
 import gc
 import sys
 import threading
+import time
+import traceback
 import warnings
+import weakref
 from types import SimpleNamespace
 
 import mssql_py_core
 import pytest
+
+try:
+    import mssql_mock_tds
+except ImportError:
+    mssql_mock_tds = None
 
 
 MODES = [
@@ -424,8 +432,16 @@ def test_cancel_connect_does_not_abandon_owned_cleanup(
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("completion_queued", [False, True])
 def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation(
-    builtin_context, builtin_sdk, mock_tds_server, monkeypatch, owned, completion_queued
+    builtin_context, builtin_sdk, mock_tds_server, monkeypatch, capfd, owned, completion_queued
 ):
+    harness = getattr(mssql_py_core, "_EntraRecoveryAuth", None)
+    if harness is None:
+        pytest.skip("requires a debug build with recovery authentication test hooks")
+    collector = harness()
+    release_native = threading.Event()
+    references = []
+    releases = []
+
     async def run():
         loop = asyncio.get_running_loop()
         closing = asyncio.Event()
@@ -445,6 +461,8 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
                 ):
                     native_settled_sync.set()
                     loop.call_soon_threadsafe(native_settled.set)
+                    # Force native publication to occur after observer-loop shutdown.
+                    releases.append(release_native.wait(10))
 
         async def close(instance):
             closing.set()
@@ -467,6 +485,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
 
             options["token_provider"] = DefaultAzureCredential()
         future = connect(context, **options)
+        references.append(weakref.ref(future))
         await asyncio.wait_for(closing.wait(), 2)
         # Withhold the runtime bridge's cancellation callback to model a busy
         # Tokio executor; the caller-loop authentication callback must suffice.
@@ -493,7 +512,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
                     return call_soon(complete_before_observer, context=context)
                 return call_soon(callback, *args, context=context)
 
-            monkeypatch.setattr(loop, "call_soon", queue_completion)
+            patch.setattr(loop, "call_soon", queue_completion)
         else:
             future.cancel()
         release.set()
@@ -505,8 +524,24 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
         assert builtin_sdk.instances[0].close_calls == (1 if owned else 0)
         assert not mock_tds_server.has_received_token(builtin_sdk.instances[0].token)
         assert any("token acquisition cancelled" in message for message in messages)
+        # Resume withheld delivery cancellation before closing the observer loop.
+        for callback in callbacks:
+            callback(future)
 
-    asyncio.run(run())
+    try:
+        with monkeypatch.context() as patch:
+            asyncio.run(run())
+    finally:
+        release_native.set()
+    deadline = time.monotonic() + 2
+    while references[0]() is not None:
+        collector.collect_python_references()
+        gc.collect()
+        assert time.monotonic() < deadline, "Native connect delivery did not settle"
+        time.sleep(0)
+    assert releases == [True]
+    assert not mock_tds_server.has_received_token(builtin_sdk.instances[0].token)
+    assert "Event loop is closed" not in capfd.readouterr().err
 
 
 def test_login_timeout_still_closes_owned_credential(builtin_context, builtin_sdk):
@@ -869,5 +904,750 @@ def test_actual_sdk_construction_and_close_without_token_network(
         connection = await connect(dict(builtin_context, authentication=mode, **options))
         await connection.close()
         assert len(closed) == 1
+
+    asyncio.run(run())
+
+# Pooled user-assigned managed identity through the private async pool. Credentials are
+# synthetic and the mock server uses plaintext loopback TCP, so these cover native ownership
+# and keying, not TLS or a real Entra identity.
+
+CLIENT_ID = "11111111-2222-3333-4444-555555555555"
+OTHER_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
+# The tenant in the mock server's FEDAUTHINFO authority.
+TENANT = "test-tenant"
+
+
+def identity_pool(**overrides):
+    settings = dict(max_size=1, acquire_timeout=10, cleanup_timeout=10, shutdown_timeout=10)
+    settings.update(overrides)
+    return mssql_py_core._AsyncPool(**settings)
+
+
+def pooled_connect(context, pool, *, tenant=TENANT, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return mssql_py_core.PyAsyncConnection.connect(
+            context, autocommit=True, pool=pool, managed_identity_tenant=tenant, **kwargs
+        )
+
+
+async def select_one(connection):
+    cursor = connection.cursor()
+    try:
+        await cursor.execute("SELECT 1", use_prepare=False)
+        assert await cursor.fetchone() == (1,)
+    finally:
+        await cursor.close()
+
+
+@pytest.fixture
+def server():
+    if mssql_mock_tds is None:
+        pytest.skip("mssql_mock_tds is not installed")
+    server = mssql_mock_tds.PyMockTdsServer(port=0, tls=False)
+    if not hasattr(server, "set_reset_connection_ack"):
+        pytest.skip("requires mssql_mock_tds built from this checkout")
+    server.set_reset_connection_ack(True)
+    with server:
+        yield server
+
+
+@pytest.fixture
+def context(server):
+    return {
+        "server": server.sql_address,
+        "database": "master",
+        "authentication": "ActiveDirectoryMSI",
+        "user_name": CLIENT_ID,
+        "encryption": "Optional",
+    }
+
+
+def valid_token(instance):
+    return SimpleNamespace(token=instance.token, expires_on=int(time.time()) + 3600)
+
+
+def test_hit_is_token_free_and_replacement_uses_the_current_callers_context(
+    context, server, builtin_sdk
+):
+    async def run():
+        caller = contextvars.ContextVar("pool-mi-caller")
+        observed = []
+
+        async def token(instance):
+            observed.append(caller.get())
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            caller.set("first")
+            connection = await pooled_connect(context, active)
+            await select_one(connection)
+            await connection.close()
+            logins = server.connection_count()
+
+            caller.set("hit")
+            connection = await pooled_connect(dict(reversed(list(context.items()))), active)
+            await select_one(connection)
+            await connection.close()
+            assert server.connection_count() == logins
+            assert observed == ["first"]
+
+            # Disabling discards idle clients; replacement uses this call's factory.
+            active.disable()
+            active.enable()
+            caller.set("replacement")
+            connection = await pooled_connect(context, active)
+            await select_one(connection)
+            await connection.close()
+            assert server.connection_count() == logins + 1
+        assert observed == ["first", "replacement"]
+        assert all(item.kwargs == {"client_id": CLIENT_ID} for item in builtin_sdk.instances)
+        assert all(item.close_calls == 1 and item.close_finished for item in builtin_sdk.instances)
+
+    asyncio.run(run())
+
+
+def test_disabled_admission_opens_directly_with_the_same_identity_bridge(
+    context, server, builtin_sdk
+):
+    async def run():
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            active.disable()
+            for _ in range(2):
+                connection = await pooled_connect(context, active)
+                await select_one(connection)
+                await connection.close()
+        assert len(builtin_sdk.instances) == 2
+        assert server.connection_count() == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"user_name": OTHER_CLIENT_ID}, {"database": "different-database"}],
+    ids=["selector", "database"],
+)
+def test_identity_and_physical_options_never_hit_another_keys_session(
+    context, server, builtin_sdk, change
+):
+    async def run():
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            for options in (context, dict(context, **change)):
+                connection = await pooled_connect(options, active)
+                await select_one(connection)
+                await connection.close()
+        assert len(builtin_sdk.instances) == 2
+        assert server.connection_count() == 2
+
+    asyncio.run(run())
+
+
+def test_unexpected_server_tenant_is_rejected_before_credential_use(
+    context, server, builtin_sdk
+):
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.OperationalError) as rejected:
+                await pooled_connect(context, active, tenant="other-tenant")
+        assert isinstance(rejected.value.__cause__, ValueError)
+        assert str(rejected.value.__cause__) == "Entra authority tenant changed"
+        assert not builtin_sdk.instances
+        assert server.get_last_access_token() is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "timeout"])
+def test_interrupted_auth_cancels_the_task_on_its_loop_and_ignores_a_late_token(
+    context, server, builtin_sdk, interrupt
+):
+    async def run():
+        started = asyncio.Event()
+        settled = asyncio.Event()
+
+        async def token(instance):
+            if len(builtin_sdk.instances) > 1:
+                return valid_token(instance)
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return valid_token(instance)
+            finally:
+                settled.set()
+
+        async def close(instance):
+            assert settled.is_set()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        async with identity_pool(acquire_timeout=1 if interrupt == "timeout" else 10) as active:
+            future = asyncio.ensure_future(pooled_connect(context, active))
+            await asyncio.wait_for(started.wait(), 5)
+            if interrupt == "cancel":
+                future.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await future
+            else:
+                with pytest.raises(mssql_py_core.OperationalError) as caught:
+                    await future
+                assert caught.value.pool_reason == "AcquireTimeout"
+            await asyncio.wait_for(settled.wait(), 5)
+            for _ in range(20):
+                if builtin_sdk.instances[0].close_finished:
+                    break
+                await asyncio.sleep(0.05)
+            assert builtin_sdk.instances[0].close_finished
+            assert server.get_last_access_token() is None
+            connection = await pooled_connect(context, active)
+            await select_one(connection)
+            await connection.close()
+
+    asyncio.run(run())
+
+
+def test_idle_client_retains_no_owned_credential(context, monkeypatch):
+    aio = pytest.importorskip("azure.identity.aio")
+    pytest.importorskip("aiohttp")
+    references = []
+
+    class Credential:
+        def __init__(self, *, client_id):
+            assert client_id == CLIENT_ID
+            references.append(weakref.ref(self))
+
+        async def get_token(self, scope):
+            assert scope == "https://database.windows.net/.default"
+            return SimpleNamespace(token="opaque", expires_on=int(time.time()) + 3600)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aio, "ManagedIdentityCredential", Credential)
+
+    async def run():
+        async with identity_pool() as active:
+            connection = await pooled_connect(context, active)
+            await connection.close()
+            for _ in range(20):
+                gc.collect()
+                if references[0]() is None:
+                    break
+                await asyncio.sleep(0)
+            assert references[0]() is None
+            connection = await pooled_connect(context, active)
+            await connection.close()
+            assert len(references) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "get-token", "constructor", "close", "spoofed-tenant", "token-property",
+        "expiry-property", "spoofed-validation-type", "spoofed-validation-value",
+    ],
+)
+def test_provider_failure_redacts_the_complete_exception_chain(
+    context, server, builtin_sdk, monkeypatch, disabled, failure
+):
+    read_properties = []
+
+    def fail():
+        try:
+            raise RuntimeError("private-sdk-inner-diagnostic")
+        except RuntimeError as cause:
+            error_type, message = {
+                "spoofed-tenant": (ValueError, "Entra authority tenant changed"),
+                "spoofed-validation-type": (
+                    TypeError, "Async token provider must return integer expires_on"
+                ),
+                "spoofed-validation-value": (
+                    ValueError, "Async token provider returned an empty token"
+                ),
+            }.get(failure, (ValueError, "private-sdk-diagnostic"))
+            error = error_type(message)
+            if hasattr(error, "add_note"):
+                error.add_note("private-sdk-note")
+            if failure == "close":
+                raise error
+            raise error from cause
+
+    async def run():
+        async def token(instance):
+            if failure in ("token-property", "expiry-property"):
+                class TokenResult:
+                    @property
+                    def token(self):
+                        read_properties.append("token")
+                        if failure == "token-property":
+                            fail()
+                        return instance.token
+
+                    @property
+                    def expires_on(self):
+                        read_properties.append("expires_on")
+                        fail()
+
+                return TokenResult()
+            if failure != "close":
+                fail()
+            return valid_token(instance)
+
+        async def close(instance):
+            fail()
+
+        if failure == "constructor":
+            import azure.identity.aio as aio
+
+            def construct(**kwargs):
+                fail()
+
+            monkeypatch.setattr(aio, "ManagedIdentityCredential", construct)
+        if failure == "close":
+            builtin_sdk.close_hook = close
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "private-sdk-" not in rendered
+        assert "Entra authority tenant changed" not in rendered
+        assert isinstance(caught.value.__cause__, RuntimeError)
+        assert str(caught.value.__cause__) == "Async Entra credential provider failed"
+        assert server.get_last_access_token() is None
+        if failure != "constructor":
+            assert builtin_sdk.instances[0].close_finished
+        if failure in ("token-property", "expiry-property"):
+            assert read_properties == (
+                ["token"] if failure == "token-property" else ["token", "expires_on"]
+            )
+
+    asyncio.run(run())
+
+
+def test_provider_cancellation_remains_cancellation(context, server, builtin_sdk):
+    async def run():
+        async def token(instance):
+            raise asyncio.CancelledError
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            with pytest.raises(asyncio.CancelledError):
+                await pooled_connect(context, active)
+        assert server.get_last_access_token() is None
+        assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+def test_cancelled_connect_never_sends_a_token_released_by_credential_close(
+    context, server, builtin_sdk
+):
+    async def run():
+        acquired = asyncio.Event()
+        release_close = asyncio.Event()
+
+        async def token(instance):
+            acquired.set()
+            return valid_token(instance)
+
+        async def close(instance):
+            await release_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        async with identity_pool() as active:
+            future = asyncio.ensure_future(pooled_connect(context, active))
+            await asyncio.wait_for(acquired.wait(), 5)
+            # The token is ready but held by owned-credential cleanup.
+            future.cancel()
+            release_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await future
+            for _ in range(20):
+                if builtin_sdk.instances[0].close_finished:
+                    break
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
+        assert builtin_sdk.instances[0].close_finished
+        assert server.get_last_access_token() is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_pool_close_waits_for_credential_cleanup_of_a_cancelled_connect(
+    context, server, builtin_sdk, released
+):
+    async def run():
+        acquired = asyncio.Event()
+        closing = asyncio.Event()
+        release_close = asyncio.Event()
+
+        async def token(instance):
+            acquired.set()
+            await asyncio.Future()
+
+        async def close(instance):
+            closing.set()
+            await release_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = identity_pool(shutdown_timeout=2)
+        future = asyncio.ensure_future(pooled_connect(context, active))
+        await asyncio.wait_for(acquired.wait(), 5)
+        future.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await future
+        await asyncio.wait_for(closing.wait(), 5)
+
+        shutdown = asyncio.ensure_future(active.aclose())
+        await asyncio.sleep(0.3)
+        # Credential cleanup is part of the pool's shutdown budget.
+        assert not shutdown.done()
+        if released:
+            release_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+        else:
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await asyncio.wait_for(shutdown, 5)
+            assert caught.value.pool_reason == "ShutdownTimeout"
+            release_close.set()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("interrupt", ["cancel", "timeout", "shutdown"])
+def test_shutdown_joins_interrupted_auth_and_credential_cleanup(
+    context, server, builtin_sdk, disabled, interrupt
+):
+    async def run():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        finish_auth = asyncio.Event()
+        closing = asyncio.Event()
+        finish_close = asyncio.Event()
+
+        async def token(instance):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await finish_auth.wait()
+                return valid_token(instance)
+
+        async def close(instance):
+            closing.set()
+            await finish_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = identity_pool(acquire_timeout=1 if interrupt == "timeout" else 10)
+        if disabled:
+            active.disable()
+        future = asyncio.ensure_future(pooled_connect(context, active))
+        shutdown = None
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            if interrupt == "cancel":
+                future.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await future
+            elif interrupt == "timeout":
+                with pytest.raises(mssql_py_core.OperationalError) as caught:
+                    await future
+                assert caught.value.pool_reason == "AcquireTimeout"
+            else:
+                shutdown = asyncio.ensure_future(active.aclose())
+                with pytest.raises(mssql_py_core.InterfaceError) as caught:
+                    await future
+                assert caught.value.pool_reason == "Closed"
+            await asyncio.wait_for(cancelled.wait(), 5)
+            if shutdown is None:
+                shutdown = asyncio.ensure_future(active.aclose())
+            done, _ = await asyncio.wait([shutdown], timeout=0.1)
+            assert not done, "shutdown finished before the auth task settled"
+            finish_auth.set()
+            await asyncio.wait_for(closing.wait(), 5)
+            done, _ = await asyncio.wait([shutdown], timeout=0.1)
+            assert not done, "shutdown finished before credential cleanup settled"
+            finish_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+            assert server.get_last_access_token() is None
+        finally:
+            finish_auth.set()
+            finish_close.set()
+            future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+            if shutdown is not None:
+                await asyncio.gather(shutdown, return_exceptions=True)
+            await active.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interrupt", ["timeout", "cancel", "credential-timeout"])
+def test_incomplete_shutdown_can_rejoin_pending_credential_cleanup(
+    context, server, builtin_sdk, interrupt
+):
+    async def run():
+        closing = asyncio.Event()
+        close_cancelled = asyncio.Event()
+        finish_close = asyncio.Event()
+
+        async def token(instance):
+            return valid_token(instance)
+
+        async def close(instance):
+            closing.set()
+            try:
+                await finish_close.wait()
+            except asyncio.CancelledError:
+                if interrupt != "credential-timeout":
+                    raise
+                close_cancelled.set()
+                await finish_close.wait()
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        active = identity_pool(shutdown_timeout=10 if interrupt == "cancel" else 0.5)
+        future = asyncio.ensure_future(pooled_connect(context, active))
+        shutdown = None
+        try:
+            await asyncio.wait_for(closing.wait(), 5)
+            if interrupt == "credential-timeout":
+                await asyncio.wait_for(close_cancelled.wait(), 10)
+                with pytest.raises(mssql_py_core.OperationalError):
+                    await future
+            else:
+                future.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await future
+            shutdown = asyncio.ensure_future(active.aclose())
+            if interrupt != "cancel":
+                with pytest.raises(mssql_py_core.OperationalError) as caught:
+                    await asyncio.wait_for(shutdown, 5)
+                assert caught.value.pool_reason == "ShutdownTimeout"
+            else:
+                done, _ = await asyncio.wait([shutdown], timeout=0.1)
+                assert not done
+                shutdown.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await shutdown
+            assert not builtin_sdk.instances[0].close_finished
+            with pytest.raises(mssql_py_core.InterfaceError) as caught:
+                await pooled_connect(context, active)
+            assert caught.value.pool_reason == "Closed"
+            shutdown = asyncio.ensure_future(active.aclose())
+            done, _ = await asyncio.wait([shutdown], timeout=0.05)
+            assert not done, "repeated shutdown lost pending credential cleanup"
+            finish_close.set()
+            await asyncio.wait_for(shutdown, 5)
+            assert builtin_sdk.instances[0].close_finished
+            assert server.get_last_access_token() is None
+        finally:
+            finish_close.set()
+            future.cancel()
+            await asyncio.gather(future, return_exceptions=True)
+            if shutdown is not None:
+                await asyncio.gather(shutdown, return_exceptions=True)
+            await active.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "expiry,cause_type,cause_message",
+    [
+        (Ellipsis, TypeError, "Async token provider must return integer expires_on"),
+        (None, TypeError, "Async token provider must return integer expires_on"),
+        (True, TypeError, "Async token provider must return integer expires_on"),
+        (1.5, TypeError, "Async token provider must return integer expires_on"),
+        ("invalid", TypeError, "Async token provider must return integer expires_on"),
+        (2**63 - 1, ValueError, "Async token provider returned invalid expires_on"),
+        (2**100, ValueError, "Async token provider returned invalid expires_on"),
+        (0, None, None),
+        ("near-expiry", None, None),
+    ],
+)
+def test_ineligible_token_metadata_fails_without_sending_the_token(
+    context, server, builtin_sdk, expiry, cause_type, cause_message, disabled
+):
+    async def run():
+        async def token(instance):
+            if expiry is Ellipsis:
+                return SimpleNamespace(token=instance.token)
+            # The default refresh margin is 300 seconds.
+            value = int(time.time()) + 10 if expiry == "near-expiry" else expiry
+            return SimpleNamespace(token=instance.token, expires_on=value)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        if cause_type is None:
+            assert caught.value.__cause__ is None
+        else:
+            assert isinstance(caught.value.__cause__, cause_type)
+            assert str(caught.value.__cause__) == cause_message
+        assert server.get_last_access_token() is None
+        assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize(
+    "token,cause_type,cause_message",
+    [
+        (Ellipsis, TypeError, "Async token provider must return an object with a non-empty string token"),
+        (None, TypeError, "Async token provider must return an object with a non-empty string token"),
+        ("", ValueError, "Async token provider returned an empty token"),
+        (" \t ", ValueError, "Async token provider returned an empty token"),
+    ],
+)
+def test_invalid_token_preserves_controlled_validation_cause(
+    context, server, builtin_sdk, token, cause_type, cause_message, disabled
+):
+    async def run():
+        async def acquire(instance):
+            result = valid_token(instance)
+            if token is Ellipsis:
+                del result.token
+            else:
+                result.token = token
+            return result
+
+        builtin_sdk.get_hook = acquire
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        cause = caught.value.__cause__
+        assert isinstance(cause, cause_type)
+        assert str(cause) == cause_message
+        assert cause.__cause__ is None and cause.__context__ is None
+        assert server.get_last_access_token() is None
+        assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("cleanup_failure", ["close", "scheduling"])
+def test_driver_validation_cause_survives_credential_close_failure(
+    context, server, builtin_sdk, monkeypatch, disabled, cleanup_failure
+):
+    async def run():
+        async def token(instance):
+            return SimpleNamespace(token=instance.token)
+
+        async def close(instance):
+            raise RuntimeError("private-sdk-close-diagnostic")
+
+        rejected_close = []
+        if cleanup_failure == "scheduling":
+            schedule = asyncio.ensure_future
+
+            def reject_close(awaitable, **kwargs):
+                if getattr(getattr(awaitable, "cr_code", None), "co_name", "") == "close":
+                    rejected_close.append(True)
+                    raise RuntimeError("private-scheduler-diagnostic")
+                return schedule(awaitable, **kwargs)
+
+            monkeypatch.setattr(asyncio, "ensure_future", reject_close)
+
+        builtin_sdk.get_hook = token
+        builtin_sdk.close_hook = close
+        async with identity_pool() as active:
+            if disabled:
+                active.disable()
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_connect(context, active)
+        assert isinstance(caught.value.__cause__, TypeError)
+        assert str(caught.value.__cause__) == "Async token provider must return integer expires_on"
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert "private-sdk-close-diagnostic" not in rendered
+        assert "private-scheduler-diagnostic" not in rendered
+        assert server.get_last_access_token() is None
+        assert rejected_close == ([True] if cleanup_failure == "scheduling" else [])
+        if cleanup_failure == "close":
+            assert builtin_sdk.instances[0].close_finished
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "options, tenant",
+    [
+        ({"password": "client-secret"}, TENANT),
+        ({"user_name": ""}, TENANT),
+        ({"user_name": "not-a-uuid"}, TENANT),
+        ({"authentication": "ActiveDirectoryDefault"}, TENANT),
+        ({"authentication": "SqlPassword", "password": "pw"}, TENANT),
+        ({}, "common"),
+        ({}, ""),
+        ({"unknown": "sensitive-value"}, TENANT),
+    ],
+    ids=[
+        "password", "missing-selector", "invalid-selector", "default-chain",
+        "sql-with-tenant", "multi-tenant", "empty-tenant", "unknown-option",
+    ],
+)
+def test_unapproved_identity_configuration_fails_before_credentials_or_io(
+    context, server, builtin_sdk, options, tenant
+):
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.InterfaceError):
+                await pooled_connect(dict(context, **options), active, tenant=tenant)
+        assert not builtin_sdk.instances
+        assert server.connection_count() == 0
+
+    asyncio.run(run())
+
+
+def test_managed_identity_without_a_trusted_tenant_is_not_pooled(context, server, builtin_sdk):
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.InterfaceError):
+                await pooled_connect(context, active, tenant=None)
+        assert not builtin_sdk.instances
+
+    asyncio.run(run())
+
+
+def test_tenant_requires_the_private_pool(context, builtin_sdk):
+    async def run():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
+                mssql_py_core.PyAsyncConnection.connect(context, managed_identity_tenant=TENANT)
+        assert not builtin_sdk.instances
 
     asyncio.run(run())

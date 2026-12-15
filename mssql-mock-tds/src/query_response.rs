@@ -434,6 +434,8 @@ pub struct QueryRegistry {
     closing_queries: HashSet<String>,
     /// Whether Login7's session-recovery request (feature `0x01`) is acknowledged.
     session_recovery: bool,
+    /// Whether RESETCONNECTION requests receive their ENVCHANGE acknowledgement.
+    reset_connection_ack: bool,
     data_classification_ack: DataClassificationAck,
     json_ack: Option<Vec<u8>>,
 }
@@ -460,6 +462,7 @@ impl QueryRegistry {
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
             session_recovery: false,
+            reset_connection_ack: false,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
         };
@@ -510,6 +513,17 @@ impl QueryRegistry {
     /// Whether Login7's session-recovery request is acknowledged.
     pub fn session_recovery(&self) -> bool {
         self.session_recovery
+    }
+
+    /// Acknowledge RESETCONNECTION requests. Off by default, so tests can still
+    /// exercise a server that omits the acknowledgement.
+    pub fn set_reset_connection_ack(&mut self, enabled: bool) {
+        self.reset_connection_ack = enabled;
+    }
+
+    /// Whether RESETCONNECTION requests are acknowledged.
+    pub fn reset_connection_ack(&self) -> bool {
+        self.reset_connection_ack
     }
 
     /// Chooses the Data Classification acknowledgement for later logins,

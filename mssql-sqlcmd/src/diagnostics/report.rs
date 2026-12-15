@@ -47,10 +47,13 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
 use super::redact::{Category, Redactor};
-use super::stages::Step;
+use super::stages::{Stage, Step};
 use super::target::Protocol;
-use super::{Check, Coverage, Depth, LocalizedText, Report, SettingOrigin, SettingSources, Skip};
-use crate::formatter::json::{PLATFORM, to_json_string, utc_timestamp};
+use super::{
+    CertificateValidity, Check, Coverage, Depth, Finding, LocalizedText, Report, SettingOrigin,
+    SettingSources, Skip,
+};
+use crate::formatter::json::{to_json_string, utc_timestamp};
 use crate::i18n;
 
 /// Version of the JSON report's contract, `major.minor`.
@@ -174,6 +177,18 @@ fn redactor(report: &Report) -> Redactor {
     if let Some(name) = &report.request.workstation_name {
         r.name(Category::Host, name);
     }
+    if let Some(spn) = &report.request.server_spn {
+        r.name(Category::Spn, spn);
+    }
+    if let Some(file) = &report.request.attach_db_file {
+        r.name(Category::File, file);
+    }
+    if let Some(file) = &report.request.server_certificate {
+        r.name(Category::File, file);
+    }
+    if let Some(partner) = &report.request.failover_partner {
+        r.name(Category::Server, partner);
+    }
     if let Some(user) = report.request.authentication.user() {
         r.name(Category::User, user);
     }
@@ -268,9 +283,13 @@ fn phase_status(phase: &Step, failed_phase: Option<&str>) -> &'static str {
     }
 }
 
-fn phases_text(phases: &[Step], failed_phase: Option<&str>, locale: &str) -> String {
+fn phases_text<'a>(
+    phases: impl IntoIterator<Item = &'a Step>,
+    failed_phase: Option<&str>,
+    locale: &str,
+) -> String {
     phases
-        .iter()
+        .into_iter()
         .map(|p| {
             let stage = p.stage.detail_title_in(locale);
             let duration = ms_text(p.duration_ms, locale);
@@ -287,6 +306,201 @@ fn phases_text(phases: &[Step], failed_phase: Option<&str>, locale: &str) -> Str
 
 fn render(text: &LocalizedText, locale: &str, r: &mut Redactor) -> String {
     r.text(&text.render(locale))
+}
+
+fn ends_sentence(text: &str) -> bool {
+    text.ends_with(['.', '!', '?'])
+}
+
+/// Whether the text ends with a URL (a last token that starts with
+/// `http://` or `https://`): a period after it would join the link.
+fn ends_with_url(text: &str) -> bool {
+    text.trim_end()
+        .rsplit(char::is_whitespace)
+        .next()
+        .is_some_and(|token| token.starts_with("http://") || token.starts_with("https://"))
+}
+
+/// A line sqlcmd printed for a driver error, which appends a period to the
+/// driver's text: one period, none after a text that already ends a sentence
+/// or a URL, no whitespace before it, and without the driver's name, as
+/// sqlcmd's own connection prints it (`Sqlcmd: Error: <text>`).
+fn printed_line(line: &str) -> String {
+    let line = line.trim_end();
+    let line = match line
+        .strip_prefix("Sqlcmd: Error: ")
+        .and_then(|rest| rest.split_once(" : "))
+    {
+        Some((_driver, text)) => format!("Sqlcmd: Error: {}", text.trim_start()),
+        None => line.to_string(),
+    };
+    let Some(body) = line.strip_suffix('.') else {
+        return line;
+    };
+    let body = body.trim_end();
+    if ends_sentence(body) || ends_with_url(body) {
+        body.to_string()
+    } else {
+        format!("{body}.")
+    }
+}
+
+/// An error line for driver text sqlcmd does not print itself: the catalog's
+/// line ends the sentence with a period, which the text may already have, or
+/// which would join a URL the text ends with.
+fn error_line(locale: &str, text: &str) -> String {
+    let text = text.trim();
+    let client: &dyn std::fmt::Display = &super::driver_text::CLIENT;
+    match text.strip_suffix('.') {
+        Some(body) if ends_with_url(body) => tr(
+            locale,
+            "diagnose.errors.sqlcmd_line_ended",
+            &[("client", client), ("text", &body.trim_end())],
+        ),
+        Some(body) => tr(
+            locale,
+            "diagnose.errors.sqlcmd_line",
+            &[("client", client), ("text", &body.trim_end())],
+        ),
+        None if ends_sentence(text) || ends_with_url(text) => tr(
+            locale,
+            "diagnose.errors.sqlcmd_line_ended",
+            &[("client", client), ("text", &text)],
+        ),
+        None => tr(
+            locale,
+            "diagnose.errors.sqlcmd_line",
+            &[("client", client), ("text", &text)],
+        ),
+    }
+}
+
+/// A finding that quotes the driver's failure ends in one period, after the
+/// driver's text without trailing whitespace, and none after a URL.
+fn finding_line(finding: &Finding, text: String) -> String {
+    let text = text.trim_end();
+    match finding.text.id {
+        Some(
+            "diagnose.finding.connection_to_server_failed"
+            | "diagnose.finding.driver_connection_failed_unnamed",
+        ) if !ends_sentence(text) && !ends_with_url(text) => format!("{text}."),
+        _ => text.to_string(),
+    }
+}
+
+/// The report's outcome in words, not as the JSON document's token.
+fn outcome_text(outcome: super::DiagnosticOutcome, locale: &str) -> String {
+    use super::DiagnosticOutcome as O;
+    tr(
+        locale,
+        match outcome {
+            O::Passed => "diagnose.outcome.passed",
+            O::IssueDetected => "diagnose.outcome.issue_detected",
+            O::Inconclusive => "diagnose.outcome.inconclusive",
+            O::NotEvaluated => "diagnose.outcome.not_evaluated",
+        },
+        &[],
+    )
+}
+
+fn execution_text(status: super::ExecutionStatus, locale: &str) -> String {
+    use super::ExecutionStatus as E;
+    tr(
+        locale,
+        match status {
+            E::Completed => "diagnose.execution.completed",
+            E::Partial => "diagnose.execution.partial",
+            E::Canceled => "diagnose.execution.canceled",
+            E::Failed => "diagnose.execution.failed",
+            E::InvalidInvocation => "diagnose.execution.invalid_invocation",
+        },
+        &[],
+    )
+}
+
+fn auth_outcome_text(outcome: super::AuthOutcome, locale: &str) -> String {
+    use super::AuthOutcome as A;
+    tr(
+        locale,
+        match outcome {
+            A::Succeeded => "diagnose.login.succeeded",
+            A::Failed => "diagnose.login.failed",
+            A::NotEvaluated => "diagnose.login.not_evaluated",
+        },
+        &[],
+    )
+}
+
+/// Each specialist area of the JSON document, with the catalog message that
+/// names it in the text report.
+const DOMAIN_NAMES: [(&str, &str); 13] = [
+    (
+        "security.authentication.sql",
+        "diagnose.domain.sql_authentication",
+    ),
+    (
+        "security.authentication.windows",
+        "diagnose.domain.windows_authentication",
+    ),
+    (
+        "security.authentication.kerberos",
+        "diagnose.domain.kerberos",
+    ),
+    (
+        "security.authentication.entra",
+        "diagnose.domain.entra_authentication",
+    ),
+    ("security.tlsCertificate", "diagnose.domain.tls_certificate"),
+    ("connectivity.network", "diagnose.domain.network"),
+    (
+        "connectivity.nameResolution",
+        "diagnose.domain.name_resolution",
+    ),
+    (
+        "connectivity.instanceResolution",
+        "diagnose.domain.instance_resolution",
+    ),
+    ("client.driver", "diagnose.domain.driver"),
+    ("client.platform", "diagnose.domain.client_platform"),
+    (
+        "client.inputConfiguration",
+        "diagnose.domain.input_settings",
+    ),
+    ("target.sqlServer", "diagnose.domain.sql_server"),
+    ("undetermined", "diagnose.domain.undetermined"),
+];
+
+fn domain_text(domain: &str, locale: &str) -> String {
+    match DOMAIN_NAMES.iter().find(|(name, _)| *name == domain) {
+        Some((_, id)) => tr(locale, id, &[]),
+        None => domain.to_string(),
+    }
+}
+
+/// The specialist area in words, with the areas it could be when it is not
+/// determined.
+fn specialist_text(domain: &super::Domain, locale: &str) -> String {
+    let mut text = tr(
+        locale,
+        "diagnose.specialist.line",
+        &[("domain", &domain_text(domain.primary, locale))],
+    );
+    if !domain.candidates.is_empty() {
+        let candidates: Vec<String> = domain
+            .candidates
+            .iter()
+            .map(|candidate| domain_text(candidate, locale))
+            .collect();
+        text.push_str(&tr(
+            locale,
+            "diagnose.specialist.could_be_suffix",
+            &[(
+                "candidates",
+                &candidates.join(&tr(locale, "diagnose.list.separator", &[])),
+            )],
+        ));
+    }
+    text
 }
 
 /// The session's encryption: from the mode pre-login negotiated when the
@@ -483,6 +697,24 @@ fn settings_text(sources: &SettingSources, locale: &str) -> Option<String> {
         &sources.dedicated_admin,
     );
     add("diagnose.settings.workstation", &sources.workstation_name);
+    add("diagnose.settings.server_spn", &sources.server_spn);
+    add("diagnose.settings.attach_db_file", &sources.attach_db_file);
+    add(
+        "diagnose.settings.server_certificate",
+        &sources.server_certificate,
+    );
+    add(
+        "diagnose.settings.failover_partner",
+        &sources.failover_partner,
+    );
+    add(
+        "diagnose.settings.ip_address_preference",
+        &sources.ip_address_preference,
+    );
+    add(
+        "diagnose.settings.transparent_network_ip_resolution",
+        &sources.transparent_network_ip_resolution,
+    );
     Some(parts.join(&tr(locale, "diagnose.list.separator", &[])))
 }
 
@@ -557,6 +789,43 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     "{host}: {}",
                     addresses.join(&tr(locale, "diagnose.list.separator", &[]))
                 )
+            }
+        }
+        // An instance name too long for a SQL Server Browser request: none
+        // was sent, for the DAC port or the instance's endpoints.
+        super::CheckId::InstanceResolution
+            if check.field("result") == Some("instanceNameTooLong") =>
+        {
+            tr(
+                locale,
+                "diagnose.detail.instance_name_too_long",
+                &[
+                    ("host", &named(r, "host").join("")),
+                    ("instance", &named(r, "instance").join("")),
+                ],
+            )
+        }
+        // The Browser's DAC request: a dedicated administrator connection's
+        // port, for a named instance or (without one) the default instance.
+        super::CheckId::InstanceResolution if check.field(super::BROWSER_REQUEST).is_some() => {
+            let host = named(r, "host").join("");
+            let instance = named(r, "instance").join("");
+            let server = if instance.is_empty() {
+                host
+            } else {
+                format!("{host}\\{instance}")
+            };
+            match check.field("port") {
+                Some(port) => tr(
+                    locale,
+                    "diagnose.detail.dac_port",
+                    &[("server", &server), ("port", &port)],
+                ),
+                None => tr(
+                    locale,
+                    "diagnose.detail.no_dac_port",
+                    &[("server", &server)],
+                ),
             }
         }
         super::CheckId::InstanceResolution => {
@@ -666,24 +935,30 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
             // Each detail is a message of its own, joined with the locale's
             // separator, so none depends on another one leading it.
             let mut parts = Vec::new();
-            let phases = phases_text(&check.subphases, check.field("failedPhase"), locale);
-            // sqlcmd's own connection failed; the phases are the diagnostic
-            // client's, which connected too for evidence.
-            if let Some(outcome) = check.field("diagnosticClient") {
-                parts.push(if phases.is_empty() {
-                    tr(
-                        locale,
-                        "diagnose.detail.diagnostic_client",
-                        &[("outcome", &outcome)],
-                    )
+            let all_phases = || phases_text(&check.subphases, check.field("failedPhase"), locale);
+            // When diagnose's own attempt, made for evidence after sqlcmd's
+            // own connection failed, gave the phases, they read as an
+            // ordinary row's, whatever its outcome (the Limitations say whose
+            // they are). A connected one shows its pre-login and TLS times
+            // as a connected driver's; its login time is in the JSON.
+            let phases = if check.field("diagnosticClient") == Some("connected") {
+                let handshake = phases_text(
+                    check
+                        .subphases
+                        .iter()
+                        .filter(|s| matches!(s.stage, Stage::Prelogin | Stage::Tls)),
+                    None,
+                    locale,
+                );
+                if handshake.is_empty() {
+                    all_phases()
                 } else {
-                    tr(
-                        locale,
-                        "diagnose.detail.diagnostic_client_phases",
-                        &[("outcome", &outcome), ("phases", &phases)],
-                    )
-                });
-            } else if !phases.is_empty() {
+                    handshake
+                }
+            } else {
+                all_phases()
+            };
+            if !phases.is_empty() {
                 parts.push(phases);
             }
             if let Some(transport) = check.field("transport") {
@@ -703,7 +978,14 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                 });
             }
             if check.field("redirected") == Some("true") {
-                parts.push(tr(locale, "diagnose.detail.redirected", &[]));
+                parts.push(match named(r, "redirectTarget").first() {
+                    Some(target) => tr(
+                        locale,
+                        "diagnose.detail.redirected_to",
+                        &[("target", target)],
+                    ),
+                    None => tr(locale, "diagnose.detail.redirected", &[]),
+                });
             }
             if let Some(encryption) = check.field("encryption") {
                 parts.push(tr(
@@ -712,12 +994,128 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     &[("encryption", &encryption)],
                 ));
             }
+            if let Some(validity) = check.field("certificateValidity") {
+                let date = |key: &str| super::date_of(check.field(key).unwrap_or_default());
+                parts.push(match validity {
+                    v if v == CertificateValidity::Expired.name() => tr(
+                        locale,
+                        "diagnose.detail.certificate_expired",
+                        &[("date", &date("certificateNotAfter"))],
+                    ),
+                    v if v == CertificateValidity::NotYetValid.name() => tr(
+                        locale,
+                        "diagnose.detail.certificate_not_yet_valid",
+                        &[("date", &date("certificateNotBefore"))],
+                    ),
+                    _ => tr(
+                        locale,
+                        "diagnose.detail.certificate_valid",
+                        &[
+                            ("date", &date("certificateNotAfter")),
+                            ("days", &field("certificateExpiresInDays")),
+                        ],
+                    ),
+                });
+            }
+            if let Some(matches) = check.field("certificateNameMatches") {
+                let name = named(r, "certificateExpectedName").join("");
+                parts.push(tr(
+                    locale,
+                    if matches == "true" {
+                        "diagnose.detail.certificate_names"
+                    } else {
+                        "diagnose.detail.certificate_does_not_name"
+                    },
+                    &[("name", &name)],
+                ));
+            }
+            // Whether trust was actually checked: `-C` and login-only
+            // encryption accept a certificate without validating it.
+            for (field, validated, not_validated) in [
+                (
+                    "certificateChainValidated",
+                    "diagnose.detail.certificate_chain_validated",
+                    "diagnose.detail.certificate_chain_not_validated",
+                ),
+                (
+                    "certificateNameValidated",
+                    "diagnose.detail.certificate_name_validated",
+                    "diagnose.detail.certificate_name_not_validated",
+                ),
+            ] {
+                if let Some(value) = check.field(field) {
+                    parts.push(tr(
+                        locale,
+                        if value == "true" {
+                            validated
+                        } else {
+                            not_validated
+                        },
+                        &[],
+                    ));
+                }
+            }
+            if check.field("certificatePinned") == Some("true") {
+                parts.push(tr(locale, "diagnose.detail.certificate_pinned", &[]));
+            }
+            let subject = named(r, "certificateSubject");
+            if !subject.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_subject",
+                    &[("subject", &subject.join(""))],
+                ));
+            }
+            let alternative_names = named(r, "certificateSan");
+            if !alternative_names.is_empty() {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.certificate_alternative_names",
+                    &[("names", &alternative_names.join(""))],
+                ));
+            }
             if let Some(tls) = check.field("tlsFailure") {
-                parts.push(tr(locale, "diagnose.detail.tls_failure", &[("tls", &tls)]));
+                parts.push(
+                    match super::plain::tls_row_phrase(tls, check.field(super::TLS_ROW_REASON)) {
+                        Some(phrase) => tr(
+                            locale,
+                            "diagnose.detail.tls_failure_plain",
+                            &[("reason", &phrase.render(locale))],
+                        ),
+                        None => tr(locale, "diagnose.detail.tls_failure_unspecified", &[]),
+                    },
+                );
             }
             let spn = named(r, "spn");
             if !spn.is_empty() {
-                parts.push(tr(locale, "diagnose.detail.spn", &[("spn", &spn.join(""))]));
+                let id = match check.field("spnSource") {
+                    Some(super::SPN_DERIVED) => "diagnose.detail.spn_derived",
+                    Some(super::SPN_DIAGNOSTIC_CLIENT) => "diagnose.detail.spn_diagnostic_client",
+                    Some(super::SPN_SERVER_SPN) => "diagnose.detail.spn_server_spn",
+                    _ => "diagnose.detail.spn",
+                };
+                parts.push(tr(locale, id, &[("spn", &spn.join(""))]));
+            }
+            if let Some(package) = check.field("securityPackage") {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.security_package",
+                    &[("package", &package)],
+                ));
+            }
+            if let Some(negotiated) = check.field("negotiatedPackage") {
+                parts.push(tr(
+                    locale,
+                    if check.field("negotiationComplete") == Some("true") {
+                        "diagnose.detail.negotiated_package"
+                    } else {
+                        "diagnose.detail.negotiated_package_incomplete"
+                    },
+                    &[("package", &negotiated)],
+                ));
+            }
+            if check.field("retriedWithoutSpn") == Some("true") {
+                parts.push(tr(locale, "diagnose.detail.retried_without_spn", &[]));
             }
             if let Some(cache) = check.field("kerberosTicketCache") {
                 parts.push(tr(
@@ -771,6 +1169,14 @@ fn check_text(check: &Check, protocol: Option<Protocol>, r: &mut Redactor, local
                     ],
                 ));
             }
+            if let Some(scheme) = check.field("authScheme") {
+                parts.push(tr(
+                    locale,
+                    "diagnose.detail.auth_scheme",
+                    &[("scheme", &scheme)],
+                ));
+            }
+            // The offset is stored only beyond what Kerberos tolerates.
             if let Some(offset) = check.field("clockOffsetMs") {
                 parts.push(tr(
                     locale,
@@ -903,32 +1309,77 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 &[("name", &r.name(Category::Host, name))],
             ));
         }
-        let _ = writeln!(out, "{depth_line}");
-        let _ = writeln!(
-            out,
-            "{}",
-            tr(
+        if let Some(spn) = &request.server_spn {
+            depth_line.push_str(&tr(
                 locale,
-                "diagnose.client.line",
-                &[
-                    (
-                        "client",
-                        &os_version(locale).unwrap_or_else(|| os_family().to_string())
-                    ),
-                    ("seconds", &(request.timeout_ms() / 1000)),
-                    ("browser_seconds", &(super::BROWSER_TIMEOUT_MS / 1000)),
-                ],
-            )
+                "diagnose.depth.server_spn",
+                &[("spn", &r.name(Category::Spn, spn))],
+            ));
+        }
+        if let Some(file) = &request.attach_db_file {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.attach_db_file",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(file) = &request.server_certificate {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.server_certificate",
+                &[("file", &r.name(Category::File, file))],
+            ));
+        }
+        if let Some(partner) = &request.failover_partner {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.failover_partner",
+                &[("name", &r.name(Category::Server, partner))],
+            ));
+        }
+        if request.ip_address_preference != super::IpAddressPreference::Default {
+            depth_line.push_str(&tr(
+                locale,
+                "diagnose.depth.ip_address_preference",
+                &[("preference", &request.ip_address_preference.name())],
+            ));
+        }
+        match request.transparent_network_ip_resolution {
+            Some(true) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_enabled", &[])),
+            Some(false) => depth_line.push_str(&tr(locale, "diagnose.depth.tnir_disabled", &[])),
+            None => {}
+        }
+        let _ = writeln!(out, "{depth_line}");
+        let mut client = tr(
+            locale,
+            "diagnose.client.line",
+            &[(
+                "client",
+                &os_version(locale).unwrap_or_else(|| os_family().to_string()),
+            )],
         );
-        let _ = writeln!(
-            out,
-            "{}\n",
-            if r.reveals() {
-                tr(locale, "diagnose.sharing.local_detail", &[])
-            } else {
-                tr(locale, "diagnose.sharing.labels", &[])
-            }
-        );
+        if let Some(version) = &report.sqlcmd_version {
+            client.push_str(&tr(
+                locale,
+                "diagnose.client.sqlcmd_version",
+                &[("version", version)],
+            ));
+        }
+        let _ = writeln!(out, "{client}");
+        // The line says how database and user names are shown: only when the
+        // run has one.
+        if r.has_names() {
+            let _ = writeln!(
+                out,
+                "{}",
+                if r.reveals() {
+                    tr(locale, "diagnose.sharing.local_detail", &[])
+                } else {
+                    tr(locale, "diagnose.sharing.labels", &[])
+                }
+            );
+        }
+        let _ = writeln!(out);
 
         if !report.checks.is_empty() {
             let (check_width, result_width, time_width) = table_widths(report, locale);
@@ -984,7 +1435,7 @@ pub fn text_in(report: &Report, locale: &str) -> String {
             locale,
             "diagnose.outcome.line",
             &[
-                ("outcome", &report.outcome.name()),
+                ("outcome", &outcome_text(report.outcome, locale)),
                 ("code", &category.code()),
                 ("meaning", &category.meaning_in(locale)),
             ],
@@ -1002,57 +1453,84 @@ pub fn text_in(report: &Report, locale: &str) -> String {
             locale,
             "diagnose.execution.line",
             &[
-                ("execution", &report.execution_status.name()),
+                (
+                    "execution",
+                    &format!(
+                        "{}{}",
+                        execution_text(report.execution_status, locale),
+                        tr(
+                            locale,
+                            "diagnose.execution.duration",
+                            &[("ms", &report.duration_ms)]
+                        )
+                    ),
+                ),
                 ("depth", &deepest),
             ],
         )
     );
     if let Some(auth) = report.authentication {
-        // Both values are contract names, not translated.
+        // The method is named as the data source or JSON names it.
         let _ = writeln!(
             out,
-            "{} {} {}",
+            "{} {}",
             label("diagnose.login.label"),
-            request.authentication.name(),
-            auth.name()
+            tr(
+                locale,
+                "diagnose.login.line",
+                &[
+                    ("method", &request.authentication.name()),
+                    ("outcome", &auth_outcome_text(auth, locale)),
+                ],
+            )
         );
     }
     if let Some(server) = &report.server {
         // The product name is not translated.
-        let _ = write!(out, "{} SQL Server", label("diagnose.server.label"));
+        let _ = write!(
+            out,
+            "{}",
+            server.target_type().map_or_else(
+                // Not known: sqlcmd's own driver does not say.
+                || label("diagnose.server.label").to_string() + " SQL Server",
+                |t| format!("{} {t}", label("diagnose.server.label")),
+            )
+        );
         if let Some(version) = &server.version {
             let _ = write!(out, " {version}");
         }
         if let Some(name) = &server.name {
             let _ = write!(out, " ({})", r.name(Category::Server, name));
         }
+        // The database is named only when the evidence has it.
+        let has_database = !server.database.is_empty();
+        let database = r.name(Category::Database, &server.database);
         let _ = write!(
             out,
             "{}",
-            match server.encrypted {
-                Some(encrypted) => tr(
+            match (server.encrypted, has_database) {
+                (Some(encrypted), true) => tr(
                     locale,
                     "diagnose.server.detail_suffix",
                     &[
-                        ("database", &r.name(Category::Database, &server.database)),
+                        ("database", &database),
                         ("encryption", &encrypted_text(report, encrypted, locale)),
                     ],
                 ),
+                (Some(encrypted), false) => tr(
+                    locale,
+                    "diagnose.comma_value",
+                    &[("value", &encrypted_text(report, encrypted, locale))],
+                ),
                 // Not known: sqlcmd's own driver does not say.
-                None => tr(
+                (None, true) => tr(
                     locale,
                     "diagnose.server.database_suffix",
-                    &[("database", &r.name(Category::Database, &server.database))],
+                    &[("database", &database)],
                 ),
+                (None, false) => String::new(),
             }
         );
-        if let Some(target_type) = server.target_type() {
-            let _ = write!(
-                out,
-                "{}",
-                tr(locale, "diagnose.comma_value", &[("value", &target_type)])
-            );
-        }
         out.push('\n');
     }
 
@@ -1063,50 +1541,23 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 out,
                 "  [{}] {}",
                 finding.certainty.name(),
-                render(&finding.text, locale, &mut r)
+                finding_line(finding, render(&finding.text, locale, &mut r))
             );
         }
         // With errors printed, the note follows them; it covers these
         // findings too. Superseded errors, and the driver's records sqlcmd
         // does not print, are in the JSON report only.
-        let none_printed = report
-            .errors
-            .iter()
-            .all(|e| e.superseded || (e.source == "driver" && e.printed.is_none()));
+        let none_printed = !errors_printed(report);
         if none_printed && quotes_messages(report) {
             let _ = writeln!(
                 out,
-                "  {}",
+                "\n{}",
                 tr(locale, "diagnose.review_findings_before_sharing", &[])
             );
         }
     }
     if let Some(domain) = &report.domain {
-        let _ = write!(
-            out,
-            "\n{}",
-            tr(
-                locale,
-                "diagnose.specialist.line",
-                &[("domain", &domain.primary)]
-            )
-        );
-        if !domain.candidates.is_empty() {
-            let _ = write!(
-                out,
-                "{}",
-                tr(
-                    locale,
-                    "diagnose.specialist.candidates_suffix",
-                    &[(
-                        "candidates",
-                        &domain
-                            .candidates
-                            .join(&tr(locale, "diagnose.list.separator", &[])),
-                    )]
-                )
-            );
-        }
+        let _ = write!(out, "\n{}", specialist_text(domain, locale));
         if !domain.diagnosed {
             let _ = write!(
                 out,
@@ -1134,20 +1585,13 @@ pub fn text_in(report: &Report, locale: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for error in report.errors.iter().filter(|e| !e.superseded) {
         let line = if let Some(printed) = &error.printed {
-            format!("  {}", r.text(printed))
+            format!("  {}", r.text(&printed_line(printed)))
         } else if error.source == "driver" {
             // A record sqlcmd itself does not print.
             continue;
         } else if let Some(text) = &error.text {
             let text = render(text, locale, &mut r);
-            format!(
-                "  {}",
-                tr(
-                    locale,
-                    "diagnose.errors.sqlcmd_line",
-                    &[("client", &super::driver_text::CLIENT), ("text", &text)],
-                )
-            )
+            format!("  {}", error_line(locale, &text))
         } else {
             let mut ids = Vec::new();
             if let Some(number) = error.number {
@@ -1165,10 +1609,23 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                 ));
             }
             if let Some(os) = error.os_error {
-                ids.push(tr(locale, "diagnose.error_id.os_error", &[("number", &os)]));
+                ids.push(tr(
+                    locale,
+                    "diagnose.error_id.system_error",
+                    &[("number", &os)],
+                ));
             }
-            if let Some(code) = &error.code {
+            // A TLS record's code is the status its reason line already names.
+            if let Some(code) = &error.code
+                && error.source != "tls"
+            {
                 ids.push(code.clone());
+            }
+            // A security package's status, as its documentation writes it.
+            if let (Some(status), "sspi" | "gssapi" | "kerberos") =
+                (error.native_error, error.source)
+            {
+                ids.push(format!("0x{:08X}", status as u32));
             }
             let ids = if ids.is_empty() {
                 String::new()
@@ -1178,24 +1635,23 @@ pub fn text_in(report: &Report, locale: &str) -> String {
                     ids.join(&tr(locale, "diagnose.list.semicolon_separator", &[]))
                 )
             };
-            format!(
-                "  {}{ids}: {}",
-                error.source,
-                render(&error.message, locale, &mut r)
-            )
+            // The text report has plain words, and the operating system's
+            // without Rust's wrappers.
+            let shown = super::plain::strip_rust_wrappers(&render(&error.message, locale, &mut r));
+            format!("  {}{ids}: {}", error.source, shown.trim_end())
         };
         if !lines.contains(&line) {
             lines.push(line);
         }
     }
     if !lines.is_empty() {
-        let _ = writeln!(out, "\n{}", tr(locale, "diagnose.errors.header", &[]));
+        let _ = writeln!(out, "\n{}", tr(locale, "diagnose.errors.heading", &[]));
         for line in &lines {
             let _ = writeln!(out, "{line}");
         }
         let _ = writeln!(
             out,
-            "  {}",
+            "\n{}",
             tr(locale, "diagnose.review_errors_before_sharing", &[])
         );
     }
@@ -1231,24 +1687,8 @@ pub fn text_in(report: &Report, locale: &str) -> String {
             }
             let _ = writeln!(
                 out,
-                "    {}{}",
-                tr(
-                    locale,
-                    "diagnose.specialist.line",
-                    &[("domain", &observation.specialist_domain.primary)]
-                ),
-                tr(
-                    locale,
-                    "diagnose.specialist.candidates_suffix",
-                    &[(
-                        "candidates",
-                        &observation.specialist_domain.candidates.join(&tr(
-                            locale,
-                            "diagnose.list.separator",
-                            &[]
-                        ))
-                    )]
-                )
+                "    {}",
+                specialist_text(&observation.specialist_domain, locale)
             );
             let _ = writeln!(out, "    {}", render(&observation.handoff, locale, &mut r));
         }
@@ -1267,14 +1707,15 @@ pub fn text_in(report: &Report, locale: &str) -> String {
 const ONE_LINE_DEPTH: usize = 3;
 
 /// The report as one JSON document, ending in `\n`, its prose in the current
-/// locale. `version` is sqlcmd's.
-pub fn json(report: &Report, version: &str) -> Result<String, serde_json::Error> {
-    json_in(report, version, i18n::locale())
+/// locale. sqlcmd's version is the report's [`Report::sqlcmd_version`].
+pub fn json(report: &Report) -> Result<String, serde_json::Error> {
+    json_in(report, i18n::locale())
 }
 
 /// [`json`] with its prose in `locale`. Keys, ids, names, codes and
 /// statuses are the same in every locale.
-pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, serde_json::Error> {
+pub fn json_in(report: &Report, locale: &str) -> Result<String, serde_json::Error> {
+    let version = report.sqlcmd_version.as_deref().unwrap_or_default();
     let mut r = redactor(report);
     let request = &report.request;
     let local_detail = r.reveals();
@@ -1286,12 +1727,8 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
     let observations = report.out_of_scope_observations();
     let document = ReportView {
         contract_version: CONTRACT_VERSION,
-        coverage_matrix_version: super::COVERAGE_MATRIX_VERSION,
         command: "diagnose",
-        sqlcmd: SqlcmdView {
-            version,
-            platform: PLATFORM,
-        },
+        sqlcmd: SqlcmdView { version },
         sharing_warning: tr(locale, "diagnose.sharing.warning", &[]),
         local_detail,
         requested_depth: request.depth.name(),
@@ -1303,7 +1740,6 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .database
                 .as_deref()
                 .map(|database| r.name(Category::Database, database)),
-            authentication: request.authentication.name(),
             user,
             encrypt: request.encrypt.name(),
             trust_server_certificate: request.trust_server_certificate,
@@ -1320,15 +1756,32 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
                 .workstation_name
                 .as_deref()
                 .map(|name| r.name(Category::Host, name)),
+            server_spn: request
+                .server_spn
+                .as_deref()
+                .map(|spn| r.name(Category::Spn, spn)),
+            attach_db_file: request
+                .attach_db_file
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            server_certificate: request
+                .server_certificate
+                .as_deref()
+                .map(|file| r.name(Category::File, file)),
+            failover_partner: request
+                .failover_partner
+                .as_deref()
+                .map(|partner| r.name(Category::Server, partner)),
+            ip_address_preference: (request.ip_address_preference
+                != super::IpAddressPreference::Default)
+                .then(|| request.ip_address_preference.name()),
+            transparent_network_ip_resolution: request
+                .transparent_network_ip_resolution
+                .map(|enabled| if enabled { "enabled" } else { "disabled" }),
         },
         client: ClientView {
             os: os_family(),
             os_version: os_version(locale),
-            connection_client: if request.driver.is_some() {
-                "odbc"
-            } else {
-                "mssql-tds"
-            },
         },
         start_time: utc_timestamp(report.start_unix_ms),
         duration_ms: report.duration_ms,
@@ -1418,19 +1871,33 @@ pub fn json_in(report: &Report, version: &str, locale: &str) -> Result<String, s
             .map(|limitation| limitation.render(locale))
             .collect(),
         // Free text can hold names sqlcmd cannot recognize: flagged for
-        // review, with or without local detail.
-        review_before_sharing: {
-            let mut paths = Vec::new();
-            if !report.errors.is_empty() {
-                paths.extend(["errors[].message", "errors[].text"]);
-            }
-            if quotes_messages(report) {
-                paths.push("findings[].text");
-            }
-            paths
-        },
+        // review, with or without local detail, in the text report's words.
+        review_before_sharing: review_notes_json(report, locale),
     };
     to_json_string(&document, ONE_LINE_DEPTH)
+}
+
+/// Whether the text report prints any error: not a superseded one, nor a
+/// driver record sqlcmd itself does not print.
+fn errors_printed(report: &Report) -> bool {
+    report
+        .errors
+        .iter()
+        .any(|e| !e.superseded && (e.source != "driver" || e.printed.is_some()))
+}
+
+/// The sentence asking to review free text before sharing that the JSON
+/// document carries: the errors' when it holds any error, superseded or not,
+/// since it keeps and shows their text, which covers the findings too; the
+/// findings' own, when no error is kept and one finding quotes a message.
+fn review_notes_json(report: &Report, locale: &str) -> Vec<String> {
+    if !report.errors.is_empty() {
+        vec![tr(locale, "diagnose.review_errors_before_sharing", &[])]
+    } else if quotes_messages(report) {
+        vec![tr(locale, "diagnose.review_findings_before_sharing", &[])]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Whether a finding quotes a message from outside sqlcmd.
@@ -1446,26 +1913,25 @@ fn quotes_messages(report: &Report) -> bool {
 #[serde(rename_all = "camelCase")]
 struct ReportView<'a> {
     contract_version: &'static str,
-    coverage_matrix_version: &'static str,
     command: &'static str,
     sqlcmd: SqlcmdView<'a>,
     sharing_warning: String,
-    /// Whether database and user names are shown as they are.
-    local_detail: bool,
+    target: TargetView,
     requested_depth: &'static str,
     requested_depth_is_default: bool,
-    deepest_phase_evaluated: Option<&'static str>,
-    target: TargetView,
     client: ClientView,
-    start_time: String,
-    duration_ms: u64,
-    execution_status: &'static str,
+    /// Whether database and user names are shown as they are.
+    local_detail: bool,
+    checks: Vec<CheckView>,
     diagnostic_outcome: &'static str,
     exit_code: i32,
     exit_category: ExitCategoryView,
-    checks: Vec<CheckView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    authentication: Option<AuthenticationView>,
+    execution_status: &'static str,
+    duration_ms: u64,
+    deepest_phase_evaluated: Option<&'static str>,
+    start_time: String,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "login")]
+    authentication: Option<AuthenticationView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<ServerView<'a>>,
     findings: Vec<FindingView>,
@@ -1477,24 +1943,25 @@ struct ReportView<'a> {
     specialist_domain: Option<DomainView<'a>>,
     errors: Vec<ErrorView<'a>>,
     limitations: Vec<String>,
-    review_before_sharing: Vec<&'static str>,
+    review_before_sharing: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct SqlcmdView<'a> {
     version: &'a str,
-    platform: &'static str,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TargetView {
     server: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<String>,
-    authentication: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<String>,
     encrypt: &'static str,
     trust_server_certificate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     host_name_in_certificate: Option<String>,
     /// The connection options below are left out at their defaults, so a
     /// request without them reports as before.
@@ -1508,6 +1975,18 @@ struct TargetView {
     dedicated_admin_connection: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1539,6 +2018,18 @@ struct SourcesView {
     dedicated_admin_connection: Option<SettingSourceView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workstation_name: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_spn: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attach_db_file: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_certificate: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failover_partner: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_address_preference: Option<SettingSourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transparent_network_ip_resolution: Option<SettingSourceView>,
 }
 
 impl SourcesView {
@@ -1564,6 +2055,12 @@ impl SourcesView {
             packet_size: view(&sources.packet_size),
             dedicated_admin_connection: view(&sources.dedicated_admin),
             workstation_name: view(&sources.workstation_name),
+            server_spn: view(&sources.server_spn),
+            attach_db_file: view(&sources.attach_db_file),
+            server_certificate: view(&sources.server_certificate),
+            failover_partner: view(&sources.failover_partner),
+            ip_address_preference: view(&sources.ip_address_preference),
+            transparent_network_ip_resolution: view(&sources.transparent_network_ip_resolution),
         }
     }
 
@@ -1585,6 +2082,12 @@ impl SourcesView {
             && self.packet_size.is_none()
             && self.dedicated_admin_connection.is_none()
             && self.workstation_name.is_none()
+            && self.server_spn.is_none()
+            && self.attach_db_file.is_none()
+            && self.server_certificate.is_none()
+            && self.failover_partner.is_none()
+            && self.ip_address_preference.is_none()
+            && self.transparent_network_ip_resolution.is_none()
     }
 }
 
@@ -1610,7 +2113,6 @@ struct ClientView {
     os: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     os_version: Option<String>,
-    connection_client: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1620,16 +2122,19 @@ struct ExitCategoryView {
 }
 
 #[derive(Serialize)]
-struct AuthenticationView {
-    method: &'static str,
+struct AuthenticationView<'a> {
+    method: &'a str,
     outcome: &'static str,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServerView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<&'a str>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     database: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     encrypted: Option<bool>,
@@ -1733,7 +2238,8 @@ enum SkipView {
 
 /// A check's field: a list for `addresses`, a number for `port`,
 /// `engineEdition`, `clockOffsetMs`, `retries` and `osError` when the value is
-/// one, a boolean for `loginCompleted`, otherwise text.
+/// one, a boolean for `loginCompleted`, `negotiationComplete` and
+/// `retriedWithoutSpn`, otherwise text.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum FieldValue {
@@ -1768,6 +2274,10 @@ impl CheckView {
         // are gathered under the first occurrence.
         let mut fields: Vec<(&'static str, FieldValue)> = Vec::new();
         for field in &check.fields {
+            // Row-only: the text report's phrase, not part of the contract.
+            if field.key == super::TLS_ROW_REASON {
+                continue;
+            }
             if fields.iter().any(|(key, _)| *key == field.key) {
                 continue;
             }
@@ -1782,14 +2292,29 @@ impl CheckView {
                 .collect();
             let value = if field.key == "addresses" {
                 FieldValue::List(values)
-            } else if let (true, Ok(flag)) =
-                (field.key == "loginCompleted", values[0].parse::<bool>())
-            {
+            } else if let (true, Ok(flag)) = (
+                matches!(
+                    field.key,
+                    "loginCompleted"
+                        | "negotiationComplete"
+                        | "retriedWithoutSpn"
+                        | "certificateNameMatches"
+                        | "certificateChainValidated"
+                        | "certificateNameValidated"
+                        | "certificatePinned"
+                ),
+                values[0].parse::<bool>(),
+            ) {
                 FieldValue::Flag(flag)
             } else if let (true, Ok(number)) = (
                 matches!(
                     field.key,
-                    "port" | "engineEdition" | "clockOffsetMs" | "retries" | "osError"
+                    "port"
+                        | "engineEdition"
+                        | "clockOffsetMs"
+                        | "retries"
+                        | "osError"
+                        | "certificateExpiresInDays"
                 ),
                 values[0].parse::<i64>(),
             ) {
@@ -1939,11 +2464,11 @@ mod tests {
                 Field::plain("kerberosTicketCache", "notApplicable"),
             ],
         );
-        let session = check(
+        let skewed = check(
             CheckId::SessionValidation,
             Coverage::Passed,
             1,
-            vec![Field::plain("clockOffsetMs", "12")],
+            vec![Field::plain("clockOffsetMs", "400000")],
         );
         for locale in ["en-US", "qps-ploc"] {
             let separator = tr(locale, "diagnose.list.semicolon_separator", &[]);
@@ -1966,8 +2491,12 @@ mod tests {
                 "{locale}"
             );
             assert_eq!(
-                check_text(&session, None, &mut r, locale),
-                tr(locale, "diagnose.detail.clock_offset", &[("offset", &"12")]),
+                check_text(&skewed, None, &mut r, locale),
+                tr(
+                    locale,
+                    "diagnose.detail.clock_offset",
+                    &[("offset", &"400000")]
+                ),
                 "{locale}"
             );
         }
@@ -1998,7 +2527,7 @@ mod tests {
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].check, CheckId::SessionValidation);
         let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
+            serde_json::from_str(&json_in(&report, "en-US").unwrap()).unwrap();
         let observation = &document["outOfScopeObservations"][0];
         assert_eq!(observation["status"], "outOfScope");
         assert_eq!(observation["evidence"]["osError"], "10054");
@@ -2025,24 +2554,96 @@ mod tests {
         report.checks.pop();
         assert!(report.out_of_scope_observations().is_empty());
         assert!(
-            !json_in(&report, "v", "en-US")
+            !json_in(&report, "en-US")
                 .unwrap()
                 .contains("outOfScopeObservations")
         );
     }
 
     #[test]
-    fn connection_client_names_the_authoritative_driver_path() {
+    fn the_json_report_omits_what_the_specification_does_not_ask_for() {
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&passing_report(), "en-US").unwrap()).unwrap();
+        assert!(value.get("coverageMatrixVersion").is_none());
+        assert!(value["sqlcmd"].get("platform").is_none());
+        assert!(value["client"].get("connectionClient").is_none());
+        assert!(value["target"].get("authentication").is_none());
+    }
+
+    #[test]
+    fn the_client_line_names_the_sqlcmd_version_when_known() {
         let mut report = passing_report();
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "mssql-tds");
-        report.request.driver = Some(crate::diagnostics::driver::DriverHook::new(|_, _| {
-            unreachable!("rendering does not connect")
-        }));
-        let document: serde_json::Value =
-            serde_json::from_str(&json_in(&report, "v", "en-US").unwrap()).unwrap();
-        assert_eq!(document["client"]["connectionClient"], "odbc");
+        assert!(!text_in(&report, "en-US").contains("; sqlcmd "));
+        report.sqlcmd_version = Some("18.7.0002.1".to_string());
+        let text = text_in(&report, "en-US");
+        let client = text.lines().find(|l| l.starts_with("Client:")).unwrap();
+        assert!(client.ends_with("; sqlcmd 18.7.0002.1"), "{client}");
+        // The text names no driver, and no JSON field carries its name.
+        assert!(
+            !client.contains("driver") && !client.contains("ODBC"),
+            "{client}"
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&report, "en-US").unwrap()).unwrap();
+        assert!(
+            value["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("driver").is_none()),
+            "{value:#}"
+        );
+        // The JSON takes the same version from the report.
+        let value: serde_json::Value =
+            serde_json::from_str(&json_in(&report, "en-US").unwrap()).unwrap();
+        assert_eq!(value["sqlcmd"]["version"], "18.7.0002.1");
+    }
+
+    /// Whether trust was checked is part of the connection attempt's text, as
+    /// of its JSON: `-C` accepts a certificate without validating it.
+    #[test]
+    fn the_text_states_whether_the_certificate_was_validated_and_pinned() {
+        let attempt = |chain: &str, name: &str, pinned: &str| {
+            let mut r = Redactor::new(false);
+            let check = check(
+                CheckId::ConnectionAttempt,
+                Coverage::Passed,
+                1,
+                vec![
+                    Field::plain("certificateValidity", "valid"),
+                    Field::plain("certificateNotAfter", "2056-11-25T21:33:51.000Z"),
+                    Field::plain("certificateExpiresInDays", "10"),
+                    Field::plain("certificateChainValidated", chain),
+                    Field::plain("certificateNameValidated", name),
+                    Field::plain("certificatePinned", pinned),
+                ],
+            );
+            check_text(&check, None, &mut r, "en-US")
+        };
+        let trusted_without_checking = attempt("false", "false", "false");
+        assert!(trusted_without_checking.contains("certificate chain not validated"));
+        assert!(trusted_without_checking.contains("certificate name not validated"));
+        assert!(!trusted_without_checking.contains("pinned"));
+        let validated = attempt("true", "true", "false");
+        assert!(validated.contains("certificate chain validated"));
+        assert!(validated.contains("certificate name validated"));
+        assert!(attempt("false", "false", "true").contains("certificate pinned to a file"));
+    }
+
+    #[test]
+    fn a_certificate_validity_has_one_name_in_the_field_and_the_text() {
+        use crate::diagnostics::{CertificateValidity, date_of};
+        assert_eq!(CertificateValidity::at(5, 1, 9), CertificateValidity::Valid);
+        assert_eq!(
+            CertificateValidity::at(0, 1, 9),
+            CertificateValidity::NotYetValid
+        );
+        assert_eq!(
+            CertificateValidity::at(10, 1, 9),
+            CertificateValidity::Expired
+        );
+        assert_eq!(date_of("2056-11-25T21:33:51.000Z"), "2056-11-25");
+        assert_eq!(date_of("short"), "short");
     }
 
     fn passing_report() -> Report {
@@ -2083,6 +2684,7 @@ mod tests {
             phase(Stage::Login, 130),
         ];
         Report {
+            sqlcmd_version: None,
             request,
             start_unix_ms: 1_791_000_000_123,
             duration_ms: 170,
@@ -2214,7 +2816,7 @@ mod tests {
         }
         report.limitations = vec![LocalizedText::new(
             "diagnose.limitation.mssql_tds",
-            "The connection attempt is made with the mssql-tds client, which reports its pre-login, TLS and login phases; it is not the ODBC driver sqlcmd uses for queries, so TLS and login behavior can differ from a query run.",
+            "This connection attempt is diagnose's own, made separately from the connection sqlcmd makes for a query. It reports its pre-login, TLS and login phases, but TLS and login behavior can differ from a query run.",
             vec![],
         )];
         report
@@ -2255,7 +2857,7 @@ mod tests {
             "Specialist area:",
             "specialistDomain:",
             "lastSuccessfulOperation:",
-            "Errors, in order:",
+            "Errors:",
             "Review error messages",
             "Limitations:",
             "The connection attempt",
@@ -2294,9 +2896,9 @@ mod tests {
         let english = text_in(&passing_report(), "en-US");
         for line in [
             "Outcome:   passed (exit code 0",
-            "Execution: completed; deepest phase evaluated",
-            "Login:     SqlPassword succeeded",
-            "Server:    SQL Server",
+            "Execution: completed in 170 ms; deepest phase evaluated",
+            "Login:     SqlPassword: succeeded",
+            "Server:    sqlServer",
         ] {
             assert!(english.contains(line), "{line} in {english}");
         }
@@ -2353,11 +2955,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with("Client: "))
             .unwrap_or_default();
-        let limit = format!(
-            "; time limit {} s per step (-l), 2 s for SQL Server Browser",
-            report.request.login_timeout_seconds
-        );
-        assert!(client.ends_with(&limit), "{full}");
+        assert!(!client.contains("time limit"), "{full}");
         let text = full.replacen(&format!("{client}\n"), "", 1);
         let expected = "\
 Diagnostic output may contain unobfuscated server names, host names, and IP addresses. Review the output before sharing it.
@@ -2375,9 +2973,9 @@ Database and user names are shown as labels (database-1, user-1); --local-detail
   Session validation    PASSED            3 ms  sqlServer (engine edition 3)
 
 Outcome:   passed (exit code 0: every check at the requested depth passed)
-Execution: completed; deepest phase evaluated: Session validation
-Login:     SqlPassword succeeded
-Server:    SQL Server 17.0.4085 (DB01), database database-1, encrypted, sqlServer
+Execution: completed in 170 ms; deepest phase evaluated: Session validation
+Login:     SqlPassword: succeeded
+Server:    sqlServer 17.0.4085 (DB01), database database-1, encrypted
 
 Limitations:
   - A limitation.
@@ -2406,11 +3004,84 @@ Limitations:
         moved_past.superseded = true;
         report.errors = vec![moved_past];
         let rendered = text(&report);
-        assert!(!rendered.contains("Errors, in order:"), "{rendered}");
+        assert!(!rendered.contains("Errors:"), "{rendered}");
         assert!(
             rendered.contains("Review findings before sharing"),
             "{rendered}"
         );
+        // The JSON keeps the superseded errors and shows their text, so it
+        // carries the errors' note, which the text does not print.
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        assert_eq!(
+            value["reviewBeforeSharing"],
+            serde_json::json!([ERRORS_NOTE])
+        );
+    }
+
+    /// The JSON's errors note covers every error it keeps, superseded or a
+    /// driver record sqlcmd does not print, whose text it shows; the text
+    /// prints its notes by what it prints. With no error at all the JSON
+    /// has the findings' note when a finding quotes a message, else none.
+    #[test]
+    fn the_json_review_notes_cover_every_error_it_keeps() {
+        let quoting = || Finding {
+            certainty: Certainty::Informational,
+            check: CheckId::ConnectionAttempt,
+            text: "The driver said: gone.".into(),
+            quotes_message: true,
+        };
+        let notes = |report: &Report| -> Vec<String> {
+            let value: serde_json::Value = serde_json::from_str(&json(report).unwrap()).unwrap();
+            serde_json::from_value(value["reviewBeforeSharing"].clone()).unwrap()
+        };
+        let printed_in_text = |report: &Report| {
+            let rendered = text(report);
+            (
+                rendered
+                    .matches("Review error messages before sharing")
+                    .count(),
+                rendered.matches("Review findings before sharing").count(),
+            )
+        };
+
+        // (a) A printed error and a quoting finding: the errors' note only,
+        // in the JSON and in the text.
+        let mut report = passing_report();
+        report.findings.push(quoting());
+        report.errors = vec![super::super::ErrorRecord::new(
+            "os",
+            CheckId::ConnectionAttempt,
+            "gone",
+        )];
+        assert_eq!(notes(&report), [ERRORS_NOTE]);
+        assert_eq!(printed_in_text(&report), (1, 0));
+
+        // (b) A driver record sqlcmd does not print, and a superseded error:
+        // the text prints none, so its quoting finding carries the findings'
+        // note; the JSON keeps and shows both errors.
+        let driver = super::super::ErrorRecord::new("driver", CheckId::ConnectionAttempt, "x");
+        assert!(driver.printed.is_none());
+        let mut superseded = super::super::ErrorRecord::new("os", CheckId::TcpConnect, "gone");
+        superseded.superseded = true;
+        report.errors = vec![driver, superseded];
+        assert_eq!(notes(&report), [ERRORS_NOTE]);
+        assert_eq!(printed_in_text(&report), (0, 1));
+
+        // (c) The same errors without a quoting finding.
+        report.findings[0].quotes_message = false;
+        assert_eq!(notes(&report), [ERRORS_NOTE]);
+        assert_eq!(printed_in_text(&report), (0, 0));
+
+        // (d) No error and a quoting finding: the findings' note.
+        report.errors.clear();
+        report.findings[0].quotes_message = true;
+        assert_eq!(notes(&report), [FINDINGS_NOTE]);
+        assert_eq!(printed_in_text(&report), (0, 1));
+
+        // (e) No error and no quoting finding: none.
+        report.findings[0].quotes_message = false;
+        assert!(notes(&report).is_empty());
+        assert_eq!(printed_in_text(&report), (0, 0));
     }
 
     /// Errors of a transport the client moved past are in the JSON report
@@ -2423,15 +3094,12 @@ Limitations:
         moved_past.superseded = true;
         report.errors = vec![moved_past];
         let only_superseded = text(&report);
-        assert!(
-            !only_superseded.contains("Errors, in order:"),
-            "{only_superseded}"
-        );
+        assert!(!only_superseded.contains("Errors:"), "{only_superseded}");
         assert!(
             !only_superseded.contains("Review error messages before sharing"),
             "{only_superseded}"
         );
-        let document = json(&report, "v").unwrap();
+        let document = json(&report).unwrap();
         assert!(document.contains("No such host is known"), "{document}");
 
         let mut current =
@@ -2440,11 +3108,7 @@ Limitations:
         report.errors.push(current.clone());
         report.errors.push(current);
         let with_current = text(&report);
-        assert_eq!(
-            with_current.matches("Errors, in order:").count(),
-            1,
-            "{with_current}"
-        );
+        assert_eq!(with_current.matches("Errors:").count(), 1, "{with_current}");
         assert_eq!(
             with_current.matches("it was not opened").count(),
             1,
@@ -2467,24 +3131,24 @@ Limitations:
         );
         assert!(
             text.contains(
-                "Outcome:   issueDetected (exit code 1: the diagnosis identified an issue)\n"
+                "Outcome:   issue detected (exit code 1: the diagnosis identified an issue)\n"
             ),
             "{text}"
         );
         assert!(
-            text.contains("Execution: completed; deepest phase evaluated: Network reachability\n"),
+            text.contains("; deepest phase evaluated: Network reachability\n"),
             "{text}"
         );
         assert!(text.contains("[confirmed] No address accepted a TCP connection on port 1433: 10.0.0.1 refused, ::1 refused."), "{text}");
         assert!(
             text.contains(
-                "Specialist area: undetermined (candidates: connectivity.network, target.sqlServer) - the area for a support handoff, not a confirmed cause.\n"
+                "Specialist area: not determined (could be: network, SQL Server) - the area for a support handoff, not a confirmed cause.\n"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "  os [os error 10061; refused]: 10.0.0.1:1433: connection refused by db01\n"
+                "  os [system error 10061; refused]: 10.0.0.1:1433: connection refused by db01\n"
             ),
             "{text}"
         );
@@ -2513,7 +3177,7 @@ Limitations:
                     text.starts_with(&format!("{SHARING_WARNING}\n\nsqlcmd diagnose: ")),
                     "{text}"
                 );
-                let json = json(&report, "v").unwrap();
+                let json = json(&report).unwrap();
                 let value: serde_json::Value = serde_json::from_str(&json).unwrap();
                 assert_eq!(value["sharingWarning"], SHARING_WARNING, "{json}");
                 assert_eq!(value["localDetail"], local_detail, "{json}");
@@ -2521,8 +3185,8 @@ Limitations:
                 // Right after the contract and version fields.
                 let at = |key: &str| json.find(&format!("\n  \"{key}\": ")).unwrap();
                 assert!(at("sqlcmd") < at("sharingWarning"), "{json}");
-                assert!(at("sharingWarning") < at("localDetail"), "{json}");
-                assert!(at("localDetail") < at("requestedDepth"), "{json}");
+                assert!(at("sharingWarning") < at("target"), "{json}");
+                assert!(at("client") < at("localDetail"), "{json}");
                 for rendered in [&text, &json] {
                     assert!(
                         !rendered.to_lowercase().contains("share-safe"),
@@ -2549,7 +3213,7 @@ Limitations:
             default.contains("(DB01), database database-1, encrypted"),
             "{default}"
         );
-        let json_default = json(&report, "v").unwrap();
+        let json_default = json(&report).unwrap();
         assert!(
             json_default.contains("\"database\": \"database-1\""),
             "{json_default}"
@@ -2575,7 +3239,7 @@ Limitations:
             "{text}"
         );
         assert!(text.contains("(DB01), database sales, encrypted"), "{text}");
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         assert!(json.contains("\"localDetail\": true"), "{json}");
         assert!(json.contains("\"server\": \"tcp:db01,1433\""), "{json}");
         assert!(json.contains("\"database\": \"sales\""), "{json}");
@@ -2585,13 +3249,18 @@ Limitations:
         }
         // Error text still needs review with local detail.
         let value: serde_json::Value =
-            serde_json::from_str(&super::json(&failing_report_with_local_detail(), "v").unwrap())
+            serde_json::from_str(&super::json(&failing_report_with_local_detail()).unwrap())
                 .unwrap();
         assert_eq!(
             value["reviewBeforeSharing"],
-            serde_json::json!(["errors[].message", "errors[].text"])
+            serde_json::json!([ERRORS_NOTE])
         );
     }
+
+    const ERRORS_NOTE: &str =
+        "Review error messages before sharing: they may hold names sqlcmd cannot recognize.";
+    const FINDINGS_NOTE: &str =
+        "Review findings before sharing: they may hold names sqlcmd cannot recognize.";
 
     fn failing_report_with_local_detail() -> Report {
         let mut report = failing_report();
@@ -2601,7 +3270,7 @@ Limitations:
 
     #[test]
     fn json_carries_the_specification_fields() {
-        let json = json(&passing_report(), "18.7.0001.1").unwrap();
+        let json = json(&passing_report()).unwrap();
         for expected in [
             "\"contractVersion\": \"1.0\"",
             "\"command\": \"diagnose\"",
@@ -2638,7 +3307,7 @@ Limitations:
             })
         );
         assert_eq!(
-            value["authentication"],
+            value["login"],
             serde_json::json!({
                 "method": "SqlPassword",
                 "outcome": "succeeded"
@@ -2662,7 +3331,7 @@ Limitations:
             "{}",
             text(&report)
         );
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         assert!(
             json.contains("{ \"check\": \"connectionAttempt\", \"depth\": \"connectionAttempt\", \"status\": \"skipped\", \"reason\": \"explicitPortRequired\", \"blockedBy\": \"instanceResolution\", \"detail\": \"blocked by Instance resolution: give an explicit host,port for the named instance\" }"),
             "{json}"
@@ -2671,7 +3340,7 @@ Limitations:
 
     #[test]
     fn json_reports_a_skip_with_what_blocked_it() {
-        let json = json(&failing_report(), "v").unwrap();
+        let json = json(&failing_report()).unwrap();
         assert!(
             json.contains("{ \"check\": \"connectionAttempt\", \"depth\": \"connectionAttempt\", \"status\": \"skipped\", \"reason\": \"blockedByPrerequisite\", \"blockedBy\": \"tcpConnect\" }"),
             "{json}"
@@ -2693,7 +3362,7 @@ Limitations:
         // Its finding is sqlcmd's own sentence, with labels: only the errors.
         assert_eq!(
             value["reviewBeforeSharing"],
-            serde_json::json!(["errors[].message", "errors[].text"])
+            serde_json::json!([ERRORS_NOTE])
         );
     }
 
@@ -2704,9 +3373,9 @@ Limitations:
         let mut report = passing_report();
         report.server.as_mut().unwrap().encrypted = Some(false);
         for (negotiated, expected) in [
-            (Some("off"), ", not encrypted, "),
-            (Some("loginOnly"), ", only the login encrypted, "),
-            (None, ", not encrypted after login, "),
+            (Some("off"), ", not encrypted"),
+            (Some("loginOnly"), ", only the login encrypted"),
+            (None, ", not encrypted after login"),
         ] {
             let attempt = report
                 .checks
@@ -2719,7 +3388,7 @@ Limitations:
             }
             let text = text(&report);
             let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-            assert!(server.contains(expected), "{negotiated:?}: {server}");
+            assert!(server.ends_with(expected), "{negotiated:?}: {server}");
         }
     }
 
@@ -2731,21 +3400,26 @@ Limitations:
         report.server.as_mut().unwrap().encrypted = None;
         let text = text(&report);
         let server = text.lines().find(|l| l.starts_with("Server:")).unwrap();
-        assert!(
-            server.ends_with("(DB01), database database-1, sqlServer"),
-            "{server}"
-        );
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        assert!(server.ends_with("(DB01), database database-1"), "{server}");
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert!(value["server"].get("encrypted").is_none(), "{value:#}");
     }
 
-    /// sqlcmd's own driver connection failed and mssql-tds connected for
-    /// evidence: its outcome leads the phases, which are its own.
+    /// sqlcmd's own connection failed and diagnose's own check ran for
+    /// evidence: its phases read as an ordinary row's, with no wrapper,
+    /// whatever its outcome; a connected one shows no login time (which stays
+    /// in the JSON), and one without phases shows nothing.
     #[test]
-    fn the_diagnostic_clients_outcome_leads_its_phases() {
-        for (phases, expected) in [
-            (true, "mssql-tds connected: pre-login 1 ms"),
-            (false, "mssql-tds failed"),
+    fn the_diagnostic_clients_times_read_as_an_ordinary_row_whatever_its_outcome() {
+        for (outcome, phases, expected, absent) in [
+            ("connected", true, "pre-login 1 ms, TLS 12 ms", "own check"),
+            (
+                "failed",
+                true,
+                "pre-login 1 ms, TLS 12 ms FAILED",
+                "own check",
+            ),
+            ("failed", false, "", "own check"),
         ] {
             let mut report = passing_report();
             let attempt = report
@@ -2756,16 +3430,59 @@ Limitations:
             if !phases {
                 attempt.subphases.clear();
             }
-            attempt.fields.push(Field::plain(
-                "diagnosticClient",
-                if phases { "connected" } else { "failed" },
-            ));
-            let text = text(&report);
-            let line = text
+            if outcome == "failed" && phases {
+                attempt.subphases.retain(|s| s.stage != Stage::Login);
+                for step in &mut attempt.subphases {
+                    if step.stage == Stage::Tls {
+                        step.ok = Some(false);
+                    }
+                }
+                attempt.fields.push(Field::plain("failedPhase", "tls"));
+                attempt
+                    .fields
+                    .push(Field::plain("tlsFailure", "trustChain"));
+            }
+            attempt
+                .fields
+                .push(Field::plain("diagnosticClient", outcome));
+            let rendered = text(&report);
+            let line = rendered
                 .lines()
-                .find(|l| l.contains("Connection attempt"))
+                .find(|l| l.starts_with("  Connection attempt"))
                 .unwrap();
             assert!(line.contains(expected), "{line}");
+            assert!(!line.contains(absent), "{line}");
+            if outcome == "failed" && phases {
+                assert!(
+                    line.contains("; TLS failure: untrusted certificate chain"),
+                    "{line}"
+                );
+            }
+            if !phases {
+                // No wrapper and no bare "failed": the findings and the
+                // Errors list tell the failure.
+                assert!(
+                    !line.contains("failed") && !line.contains("pre-login"),
+                    "{line}"
+                );
+            }
+            if outcome == "connected" {
+                assert!(!line.contains("login 130"), "{line}");
+                let value: serde_json::Value =
+                    serde_json::from_str(&json(&report).unwrap()).unwrap();
+                let stages: Vec<&str> = value["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["check"] == "connectionAttempt")
+                    .unwrap()["phases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p["phase"].as_str().unwrap())
+                    .collect();
+                assert_eq!(stages, ["prelogin", "tls", "login"], "{value:#}");
+            }
         }
     }
 
@@ -2784,24 +3501,24 @@ Limitations:
             quotes_message: true,
         }];
         assert!(report.errors.is_empty());
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(
             value["reviewBeforeSharing"],
-            serde_json::json!(["findings[].text"])
+            serde_json::json!([FINDINGS_NOTE])
         );
         assert!(text(&report).contains("Review findings before sharing"));
 
         report.findings[0].quotes_message = false;
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(value["reviewBeforeSharing"], serde_json::json!([]));
         assert!(!text(&report).contains("Review findings"));
 
         report.request.local_detail = true;
         report.findings[0].quotes_message = true;
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(
             value["reviewBeforeSharing"],
-            serde_json::json!(["findings[].text"]),
+            serde_json::json!([FINDINGS_NOTE]),
             "local detail does not make free text safe"
         );
         assert!(text(&report).contains("Review findings before sharing"));
@@ -2817,11 +3534,11 @@ Limitations:
         });
         let text = text(&report);
         assert!(
-            text.contains("\nSpecialist area: security.authentication.sql\n"),
+            text.contains("\nSpecialist area: SQL authentication\n"),
             "{text}"
         );
         assert!(!text.contains("not a confirmed cause"), "{text}");
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             value["specialistDomain"],
@@ -2834,8 +3551,7 @@ Limitations:
         let mut report = passing_report();
         for selected in [false, true] {
             report.request.depth_selected = selected;
-            let value: serde_json::Value =
-                serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
             assert_eq!(value["requestedDepthIsDefault"], !selected);
             assert_eq!(text(&report).contains("(default)"), !selected);
         }
@@ -2860,7 +3576,8 @@ Limitations:
     fn an_error_with_driver_text_prints_as_a_normal_sqlcmd_run_does() {
         let shared = text(&login_failed_report());
         assert!(
-            shared.contains("\n  Sqlcmd: Error: mssql-tds : Login failed for user 'user-1'..\n"),
+            shared
+                .contains("\n  Sqlcmd: Error: sqlcmd diagnose : Login failed for user 'user-1'.\n"),
             "{shared}"
         );
         assert!(!shared.contains("'sa'"), "{shared}");
@@ -2869,11 +3586,11 @@ Limitations:
         report.request.local_detail = true;
         let local = text(&report);
         assert!(
-            local.contains("\n  Sqlcmd: Error: mssql-tds : Login failed for user 'sa'..\n"),
+            local.contains("\n  Sqlcmd: Error: sqlcmd diagnose : Login failed for user 'sa'.\n"),
             "{local}"
         );
 
-        let json = json(&login_failed_report(), "v").unwrap();
+        let json = json(&login_failed_report()).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(
             value["errors"][0]["text"],
@@ -2901,13 +3618,13 @@ Limitations:
         report.errors = vec![refused("10.0.0.1"), refused("::1")];
         let text = text(&report);
         assert_eq!(
-            text.matches("Sqlcmd: Error: mssql-tds : TCP Provider: refused..")
+            text.matches("Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused.")
                 .count(),
             1,
             "{text}"
         );
         // JSON keeps both records: each address is evidence.
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(value["errors"].as_array().map(Vec::len), Some(2));
     }
 
@@ -2930,16 +3647,16 @@ Limitations:
         ];
         let text = text(&report);
         for line in [
-            "Sqlcmd: Error: mssql-tds : TCP Provider: refused..",
-            "Sqlcmd: Error: mssql-tds : TCP Provider: unreachable..",
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused.",
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: unreachable.",
         ] {
             assert_eq!(text.matches(line).count(), 1, "{line}: {text}");
         }
         assert!(
-            text.find("refused..").unwrap() < text.find("unreachable..").unwrap(),
+            text.find("refused.").unwrap() < text.find("unreachable.").unwrap(),
             "first-seen order: {text}"
         );
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(value["errors"].as_array().map(Vec::len), Some(3));
     }
 
@@ -2966,16 +3683,131 @@ Limitations:
         report.errors = vec![printed, silent];
         let text = text(&report);
         assert!(
-            text.contains(
-                "\n  Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login failed for \
-                 user 'user-1'..\n"
-            ),
+            text.contains("\n  Sqlcmd: Error: Login failed for user 'user-1'.\n"),
             "{text}"
         );
         assert!(!text.contains("Changed database context"), "{text}");
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(value["errors"][0]["sqlState"], "28000");
         assert_eq!(value["errors"][1]["number"], 5701);
+    }
+
+    /// Lines of sqlcmd's own connection carry no driver name; lines of
+    /// diagnose's own checks are tagged, as what is not sqlcmd's own
+    /// connection; a server's `Msg` header line is left as it is.
+    #[test]
+    fn error_lines_tell_sqlcmds_connection_from_diagnoses_own_checks() {
+        let mut report = failing_report();
+        let mut own = ErrorRecord::new(
+            "driver",
+            CheckId::ConnectionAttempt,
+            "Login failed for user 'sa'.",
+        );
+        own.printed = Some(
+            "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login failed for user 'sa'.."
+                .to_string(),
+        );
+        let mut check = ErrorRecord::new("os", CheckId::TcpConnect, "10.0.0.1:1433: refused");
+        check.text = Some("TCP Provider: refused.".into());
+        report.errors = vec![own, check];
+        let rendered = text(&report);
+        let own_line = "\n  Sqlcmd: Error: Login failed for user 'user-1'.\n";
+        let check_line = "\n  Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused.\n";
+        assert!(rendered.contains(own_line), "{rendered}");
+        assert!(rendered.contains(check_line), "{rendered}");
+        assert!(!rendered.contains("ODBC"), "{rendered}");
+        assert!(rendered.find(own_line) < rendered.find(check_line));
+        // JSON keeps each record's source.
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        assert_eq!(value["errors"][0]["source"], "driver");
+        assert_eq!(value["errors"][1]["source"], "os");
+
+        let server_line = "Msg 4060, Level 11, State 1, Server db01 : Cannot open database.";
+        assert_eq!(printed_line(server_line), server_line);
+    }
+
+    /// No period joins a URL a message ends with, so the link can be copied
+    /// as it is: not in the Errors list, whether sqlcmd's line or the
+    /// catalog's, nor in the finding that quotes the driver. Other texts end
+    /// in one period; the JSON texts are as they came.
+    #[test]
+    fn no_period_is_added_after_a_url() {
+        let url = "https://go.microsoft.com/fwlink/?linkid=2226722";
+        let encryption = format!(
+            "Client unable to establish connection. For solutions related to encryption \
+             errors, see {url}"
+        );
+        // sqlcmd's own connection prints its period after the driver's text.
+        let driver =
+            format!("Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : {encryption}.");
+        assert_eq!(
+            printed_line(&driver),
+            format!("Sqlcmd: Error: {encryption}")
+        );
+        assert_eq!(
+            printed_line(
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login timeout expired."
+            ),
+            "Sqlcmd: Error: Login timeout expired."
+        );
+        assert_eq!(
+            printed_line("Sqlcmd: Error: Driver : Login failed for user 'sa'.."),
+            "Sqlcmd: Error: Login failed for user 'sa'."
+        );
+        for text in [encryption.clone(), format!("{encryption}.")] {
+            assert_eq!(
+                error_line("en-US", &text),
+                format!("Sqlcmd: Error: sqlcmd diagnose : {encryption}")
+            );
+        }
+        assert_eq!(
+            error_line("en-US", "TCP Provider: refused"),
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused."
+        );
+        assert_eq!(
+            error_line("en-US", "TCP Provider: refused."),
+            "Sqlcmd: Error: sqlcmd diagnose : TCP Provider: refused."
+        );
+        let finding = |text: &str| Finding {
+            certainty: Certainty::Confirmed,
+            check: CheckId::ConnectionAttempt,
+            text: LocalizedText::new(
+                "diagnose.finding.connection_to_server_failed",
+                format!("sqlcmd's connection to the server failed: {text}"),
+                vec![("error", text.to_string())],
+            ),
+            quotes_message: true,
+        };
+        let line = |text: &str| {
+            let finding = finding(text);
+            let rendered = finding.text.render("en-US");
+            finding_line(&finding, rendered)
+        };
+        assert_eq!(
+            line(&encryption),
+            format!("sqlcmd's connection to the server failed: {encryption}")
+        );
+        assert_eq!(
+            line("Login timeout expired"),
+            "sqlcmd's connection to the server failed: Login timeout expired."
+        );
+        assert_eq!(
+            line("Login timeout expired."),
+            "sqlcmd's connection to the server failed: Login timeout expired."
+        );
+
+        // The JSON keeps the record's text as it came.
+        let mut report = failing_report();
+        let mut record = ErrorRecord::new("driver", CheckId::ConnectionAttempt, encryption.clone());
+        record.printed = Some(driver);
+        report.errors = vec![record];
+        let rendered = text(&report);
+        assert!(
+            rendered.contains(&format!("\n  Sqlcmd: Error: {encryption}\n")),
+            "{rendered}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        assert_eq!(value["errors"][0]["message"], encryption.as_str());
     }
 
     #[test]
@@ -2990,12 +3822,250 @@ Limitations:
         let text = text(&report);
         assert!(!text.contains("connection refused by"), "{text}");
         assert!(
-            text.contains("  Sqlcmd: Error: mssql-tds : Named Pipes Provider: Could not open a connection to SQL Server [53]. .\n"),
+            text.contains("  Sqlcmd: Error: sqlcmd diagnose : Named Pipes Provider: Could not open a connection to SQL Server [53].\n"),
             "{text}"
         );
-        let value: serde_json::Value = serde_json::from_str(&json(&report, "v").unwrap()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
         assert_eq!(value["errors"][0]["superseded"], true);
         assert!(value["errors"][1].get("superseded").is_none(), "{value}");
+    }
+
+    #[test]
+    fn an_error_line_ends_in_one_period_and_has_no_stray_whitespace() {
+        // The driver's text, as sqlcmd prints it: a period appended after a
+        // text that already has one, or after its trailing newline.
+        for (printed, expected) in [
+            (
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login failed for user 'sa'..",
+                "Sqlcmd: Error: Login failed for user 'sa'.",
+            ),
+            (
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : The token supplied to the function is invalid\n.",
+                "Sqlcmd: Error: The token supplied to the function is invalid.",
+            ),
+            (
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server :  Driver's SQLSetConnectAttr failed..",
+                "Sqlcmd: Error: Driver's SQLSetConnectAttr failed.",
+            ),
+            (
+                "Sqlcmd: Error: Microsoft ODBC Driver 18 for SQL Server : Login timeout expired.",
+                "Sqlcmd: Error: Login timeout expired.",
+            ),
+        ] {
+            assert_eq!(printed_line(printed), expected);
+        }
+
+        // Driver text without a printed line: the catalog's line adds the
+        // period only where the text has no sentence end.
+        for (given, expected) in [
+            (
+                "Login failed",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed.",
+            ),
+            (
+                "Login failed.",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed.",
+            ),
+            (
+                "Login failed.\n",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed.",
+            ),
+            (
+                "Login failed\n",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed.",
+            ),
+            (
+                "  Login failed. ",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed.",
+            ),
+            (
+                "Login failed!",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed!",
+            ),
+            (
+                "Login failed?\n",
+                "Sqlcmd: Error: sqlcmd diagnose : Login failed?",
+            ),
+        ] {
+            assert_eq!(error_line("en-US", given), expected, "{given:?}");
+        }
+
+        // A finding that quotes the driver's failure ends in one period, and
+        // the text report trims its trailing newline.
+        let finding = |error: &str| {
+            let english = format!("sqlcmd's own connection failed: {error}");
+            Finding {
+                certainty: Certainty::Confirmed,
+                check: CheckId::ConnectionAttempt,
+                text: LocalizedText::new(
+                    "diagnose.finding.driver_connection_failed_unnamed",
+                    english,
+                    vec![("error", error.to_string())],
+                ),
+                quotes_message: true,
+            }
+        };
+        for (error, expected) in [
+            ("It failed.", "sqlcmd's own connection failed: It failed."),
+            ("It failed\n", "sqlcmd's own connection failed: It failed."),
+            ("It failed!", "sqlcmd's own connection failed: It failed!"),
+        ] {
+            let finding = finding(error);
+            let rendered = finding.text.render("en-US");
+            assert_eq!(finding_line(&finding, rendered), expected, "{error:?}");
+        }
+    }
+
+    /// The review note stands on its own line after the list, not indented
+    /// like an entry of it.
+    #[test]
+    fn the_review_note_is_not_indented_like_an_error() {
+        let rendered = text(&login_failed_report());
+        assert!(
+            rendered.contains(
+                "\n  Sqlcmd: Error: sqlcmd diagnose : Login failed for user 'user-1'.\n\
+                 \nReview error messages before sharing: they may hold names sqlcmd cannot recognize.\n"
+            ),
+            "{rendered}"
+        );
+
+        let mut report = passing_report();
+        report.findings.push(Finding {
+            certainty: Certainty::Informational,
+            check: CheckId::ConnectionAttempt,
+            text: "The driver said: gone.".into(),
+            quotes_message: true,
+        });
+        let rendered = text(&report);
+        assert!(
+            rendered.contains(
+                "\n  [informational] The driver said: gone.\n\
+                 \nReview findings before sharing: they may hold names sqlcmd cannot recognize.\n"
+            ),
+            "{rendered}"
+        );
+    }
+
+    /// No raw contract token reaches the text report: each outcome, execution
+    /// status and login result is worded from the catalog.
+    #[test]
+    fn outcome_execution_and_login_values_are_worded_from_the_catalog() {
+        use super::super::{AuthOutcome, DiagnosticOutcome, ExecutionStatus};
+        let plain = |word: &str, token: &str| {
+            assert!(!word.is_empty() && word != "diagnose.none", "{token}");
+            if token.chars().any(char::is_uppercase) {
+                assert_ne!(word, token);
+            }
+        };
+        for outcome in [
+            DiagnosticOutcome::Passed,
+            DiagnosticOutcome::IssueDetected,
+            DiagnosticOutcome::Inconclusive,
+            DiagnosticOutcome::NotEvaluated,
+        ] {
+            plain(&outcome_text(outcome, "en-US"), outcome.name());
+        }
+        for status in [
+            ExecutionStatus::Completed,
+            ExecutionStatus::Partial,
+            ExecutionStatus::Canceled,
+            ExecutionStatus::Failed,
+            ExecutionStatus::InvalidInvocation,
+        ] {
+            plain(&execution_text(status, "en-US"), status.name());
+        }
+        for outcome in [
+            AuthOutcome::Succeeded,
+            AuthOutcome::Failed,
+            AuthOutcome::NotEvaluated,
+        ] {
+            plain(&auth_outcome_text(outcome, "en-US"), outcome.name());
+        }
+        assert_eq!(
+            outcome_text(DiagnosticOutcome::IssueDetected, "en-US"),
+            "issue detected"
+        );
+        assert_eq!(
+            auth_outcome_text(AuthOutcome::NotEvaluated, "en-US"),
+            "not evaluated"
+        );
+    }
+
+    /// Every specialist area the code names has words in the catalog, so the
+    /// text report never prints a raw area id.
+    #[test]
+    fn every_specialist_area_has_words_in_the_catalog() {
+        let sources = [
+            include_str!("../diagnostics.rs"),
+            include_str!("kerberos.rs"),
+        ];
+        let mut found = Vec::new();
+        for source in sources {
+            for literal in source.split('"') {
+                let is_area = ["security.", "connectivity.", "client.", "target."]
+                    .iter()
+                    .any(|prefix| literal.starts_with(prefix))
+                    && literal
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '.');
+                if is_area && !found.contains(&literal) {
+                    found.push(literal);
+                }
+            }
+        }
+        assert!(found.len() >= 10, "{found:?}");
+        for area in found.iter().copied().chain(["undetermined"]) {
+            let words = domain_text(area, "en-US");
+            assert_ne!(words, area, "no words for {area}");
+        }
+        for (area, _) in DOMAIN_NAMES {
+            assert_ne!(domain_text(area, "en-US"), area);
+        }
+        let domain = Domain {
+            primary: "undetermined",
+            candidates: vec!["client.driver", "connectivity.network", "target.sqlServer"],
+            diagnosed: false,
+        };
+        assert_eq!(
+            specialist_text(&domain, "en-US"),
+            "Specialist area: not determined (could be: driver, network, SQL Server)"
+        );
+    }
+
+    /// The line about how database and user names are shown is printed only
+    /// when the run has one to show.
+    #[test]
+    fn the_names_line_is_printed_only_when_there_is_a_name() {
+        let mut report = passing_report();
+        report.request.authentication = super::super::Authentication::Integrated;
+        report.request.database = None;
+        report.server = None;
+        for local_detail in [false, true] {
+            report.request.local_detail = local_detail;
+            let rendered = text(&report);
+            assert!(!rendered.contains("shown as labels"), "{rendered}");
+            assert!(!rendered.contains("shown as they are"), "{rendered}");
+            assert!(!rendered.contains("--local-detail"), "{rendered}");
+            assert!(rendered.contains("\n\n  Check "), "{rendered}");
+            assert!(
+                json(&report)
+                    .unwrap()
+                    .contains(&format!("\"localDetail\": {local_detail}"))
+            );
+        }
+
+        report.request.database = Some("sales".to_string());
+        for (local_detail, line) in [
+            (false, "shown as labels (database-1, user-1)"),
+            (
+                true,
+                "Local detail: database and user names are shown as they are.",
+            ),
+        ] {
+            report.request.local_detail = local_detail;
+            let rendered = text(&report);
+            assert!(rendered.contains(line), "{rendered}");
+        }
     }
 
     #[test]
@@ -3071,18 +4141,18 @@ Limitations:
         let text = text(&failing_report());
         assert!(
             text.contains(
-                "  os [os error 10061; refused]: 10.0.0.1:1433: connection refused by db01"
+                "  os [system error 10061; refused]: 10.0.0.1:1433: connection refused by db01"
             ),
             "{text}"
         );
         let value: serde_json::Value =
-            serde_json::from_str(&json(&failing_report(), "v").unwrap()).unwrap();
+            serde_json::from_str(&json(&failing_report()).unwrap()).unwrap();
         assert!(value["errors"][0].get("text").is_none(), "{value}");
     }
 
     #[test]
     fn json_writes_each_check_finding_and_error_on_one_line() {
-        let json = json(&failing_report(), "v").unwrap();
+        let json = json(&failing_report()).unwrap();
         assert!(
             json.contains("\n  \"checks\": [\n    { \"check\": \"connectionInput\""),
             "{json}"
@@ -3124,8 +4194,8 @@ Limitations:
             "the localized warning comes first: {failing}"
         );
         assert!(
-            failing.contains("issueDetected") && failing.contains("connectivity.network"),
-            "contract values stay unchanged: {failing}"
+            !failing.contains("issueDetected") && !failing.contains("connectivity.network"),
+            "outcome and areas are in words, which are localized: {failing}"
         );
     }
 
@@ -3160,6 +4230,9 @@ Limitations:
         for limitation in value["limitations"].as_array_mut().unwrap() {
             blank(limitation);
         }
+        for note in value["reviewBeforeSharing"].as_array_mut().unwrap() {
+            blank(note);
+        }
         for observation in value
             .get_mut("outOfScopeObservations")
             .and_then(serde_json::Value::as_array_mut)
@@ -3179,8 +4252,8 @@ Limitations:
     #[test]
     fn json_prose_follows_the_locale_and_its_contract_values_do_not() {
         for report in [qps_passing_report(), qps_failing_report()] {
-            let english_json = json(&report, "v").unwrap();
-            assert_eq!(english_json, json_in(&report, "v", "en-US").unwrap());
+            let english_json = json(&report).unwrap();
+            assert_eq!(english_json, json_in(&report, "en-US").unwrap());
             let english: serde_json::Value = serde_json::from_str(&english_json).unwrap();
             assert_eq!(english["sharingWarning"], SHARING_WARNING);
             assert!(!english_json.contains("[!!!"), "{english_json}");
@@ -3199,9 +4272,9 @@ Limitations:
                 );
             }
 
-            let pseudo_json = json_in(&report, "v", "qps-ploc").unwrap();
+            let pseudo_json = json_in(&report, "qps-ploc").unwrap();
             assert!(i18n::set_locale("qps-ploc"));
-            let current = json(&report, "v");
+            let current = json(&report);
             assert!(i18n::set_locale("en-US"));
             assert_eq!(current.unwrap(), pseudo_json);
             let pseudo: serde_json::Value = serde_json::from_str(&pseudo_json).unwrap();
@@ -3222,7 +4295,7 @@ Limitations:
                 .collect();
             assert!(!details.is_empty(), "{pseudo_json}");
             assert!(details.into_iter().all(localized), "{pseudo_json}");
-            for prose in ["findings", "limitations"] {
+            for prose in ["findings", "limitations", "reviewBeforeSharing"] {
                 let entries = pseudo[prose].as_array().unwrap();
                 assert_eq!(entries.len(), english[prose].as_array().unwrap().len());
                 for entry in entries {
@@ -3249,8 +4322,7 @@ Limitations:
             assert_eq!(without_prose(pseudo), without_prose(english));
         }
         let failing: serde_json::Value =
-            serde_json::from_str(&json_in(&qps_failing_report(), "v", "qps-ploc").unwrap())
-                .unwrap();
+            serde_json::from_str(&json_in(&qps_failing_report(), "qps-ploc").unwrap()).unwrap();
         assert!(!failing["findings"].as_array().unwrap().is_empty());
         assert_eq!(
             failing["errors"][0]["message"],
@@ -3301,7 +4373,7 @@ Limitations:
             text.contains("exit code 6: the request was invalid; nothing ran"),
             "{text}"
         );
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         assert!(
             json.contains("\"executionStatus\": \"invalidInvocation\""),
             "{json}"
@@ -3316,7 +4388,7 @@ Limitations:
     #[test]
     fn the_password_never_appears() {
         for report in [passing_report(), failing_report()] {
-            for rendered in [text(&report), json(&report, "v").unwrap()] {
+            for rendered in [text(&report), json(&report).unwrap()] {
                 assert!(!rendered.contains("secret-password"), "{rendered}");
             }
         }
@@ -3334,7 +4406,7 @@ Limitations:
                 text.contains("; certificate name db01.contoso.com (-F)"),
                 "{text}"
             );
-            let json = json(&report, "v").unwrap();
+            let json = json(&report).unwrap();
             assert!(
                 json.contains("\"hostNameInCertificate\": \"db01.contoso.com\""),
                 "{json}"
@@ -3350,11 +4422,7 @@ Limitations:
                 check.deadline_ms = Some(8000);
             }
         }
-        let json = json(&report, "v").unwrap();
-        assert!(
-            json.contains("\"coverageMatrixVersion\": \"1.5\""),
-            "{json}"
-        );
+        let json = json(&report).unwrap();
         assert!(
             json.contains("\"status\": \"passed\", \"durationMs\": 2, \"deadlineMs\": 8000,"),
             "{json}"
@@ -3391,12 +4459,82 @@ Limitations:
             text.contains("; SPN MSSQLSvc/db01.contoso.com:1433; ticket cache notFound"),
             "{text}"
         );
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         assert!(
             json.contains(
                 "\"spn\": \"MSSQLSvc/db01.contoso.com:1433\", \"kerberosTicketCache\": \"notFound\""
             ),
             "{json}"
+        );
+    }
+
+    /// The SPN's source, the package asked for and the one negotiated are
+    /// shown; whether the negotiation completed and the retry without an SPN
+    /// are booleans in JSON; the server's scheme is the session's.
+    #[test]
+    fn the_security_context_evidence_is_shown() {
+        let mut report = passing_report();
+        for check in &mut report.checks {
+            match check.id {
+                CheckId::ConnectionAttempt => {
+                    check.fields.push(Field::identifier(
+                        "spn",
+                        "MSSQLSvc/db01.contoso.com:1433",
+                        Category::Spn,
+                    ));
+                    for (key, value) in [
+                        ("spnSource", "derived"),
+                        ("securityPackage", "Negotiate"),
+                        ("negotiatedPackage", "NTLM"),
+                        ("negotiationComplete", "false"),
+                        ("retriedWithoutSpn", "true"),
+                    ] {
+                        check.fields.push(Field::plain(key, value));
+                    }
+                }
+                CheckId::SessionValidation => {
+                    check.fields.push(Field::plain("authScheme", "NTLM"));
+                }
+                _ => {}
+            }
+        }
+        let text = text(&report);
+        assert!(
+            text.contains(
+                "; SPN MSSQLSvc/db01.contoso.com:1433 (derived); security package Negotiate; \
+                 negotiated NTLM (incomplete); retried without an SPN"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("authentication scheme NTLM"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&json(&report).unwrap()).unwrap();
+        let attempt = json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "connectionAttempt")
+            .unwrap();
+        assert_eq!(attempt["spnSource"], "derived");
+        assert_eq!(attempt["negotiationComplete"], false);
+        assert_eq!(attempt["retriedWithoutSpn"], true);
+    }
+
+    /// A security package's status is shown in hex, as its documentation
+    /// writes it, next to its name.
+    #[test]
+    fn a_security_status_is_shown_in_hex() {
+        let mut report = failing_report();
+        let mut error =
+            ErrorRecord::new("kerberos", CheckId::ConnectionAttempt, "Server not found");
+        error.code = Some("KRB5KDC_ERR_S_PRINCIPAL_UNKNOWN".to_string());
+        error.native_error = Some(-1_765_328_377);
+        report.errors = vec![error];
+        let text = text(&report);
+        assert!(
+            text.contains(
+                "kerberos [KRB5KDC_ERR_S_PRINCIPAL_UNKNOWN; 0x96C73A07]: Server not found"
+            ),
+            "{text}"
         );
     }
 
@@ -3411,7 +4549,7 @@ Limitations:
             ),
             "{text}"
         );
-        let json = json(&report, "v").unwrap();
+        let json = json(&report).unwrap();
         assert!(
             json.contains("\"tracingGuide\": \"https://go.microsoft.com/fwlink/?LinkId=2386408\""),
             "{json}"

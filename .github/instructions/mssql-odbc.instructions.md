@@ -180,7 +180,8 @@ on the `master` branch.
     `42000`, else `01000`, matching msodbcsql's `sqlcerr.cpp:1385-1401`); for
     other variants it posts a single record using `default_sqlstate`. Pick
     `08001` for connect-time failures and `HY000` for execution/fetch
-    failures. Do not add rows to `SERVER_ERROR_TO_SQL_STATE_MAP` to correct a
+    failures; a lost connection takes `08S01` unless the default is already
+    `08xxx`. Do not add rows to `SERVER_ERROR_TO_SQL_STATE_MAP` to correct a
     single error's SQLSTATE — entries there are a permanent compatibility
     commitment, and the severity fallback already covers unmapped errors.
   Never hand-roll `post_sql_error` over a `TdsError` — you lose the
@@ -388,6 +389,9 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 - **Alloc path**: Lock the parent's mutex to register the new child in its list.
 - **Free path**: Lock the parent's mutex to unregister from its child list.
+- **Non-I/O statement-option fan-out**: Retain DBC protection through child
+  updates and final diagnostics; a copied child-pointer list does not keep
+  independently freed statements alive.
 - **Lock ordering**: Always lock parent before child (ENV before DBC, DBC before
   STMT) to prevent deadlocks. Always acquire the parent lock before the child lock.
 - **DESC is a sibling of STMT, not a child**: a descriptor's parent is the DBC

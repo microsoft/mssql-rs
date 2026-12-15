@@ -595,6 +595,9 @@ generate_coverage_report() {
 main() {
     parse_args "$@"
     apply_mt_profile
+    if [ "${ODBC_E2E_FULL_TEST_OUTPUT:-0}" = 1 ]; then
+        CTEST_ARGS+=(--test-output-size-passed 0)
+    fi
     CTEST_ARGS+=(--parallel "$TEST_JOBS")
     if [ -n "$TEST_FILTER" ]; then
         CTEST_ARGS+=(-R "$TEST_FILTER")

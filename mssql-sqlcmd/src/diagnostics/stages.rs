@@ -39,6 +39,9 @@ pub enum Stage {
     Prelogin,
     Tls,
     Login,
+    /// The certificate the server presented in the TLS handshake, which opens
+    /// and closes at once; see [`connect_stage::CERTIFICATE`].
+    Certificate,
 }
 
 impl Stage {
@@ -51,6 +54,7 @@ impl Stage {
             connect_stage::PRELOGIN => Some(Stage::Prelogin),
             connect_stage::TLS => Some(Stage::Tls),
             connect_stage::LOGIN => Some(Stage::Login),
+            connect_stage::CERTIFICATE => Some(Stage::Certificate),
             _ => None,
         }
     }
@@ -65,6 +69,7 @@ impl Stage {
             Stage::Prelogin => "prelogin",
             Stage::Tls => "tls",
             Stage::Login => "login",
+            Stage::Certificate => "certificate",
         }
     }
 
@@ -81,6 +86,7 @@ impl Stage {
             Stage::Prelogin => "diagnose.stage.prelogin_detail",
             Stage::Tls => "diagnose.stage.tls_detail",
             Stage::Login => "diagnose.stage.login_detail",
+            Stage::Certificate => "diagnose.stage.certificate",
         }
     }
 
@@ -113,6 +119,7 @@ impl Stage {
             Stage::Prelogin => "pre-login",
             Stage::Tls => "TLS",
             Stage::Login => "login",
+            Stage::Certificate => "certificate",
         }
     }
 }

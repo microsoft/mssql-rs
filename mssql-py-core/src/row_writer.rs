@@ -23,9 +23,8 @@ use crate::cursor::PyCoreCursor;
 /// Accumulates decoded TDS values for one row and materializes them as
 /// a Python tuple when the GIL is available.
 ///
-/// During the async TDS decode (GIL released), values are stored as
-/// `ColumnValues`. Async materialization enforces Python's UTF-8 error contract;
-/// synchronous materialization retains the default TDS decoding policy.
+/// During TDS decode (GIL released), values are stored as `ColumnValues`.
+/// Sync and async materialization share Python's strict UTF-8 error contract.
 pub(crate) struct PyRowWriter {
     row: Vec<ColumnValues>,
 }
@@ -41,21 +40,22 @@ impl PyRowWriter {
         let values = self
             .row
             .iter()
-            .map(|col_val| PyCoreCursor::column_value_to_python(py, col_val))
-            .collect::<PyResult<Vec<_>>>()?;
-        PyTuple::new(py, values)
-    }
-
-    pub fn to_async_py_tuple<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let values = self
-            .row
-            .iter()
             .enumerate()
             .map(|(ordinal, col_val)| match col_val {
-                ColumnValues::String(value) => Ok(decode_async_string(value)
+                ColumnValues::String(value) => Ok(decode_string(value)
                     .map_err(|error| {
                         crate::async_errors::map_tds_error(
                             &format!("Failed to decode string column {ordinal} (zero-based)"),
+                            error,
+                            Vec::new(),
+                        )
+                    })?
+                    .into_pyobject(py)?
+                    .into_any()),
+                ColumnValues::Json(value) => Ok(decode_utf8(&value.bytes)
+                    .map_err(|error| {
+                        crate::async_errors::map_tds_error(
+                            &format!("Failed to decode JSON column {ordinal} (zero-based)"),
                             error,
                             Vec::new(),
                         )
@@ -69,21 +69,24 @@ impl PyRowWriter {
     }
 }
 
-fn decode_async_string(value: &SqlString) -> TdsResult<Cow<'_, str>> {
+pub(crate) fn decode_string(value: &SqlString) -> TdsResult<Cow<'_, str>> {
     let encoding = match *value.encoding_type() {
         EncodingType::LcidBased(collation) if collation.utf8() => EncodingType::Utf8,
         encoding => encoding,
     };
     match encoding {
-        EncodingType::Utf8 => std::str::from_utf8(&value.bytes)
-            .map(Cow::Borrowed)
-            .map_err(|error| Error::TypeConversionError(format!("Invalid UTF-8: {error}"))),
+        EncodingType::Utf8 => decode_utf8(&value.bytes).map(Cow::Borrowed),
         // Inbound decoding resolves encodings today; reject unresolved values defensively.
         EncodingType::DelayedSet => Err(Error::TypeConversionError(
             "Cannot decode a string before its encoding is resolved".to_string(),
         )),
         _ => Ok(Cow::Owned(value.to_utf8_string())),
     }
+}
+
+pub(crate) fn decode_utf8(bytes: &[u8]) -> TdsResult<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| Error::TypeConversionError(format!("Invalid UTF-8: {error}")))
 }
 
 impl RowWriter for PyRowWriter {

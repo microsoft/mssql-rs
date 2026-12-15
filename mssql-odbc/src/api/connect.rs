@@ -15,6 +15,7 @@ use tracing::{debug, error};
 use crate::api::odbc_types::{
     SQL_DRIVER_NOPROMPT, SQL_INVALID_HANDLE, SqlHandle, SqlReturn, SqlSmallInt, SqlWChar,
 };
+use crate::connection::connection_string_parser::quote_odbc_value;
 use crate::handles::DbcHandle;
 use crate::handles::{HandleType, handle_from_raw};
 
@@ -123,24 +124,20 @@ unsafe fn sql_connect_w_impl(
 /// connection-string parser, so until that resolver exists a `SQLConnect` call
 /// yields no server and fails with `08001`.
 ///
-/// Known limitation: values are inserted verbatim without ODBC brace-escaping,
-/// so a DSN/UID/PWD containing `;`, `=`, or `{`/`}` will be misparsed. This is
-/// acceptable for now because `SQLConnect` is non-functional until the DSN
-/// resolver above lands.
 fn build_connection_string(
     dsn: Option<String>,
     uid: Option<String>,
     pwd: Option<String>,
 ) -> Option<String> {
     let dsn = dsn?;
-    let mut s = format!("DSN={dsn};");
+    let mut s = format!("DSN={};", quote_odbc_value(&dsn));
     if let Some(uid) = uid {
-        s.push_str(&format!("UID={uid};"));
+        s.push_str(&format!("UID={};", quote_odbc_value(&uid)));
     }
     if let Some(pwd) = pwd {
         // Named constant avoids a literal `PWD=` token tripping credential scans.
         const PWD_KEYWORD: &str = "PWD";
-        s.push_str(&format!("{PWD_KEYWORD}={pwd};"));
+        s.push_str(&format!("{PWD_KEYWORD}={};", quote_odbc_value(&pwd)));
     }
     Some(s)
 }
@@ -148,8 +145,87 @@ fn build_connection_string(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::odbc_types::SQL_NULL_HANDLE;
-    use crate::test_support::cs;
+    use crate::api::exports::{SQLConnectW, SQLGetDiagRecW};
+    use crate::api::odbc_types::{
+        SQL_ERROR, SQL_HANDLE_DBC, SQL_NTS, SQL_NULL_HANDLE, SQL_SUCCESS,
+    };
+    use crate::connection::connection_string_parser::parse_connection_string;
+    use crate::test_support::{TestHandles, cs};
+
+    #[test]
+    fn connection_values_round_trip_without_injecting_attributes() {
+        for value in [
+            "literal;Server=example.invalid",
+            "literal};Server=example.invalid;{",
+            "a=b",
+            "{",
+            "}",
+            "a}}b",
+            "\u{03bb};Server=example.invalid",
+        ] {
+            let conn_str =
+                build_connection_string(Some(value.into()), Some(value.into()), Some(value.into()))
+                    .unwrap();
+            let (params, warnings) = parse_connection_string(&conn_str).unwrap();
+            assert_eq!(params.dsn, value);
+            assert_eq!(params.uid, value);
+            assert_eq!(params.pwd, value);
+            assert!(params.server.is_empty());
+            assert!(!warnings);
+        }
+    }
+
+    #[test]
+    fn exported_connect_does_not_parse_attributes_inside_arguments() {
+        for field in 0..3 {
+            let h = TestHandles::with_env_dbc();
+            let mut values = ["mydsn", "user", "secret"];
+            values[field] = "literal};Encrypt=invalid;{";
+            let strings = values.map(|value| {
+                value
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>()
+            });
+            for null_terminated in [true, false] {
+                let lengths = strings.each_ref().map(|value| {
+                    if null_terminated {
+                        SQL_NTS
+                    } else {
+                        SqlSmallInt::try_from(value.len() - 1).unwrap()
+                    }
+                });
+                let ret = unsafe {
+                    SQLConnectW(
+                        h.dbc,
+                        strings[0].as_ptr(),
+                        lengths[0],
+                        strings[1].as_ptr(),
+                        lengths[1],
+                        strings[2].as_ptr(),
+                        lengths[2],
+                    )
+                };
+                assert_eq!(ret, SQL_ERROR);
+                let mut state = [0u16; 6];
+                let mut message = [0u16; 256];
+                let ret = unsafe {
+                    SQLGetDiagRecW(
+                        SQL_HANDLE_DBC,
+                        h.dbc,
+                        1,
+                        state.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        message.as_mut_ptr(),
+                        256,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(ret, SQL_SUCCESS);
+                assert_eq!(String::from_utf16(&state[..5]).unwrap(), "08001");
+            }
+        }
+    }
 
     #[test]
     fn builds_dsn_uid_pwd() {

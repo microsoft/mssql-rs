@@ -28,19 +28,21 @@ job-local random passwords.
   for the endpoint, then decrypts `sql-cred-<S>` (RSA-OAEP SHA-256) and sets
   the job-local secret `SQL_PASSWORD`, `SQL_PASSWORD_GENERATED`, `DB_HOST`, and
   `DB_PORT`. A missing, undecryptable, or malformed credential fails the step.
-- **wait-for-teardown.sh** — Serves each expected consumer once by encrypting
-  the password to its `sql-key-<S>` and publishing `sql-cred-<S>`. Warns about
-  and skips keys under 3072 bits or unreadable keys. Releases the SQL host once
-  every expected teardown sentinel has been published.
+- **wait-for-teardown.sh / consumer-state.py** — Serves active consumers once
+  by encrypting the password to `sql-key-<S>` and publishing `sql-cred-<S>`.
+  Reads the build timeline to skip consumers that succeeded in an earlier
+  attempt, wait for the current attempt's sentinels, and fail the SQL host if a
+  dependent job fails. Warns about and skips keys under 3072 bits or unreadable
+  keys.
 - **teardown.sh** — Stops and removes the SQL container and network.
 
 All artifact names are namespaced by the generation ID and stage attempt.
 Endpoints also carry the generation ID; both Linux and Windows pollers reject a
-mismatch before continuing. Artifacts never contain the plaintext credential,
-and private keys never leave the consumer step. Rerun the entire consuming
-stage to restart its host alongside tests. Local tests use a fake artifact
-store; artifact uploads and downloads in fork builds require a scoped live
-validation.
+mismatch before continuing. Artifacts never contain the plaintext credential, and private keys never
+leave the consumer step. A failed dependent job also fails the SQL host, so
+**Rerun failed jobs** restarts the host with the consumer. Local tests use a
+fake artifact store; artifact uploads and downloads in fork builds require a
+scoped live validation.
 
 `scripts/test_shared_sql_credentials.py` runs in both the Windows packaging
 checks and a focused Linux build-job step. The suite requires PowerShell on
@@ -52,6 +54,16 @@ the PowerShell cases encrypt test credentials with .NET instead.
 See `.pipeline/docs/arm-sql-host-design.md` for the full design.
 
 ## Scripts
+
+### PR build work
+
+The glibc container build creates nextest archives only for non-PR distro test
+stages. PRs run instrumented tests from source and do not publish or consume
+these uninstrumented archives. Debug/release builds, fuzz compilation checks,
+and Alpine/musl qualification remain enabled.
+
+Native-only Windows build and macOS test jobs disable `enableJsDeps`; the macOS
+build job retains Node/Yarn setup for its JavaScript build.
 
 ### Coverage artifacts and job retries
 
@@ -384,7 +396,49 @@ Sourced helper providing `run_bounded <seconds> <command...>`. macOS ships no
 coreutils `timeout`, so long-running commands are bounded by running them in the
 background and killing them on overrun. Deadlines use elapsed wall-clock time,
 not the number of polling sleeps, so scheduling delays count too. Returns 124
-on timeout. On external SIGTERM, it stops the bounded process group before exiting.
+on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
+process group before exiting (`143`, `130`, or `129`), allowing any caller
+`EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
+
+### configure-macos-dns.sh
+Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
+`192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
+resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
+`networksetup -setdnsservers`, flushing `mDNSResponder`, and verifying
+`socket.getaddrinfo` (bounded with `run-bounded.sh`) plus HTTPS reachability
+(`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
+`https://index.crates.io/config.json`).
+
+Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
+jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+(`.pipeline/templates/validation-stages.yml` /
+`test-mssql-python-macos-template.yml`), `MacOS_universal2`
+(`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
+(`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
+(`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+
+**Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
+required macOS tools are missing, no active network service is found, the
+pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
+output, external UDP port 53 is unreachable, `sudo -n` is denied, or
+post-change verification fails and rollback succeeds. An `EXIT` guard restores
+the original static servers or DHCP `Empty` on unexpected failures or handled
+`TERM`/`INT`/`HUP` signals before verification completes, preserving the failure status.
+Failed restoration emits `##vso[task.logissue type=error]` and exits `1`, so
+downstream steps never run on unverified mutated DNS. Forced termination (`KILL`)
+or loss of the agent cannot run shell cleanup.
+
+**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (default 20,
+range 1..300), `MACOS_DNS_SETTLE_SECONDS` (default 1, range 0..60) must be
+decimal integers without leading zeros. `MACOS_DNS_RESOLV_CONF` (default
+`/etc/resolv.conf`) must be an absolute path, without line breaks, to a readable
+UTF-8 regular file if present; a missing file or dangling symlink (such as
+`/etc/resolv.conf -> /var/run/resolv.conf` on macOS when no resolver is
+configured) is allowed because resolver discovery also uses `scutil` and the
+authoritative static-DNS snapshot.
+Invalid overrides warn and exit `0` before any mutation.
+Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
+wiring scanner).
 
 ### start-colima-macos.sh
 Boots a Colima VM on a hosted macOS agent from the packaged toolchain, retrying

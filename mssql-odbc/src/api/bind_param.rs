@@ -144,16 +144,8 @@ fn sql_bind_parameter_safe(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    // The declared ODBC version selects the SQL_C_DEFAULT table. Read it before
-    // the stmt lock to preserve parent-before-child lock ordering.
-    let odbc_version = {
-        let env = stmt.parent_dbc().parent_env();
-        let Ok(env_state) = env.inner.lock() else {
-            error!("SQLBindParameter: env mutex poisoned");
-            return SQL_ERROR;
-        };
-        env_state.odbc_version
-    };
+    // The declared ODBC version selects the SQL_C_DEFAULT table.
+    let odbc_version = stmt.parent_dbc().odbc_version();
 
     let Ok(param_focus_guard) = stmt.param_focus_gate.lock() else {
         error!("SQLBindParameter: parameter-focus mutex poisoned");
@@ -270,6 +262,17 @@ fn sql_bind_parameter_safe(
                 return SQL_ERROR;
             }
         } else {
+            // msodbcsql's IsValidSQLConversion (sqlcprot.h:2566): vector binds
+            // require a negotiated session and a native or binary C type.
+            if parameter_type == crate::api::odbc_types::SQL_SS_VECTOR
+                && (!matches!(
+                    c_type,
+                    crate::api::odbc_types::SQL_C_SS_VECTOR | crate::api::odbc_types::SQL_C_BINARY
+                ) || stmt.parent_dbc().negotiated_vector_version() == 0)
+            {
+                post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
+                return SQL_ERROR;
+            }
             // The C type -> SQL type conversion must be one this driver implements.
             if !is_supported_conversion(c_type, parameter_type) {
                 error!(
@@ -429,10 +432,16 @@ fn sql_bind_parameter_safe(
         columns[column_index] = Some(bound);
         // Keep the vector allocated: focused descriptor updates reserve its
         // slot during validation, then commit the override in a second pass.
+        // Only the IPD vector dimension survives, as on a top-level rebind.
         if let Some(lengths) = stmt_state.tvp_column_overrides.get_mut(&tvp_ordinal)
             && let Some(length) = lengths.get_mut(column_index)
         {
-            *length = None;
+            let ipd_vector_dimension = length.as_ref().and_then(|o| o.ipd_vector_dimension);
+            *length =
+                ipd_vector_dimension.map(|dimension| crate::handles::desc::TvpColumnOverrides {
+                    ipd_vector_dimension: Some(dimension),
+                    ..Default::default()
+                });
         }
         debug!(
             tvp_ordinal,
@@ -774,10 +783,11 @@ fn sql_free_stmt_reset_params_safe(stmt: &StmtHandle) -> SqlReturn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::get_info::assert_getdata_extension_not_advertised;
     use crate::api::odbc_types::{
         SQL_C_BINARY, SQL_C_CHAR, SQL_C_SLONG, SQL_CA_SS_SCHEMA_NAME, SQL_CA_SS_UDT_CATALOG_NAME,
-        SQL_GUID, SQL_INTEGER, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_PARAM_OUTPUT,
-        SQL_SS_TABLE, SQL_SS_UDT, SQL_VARBINARY, SQL_VARCHAR,
+        SQL_GD_OUTPUT_PARAMS, SQL_GUID, SQL_INTEGER, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE,
+        SQL_PARAM_OUTPUT, SQL_SS_TABLE, SQL_SS_UDT, SQL_VARBINARY, SQL_VARCHAR,
     };
     use crate::handles::handle_from_raw;
     use crate::test_support::TestHandles;
@@ -830,6 +840,49 @@ mod tests {
     }
 
     #[test]
+    fn vector_bind_requires_negotiation_and_native_or_binary_c_type() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_C_WCHAR, SQL_SS_VECTOR};
+        for (negotiated, c_type, expected) in [
+            (0, SQL_C_SS_VECTOR, SQL_ERROR),
+            (0, SQL_C_BINARY, SQL_ERROR),
+            (2, SQL_C_CHAR, SQL_ERROR),
+            (2, SQL_C_WCHAR, SQL_ERROR),
+            (1, SQL_C_SS_VECTOR, SQL_SUCCESS),
+            (2, SQL_C_BINARY, SQL_SUCCESS),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(negotiated);
+            let mut ind: SqlLen = SQL_NULL_DATA;
+            let ret = unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    c_type,
+                    SQL_SS_VECTOR,
+                    28,
+                    0,
+                    std::ptr::null_mut(),
+                    28,
+                    &mut ind,
+                )
+            };
+            assert_eq!(ret, expected, "version {negotiated}, C type {c_type}");
+            if expected == SQL_ERROR {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(
+                    state.diag_records[0].sql_state,
+                    ERR_RESTRICTED_DATA_TYPE.state
+                );
+                drop(state);
+                assert!(bound_params(&h).first().is_none_or(Option::is_none));
+            }
+        }
+    }
+
+    #[test]
     fn output_directions_are_accepted() {
         for direction in [
             SQL_PARAM_INPUT,
@@ -859,7 +912,8 @@ mod tests {
     }
 
     /// Data-at-execution *output* is a separate feature; ODBC's streamed
-    /// directions stay refused rather than silently behaving like plain output.
+    /// directions stay refused rather than silently behaving like plain output,
+    /// and `SQL_GETDATA_EXTENSIONS` does not claim `SQL_GD_OUTPUT_PARAMS`.
     #[test]
     fn streamed_output_directions_are_refused() {
         for direction in [SQL_PARAM_OUTPUT_STREAM, SQL_PARAM_INPUT_OUTPUT_STREAM] {
@@ -884,6 +938,8 @@ mod tests {
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
             let state = stmt.inner.lock().unwrap();
             assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HYC00);
+            drop(state);
+            assert_getdata_extension_not_advertised(h.dbc, SQL_GD_OUTPUT_PARAMS);
         }
     }
 
@@ -1188,6 +1244,44 @@ mod tests {
         let binding = bound_params(&h);
         let bound = binding[0].as_ref().expect("parameter 1 should be bound");
         assert_eq!(bound.param.c_type, SQL_C_BINARY);
+    }
+
+    /// The default C type follows the version the DBC was allocated under — a
+    /// later `SQLSetEnvAttr` does not reach it, as in msodbcsql — and is
+    /// resolved without waiting on the ENV mutex.
+    #[test]
+    fn a_default_bind_uses_the_dbc_odbc_version_without_the_env_lock() {
+        use crate::api::odbc_types::{SQL_C_SS_TIME2, SQL_OV_ODBC3, SQL_OV_ODBC3_80, SQL_SS_TIME2};
+
+        let h = TestHandles::with_env_dbc_stmt_version(SQL_OV_ODBC3_80);
+        h.declare_odbc_version(SQL_OV_ODBC3);
+
+        let stmt = h.stmt as usize;
+        let ret = h.run_while_env_locked(move || unsafe {
+            sql_bind_parameter(
+                stmt as SqlHandle,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_DEFAULT,
+                SQL_SS_TIME2,
+                16,
+                7,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            )
+        });
+        assert_eq!(
+            ret,
+            Some(SQL_SUCCESS),
+            "None means SQLBindParameter blocked on the ENV mutex"
+        );
+        let binding = bound_params(&h);
+        let bound = binding[0].as_ref().expect("parameter 1 should be bound");
+        assert_eq!(
+            bound.param.c_type, SQL_C_SS_TIME2,
+            "the DBC keeps the 3.8 it was allocated under"
+        );
     }
 
     /// A table-valued parameter is input-only; any other direction is rejected

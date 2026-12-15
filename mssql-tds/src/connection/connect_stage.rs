@@ -52,12 +52,14 @@ pub const DNS: &str = "dns";
 pub const TCP: &str = "tcp";
 
 /// The SQL Server Browser lookup of a named instance. Fields: [`SERVER`],
-/// [`INSTANCE`], [`ADDRESSES`] once the server is resolved; on success
-/// [`PORT`] and/or [`PIPE`], what the Browser listed for the instance; on
-/// failure [`RESULT`], a stable code: `nameResolutionFailed`, `noAddresses`,
-/// `socketFailed`, `sendFailed`, `receiveFailed`, `noAnswer`, `timedOut`,
-/// `invalidResponse`, or [`NO_ENDPOINT`]; and [`OS_ERROR`] and [`ERROR`]
-/// when there are.
+/// [`INSTANCE`], [`ADDRESSES`] once the server is resolved; [`REQUEST`] when
+/// the Browser is asked for something other than the instance's endpoints;
+/// on success [`PORT`] and/or [`PIPE`], what the Browser listed for the
+/// instance (with [`REQUEST_DAC`], [`PORT`] is the dedicated administrator
+/// connection's); on failure [`RESULT`], a stable code:
+/// `nameResolutionFailed`, `noAddresses`, `socketFailed`, `sendFailed`,
+/// `receiveFailed`, `noAnswer`, `timedOut`, `invalidResponse`, or
+/// [`NO_ENDPOINT`]; and [`OS_ERROR`] and [`ERROR`] when there are.
 pub const INSTANCE_LOOKUP: &str = "instance_lookup";
 
 /// Opening a named pipe, the pipe shared memory uses, or a LocalDB
@@ -66,8 +68,10 @@ pub const INSTANCE_LOOKUP: &str = "instance_lookup";
 /// failure [`OS_ERROR`] and [`ERROR`].
 pub const PIPE: &str = "pipe";
 
-/// The PRELOGIN exchange. Fields: [`ENCRYPTION`], what was negotiated; on
-/// failure [`OS_ERROR`] and [`ERROR`].
+/// The PRELOGIN exchange. Fields: [`ENCRYPTION`], what was negotiated;
+/// [`FED_AUTH_REQUIRED`], the server's answer to whether federated
+/// authentication (Microsoft Entra) is required; on failure [`OS_ERROR`] and
+/// [`ERROR`].
 pub const PRELOGIN: &str = "prelogin";
 
 /// The TLS handshake. On failure: [`OS_ERROR`] and [`ERROR`]. On macOS, a
@@ -76,14 +80,20 @@ pub const PRELOGIN: &str = "prelogin";
 pub const TLS: &str = "tls";
 
 /// LOGIN7 and the server's response, up to a successful login. Fields:
-/// [`REDIRECTED`] when the server routed the login elsewhere; [`SPN`] with
-/// integrated authentication; on failure [`OS_ERROR`] and [`ERROR`].
+/// [`REDIRECTED`] when the server routed the login elsewhere, with [`HOST`]
+/// and [`PORT`] naming where it sent the client; with integrated
+/// authentication, [`PACKAGE`], [`SPN`] once the security context is made,
+/// and, once it reports them, [`NEGOTIATED_PACKAGE`],
+/// [`NEGOTIATION_COMPLETE`] and [`SPN_RETRY`]; [`AUTHENTICATION`] when the
+/// client chose how an `ActiveDirectoryIntegrated` login authenticates; on
+/// failure [`OS_ERROR`] and [`ERROR`].
 pub const LOGIN: &str = "login";
 
 /// The field the login stage records, as `true`, when the server ended the
 /// login with a routing redirect: the client then connects again to the
 /// server it names, so the stage ended without failing. It closes without
-/// [`OK`].
+/// [`OK`]. The stage's [`HOST`] and [`PORT`] are then the server and port
+/// the redirect names, not the ones the login was sent to.
 pub const REDIRECTED: &str = "redirected";
 
 /// The field a stage records when it ends: `true` when it succeeded, `false`
@@ -111,9 +121,36 @@ pub const PIPE_PATH: &str = "pipe";
 pub const KIND: &str = "kind";
 /// The negotiated encryption.
 pub const ENCRYPTION: &str = "encryption";
+/// `true` when the server's pre-login answer requires federated
+/// authentication (Microsoft Entra).
+pub const FED_AUTH_REQUIRED: &str = "fed_auth_required";
+/// How an `ActiveDirectoryIntegrated` login authenticated when the client
+/// chose, as the ODBC driver does: [`AUTHENTICATION_SSPI`] or
+/// [`AUTHENTICATION_ENTRA`].
+pub const AUTHENTICATION: &str = "authentication";
+/// [`AUTHENTICATION`] of a login made with SSPI (Kerberos off Windows).
+pub const AUTHENTICATION_SSPI: &str = "sspi";
+/// [`AUTHENTICATION`] of a login made with Microsoft Entra.
+pub const AUTHENTICATION_ENTRA: &str = "entra";
 /// The SPN integrated authentication requested, in the form the platform
 /// takes (SSPI's `service/host:port`, GSSAPI's `service@host`).
 pub const SPN: &str = "spn";
+/// The security package integrated authentication asked for: SSPI's
+/// `Negotiate`, `Kerberos` or `NTLM`, GSSAPI's `Kerberos`, or a custom
+/// context provider's. It is recorded before the security context is made,
+/// so a context that cannot be made still shows it (a custom provider's only
+/// when it names one, with `SecurityContextProvider::requested_package`); one
+/// that is made then names its own.
+pub const PACKAGE: &str = "package";
+/// The package the security context reports negotiating: Negotiate's choice
+/// (`Kerberos` or `NTLM`) with SSPI, the mechanism GSSAPI used. While
+/// [`NEGOTIATION_COMPLETE`] is `false`, the one being tried.
+pub const NEGOTIATED_PACKAGE: &str = "negotiated_package";
+/// Whether the security context reports its negotiation complete.
+pub const NEGOTIATION_COMPLETE: &str = "negotiation_complete";
+/// `true` when the security context gave up the SPN and retried without one,
+/// which lets Negotiate fall back to NTLM (Windows, loopback only).
+pub const SPN_RETRY: &str = "spn_retry";
 /// The operating system's error code, as an integer.
 pub const OS_ERROR: &str = "os_error";
 /// The `std::io::ErrorKind` of a failed I/O operation, as `Debug` prints it.
@@ -134,6 +171,13 @@ pub const RESOLVER_IO_KIND: &str = "resolver_io_kind";
 pub const RESOLVER_ERROR: &str = "resolver_error";
 /// The stable code of a failed instance lookup.
 pub const RESULT: &str = "result";
+/// What an [`INSTANCE_LOOKUP`] asked SQL Server Browser for, when not the
+/// instance's endpoints: [`REQUEST_DAC`].
+pub const REQUEST: &str = "request";
+
+/// [`REQUEST`] for a named instance's dedicated administrator connection
+/// port (SSRP's CLNT_UCAST_DAC).
+pub const REQUEST_DAC: &str = "dac";
 
 /// [`KIND`] of a named pipe given or found.
 pub const KIND_NAMED_PIPE: &str = "namedPipe";
@@ -228,6 +272,121 @@ pub(crate) fn record_error(stage: &tracing::Span, error: &crate::error::Error) {
     }
     stage.record(ERROR, tracing::field::display(error));
     stage.record(OK, false);
+}
+
+/// The certificate the server presented in the TLS handshake, as far as the
+/// TLS stack gave it up: recorded after a handshake that completed, whether
+/// the stack validated it or the connection accepted it unvalidated, and when a
+/// pinned certificate (`ServerCertificate`) is compared. A handshake the stack
+/// rejected before it exposed the certificate has no such stage. Fields:
+/// [`SUBJECT`], [`SAN`], [`NOT_BEFORE`] and [`NOT_AFTER`] (the validity, in
+/// seconds since the Unix epoch), [`EXPECTED_NAME`] (the name the certificate
+/// had to carry), [`NAME_MATCHES`] (whether it carries it), [`CHAIN_VALIDATED`]
+/// and [`NAME_VALIDATED`] (whether the TLS stack checked the trust chain and the
+/// name, or the connection accepted any), [`PINNED`] (a pinned certificate is
+/// compared instead, which checks neither), and [`OK`]: `false` when the
+/// certificate could not be read. It opens and closes at once.
+pub const CERTIFICATE: &str = "certificate";
+/// The certificate's subject distinguished name.
+pub const SUBJECT: &str = "subject";
+/// The DNS names and IP addresses of the certificate's subject alternative
+/// name, comma-separated.
+pub const SAN: &str = "san";
+/// The start of the certificate's validity, in seconds since the Unix epoch.
+pub const NOT_BEFORE: &str = "not_before";
+/// The end of the certificate's validity, in seconds since the Unix epoch.
+pub const NOT_AFTER: &str = "not_after";
+/// The name the certificate had to carry: the server's, or `-F`'s.
+pub const EXPECTED_NAME: &str = "expected_name";
+/// `true` when the certificate names [`EXPECTED_NAME`], whether or not the
+/// connection checked it.
+pub const NAME_MATCHES: &str = "name_matches";
+/// `true` when the TLS stack validated the certificate's trust chain.
+pub const CHAIN_VALIDATED: &str = "chain_validated";
+/// `true` when the TLS stack validated that the certificate names the server.
+pub const NAME_VALIDATED: &str = "name_validated";
+/// `true` when the connection compares the certificate to a pinned one
+/// (`ServerCertificate`) instead of validating its chain and name.
+pub const PINNED: &str = "pinned";
+
+/// What the TLS stack checked of the certificate it was given, for the
+/// `certificate` stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CertificateChecks {
+    /// The stack validated the trust chain.
+    pub(crate) chain_validated: bool,
+    /// The stack validated that the certificate names the server.
+    pub(crate) name_validated: bool,
+    /// A pinned certificate (`ServerCertificate`) is compared instead.
+    pub(crate) pinned: bool,
+}
+
+/// The `certificate` stage for the certificate the server presents, to be
+/// validated against the name it keeps. Disabled (and so cheap) unless
+/// something listens: check [`CertificateStage::is_disabled`] before fetching
+/// the certificate, then give it to [`CertificateStage::record`].
+pub(crate) struct CertificateStage<'a> {
+    span: tracing::Span,
+    expected_name: &'a str,
+}
+
+/// Opens the `certificate` stage for a certificate that has to name
+/// `expected_name`.
+pub(crate) fn certificate_stage(
+    expected_name: &str,
+    checks: CertificateChecks,
+) -> CertificateStage<'_> {
+    let span = tracing::info_span!(
+        target: TARGET,
+        CERTIFICATE,
+        subject = tracing::field::Empty,
+        san = tracing::field::Empty,
+        not_before = tracing::field::Empty,
+        not_after = tracing::field::Empty,
+        expected_name = %expected_name,
+        name_matches = tracing::field::Empty,
+        chain_validated = checks.chain_validated,
+        name_validated = checks.name_validated,
+        pinned = checks.pinned,
+        ok = tracing::field::Empty
+    );
+    CertificateStage {
+        span,
+        expected_name,
+    }
+}
+
+impl CertificateStage<'_> {
+    /// Whether nothing listens, so the certificate need not be fetched.
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.span.is_disabled()
+    }
+
+    /// Records what the DER certificate `der` says.
+    pub(crate) fn record(&self, der: &[u8]) {
+        if self.is_disabled() {
+            return;
+        }
+        let Some(certificate) =
+            crate::connection::transport::certificate_validator::CertificateSummary::from_der(der)
+        else {
+            self.record_unreadable();
+            return;
+        };
+        self.span.record(SUBJECT, certificate.subject.as_str());
+        self.span.record(SAN, certificate.names_list().as_str());
+        self.span.record(NOT_BEFORE, certificate.not_before);
+        self.span.record(NOT_AFTER, certificate.not_after);
+        self.span
+            .record(NAME_MATCHES, certificate.names(self.expected_name));
+        self.span.record(OK, true);
+    }
+
+    /// Records that the handshake completed but the certificate could not be
+    /// fetched or read.
+    pub(crate) fn record_unreadable(&self) {
+        self.span.record(OK, false);
+    }
 }
 
 #[cfg(test)]
@@ -403,5 +562,67 @@ pub(crate) mod tests {
             super::address_list(&[plain, scoped]),
             "10.0.0.1, fe80::1%12"
         );
+    }
+
+    /// The server's certificate is a stage of its own, with what it names and
+    /// when it is valid, and whether the TLS stack checked it; an unreadable
+    /// one fails the stage; and with nothing listening it costs nothing.
+    #[test]
+    fn the_certificate_stage_records_what_the_certificate_says() {
+        use crate::connection::transport::certificate_validator::tests::TEST_CERTIFICATE;
+
+        let log = StageLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            let checks = |chain_validated, name_validated, pinned| super::CertificateChecks {
+                chain_validated,
+                name_validated,
+                pinned,
+            };
+            super::certificate_stage("db01.contoso.com", checks(true, false, true))
+                .record(TEST_CERTIFICATE);
+            super::certificate_stage("db02.contoso.com", checks(false, false, false))
+                .record(TEST_CERTIFICATE);
+            super::certificate_stage("db01.contoso.com", checks(true, true, true))
+                .record(b"not a certificate");
+            // A certificate the stack did not give up is recorded as unread.
+            super::certificate_stage("db01.contoso.com", checks(true, true, false))
+                .record_unreadable();
+        });
+        let stages = log.named(super::CERTIFICATE);
+        assert_eq!(stages.len(), 4, "{stages:#?}");
+        let named = &stages[0];
+        assert_eq!(named.field(super::OK), Some("true"), "{named:#?}");
+        assert!(
+            named
+                .field(super::SUBJECT)
+                .unwrap()
+                .contains("CN=db01.contoso.com")
+        );
+        assert_eq!(
+            named.field(super::SAN),
+            Some("db01.contoso.com, *.wild.example.net, 10.1.2.3")
+        );
+        assert_eq!(named.field(super::NOT_BEFORE), Some("1577836800"));
+        assert_eq!(named.field(super::NOT_AFTER), Some("1893456000"));
+        assert_eq!(named.field(super::EXPECTED_NAME), Some("db01.contoso.com"));
+        assert_eq!(named.field(super::NAME_MATCHES), Some("true"));
+        assert_eq!(named.field(super::CHAIN_VALIDATED), Some("true"));
+        assert_eq!(named.field(super::NAME_VALIDATED), Some("false"));
+        assert_eq!(named.field(super::PINNED), Some("true"));
+        assert_eq!(stages[1].field(super::NAME_MATCHES), Some("false"));
+        assert_eq!(stages[2].field(super::OK), Some("false"));
+        assert_eq!(stages[2].field(super::SUBJECT), None);
+        assert_eq!(stages[3].field(super::OK), Some("false"));
+
+        // Whatever is listening, an unreadable certificate is not a panic.
+        super::certificate_stage(
+            "db01.contoso.com",
+            super::CertificateChecks {
+                chain_validated: true,
+                name_validated: true,
+                pinned: false,
+            },
+        )
+        .record(b"not a certificate");
     }
 }

@@ -163,6 +163,12 @@ protected:
         ASSERT_NO_FATAL_FAILURE(Connect());
         ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT,
                                      reinterpret_cast<SQLPOINTER>(60), 0), SQL_HANDLE_STMT, stmt_);
+        SQLTCHAR version[64]{};
+        ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        const auto driverVersion = ODBCTestUtils::ToNarrow(version);
+        RecordProperty("SQL_DRIVER_VER", driverVersion);
+        Log("SQL_DRIVER_VER=" + driverVersion);
         const SQLRETURN rc = ExecText(stmt_, "CREATE TABLE #json_tvp_probe (j json)");
         if (!SQL_SUCCEEDED(rc)) {
             SQLCHAR state[6]{}, message[SQL_MAX_MESSAGE_LENGTH]{};
@@ -173,6 +179,19 @@ protected:
             FAIL() << "Could not determine server JSON support: " << native << " " << message;
         }
         Reset();
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (target && std::strcmp(target, "msodbcsql") == 0) {
+            ASSERT_SQL_OK(ExecText(stmt_, "SELECT CAST(NULL AS json) AS j"), SQL_HANDLE_STMT, stmt_);
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
+                                         nullptr, nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            if (type != SQL_SS_JSON) {
+                GTEST_SKIP() << "Reference SQL_DRIVER_VER=" << driverVersion
+                    << " exposes JSON as SQL type " << type
+                    << "; JSON TVP parity needs a JSON-enabled reference build (ADO 50723)";
+            }
+        }
         static unsigned sequence = 0;
         suffix_ = std::to_string(std::time(nullptr)) + "_" +
                   std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "_" + std::to_string(++sequence);

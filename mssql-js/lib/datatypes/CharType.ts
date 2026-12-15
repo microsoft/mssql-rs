@@ -27,6 +27,7 @@ export class CharType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     _encoding?: Encoding,
   ): unknown {
+    void _encoding;
     if (typeof value === 'string' && value.length > this.length()) {
       return value.substring(0, this.length());
     }

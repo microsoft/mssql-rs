@@ -4,6 +4,7 @@
 """Cargo credential forwarding contracts; no Docker daemon or feed access needed."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ _TOKENS = tuple(f"CARGO_REGISTRIES_{name}_TOKEN" for name in _REGISTRIES)
 _PROVIDERS = tuple(f"CARGO_REGISTRIES_{name}_CREDENTIAL_PROVIDER" for name in _REGISTRIES)
 _NON_PR_ENV = "${{ if ne(variables['Build.Reason'], 'PullRequest') }}"
 _ARGS = ("--rm", "-v", "workspace with spaces:/workspace", "test-image", "cargo", "check")
+# Every container keeps Cargo's automatic cleanup off the registry mounted from the host.
+_NO_CACHE_CLEANUP = ("-e", "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never")
 
 
 @pytest.fixture
@@ -29,10 +32,9 @@ def run_wrapper(tmp_path):
         if os.name == "nt":
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the Cargo credential regression tests")
-    shutil.copyfile(
-        _ROOT / ".pipeline" / "scripts" / "docker-cargo-run.sh",
-        tmp_path / "docker-cargo-run.sh",
-    )
+    wrapper = Path(".pipeline") / "scripts" / "docker-cargo-run.sh"
+    (tmp_path / wrapper.parent).mkdir(parents=True)
+    shutil.copyfile(_ROOT / wrapper, tmp_path / wrapper)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(
@@ -65,7 +67,7 @@ esac
         newline="\n",
     )
 
-    def run(values):
+    def run(values, script="bash .pipeline/scripts/docker-cargo-run.sh " + shlex.join(_ARGS)):
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("CARGO_") and key not in ("BUILD_REASON", "DOCKER_RUN_EXIT")
@@ -78,7 +80,7 @@ esac
         # Keep quoting out of the Windows WSL launcher's command-line parser.
         (tmp_path / "invoke.sh").write_text(
             setup + 'chmod +x bin/docker bin/df; export PATH="$PWD/bin:$PATH"; '
-            "exec bash ./docker-cargo-run.sh " + shlex.join(_ARGS) + "\n",
+            + script + "\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -112,7 +114,7 @@ def test_missing_tokens_are_optional_under_nounset(run_wrapper, reason, state):
         values.update({name: "" if state == "empty" else f"$({name})" for name in _TOKENS})
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == ["run", *_ARGS]
+    assert args == ["run", *_NO_CACHE_CLEANUP, *_ARGS]
     assert environment == ""
 
 
@@ -121,7 +123,7 @@ def test_pr_discards_populated_tokens_and_providers(run_wrapper):
     values.update({name: uuid.uuid4().hex for name in (*_TOKENS, *_PROVIDERS)})
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == ["run", *_ARGS]
+    assert args == ["run", *_NO_CACHE_CLEANUP, *_ARGS]
     assert environment == ""
 
 
@@ -136,7 +138,7 @@ def test_non_pr_forwards_each_available_feed(run_wrapper, reason, populated):
         expected.extend(("-e", _TOKENS[index], "-e", f"{_PROVIDERS[index]}=cargo:token"))
     result, args, environment = run_wrapper(values)
     assert result.returncode == 0, result.stderr
-    assert args == [*expected, *_ARGS]
+    assert args == [*expected, *_NO_CACHE_CLEANUP, *_ARGS]
     for index, name in enumerate(_TOKENS):
         if index in populated:
             assert f"run\0{name}\0{values[name]}\0" in environment
@@ -158,7 +160,7 @@ def test_unresolved_feed_does_not_disable_other_feed(run_wrapper, missing):
     assert result.returncode == 0, result.stderr
     assert args == [
         "run", "-e", _TOKENS[populated], "-e",
-        f"{_PROVIDERS[populated]}=cargo:token", *_ARGS,
+        f"{_PROVIDERS[populated]}=cargo:token", *_NO_CACHE_CLEANUP, *_ARGS,
     ]
     assert _TOKENS[missing] not in environment
     assert _PROVIDERS[missing] not in environment
@@ -167,6 +169,32 @@ def test_unresolved_feed_does_not_disable_other_feed(run_wrapper, missing):
 def test_docker_failure_is_preserved(run_wrapper):
     result, _, _ = run_wrapper({"BUILD_REASON": "PullRequest", "DOCKER_RUN_EXIT": "37"})
     assert result.returncode == 37
+
+
+def test_every_pipeline_registry_mount_disables_cache_cleanup():
+    launch = re.compile(r"docker-cargo-run\.sh|\bdocker\s+run\b")
+    checked = []
+    for path in sorted((_ROOT / ".pipeline").rglob("*")):
+        if path.suffix not in (".yml", ".yaml", ".sh", ".ps1"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in launch.finditer(text):
+            lines = text[match.start():].splitlines()
+            command_lines = []
+            for command_line in lines:
+                command_lines.append(command_line)
+                if not command_line.rstrip().endswith("\\"):
+                    break
+            command = "\n".join(command_lines)
+            if ".cargo/registry:" not in command:
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            checked.append(f"{path.relative_to(_ROOT)}:{line}")
+            assert (
+                match.group() == "docker-cargo-run.sh"
+                or "CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never" in command
+            ), f"{checked[-1]} mounts the host Cargo registry without disabling cache cleanup"
+    assert any("test-longhaul-template.yml" in location for location in checked)
 
 
 def load_template(name):
@@ -184,24 +212,47 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
+def test_recovery_container_does_not_mount_host_python(run_wrapper):
+    steps = wrapper_steps(load_template("build-template-container.yml"))
+    recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
+    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, recovery["script"])
+    assert result.returncode == 0, result.stderr
+    mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "-v"]
+    assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
+        "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
+    ]
+    assert args[-2:] == ["bash", "/workspace/.pipeline/scripts/run_recovery_auth_tests.sh"]
+
+
 @pytest.mark.parametrize(
-    ("template", "count", "shared"),
+    ("template", "count", "shared", "non_pr"),
     [
-        ("build-template-container.yml", 11, {"Build in Container", "Build JavaScript bindings"}),
-        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}),
-        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}),
-        ("validation-stages.yml", 1, set()),
+        (
+            "build-template-container.yml", 13,
+            {
+                "Build in Container",
+                "Build JavaScript bindings",
+                "Build extensions and verify Python recovery authentication",
+            },
+            {"Run SQL-auth pool-key contracts (mssql-py-core)"},
+        ),
+        ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
+        ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
+        ("validation-stages.yml", 1, set(), set()),
     ],
 )
-def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared):
+def test_pr_capable_callers_do_not_receive_feed_credentials(template, count, shared, non_pr):
     steps = list(wrapper_steps(load_template(template)))
     assert len(steps) == count
     assert {step["displayName"] for step in steps} >= shared
+    assert {step["displayName"] for step in steps} >= non_pr
     for step in steps:
         env = step.get("env", {})
         assert not any(name in env for name in (*_TOKENS, *_PROVIDERS))
-        if step["displayName"] in shared:
+        if step["displayName"] in shared | non_pr:
             assert env[_NON_PR_ENV] == {name: f"$({name})" for name in _TOKENS}
+            if step["displayName"] in non_pr and "condition" in step:
+                assert "ne(variables['Build.Reason'], 'PullRequest')" in step["condition"]
         else:
             assert "eq(variables['Build.Reason'], 'PullRequest')" in step["condition"]
             assert _NON_PR_ENV not in env
@@ -265,5 +316,6 @@ def test_linux_job_enforces_bash_regressions():
     assert step["bash"].startswith("set -euo pipefail\n")
     command = next(line for line in step["bash"].splitlines() if "-m pytest" in line)
     assert "scripts/test_docker_cargo_run.py" in command.split()
+    assert "scripts/test_pre_commit_hook.py" in command.split()
     assert step.get("condition", "succeeded()") == "succeeded()"
     assert not step.get("continueOnError", False)

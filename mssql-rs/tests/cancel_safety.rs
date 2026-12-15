@@ -125,6 +125,17 @@ async fn simple_query_timeout_retires_connection() {
 }
 
 #[tokio::test]
+async fn cancelling_batch_read_retires_connection() {
+    let Some(mut client) = live_client().await else {
+        return;
+    };
+    let mut batch = client.simple_query_batch(WAIT_QUERY, ());
+    cancel_after_poll(batch.next_item()).await;
+    drop(batch);
+    assert_retired(&mut client);
+}
+
+#[tokio::test]
 async fn parameterized_query_timeout_retires_connection() {
     let Some(mut client) = live_client().await else {
         return;

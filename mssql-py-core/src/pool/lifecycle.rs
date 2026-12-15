@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
 
 use deadpool::managed::{Manager, Metrics, Object, Pool, RecycleResult};
 use tokio::runtime::Id;
@@ -637,6 +638,11 @@ pub(crate) struct SlotGuard<C: Send + 'static> {
 }
 
 impl<C: Send + 'static> SlotGuard<C> {
+    pub(super) fn runtime(&self) -> PoolResult<Id> {
+        self.pool.check_runtime()?;
+        Ok(self.pool.runtime)
+    }
+
     fn load(&mut self) -> PoolResult<()> {
         self.cached = lock(&self.slot.as_ref().expect("owned slot").cached)?.take();
         if self.cached.as_ref().is_some_and(|entry| {
@@ -745,24 +751,37 @@ impl<C: Send + 'static> SlotGuard<C> {
     }
 
     pub(super) fn publish(&mut self) -> PoolResult<()> {
+        self.publish_checked(|_| Ok(()))
+    }
+
+    /// Runs `check` under the publication lock, after generation and deadline checks.
+    pub(super) fn publish_checked(
+        &mut self,
+        check: impl FnOnce(&C) -> PoolResult<()>,
+    ) -> PoolResult<()> {
         self.pool.check_runtime()?;
         let state = lock(&self.pool.state)?;
         if !state.accepting || state.generation != self.generation {
             return Err(PoolError::Closed);
         }
         self.control.check(AcquireStage::Delivery)?;
-        if self.cached.is_none() {
+        let Some(cached) = self.cached.as_ref() else {
             return Err(PoolError::Internal {
                 reason: "cannot publish an empty slot",
             });
-        }
+        };
         if self.published {
             return Err(PoolError::Internal {
                 reason: "slot has already been published",
             });
         }
+        check(&cached.value)?;
         self.published = true;
         Ok(())
+    }
+
+    pub(super) fn token_refresh_margin(&self) -> Duration {
+        self.pool.config.token_refresh_margin()
     }
 
     pub(super) fn cleanup_deadline(&self) -> PoolResult<Instant> {

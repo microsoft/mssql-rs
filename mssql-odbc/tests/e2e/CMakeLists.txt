@@ -357,6 +357,11 @@ add_odbc_test(json_tvp_test tests/json_tvp_test.cpp)
 add_odbc_test(escape_sequence_test tests/escape_sequence_test.cpp)
 add_odbc_test(api_contract_test tests/api_contract_test.cpp)
 add_odbc_test(get_data_test      tests/get_data_test.cpp)
+# A reference driver without VectorTypeSupport skips every case; the skip-aware
+# main reports that as 77 instead of a pass.
+add_executable(vector_test tests/vector_test.cpp lib/odbc_skip_aware_main.cpp)
+target_link_libraries(vector_test PRIVATE odbc_test_lib)
+odbc_register_ctest(vector_test tests/vector_test.cpp)
 add_executable(client_code_page_test
     tests/client_code_page_test.cpp
     lib/odbc_skip_aware_main.cpp
@@ -392,6 +397,7 @@ add_odbc_test(bin_to_char_test tests/bin_to_char_test.cpp)
 add_odbc_test(get_type_info_test tests/get_type_info_test.cpp)
 add_odbc_test(get_info_test      tests/get_info_test.cpp)
 add_odbc_test(catalog_test       tests/catalog_test.cpp)
+add_odbc_test(json_catalog_test  tests/json_catalog_test.cpp)
 add_odbc_test(row_count_test     tests/row_count_test.cpp)
 add_odbc_test(transaction_test   tests/transaction_test.cpp)
 add_odbc_test(session_recovery_test tests/session_recovery_test.cpp)

@@ -63,7 +63,10 @@ msodbcsql build is measured.
    is **not** a deviation. `DefaultCTypeWideCharParam` and
    `DefaultCTypeGuidRoundTrips` carry `SKIP_IF_COMPARING_MSODBCSQL()` for the
    two parameter-side halves. Tracked in AB#47365.
-3. Input `SQL_C_CHAR` parameters remain **UTF-8** pending AB#47565.
+3. Input `SQL_C_CHAR` parameters remain **UTF-8** pending AB#47565,
+   except native JSON (`SQL_SS_JSON`), which uses the connection's client
+   encoding before transmission as UTF-8; see the
+   [JSON driver guide](driver-guide.md#json-feature-negotiation).
    msodbcsql uses the client code page -
    `dwClientCodePage = SystemLocale::Singleton().AnsiCP()`
    (`odbc/sqlcprot.h:2830`), which is `GetACP()` on Windows
@@ -550,6 +553,19 @@ msodbcsql build is measured.
     not a measured retail claim. A comparison that records `SQL_DRIVER_VER`
     and the tested msodbcsql build would close that evidence gap. Decision
     recorded in #547. Human parity sign-off has not been recorded.
+
+    The same budget also covers the `_170`-to-`_100` missing-procedure fallback
+    in `SQLColumns` and `SQLGetTypeInfo`. If server error 2812 arrives after
+    earlier work exhausted the original budget, this fallback reports `HYT00`
+    without sending `_100`; it does not retain the 2812 as an object-resolution
+    error. `missing_procedure_fallback_does_not_restart_an_exhausted_budget`
+    exercises both exported APIs after a delayed SET and delayed 2812, and
+    asserts that no legacy RPC is sent. The JSON-enabled native reference
+    (`feature/JsonFeature`, `f112bcf703ff64cd2e46c9bee606e50289980ea5`) re-enters
+    `DoDD` (`sqlcdd.cpp:1998`) or `SQLGetTypeInfoW` (`:2409`), then
+    `SQLExecDirectW` (`:1973`, `:2389`), with a fresh timeout. That timeout
+    difference remains source-verified, not a live native timing measurement.
+    This extends the existing budget policy rather than changing it.
 21. **An oversized `sql_variant` payload with a non-zero overflow is refused by
     the driver, not the server.** `sql_variant` cannot hold a `max` type
     (server error 529), so a payload past the 8000-byte ceiling has to be
@@ -1596,4 +1612,267 @@ msodbcsql build is measured.
     unmeasured; running the same values against Linux msodbcsql under a UTF-8
     and a CP932 locale would close it. Chosen by the change author for
     [AB#49106](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49106);
+    maintainer sign-off is pending review.
+
+46. **Setting isolation while a driver-begun transaction is open reopens it
+    under the new level.** In manual-commit mode that empty transaction is open
+    after the autocommit OFF switch and, with `SQL_COPT_SS_AUTOBEGINTXN`, after
+    every `SQLEndTran`. msodbcsql (`sqlcmisc.cpp`, `SQL_ATTR_TXN_ISOLATION`)
+    sends only the SET inside it; for SNAPSHOT, SQL Server accepts the SET and
+    then fails the next data access with 3951 (`42000`). This driver's
+    `set_txn_isolation` rolls the empty transaction back, sends the SET, and
+    begins again, so the next statement succeeds. The four ODBC-standard levels
+    behave the same on both drivers. The deviation predates the `SQLEndTran`
+    fold, via the autocommit switch; the fold makes it reachable after every
+    `SQLEndTran`.
+
+    **Evidence level: measured.** msodbcsql 18.07.0001 against SQL Server 2022
+    with `ALLOW_SNAPSHOT_ISOLATION ON`: autocommit OFF, SNAPSHOT, then `SELECT`
+    returns `42000`/3951 there and succeeds here; the same after an insert and
+    `SQLEndTran(SQL_COMMIT)`. Not in e2e, which cannot assume a
+    snapshot-enabled database. Recorded by user decision for
+    [AB#50902](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50902);
+    maintainer sign-off is pending review.
+
+47. **A commit or rollback that loses the connection reports `08007`;
+    msodbcsql reports `08S01`.** This covers `SQLEndTran`, and enabling
+    `SQL_ATTR_AUTOCOMMIT` while the application's transaction is open.
+    msodbcsql has no `08007` resource. Its request fails in the network
+    layer, which posts `IDS_08_S01` (`tds/TdsSend.cpp:1246`,
+    `tds/Parse.cpp:1449`). ODBC defines `08007` as a connection failure
+    during a transaction, so it tells the application that the transaction's
+    outcome is unknown; `08S01` does not.
+
+    **Evidence level: measured.** Windows msodbcsql 18.07.0001 against SQL
+    Server 2022 (`16.0.1220.3`), `ConnectRetryCount=0`, after the session was
+    `KILL`ed from another connection: commit, rollback, and enabling
+    autocommit each returned `08S01` there and `08007` here.
+    `failed_autocommit_commit_does_not_strand_the_local_transaction_flag`
+    (`mssql-odbc/src/api/txn.rs`) pins this driver's state. Retained
+    pre-existing behaviour by the change author for
+    [AB#50903](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50903);
+    maintainer sign-off is pending review.
+48. **An IPD vector record's size is the client buffer size in both
+    directions.** msodbcsql keeps one size for an IPD vector record, read and
+    written through `SQL_DESC_LENGTH`, `SQL_DESC_OCTET_LENGTH` and
+    `SQL_DESC_PRECISION`, but mixes two units in it. `SQLBindParameter`
+    stores the client size `ColumnSize`, and `SendParamList` reads the field
+    as a client size (`odbc/sqlccmd.cpp:7683`). The descriptor setters,
+    however, store the wire size (`ConvertVectorUserSizeToTdsSize`,
+    `odbc/sqlcdesc.cpp:1783-1860`), and the getter converts back as if the
+    stored value were always a wire size. So after a bind with `ColumnSize` 28
+    (three dimensions), the IPD reads 36 (56 for FLOAT16). And an output
+    vector sized through `SQL_DESC_LENGTH` 32 (four dimensions) is declared
+    `vector(2)`, which the server rejects with `42204`. This driver always
+    stores and reads the client size: the bound record reads 28, and the
+    output parameter is declared `vector(4)` and returns its value. The setter
+    checks match msodbcsql exactly: a size below
+    `sizeof(SQL_SS_VECTOR_STRUCT)` is refused with `22027` and nothing
+    changes. A size whose wire form reaches `SQL_PREC_VECTOR` is stored and
+    then reported as `22027`, which also refuses the largest valid vector on
+    this path. The three fields alias, and `SQL_DESC_PRECISION` reads the
+    size truncated to an `SQLSMALLINT`. `SQLSetDescRec` sets the size from
+    its `Precision` argument and does not keep `Length`, as msodbcsql's
+    `SetIPDRec` does (`odbc/sqlcdesc.cpp:475`, `:3318`). The same rules apply to a focused
+    table-valued parameter column's IPD.
+
+    **Evidence level: measured.** Windows msodbcsql 18.07.0001 against Azure
+    SQL Database with `VectorTypeSupport=v2`: 60 setter scenarios (three
+    fields, FLOAT32 and FLOAT16, sizes 8 through 1,000,000, plus focused TVP
+    columns) agree on return code, SQLSTATE, stored value and execution. They
+    differ only in the post-bind read-back above. `SQLSetDescRec` was measured
+    in the same environment on an IPD vector record later executed as an
+    `OUTPUT` parameter, with (`Length`, `Precision`) = (0, 28), (40, 28) and
+    (28, 0). The first two read 36 there and 28 here (the read-back units
+    difference above), and both drivers declare `vector(3)` and return the
+    value. (28, 0) reads 8 there and 0 here, and both refuse the execution:
+    msodbcsql with `22028`, because its 16-bit dimension arithmetic wraps
+    (`odbc/sqlccmd.cpp:7684-7685`), and this driver with `22027` for a size
+    below `sizeof(SQL_SS_VECTOR_STRUCT)`. Pinned by
+    `ipd_vector_size_aliases_match_msodbcsql`,
+    `focused_ipd_vector_size_aliases_match_msodbcsql`
+    (`mssql-odbc/src/api/set_desc_field.rs`) and
+    `ipd_vector_record_takes_its_size_from_precision`
+    (`mssql-odbc/src/api/set_desc_rec.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+49. **A NULL vector input with a null value pointer is sent as a typed vector
+    NULL.** With `StrLen_or_IndPtr` at `SQL_NULL_DATA` and `ParameterValuePtr`
+    null, msodbcsql has no struct to take a shape from. It declares the
+    parameter `varchar` instead (`odbc/sqlccmd.cpp:7289-7300`), and the IPD
+    record stops answering `SQL_CA_SS_VECTOR_DIMENSION`. This driver declares
+    `vector` with the `ColumnSize`/`DecimalDigits` shape, so `SELECT ?`
+    describes as a vector and the IPD keeps reporting 0. A NULL with a struct
+    is declared from the struct in both drivers, without reading
+    `ColumnSize`/`DecimalDigits`. Inserting the NULL into a vector column
+    works in msodbcsql for any `ColumnSize`/`DecimalDigits`; here it needs a
+    valid vector shape, so `0, 0` fails with `22027` and a `DecimalDigits` of
+    7 with `22029`. mssql-python always binds a struct, so it never takes
+    this path. Tracked for a fix in
+    [AB#52019](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52019).
+
+    **Evidence level: measured.** Same environment as entry 48:
+    `SQLDescribeCol` on `SELECT ?` reports column size 0 there and 28 here.
+    The insert results were measured in review against SQL Server 2025
+    RTM-CU11 with `VectorTypeSupport=v1`.
+    Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+50. **Vector parameters honour `SQL_ATTR_PARAM_BIND_OFFSET_PTR` when choosing
+    their declared shape.** msodbcsql reads the struct for the declaration
+    from the un-offset bound address (`lpbindinfo->rgbValue`,
+    `odbc/sqlccmd.cpp:7743-7755`), then sends the offset data. So a bind
+    offset that moves to a vector of a different dimension fails at the
+    server with `42204` ("The vector dimensions 3 and 4 do not match"). This
+    driver applies the offset to both, so the execute succeeds, and the IPD's
+    `SQL_CA_SS_VECTOR_DIMENSION` reports the shape that was sent.
+
+    **Evidence level: measured.** Same environment as entry 48, prepared and
+    direct execution. Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+
+51. **An output or data-at-execution vector's `ColumnSize` is not truncated
+    to 16 bits.** For these parameters msodbcsql derives the dimension from
+    `ColumnSize` after casting it to `USHORT` (`odbc/sqlccmd.cpp:7684-7685`,
+    `:7706-7708`), and neither driver bounds a vector's `ColumnSize` at bind
+    (`CheckSqlPrecScale` has no vector case, `odbc/sqlcdesc.cpp:11834`). So
+    msodbcsql declares an output vector bound with `ColumnSize` 65,564 as
+    `vector(3)` and the call succeeds, and sends a declaration the server
+    rejects with `42000` for 65,536 or 1,000,000. This driver refuses all
+    three with `22028` before sending, since a size above 65,535 is not a
+    vector dimension it can declare. The same holds when the size is set
+    through `SQL_DESC_LENGTH`, which both drivers store after reporting
+    `22027` (entry 48).
+
+    **Evidence level: measured.** Same environment as entry 48, an `OUTPUT`
+    parameter of a procedure declaring `vector(3)`, sizes 28, 65,536,
+    65,564 and 1,000,000 through both `SQLBindParameter` and
+    `SQL_DESC_LENGTH`. Pinned by `vector_metadata_round_trips_dimensions`
+    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+
+52. **A data-at-execution vector whose `SQLPutData` struct does not match its
+    binding is refused by the driver, and `SQL_LEN_DATA_AT_EXEC(0)` is
+    treated as data-at-execution.** Both drivers declare a data-at-execution
+    vector from `ColumnSize` and `DecimalDigits` (`odbc/sqlccmd.cpp:7704-7708`,
+    `:7725`), and both refuse a `SQL_LEN_DATA_AT_EXEC(n)` that implies another
+    dimension with `22027` when the statement executes (`:7712-7723`).
+    Two cases differ:
+    - A struct put with a different dimension or base type: msodbcsql sends
+      it under the binding's declaration, and the server fails the final
+      `SQLParamData` with `42000` (42204 "The vector dimensions 4 and 3 do
+      not match", or 42206 "Bad Header" for a FLOAT16 struct on a FLOAT32
+      binding). mssql-tds checks every vector against its declaration before
+      sending, so this driver fails the same call with `22027` for the
+      dimension or `22029` for the base type.
+    - `SQL_LEN_DATA_AT_EXEC(0)`, which is -100: msodbcsql's vector code
+      compares strictly below that value (`:7699`, `:7712`). So there it
+      reads the value pointer as a vector struct, and a token that is not a
+      struct sized to `BufferLength` fails the execute with `22027`. This
+      driver treats -100 as data-at-execution like every other length and
+      takes the shape from `ColumnSize`, because a data-at-execution value
+      pointer is an application token it must not dereference.
+
+    **Evidence level: measured.** Same environment as entry 48, `SELECT ?`
+    through `SQLExecDirect`, `SQLParamData` and `SQLPutData`, covering matching,
+    wrong-dimension and wrong-base-type puts, `SQL_LEN_DATA_AT_EXEC(n)` with a
+    matching and a mismatching `n`, and -100 with a zeroed and a valid token
+    struct. The IPD reports the binding's dimension in both drivers. Pinned by
+    `a_data_at_exec_vector_is_shaped_by_its_binding` and
+    `a_data_at_exec_vector_skips_the_struct_check`
+    (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+
+53. **A prepared vector parameter re-prepares when its `ColumnSize` or
+    `DecimalDigits` changes, and its `BufferLength` is checked on every
+    execution.** msodbcsql re-prepares a vector parameter only when its
+    parameter type or SQL type changes: `ParamInfoSnapshot::FHasChanged`
+    compares `ColumnSize` and `DecimalDigits` only for the character, binary
+    and decimal types (`odbc/sqlcprot.h:1681-1704`, called at
+    `odbc/sqlcdesc.cpp:3346`). So after its first execution a prepared
+    statement keeps that execution's vector declaration. Rebound with
+    `ColumnSize` for four elements and a four-element struct, it fails at the
+    server with `42000` (42204 "The vector dimensions 4 and 3 do not match").
+    Rebound with `DecimalDigits` 1 and a FLOAT16 struct, it still sends and
+    returns FLOAT32. This driver treats a changed `ColumnSize` or
+    `DecimalDigits` as a new parameter definition, as it does for every other
+    type, so both re-executes send the new shape and succeed.
+
+    A struct rebound or rewritten with another dimension under the same
+    `ColumnSize` and `DecimalDigits` reuses the plan in both drivers and fails
+    at the server with 42204. The IPD's `SQL_CA_SS_VECTOR_DIMENSION` keeps the
+    plan's dimension in both, because it is recorded only while declaring
+    (`odbc/sqlccmd.cpp:7755`), which a re-execute through `sp_execute` does
+    not do. For the same reason msodbcsql checks `BufferLength` against the
+    struct (`:7745-7753`) only on an execution that declares. On a
+    re-execute, a `BufferLength` that no longer matches an unchanged struct
+    is accepted there, although the first execution of the same binding
+    fails with `22027`. This driver applies that check on every execution, so
+    the re-execute fails with `22027` too.
+
+    Whether a request declares is asked of the connection when the execute
+    claims it (`TdsClient::reuses_prepared`): a reconnect or connection reset
+    clears the plan's handle, so that execute re-declares through
+    `sp_prepexec` and records the struct's dimension, as msodbcsql does when
+    it re-prepares after recovery (`FIsReprepareRequired`,
+    `odbc/sqlcfunc.cpp:886-893`, from `SQLExecute` at
+    `odbc/sqlccmd.cpp:1893`). Only a socket that dies between that check and the
+    send re-declares without the record; the value sent is correct either
+    way.
+
+    **Evidence level: measured**, except the session-recovery case above,
+    which is a source reading; measuring it needs a session killed between
+    two executes of a prepared vector statement. Same environment as entry
+    48, `SQLPrepare("SELECT ?")` and a first execution with a three-element
+    struct. The re-execute followed a rebind to `ColumnSize` for four
+    elements, a rebind to `DecimalDigits` 1 with a FLOAT16 struct, a rebind
+    and an in-place change to a four-element struct under the same
+    `ColumnSize`, `BufferLength` 40 with indicator 28 and with indicator 40,
+    and `SQL_CA_SS_VECTOR_DIMENSION` set to 9 between executions. Pinned by
+    `a_vector_value_checks_buffer_length_before_its_shape`
+    (`mssql-odbc/src/conversion/param_convert.rs`) and
+    `only_a_reused_plan_handle_keeps_the_ipd_vector_dimension` and
+    `a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan`
+    (`mssql-odbc/src/api/execute.rs`), and
+    `reuses_prepared_requires_a_live_handle_on_a_live_connection`
+    (`mssql-tds/src/connection/tds_client/tests/prepared_execution.rs`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
+    maintainer sign-off is pending review.
+
+54. **A second `SQLPutData` for a data-at-execution vector fails and ends the
+    sequence.** Both drivers refuse the second contribution with `HY019`
+    ("Non-character and non-binary data sent in pieces";
+    `ValidatePutDataLength`, `odbc/sqlccmd.cpp:11220-11225`, suppressed only
+    for the first call at `:4731-4738`). With a declared length
+    (`SQL_LEN_DATA_AT_EXEC(n)`) the running total is checked first, so a
+    contribution that takes the total past `n` fails with `22026` instead
+    (`:4539-4553`). Through a Driver Manager, a failed `SQLPutData` ends the
+    sequence: the final `SQLParamData` gets `HY010` from the Driver Manager,
+    and in both drivers the statement can be executed again and another
+    statement on the connection runs. This driver ends its own sequence on
+    either error, as it does for every other `SQLPutData` failure, so it
+    releases the connection.
+
+    Loaded without a Driver Manager, msodbcsql keeps the sequence open
+    instead. After `HY019` its final `SQLParamData` succeeds but sends a
+    request the server cannot parse (`24000` on `SQLFetch`, then `42000`
+    4009 on the next request); after `22026` its final `SQLParamData`
+    returns `22026` again. Here the final `SQLParamData` returns `HY010`.
+
+    **Evidence level: measured.** Same environment as entry 48,
+    `SQLExecDirect("SELECT ?")` with a `SQL_DATA_AT_EXEC` or
+    `SQL_LEN_DATA_AT_EXEC(28)` vector bound as `SQL_C_SS_VECTOR` and as
+    `SQL_C_BINARY`, two `SQLPutData` calls, the final `SQLParamData`, then
+    `SELECT 1` on the same statement without `SQLCancel` and on a second
+    statement, each on a fresh connection, loaded directly and through the
+    Windows Driver Manager. Pinned by
+    `a_second_vector_put_fails_and_ends_the_sequence`,
+    `vector_dae_rejects_null_concatenation_and_excess_declared_length`
+    (`mssql-odbc/src/api/put_data.rs`), and
+    `VectorTest.DataAtExecutionBothCTypesAndDeclaredLengthExcess`
+    (`mssql-odbc/tests/e2e/tests/vector_test.cpp`). Decided by the change author for
+    [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.

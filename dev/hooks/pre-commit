@@ -1,8 +1,11 @@
 #!/bin/bash
+set -euo pipefail
 
-# Run cargo fmt on both workspace and mssql-py-core
+# Run cargo fmt on the workspace, mssql-py-core and mssql-mock-tds-py. Each crate runs in a
+# subshell: set -e ignores a failure inside a `cd x && cargo fmt && cd ..` list.
 cargo fmt
-cd mssql-py-core && cargo fmt && cd ..
+(cd mssql-py-core && cargo fmt)
+(cd mssql-mock-tds-py && cargo fmt)
 
 # Check if there are any unstaged changes after formatting
 if ! git diff --quiet -- '*.rs'; then

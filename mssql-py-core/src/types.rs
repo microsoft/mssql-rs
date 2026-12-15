@@ -156,6 +156,10 @@ impl ParameterHint {
         if size == 0 { 18 } else { size }
     }
 
+    pub(crate) fn supports_json_snapshot(self) -> bool {
+        self.sql_type == InputSqlType::Json && self.size == 0 && self.scale == 0
+    }
+
     /// Whether SQL Server permits this type in TVP column metadata.
     pub(crate) fn supports_tvp_column(self) -> bool {
         !matches!(

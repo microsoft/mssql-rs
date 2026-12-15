@@ -223,6 +223,18 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_add_message(
     MssqlSqlcmdJsonDocument* document,
     const MssqlSqlcmdMessage* message);
 
+/* The server names sqlcmd -L (or -Lc) discovered, as one serverList entry, in
+   the order given, duplicates included. count may be 0 (servers may then be
+   NULL) for a discovery that found nothing: the list is present and empty. A
+   failed discovery adds no list; report its errors with add_message. The entry
+   implies no connection. Unlike a row value, a server whose data is NULL is not
+   allowed: it returns MSSQL_SQLCMD_NULL_ARGUMENT and records nothing; an empty
+   text with non-NULL data is the empty string. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_json_add_server_list(
+    MssqlSqlcmdJsonDocument* document,
+    const MssqlSqlcmdText* servers,
+    size_t count);
+
 /* Renders the document as UTF-16 into *out, with its length in UTF-16 code
    units (not bytes) in *out_len. Release it with mssql_sqlcmd_free_text,
    passing that same length back. The document still has to be freed. On failure
@@ -248,12 +260,33 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 /* Microsoft Entra (-G). With driver_connect, sqlcmd's own driver logs in with
    it. Without it, diagnose does not acquire tokens: with a method that needs
    one it goes as far as the server's request for a token, and the login is not
-   evaluated. -G without -U or -P (integrated) has no value yet: the driver
-   uses it or Windows authentication, depending on the server. */
+   evaluated. */
 #define MSSQL_SQLCMD_AUTH_ENTRA_PASSWORD 2     /* -G -U: user and password */
 #define MSSQL_SQLCMD_AUTH_ENTRA_ACCESS_TOKEN 3 /* -G -P without -U: password is
                                                   the -P value, the file sqlcmd
                                                   reads the access token from */
+#define MSSQL_SQLCMD_AUTH_ENTRA_INTEGRATED 4   /* -G without -U or -P
+                                                  (ActiveDirectoryIntegrated):
+                                                  Microsoft Entra when the
+                                                  server's pre-login answer
+                                                  requires it on an encrypted
+                                                  connection, Windows
+                                                  authentication (Kerberos
+                                                  elsewhere) otherwise */
+/* A login method from outside the ones above, which today only a data source
+   can give (-D, Linux and macOS: its Authentication keyword, e.g.
+   ActiveDirectoryMsi). request->authentication_name is required (not NULL, not
+   empty, not only whitespace) and names it; surrounding whitespace is trimmed
+   (the name is reported trimmed); the name of a method the library evaluates
+   (SqlPassword, ActiveDirectoryPassword, ActiveDirectoryIntegrated, in any
+   case) is invalid here: pass those as their own authentication values.
+   authentication_source and authentication_source_name
+   say where it came from. sqlcmd's own driver logs in with it. diagnose
+   reports the method by name, makes no login of its own, assumes nothing
+   about user and password (they may be absent; they are ignored and never
+   reported) and says in a limitation that it does not evaluate the method:
+   the result of driver_connect is authoritative. */
+#define MSSQL_SQLCMD_AUTH_OTHER 5
 
 #define MSSQL_SQLCMD_ENCRYPT_OPTIONAL 0  /* -No */
 #define MSSQL_SQLCMD_ENCRYPT_MANDATORY 1 /* -N, -Nm (sqlcmd's default) */
@@ -300,6 +333,18 @@ void MSSQL_SQLCMD_CALL mssql_sqlcmd_free_text(const uint16_t* text, size_t len);
 #define MSSQL_SQLCMD_INTENT_DEFAULT 0    /* not given: read-write */
 #define MSSQL_SQLCMD_INTENT_READ_WRITE 1
 #define MSSQL_SQLCMD_INTENT_READ_ONLY 2  /* -K ReadOnly */
+
+/* ip_address_preference, as the data source's IpAddressPreference sets it. */
+#define MSSQL_SQLCMD_IP_PREFERENCE_DEFAULT 0          /* not given: IPv4 first */
+#define MSSQL_SQLCMD_IP_PREFERENCE_IPV4_FIRST 1
+#define MSSQL_SQLCMD_IP_PREFERENCE_IPV6_FIRST 2
+#define MSSQL_SQLCMD_IP_PREFERENCE_PLATFORM_DEFAULT 3 /* UsePlatformDefault */
+
+/* transparent_network_ip_resolution, as the data source's
+   TransparentNetworkIPResolution sets it. */
+#define MSSQL_SQLCMD_TNIR_DEFAULT 0 /* not given */
+#define MSSQL_SQLCMD_TNIR_ENABLED 1
+#define MSSQL_SQLCMD_TNIR_DISABLED 2
 /* One diagnostic record of sqlcmd's own driver connection, as sqlcmd reads it. */
 typedef struct MssqlSqlcmdDriverRecord {
     MssqlSqlcmdText sql_state; /* the ODBC SQLSTATE */
@@ -403,6 +448,50 @@ typedef struct MssqlSqlcmdDiagnosticsRequest {
     MssqlSqlcmdText packet_size_source_name;
     MssqlSqlcmdText dedicated_admin_source_name;
     MssqlSqlcmdText workstation_name_source_name;
+    /* Appended in 0.1.x: the data source's connection settings that diagnose
+       reports (and passes server_spn, attach_db_file, server_certificate and
+       ip_address_preference to its own client); a caller
+       that leaves them zeroed gets the defaults. A source is MSSQL_SQLCMD_SOURCE_*. */
+    MssqlSqlcmdText server_spn;         /* ServerSPN; NULL or empty when not given */
+    MssqlSqlcmdText attach_db_file;     /* AttachDBFileName; NULL or empty when not given */
+    MssqlSqlcmdText server_certificate; /* -J or ServerCertificate: a certificate
+                                           file; NULL or empty when not given */
+    MssqlSqlcmdText failover_partner;   /* Failover_Partner; reported only: the
+                                           diagnostic client does not fail over */
+    int32_t ip_address_preference;      /* MSSQL_SQLCMD_IP_PREFERENCE_* */
+    int32_t transparent_network_ip_resolution; /* MSSQL_SQLCMD_TNIR_*; reported only:
+                                                  the diagnostic client does not model it */
+    int32_t server_spn_source;
+    int32_t attach_db_file_source;
+    int32_t server_certificate_source;
+    int32_t failover_partner_source;
+    int32_t ip_address_preference_source;
+    int32_t transparent_network_ip_resolution_source;
+    MssqlSqlcmdText server_spn_source_name;
+    MssqlSqlcmdText attach_db_file_source_name;
+    MssqlSqlcmdText server_certificate_source_name;
+    MssqlSqlcmdText failover_partner_source_name;
+    MssqlSqlcmdText ip_address_preference_source_name;
+    MssqlSqlcmdText transparent_network_ip_resolution_source_name;
+    /* Appended after the settings above; zeroed (NULL, 0) leaves them off. */
+    MssqlSqlcmdText authentication_name; /* the method of MSSQL_SQLCMD_AUTH_OTHER,
+                                            e.g. ActiveDirectoryMsi: required (not
+                                            NULL, not empty, not only whitespace;
+                                            surrounding whitespace is trimmed)
+                                            with it, never the name of a modeled
+                                            method; ignored otherwise */
+    int32_t client_certificate_set;      /* 0 or 1 (any other value is invalid):
+                                            the data source sets ClientCertificate
+                                            (mutual TLS). Only that it is set,
+                                            never its value, which can carry the
+                                            private key's password. Requires a
+                                            found data source (dsn_status FOUND
+                                            or NO_SERVER), which is its source.
+                                            diagnose then makes no TLS handshake
+                                            of its own (no certificate details or
+                                            TLS timing, no login of its own) and
+                                            says so in a limitation: the result
+                                            of driver_connect is authoritative */
 } MssqlSqlcmdDiagnosticsRequest;
 
 /* Diagnoses the connection up to request->depth (name resolution, SQL Server

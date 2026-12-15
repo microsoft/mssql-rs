@@ -7,6 +7,11 @@ Server are recorded in the [parity registry](parity-deviations.md).
 
 ## Connection defaults
 
+Use `SQLDriverConnectW` with an explicit connection string; stored DSN resolution
+through `SQLConnectW` is not implemented. `SQLConnectW` quotes ODBC metacharacters
+in its DSN, user, and password arguments so they remain literal values, not
+additional connection attributes.
+
 Eligible TCP connections use MultiSubnetFailover (MSF) by default. Set
 `MultiSubnetFailover=No` in a connection string or
 `SQL_COPT_SS_MULTISUBNET_FAILOVER=SQL_IS_OFF` before connecting to opt out.
@@ -52,23 +57,36 @@ renegotiate it. Connection tracing includes `json_version`.
 
 Native JSON result columns report `SQL_SS_JSON` (`-157`) with type name `json`,
 unlimited length (`0`), quoted literals, and `SQL_PRED_NONE` searchability.
+`SQLGetDescFieldW` returns `SQL_DESC_CASE_SENSITIVE` as false in a four-byte
+`SQLINTEGER`, with an output length of `4`.
 `SQL_C_DEFAULT` resolves to `SQL_C_WCHAR` at both supported ODBC versions.
 `SQLGetData` and bound fetch accept narrow text, wide text, and raw UTF-8 binary
 delivery, including PLP chunking and NULL indicators; other C targets report
-`07006` without consuming the row or value. A native JSON result without a
-current-session JSON acknowledgement is a protocol error.
+`07006` without consuming the row or value, including before fetch, after the
+value is consumed, or after advancing to a later column. A native JSON result
+without a current-session JSON acknowledgement reports `08S01` and retires the
+physical connection, so its unread response cannot contaminate another request.
+`SQL_ATTR_CONNECTION_DEAD` then reports `SQL_CD_TRUE`, and subsequent execution
+also reports `08S01`.
 
 Native scalar parameters accept `SQL_SS_JSON` (`-157`) with `SQL_C_CHAR`,
 `SQL_C_WCHAR`, or `SQL_C_BINARY`; `SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`.
 Input, bound output, input/output, and typed NULLs use the native TDS JSON type.
 `ColumnSize` does not narrow a JSON declaration. SQL Server validates JSON
 syntax; the driver does not parse JSON documents.
+Materialized inputs use PLP chunks of at most 4 GiB - 1 byte; empty input sends
+only the terminator. Server JSON size limits still apply.
 
 Character inputs use the connection's client encoding for `SQL_C_CHAR` and
 UTF-16LE for `SQL_C_WCHAR`, then transmit UTF-8. UTF-8 client `SQL_C_CHAR`
 and native `SQL_C_BINARY` inputs preserve opaque bytes, leaving malformed
 UTF-8 to SQL Server. Output lengths count bytes in the selected C encoding;
 outputs become available after all procedure results have been consumed.
+An incomplete terminal code-page character in a bound non-UTF-8 `SQL_C_CHAR`
+input reports `22018` instead of substituting a replacement character.
+Truncated UTF-8 `SQL_C_CHAR` outputs preserve the native driver's byte-oriented
+prefix, which can end inside a character; wide outputs avoid splitting surrogate
+pairs. Both report `01004`.
 
 JSON input data-at-execution supports `SQLParamData`/`SQLPutData`, including
 UTF-8 and UTF-16 characters split across chunks. An unfinished UTF-16 character
@@ -81,9 +99,51 @@ decoder is not incremental; a partial terminal code-page character also returns
 (`HYC00`). Materialized truncated outputs report the complete converted length;
 native unknown-length PLP output's `SQL_NO_TOTAL` behavior is not yet preserved.
 These are implementation gaps for tasks 50720/50721, not deliberate deviations.
+JSON TVP columns use a separate [text transport](#json-table-valued-parameter-columns),
+never native JSON TVP metadata.
+Unsupported numeric and temporal C-type bindings retain the existing `HYC00`
+conversion policy.
 Selected reference scenarios are ported from msodbcsql `feature/JsonFeature`
-at `88c4dd572852d225448b61173fe56fd59ab22e4c`; they have not yet been measured
-against a JSON-enabled native driver and SQL Server. No retail parity is claimed.
+at `88c4dd572852d225448b61173fe56fd59ab22e4c`. Native comparison requires a
+JSON-enabled reference driver and SQL Server. No retail parity is claimed.
+
+### Catalog discovery
+
+`SQLColumns` and `SQLGetTypeInfo` select `sp_columns_170` and
+`sp_datatype_info_170` when the current session acknowledged JSON or negotiated
+VECTOR support, matching msodbcsql `feature/JsonFeature`'s
+`sqlcdd.cpp::UseKauaiCatalogProcedures`. Without either acknowledgement they
+use the existing `_100` procedures. VECTOR remains off by default, but JSON
+acknowledgement alone selects `_170`; requesting a feature without its server
+acknowledgement does not.
+
+A missing modern procedure (server error 2812) retries its `_100` counterpart.
+The negative cache is independent for columns and type information, keyed by
+the exact effective database name and physical session. Switching databases
+selects that database's entry; reconnect and recovery discard old-session
+entries. Empty catalog arguments use the current database, and escaped catalog
+names use the same unescaping as procedure qualification. Recovery login
+warnings survive connection-change reselection and missing-procedure fallback;
+the existing qualified-to-unqualified retry discards the failed attempt's
+warnings.
+Permission errors, transport failures, timeouts, and empty results
+are not cached as missing procedures. Both the missing-procedure fallback and
+the qualified-to-unqualified retry share the original query timeout budget.
+Exhaustion before the `_100` fallback reports `HYT00` without sending it;
+exhaustion before the unqualified retry retains the qualified server error.
+See [parity deviation 20](parity-deviations.md#deliberate-deviations).
+
+Catalog rows are returned unchanged: an older procedure may omit native JSON
+even on a JSON-capable connection. `SQLGetTypeInfo(SQL_SS_JSON)` is a valid
+filter, including when the server returns no rows. Table-type and linked-server
+catalog dispatch remain outside the implemented catalog surface.
+
+This follows the procedure selection and 2812 fallback in msodbcsql's
+`sqlcdd.cpp` (`DoDD`, `SQLGetTypeInfoW`, `CatalogProcedureIsMissing`) on
+`feature/JsonFeature`, read at commit
+`3f85a26073051fe14fb1c1da19d18211d1bdb95e`. Source evidence is not a measured
+retail-driver parity claim. Native JSON comparison requires a JSON-enabled
+reference build; retail Driver 18 is not a substitute.
 
 Negotiated native JSON support and JSON TVP transport are distinct: TVP
 columns always use the text representation described below.
@@ -97,17 +157,26 @@ Their descriptors retain that type; the TVP wire metadata and values use
 
 `SQL_C_CHAR` uses the connection's client encoding, `SQL_C_WCHAR` uses
 UTF-16LE, and `SQL_C_BINARY` uses UTF-8, not UTF-16LE or the client code page.
-`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`. Invalid UTF-8 fails with `22018`;
-incomplete `SQL_C_CHAR` DAE characters fail with `22026`. WCHAR DAE input
-ending in a partial code unit or unmatched high surrogate also fails with
-`22026` at cell close. Odd bound WCHAR byte lengths fail with `HY090`.
-SQL Server validates JSON syntax.
+`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`. Like ordinary TVP text, CHAR input
+uses non-strict client decoding, replacing malformed bytes with the platform
+codec's default character. WCHAR input copies complete UTF-16 code units,
+including unmatched surrogates, and drops an odd trailing byte from a bound
+value or each `SQLPutData` contribution. Invalid binary UTF-8 fails with
+`22018`. SQL Server validates JSON syntax.
+
+These rules follow the descriptor rewrite in native `feature/JsonFeature`'s
+`sqlcmisc.cpp` and `sqlccmd.cpp`, at the revision cited above, rather than
+scalar JSON validation. They are source-aligned, not measured retail parity;
+the comparison requirements are in the [testing guide](testing.md).
 
 Column-wise and row-wise bindings share the existing TVP layout rules.
-DAE cells remain buffered until the complete table is ready; conversion
-validates the completed character sequence, allowing characters split across
-`SQLPutData` calls. Wide DAE input transfers its existing UTF-16LE allocation
-to the table value without an intermediate UTF-8 representation.
+Each JSON DAE cell is buffered until complete, then converted and written into
+the streaming table. A deferred execution can collect the table before opening
+its RPC. Narrow characters and surrogate pairs may be split across
+`SQLPutData` calls, but individual WCHAR code units must remain whole.
+Wide DAE input
+transfers its existing UTF-16LE allocation to the table value without an
+intermediate UTF-8 representation.
 
 ## Connection-operation timeouts
 
@@ -131,6 +200,71 @@ edits overlapping a synchronous execution. Equivalent definitions and
 application-buffer-only changes retain cached plans. During Need Data, complete
 or cancel the data-at-execution sequence before changing bindings.
 
+## Vectors
+
+Native vector negotiation is disabled by default. Set
+`VectorTypeSupport=v1` for FLOAT32 or `VectorTypeSupport=v2` for FLOAT32 and
+FLOAT16 before connecting. The case-insensitive keyword also accepts `off`.
+Alternatively, set `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405) with a wide
+string given by an explicit byte length or `SQL_NTS` (another negative length
+reports `HY090`); an explicit attribute overrides the keyword.
+The getter returns the selected mode as a four-byte integer (`off=0`,
+`v1=1`, `v2=2`), not the server's negotiated capability. Invalid modes report
+`HY024`; changes after connecting report `HY011`.
+
+Native columns report `SQL_SS_VECTOR`. `SQLDescribeCol` and descriptor
+lengths use `sizeof(SQL_SS_VECTOR_STRUCT) + dimensions * sizeof(float)`.
+Scale carries the base type (`0=FLOAT32`, `1=FLOAT16`), and the display size is
+18 characters per dimension. FLOAT32 supports up to 1998 dimensions; FLOAT16
+supports up to 3996.
+
+`SQL_CA_SS_VECTOR_DIMENSION` (1239) reports a result column's dimensions: the
+IRD's `SQLGetDescField` returns an `SQLINTEGER`, and `SQLColAttribute` returns
+them through its `SQLLEN` numeric attribute. On the IPD and application
+descriptors it is a `SQLSMALLINT` that reads 0 on a new binding; setting it
+stores the value without changing the parameter declaration, and setting it on
+an application record unbinds that record, as in msodbcsql. Rebinding resets
+the application value to 0 but keeps the IPD value. After execution the IPD
+reports the dimensions declared for each parameter the statement's markers
+use, which for a parameter array come from the first set's struct, as in
+msodbcsql. A struct whose `BufferLength` does not match its size fails with
+`22027` and is not recorded. A prepared statement keeps the vector shape it
+first executed with until `ColumnSize` or `DecimalDigits` changes, so bind
+the new size to send another dimension; msodbcsql keeps the first shape even
+then (parity registry entry 53). A re-execute of that prepared statement sends
+no declaration and leaves the IPD dimension as it is. A vector bound past the markers keeps its value. An execution
+refused before its request is built, such as one on a busy connection, leaves
+the IPD unchanged; as in msodbcsql, a FLOAT16 vector refused with `22031` on a
+v1 session still records its dimension. Pass `SQL_IS_SMALLINT` as the `BufferLength` when
+setting it: an ANSI application on unixODBC otherwise has the Driver Manager
+treat the value as a string.
+
+Both base types exchange **float32 application elements**, including FLOAT16.
+The C struct contains a SQLSMALLINT dimension, an integer base type, and a
+pointer to the float array (16 bytes on x64). Input bindings using
+`SQL_C_SS_VECTOR` or `SQL_C_BINARY` supply that struct and external array.
+Native output fills the caller's external array; binary output writes the
+struct followed by contiguous floats and points the struct at those floats.
+Column-wise native parameter arrays advance by the struct size, not the
+total element-buffer length.
+
+Vector retrieval is whole-value, not chunked: inadequate capacity reports
+`22027` and `SQLGetData` may be retried with a larger buffer. Invalid
+dimensions, base types, and NULL element pointers report `22028`, `22029`,
+and `22030`. Sending FLOAT16 when the server acknowledged only vector v1
+reports `22031`. `SQLBindParameter` rejects `SQL_SS_VECTOR` with `07006` when
+the session did not negotiate vectors, and rejects character C types for
+vector parameters in every mode. Retrieving a native vector as text is also
+restricted (`07006`). With negotiation off, the server returns vector columns
+as JSON text through the ordinary character paths.
+Vector DAE accepts one struct contribution and snapshots its external array
+during `SQLPutData`, so the application may release it afterwards.
+
+Python bulk copy remains the existing pycore/TDS path, not an ODBC `bcp_*`
+API. Its source-base-type policy and Arrow support require the corresponding
+Python/pycore bulk-copy implementation; enabling ODBC vectors does not
+replace that dependency.
+
 ## Data-at-execution parameters
 
 PLP-capable values supplied through `SQLParamData`/`SQLPutData` are streamed to
@@ -140,18 +274,30 @@ Character input is transcoded incrementally when its application and wire
 encodings differ. XML uses UTF-16LE on the wire and is normalized to exactly one
 leading byte-order mark; CLR UDT chunks remain their opaque serialized bytes.
 
-Streaming keeps peak memory bounded by the active conversion and packet buffers
-when every remaining DAE parameter is streamable. Bind order is observable in a
-mixed sequence: a streamable parameter before a fixed-width or otherwise
-buffered parameter is collected whole until that later parameter is available,
-because `SQLParamData` tokens must remain in bind order. Once no buffered
-parameters remain, subsequent PLP values stream normally. Validation that
+Streamable parameters are sent in `SQLParamData` token order. If a streamable
+parameter precedes a buffered scalar DAE parameter, the earlier value streams
+before the later value is collected; the RPC pauses at the buffered parameter
+until its value has been converted and can be written. Memory therefore follows
+the active conversion and packet buffers plus the values that require whole-value
+conversion, rather than retaining earlier streamable LOBs. If the first DAE
+parameter is buffered, or a later buffered TVP requires deferred execution, the
+driver still collects the sequence before opening the RPC. Validation that
 depends on the completed value can occur during `SQLPutData` or when
 `SQLParamData` closes the parameter rather than at bind time.
 
-TVP DAE cells are buffered until the complete table can be sent. Row-control
-staging grows with supplied batches rather than the bound row capacity; the
-collected table still requires memory proportional to its actual contents.
+TVP rows supplied at execution stream into the open request: bound cells are
+written as each batch is supplied, an `SQL_DATA_AT_EXEC` cell of an unbounded
+`varchar(max)`, `nvarchar(max)`, or `varbinary(max)` column (same-family C type)
+streams its chunks, and any other DAE cell is collected for that cell only and
+then written. For a table supplied in batches, the driver keeps only the current
+batch's row-control and cell tokens, so its memory follows the batch size rather
+than the table size. An error after rows have been sent withdraws the request;
+SQL Server never executes a partial table.
+
+The ordering rule above applies to tables too: a TVP before a buffered scalar
+DAE parameter is collected whole and sent with the deferred execute. So is a TVP
+whose type name or column metadata cannot be resolved at execute time; its
+diagnostic is reported when the table is materialized.
 
 See [Data-at-Execution Streaming](data-at-execution-streaming.md) for the call
 sequence, examples, and supported conversions.
@@ -279,6 +425,15 @@ unpadded month/day/time fields, and times without seconds. See
 for grammar and reference-driver measurements.
 
 ## Fetch buffering
+
+`SQL_ATTR_MAX_LENGTH` limits the bytes SQL Server sends for large character
+and binary values, before conversion to the requested C type. Zero (the
+default) means unlimited; nonzero values outside 8000–2147483647 are clamped
+with `01S02`. On a connection handle, the setter updates existing statements
+and the default for new ones. Before execution, the driver sends `SET TEXTSIZE`
+only if the executing statement's limit differs from the last one it applied.
+Reaching that server limit does not post `01004`; truncating the resulting
+value to fit an application buffer still does. XML is not limited by TEXTSIZE.
 
 Fetch reuses binding storage between calls while honoring descriptor changes on
 the next fetch. The connection retains one heap-allocated protocol client to

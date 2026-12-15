@@ -690,6 +690,8 @@ impl ParsedDataSource {
     /// - `server\instance` (no protocol) → SSRP is required
     /// - `lpc:server\instance` → SSRP is NOT required (Shared Memory opens the
     ///   instance's endpoint by name)
+    /// - `admin:server\instance` → SSRP's DAC request is required, for the
+    ///   instance's dedicated administrator connection port
     pub fn needs_ssrp(&self) -> bool {
         // SSRP is needed if:
         // 1. Instance name is specified, AND
@@ -769,6 +771,15 @@ impl ParsedDataSource {
 
         // Step 3: Handle SSRP query if needed
         if self.needs_ssrp() {
+            // A named instance's dedicated administrator connection: its port
+            // comes from SQL Server Browser's DAC request alone, never the
+            // instance's own port (SNI open.cpp, SSRP::GetAdminPort).
+            if self.protocol_name == "admin" {
+                builder.add_dac_port_query(&self.server_name, &self.instance_name);
+                builder.add_connect_tcp_from_slot(&self.server_name, ResultSlot::ResolvedDacPort);
+                return builder.build();
+            }
+
             // For local connections with no protocol prefix, try Shared Memory
             // before SSRP. SM doesn't need instance resolution — it uses the
             // instance name directly. If SM succeeds the executor skips SSRP.
@@ -791,14 +802,13 @@ impl ParsedDataSource {
             // SSRP response — only the requested protocol's info is used.
             match self.protocol_name.as_str() {
                 "np" => {
-                    // np: prefix — attempt Named Pipe from SSRP result, then
-                    // fall back to the standard pipe path if SQL Browser didn't
-                    // return a named-pipe endpoint.
+                    // np: prefix — the pipe SQL Server Browser listed, alone.
+                    // SNI never falls back to the instance's standard pipe: an
+                    // answer that lists no pipe leaves no protocol to try
+                    // ("Server doesn't support requested protocol", open.cpp),
+                    // and a listed pipe that does not open ends the attempt.
                     #[cfg(windows)]
-                    {
-                        builder.add_connect_named_pipe_from_slot(ResultSlot::ResolvedPipePath);
-                        builder.add_connect_named_pipe(&self.default_pipe_path());
-                    }
+                    builder.add_connect_named_pipe_from_slot(ResultSlot::ResolvedPipePath);
                 }
                 "tcp" | "" => {
                     // tcp: prefix or no prefix — attempt TCP from SSRP result
@@ -811,8 +821,8 @@ impl ParsedDataSource {
                     }
                 }
                 _ => {
-                    // Other protocols (admin) don't use SSRP this way; lpc
-                    // never reaches here (see needs_ssrp)
+                    // No other protocol gets here: admin asks above, and
+                    // lpc needs no SSRP (see needs_ssrp)
                     builder.add_connect_tcp_from_slot(&self.server_name, ResultSlot::ResolvedPort);
                 }
             }
@@ -1104,6 +1114,17 @@ mod tests {
         assert_eq!(parsed.server_name, "fe80::1");
     }
 
+    /// `np:` with an unbracketed IPv6 address and an instance, as SNI parses
+    /// it: the instance's pipe is then opened on that address as given.
+    #[test]
+    #[cfg(windows)]
+    fn an_np_prefixed_ipv6_named_instance_keeps_its_address() {
+        let parsed = ParsedDataSource::parse(r"np:2001:db8::1\INST", false).unwrap();
+        assert_eq!(parsed.protocol_name, "np");
+        assert_eq!(parsed.server_name, "2001:db8::1");
+        assert_eq!(parsed.instance_name, "INST");
+    }
+
     #[test]
     fn test_reserved_instance_name() {
         // "MSSQLSERVER" is reserved
@@ -1314,16 +1335,15 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_action_chain_np_prefix_with_instance() {
-        // np: prefix with instance name does SSRP but only tries Named Pipe.
-        // A fallback ConnectNamedPipe with the default pipe path is added in
-        // case SQL Browser doesn't return a named-pipe endpoint.
+        // np: prefix with instance name does SSRP and tries only the pipe SQL
+        // Browser listed: no fallback to the instance's standard pipe, as SNI.
         let parsed = ParsedDataSource::parse("np:localhost\\mssqlserver01", false).unwrap();
         assert!(parsed.needs_ssrp());
 
         let chain = parsed.to_connection_actions(15000);
 
-        // CheckCache -> QuerySsrp -> UpdateCache -> ConnectNamedPipeFromSlot -> ConnectNamedPipe
-        assert_eq!(chain.len(), 5);
+        // CheckCache -> QuerySsrp -> UpdateCache -> ConnectNamedPipeFromSlot
+        assert_eq!(chain.len(), 4);
         let actions = chain.actions();
 
         use crate::connection::connection_actions::ConnectionAction;
@@ -1333,10 +1353,6 @@ mod tests {
         assert!(matches!(
             actions[3],
             ConnectionAction::ConnectNamedPipeFromSlot { .. }
-        ));
-        assert!(matches!(
-            actions[4],
-            ConnectionAction::ConnectNamedPipe { .. }
         ));
 
         let metadata = chain.metadata();
@@ -1717,42 +1733,60 @@ mod tests {
     #[cfg(windows)]
     fn pipe_server_remote_returns_server_name() {
         // Exercises the else branch of pipe_server() via default_pipe_path()
-        // where the server is remote (not local).
-        let parsed = ParsedDataSource::parse("np:remoteserver\\MYINST", false).unwrap();
+        // where the server is remote (not local): a default instance's
+        // standard pipe, which np: without a pipe path opens.
+        let parsed = ParsedDataSource::parse("np:remoteserver", false).unwrap();
         let chain = parsed.to_connection_actions(15000);
 
         use crate::connection::connection_actions::ConnectionAction;
         let has_remote_pipe = chain.actions().iter().any(|a| match a {
             ConnectionAction::ConnectNamedPipe { pipe_path, .. } => {
-                pipe_path.contains("remoteserver")
+                pipe_path == r"\\remoteserver\pipe\sql\query"
             }
             _ => false,
         });
         assert!(
             has_remote_pipe,
-            "Expected fallback pipe path with remote server name"
+            "Expected the standard pipe with the remote server name: {:?}",
+            chain.actions()
         );
     }
 
+    /// A named instance's dedicated administrator connection asks SQL Server
+    /// Browser for its DAC port and connects to that port alone: never the
+    /// instance's own port, and never through the instance cache.
     #[test]
-    fn ssrp_wildcard_protocol_arm() {
-        // Exercises the `_ =>` match arm in the SSRP protocol section of
-        // to_connection_actions. The "admin" protocol with a named instance
-        // (no port) requires SSRP and falls through to the wildcard arm.
+    fn an_admin_named_instance_connects_to_the_dac_port_alone() {
         let parsed = ParsedDataSource::parse("admin:myserver\\INST", false).unwrap();
         assert!(parsed.needs_ssrp());
+        assert!(!parsed.can_use_cache);
 
         let chain = parsed.to_connection_actions(15000);
-        use crate::connection::connection_actions::ConnectionAction;
-
+        use crate::connection::connection_actions::{ConnectionAction, SsrpRequest};
         assert!(chain.requires_ssrp());
-        let has_tcp_from_slot = chain
-            .actions()
-            .iter()
-            .any(|a| matches!(a, ConnectionAction::ConnectTcpFromSlot { .. }));
-        assert!(
-            has_tcp_from_slot,
-            "Wildcard SSRP arm should add ConnectTcpFromSlot"
+        assert!(!chain.uses_cache());
+        assert_eq!(chain.default_instance_dac_host(), None);
+        assert_eq!(
+            chain.actions(),
+            [
+                ConnectionAction::QuerySsrp {
+                    server: "myserver".to_string(),
+                    instance: "INST".to_string(),
+                    result_slot: ResultSlot::ResolvedDacPort,
+                    request: SsrpRequest::DacPort,
+                },
+                ConnectionAction::ConnectTcpFromSlot {
+                    host: "myserver".to_string(),
+                    port_slot: ResultSlot::ResolvedDacPort,
+                    timeout_ms: 15000,
+                },
+            ]
         );
+
+        // A default instance's DAC starts on port 1434.
+        let parsed = ParsedDataSource::parse("admin:myserver", false).unwrap();
+        let chain = parsed.to_connection_actions(15000);
+        assert!(!chain.requires_ssrp());
+        assert_eq!(chain.default_instance_dac_host(), Some("myserver"));
     }
 }

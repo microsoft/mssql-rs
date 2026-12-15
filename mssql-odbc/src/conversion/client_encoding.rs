@@ -179,6 +179,23 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_strict_cp932_decode_matches_native_invalid_sequence_consumption() {
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        for (bytes, expected) in [
+            (&b"a\x82 b"[..], "a\u{30fb}b"),
+            (&b"\x82\0"[..], "\u{30fb}\0"),
+            (&b"\x82"[..], "\u{30fb}"),
+        ] {
+            assert_eq!(encoding.decode_lossy(bytes).unwrap(), expected);
+        }
+        assert_eq!(
+            encoding.decode_lossy(&b"\x82 ".repeat(32)).unwrap(),
+            "\u{30fb}".repeat(32)
+        );
+    }
+
     #[test]
     fn e2e_test_override_reports_invalid_values_instead_of_panicking() {
         use std::ffi::OsStr;
@@ -301,6 +318,23 @@ impl ClientEncoding {
         platform::decode(self, bytes).map(Cow::Owned)
     }
 
+    /// Non-strict client-to-Unicode conversion used by ordinary TVP text.
+    pub(crate) fn decode_lossy(self, bytes: &[u8]) -> Result<Cow<'_, str>, ConvError> {
+        if self.is_utf8() {
+            return Ok(String::from_utf8_lossy(bytes));
+        }
+        if self.is_ascii_compatible() && bytes.is_ascii() {
+            return self.decode(bytes);
+        }
+        #[cfg(test)]
+        test_support::check(test_support::Call::Decode)?;
+        #[cfg(unix)]
+        let decoded = platform::decode_lossy(self, bytes);
+        #[cfg(windows)]
+        let decoded = platform::decode(self, bytes);
+        decoded.map(Cow::Owned)
+    }
+
     /// Returns the source UTF-8 offset after the client-encoded byte offset.
     /// An offset inside a multibyte character consumes that whole character;
     /// decoding a byte suffix at that position would fail or corrupt the carry.
@@ -359,6 +393,7 @@ pub(crate) mod test_support {
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Call {
         Encode,
+        Decode,
         Prefix,
     }
 
@@ -611,6 +646,7 @@ mod platform {
         to: &CStr,
         from: &CStr,
         source_text: Option<&str>,
+        replacement: Option<char>,
     ) -> Result<(Vec<u8>, bool), ConvError> {
         let mut size = input.len().max(16);
         'retry: loop {
@@ -657,6 +693,30 @@ mod platform {
                         tracing::trace!(%error, ?to, offset = read, "Substituting unrepresentable client character");
                         continue;
                     }
+                    if let Some(replacement) = replacement
+                        && matches!(error.raw_os_error(), Some(libc::EILSEQ | libc::EINVAL))
+                    {
+                        let mut utf8 = [0; 4];
+                        let replacement = replacement.encode_utf8(&mut utf8).as_bytes();
+                        if output.len() - written < replacement.len() {
+                            size = size.checked_mul(2).ok_or(ConvError::Internal)?;
+                            continue 'retry;
+                        }
+                        output[written..written + replacement.len()].copy_from_slice(replacement);
+                        written += replacement.len();
+                        // Globalization.h::Convert uses SkipDoubleCh for an
+                        // invalid DBCS sequence, SkipSingleCh for an incomplete one.
+                        read += if error.raw_os_error() == Some(libc::EILSEQ)
+                            && input.get(read + 1).is_some_and(|byte| *byte != 0)
+                        {
+                            2
+                        } else {
+                            1
+                        };
+                        loss = true;
+                        tracing::trace!(%error, ?from, offset = read, "Substituting invalid client character");
+                        continue;
+                    }
                     tracing::error!(%error, ?to, ?from, offset = read, "iconv failed");
                     return Err(match error.raw_os_error() {
                         Some(libc::EILSEQ | libc::EINVAL) => ConvError::InvalidCharacterValue,
@@ -695,11 +755,31 @@ mod platform {
             charset(encoding, true)?,
             c"UTF-8",
             Some(text),
+            None,
         )
     }
 
     pub(super) fn decode(encoding: ClientEncoding, bytes: &[u8]) -> Result<String, ConvError> {
-        let (converted, _) = convert_all(bytes, c"UTF-8", charset(encoding, false)?, None)?;
+        let (converted, _) = convert_all(bytes, c"UTF-8", charset(encoding, false)?, None, None)?;
+        String::from_utf8(converted).map_err(|error| {
+            tracing::error!(%error, code_page = encoding.0, "iconv returned invalid UTF-8");
+            ConvError::InvalidCharacterValue
+        })
+    }
+
+    pub(super) fn decode_lossy(
+        encoding: ClientEncoding,
+        bytes: &[u8],
+    ) -> Result<String, ConvError> {
+        // Globalization.h::DefaultWChar chooses the legacy code-page default.
+        let replacement = if encoding.0 == 932 { '\u{30fb}' } else { '?' };
+        let (converted, _) = convert_all(
+            bytes,
+            c"UTF-8",
+            charset(encoding, false)?,
+            None,
+            Some(replacement),
+        )?;
         String::from_utf8(converted).map_err(|error| {
             tracing::error!(%error, code_page = encoding.0, "iconv returned invalid UTF-8");
             ConvError::InvalidCharacterValue

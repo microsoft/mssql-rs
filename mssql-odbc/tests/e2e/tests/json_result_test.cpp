@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -31,6 +32,26 @@ protected:
         ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
         if (indicator == SQL_NULL_DATA) {
             GTEST_SKIP() << "Server has no native JSON type";
+        }
+        SQLCHAR version[256] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        const auto* driverVersion = reinterpret_cast<const char*>(version);
+        RecordProperty("SQL_DRIVER_VER", driverVersion);
+        Log("SQL_DRIVER_VER=" + std::string(driverVersion));
+
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (target && std::strcmp(target, "msodbcsql") == 0) {
+            ASSERT_SQL_OK(Exec("SELECT CAST(NULL AS json) AS j"), SQL_HANDLE_STMT, stmt_);
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type, nullptr,
+                                        nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+            if (type != SQL_SS_JSON) {
+                GTEST_SKIP() << "Reference SQL_DRIVER_VER=" << driverVersion
+                             << " exposes JSON as SQL type " << type
+                             << "; native parity needs a JSON-enabled reference build (ADO 50718/50719)";
+            }
         }
     }
 
@@ -132,18 +153,33 @@ ODBC_TEST_F(JsonResultTest, ColumnAndDescriptorMetadataAgree) {
     EXPECT_EQ(SQL_SS_JSON, Attribute(SQL_DESC_TYPE));
     EXPECT_EQ(SQL_SS_JSON, Attribute(SQL_DESC_CONCISE_TYPE));
     for (auto field : {SQL_DESC_LENGTH, SQL_DESC_OCTET_LENGTH, SQL_DESC_DISPLAY_SIZE,
-                       SQL_DESC_PRECISION, SQL_DESC_SCALE, SQL_DESC_SEARCHABLE}) {
+                       SQL_DESC_PRECISION, SQL_DESC_SCALE, SQL_DESC_SEARCHABLE,
+                       SQL_DESC_CASE_SENSITIVE}) {
         EXPECT_EQ(0, Attribute(static_cast<SQLUSMALLINT>(field)));
     }
     SQLHDESC ird = SQL_NULL_HDESC;
     ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_ROW_DESC, &ird, 0, nullptr),
                   SQL_HANDLE_STMT, stmt_);
-    for (auto field : {SQL_DESC_TYPE, SQL_DESC_CONCISE_TYPE}) {
-        type = 0;
-        ASSERT_SQL_OK(SQLGetDescField(ird, 1, static_cast<SQLSMALLINT>(field), &type, 0, nullptr),
+    for (auto field : {SQL_DESC_TYPE, SQL_DESC_CONCISE_TYPE, SQL_DESC_SEARCHABLE}) {
+        type = -99;
+        SQLINTEGER length = -99;
+        ASSERT_SQL_OK(SQLGetDescFieldW(ird, 1, static_cast<SQLSMALLINT>(field), &type, 0, &length),
                       SQL_HANDLE_DESC, ird);
-        EXPECT_EQ(SQL_SS_JSON, type);
+        EXPECT_EQ(field == SQL_DESC_SEARCHABLE ? 0 : SQL_SS_JSON, type);
+        EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(type)), length);
     }
+    SQLINTEGER caseSensitive = -99;
+    SQLINTEGER length = -99;
+    ASSERT_SQL_OK(SQLGetDescFieldW(ird, 1, SQL_DESC_CASE_SENSITIVE, &caseSensitive, 0, &length),
+                  SQL_HANDLE_DESC, ird);
+    EXPECT_EQ(0, caseSensitive);
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(caseSensitive)), length);
+    SQLLEN displaySize = -99;
+    length = -99;
+    ASSERT_SQL_OK(SQLGetDescFieldW(ird, 1, SQL_DESC_DISPLAY_SIZE, &displaySize, 0, &length),
+                  SQL_HANDLE_DESC, ird);
+    EXPECT_EQ(0, displaySize);
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(displaySize)), length);
     for (auto field : {SQL_DESC_TYPE_NAME, SQL_DESC_LOCAL_TYPE_NAME,
                        SQL_DESC_LITERAL_PREFIX, SQL_DESC_LITERAL_SUFFIX}) {
         SQLWCHAR text[32] = {};
@@ -164,7 +200,11 @@ ODBC_TEST_F(JsonResultTest, ChunkedReadsAndLengthProbesPreserveValues) {
         SCOPED_TRACE(target);
         Select("N'[\"" + token + "' + REPLICATE(CAST(N'x' AS nvarchar(max)),12000) + N'\"]'");
         SQLLEN length = -99;
-        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, 1, target, nullptr, 0, &length));
+        SQLWCHAR probe = 0xCDCD;
+        // Windows DM requires a non-null buffer; text probes hold only the terminator.
+        const SQLLEN probeSize = target == SQL_C_BINARY ? 0
+                                : target == SQL_C_CHAR ? 1 : sizeof(probe);
+        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, 1, target, &probe, probeSize, &length));
         EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
         EXPECT_TRUE(length >= 0 || length == SQL_NO_TOTAL);
         const auto actual = Drain(target, 24);
@@ -234,23 +274,44 @@ ODBC_TEST_F(JsonResultTest, BoundTruncationNullAndNextRowStaySynchronized) {
 }
 
 ODBC_TEST_F(JsonResultTest, RestrictedConversionsDoNotConsumeThePendingRow) {
-    ASSERT_SQL_OK(Exec("SELECT CAST(N'{\"a\":1}' AS json) AS j,42 AS following"),
-                  SQL_HANDLE_STMT, stmt_);
-    SQLINTEGER value = -123;
-    SQLLEN indicator = -99;
-    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), &indicator),
-                  SQL_HANDLE_STMT, stmt_);
-    EXPECT_SQL_ERROR(SQLFetch(stmt_));
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
-    EXPECT_EQ(-123, value);
-    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
-    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-    EXPECT_SQL_ERROR(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), &indicator));
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
-    EXPECT_EQ(-123, value);
-    const std::string expected = "{\"a\":1}";
-    EXPECT_EQ(std::vector<unsigned char>(expected.begin(), expected.end()), Drain(SQL_C_CHAR, 24));
-    Following();
+    const std::string expected = "[\"" + WorkerToken("json") + "\"]";
+    for (SQLSMALLINT target : std::array<SQLSMALLINT, 9>{
+             SQL_C_SLONG, SQL_C_DOUBLE, SQL_C_NUMERIC, SQL_C_GUID,
+             SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP,
+             SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET}) {
+        SCOPED_TRACE(target);
+        ASSERT_SQL_OK(Exec("SELECT CAST(N'" + expected + "' AS json) AS j,42 AS following"),
+                      SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, 32> output;
+        output.fill(0xCD);
+        SQLLEN indicator = -99;
+        // The reference may initialize numeric precision/scale even on rejection.
+        const auto payload = output.begin() + (target == SQL_C_NUMERIC ? 2 : 0);
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, target, output.data(), output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_ERROR(SQLFetch(stmt_));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        EXPECT_EQ(-99, indicator);
+        EXPECT_TRUE(std::all_of(payload, output.end(),
+                                [](unsigned char byte) { return byte == 0xCD; }));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        const auto expectRestricted = [&] {
+            output.fill(0xCD);
+            indicator = -99;
+            EXPECT_SQL_ERROR(SQLGetData(stmt_, 1, target, output.data(), output.size(), &indicator));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+            EXPECT_EQ(-99, indicator);
+            EXPECT_TRUE(std::all_of(payload, output.end(),
+                                    [](unsigned char byte) { return byte == 0xCD; }));
+        };
+        expectRestricted();
+        EXPECT_EQ(std::vector<unsigned char>(expected.begin(), expected.end()), Drain(SQL_C_CHAR, 24));
+        expectRestricted();
+        Following();
+        expectRestricted();
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
 }
 
 // Benefits-from-mock-tds: assert the unread PLP tail is abandoned with ATTENTION.

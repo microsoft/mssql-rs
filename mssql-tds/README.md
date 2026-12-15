@@ -66,6 +66,15 @@ results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 `has_open_batch()`. Draining results with `close_query()` does not complete such
 a write; finish its parameters or cancel it before issuing another command.
 
+Idle session recovery uses `connect_retry_count` as the total attempt limit
+(`0` disables it); interrupted commands are never replayed. See
+[recovery behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#idle-session-recovery)
+for eligibility, timeouts and pool maintenance.
+
+Low-level pool implementers use `TdsClient::initialize_session` for the fixed
+isolation SET and complete response drain without reconnecting. It does not
+expose a recovery switch or change recovery for later application commands.
+
 ## Feature flags
 
 | Feature | Default | Purpose |
@@ -73,11 +82,20 @@ a write; finish its parameters or cancel it before issuing another command.
 | `integrated-auth` | On | Enables `sspi` (Windows) and `gssapi` (Unix Kerberos). |
 | `tls-schannel-direct-on-windows` | On | Enables `tls-schannel-direct` for Windows Schannel TLS. |
 | `tls-network-framework-on-macos` | On | Enables `tls-network-framework` for macOS Strict TCP connections. |
+| `azure-authentication` | Off | Ready-made Azure authentication token factories (service principal, managed identity, integrated, and interactive on Windows) in `security::azure_authentication`. |
 
 Set `default-features = false` to omit integrated authentication and use
 `native-tls` on all platforms. Individual auth and TLS features can be enabled
 separately. Linux builds require OpenSSL development libraries; Unix integrated
 authentication loads GSSAPI at runtime.
+
+`azure-authentication` adds the Azure SDK and its dependencies, so it is opt-in.
+Enabling it registers nothing and starts no authentication: the application
+picks a factory for each connection and inserts it into
+`ClientContext::auth_method_map`. See the
+[`azure_authentication` module source and docs](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/src/security/azure_authentication/mod.rs)
+for an example. You can still
+supply your own `EntraIdTokenFactory` instead.
 
 The default Network.framework feature requires a macOS deployment target of
 10.15 or later. For x86_64 macOS builds, set `MACOSX_DEPLOYMENT_TARGET=10.15`

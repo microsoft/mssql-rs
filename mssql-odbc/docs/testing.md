@@ -24,7 +24,7 @@ cargo nextest run -p mssqlodbc --frozen --lib -E 'test(tvp) | test(json)'
 ```
 
 The production RPC serializer tests compare JSON TVP metadata, UTF-16LE
-values, NULLs, and buffered DAE against `nvarchar(max)` bytes. They include
+values, NULLs, and buffered DAE against our `nvarchar(max)` serialization. They include
 client-code-page input and multi-packet values.
 
 The C++ `json_tvp_test` target adapts JSON TVP cases from
@@ -39,15 +39,23 @@ through the test harness's platform codec before sending them one at a time as
 a TVP cell. Its Unicode-content oracle includes client-side substitution when
 the client and database code pages differ and does not share the driver's JSON
 decoder. A server-independent case pins known CP932 and CP1252 byte mappings.
+The fixture records `SQL_DRIVER_VER` and skips the msodbcsql comparison leg
+when `SQLDescribeCol` does not expose JSON as `SQL_SS_JSON`, matching the
+scalar JSON suites. A JSON-enabled reference build still runs the live cases.
 
 Reference source: `sqlccmd.cpp`, `PutParamData`, maps a JSON TVP column to
 `SQL_WVARCHAR` with unlimited precision and converts binary input as UTF-8;
-`sqlcfunc.cpp` rejects odd JSON WCHAR byte lengths. `ProcessDAEParam`
-(`sqlccmd.cpp:6070-6076`) rejects a terminal partial JSON input character:
-binary TVP input uses `IDS_22_005`, while character input uses `IDS_22_026`
-(`String data, length mismatch` in `dll/res/local.rc:92`).
-These are source-level
-contracts, not measured retail parity. Run both driver legs against a
+the bound path in `sqlcmisc.cpp` passes a rewritten `SQL_WVARCHAR` descriptor
+to `ParamToSQLType`. Consequently the scalar JSON odd-WCHAR check in
+`sqlcfunc.cpp` does not apply to TVP cells. Likewise WCHAR-to-WCHAR DAE uses
+`ConvertLongData`'s copy branch, not scalar JSON transcoding. The bound and
+exported deferred regressions pin whole-code-unit copying, per-contribution
+odd-byte flooring, and acceptance of unmatched WCHAR surrogates. CHAR uses
+non-strict `ToUtf16` decoding; Unix replacement and invalid-DBCS consumption
+follow `xplat/include/Globalization.h`'s `DefaultWChar` and `Convert`.
+The source reference is `feature/JsonFeature` revision
+`3f85a26073051fe14fb1c1da19d18211d1bdb95e`.
+These are source readings, not measured retail parity. Run both driver legs against a
 JSON-enabled server and a JSON-enabled native build, recording
 `SQL_DRIVER_VER`; compiled tests or capability skips do not establish parity.
 The native defaulted-column case requires the generic TVP

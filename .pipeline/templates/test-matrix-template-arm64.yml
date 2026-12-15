@@ -5,8 +5,8 @@
 #
 #   sqlInstanceMode = shared
 #     One SQL host, all matrix entries connect to it. Each entry publishes
-#     its own teardown sentinel; the SQL host releases once every expected
-#     sentinel exists.
+#     its own teardown sentinel; the SQL host releases after all active jobs
+#     finish and fails if any consumer fails.
 #
 #   sqlInstanceMode = per-job
 #     One SQL host per matrix entry. Each test job has its own SQL host and
@@ -25,6 +25,8 @@
 #                        success, failure, and cancellation.
 #   * Both jobs map only the nonsecret generation ID from InitializeValidation;
 #     the sa password arrives via the key exchange in poll-for-endpoint.sh.
+#   * The SQL host checks job attempts in the build timeline. On a retry it
+#     skips prior successes and waits only for consumers being rerun.
 
 parameters:
   - name: targets
@@ -76,7 +78,10 @@ jobs:
           instanceId: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
-          expectedSentinels: ${{ join(',', parameters.targets.*.name) }}
+          expectedConsumers:
+            - ${{ each target in parameters.targets }}:
+              - job: Test_Matrix_arm64.${{ target.name }}
+                sentinel: ${{ target.name }}
 
     - job: Test_Matrix_arm64
       displayName: Linux arm64
@@ -197,7 +202,9 @@ jobs:
           instanceId: ${{ target.name }}
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
-          expectedSentinels: ${{ target.name }}
+          expectedConsumers:
+            - job: Test_${{ target.name }}_arm64.__default
+              sentinel: ${{ target.name }}
 
       - job: Test_${{ target.name }}_arm64
         displayName: 'Linux arm64 ${{ target.name }}'

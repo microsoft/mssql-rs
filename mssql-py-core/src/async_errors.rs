@@ -9,7 +9,9 @@ use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::async_entra_token_factory::is_token_cancellation;
 use crate::async_session::ClaimError;
+use crate::pool::error::{OpenError, PoolError};
 
 create_exception!(mssql_py_core, Error, PyException);
 create_exception!(mssql_py_core, Warning, PyException);
@@ -30,6 +32,74 @@ pub(crate) fn map_connection_claim(error: ClaimError, busy_message: &str) -> PyE
         ClaimError::Busy => InterfaceError::new_err(busy_message.to_owned()),
         ClaimError::NoResultSet => ProgrammingError::new_err("No active result set"),
     }
+}
+
+pub(crate) fn map_pool_error(error: PoolError) -> PyErr {
+    let message = error.to_string();
+    let reason = match &error {
+        PoolError::WaitQueueFull => "WaitQueueFull",
+        PoolError::Closed => "Closed",
+        PoolError::AcquireTimeout { .. } => "AcquireTimeout",
+        PoolError::CleanupTimeout => "CleanupTimeout",
+        PoolError::ShutdownTimeout => "ShutdownTimeout",
+        _ => "PoolError",
+    };
+    let mapped = match error {
+        PoolError::InvalidConfig { .. } | PoolError::InvalidRequest { .. } | PoolError::Closed => {
+            InterfaceError::new_err(message)
+        }
+        PoolError::Cancelled => Python::attach(|py| {
+            py.import("asyncio")?
+                .getattr("CancelledError")?
+                .call0()
+                .map(PyErr::from_value)
+        })
+        .unwrap_or_else(|error| error),
+        PoolError::Open(OpenError::Tds(error))
+        | PoolError::Initialize(error)
+        | PoolError::Cleanup(error) => {
+            map_tds_error("Async pool operation failed", *error, Vec::new())
+        }
+        PoolError::Internal { .. } | PoolError::InvalidSession => InternalError::new_err(message),
+        PoolError::Open(OpenError::Provider(source)) => match source.downcast::<PyErr>() {
+            Ok(cause) => Python::attach(|py| {
+                if is_token_cancellation(&cause) {
+                    return *cause;
+                }
+                // Login adapters replace provider exceptions with controlled causes.
+                let mapped = OperationalError::new_err(message);
+                mapped.set_cause(py, Some(*cause));
+                mapped
+            }),
+            Err(_) => OperationalError::new_err(message),
+        },
+        _ => OperationalError::new_err(message),
+    };
+    Python::attach(|py| mapped.value(py).setattr("pool_reason", reason))
+        .unwrap_or_else(|error| tracing::warn!(%error, "Could not attach pool error reason"));
+    mapped
+}
+
+pub(crate) fn finish_cleanup(
+    result: PyResult<()>,
+    block_error: Option<Py<PyAny>>,
+    diagnostic: &'static str,
+) -> PyResult<()> {
+    let Some(block_error) = block_error else {
+        return result;
+    };
+    if result.is_err() {
+        tracing::warn!("{diagnostic}");
+        Python::attach(|py| {
+            let error = block_error.bind(py);
+            if error.hasattr("add_note")? {
+                error.call_method1("add_note", (diagnostic,))?;
+            }
+            Ok::<(), PyErr>(())
+        })
+        .unwrap_or_else(|_| tracing::warn!("Could not annotate block exception"));
+    }
+    Ok(())
 }
 
 pub(crate) fn add_exceptions(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -65,13 +135,17 @@ pub(crate) fn map_tds_error(
             diagnostics.info_messages.extend(statement_info_messages);
             database_error_with_diagnostics(message, diagnostics)
         }
-        TdsError::UsageError(_) => ProgrammingError::new_err(message),
+        TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+            ProgrammingError::new_err(message)
+        }
         TdsError::TypeConversionError(_)
         | TdsError::EncodedValueTooLong { .. }
         | TdsError::UnsupportedEncoding { .. }
         | TdsError::ColumnEncryptionError(_) => DataError::new_err(message),
         TdsError::TvpCellSerialization { source, .. } => match *source {
-            TdsError::UsageError(_) => ProgrammingError::new_err(message),
+            TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+                ProgrammingError::new_err(message)
+            }
             TdsError::TypeConversionError(_)
             | TdsError::EncodedValueTooLong { .. }
             | TdsError::UnsupportedEncoding { .. }
@@ -185,9 +259,11 @@ mod tests {
     use pyo3::types::PyAnyMethods;
     use pyo3::{Py, PyAny, Python};
 
+    use crate::pool::error::{OpenError, PoolError};
+
     use super::{
         DataError, DatabaseError, InternalError, NotSupportedError, OperationalError,
-        ProgrammingError, map_tds_error,
+        ProgrammingError, map_pool_error, map_tds_error,
     };
 
     #[test]
@@ -229,6 +305,35 @@ mod tests {
     }
 
     #[test]
+    fn native_provider_failure_maps_to_redacted_operational_error() {
+        let error = map_pool_error(PoolError::Open(OpenError::Provider(Box::new(
+            std::io::Error::other("private-native-provider-diagnostic"),
+        ))));
+        Python::attach(|py| {
+            assert!(error.is_instance_of::<OperationalError>(py));
+            assert_eq!(
+                error
+                    .value(py)
+                    .getattr("pool_reason")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PoolError"
+            );
+            assert!(error.cause(py).is_none());
+            let rendered = py
+                .import("traceback")
+                .unwrap()
+                .call_method1("format_exception", (error.value(py),))
+                .unwrap()
+                .extract::<Vec<String>>()
+                .unwrap()
+                .concat();
+            assert!(!rendered.contains("private-native-provider-diagnostic"));
+        });
+    }
+
+    #[test]
     fn maps_client_error_categories() {
         Python::attach(|py| {
             let usage = map_tds_error(
@@ -237,6 +342,16 @@ mod tests {
                 Vec::new(),
             );
             assert!(usage.is_instance_of::<ProgrammingError>(py));
+
+            let vector = map_tds_error(
+                "operation failed",
+                TdsError::VectorVersionUnsupported {
+                    version: 1,
+                    operation: mssql_tds::error::VectorOperation::Parameters,
+                },
+                Vec::new(),
+            );
+            assert!(vector.is_instance_of::<ProgrammingError>(py));
 
             let conversion = map_tds_error(
                 "operation failed",

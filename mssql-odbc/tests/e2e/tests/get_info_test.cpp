@@ -335,6 +335,53 @@ ODBC_TEST_F(GetInfoLiveTest, UnknownLengthLongDataStreamsInChunks) {
     }
 }
 
+// AB#49809: SQL_DBMS_VER is a property of the session, not of whichever handle
+// currently owns the connection. msodbcsql formats it from DBC fields set at
+// login (sqlcinfo.cpp:985-1002), so it is unchanged while a statement is parked
+// in SQL_NEED_DATA. Completing the sequence afterwards proves the metadata call
+// did not disturb the parked execution.
+ODBC_TEST_F(GetInfoLiveTest, DbmsVersionIsAnsweredDuringDataAtExecution) {
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    const std::string before = GetInfoString(dbc_, SQL_DBMS_VER, &rc, &len);
+    ASSERT_EQ(SQL_SUCCESS, rc);
+    ASSERT_NE("00.00.0000", before);
+
+    SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT CAST(? AS varchar(max))");
+    ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLLEN indicator = SQL_DATA_AT_EXEC;
+    SQLCHAR token = 0;
+    // SQL_VARCHAR with ColumnSize 0 declares varchar(max), so the value streams
+    // with no known total, as in execute_test.cpp.
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
+                                   0, 0, &token, 0, &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER requested = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &requested));
+    char first[] = "dbms-";
+    ASSERT_SQL_OK(SQLPutData(stmt_, first, 5), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT during_len = -1;
+    EXPECT_EQ(before, GetInfoString(dbc_, SQL_DBMS_VER, &rc, &during_len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(len, during_len);
+
+    char second[] = "ver";
+    ASSERT_SQL_OK(SQLPutData(stmt_, second, 3), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &requested), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+    SQLCHAR value[16] = {0};
+    SQLLEN length = -1;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, value, sizeof(value), &length),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(8, length);
+    EXPECT_STREQ("dbms-ver", reinterpret_cast<const char*>(value));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+}
+
 // ===================================================================
 // Identity strings
 // ===================================================================
@@ -1040,6 +1087,53 @@ TEST_F(GetInfoLiveTest, WorkItem47996CapabilitiesDescribeThisDriver) {
     }
 }
 
+// AB#49810: SQL_GETDATA_EXTENSIONS. msodbcsql adds SQL_GD_ANY_COLUMN,
+// SQL_GD_ANY_ORDER and SQL_GD_BOUND only when SQL_COPT_SS_GETDATA_EXTENSIONS is
+// set (sqlcinfo.cpp:784-800), which defaults off, so by default neither driver
+// claims them, under ODBC 3.8 or 3.0.
+TEST_F(GetInfoLiveTest, GetDataExtensionsLeaveTheOptInBitsClear) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    const SQLUINTEGER optIn = SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND;
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len) & optIn);
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
+// This driver implements no SQL_GD_* extension, so it reports 0 under both ODBC
+// versions; the GetDataExtensions* tests in get_data_test.cpp show each
+// refusal. msodbcsql reports SQL_GD_BLOCK, plus SQL_GD_OUTPUT_PARAMS for an
+// ODBC 3.8 application, which this driver lacks (capability ledger in
+// docs/sql-get-info-plan.md), so the msodbcsql run is skipped.
+TEST_F(GetInfoLiveTest, GetDataExtensionsDescribeThisDriver) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len));
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
 // AB#47996: information types that carry a `SQLUSMALLINT`.
 TEST_F(GetInfoLiveTest, WorkItem47996U16ValuesMatchMsodbcsql) {
     struct Case { SQLUSMALLINT infoType; SQLUSMALLINT expected; const char* name; };
@@ -1050,6 +1144,8 @@ TEST_F(GetInfoLiveTest, WorkItem47996U16ValuesMatchMsodbcsql) {
         {SQL_NON_NULLABLE_COLUMNS, SQL_NNC_NON_NULL, "SQL_NON_NULLABLE_COLUMNS"},
         {SQL_MAX_CURSOR_NAME_LEN, 128, "SQL_MAX_CURSOR_NAME_LEN"},
         {SQL_MAX_PROCEDURE_NAME_LEN, 134, "SQL_MAX_PROCEDURE_NAME_LEN"},
+        // AB#49811: deprecated ODBC 2.x identifier, a static entry in msodbcsql.
+        {SQL_ODBC_SAG_CLI_CONFORMANCE, SQL_OSCC_NOT_COMPLIANT, "SQL_ODBC_SAG_CLI_CONFORMANCE"},
     };
 
     for (const Case& c : cases) {

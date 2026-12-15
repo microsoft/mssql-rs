@@ -59,7 +59,6 @@ import { moneyTransformer, smallMoneyTransformer } from '../transformers/money';
 import { fromNapiToJsGuidTransformer } from '../transformers/guid';
 import { floatTransformer } from '../transformers/float';
 import { Encoding } from '../codepages.js';
-import { Metadata } from '../generated';
 import { JsSqlDataTypes } from './enums';
 
 export const TYPES = {
@@ -124,12 +123,27 @@ export const TYPES = {
   },
 };
 
-export interface TdsToJsTransformer {
-  (metadata: Metadata, row: any): any;
-}
+export type TdsToJsTransformer =
+  | typeof fromNapiToJsDecimalTransformer
+  | typeof fromNapiToJsSmallDateTimeTransformer
+  | typeof fromNapiToJsDateTimeTransformer
+  | typeof fromNapiToJsDateTransformer
+  | typeof fromNapiToJsDatetime2Transformer
+  | typeof fromNapiToJsDateTimeOffsetTransformer
+  | typeof fromNapiToJsTimeTransformer
+  | typeof nCharNVarCharTransformer
+  | typeof varCharTransformer
+  | typeof fromNapiToJsBinaryTransformer
+  | typeof fromNapiToJsBitTransformer
+  | typeof fromNapiToJsIntTransformer
+  | typeof fromNapiToJsBigintTransformer
+  | typeof moneyTransformer
+  | typeof smallMoneyTransformer
+  | typeof fromNapiToJsGuidTransformer
+  | typeof floatTransformer;
 
 export interface JsToTdsTransformer {
-  (row: any, encoding?: Encoding): any;
+  (row: string | null, encoding?: Encoding): Buffer | null;
 }
 
 export const tdsToJsTransformers: Partial<

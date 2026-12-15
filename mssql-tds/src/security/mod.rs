@@ -23,6 +23,8 @@
 //!
 //! - `sspi`: Enables Windows SSPI support
 //! - `gssapi`: Enables Unix GSSAPI/Kerberos support
+//! - `azure-authentication`: Compiles `azure_authentication`, ready-made Azure
+//!   authentication token factories. Off by default.
 
 pub(crate) mod cell_decryptor;
 pub(crate) mod crypto;
@@ -42,7 +44,8 @@ mod spn;
 // Re-export public types
 pub use error::SecurityError;
 pub use security_context::{
-    IntegratedAuthConfig, SecurityContext, SecurityContextProvider, SecurityPackage, SspiAuthToken,
+    IntegratedAuthConfig, Negotiation, SecurityContext, SecurityContextProvider, SecurityPackage,
+    SspiAuthToken,
 };
 pub use spn::{canonicalize_hostname, is_loopback_address, make_spn, make_spn_canonicalized};
 
@@ -55,6 +58,9 @@ pub mod windows;
 
 #[cfg(unix)]
 pub mod unix;
+
+#[cfg(feature = "azure-authentication")]
+pub mod azure_authentication;
 
 // Re-export platform implementations
 #[cfg(windows)]

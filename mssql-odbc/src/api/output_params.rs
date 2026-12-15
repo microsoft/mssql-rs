@@ -729,4 +729,33 @@ mod tests {
         assert_eq!(&buffer[..6], &[b'[', 0, b'"', 0, 0, 0]);
         assert_eq!(indicator, 12);
     }
+
+    #[test]
+    fn json_utf8_output_truncation_preserves_native_byte_prefixes() {
+        use crate::api::odbc_types::SQL_SS_JSON;
+        use mssql_tds::datatypes::sql_json::SqlJson;
+
+        let text = "[\"\u{e9}\u{20ac}\u{1f600}\"]";
+        let value = ColumnValues::Json(SqlJson::new(text.as_bytes().to_vec()));
+        // msodbcsql's matching-code-page SQL_C_CHAR path copies bytes, not characters.
+        for capacity in [4, 6, 9] {
+            let mut buffer = [0xcc; 16];
+            let mut indicator = -99;
+            let binding = output_param(
+                SQL_C_CHAR,
+                SQL_SS_JSON,
+                buffer.as_mut_ptr().cast(),
+                capacity as crate::api::odbc_types::SqlLen,
+                &mut indicator,
+            );
+            assert_eq!(
+                unsafe { write_value(&binding, &value, TextOutput::UTF8) },
+                RowOutcome::Info(crate::api::fetch_scroll::RowIssue::StringTruncated)
+            );
+            assert_eq!(&buffer[..capacity - 1], &text.as_bytes()[..capacity - 1]);
+            assert_eq!(buffer[capacity - 1], 0);
+            assert_eq!(buffer[capacity], 0xcc);
+            assert_eq!(indicator, text.len() as crate::api::odbc_types::SqlLen);
+        }
+    }
 }

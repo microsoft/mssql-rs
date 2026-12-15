@@ -214,8 +214,8 @@ Check these in addition to the general areas above.
   tests under `tests/`. Reuse existing fixtures and env helpers (`conftest.py` for
   Python) rather than inventing new patterns. Prefer `mssql-mock-tds` over requiring
   a live server.
-- **Excluded crate**: `mssql-py-core` is outside the workspace — if it changed,
-  confirm fmt/clippy were run against it separately.
+- **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
+  If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
   `cargo btest` pass. Flag a checked box that the CI run contradicts.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
@@ -324,6 +324,43 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Token insertion changes framing limits; canonicalization changes test expectations.**
+  Check the actual buffer's header-inclusive length against the advertised packet limit after
+  every token insertion, including a wrapped length field in below/at/above boundary tests.
+  When tests observe normalized configuration,
+  check equivalent accepted spellings against canonical expectations, not raw environment text.
+- **A host-dependent smoke result may not distinguish mutually exclusive configurations.**
+  Ask whether a wrong selector can still produce an accepted output from another installed
+  artifact, registry view, transport or provider. Require a separate platform-independent
+  selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
+  alternative to verify the test fails.
+- **A refactor can remove an invariant comment while leaving the invariant in force.** When a
+  diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
+  the invariant still needs explanation at its new location; retain or move non-obvious rationale,
+  but omit comments that only restate a clear function or variable name.
+- **A fail-closed guard misses every exit taken before its trigger is set.** When a guard step
+  or check fires on a flag or output that an earlier step sets, list every way that earlier
+  step can end successfully before setting it, such as a no-input early exit. Require a test
+  that executes the step for each such exit, including a no-input case, rather than asserting
+  source order.
+- **A protection added in a wrapper covers only callers that use it.** When a fix moves a
+  safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
+  resource without it. Require a repository-wide sweep test that fails on any unprotected call
+  site, and falsify it by removing the protection from one caller.
+- **A test helper can capture the diagnostic it then hides.** A subprocess helper using
+  `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
+  failing assertion inside the child process reports only an exit code. Ask whether a failure
+  shows the child's own message; assert on the return code with stderr as the failure message,
+  and make the child fail once to confirm the message appears.
+- **Scratch Git repositories still inherit user configuration.** Can signing or a configured
+  hook stop setup before the test runs? Pin the relevant settings on fixture commands without
+  changing the user's configuration. If the test runs its hook explicitly, use an empty scratch
+  hooks directory for setup and verify that setup still works with a failing hook configured.
+- **Scope changes can leave stale descriptions.** Which messages still describe the previous
+  target set? Search by command name, old scope phrases and member names, and each added or
+  removed target. Check installer output, READMEs, instructions, skills and prompts against
+  the actual scope. When installer output lists targets, derive the expected list from the
+  target set the behavior tests exercise rather than a literal.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
@@ -336,12 +373,216 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `cancel_current_message` plus consuming the server's DONE token, as that method's
   own doc comment states. A test written with a short value pins only the benign
   regime and leaves the risky one uncovered.
-- **Worked examples in `docs/*.md` are checkable claims, not commentary.** Byte
-  counts, code points and expansion arithmetic in a design doc are load-bearing for
+- **Worked examples, commands, targets and anchors in docs and scripts are checkable
+  claims, not commentary.** Execute or resolve, at that commit, every command, flag,
+  test target and link anchor a changed doc, README or script names: a command labeled
+  as one tool that runs another, a test target that a later change adds, and a link to
+  an entry that lands later have all passed review. When prose claims an alias or wrapper
+  script runs a sub-check, verify its definition (such as `.cargo/config.toml` or
+  `scripts/*`) actually executes it. When prose cites a ledger or
+  reference doc for a concrete rule or example, check that the cited entry exists in
+  that document at this commit, not only that the file path resolves. Feature-specific
+  crate instructions, known gaps, and review rules belong in the PR that introduces the
+  feature, not ahead of it on `main`. Prefer pointing at the manifest source of truth
+  (`rust-toolchain.toml`, `package.json`, `Cargo.toml`, pipeline variables) over copying
+  version literals into docs or instructions; if a literal copy is kept, pin it against
+  its manifest in a test. When a skill invokes a sub-agent or host-specific tool not
+  defined in `.github/agents/`, check that it names a fallback for hosts that lack it.
+  When a doc embeds a script or command targeting a broad runtime (such as Python 3),
+  check that it avoids newer-minor-only syntax (for example PEP 701 backslashes in
+  f-string expressions before Python 3.12) and that a test compiles or runs it on the
+  minimum supported version.
+  Run each command,
+  or its `list` or `--help` form when it needs a server; a check that only resolves
+  names passes one missing its subcommand. A count or measurement names the revision it
+  was measured at.
+  Byte counts, code points and expansion arithmetic in a design doc are load-bearing for
   whoever picks up the deferred work, and cost seconds to verify. One revision called
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **Scaffolding meant for this PR only must not merge.** Read every changed file
+  under `.pipeline/` and other CI config, not only the code. Flag as blocking any
+  addition that names this PR or its branch — "temporary", "for #N", "remove before
+  merge", or conditions on `System.PullRequest.PullRequestNumber` or a source
+  branch. Such a stage is dead config on `main`. One merged a
+  `Json_Catalog_PR_Validation` stage gated on its own PR number after five reviews
+  passed over it.
+- **State an operation acquires must be restored on every exit, not only on success.**
+  For each session, token, lock, admission, spawned task or server-side transaction the
+  change acquires, list every exit of the enclosing operation — each `?`, early `return`,
+  `break`, drop or cancellation at an `.await`, and timeout — and find the one RAII guard
+  or release path that covers each. A server-side state change (BEGIN, SET, INSERT BULK)
+  needs a guard armed before the send and disarmed only when the server confirms;
+  per-request state is reset on entry, tested by crossing each way the previous request
+  ended with the next request's entry. Ask for an exit-kind matrix: success, a server
+  error after the final DONE, an early server error, a client failure after admission but
+  before the send, drop at each await, and timeout, each row showing the state free for
+  a sibling. A release guard that infers completion from held state reads a call dropped
+  while it legitimately holds the resource, such as an open result set or a parked write,
+  as a normal return. Ask whether each guard knows its call completed, or infers that
+  from state a normal return can also leave. Ask for a test that drops each call
+  continuing a held resource at an `.await` reached while the resource is held, and
+  asserts the resource is settled and the next call reports the interruption.
+- **A request timeout must charge every wait to one deadline.** A budget applied per
+  phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
+  allowance each time lets the total exceed what the caller asked for. Flag any
+  `timeout(budget, …)` whose budget is not derived from one absolute deadline taken at
+  entry. When an operation carries an absolute deadline, from the caller or an
+  operation-level timeout, every helper that waits on its behalf takes that deadline as a
+  parameter: a waiting helper whose signature accepts only a relative timeout cannot honor
+  it, so treat that signature as a red flag. Work budgets follow the same rule: poll,
+  frame and byte caps are one per operation, charged by every consumer, never reset per
+  call. Charge each wait once: a relative budget derived from a deadline already counts
+  every wait since the clock started, so charging it such a wait counts the wait twice.
+  For each per-command charge (admission, recovery, a lock wait), ask whether a request
+  that receives it can also take its budget from a deadline that started before the
+  charged wait. Ask for a delay injected at each wait before the response, waits inside
+  helpers included, asserting the total stays within the budget and the error is the
+  timeout, with rows inside the budget still succeeding. For each charge, ask for its
+  source crossed with each path that carries it, such as each kind of session a request
+  runs on, and with each clock start (before the wait, after it, none), asserting the
+  request ends at the one deadline; a double-charge mutant must fail.
+- **A test server must be a strict oracle by default in both directions.** A mock that
+  silently accepts a peer's protocol violation without recording it, or accidentally sends
+  what a real server never would — such as a packet longer than the negotiated size or an
+  out-of-order response — lets every client test above it pass against forbidden behavior.
+  Deliberately non-conformant or adversarial server responses are valid when testing that a
+  client rejects broken or malicious servers, provided they are explicitly opted into per
+  test or fault-injection knob rather than emitted by default. For each rule the spec puts
+  on the peer, check the mock checks it, records it in one place and, where the spec names
+  the server's reaction, follows it: it closes the connection or rejects the request as
+  required, and only a rule whose reaction is unverified is recorded and answered as
+  before. For each normal emitting site — timers and background tasks included — check it
+  stays conformant in every state and under every hold, stall and delay option unless an
+  explicit server-fault knob overrides it. Every check that expects a conformant client to
+  succeed asserts that no violation was recorded: tests, and also fuzz fixtures, smoke runs
+  and benchmark harnesses that read the mock's telemetry as evidence. A binding that
+  exposes that telemetry exposes the violation list with it. Read every parser the mock
+  applies to peer input: an error arm that only answers, or a fallback such as
+  `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
+  message unless it records it. The message grammar is part of the rules.
+- **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
+  split passes `=` in place of `+=`, and closing only after complete frames hides
+  clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
+  one-byte-per-read tests span consecutive frames.
+- **A configuration knob tested alone hides its interactions.** For each new or changed
+  knob, list the other knobs acting on the same response or frame path and look for a
+  cross-product test asserting both effects, or a documented exclusion that fails
+  loudly. A setter that silently resets other settings is the same defect. Transport kind
+  is such a knob for any rule on what one write or read may hold, such as coalescing or
+  frame and record boundaries: TCP is a byte stream, but SQL Server reads each TLS record,
+  and each message on its message-type named pipes, as one unit. Shared memory and LocalDB
+  connect over named pipes too, so a rule keyed on TLS versus plaintext misses them.
+- **A delegating impl forwards every capability.** A capability query on a trait — what an
+  implementor is or can do — has no default body unless that default is right for every impl.
+  Then every impl decides, and the compiler flags a new impl that hasn't. An impl holding another
+  implementor (`Box<dyn _>`, a shared or extractable handle, a framing or TLS decorator) forwards
+  each capability and delegation method to it, unless it changes the answer itself, as a TLS
+  engine does. When a change adds such a method, list every impl of the trait as leaf or wrapper,
+  and ask for a table test asserting each wrapper reports its inner stream's value, for every value
+  it can take. Known gap: `Stream::abort` and `Stream::channel_binding_token` keep default bodies
+  that several wrappers do not override (#998).
+- **Callers must adopt the generation they were admitted under.** An operation that can
+  trigger connection recovery, or race with a sibling's recovery between its validity
+  check and its admission, must not keep using a handle or session from the old
+  generation. A hook or callback must be installed before the work that can fire it
+  starts. Ask for rows where the call itself triggers recovery, where a sibling recovers
+  between check and admit, and where the operation fails before the hook would exist.
+- **Host-mutating setup scripts must snapshot cleanly, bound verification, and fail closed
+  on failed rollback.** Before a setup script mutates runner or OS configuration, ask
+  whether its rollback snapshot checks command exit status without `|| true` and validates
+  parsed values (rejecting diagnostic text), preserves validated authoritative static
+  settings in the fallback list independently of secondary discovery, bounds blocking
+  post-mutation verification probes with a process-level deadline, validates all
+  overrides before mutation (using symlink-following existence checks like `exists`, not
+  `lexists`, when an optional OS config path such as `/etc/resolv.conf` may be a
+  dangling symlink), arms cleanup before entering the mutation-to-verification
+  window (including unexpected exits and handled signals), and fails closed
+  (`exit 1`) if rollback itself fails after failed verification rather than swallowing
+  rollback errors with `|| true`. When a timeout or helper wrapper isolates a child in its
+  own process group, ask whether it cleans up that process group on every cancellation
+  signal the caller handles (`TERM`, `INT`, `HUP`) — preserving exit status and restoring
+  prior traps on return — rather than only `TERM`. Require unit tests for a failing or
+  malformed snapshot, failed secondary discovery with static config, a stalled
+  verification probe, each rollback branch returning non-zero, and signal interruption
+  during a bounded child asserting both rollback and child-group termination (plus pipe
+  EOF). Inject invalid configuration and an unexpected post-mutation abort: does the
+  former avoid mutation and the latter restore the exact snapshot, preserve failure
+  status, and fail closed if restoration fails?
+- **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
+  must stay evergreen.** When a setup step covers every job on a pool or image family, a
+  hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`
+  (resolving delegated step templates) by the actual pool or image selector, keep any
+  intentional exclusions in a stale-checked allowlist, and falsify the scanner on unwired
+  fixtures. Also ask whether any network-reachability probe copies a pinned toolchain or
+  dependency version instead of hitting an evergreen endpoint on the same host.
+- **A check that never runs protects nothing.** For each new test target, script test
+  or customization file, name the CI step that runs or validates it: a crate missing
+  from every CI test list, or a skill whose frontmatter does not parse, is invisible. A
+  "passes" claim needs the exit code from a full log on the final head; a filtered or
+  remembered run is not evidence. A green CI run is evidence only for the steps it ran:
+  check its `Build.Reason` and skipped steps, because manual runs of the PR-validation
+  pipeline (definition 2267) skip every step that
+  `.pipeline/templates/build-template.yml` conditions on
+  `eq(variables['Build.Reason'], 'PullRequest')` — format, clippy, the workspace Rust
+  tests and their coverage — and the ODBC Miri steps. Also ask which caller selects a
+  template branch a step was added to (an `${{ if eq(parameters.osType, …) }}` arm no
+  pipeline passes is dead), whether the pipeline's PR path exclusions skip PRs touching
+  only the files the gate guards (such as `.github/**` or `**/*.md`), whether a CI
+  filter such as `-E 'test(…)'` covers every test
+  the target declares,   whether a test drives each gate to its failure, whether any custom heuristic gate is
+  paired with valid edge-case controls so it cannot false-positive on inputs the real
+  runtime accepts, and whether a recorded provenance field (toolchain, version, commit)
+  is compared to its pin. A shell
+  gate needs `set -e` and a subshell per `cd`: a failure inside `cd dir && cmd && cd ..`
+  escapes `set -e` and runs the later checks in the wrong directory. Ask whether each
+  verification reads what its consumer reads, or only reads back its own step's write
+  through the channel that made it, which cannot fail.
+- **A partial assertion on emitted text is not an identity check.** For generated shell,
+  CLI or YAML output, compare the complete independently expected value in every
+  emitter branch, including retry, architecture, revision and quoting discriminators.
+  A prefix or command-marker assertion survives removal of the consumer-significant
+  suffix. Ask for the surgical mutation that must fail, and execute a validator with
+  accepted and rejected values rather than checking only that its source text exists.
+- **A configurable selector needs a guard that follows it.** When a template or function
+  makes an input selectable, such as a producer, output step or artifact family, while a
+  validator, pattern or path downstream still hard-codes the default, every override fails.
+  Tests that assert only parameter defaults stay green. Ask what happens when each selector
+  changes. Require either an inlined value or a test that derives the guard from the wired
+  selector and fails when either side changes.
+- **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
+  cost through counters of different scope, and defaults to one of them, cannot see a cost
+  outside that counter: a worker-scoped counter misses I/O work outside that worker pool,
+  which only a process-wide counter sees. For each workload class the gate covers, ask
+  which counter's scope holds its cost. Ask for a lab-anchored record in which the
+  counters disagree, and a validator that rejects an entry that does not name its counter.
+  It also reads that counter over the intervals its denominator times. Ask where each
+  counter is read relative to the clock, and for a server-side trace, such as an Extended
+  Events session, that shows no untimed statement inside a window.
+- **Repository state read from a copied checkout carries the copy's config.** A check that
+  reads repository state, such as whether the sources are dirty, from a checkout copied
+  from another OS reads it through that OS's git config: on a Windows lab, such a copy
+  read a clean head as dirty because its `core.filemode` was true. Ask whether the check
+  depends on config the copy carries, such as `core.filemode`, `core.autocrlf` or
+  symlinks. Ask for a scratch repository with the foreign config, in which plain
+  `git status` reports changes the check must not.
+- **A recycled buffer is cleared before it is sized.** `Vec::reserve(n)` counts from
+  `len()`, so reserving on a recycled buffer that still holds its last contents
+  reallocates, copies those bytes and grows the buffer past any bound its pool
+  documents. On each reuse path, ask whether the buffer is cleared before it is sized
+  (`clear()`, then `reserve_exact(n)`) or sized from its capacity. A pool's own hit and
+  miss counters cannot see the reallocation, so ask for a test that asserts the buffer
+  itself ([`audit-test-honesty`](../audit-test-honesty/SKILL.md) smell #13).
+- **A package README's inventories follow the public surface.** No test reads a README's
+  module table or its future-work list, so both drift silently. Compare the table with the
+  crate's public modules, and the future work with what the change delivers.
+- **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
+  change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
+  mode branches it applies to and check every sibling branch and `Validate` bullet for
+  contradictions. Also verify conditional requirements state their trigger rather than calling
+  the field `optional`, which reads as discretionary.
 
 ## Reviewing Alongside Other Reviewers
 

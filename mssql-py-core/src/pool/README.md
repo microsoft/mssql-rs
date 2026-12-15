@@ -1,8 +1,11 @@
 # Async pool foundation: contributor context
 
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
-implementation. They are compiled in normal builds, but are not connected to AQE
-or exposed to Python. Explicit awaited release implements return-to-pool cleanup. The A1
+implementation. The internal Python adapter in
+[async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password
+and explicit user-assigned managed identity pooling. It exposes no Deadpool
+objects or caller-supplied keys.
+Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
 
@@ -16,6 +19,20 @@ For the compiled manager and slot lifecycle, see the
 For native SQL initialization and reuse, see
 [private SQL checkout](../../../docs/async-connection-pooling-mssql-rs.md#104-a3-private-sql-checkout).
 
+## Module boundaries
+
+[async_pool.rs](../async_pool.rs) adapts asyncio/PyO3 futures, loop ownership and
+Python result delivery to the private Rust/Tokio pool in this directory.
+[async_session.rs](../async_session.rs) coordinates one logical AQE connection:
+cursor claims, tracked operations, cancellation and close. In contrast,
+[session.rs](session.rs) initializes/resets physical TDS sessions and owns their
+pool leases and return/discard cleanup. Logical state is new for each checkout;
+physical sessions may be reused. This pool is async-only; synchronous connection
+management is separate.
+
+[async_pool/tests.rs](../async_pool/tests.rs) is compiled only through
+`#[cfg(test)] mod tests` and contains regression tests, not production behavior.
+
 ## Type map
 
 | Contract | Responsibility and boundary |
@@ -24,18 +41,21 @@ For native SQL initialization and reuse, see
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
 | `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. The Rust preparation adapter must supply a fingerprint, never a raw connection string or token; this type only rejects empty input, not noncanonical keys. |
-| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust SQL-auth key authority above the scheduler. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Not exported to Python or called by direct/pooled connect. |
+| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password and explicit user-assigned managed identity. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
-| `TokenExpiry` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known UTC expiry and unknown raw-token expiry. Metadata carries the binding to compare with the expected one; it does not implement credential refresh or reuse policy. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation to validate the context and reject nonzero recovery counts, unsupported authentication and Always Encrypted. |
+| `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
+| `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or user-assigned managed identity only when preparation recorded a trusted tenant. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
 | `Isolation` in [session.rs](session.rs) | Selects one concrete transaction isolation SET; rejects `NoChange` before checkout. |
 | `AsyncPoolManager::acquire` in [session.rs](session.rs) | Validates pooled options, reserves a Deadpool slot, initializes a fresh connection or resets a cached candidate, and publishes only after authentication checks and fully drained, quiescent initialization. |
 | `PoolLease` in [session.rs](session.rs) | Uniquely owns the client and capacity guard. Client access is borrowed from the lease; Drop discards rather than returning a reusable session. |
-| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. Cancellation or failure discards before slot return. |
-| `PoolResult`, `PoolError` and `OpenError` in [error.rs](error.rs) | Typed outcomes, including preserved TDS/provider causes. Routine `Display`/`Debug` excludes source messages; Python error mapping is later integration work. |
+| `PoolLease::run` in [session.rs](session.rs) | Supplies TDS execution options carrying cancellation and the remaining command budget, rounded up to whole seconds under the original absolute timer. Retains the same slot through recovery and execution. Untimed commands use connection timeout only for recovery. Successful work and TDS-synchronized SQL-server errors may retain a live client; all other execution errors irreversibly mark discard, even without a cached dead flag or open-batch marker. |
+| `PoolLease::activate_auth` / `run_authenticated` in [session.rs](session.rs) | Activate the leased physical context's callback with the current-loop adapter and trusted binding reader, then own that scope through tracked work. Reject a scope from another physical context. Check binding before resuming work and before publication, and record successful recovery expiry. A command deadline is optional; cancellation and runtime checks are not. |
+| `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. AQE separates `prepare_release` from synchronous `finish_release` so logical cancellation, final return and close publication share one lock. Cancellation or failure discards before slot return. |
+| `PoolResult`, `PoolError` and `OpenError` in [error.rs](error.rs) | Typed outcomes, including preserved TDS/provider causes. Routine `Display`/`Debug` excludes source messages; the native adapter maps DB-API errors and pool reasons. |
 
 `max_waiting = None` means unlimited waiting; a configured limit is positive and
 counts queued requests, not assigned grants. The timeout budgets are required
@@ -44,8 +64,9 @@ not a background cleanup task.
 
 ## How the contracts fit
 
-Native SQL checkout is implemented within the private manager. Production
-return is available through the lease; AQE/Python integration remains unwired:
+Native SQL checkout is implemented within the private manager. The native
+adapter stores its lease in `ConnHandle::Pooled` behind the existing revocable
+logical ownership barrier:
 
 ```text
 Caller adapter
@@ -94,18 +115,20 @@ random process key. Cryptography reuses TDS's approved native providers
 (Windows CNG, Apple native crypto and OpenSSL), not a new crypto implementation.
 Routine diagnostics redact both prepared objects and opaque fingerprints.
 
-No lease settings are accepted by this physical-spec seam. Future integration
-must prove their reset/reapplication contract before reusing a session across
-such settings. Recovery values remain in the fingerprint; native checkout rejects
-nonzero recovery counts before admission. Connecting this preparation to checkout,
-production check-in, public API and authentication beyond SQL password remain
-separate work. There is no change to the direct connection paths.
+No lease settings are accepted by this physical-spec seam. Native checkout
+applies requested isolation and creates fresh logical settings. Recovery values
+remain in the fingerprint; the pool foundation permits SQL-password recovery,
+but the native AQE adapter rejects nonzero recovery counts before admission
+until tracked recovery is integrated. The adapter supplies zero when omitted.
+Managed identity uses the same physical-option classification with the identity
+binding in place of the SQL principal; see
+[authentication rollout](#authentication-rollout-boundary). Public API rollout
+and other authentication modes remain separate work.
 
-The direct PyCore adapter still defaults packet size to 4096 and falls back for
-out-of-range values, unlike this private Rust-ODBC-aligned preparation. Reconcile
-or explicitly gate/document that application-visible difference before enabling
-pooling. A physical factory must consume the prepared context, never reconstruct
-it through direct adaptation after keying.
+The native async adapter resolves omitted/zero packet size to 4096 before this
+private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
+using the legacy direct adapter's fallback. A physical factory consumes the
+prepared context, never reconstructing it through direct adaptation after keying.
 
 Run the real consumer-parser contract with the active Python environment:
 
@@ -118,7 +141,10 @@ For a source consumer, build its native bindings first and make that checkout
 importable in this Python environment. The runner preserves its import paths in
 the embedded interpreter, fetches locked Cargo dependencies before the frozen
 test run, runs the normally ignored parser test explicitly, and
-produces nextest CI-profile JUnit results.
+produces nextest `pool-key`-profile JUnit results. Pass `--llvm-cov` to run
+under `cargo llvm-cov` and reuse an instrumented build. Pass `--parser-only`
+after the other contracts have already run to avoid running them twice. CI runs
+it inside the existing Windows, Linux and macOS build jobs.
 On Linux it prepends the active interpreter's `LIBDIR` to `LD_LIBRARY_PATH`
 so standalone test executables can load Python. On macOS it defaults an unset
 or empty `MACOSX_DEPLOYMENT_TARGET` to 10.15, matching the native TLS minimum;
@@ -133,11 +159,17 @@ semantics are covered. Version 1.17.0 rejected these spellings and is not the
 contract targeted by this latest-consumer test. Validate against an installed
 release wheel: a source checkout can contain unreleased changes, and a package
 mirror can lag behind the public release.
+Version 1.19.0 accepts `VectorTypeSupport` in the connection-string parser but
+rejects it during strict async adaptation. The contract covers that exact
+rejection, including keyword casing, without adding native vector support.
+This case applies only when the consumer recognizes the keyword, preserving
+compatibility with 1.18.0 and the completeness check for future keywords.
 
-The PR pipeline has dedicated Windows/Linux/macOS key-contract legs. Their
-configuration is not proof of passing results. Existing live-SQL regression jobs
-remain separate; no key-only test claims pooled acquisition, SPID reuse or reset.
-These legs intentionally test the latest supported consumer release: newly
+The key-contract checks are separate `pool-key`-profile test steps in those
+existing jobs. Their configuration is not proof of passing results. Live-SQL
+regression steps remain separate; no key-only test claims pooled acquisition,
+SPID reuse or reset.
+These steps intentionally test the latest supported consumer release: newly
 accepted options or changed private parser contracts fail CI until reconciled,
 including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
@@ -160,10 +192,16 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
   Unfinished streamed parameter writes are not quiescent: release reports a
   cleanup error and discards before rollback or capacity return.
 - Rust's key authority constructs canonical keys and expected authentication
-  bindings; its integration with native checkout remains unwired.
-  Native checkout owns pooled-context validation, including the zero-recovery
-  restriction; it also checks returned metadata for binding equality and
+  bindings for native checkout.
+  Native checkout owns pooled-context validation; the AQE adapter adds its
+  zero-recovery restriction. Checkout checks returned metadata for binding equality and
   non-token authentication before using a client.
+- Pool initialization/reset uses TDS `initialize_session`, whose private
+  per-operation path never reconnects or changes application recovery policy.
+  Return drains and rolls back through operations that already never reconnect.
+  Recovery is application pre-send work, never a substitute for reset acknowledgement
+  or a reason to reconnect during return. AQE must use tracked lease operations;
+  a raw client borrow alone does not enforce operation deadlines or discard on abandonment.
 - Detached assigned-slot retirement rechecks acceptance and its original
   generation before return. Closure discards cached clients off-lock while
   retaining their capacity and shutdown-settlement accounting.
@@ -173,11 +211,74 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 - An acquisition cancellation token and a TDS `CancelHandle` serve different
   layers. SQL opening and initialization own operation guards that cancel TDS
   handles on interruption. Parallel TCP attempts are caller-owned and drop
-  synchronously before capacity is released. Python callback cancellation and
-  settlement remain future integration work.
+  synchronously before capacity is released. SQL-password result delivery is
+  guarded by the native adapter; Python authentication callback integration
+  remains outside this slice.
+  Operation auth reuses the async
+  adapter's tracked Python Task cancellation, late-result suppression and owned
+  credential teardown. AQE must still activate scopes and track operation/close
+  settlement in its logical ownership layer.
+- Normally settled application work disarms its cancellation guard: TDS retains
+  a child handle for later result reads and return-time draining. Interrupted or
+  abandoned work still cancels its handle and irreversibly discards the lease.
+- AQE's logical operation boundary applies the non-server-error discard policy
+  for execute, executemany, fetch and result advancement. It does not infer a
+  synchronized stream solely from the absence of an open batch.
 - Treat fingerprints as opaque input and keep sensitive source messages out of
   routine diagnostics. Authentication adapters must supply verified metadata;
   these types do not authenticate a connection.
 - The fit experiment tests the fixed-capacity, non-I/O slot-hook contract.
   Do not assume its accounting remains valid with asynchronous/fallible hooks,
   live resizing or raw library-object access.
+
+## Authentication rollout boundary
+
+Pooled admission supports SQL password and explicitly selected user-assigned
+managed identity in Azure Public. Other Entra, trusted and raw-token modes stay
+gated.
+
+For managed identity, the caller passes the trusted concrete tenant as
+`managed_identity_tenant` with `ActiveDirectoryMSI` and the client ID in
+`user_name`. Preparation rejects multi-tenant aliases, a missing, nil or invalid
+client UUID, and any password, then binds tenant, selector, provider, authority
+and SQL scope before lookup, including hits. The built-in selector is immutable
+configuration, so it has no account-switch epoch; no identity is taken from JWT
+claims. Tenant comparison is case-insensitive text: a domain alias is not
+resolved to a GUID.
+
+Each pooled connect creates `ManagedIdentityCredential` through the existing
+`azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`
+and uses it for the physical open (pooled or disabled-at-admission). The scope
+ends once login completes; idle clients keep only the weak callback. Healthy
+hits acquire no token. Checkout and final locked publication check the configured
+margin against the login's UTC and monotonic validity; an ineligible cached client
+is destroyed and replaced through the current call's factory, never refreshed in
+place. Owned credentials close after their task settles. Provider failures chain
+a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
+nested chain or notes. Driver-generated tenant diagnostics remain available and
+`CancelledError` is preserved. A fresh token inside the
+margin fails closed; the pool cannot force the SDK to refresh its cache.
+
+The bridge retains a separate pool attempt through Python task completion and
+owned-credential cleanup, even after the native acquisition is cancelled or
+times out. `aclose()` joins that work within its original shutdown budget;
+timeout reports incomplete shutdown and a later `aclose()` can join again.
+This tracking also covers disabled-at-admission direct opens.
+
+Pooled AQE connections require `connect_retry_count=0`, so no token is acquired
+after login. `run_authenticated` keeps the binding and expiry checks for tracked
+recovery work; an inactive callback always fails rather than invoking an old
+loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
+
+## Internal test and maintenance APIs
+
+The Python `_EntraRecoveryAuth` harness is compiled and registered only in debug
+builds, matching the existing fetch-publication test hooks. Build the extension
+without `--release` to run its focused bridge tests; those cases skip in release
+builds, where the harness is absent. Other credential tests still run.
+
+The public TDS `initialize_session` operation accepts a concrete isolation level
+and existing execution options, applies the fixed isolation SET and fully drains
+its response without reconnecting. A reset armed before the call must be
+acknowledged. No public recovery-suppression helper, policy option or guard is
+exposed; ordinary query recovery and execution-option fields are unchanged.

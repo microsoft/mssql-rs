@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #ifndef SQL_SS_JSON
@@ -17,6 +18,14 @@
 
 namespace {
 using Bytes = std::vector<unsigned char>;
+
+#ifdef _WIN32
+constexpr unsigned kParameterModes = odbc_concurrency::kDefaultModes;
+#else
+// AB#49575: unixODBC's diagnostic-list race excludes SharedStmt on Unix.
+constexpr unsigned kParameterModes = odbc_concurrency::kSingle |
+    odbc_concurrency::kCrossThread | odbc_concurrency::kSharedEnv;
+#endif
 
 Bytes Wide(const std::u16string& text) {
     Bytes bytes;
@@ -56,7 +65,9 @@ protected:
         SQLTCHAR version[64] = {};
         ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
             SQL_HANDLE_DBC, dbc_);
-        RecordProperty("SQL_DRIVER_VER", ODBCTestUtils::ToNarrow(version));
+        const auto driverVersion = ODBCTestUtils::ToNarrow(version);
+        RecordProperty("SQL_DRIVER_VER", driverVersion);
+        Log("SQL_DRIVER_VER=" + driverVersion);
         SQLRETURN rc = ExecText(stmt_, "CREATE TABLE #json_support_probe (j json)");
         if (!SQL_SUCCEEDED(rc)) {
             SQLCHAR state[6] = {};
@@ -70,6 +81,20 @@ protected:
             FAIL() << "JSON capability probe failed: " << message;
         }
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        const char* target = std::getenv("ODBC_TEST_TARGET");
+        if (target && std::strcmp(target, "msodbcsql") == 0) {
+            ASSERT_SQL_OK(ExecText(stmt_, "SELECT CAST(NULL AS json) AS j"),
+                SQL_HANDLE_STMT, stmt_);
+            SQLSMALLINT type = 0;
+            ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, nullptr, 0, nullptr, &type,
+                nullptr, nullptr, nullptr), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            if (type != SQL_SS_JSON) {
+                GTEST_SKIP() << "Reference SQL_DRIVER_VER=" << driverVersion
+                    << " exposes JSON as SQL type " << type
+                    << "; native parameter parity needs a JSON-enabled reference build (ADO 50720/50721)";
+            }
+        }
         for (const char* sql : {
             "CREATE PROCEDURE #jv_out @j json OUTPUT AS SET @j = CAST(N'{\"a\":1}' AS json)",
             "CREATE PROCEDURE #jv_null @j json OUTPUT AS SET @j = NULL",
@@ -90,7 +115,7 @@ protected:
     }
 };
 
-ODBC_TEST_F(JsonParameterTest, ReadsValueIntoEachCType) {
+ODBC_TEST_F_MODES(JsonParameterTest, ReadsValueIntoEachCType, kParameterModes) {
     for (SQLSMALLINT type : {SQL_C_WCHAR, SQL_C_DEFAULT, SQL_C_BINARY, SQL_C_CHAR}) {
         SCOPED_TRACE(type);
         Reset();
@@ -108,7 +133,7 @@ ODBC_TEST_F(JsonParameterTest, ReadsValueIntoEachCType) {
     }
 }
 
-ODBC_TEST_F(JsonParameterTest, ReadsNullIntoEachCType) {
+ODBC_TEST_F_MODES(JsonParameterTest, ReadsNullIntoEachCType, kParameterModes) {
     for (SQLSMALLINT type : {SQL_C_WCHAR, SQL_C_DEFAULT, SQL_C_BINARY, SQL_C_CHAR}) {
         Reset();
         Bytes buffer(64, 0xcc);
@@ -121,7 +146,8 @@ ODBC_TEST_F(JsonParameterTest, ReadsNullIntoEachCType) {
     }
 }
 
-ODBC_TEST_F(JsonParameterTest, TruncatedWCharOutputNeverEndsInALoneHighSurrogate) {
+ODBC_TEST_F_MODES(JsonParameterTest, TruncatedWCharOutputNeverEndsInALoneHighSurrogate,
+                  kParameterModes) {
     ASSERT_SQL_OK(ExecText(stmt_, "CREATE PROCEDURE #jv_pairs @j json OUTPUT, "
         "@w nvarchar(max) OUTPUT AS BEGIN SET @w = N'[\"' + NCHAR(0xD83D) + "
         "NCHAR(0xDE00) + NCHAR(0xD83D) + NCHAR(0xDE00) + N'\"]'; "
@@ -156,7 +182,7 @@ ODBC_TEST_F(JsonParameterTest, TruncatedWCharOutputNeverEndsInALoneHighSurrogate
 }
 
 // Benefits-from-mock-tds: distinguish native 0xF4 from text-backed parameters.
-ODBC_TEST_F(JsonParameterTest, SendsNativeJsonInputAndInputOutput) {
+ODBC_TEST_F_MODES(JsonParameterTest, SendsNativeJsonInputAndInputOutput, kParameterModes) {
     Bytes input = Wide(u"{\"k\":\"\u00e9\u20ac\U0001f600\"}");
     SQLLEN length = static_cast<SQLLEN>(input.size());
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR, SQL_SS_JSON,
@@ -180,7 +206,7 @@ ODBC_TEST_F(JsonParameterTest, SendsNativeJsonInputAndInputOutput) {
     EXPECT_TRUE(std::equal(expected.begin(), expected.end(), inout.begin()));
 }
 
-ODBC_TEST_F(JsonParameterTest, SendsNullJsonInput) {
+ODBC_TEST_F_MODES(JsonParameterTest, SendsNullJsonInput, kParameterModes) {
     SQLLEN indicator = SQL_NULL_DATA;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_WCHAR,
         SQL_SS_JSON, 0, 0, nullptr, 0, &indicator), SQL_HANDLE_STMT, stmt_);
@@ -193,7 +219,8 @@ ODBC_TEST_F(JsonParameterTest, SendsNullJsonInput) {
     EXPECT_EQ(SQL_NULL_DATA, length);
 }
 
-ODBC_TEST_F(JsonParameterTest, ReadsValueOnEveryExecutionOfAPreparedCall) {
+ODBC_TEST_F_MODES(JsonParameterTest, ReadsValueOnEveryExecutionOfAPreparedCall,
+                  kParameterModes) {
     Bytes buffer(256);
     SQLLEN length = 0;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_WCHAR,
@@ -210,7 +237,7 @@ ODBC_TEST_F(JsonParameterTest, ReadsValueOnEveryExecutionOfAPreparedCall) {
     }
 }
 
-ODBC_TEST_F(JsonParameterTest, OutputArrivesAfterAllResultSets) {
+ODBC_TEST_F_MODES(JsonParameterTest, OutputArrivesAfterAllResultSets, kParameterModes) {
     Bytes buffer(64, 0xcc);
     SQLLEN length = -99;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_WCHAR,
@@ -229,7 +256,8 @@ ODBC_TEST_F(JsonParameterTest, OutputArrivesAfterAllResultSets) {
 }
 
 // Benefits-from-mock-tds: prove odd SQLPutData boundaries do not change UTF8 wire bytes.
-ODBC_TEST_F(JsonParameterTest, SendsDataAtExecutionWideInputSplitAtEveryByteOffset) {
+ODBC_TEST_F_MODES(JsonParameterTest, SendsDataAtExecutionWideInputSplitAtEveryByteOffset,
+                  kParameterModes) {
     const auto bytes = Wide(u"[\"\u00e9\U0001f600\"]");
     for (size_t split = 1; split < bytes.size(); ++split) {
         Reset();

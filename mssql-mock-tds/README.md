@@ -15,7 +15,9 @@ not as a database or authentication service.
 
 - **Connection setup:** PreLogin and Login7, with database, collation, and
   4096-byte packet-size ENVCHANGE responses.
-- **TLS:** optional TLS for TDS 7.4 and strict TLS for TDS 8.0.
+- **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
+  host's supported TLS versions. SQL Server requires
+  [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
 - **Authentication testing:** username/password and FedAuth login flows,
   including received-token inspection; credentials are not validated.
 - **Custom results:** register query responses with column metadata and rows.
@@ -242,7 +244,10 @@ login, unmatched RPCs, and transaction-begin replies respectively.
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery.
+recovery. `set_reset_connection_ack(true)` acknowledges RESETCONNECTION
+on SQL batch, RPC, and transaction-manager requests before their response
+tokens, including delayed transaction-begin replies. It is off by default
+so tests can still model a server that omits the acknowledgement.
 
 ## Current limitations
 
@@ -251,9 +256,10 @@ recovery.
 | SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
-| Transactions | Begin/commit/rollback messages are acknowledged; isolation and data changes are not enforced. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
+| Session reset | An opted-in RESETCONNECTION acknowledgement models the protocol response only; no session state is actually reset. |
 | Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. An enabled reset acknowledgement adds six bytes; expansion beyond this limit is rejected before sending. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 

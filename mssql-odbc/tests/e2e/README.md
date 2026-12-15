@@ -98,6 +98,20 @@ than relying solely on the post-merge Alpine matrix.
 
 ### Comparing against msodbcsql 18
 
+`json_result_test` requires a server with the JSON type and a JSON-enabled
+reference build for native parity (ADO work items
+[50718](https://sqlclientdrivers.visualstudio.com/DefaultCollection/_workitems/edit/50718)
+and [50719](https://sqlclientdrivers.visualstudio.com/DefaultCollection/_workitems/edit/50719)).
+It records `SQL_DRIVER_VER` and skips only the reference leg when that driver
+describes JSON as a downlevel SQL type instead of `SQL_SS_JSON`; the Rust leg
+still asserts native metadata and conversions. Such a skip is not native parity
+evidence. Its length probes use non-null, terminator-only text buffers because
+the Windows Driver Manager rejects null target pointers.
+
+`json_parameter_test` uses the same native-metadata probe for the reference
+driver. A downlevel retail leg is skipped, not counted as native parameter
+parity.
+
 `run_e2e.sh` can rerun the same gtest suite against the Microsoft C++ driver
 and print a parity table — useful for spotting behavioral divergence between
 the two drivers.
@@ -228,6 +242,15 @@ guarded by `SKIP_IF_COMPARING_MSODBCSQL()` leaves its binary passing on both
 legs: it shows up as `parity`, not `skipped`. The `skipped (not compared)`
 verdict only appears when an *entire* entry is skipped in one leg. Either way
 the divergent assertions never execute on the reference leg.
+
+Set `ODBC_E2E_FULL_TEST_OUTPUT=1` to retain complete passed-test output in JUnit.
+The private native JSON comparison uses this to inspect GoogleTest execution
+and skips; CTest's default output limit can otherwise remove the summary.
+Normal runs retain CTest's default limit.
+
+The temporary PR #920 validation stage runs the Rust JSON result/catalog suites
+and rejects skipped or unexecuted tests. It does not download the private
+JSON-enabled reference driver or claim a native comparison.
 
 CI runs this comparison on the Linux x64 PR build, which owns a SQL Server in
 docker. `.pipeline/scripts/containerized-odbc-e2e.sh` installs a pinned

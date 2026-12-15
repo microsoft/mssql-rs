@@ -14,6 +14,8 @@ the behavior is tested. The owning user story is
 | [AB#48149](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48149) | Active | 61 mssql-python payload names representing 59 distinct information IDs. `SQL_OWNER_USAGE` aliases `SQL_SCHEMA_USAGE`; `SQL_QUALIFIER_USAGE` aliases `SQL_CATALOG_USAGE`. |
 | [AB#47996](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47996) | Active | The remaining ODBC 3.x public information types: 25 conversion masks, the supported-SQL / SQL-92 / driver capability masks, the SQL limits, `SQL_COLLATION_SEQ`, and the deprecated `SQL_LOCK_TYPES` / `SQL_POS_OPERATIONS`. |
 | [AB#49637](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49637) | New | Report the single concurrent activity accurately; retain and document unknown-length long-data support. |
+| [AB#49811](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49811) | Active | Answer the deprecated `SQL_ODBC_SAG_CLI_CONFORMANCE` (12) and cross-check msodbcsql's table for other identifiers it answers that this driver rejects. |
+| [AB#49810](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/49810) | Active | Make `SQL_GETDATA_EXTENSIONS` truthful and record each bit that differs from msodbcsql. See [GetData extensions](#getdata-extensions). |
 
 [AB#46406](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46406),
 `SQLGetTypeInfoW`, is another closed child of AB#46381. It is deliberately
@@ -35,11 +37,26 @@ verified reason:
   Driver Manager never sees that for the handle types because the DM answers
   them first; a consumer that loads the driver and resolves `SQLGetInfoW`
   directly (mssql-python) bypasses the DM and does observe the `HY096`.
-- The driver-specific reserved band (`SQL_INFO_SS_RESERVED_FIRST`..`LAST`)
-  returns `HYC00` rather than `HY096` in msodbcsql. That refinement is deferred:
-  the exact band constants are internal to the msodbcsql build and not in any
-  published header, and no in-scope information type falls in the band, so the
-  `HY096` fallthrough is correct for everything AB#47996 covers.
+- msodbcsql reserves 1151..1200 for driver-specific information types
+  (`SQL_INFO_SS_RESERVED_FIRST`/`_LAST`, defined only in its internal
+  `sqlsrv.h`). It answers just the top two, `SQL_INFO_SS_NETLIB_NAMEW` (1199)
+  and `SQL_INFO_SS_NETLIB_NAMEA` (1200), which begin at the published
+  `SQL_INFO_SS_FIRST`; see
+  [Other SQLGetInfo differences](#other-sqlgetinfo-differences). The rest of
+  the range, 1151..1198, returns `HYC00` rather than `HY096`
+  (`sqlcinfo.cpp:699-709`). Measured against retail msodbcsql18 18.7.1.1
+  (`SQL_DRIVER_VER=18.07.0001`): 1151..1198 answer `HYC00`; 1150 and
+  1201..1300 answer `HY096`. The source returns `HY096` for the whole gap below
+  the ODBC extended range, 1201 up to `SQL_INFO_EX_FIRST` (10000), from where
+  the extended information types are answered again (`sqlcinfo.cpp:710-713`).
+  No in-scope information type falls in 1151..1198, so this driver's `HY096`
+  fallthrough stays.
+
+AB#49811 swept identifiers 0..220, 1150..1300 and 10000..10050 through
+`SQLGetInfoW` on both drivers, skipping the five handle types the Driver
+Manager answers. `SQL_ODBC_SAG_CLI_CONFORMANCE` (12) was the only ODBC-defined
+identifier msodbcsql answered that this driver rejected; it now answers
+`SQL_OSCC_NOT_COMPLIANT`. No identifier went the other way.
 
 ## Compatibility evidence
 
@@ -163,6 +180,32 @@ for test names, parity invocation, and safe private-database provisioning
 requirements. The existing fixed `"N"` row in `get_info_test.cpp` assumes
 the suite's usual writable database; it is not the read-only-database contract.
 
+## GetData extensions
+
+`SQL_GETDATA_EXTENSIONS` reports `0`. Before AB#49810 it reported
+`SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER` (`0x03`), but this driver implements
+neither: on a forward-only result, `SQLGetData` refuses an unbound column
+before the last one read or before the last bound column with `07009`.
+
+msodbcsql starts from `SQL_GD_BLOCK`, adds `SQL_GD_OUTPUT_PARAMS` unless the
+application declared a version earlier than ODBC 3.8, and adds `SQL_GD_ANY_COLUMN`,
+`SQL_GD_ANY_ORDER` and `SQL_GD_BOUND` only when the application sets
+`SQL_COPT_SS_GETDATA_EXTENSIONS` (`sqlcinfo.cpp:358,784-800`). That option
+defaults off (`sqlcconn.cpp:5780-5781`). Measured against retail msodbcsql18
+18.7.1.1: `0x14` under ODBC 3.8 and `0x04` under ODBC 3.0.
+
+| Bit | msodbcsql default | mssql-odbc | Status |
+|---|---|---|---|
+| `SQL_GD_ANY_COLUMN`, `SQL_GD_ANY_ORDER` | Off; on with option 1404 | Not implemented. Option 1404 is refused with `HYC00`. | Both drivers refuse the access with `07009` by default, so neither advertises these bits. |
+| `SQL_GD_BOUND` | Off; on with option 1404 | Not implemented | Gap. `SQLGetData` on the last bound column returns `SQL_NO_DATA` here and `07009` from msodbcsql; an earlier bound column already returns `07009` from both. [AB#51614](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51614) owns the SQLSTATE. |
+| `SQL_GD_BLOCK` | On | Not implemented | Gap owned by Phase 10 (scrollable cursors and `SQLSetPos`) in `plan.md`. With a multi-row rowset this driver returns `24000`; msodbcsql returns `HY109` on a forward-only cursor (`sqlcdata.cpp:275-281`). AB#51614 owns the SQLSTATE. |
+| `SQL_GD_OUTPUT_PARAMS` | On for ODBC 3.8 applications | Not implemented. Streamed output parameters are refused with `HYC00`. | Gap owned by the Phase 4 streamed-output limitation in `plan.md`. When implemented, report it only to ODBC 3.8 applications, as msodbcsql does. |
+
+These are implementation gaps, not deliberate deviations, so
+`parity-deviations.md` has no entry for them. Set a bit only in the change that
+implements its behavior; `SQL_GETDATA_EXTENSIONS_SUPPORTED` in `odbc_types.rs`
+names the tests that must change with it.
+
 ## Capability ledger
 
 Capability masks describe this driver rather than copying features that only
@@ -189,6 +232,7 @@ claim them as such.
 | `SQL_LOCK_TYPES` | `0` | Deprecated `SQLSetPos` lock types; `SQLSetPos` is not implemented. Planned Phase 10. |
 | `SQL_SCROLL_CONCURRENCY` | `SQL_SCCO_READ_ONLY` | Deprecated identifier truthfully mirrors read-only cursor support. Phase 10 owns additional modes. |
 | `SQL_STATIC_SENSITIVITY` | `0` | Deprecated identifier; static cursor changes are not implemented. Planned Phase 10. |
+| `SQL_GETDATA_EXTENSIONS` | `0` | msodbcsql reports `SQL_GD_BLOCK \| SQL_GD_OUTPUT_PARAMS` (`SQL_GD_BLOCK` alone for ODBC 3.0). Block cursors belong to Phase 10; streamed output parameters to Phase 4. See [GetData extensions](#getdata-extensions). |
 
 The remaining implemented values in the AB#48149 slice match retail
 msodbcsql, including both legacy aliases. `SQL_DATABASE_NAME` is dynamic and
@@ -207,6 +251,7 @@ a durable owner:
 | `SQL_ATTR_CONNECTION_TIMEOUT` coverage | Connection-scoped batches, transaction completion, pooled reset, and internal metadata lookups honor the timeout. Secondary metadata logins share its deadline (deviation 32); cancellation settlement and replacement login can add time beyond the request timeout. | AB#47996 owns residual parity; the reference timeout is `GetNetIOTimeOut` (`sqlcprot.h:1605`). See the [connection-operation timeout contract](driver-guide.md#connection-operation-timeouts); this is not an end-to-end pool-checkout deadline. |
 | `SQL_PARAM_ARRAY_ROW_COUNTS` | This driver reports `SQL_PARC_NO_BATCH`; retail msodbcsql reports `SQL_PARC_BATCH`. | Execution semantics and measurement are recorded in `docs/parameters_plan.md`. |
 | Invalid/reserved ID `65000` | Both driver cores return `HY096`. The Windows Driver Manager instead answers `SQL_SUCCESS` before exposing either driver's result; Unix forwards `HY096`. | Residual validation belongs to AB#47996; the Rust unit test pins the driver core and `ReservedInfoTypeFollowsDriverManagerContract` pins the public surface. |
+| `SQL_INFO_SS_NETLIB_NAMEW` (1199), `SQL_INFO_SS_NETLIB_NAMEA` (1200) | msodbcsql answers the legacy network-library module name, `"DBNETLIB"` (`sqlcinfo.cpp:481-482`, the narrow variant converted to the ANSI code page at `:929`); this driver returns `HY096`. The name describes SQL Server Native Client's network library, which this driver does not have, and the narrow variant returns ANSI bytes through the wide entry point. | Found by the AB#49811 sweep and left unimplemented; AB#46381 owns the decision if a consumer needs it. |
 | `SQL_MAX_STATEMENT_LEN`, `SQL_MAX_CHAR_LITERAL_LEN`, `SQL_MAX_BINARY_LITERAL_LEN` with an explicit `PacketSize=` over an encrypted connection | Measured against retail msodbcsql18 18.6.2.1: requesting `PacketSize=16384` reports back 16192 (`SQLGetConnectAttr(SQL_ATTR_PACKET_SIZE)` and the derived `128*x` limits both reflect the reduced number), a TLS-driven reduction not visible in the static source reading above. mssql-odbc always reports the requested/configured size, never a negotiated one. | AB#47996 owns residual SQLGetInfo parity; `MaxLengthsUseTheConnectionStringPacketSize` is skipped on the msodbcsql comparison leg (`SKIP_IF_COMPARING_MSODBCSQL`) rather than asserting a value retail doesn't guarantee. |
 
 `SQL_CURSOR_COMMIT_BEHAVIOR` predates the pipeline slices. Its deliberate
@@ -244,3 +289,16 @@ Variation 3 also checks `SQL_DRIVER_HDESC`, `SQL_DRIVER_HLIB`,
 answers those handle information types itself before the call reaches the
 driver; the driver core returns `HY096` as a backstop
 (`handle_and_pooling_info_types_return_hy096`).
+
+`SQL_GETDATA_EXTENSIONS` is pinned at both levels. In Rust,
+`getdata_extensions_advertises_no_extension` checks the value under ODBC 3.0
+and 3.8, and `getdata_extensions_option_is_refused_and_leaves_the_mask_empty`
+checks the option. The `getdata_extensions_*` tests in `get_data.rs` and
+`streamed_output_directions_are_refused` in `bind_param.rs` each check one
+missing extension's refusal and that the reported mask leaves its bit clear.
+In E2E, `GetDataExtensionsLeaveTheOptInBitsClear` runs on both drivers under
+ODBC 3.8 and 3.0, and `GetDataExtensionsDescribeThisDriver` pins this driver's
+`0`. The five `GetDataExtensions*` cases in `get_data_test.cpp` run in every
+connection mode. The any-order, any-column and earlier-bound-column cases run
+on both drivers. The last-bound-column and block cases skip the msodbcsql run
+until AB#51614 aligns their results.

@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 import { DataType } from './DataType';
-import type { Encoding } from '../codepages';
 import { fromJsToNapiDatetime2Transformer } from '../transformers/datetime';
 import { JsSqlDataTypes } from './enums';
 

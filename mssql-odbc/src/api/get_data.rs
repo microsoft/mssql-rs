@@ -9,8 +9,8 @@ use std::sync::MutexGuard;
 
 use super::odbc_types::{
     SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID,
-    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SSHORT,
-    SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
+    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SS_VECTOR,
+    SQL_C_SSHORT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
     SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_NO_TOTAL, SQL_NULL_DATA, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SqlDateStruct, SqlGuid, SqlHandle, SqlLen, SqlPointer, SqlReturn,
     SqlSmallInt, SqlSsTime2Struct, SqlSsTimestampoffsetStruct, SqlTimestampStruct, SqlUSmallInt,
@@ -184,22 +184,9 @@ fn sql_get_data_operation(
     );
 
     // The declared ODBC version selects the SQL_C_DEFAULT table, so it is only
-    // read for a defaulted retrieval — and before the STMT lock, to preserve
-    // parent-before-child lock ordering (the same order as `bind_param.rs`,
-    // `catalog.rs`, and `fetch_scroll.rs`). Gating costs nothing here, unlike
-    // on the fetch path: the placeholder arrives as a scalar argument rather
-    // than having to be read out of the bindings first, so there is no
-    // lock-order inversion to avoid.
-    let default_odbc_version = if target_type == SQL_C_DEFAULT {
-        let env = stmt.parent_dbc().parent_env();
-        let Ok(env_state) = env.inner.lock() else {
-            error!("SQLGetData: env mutex poisoned");
-            return SQL_ERROR;
-        };
-        Some(env_state.odbc_version)
-    } else {
-        None
-    };
+    // needed for a defaulted retrieval.
+    let default_odbc_version =
+        (target_type == SQL_C_DEFAULT).then(|| stmt.parent_dbc().odbc_version());
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLGetData: stmt mutex poisoned");
@@ -254,27 +241,35 @@ fn sql_get_data_operation(
     // Resolved once, ahead of every dispatch below, so the captured, PLP, and
     // continuation paths all see a concrete C type and cannot disagree about
     // what the placeholder meant for this column.
+    let requested_type = target_type;
     let target_type = match default_odbc_version {
         Some(version) => resolve_default_target(&stmt_state, col_index, version, buffer_length),
         None => target_type,
     };
 
-    if stmt_state.row_positioned
-        && (col_index > stmt_state.current_row_last_col
-            || stmt_state
-                .active_plp
-                .as_ref()
-                .is_some_and(|stream| stream.column == col_index))
-        && stmt_state
-            .column_metadata
-            .get(col_index - 1)
-            .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+    if stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
         && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
     {
         post_diag(
             &mut stmt_state,
             crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
         );
+        return SQL_ERROR;
+    }
+    // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
+    // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
+    // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
+    if let Some(diagnostic) = stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .and_then(|meta| {
+            crate::conversion::vector::column_target_error(meta, requested_type, buffer_length)
+        })
+    {
+        post_diag(&mut stmt_state, diagnostic);
         return SQL_ERROR;
     }
 
@@ -364,7 +359,7 @@ fn sql_get_data_operation(
             row.values
                 .get(col_index - 1)
                 .and_then(Option::as_ref)
-                .filter(|value| !matches!(value, ColumnValues::Null))
+                .filter(|value| !matches!(value, ColumnValues::Null | ColumnValues::Vector(_)))
                 .map(|value| {
                     (
                         binary_length(value),
@@ -1183,9 +1178,14 @@ fn resolve_default_target(
         return SQL_C_DEFAULT;
     };
 
-    // Zero for a character or binary target, which the application sizes.
+    // Zero for a character or binary target, which the application sizes. A
+    // vector target checks its own capacity before writing (`22027`, as in
+    // msodbcsql's conversion).
     let fixed_width = element_stride(target_type, 0);
-    if fixed_width > 0 && (buffer_length.max(0) as usize) < fixed_width {
+    if target_type != SQL_C_SS_VECTOR
+        && fixed_width > 0
+        && (buffer_length.max(0) as usize) < fixed_width
+    {
         error!(
             col_index,
             target_type,
@@ -1377,6 +1377,7 @@ fn write_captured_column(
     let binary_probe = target_type == SQL_C_BINARY && buffer_length == 0;
     let typed_target = is_typed_c_target(target_type);
     let deliverable_target = typed_target
+        || target_type == SQL_C_SS_VECTOR
         || target_type == SQL_C_CHAR
         || target_type == SQL_C_WCHAR
         || target_type == SQL_C_BINARY;
@@ -1407,6 +1408,34 @@ fn write_captured_column(
         );
         return SQL_ERROR;
     };
+
+    if let ColumnValues::Vector(value) = value {
+        if !matches!(target_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+            post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+            return SQL_ERROR;
+        }
+        // SAFETY: SQLGetData retains the application buffers through this call.
+        if let Err(error) = unsafe {
+            crate::conversion::vector::write(
+                value,
+                target_type,
+                target_value_ptr,
+                buffer_length,
+                strlen_or_ind_ptr,
+            )
+        } {
+            post_diag(stmt_state, error.diag());
+            return SQL_ERROR;
+        }
+        stmt_state.current_row_last_col = col_index;
+        stmt_state.last_captured = None;
+        stmt_state.partial_text_offset = None;
+        return SQL_SUCCESS;
+    }
+    if target_type == SQL_C_SS_VECTOR {
+        post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+        return SQL_ERROR;
+    }
 
     // Fixed / typed C targets deliver the whole value in one call through the
     // shared conversion core; only the character targets chunk.
@@ -4311,10 +4340,14 @@ pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::get_info::assert_getdata_extension_not_advertised;
+    use crate::api::odbc_types::{
+        SQL_ATTR_ROW_ARRAY_SIZE, SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER, SQL_GD_BLOCK, SQL_GD_BOUND,
+        SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE, SqlInteger,
+    };
     use crate::api::odbc_types::{SQL_C_SLONG, SQL_C_TYPE_TIMESTAMP, SqlSsTime2Struct};
-    use crate::api::odbc_types::{SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE};
+    use crate::handles::DbcHandle;
     use crate::handles::stmt::BufferedGetDataRow;
-    use crate::handles::{DbcHandle, EnvHandle};
     use crate::test_support::TestHandles;
     use crate::test_support::assert_last_diag;
     use mssql_tds::datatypes::sql_string::SqlString;
@@ -4927,6 +4960,183 @@ mod tests {
         assert_eq!(ret, SQL_ERROR);
         let s = stmt_handle.inner.lock().unwrap();
         assert_last_diag(&s.diag_records, ERR_INVALID_DESCRIPTOR_INDEX);
+    }
+
+    // AB#49810: `SQL_GETDATA_EXTENSIONS` advertises no `SQL_GD_*` extension.
+    // Each `getdata_extensions_*` test drives one through the exported API,
+    // pins the refusal, and checks that the reported mask leaves its bit clear,
+    // so the refusal and the mask can only change together. Every call returns
+    // from the statement or cursor state, so the mock answers only the one
+    // query.
+
+    const GETDATA_EXTENSIONS_QUERY: &str = "SELECT getdata_extensions";
+
+    /// Three int columns over two rows, `[10, 20, 30]` and `[11, 21, 31]`.
+    fn getdata_extensions_server(h: &TestHandles) -> crate::test_support::MockServer {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let columns = ["c1", "c2", "c3"]
+            .map(|name| ColumnDefinition::new(name, SqlDataType::Int))
+            .to_vec();
+        let rows = [[10, 20, 30], [11, 21, 31]]
+            .map(|row| Row::new(row.map(ColumnValue::Int).to_vec()))
+            .to_vec();
+        crate::test_support::connect_mock_server(
+            dbc,
+            GETDATA_EXTENSIONS_QUERY,
+            QueryResponse::new(columns, rows),
+        )
+    }
+
+    fn getdata_extensions_execute(h: &TestHandles) {
+        let sql: Vec<u16> = GETDATA_EXTENSIONS_QUERY.encode_utf16().collect();
+        let rc = unsafe {
+            crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len() as SqlInteger)
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    fn getdata_extensions_bind(
+        h: &TestHandles,
+        column: SqlUSmallInt,
+        values: &mut [i32],
+        indicators: &mut [SqlLen],
+    ) {
+        let rc = unsafe {
+            crate::api::exports::SQLBindCol(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                values.as_mut_ptr().cast(),
+                0,
+                indicators.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    /// `SQLGetData` of one column as `SQL_C_SLONG` into sentinel-filled outputs.
+    fn getdata_extensions_read(h: &TestHandles, column: SqlUSmallInt) -> (SqlReturn, i32, SqlLen) {
+        let mut value = -1_i32;
+        let mut indicator: SqlLen = -99;
+        let rc = unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                (&raw mut value).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        (rc, value, indicator)
+    }
+
+    fn getdata_extensions_last_state(h: &TestHandles) -> [u8; 5] {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner
+            .lock()
+            .unwrap()
+            .diag_records
+            .last()
+            .unwrap()
+            .sql_state
+    }
+
+    /// No `SQL_GD_ANY_ORDER`: unbound columns are read in increasing order.
+    /// Matches msodbcsql's default (`sqlcdata.cpp:415-430`).
+    #[test]
+    fn getdata_extensions_any_order_refuses_an_earlier_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_ORDER);
+    }
+
+    /// No `SQL_GD_ANY_COLUMN`: an unbound column before the last bound one is
+    /// refused, while one after it is still read. Matches msodbcsql's default.
+    #[test]
+    fn getdata_extensions_any_column_refuses_a_column_before_a_bound_one() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut bound, mut indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 2, &mut bound, &mut indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicator), ([20], [4]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_COLUMN);
+    }
+
+    /// No `SQL_GD_BOUND`: a bound column is not returned. A bound column
+    /// before the last one the fetch read is `07009`, as in msodbcsql. The last
+    /// bound column answers `SQL_NO_DATA`, as for a column `SQLGetData` already
+    /// finished; msodbcsql answers `07009` (AB#51614).
+    #[test]
+    fn getdata_extensions_bound_does_not_return_a_bound_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut first, mut first_indicator) = ([-1_i32], [-99 as SqlLen]);
+        let (mut second, mut second_indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 1, &mut first, &mut first_indicator);
+        getdata_extensions_bind(&h, 2, &mut second, &mut second_indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((first, second), ([10], [20]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_NO_DATA, -1, -99));
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BOUND);
+    }
+
+    /// No `SQL_GD_BLOCK`: a multi-row rowset leaves no row for `SQLGetData`.
+    /// This driver answers `24000`; msodbcsql answers `HY109` for a
+    /// forward-only cursor (`sqlcdata.cpp:275-281`, AB#51614).
+    #[test]
+    fn getdata_extensions_block_refuses_a_multi_row_rowset() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let rc = unsafe {
+            crate::api::exports::SQLSetStmtAttrW(
+                h.stmt,
+                SQL_ATTR_ROW_ARRAY_SIZE,
+                std::ptr::without_provenance_mut(2),
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let (mut bound, mut indicators) = ([-1_i32; 2], [-99 as SqlLen; 2]);
+        getdata_extensions_bind(&h, 1, &mut bound, &mut indicators);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicators), ([10, 11], [4, 4]));
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"24000");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BLOCK);
     }
 
     /// Re-requesting the most recently retrieved column (cursor == its ordinal)
@@ -5788,13 +5998,293 @@ mod tests {
     /// for column 1, which is the state `SQLGetData` sees after the row decoder
     /// has resumed to that column.
     fn stmt_with_captured(h: &TestHandles, value: ColumnValues) {
+        stmt_with_captured_columns(h, int_columns(2), value);
+    }
+
+    fn stmt_with_captured_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        value: ColumnValues,
+    ) {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = int_columns(2);
+        s.column_metadata = columns;
         s.row_positioned = true;
         s.last_captured = Some((1, value));
         s.captured_narrow_copy = None;
+    }
+
+    #[test]
+    fn vector_get_data_uses_native_struct_and_retains_value_after_small_buffer() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        for value in [
+            SqlVector::try_from_f32(vec![1.0, -2.0, 3.5]).unwrap(),
+            SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap(),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            stmt_with_captured_columns(
+                &h,
+                vec![crate::conversion::vector::vector_column(
+                    3,
+                    value.base_type(),
+                )],
+                ColumnValues::Vector(value.clone()),
+            );
+            let mut elements = [99.0f32; 3];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 0,
+                base_type: 0,
+                data: elements.as_mut_ptr(),
+            };
+            let mut indicator = -1;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(2) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                ERR_VECTOR_BUFFER_SIZE,
+            );
+            assert_eq!(elements, [99.0; 3]);
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(elements, [1.0, -2.0, 3.5]);
+            assert_eq!(indicator, buffer_size(3) as SqlLen);
+            assert_eq!(header.dimensions, 3);
+            assert_eq!(
+                header.base_type,
+                i32::from(
+                    value.base_type()
+                        == mssql_tds::datatypes::sqldatatypes::VectorBaseType::Float16
+                )
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn vector_get_data_rejects_text_and_delivers_null_without_touching_struct() {
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        let vector_column = || {
+            vec![crate::conversion::vector::vector_column(
+                1,
+                VectorBaseType::Float32,
+            )]
+        };
+        stmt_with_captured_columns(
+            &h,
+            vector_column(),
+            ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0]).unwrap()),
+        );
+        let mut buffer = [0xcc_u8; 32];
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        stmt_with_captured_columns(&h, vector_column(), ColumnValues::Null);
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(buffer, [0xcc; 32]);
+    }
+
+    /// msodbcsql checks the conversion and the vector buffer size from the
+    /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
+    /// so a NULL row fails exactly as a value would.
+    #[test]
+    fn vector_get_data_checks_a_null_row_from_column_metadata() {
+        use crate::api::sqlstate::SQLSTATE_07006;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let cases: [(_, SqlUSmallInt, SqlSmallInt, usize, Option<[u8; 5]>); 6] = [
+            ("vector as char", 1, SQL_C_CHAR, 64, Some(SQLSTATE_07006)),
+            ("undersized vector", 1, SQL_C_SS_VECTOR, 4, Some(*b"22027")),
+            ("binary probe", 1, SQL_C_BINARY, 0, Some(*b"22027")),
+            (
+                "int as vector",
+                2,
+                SQL_C_SS_VECTOR,
+                64,
+                Some(SQLSTATE_07006),
+            ),
+            ("vector", 1, SQL_C_SS_VECTOR, buffer_size(3), None),
+            (
+                "float16 sized by its wire length",
+                1,
+                SQL_C_SS_VECTOR,
+                22,
+                None,
+            ),
+        ];
+        for (name, column, target, length, expected) in cases {
+            let h = TestHandles::with_env_dbc_stmt();
+            let base = if length == 22 {
+                VectorBaseType::Float16
+            } else {
+                VectorBaseType::Float32
+            };
+            let mut columns = vec![vector_column(3, base)];
+            columns.extend(int_columns(1));
+            stmt_with_captured_columns(&h, columns, ColumnValues::Null);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), ColumnValues::Null));
+            let mut buffer = [0u8; 64];
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    column,
+                    target,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            match expected {
+                Some(state) => {
+                    assert_eq!(rc, SQL_ERROR, "{name}");
+                    assert_eq!(
+                        stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                        state,
+                        "{name}"
+                    );
+                    assert_eq!(indicator, -7, "{name}: nothing is written");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{name}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{name}");
+                }
+            }
+        }
+    }
+
+    /// msodbcsql makes the metadata checks on the requested C type, so a
+    /// `SQL_C_DEFAULT` read skips them: a NULL returns `SQL_NULL_DATA` whatever
+    /// the buffer, and an undersized value fails in the vector conversion with
+    /// `22027` (`VectorConverter.h:94-100`, `:119`) without writing anything.
+    #[test]
+    fn vector_get_data_default_target_checks_capacity_only_for_a_value() {
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let value = ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap());
+        for (row, length, expected) in [
+            (ColumnValues::Null, 4, None),
+            (ColumnValues::Null, 20, None),
+            (value.clone(), 4, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value.clone(), 20, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value, buffer_size(3), None),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let is_null = matches!(row, ColumnValues::Null);
+            stmt_with_captured_columns(&h, vec![vector_column(3, VectorBaseType::Float32)], row);
+            let mut elements = [99.0f32; 3];
+            let mut buffer = [0xccu8; 64];
+            unsafe {
+                buffer
+                    .as_mut_ptr()
+                    .cast::<crate::api::odbc_types::SqlSsVectorLayout>()
+                    .write_unaligned(crate::api::odbc_types::SqlSsVectorLayout {
+                        dimensions: 0,
+                        base_type: 0,
+                        data: elements.as_mut_ptr(),
+                    })
+            };
+            let before = buffer;
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_DEFAULT,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            let case = format!("null={is_null} length={length}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            match expected {
+                Some(diagnostic) => {
+                    assert_eq!(rc, SQL_ERROR, "{case}");
+                    assert_last_diag(&stmt.inner.lock().unwrap().diag_records, diagnostic);
+                    assert_eq!(buffer, before, "{case}: nothing is written");
+                    assert_eq!(elements, [99.0; 3], "{case}");
+                }
+                None if is_null => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{case}");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(elements, [1.0, 2.0, 3.0], "{case}");
+                }
+            }
+        }
     }
 
     fn client_code_page(h: &TestHandles, code_page: u32, warn: bool) {
@@ -7340,6 +7830,50 @@ mod tests {
         assert_eq!(value, 42);
     }
 
+    #[test]
+    fn buffered_vector_binary_probe_is_a_buffer_size_error_and_retains_value() {
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        let value =
+            mssql_tds::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap();
+        stmt_with_buffered_values(&h, vec![ColumnValues::Vector(value)]);
+        let mut indicator: SqlLen = -7;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                std::ptr::null_mut(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+
+        let mut bytes = vec![0u8; buffer_size(2)];
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(indicator, buffer_size(2) as SqlLen);
+        let result =
+            unsafe { crate::conversion::vector::read(bytes.as_mut_ptr().cast(), indicator) }
+                .unwrap();
+        assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
+    }
+
     /// The buffered fast path in `sql_get_data_safe` answers the probe before
     /// `write_captured_column` is ever reached, so it needs its own coverage:
     /// the tests around `write_captured_column` all kept passing while this site
@@ -8450,11 +8984,7 @@ mod tests {
     fn get_data_time_column_as_default(version: OdbcVersion) -> (SqlReturn, SqlSsTime2Struct) {
         use mssql_tds::datatypes::column_values::SqlTime;
 
-        let h = TestHandles::with_env_dbc_stmt();
-        {
-            let env = unsafe { handle_from_raw::<EnvHandle>(h.env) };
-            env.inner.lock().unwrap().odbc_version = version;
-        }
+        let h = TestHandles::with_env_dbc_stmt_version(version as u32);
         // 13:45:30.1234567 in 100 ns ticks since midnight.
         let ticks = (13 * 3600 + 45 * 60 + 30) * 10_000_000 + 1_234_567;
         stmt_with_captured_column(
@@ -12793,68 +13323,155 @@ mod tests {
 
     #[test]
     fn json_restricted_targets_leave_the_row_available_for_retry() {
+        use crate::api::odbc_types::{
+            SQL_C_NUMERIC, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME, SQL_UNBIND,
+        };
+
+        for target in [
+            SQL_C_SLONG,
+            SQL_C_DOUBLE,
+            SQL_C_NUMERIC,
+            SQL_C_GUID,
+            SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME,
+            SQL_C_TYPE_TIMESTAMP,
+            SQL_C_SS_TIME2,
+            SQL_C_SS_TIMESTAMPOFFSET,
+        ] {
+            let (h, _server) =
+                open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut output = [0xcc_u8; 32];
+            let mut ind = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLBindCol(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_SUCCESS,
+                "target {target}"
+            );
+            assert_eq!(unsafe { crate::api::exports::SQLFetch(h.stmt) }, SQL_ERROR);
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFreeStmt(h.stmt, SQL_UNBIND) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_ERROR,
+                "target {target}"
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                read_plp_test_chunk(&h, SQL_C_CHAR, &mut output),
+                (SQL_SUCCESS, 2)
+            );
+            assert_eq!(&output[..3], b"{}\0", "target {target}");
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+        }
+    }
+
+    #[test]
+    fn json_restricted_targets_precede_row_position_checks() {
         let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
-        let mut value = -123_i32;
-        let mut ind = -99;
-        assert_eq!(
-            unsafe {
-                crate::api::exports::SQLBindCol(
-                    h.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut ind,
-                )
-            },
-            SQL_SUCCESS
-        );
-        assert_eq!(unsafe { crate::api::exports::SQLFetch(h.stmt) }, SQL_ERROR);
-        assert_eq!((value, ind), (-123, -99));
-        assert_eq!(
-            unsafe { crate::api::exports::SQLFreeStmt(h.stmt, crate::api::odbc_types::SQL_UNBIND) },
-            SQL_SUCCESS
-        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let assert_restricted = || {
+            let mut output = [0xcc_u8; 32];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_DOUBLE,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32]);
+            assert_eq!(indicator, -99);
+        };
+        assert_restricted();
         assert_eq!(
             unsafe { crate::api::exports::SQLFetch(h.stmt) },
             SQL_SUCCESS
         );
         assert_eq!(
-            unsafe {
-                crate::api::exports::SQLGetData(
-                    h.stmt,
-                    1,
-                    SQL_C_SLONG,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut ind,
-                )
-            },
-            SQL_ERROR
-        );
-        assert_eq!((value, ind), (-123, -99));
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        assert_eq!(
-            stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            *b"07006"
-        );
-        assert_eq!(
-            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0xcc; 8]),
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0; 8]),
             (SQL_SUCCESS, 2)
         );
+        assert_restricted();
+        let mut following = 0_i32;
+        let mut indicator = -99;
         assert_eq!(
             unsafe {
                 crate::api::exports::SQLGetData(
                     h.stmt,
-                    1,
+                    2,
                     SQL_C_SLONG,
-                    (&raw mut value).cast(),
+                    (&raw mut following).cast(),
                     4,
-                    &mut ind,
+                    &mut indicator,
                 )
             },
-            SQL_NO_DATA
+            SQL_SUCCESS
         );
+        assert_eq!(following, 42);
+        assert_restricted();
     }
 
     #[test]
@@ -12946,6 +13563,7 @@ mod tests {
 
     #[test]
     fn unnegotiated_json_result_fails_exported_execution() {
+        use crate::api::odbc_types::{SQL_ATTR_CONNECTION_DEAD, SQL_CD_TRUE};
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
         let h = TestHandles::with_env_dbc_stmt();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -12966,7 +13584,29 @@ mod tests {
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_eq!(
             stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            *b"HY000"
+            *b"08S01"
+        );
+        let mut dead = 0_u32;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_ATTR_CONNECTION_DEAD,
+                    (&raw mut dead).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(dead, SQL_CD_TRUE);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_ERROR
+        );
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"08S01"
         );
     }
 
