@@ -862,8 +862,6 @@ TEST_F(GetInfoLiveTest, WorkItem48149U16ValuesMatchMsodbcsql) {
         {SQL_NULL_COLLATION, SQL_NC_LOW, "SQL_NULL_COLLATION"},
         {SQL_CORRELATION_NAME, SQL_CN_ANY, "SQL_CORRELATION_NAME"},
         {SQL_GROUP_BY, SQL_GB_GROUP_BY_CONTAINS_SELECT, "SQL_GROUP_BY"},
-        {SQL_IDENTIFIER_CASE, SQL_IC_MIXED, "SQL_IDENTIFIER_CASE"},
-        {SQL_QUOTED_IDENTIFIER_CASE, SQL_IC_MIXED, "SQL_QUOTED_IDENTIFIER_CASE"},
         {SQL_MAX_CATALOG_NAME_LEN, 128, "SQL_MAX_CATALOG_NAME_LEN"},
         {SQL_MAX_COLUMNS_IN_GROUP_BY, 0, "SQL_MAX_COLUMNS_IN_GROUP_BY"},
         {SQL_MAX_COLUMNS_IN_INDEX, 16, "SQL_MAX_COLUMNS_IN_INDEX"},
@@ -1303,6 +1301,14 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
     EXPECT_EQ(SQL_SUCCESS, rc);
 }
 
+// AB#49812: the identifier case follows the login database's collation, so the
+// suite may run against a case-sensitive ODBC_TEST_DATABASE.
+TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
+    const SQLUSMALLINT expected =
+        QueryScalarString(stmt_, kIgnoresCaseQuery) == "1" ? SQL_IC_MIXED : SQL_IC_SENSITIVE;
+    ExpectIdentifierCase(dbc_, expected, "login database");
+}
+
 // AB#49812: both drivers answer SQL_IC_SENSITIVE once the connection has used a
 // database whose collation compares case-sensitively, and keep answering it
 // after moving back: msodbcsql sets the flag from each database collation and
@@ -1310,8 +1316,8 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
 // belongs to the connection, so a fresh one starts case-insensitive again.
 TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
     if (QueryScalarString(stmt_, kIgnoresCaseQuery) != "1") {
-        GTEST_SKIP() << "the login database is case-sensitive, so every connection "
-                        "starts at SQL_IC_SENSITIVE";
+        GTEST_SKIP() << "the login database is case-sensitive, so every connection starts "
+                        "at SQL_IC_SENSITIVE; IdentifierCaseMatchesTheLoginDatabase covers it";
     }
     const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
     CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
