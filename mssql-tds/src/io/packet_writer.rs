@@ -1141,6 +1141,9 @@ pub(crate) mod tests {
         pub(crate) reset_mode: ResetConnectionMode,
         pub(crate) reset_dispatched: bool,
         blocking_send: Option<Duration>,
+        /// When `true` on a non-atomic writer, `send` parks pending to simulate
+        /// a byte-stream write cancelled mid-packet.
+        pend_non_atomic_send: bool,
         /// `Some` makes sends atomic, as on an `[MC-SMP]` session.
         atomic_stall: Option<CommitStall>,
         committed: bool,
@@ -1154,8 +1157,16 @@ pub(crate) mod tests {
                 reset_mode: ResetConnectionMode::None,
                 reset_dispatched: false,
                 blocking_send: None,
+                pend_non_atomic_send: false,
                 atomic_stall: None,
                 committed: false,
+            }
+        }
+
+        pub(crate) fn pending_non_atomic(size: u32) -> Self {
+            Self {
+                pend_non_atomic_send: true,
+                ..Self::new(size)
             }
         }
 
@@ -1180,6 +1191,9 @@ pub(crate) mod tests {
                 if let CommitStall::CommitThenFail(error) = stall {
                     return Err(error());
                 }
+                std::future::pending::<()>().await;
+            }
+            if self.pend_non_atomic_send {
                 std::future::pending::<()>().await;
             }
             if let Some(duration) = self.blocking_send {
@@ -2564,6 +2578,37 @@ pub(crate) mod tests {
         assert!(mock.take_reset_dispatched());
         assert!(!mock.take_last_send_committed());
         assert_eq!(mock.data.len(), 12);
+    }
+
+    /// Control for non-atomic byte-stream transports (`atomic_packet_sends() == false`):
+    /// dropping a pending send future mid-packet must still leave `send_incomplete()`
+    /// set so the caller retires the stream rather than attempting IGNORE or reuse.
+    #[tokio::test]
+    async fn dropped_non_atomic_send_marks_packet_incomplete() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        for final_packet in [false, true] {
+            let mut mock = MockNetworkWriter::pending_non_atomic(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                poll_pending_then_drop(writer.finalize());
+            } else {
+                poll_pending_then_drop(writer.write_async(&[0xAB; 9]));
+            }
+            let message = writer.take_message();
+            drop(writer);
+            assert!(message.send_incomplete(), "final_packet={final_packet}");
+            assert!(!message.nothing_sent(), "final_packet={final_packet}");
+            assert!(!message.message_complete(), "final_packet={final_packet}");
+            assert!(!mock.take_reset_dispatched(), "final_packet={final_packet}");
+        }
     }
 
     /// A send that fails after committing its packet, as every frame an aborted
