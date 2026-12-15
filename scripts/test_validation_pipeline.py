@@ -2813,7 +2813,7 @@ def test_macos_hosted_path_has_no_aces_or_vpn_pieces():
         assert needle not in text
 
 
-def test_only_internal_non_pr_validation_takes_the_remote_macos_path():
+def test_internal_non_pr_validation_and_main_ci_take_the_remote_macos_path():
     entry = yaml.safe_load(
         (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
     )
@@ -2824,8 +2824,11 @@ def test_only_internal_non_pr_validation_takes_the_remote_macos_path():
     assert internal["${{ if ne(variables['Build.Reason'], 'PullRequest') }}"] == {
         "macOSRemoteSql": True
     }
-    ci = (_ROOT / ".pipeline" / "validation-pipeline-ci.yml").read_text(encoding="utf-8")
-    assert "macOSRemoteSql" not in ci
+    ci = yaml.safe_load(
+        (_ROOT / ".pipeline" / "validation-pipeline-ci.yml").read_text(encoding="utf-8")
+    )
+    assert ci["pr"] == "none"
+    assert ci["stages"][0]["parameters"]["macOSRemoteSql"] is True
 
 
 def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
