@@ -24,6 +24,14 @@ impl<'a> BorrowedCell<'a> {
     }
 
     fn eligible(&self, column: &BulkCopyColumnMetadata) -> bool {
+        // Keep small materialized cells out of the fixed-size staging buffers.
+        let length = match self {
+            Self::Binary(bytes) => bytes.len(),
+            Self::Text(text) | Self::Xml(text) => text.len(),
+        };
+        if length <= 64 * 1024 {
+            return false;
+        }
         !column.is_encrypted
             && column.length_type.is_plp()
             && matches!(
