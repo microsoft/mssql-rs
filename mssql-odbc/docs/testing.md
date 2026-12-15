@@ -53,6 +53,10 @@ exported deferred regressions pin whole-code-unit copying, per-contribution
 odd-byte flooring, and acceptance of unmatched WCHAR surrogates. CHAR uses
 non-strict `ToUtf16` decoding; Unix replacement and invalid-DBCS consumption
 follow `xplat/include/Globalization.h`'s `DefaultWChar` and `Convert`.
+Recovery tests distinguish iconv errors from successful platform conversion:
+Darwin consumes CP932 `61 82 20 62` as `ab`, whereas glibc reports the invalid
+pair and enters default-character recovery. Fixed-output tests pin both paths;
+these observations do not measure a native-driver build on Darwin.
 The source reference is `feature/JsonFeature` revision
 `3f85a26073051fe14fb1c1da19d18211d1bdb95e`.
 These are source readings, not measured retail parity. Run both driver legs against a

@@ -158,16 +158,19 @@ Their descriptors retain that type; the TVP wire metadata and values use
 `SQL_C_CHAR` uses the connection's client encoding, `SQL_C_WCHAR` uses
 UTF-16LE, and `SQL_C_BINARY` uses UTF-8, not UTF-16LE or the client code page.
 `SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`. Like ordinary TVP text, CHAR input
-uses non-strict client decoding, replacing malformed bytes with the platform
-codec's default character. WCHAR input copies complete UTF-16 code units,
-including unmatched surrogates, and drops an odd trailing byte from a bound
-value or each `SQLPutData` contribution. Invalid binary UTF-8 fails with
+uses non-strict client decoding, preserving the platform codec's output and
+substituting its default character when it reports invalid input. WCHAR input
+copies complete UTF-16 code units, including unmatched surrogates, and drops
+an odd trailing byte from a bound value or each `SQLPutData` contribution.
+Invalid binary UTF-8 fails with
 `22018`. SQL Server validates JSON syntax.
 
-Unix legacy-code-page recovery follows the native converter: an invalid
-sequence can consume the following non-NUL byte, even in a single-byte code
-page. For example, CP1253 bytes `D2 78` become `?`, not `?x`. Do not rely on
-malformed CHAR input preserving subsequent bytes.
+Unix legacy-code-page recovery follows the native converter: when iconv
+reports an invalid sequence, recovery can consume the following non-NUL byte,
+even in a single-byte code page. For example, on glibc CP1253 bytes `D2 78`
+become `?`, not `?x`. Darwin's system codec can instead discard an invalid
+sequence without reporting an error: CP932 bytes `61 82 20 62` produce `ab`.
+Do not rely on malformed CHAR input preserving subsequent bytes.
 
 These rules follow the descriptor rewrite in native `feature/JsonFeature`'s
 `sqlcmisc.cpp` and `sqlccmd.cpp`, at the revision cited above, rather than

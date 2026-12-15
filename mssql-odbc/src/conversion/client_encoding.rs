@@ -179,9 +179,9 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
-    fn non_strict_legacy_decode_matches_native_invalid_sequence_consumption() {
+    fn non_strict_legacy_decode_recovers_reported_invalid_sequences() {
         let encoding = ClientEncoding::for_code_page(932).unwrap();
         for (bytes, expected) in [
             (&b"a\x82 b"[..], "a\u{30fb}b"),
@@ -199,6 +199,15 @@ mod tests {
             encoding.decode_lossy(b"{\"k\":\"\xd2x\"}").unwrap(),
             "{\"k\":\"?\"}"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_strict_legacy_decode_retains_darwin_system_conversion() {
+        // Darwin consumes this pair without EILSEQ. Globalization.h::Convert
+        // preserves successful iconv output rather than adding a default.
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        assert_eq!(encoding.decode_lossy(b"a\x82 b").unwrap(), "ab");
     }
 
     #[test]
