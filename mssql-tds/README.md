@@ -75,14 +75,6 @@ Low-level pool implementers use `TdsClient::initialize_session` for the fixed
 isolation SET and complete response drain without reconnecting. It does not
 expose a recovery switch or change recovery for later application commands.
 
-## Login telemetry
-
-LOGIN7 sends USERAGENT V2. Before connecting, drivers can set
-`context.user_agent.application_id` (16-bit middleware ID) and
-`context.user_agent.driver_properties` (64-bit driver-defined flags).
-Both default to zero. These values are self-reported telemetry, not proof of
-identity, and do not change the application name.
-
 ## Feature flags
 
 | Feature | Default | Purpose |
