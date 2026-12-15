@@ -558,8 +558,8 @@ fn process_keys_are_private() {
 
 // Hex letters make the uppercase spelling a real normalization case.
 const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-const SYSTEM_PRINCIPAL_ID: &str = "11111111-2222-3333-4444-555555555555";
-const OTHER_SYSTEM_PRINCIPAL_ID: &str = "21111111-2222-3333-4444-555555555555";
+const SYSTEM_PRINCIPAL_ID: &str = "abcdefab-1234-4abc-8def-abcdefabcdef";
+const OTHER_SYSTEM_PRINCIPAL_ID: &str = "fedcbafe-4321-4cba-8fed-fedcbafedcba";
 
 fn identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
     [
