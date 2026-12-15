@@ -608,6 +608,24 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   mode branches it applies to and check every sibling branch and `Validate` bullet for
   contradictions. Also verify conditional requirements state their trigger rather than calling
   the field `optional`, which reads as discretionary.
+- **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
+  CLI calls bypass scripted teardown.** When a pipeline change moves a pull or setup step
+  ahead of intervening wrapper steps (such as container runners that prune unused images
+  under disk pressure), ask whether the resource stays referenced until the consumer step
+  and is released on both success and early failure. In CI startup helpers, check that
+  preflight, launch, readiness, diagnostics, and cleanup are all bounded and share one
+  absolute deadline capped inside the outer step timeout, tested with a real pruning
+  trigger and delayed/stalled CLI calls whose injected delays alone exceed the budget
+  without relying on incidental polling overhead. Also audit the wall-clock cost of new
+  serial CI helper tests: mocked tests hitting production poll/kill-grace sleeps
+  (`sleep 2` / `sleep 5`) can add minutes to the job's critical path instead of using
+  validated fast overrides and minimal budget-exceeding delays. When testing timeouts on
+  whole-second clocks (`date +%s`), check that no `1s` budget can truncate to `0` before
+  the tested command starts or expire a nominally-succeeding call that shares a per-call
+  timeout with a hanging call (use `>= 2–3s`), that tests never assert a single branch
+  message or multi-iteration count against a live deadline shared by multiple bounded
+  calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
+  elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
 
 ## Reviewing Alongside Other Reviewers
 

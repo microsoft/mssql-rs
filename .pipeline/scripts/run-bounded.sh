@@ -37,8 +37,24 @@ _run_bounded_cleanup() {
   exit "$sig_exit"
 }
 
+_run_bounded_validate_positive_seconds() {
+  local name=$1 value=$2
+  # Bash 3.2 requires unquoted regexes in [[ =~ ]]. Reject empty, zero,
+  # leading-zero integers, negative, non-numeric, or multiline values.
+  if [[ $value == *$'\n'* ]] \
+      || [[ ! $value =~ ^(0\.[0-9]+|[1-9][0-9]*(\.[0-9]+)?)$ ]] \
+      || [[ ! $value =~ [1-9] ]]; then
+    echo "##[error]$name must be a positive number of seconds, got '$value'" >&2
+    return 2
+  fi
+}
+
 run_bounded() {
   local limit=$1 pid='' deadline result='' previous_term previous_int previous_hup previous_job
+  local poll_interval="${RUN_BOUNDED_POLL_SECONDS-2}"
+  local kill_grace="${RUN_BOUNDED_KILL_GRACE_SECONDS-5}"
+  _run_bounded_validate_positive_seconds RUN_BOUNDED_POLL_SECONDS "$poll_interval" || return $?
+  _run_bounded_validate_positive_seconds RUN_BOUNDED_KILL_GRACE_SECONDS "$kill_grace" || return $?
   shift
   previous_term=$(trap -p TERM)
   previous_int=$(trap -p INT)
@@ -62,13 +78,13 @@ run_bounded() {
     if [ "$(date +%s)" -ge "$deadline" ]; then
       echo "##[warning]'$1' exceeded ${limit}s — terminating"
       kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-      sleep 5
+      sleep "$kill_grace"
       kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       result=124
       break
     fi
-    sleep 2
+    sleep "$poll_interval"
   done
   if [ -z "$result" ]; then
     if wait "$pid"; then result=0; else result=$?; fi

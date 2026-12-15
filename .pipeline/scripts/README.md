@@ -400,6 +400,11 @@ on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
 process group before exiting (`143`, `130`, or `129`), allowing any caller
 `EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
 
+**Environment overrides (for tests):** `RUN_BOUNDED_POLL_SECONDS` (default `2`)
+and `RUN_BOUNDED_KILL_GRACE_SECONDS` (default `5`) accept positive decimal
+seconds and fail closed with exit `2` before spawning the command or mutating
+signal traps when invalid. Covered by `test_run_bounded.py`.
+
 ### configure-macos-dns.sh
 Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
 `192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
@@ -594,6 +599,29 @@ runs, and a healthy readiness wait maxes out at 157s over 97 runs. An earlier
 `READY_TIMEOUT_SECONDS` (240), `MAX_START_ATTEMPTS` (3),
 `PROBE_LOGIN_TIMEOUT_SECONDS` (5), `PROBE_INTERVAL_SECONDS` (3).
 
+### start-sql-server-linux.sh
+Pulls and starts the Linux x64 SQL Server test container in
+`build-template-container.yml` via two subcommands:
+
+```bash
+start-sql-server-linux.sh pull
+start-sql-server-linux.sh start
+```
+
+`pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
+(default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`,
+and pins the pulled image with a stopped `sqlserver-image-hold` container
+(`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
+prunes (`docker image prune -af`) cannot delete it before `start` runs.
+`start` charges preflight file/image/network checks, `docker rm`/`docker run
+--pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
+absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
+`DIAGNOSTICS_TIMEOUT_SECONDS` and `CLEANUP_TIMEOUT_SECONDS`, and releases
+`sqlserver-image-hold` once `sqlserver` is ready (or on failure; `Cleanup Docker
+resources` also removes it on early step failures).
+Covered by `test_start_sql_server_linux.py`.
+
 ### background-step.sh
 Runs a command detached from one pipeline step and joins it in a later one:
 
@@ -613,7 +641,7 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-The macOS jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure, builds, and reporting:
 
 - `sql-setup-template.yml` boots Colima and SQL Server in the background while
   the Rust test binaries compile. The job joins them
@@ -625,6 +653,10 @@ The macOS jobs use it to overlap infrastructure, builds, and reporting:
 - `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
   Cobertura report while the ODBC e2e suite runs. The job then joins and
   publishes it.
+- `build-template-container.yml` (Linux x64 PRs) overlaps
+  `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
+  `Check Format`, joins before `Start SQL Server in Docker`, and stops any
+  unfinished pull in `Cleanup Docker resources`.
 
 ## Pipeline Integration
 
