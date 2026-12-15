@@ -75,7 +75,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   and preserve the compatibility boundary? Test the selector on both sides and compare the
   live detection path with an independent OS version source. Gate live calls in tests when an
   API is unavailable below the selected format's OS support floor; keep pure layout and selector
-  assertions runnable on both sides.
+  assertions runnable on both sides. On a host supporting the modern format, exercise the live
+  oracle through the production acquisition entry point and verify that dispatching to the legacy
+  layout fails the comparison; a helper called with a forced format does not cover wiring.
 - For each native credential layout, assert every security-relevant field (version, flags and
   enabled protocols) for every policy kind; successful acquisition alone does not verify them.
 - For native API error paths, can a deterministic failure verify that the returned error keeps

@@ -91,6 +91,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       reached;
     - the input takes another route than the one named (handled inline where the test means
       queued, or before the state the test set up exists);
+    - the test calls a lower-level helper with an explicitly forced selector or format instead
+      of the production entry point, so the dispatch wiring can be wrong while the helper's
+      result still satisfies the assertion;
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
       a rollback, a write error ahead of an end of stream, a later check rejecting the same input);
     - a timeout guard (e.g. tokio's `Timeout`) polls its inner future once more on expiry, so a
@@ -117,9 +120,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     host state, with distinct fixtures or a platform-independent source/assertion check, and
     retain the host-dependent check only as a separate integration smoke.
     *Fix:* drive the real state transition and verify both sides of the branch (hit vs. miss, fast
-    path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
-    frame trace — not only the outcome, and count wakes on the future's own waker. Removing the
-    guarded branch must fail the test, and each gate needs a test that drives it to its failure.
+    path vs. fallback, stale vs. current). For selector wiring, call through the production entry
+    point and mutate its dispatch to the alternate branch; a forced-format helper call proves only
+    the helper. Assert the path taken — a probe, counter, exact error or frame trace — not only the
+    outcome, and count wakes on the future's own waker. Removing the guarded branch must fail the
+    test, and each gate needs a test that drives it to its failure.
     Pair custom compatibility or validation heuristics with valid edge-case controls that the real
     target accepts so over-broad rules do not produce false positives.
     Assert the negotiated configuration (e.g. `is_encrypted()`) where the environment guarantees

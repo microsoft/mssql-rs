@@ -359,6 +359,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   test invokes an API newer than the running OS even when production selects a fallback. Gate
   live calls by the detected production format and keep pure layout and selector assertions
   runnable across the compatibility boundary.
+- **A selector test can bypass production dispatch.** If the test calls a lower-level helper
+  with a forced format, can the production entry point choose the wrong branch and still pass?
+  Require a live assertion through that entry point and falsify it by redirecting dispatch to
+  the alternate format.
 - **A refactor can remove an invariant comment while leaving the invariant in force.** When a
   diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
   the invariant still needs explanation at its new location; retain or move non-obvious rationale,

@@ -381,10 +381,6 @@ fn credential_acquisition_result(
 mod tests {
     use super::*;
 
-    fn modern_credentials_supported(format: CredentialFormat) -> bool {
-        format == CredentialFormat::Modern
-    }
-
     fn supported_protocols(cred: &CredHandle, kind: CredKind) -> u32 {
         // SAFETY: the output contains only a protocol bitmask.
         let mut protocols: Identity::SecPkgCred_SupportedProtocols = unsafe { std::mem::zeroed() };
@@ -421,9 +417,9 @@ mod tests {
 
     #[test]
     fn modern_credentials_keep_os_protocol_defaults_when_supported() {
-        if !modern_credentials_supported(
-            CredentialFormat::current().expect("detect credential format"),
-        ) {
+        if CredentialFormat::current().expect("detect credential format")
+            != CredentialFormat::Modern
+        {
             return;
         }
 
@@ -432,8 +428,8 @@ mod tests {
             CredKind::ManualValidate,
             CredKind::AutoValidate,
         ] {
-            let modern = acquire_client_cred_with_format(kind, CredentialFormat::Modern)
-                .unwrap_or_else(|e| panic!("modern acquire {kind:?} failed: {e}"));
+            let modern = acquire_client_cred(kind)
+                .unwrap_or_else(|e| panic!("production acquire {kind:?} failed: {e}"));
             // SAFETY: zero is valid for the optional SCH_CREDENTIALS fields.
             let mut reference: Identity::SCH_CREDENTIALS = unsafe { std::mem::zeroed() };
             reference.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
@@ -461,12 +457,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-    }
-
-    #[test]
-    fn modern_live_credential_test_is_gated_by_format_support() {
-        assert!(!modern_credentials_supported(CredentialFormat::Legacy));
-        assert!(modern_credentials_supported(CredentialFormat::Modern));
     }
 
     #[test]

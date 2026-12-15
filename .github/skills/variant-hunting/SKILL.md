@@ -37,7 +37,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      For OS-version-dependent APIs, cover both sides of the production cutoff and verify live
      version detection against an independent OS source, not only a pure selector helper. Gate
      live test calls to APIs by the host's supported format; keep pure layout assertions runnable
-     on older supported systems.
+     on older supported systems. On a host above the cutoff, drive the production entry point
+     and falsify its dispatch by forcing the fallback format.
      For snapshot/restore logic, cross initially absent vs pre-existing state (including
      pre-existing but empty, so existence is recorded separately from content), missing vs
      present values, each stored value type (including forms a convenience reader rewrites,
