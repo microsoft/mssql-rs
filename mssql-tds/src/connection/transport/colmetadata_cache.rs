@@ -59,6 +59,8 @@ impl ColMetadataCache {
         match slot.as_deref_mut() {
             Some(cache) => {
                 cache.payload.clear();
+                // Amortized growth could double the retained capacity past the cap.
+                cache.payload.reserve_exact(payload.len());
                 cache.payload.extend_from_slice(payload);
                 cache.column_encryption_supported = column_encryption_supported;
                 cache.metadata = Arc::clone(metadata);
@@ -146,9 +148,15 @@ mod tests {
 
     #[test]
     fn payloads_over_the_cap_are_not_cached() {
-        let mut slot = Some(cached(&[1], false));
+        let mut slot = Some(cached(&[7; MAX_PAYLOAD_BYTES - 1], false));
         ColMetadataCache::store(&mut slot, &[7; MAX_PAYLOAD_BYTES], false, &metadata());
-        assert_eq!(slot.as_ref().unwrap().payload.len(), MAX_PAYLOAD_BYTES);
+        let payload = &slot.as_ref().unwrap().payload;
+        assert_eq!(payload.len(), MAX_PAYLOAD_BYTES);
+        assert!(
+            payload.capacity() <= MAX_PAYLOAD_BYTES,
+            "{}",
+            payload.capacity()
+        );
 
         ColMetadataCache::store(&mut slot, &[7; MAX_PAYLOAD_BYTES + 1], false, &metadata());
         assert!(slot.is_none());
