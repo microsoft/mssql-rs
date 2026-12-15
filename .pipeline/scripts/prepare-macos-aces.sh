@@ -8,7 +8,8 @@
 # UsePythonVersion@0 cannot resolve a version there. This provides Python from
 # Homebrew in a venv (Homebrew's own interpreter refuses pip installs under
 # PEP 668) and OpenSSL 3 (the system LibreSSL lacks the OAEP options that
-# sql-host/poll-for-endpoint.sh uses).
+# sql-host/poll-for-endpoint.sh uses), plus unixODBC, which hosted images ship and the
+# mssql-python ddbc_bindings build needs for sql.h.
 #
 # Optional env: ACES_PYTHON_VERSION (default 3.13), ACES_INSTALL_PWSH (true to
 # install PowerShell when missing), AGENT_TEMPDIRECTORY.
@@ -29,7 +30,7 @@ brew --version | head -n 1
 
 export HOMEBREW_NO_AUTO_UPDATE=1
 export HOMEBREW_NO_INSTALL_CLEANUP=1
-brew install "python@${py_ver}" openssl@3
+brew install "python@${py_ver}" openssl@3 unixodbc
 if [ "${ACES_INSTALL_PWSH:-false}" = "true" ] && ! command -v pwsh >/dev/null 2>&1; then
     brew install --cask powershell
 fi
