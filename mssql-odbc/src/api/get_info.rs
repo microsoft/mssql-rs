@@ -979,7 +979,9 @@ fn sql_get_info_w_safe(
         // collation sets and nothing clears (`sqlcinfo.cpp:1082-1094`,
         // `sqlctokn.cpp:2994-2998`). Its `QuotedId=No` branch, which leaves
         // `SQL_QUOTED_IDENTIFIER_CASE` at 0, has no counterpart here: this
-        // driver keeps quoted identifiers on.
+        // driver keeps quoted identifiers on. The DBC copy is kept current at
+        // connect, lease return and parking; the parked client is read as
+        // well so that a future path updating it in place cannot go unseen.
         odbc::SQL_IDENTIFIER_CASE | odbc::SQL_QUOTED_IDENTIFIER_CASE => {
             let case_sensitive = state.case_sensitive_collation_seen
                 || state
@@ -2798,8 +2800,9 @@ mod tests {
         stop();
     }
 
-    /// A connection that logs straight in to a case-sensitive database has
-    /// returned no lease yet, so the parked client answers for itself.
+    /// Defense in depth: every production path that installs, returns or parks
+    /// a client also updates the DBC copy, but a parked client that reports a
+    /// case-sensitive collation is still believed.
     #[test]
     fn identifier_case_reads_the_parked_client() {
         use mssql_tds::test_client_support::tds_client_from_tokens;
