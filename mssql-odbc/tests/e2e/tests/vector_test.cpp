@@ -237,7 +237,7 @@ TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {
             ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, sizeof(ipd), nullptr),
                           SQL_HANDLE_STMT, stmt_);
             ASSERT_SQL_OK(SQLSetDescField(ipd, 1, static_cast<SQLSMALLINT>(SQL_CA_SS_VECTOR_DIMENSION),
-                                          reinterpret_cast<SQLPOINTER>(9), 0),
+                                          reinterpret_cast<SQLPOINTER>(9), SQL_IS_SMALLINT),
                           SQL_HANDLE_DESC, ipd);
             auto sql = ODBCTestUtils::ToSqlTStr("SELECT ?");
             ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
@@ -247,7 +247,7 @@ TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {
             // Rust driver's specific vector-buffer diagnostic instead.
             EXPECT_EQ(reference && c_type == SQL_C_BINARY && !wrong_buffer_length
                           ? "HY090" : "22027", StmtDiagState());
-            SQLULEN dimension = 0;
+            SQLSMALLINT dimension = 0;
             ASSERT_SQL_OK(SQLGetDescField(ipd, 1, static_cast<SQLSMALLINT>(SQL_CA_SS_VECTOR_DIMENSION),
                                           &dimension, 0, nullptr),
                           SQL_HANDLE_DESC, ipd);
