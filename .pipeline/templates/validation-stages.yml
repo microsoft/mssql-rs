@@ -180,12 +180,14 @@ stages:
           $scripts = Join-Path $venv 'Scripts'
           $env:VIRTUAL_ENV = $venv
           $env:PATH = "$scripts;$env:PATH"
-          & $python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
+          & $python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0' pyarrow
           if ($LASTEXITCODE -ne 0) { throw "Python test dependencies failed to install (exit $LASTEXITCODE)" }
           Push-Location mssql-py-core
           try {
             maturin develop
             if ($LASTEXITCODE -ne 0) { throw "mssql-py-core build failed (exit $LASTEXITCODE)" }
+            & $python -m pytest tests/test_bulkcopy_tls_oracle.py -q --tb=short
+            if ($LASTEXITCODE -ne 0) { throw "Bulk-copy TLS oracle tests failed (exit $LASTEXITCODE)" }
             & $python tests/run_platform_lifecycle_tests.py
             if ($LASTEXITCODE -ne 0) { throw "Cross-platform Python lifecycle tests failed (exit $LASTEXITCODE)" }
           }

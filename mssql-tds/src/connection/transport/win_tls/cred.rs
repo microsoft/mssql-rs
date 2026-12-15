@@ -297,6 +297,14 @@ fn legacy_client_cred(flags: u32) -> Identity::SCHANNEL_CRED {
     cred
 }
 
+fn modern_client_cred(flags: u32) -> Identity::SCH_CREDENTIALS {
+    // SAFETY: Schannel permits zero for the optional fields.
+    let mut cred: Identity::SCH_CREDENTIALS = unsafe { std::mem::zeroed() };
+    cred.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
+    cred.dwFlags = flags;
+    cred
+}
+
 fn acquire_client_cred_with_format(
     kind: CredKind,
     format: CredentialFormat,
@@ -308,13 +316,11 @@ fn acquire_client_cred_with_format(
     // fields and remain alive through the call. Their version tags match their
     // layouts. The returned handle is initialised only on SEC_E_OK.
     unsafe {
-        let mut modern: Identity::SCH_CREDENTIALS;
+        let modern: Identity::SCH_CREDENTIALS;
         let legacy: Identity::SCHANNEL_CRED;
         let cred_data: *const std::ffi::c_void = match format {
             CredentialFormat::Modern => {
-                modern = std::mem::zeroed();
-                modern.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
-                modern.dwFlags = cred_flags;
+                modern = modern_client_cred(cred_flags);
                 ptr::from_ref(&modern).cast()
             }
             CredentialFormat::Legacy => {
@@ -374,6 +380,23 @@ fn credential_acquisition_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_credentials_preserve_version_and_flags_for_each_kind() {
+        for kind in [
+            CredKind::NoValidate,
+            CredKind::ManualValidate,
+            CredKind::AutoValidate,
+        ] {
+            let modern = modern_client_cred(cred_flags_for(kind));
+            assert_eq!(
+                modern.dwVersion,
+                Identity::SCH_CREDENTIALS_VERSION,
+                "{kind:?}"
+            );
+            assert_eq!(modern.dwFlags, cred_flags_for(kind), "{kind:?}");
+        }
+    }
 
     #[test]
     fn credential_format_matches_windows_api_availability() {
