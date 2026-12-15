@@ -34,6 +34,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
      For documented platform selectors, check versions on both sides of each boundary and
      all related package READMEs.
+     For OS-version-dependent APIs, cover both sides of the production cutoff and verify live
+     version detection against an independent OS source, not only a pure selector helper.
      For snapshot/restore logic, cross initially absent vs pre-existing state (including
      pre-existing but empty, so existence is recorded separately from content), missing vs
      present values, each stored value type (including forms a convenience reader rewrites,

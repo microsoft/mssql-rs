@@ -374,6 +374,51 @@ mod tests {
     }
 
     #[test]
+    fn current_credential_format_matches_registry_build() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+        use windows::core::PCWSTR;
+
+        let subkey: Vec<u16> =
+            std::ffi::OsStr::new("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+        let value: Vec<u16> = std::ffi::OsStr::new("CurrentBuildNumber")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut buffer = [0u16; 32];
+        let mut buffer_size = std::mem::size_of_val(&buffer) as u32;
+        // SAFETY: the key/value strings and output buffer remain valid for the call.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                Some(&mut buffer_size),
+            )
+        };
+        assert_eq!(status.0, 0, "could not read CurrentBuildNumber");
+
+        let build_text = String::from_utf16_lossy(&buffer)
+            .trim_end_matches('\0')
+            .to_owned();
+        let build: u32 = build_text
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid CurrentBuildNumber {build_text:?}: {e}"));
+        let expected = CredentialFormat::for_windows_version(10, 0, build);
+        assert_eq!(
+            CredentialFormat::current().unwrap(),
+            expected,
+            "build {build}"
+        );
+    }
+
+    #[test]
     fn legacy_credentials_start_tls_handshake_for_each_kind() {
         use super::super::handshake::{Handshake, StepOutcome};
 

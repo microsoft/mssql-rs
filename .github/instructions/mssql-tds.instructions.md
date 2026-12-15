@@ -71,6 +71,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- For OS-version-dependent API selection, does the production path use the detected version
+  and preserve the compatibility boundary? Test the selector on both sides and compare the
+  live detection path with an independent OS version source.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).
