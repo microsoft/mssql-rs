@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+#
+# prepare-macos-aces.sh — first step of every macOS job on the ACES pool
+# (AcesShared, ImageOverride ACES_VM_SharedPool_Sequoia). Unlike the hosted
+# macOS-latest image, ACES has no Azure Pipelines tool cache, so
+# UsePythonVersion@0 cannot resolve a version there. This provides Python from
+# Homebrew in a venv (Homebrew's own interpreter refuses pip installs under
+# PEP 668) and OpenSSL 3 (the system LibreSSL lacks the OAEP options that
+# sql-host/poll-for-endpoint.sh uses).
+#
+# Optional env: ACES_PYTHON_VERSION (default 3.13), ACES_INSTALL_PWSH (true to
+# install PowerShell when missing), AGENT_TEMPDIRECTORY.
+
+set -euo pipefail
+
+py_ver="${ACES_PYTHON_VERSION:-3.13}"
+venv="${AGENT_TEMPDIRECTORY:-/tmp}/aces-python-${py_ver}"
+
+sw_vers || true
+uname -m
+xcode-select -p || echo "WARN: no Xcode command line tools path"
+if ! command -v brew >/dev/null 2>&1; then
+    echo "##vso[task.logissue type=error]Homebrew is not installed on this ACES image."
+    exit 1
+fi
+brew --version | head -n 1
+
+export HOMEBREW_NO_AUTO_UPDATE=1
+export HOMEBREW_NO_INSTALL_CLEANUP=1
+brew install "python@${py_ver}" openssl@3
+if [ "${ACES_INSTALL_PWSH:-false}" = "true" ] && ! command -v pwsh >/dev/null 2>&1; then
+    brew install --cask powershell
+fi
+
+"$(brew --prefix "python@${py_ver}")/bin/python${py_ver}" -m venv --clear "${venv}"
+"${venv}/bin/python" -m pip install --quiet --upgrade pip
+"${venv}/bin/python" --version
+
+# prependpath takes effect from the next step; later prepends win, so the venv
+# goes last to sit in front.
+echo "##vso[task.prependpath]$(brew --prefix openssl@3)/bin"
+echo "##vso[task.prependpath]${venv}/bin"
+echo "##vso[task.setvariable variable=HOMEBREW_NO_AUTO_UPDATE]1"
+
+for tool in curl nc sudo python3; do
+    command -v "${tool}" >/dev/null 2>&1 || { echo "##vso[task.logissue type=error]${tool} missing on ACES image."; exit 1; }
+done
+sudo -n true || echo "##vso[task.logissue type=warning]no passwordless sudo; the VPN connect step will fail."
+echo "ACES macOS agent prepared."

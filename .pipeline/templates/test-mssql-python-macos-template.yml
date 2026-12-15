@@ -1,22 +1,45 @@
 # Template for running mssql-python tests on macOS
 # Builds mssql-py-core + ddbc_bindings while SQL Server starts via Colima
 # (no TLS certs), then runs pytest with TrustServerCertificate=yes.
+#
+# remoteSql: true runs on an ACES agent instead, against the sql-host-template
+# instance `macos_py` over the P2S VPN (see macos-vpn-template.yml); the job
+# must map SQL_CREDENTIAL_GENERATION and a vpn-signer-template for `py_macos`
+# must run in the same stage.
+
+parameters:
+- name: remoteSql
+  type: boolean
+  default: false
 
 steps:
 - script: bash .pipeline/scripts/configure-macos-dns.sh
   displayName: 'Configure macOS fallback DNS'
 
-# Start infrastructure before the native builds; join before running tests.
-- template: sql-setup-template.yml
-  parameters:
-    buildTarget: MacOS
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-aces-prep-template.yml
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: request
+      clientId: py_macos
+      sentinelName: py_macos
+  # The hosted image ships rustup; ACES does not.
+  - template: install-dependencies.yml
+    parameters:
+      osType: MacOS
+      enableJsDeps: false
+- ${{ else }}:
+  # Start infrastructure before the native builds; join before running tests.
+  - template: sql-setup-template.yml
+    parameters:
+      buildTarget: MacOS
 
-# ── 1. Python & Cargo setup ──────────────────────────────────────────────────
-- task: UsePythonVersion@0
-  inputs:
-    versionSpec: '3.13'
-    addToPath: true
-  displayName: 'Use Python 3.13 on macOS'
+  # ── 1. Python & Cargo setup ────────────────────────────────────────────────
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.13'
+      addToPath: true
+    displayName: 'Use Python 3.13 on macOS'
 
 - template: cargo-authenticate-template.yml
   parameters:
@@ -102,11 +125,19 @@ steps:
     failTaskOnFailedTests: false
     failTaskOnMissingResultsFile: true
 
-# Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
-- script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
-  displayName: 'Wait for Colima and SQL Server'
-  condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
-  timeoutInMinutes: 60
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: connect
+      clientId: py_macos
+      sqlInstanceId: macos_py
+      sentinelName: py_macos
+- ${{ else }}:
+  # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
+  - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
+    displayName: 'Wait for Colima and SQL Server'
+    condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
+    timeoutInMinutes: 60
 
 # ── 6. Run tests ─────────────────────────────────────────────────────────────
 - script: |
@@ -123,10 +154,16 @@ steps:
   condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
-    DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
-    DB_HOST: '127.0.0.1'
+    ${{ if eq(parameters.remoteSql, true) }}:
+      # The tests build Server=<DB_HOST> with no port, so carry it in the host.
+      DB_CONNECTION_STRING: 'Server=tcp:$(DB_HOST),$(DB_PORT);Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
+      DB_HOST: '$(DB_HOST),$(DB_PORT)'
+      SQL_SERVER: '$(DB_HOST),$(DB_PORT)'
+    ${{ else }}:
+      DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
+      DB_HOST: '127.0.0.1'
+      SQL_SERVER: '127.0.0.1'
     DB_USERNAME: 'sa'
-    SQL_SERVER: '127.0.0.1'
     SQL_DATABASE: 'master'
     TRUST_SERVER_CERTIFICATE: 'true'
 
@@ -139,15 +176,22 @@ steps:
     failTaskOnFailedTests: false
     failTaskOnMissingResultsFile: true
 
-- script: |
-    set -euo pipefail
-    bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/macos-sql"
-    export PATH="$TOOLCHAIN_DIR/bin:$PATH"
-    docker rm --force sqlserver || true
-  displayName: Cleanup SQL Server
-  condition: and(always(), eq(variables['macosSqlStarted'], 'true'))
-  env:
-    TOOLCHAIN_DIR: '$(Agent.TempDirectory)/docker-toolchain'
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-vpn-template.yml
+    parameters:
+      phase: teardown
+      clientId: py_macos
+      sentinelName: py_macos
+- ${{ else }}:
+  - script: |
+      set -euo pipefail
+      bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/macos-sql"
+      export PATH="$TOOLCHAIN_DIR/bin:$PATH"
+      docker rm --force sqlserver || true
+    displayName: Cleanup SQL Server
+    condition: and(always(), eq(variables['macosSqlStarted'], 'true'))
+    env:
+      TOOLCHAIN_DIR: '$(Agent.TempDirectory)/docker-toolchain'
 
 - script: rm -rf $(Build.SourcesDirectory)/../mssql-python || true
   displayName: Cleanup

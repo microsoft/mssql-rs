@@ -81,6 +81,12 @@ parameters:
   type: boolean
   default: false
 
+# False on ACES macOS agents, which have no UsePythonVersion@0 tool cache;
+# prepare-macos-aces.sh provides Python there.
+- name: usePythonVersionTask
+  type: boolean
+  default: true
+
 steps:
 - template: coverage-attempt-template.yml
   parameters:
@@ -474,11 +480,12 @@ steps:
       testRunTitle: $(System.PhaseName)-Js
 
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
-  - task: UsePythonVersion@0
-    inputs:
-      versionSpec: '3.13'
-      addToPath: true
-    displayName: Use Python 3.13 for recovery authentication tests
+  - ${{ if eq(parameters.usePythonVersionTask, true) }}:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.13'
+        addToPath: true
+      displayName: Use Python 3.13 for recovery authentication tests
 
   - pwsh: |
       $ErrorActionPreference = 'Stop'

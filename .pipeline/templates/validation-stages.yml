@@ -70,6 +70,44 @@ parameters:
   type: string
   default: RUST-UTIL-WUS3
 
+# Run the macOS jobs on ACES agents (AcesShared) against a SQL container on an
+# x64 agent, reached through the Azure P2S VPN, instead of hosted macOS-latest
+# with Colima. False produces exactly the hosted-agent jobs.
+- name: macOSRemoteSql
+  displayName: Run macOS jobs on ACES with SQL over the P2S VPN
+  type: boolean
+  default: false
+
+- name: macOSAcesPool
+  type: string
+  default: AcesShared
+
+- name: macOSAcesImage
+  type: string
+  default: ACES_VM_SharedPool_Sequoia
+
+# Key Vault objects read by vpn-signer-template.yml. The service connection must
+# authorize this pipeline, or the run pauses for approval.
+- name: vpnSignerServiceConnection
+  type: string
+  default: sc-rust-p2s-signer
+
+- name: vpnKeyVault
+  type: string
+  default: kv-sqldrivers-shared
+
+- name: vpnRootCertName
+  type: string
+  default: p2s-rust-root
+
+- name: vpnRootActiveSecret
+  type: string
+  default: p2s-rust-root-active
+
+- name: vpnProfileSecret
+  type: string
+  default: p2s-rust-ovpn-profile
+
 stages:
 - stage: InitializeValidation
   displayName: Initialize validation
@@ -135,6 +173,30 @@ stages:
           sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
+  - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+    # ACES macOS agents cannot run Colima, so Test_MacOS reaches this host
+    # through the P2S VPN. The lifetime covers ACES queueing plus the build.
+    - template: sql-host-template.yml
+      parameters:
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        instanceId: macos
+        expectedConsumers:
+          - job: Test_MacOS.__default
+            sentinel: test_macos
+        sqlImageTag: ${{ parameters.sqlImageTag }}
+        maxLifetimeMinutes: 200
+    - template: vpn-signer-template.yml
+      parameters:
+        clientId: test_macos
+        consumerSentinel: test_macos
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
+        keyVault: ${{ parameters.vpnKeyVault }}
+        rootCertName: ${{ parameters.vpnRootCertName }}
+        rootActiveSecret: ${{ parameters.vpnRootActiveSecret }}
+        profileSecret: ${{ parameters.vpnProfileSecret }}
   - job: Build_Windows
     displayName: Build Windows
     # Driver tests push this job beyond the default 60-minute limit.
@@ -550,8 +612,13 @@ stages:
   - job: Build_MacOS
     displayName: Build and test macOS (no SQL Server)
     pool:
-      name: Azure Pipelines
-      vmImage: macOS-latest
+      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        name: ${{ parameters.macOSAcesPool }}
+        demands:
+          - ImageOverride -equals ${{ parameters.macOSAcesImage }}
+      ${{ else }}:
+        name: Azure Pipelines
+        vmImage: macOS-latest
     variables:
       # For details on this CARGO_TARGET_DIR setting, see https://eng.ms/docs/more/rust/topics/onebranch-workaround
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
@@ -559,6 +626,8 @@ stages:
     steps:
       - script: bash .pipeline/scripts/configure-macos-dns.sh
         displayName: 'Configure macOS fallback DNS'
+      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        - template: macos-aces-prep-template.yml
       - template: cargo-authenticate-template.yml
         parameters:
           osType: MacOS
@@ -579,6 +648,8 @@ stages:
           parameters:
             osType: MacOS
             architecture: x64
+            ${{ if eq(parameters.macOSRemoteSql, true) }}:
+              usePythonVersionTask: false
 
   - job: Test_MacOS
     displayName: Test MacOS
@@ -587,20 +658,37 @@ stages:
     # Keep per-test hang limits intact; this is the whole job's budget.
     timeoutInMinutes: 120
     pool:
-      name: Azure Pipelines
-      vmImage: macOS-latest
+      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        name: ${{ parameters.macOSAcesPool }}
+        demands:
+          - ImageOverride -equals ${{ parameters.macOSAcesImage }}
+      ${{ else }}:
+        name: Azure Pipelines
+        vmImage: macOS-latest
     variables:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
       TRUST_SERVER_CERTIFICATE: 'true'
+      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
     steps:
       - script: bash .pipeline/scripts/configure-macos-dns.sh
         displayName: 'Configure macOS fallback DNS'
-      # Colima and SQL Server come up in the background while the Rust tests
-      # compile; beforeTestSteps joins them once the binaries are built.
-      - template: sql-setup-template.yml
-        parameters:
-          buildTarget: MacOS
+      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        - template: macos-aces-prep-template.yml
+          parameters:
+            installPwsh: true
+        - template: macos-vpn-template.yml
+          parameters:
+            phase: request
+            clientId: test_macos
+            sentinelName: test_macos
+      - ${{ else }}:
+        # Colima and SQL Server come up in the background while the Rust tests
+        # compile; beforeTestSteps joins them once the binaries are built.
+        - template: sql-setup-template.yml
+          parameters:
+            buildTarget: MacOS
       - template: cargo-authenticate-template.yml
         parameters:
           osType: MacOS
@@ -620,25 +708,35 @@ stages:
           # The report takes ~12 minutes here and needs only the Rust test
           # data, so it runs alongside the ODBC e2e suite below.
           backgroundCoverageReport: true
-          beforeTestSteps:
-            # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
-            - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
-              displayName: 'Wait for Colima and SQL Server'
-              timeoutInMinutes: 60
-            - script: |
-                set -euo pipefail
-                colima status
-                docker ps -a
-                docker inspect sqlserver --format \
-                  'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}'
-                docker exec sqlserver \
-                  /opt/mssql-tools18/bin/sqlcmd \
-                  -S localhost -U SA -P "$SQL_PASSWORD" \
-                  -C -b -Q "SELECT 1"
-                nc -z -v 127.0.0.1 1433
-              displayName: 'Verify macOS SQL Server before tests'
-              env:
-                SQL_PASSWORD: $(SQL_PASSWORD)
+          ${{ if eq(parameters.macOSRemoteSql, true) }}:
+            usePythonVersionTask: false
+            beforeTestSteps:
+              - template: macos-vpn-template.yml
+                parameters:
+                  phase: connect
+                  clientId: test_macos
+                  sqlInstanceId: macos
+                  sentinelName: test_macos
+          ${{ else }}:
+            beforeTestSteps:
+              # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
+              - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
+                displayName: 'Wait for Colima and SQL Server'
+                timeoutInMinutes: 60
+              - script: |
+                  set -euo pipefail
+                  colima status
+                  docker ps -a
+                  docker inspect sqlserver --format \
+                    'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}'
+                  docker exec sqlserver \
+                    /opt/mssql-tools18/bin/sqlcmd \
+                    -S localhost -U SA -P "$SQL_PASSWORD" \
+                    -C -b -Q "SELECT 1"
+                  nc -z -v 127.0.0.1 1433
+                displayName: 'Verify macOS SQL Server before tests'
+                env:
+                  SQL_PASSWORD: $(SQL_PASSWORD)
       - script: |
           set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
@@ -657,7 +755,10 @@ stages:
         displayName: 'Run ODBC C++ e2e tests (macOS)'
         condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
         env:
-          ODBC_TEST_SERVER: '127.0.0.1,1433'
+          ${{ if eq(parameters.macOSRemoteSql, true) }}:
+            ODBC_TEST_SERVER: '$(DB_HOST),$(DB_PORT)'
+          ${{ else }}:
+            ODBC_TEST_SERVER: '127.0.0.1,1433'
           ODBC_TEST_UID: 'sa'
           ODBC_TEST_PWD: $(SQL_PASSWORD)
           ODBC_TEST_TRUST_CERT: 'Yes'
@@ -683,22 +784,29 @@ stages:
         inputs:
           targetPath: $(Build.SourcesDirectory)/target/cobertura.xml
           artifactName: CoberturaCoverageRust_MacOS_$(coverageAttempt.value)
-      - script: |
-          set +e
-          echo "=== Colima status ==="
-          colima status || true
-          echo "=== Docker containers ==="
-          docker ps -a || true
-          echo "=== SQL Server state ==="
-          docker inspect sqlserver --format \
-            'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' || true
-          echo "=== SQL Server logs ==="
-          docker logs --tail 500 sqlserver || true
-          echo "=== Host port 1433 ==="
-          lsof -nP -iTCP:1433 -sTCP:LISTEN || true
-          exit 0
-        displayName: 'Diagnose macOS SQL Server failure'
-        condition: or(failed(), canceled())
+      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        - template: macos-vpn-template.yml
+          parameters:
+            phase: teardown
+            clientId: test_macos
+            sentinelName: test_macos
+      - ${{ else }}:
+        - script: |
+            set +e
+            echo "=== Colima status ==="
+            colima status || true
+            echo "=== Docker containers ==="
+            docker ps -a || true
+            echo "=== SQL Server state ==="
+            docker inspect sqlserver --format \
+              'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' || true
+            echo "=== SQL Server logs ==="
+            docker logs --tail 500 sqlserver || true
+            echo "=== Host port 1433 ==="
+            lsof -nP -iTCP:1433 -sTCP:LISTEN || true
+            exit 0
+          displayName: 'Diagnose macOS SQL Server failure'
+          condition: or(failed(), canceled())
 
 # Kerberos tests for PRs (fast - 2 distros: ubuntu22 + alpine318)
 - stage: Kerberos_Test_PR
@@ -929,16 +1037,48 @@ stages:
   condition: and(not(canceled()), eq(dependencies.InitializeValidation.result, 'Succeeded'), eq('${{ parameters.RunFuzz }}', 'false'), eq('${{ parameters.RunLongHaul }}', 'false'), or(ne(variables['Build.Reason'], 'PullRequest'), ne(dependencies.InitializeValidation.outputs['Initialize.SetDuplicateState.skipDuplicate'], 'true')))
   displayName: Build mssql-python
   jobs:
+  - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+    - template: sql-host-template.yml
+      parameters:
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        instanceId: macos_py
+        expectedConsumers:
+          - job: Build_mssql_python_MacOS.__default
+            sentinel: py_macos
+        sqlImageTag: ${{ parameters.sqlImageTag }}
+        maxLifetimeMinutes: 200
+    - template: vpn-signer-template.yml
+      parameters:
+        clientId: py_macos
+        consumerSentinel: py_macos
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
+        keyVault: ${{ parameters.vpnKeyVault }}
+        rootCertName: ${{ parameters.vpnRootCertName }}
+        rootActiveSecret: ${{ parameters.vpnRootActiveSecret }}
+        profileSecret: ${{ parameters.vpnProfileSecret }}
   - job: Build_mssql_python_MacOS
     displayName: Build mssql-python macOS (cross-repo)
     timeoutInMinutes: 120
     pool:
-      name: Azure Pipelines
-      vmImage: macOS-latest
+      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        name: ${{ parameters.macOSAcesPool }}
+        demands:
+          - ImageOverride -equals ${{ parameters.macOSAcesImage }}
+      ${{ else }}:
+        name: Azure Pipelines
+        vmImage: macOS-latest
     variables:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
+      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
     steps:
       - template: test-mssql-python-macos-template.yml
+        ${{ if eq(parameters.macOSRemoteSql, true) }}:
+          parameters:
+            remoteSql: true
 
   # Same upstream suite, but with mssql-python's bundled msodbcsql18 binary
   # replaced by the Rust mssql-odbc driver. PRs use a pinned SHA and block on test
