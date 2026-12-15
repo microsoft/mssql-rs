@@ -657,6 +657,10 @@ def _require_bash(test: unittest.TestCase) -> str:
     return BASH
 
 
+def _test_password() -> str:
+    return "Aa1!" + secrets.token_hex(11)
+
+
 class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="sql-linux-test-")
@@ -776,11 +780,11 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             ("pull", {"PULL_RETRY_DELAY_SECONDS": "-1"}),
             ("pull", {"SQL_CONTAINER": "sqlserver", "SQL_IMAGE_HOLD_CONTAINER": "sqlserver"}),
             ("pull", {"DOCKER_OP_TIMEOUT_SECONDS": "0"}),
-            ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "0"}),
-            ("start", {"SQL_PASSWORD": "TestPassword!1", "SQL_HOST_PORT": "65536"}),
-            ("start", {"SQL_PASSWORD": "TestPassword!1", "READY_TIMEOUT_SECONDS": "10s"}),
-            ("start", {"SQL_PASSWORD": "TestPassword!1", "DIAGNOSTICS_TIMEOUT_SECONDS": "0"}),
-            ("start", {"SQL_PASSWORD": "TestPassword!1", "CLEANUP_TIMEOUT_SECONDS": "0"}),
+            ("start", {"SQL_PASSWORD": _test_password(), "SQL_HOST_PORT": "0"}),
+            ("start", {"SQL_PASSWORD": _test_password(), "SQL_HOST_PORT": "65536"}),
+            ("start", {"SQL_PASSWORD": _test_password(), "READY_TIMEOUT_SECONDS": "10s"}),
+            ("start", {"SQL_PASSWORD": _test_password(), "DIAGNOSTICS_TIMEOUT_SECONDS": "0"}),
+            ("start", {"SQL_PASSWORD": _test_password(), "CLEANUP_TIMEOUT_SECONDS": "0"}),
         ]
         for action, overrides in cases:
             res = self._run_bash(
@@ -905,7 +909,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 try:
                     res = self._run_bash(
                         "bash scripts/start-sql-server-linux.sh start",
-                        extra_env={"SQL_PASSWORD": "Secret!Password123"},
+                        extra_env={"SQL_PASSWORD": _test_password()},
                     )
                     self.assertEqual(res.returncode, 1)
                     self.assertIn(rel, res.stdout)
@@ -916,7 +920,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def test_start_fails_when_image_or_network_missing(self) -> None:
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
-            extra_env={"SQL_PASSWORD": "Secret!Password123"},
+            extra_env={"SQL_PASSWORD": _test_password()},
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("not present locally", res.stdout)
@@ -925,7 +929,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         (self.state / "image_present").touch()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
-            extra_env={"SQL_PASSWORD": "Secret!Password123"},
+            extra_env={"SQL_PASSWORD": _test_password()},
         )
         self.assertEqual(res.returncode, 1)
         self.assertIn("does not exist", res.stdout)
@@ -934,7 +938,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def test_start_launches_with_pull_never_verifies_sqlcmd_and_hides_password(self) -> None:
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
@@ -978,7 +982,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def test_start_retries_after_container_exit_and_dumps_diagnostics(self) -> None:
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
@@ -998,7 +1002,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
     def test_start_cleans_up_container_after_exhausting_attempts(self) -> None:
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
@@ -1025,11 +1029,12 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         (self.state / "containers" / "sqlserver-image-hold").write_text(
             "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
         )
+        password = _test_password()
         started = time.monotonic()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
-                "SQL_PASSWORD": "Aa1!Password1234567890ab",
+                "SQL_PASSWORD": password,
                 "MOCK_EXEC_HANG_SECONDS": "25",
                 "MOCK_EXEC_HANG_UNTIL": "1",
                 "PROBE_EXEC_TIMEOUT_SECONDS": "3",
@@ -1043,6 +1048,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         )
         duration = time.monotonic() - started
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn(password, res.stdout + res.stderr)
         self.assertLess(duration, 14.0)
         self.assertIn("probe 1 failed", res.stdout)
         self.assertIn("is ready after", res.stdout)
@@ -1061,10 +1067,11 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         (self.state / "containers" / "sqlserver-image-hold").write_text(
             "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
         )
+        password = _test_password()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
-                "SQL_PASSWORD": "Aa1!Password1234567890ab",
+                "SQL_PASSWORD": password,
                 "READY_TIMEOUT_SECONDS": "4",
                 "START_BUDGET_SECONDS": "30",
                 "MAX_START_ATTEMPTS": "1",
@@ -1075,6 +1082,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             timeout=20,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertNotIn(password, res.stdout + res.stderr)
         self.assertIn("probe 1 failed, 2s left for attempt 1...", res.stdout)
         self.assertIn("did not answer before attempt 1 deadline", res.stdout)
         self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)
@@ -1092,7 +1100,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         (self.state / "containers" / "sqlserver-image-hold").write_text(
             "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
         )
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
 
         over_budget = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
@@ -1138,7 +1146,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
 
     def test_start_bounds_hung_preflight(self) -> None:
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         (self.state / "containers").mkdir(exist_ok=True)
         (self.state / "containers" / "sqlserver-image-hold").write_text(
             "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
@@ -1162,7 +1170,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
 
     def test_start_bounds_hung_launch(self) -> None:
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
         (self.state / "containers").mkdir(exist_ok=True)
@@ -1188,7 +1196,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
 
     def test_start_bounds_hung_diagnostics_and_cleanup(self) -> None:
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
         started = time.monotonic()
@@ -1225,7 +1233,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             newline="\n",
         )
         mock_df.chmod(0o755)
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         res = self._run_bash(
             """
             set -euo pipefail
@@ -1279,7 +1287,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
 
     def test_background_step_overlaps_pull_and_hands_off_to_start(self) -> None:
         (self.state / "network_present").touch()
-        password = "Aa1!" + secrets.token_hex(11)
+        password = _test_password()
         res = self._run_bash(
             """
             set -euo pipefail
