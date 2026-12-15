@@ -578,6 +578,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
+- **Tightened parsers, fixed-width TLV checks, and carved public setters must be verified at
+  their callers.** When a parser starts rejecting malformed headers or frames, check every
+  connection loop, pre-handshake reader, and mid-delay reader that calls it: returning `Ok(None)`
+  or `continue` without draining the buffer pins the bad bytes and stalls the connection instead
+  of disconnecting — require socket-level EOF tests on every transport path. When a parser decodes
+  a fixed-width option, header, or TLV field of length `N`, check that it requires `length == N`
+  and checked `offset + length <= buf.len()` rather than `length >= N` reading a prefix — require
+  tests with lengths `0` and `N + 1` both inside and past the buffer. When a change (especially a
+  carved slice) exposes a new public configuration setter, trace it to an active request handler
+  and require an end-to-end processor test combined with sibling knobs so no public setter lands
+  as a silent no-op.
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

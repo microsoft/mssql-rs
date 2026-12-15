@@ -439,47 +439,47 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
 
         let feat_len =
             u32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]) as usize;
+        let Some(feat_end) = i.checked_add(5).and_then(|s| s.checked_add(feat_len)) else {
+            break;
+        };
+        if feat_end > data.len() {
+            break;
+        }
+        let feat_data = &data[i + 5..feat_end];
         auth_info.feature_ids.push(feature_id);
 
         if feature_id == FEATURE_EXT_FEDAUTH {
             auth_info.has_fedauth = true;
 
-            if i + 5 + feat_len <= data.len() {
-                let feat_data = &data[i + 5..i + 5 + feat_len];
+            if !feat_data.is_empty() {
+                let options = feat_data[0];
+                auth_info.fedauth_library = (options >> 1) & 0x03;
 
-                if !feat_data.is_empty() {
-                    let options = feat_data[0];
-                    auth_info.fedauth_library = (options >> 1) & 0x03;
+                if auth_info.fedauth_library == 0x02 {
+                    auth_info.fedauth_workflow = feat_data.get(1).copied();
+                }
 
-                    if auth_info.fedauth_library == 0x02 {
-                        auth_info.fedauth_workflow = feat_data.get(1).copied();
-                    }
+                if auth_info.fedauth_library == 0x01 && feat_data.len() > 5 {
+                    let token_len = u32::from_le_bytes([
+                        feat_data[1],
+                        feat_data[2],
+                        feat_data[3],
+                        feat_data[4],
+                    ]) as usize;
 
-                    if auth_info.fedauth_library == 0x01 && feat_data.len() > 5 {
-                        let token_len = u32::from_le_bytes([
-                            feat_data[1],
-                            feat_data[2],
-                            feat_data[3],
-                            feat_data[4],
-                        ]) as usize;
-
-                        if feat_data.len() >= 5 + token_len {
-                            auth_info.access_token_bytes =
-                                Some(feat_data[5..5 + token_len].to_vec());
-                            debug!("Parsed access token from Login7: {} bytes", token_len);
-                        }
+                    if token_len <= feat_data.len() - 5 {
+                        auth_info.access_token_bytes = Some(feat_data[5..5 + token_len].to_vec());
+                        debug!("Parsed access token from Login7: {} bytes", token_len);
                     }
                 }
             }
-        } else if feature_id == FEATURE_EXT_DATA_CLASSIFICATION && feat_len >= 1 {
-            auth_info.data_classification_version = data.get(i + 5).copied();
+        } else if feature_id == FEATURE_EXT_DATA_CLASSIFICATION && feat_data.len() == 1 {
+            // MS-TDS 2.2.6.4: Data Classification request FeatureData is a 1-byte version.
+            auth_info.data_classification_version = Some(feat_data[0]);
         } else if feature_id == FEATURE_EXT_SESSION_RECOVERY {
-            recovery.carries_session_state = feat_len > 0;
-            recovery.database = data
-                .get(i + 5..i + 5 + feat_len)
-                .and_then(replayed_recovery_database);
-        } else if feature_id == FEATURE_EXT_USER_AGENT && i + 5 + feat_len <= data.len() {
-            let feat_data = &data[i + 5..i + 5 + feat_len];
+            recovery.carries_session_state = !feat_data.is_empty();
+            recovery.database = replayed_recovery_database(feat_data);
+        } else if feature_id == FEATURE_EXT_USER_AGENT {
             if feat_data.len().is_multiple_of(2) {
                 let u16_chars: Vec<u16> = feat_data
                     .as_chunks::<2>()
@@ -500,7 +500,7 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
         }
 
         // Skip to next feature entry
-        i += 5 + feat_len;
+        i = feat_end;
     }
 
     (auth_info, recovery)
@@ -520,8 +520,9 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
         let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
         let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
         pos += 5;
-        if token == 0x04 && length >= 1 && offset < packet_body.len() {
-            return packet_body[offset] == 0x01;
+        // MS-TDS 2.2.6.5: MARS option data is a single BYTE.
+        if token == 0x04 {
+            return length == 1 && packet_body.get(offset) == Some(&0x01);
         }
     }
     false
@@ -986,8 +987,9 @@ pub fn parse_transaction_manager_request(packet_body: &[u8]) -> Option<u16> {
         packet_body[3],
     ]) as usize;
 
-    // RequestType is a u16 immediately after the ALL_HEADERS block.
-    if packet_body.len() < all_headers_len + 2 {
+    // RequestType is a u16 immediately after the ALL_HEADERS block (MS-TDS 2.2.5.3 / 2.2.6.9).
+    let req_end = all_headers_len.checked_add(2)?;
+    if all_headers_len < 4 || packet_body.len() < req_end {
         return None;
     }
 
@@ -1873,11 +1875,14 @@ pub fn parse_transaction_descriptor_header(data: &[u8]) -> Option<(u64, u32)> {
         ]) as usize;
         let header_type = u16::from_le_bytes([data[offset + 4], data[offset + 5]]);
 
-        if header_len < 6 || offset + header_len > all_headers_len {
+        if header_len < 6 || header_len > all_headers_len - offset {
             return None;
         }
 
-        if header_type == HEADER_TYPE_TRANSACTION_DESCRIPTOR && header_len >= 18 {
+        // MS-TDS 2.2.5.3.2: Transaction Descriptor HeaderLength is always 18 bytes.
+        if header_type == HEADER_TYPE_TRANSACTION_DESCRIPTOR
+            && header_len == TRANSACTION_DESCRIPTOR_HEADER_LENGTH
+        {
             let td_start = offset + 6;
             let transaction_descriptor =
                 u64::from_le_bytes(data[td_start..td_start + 8].try_into().ok()?);
@@ -1896,12 +1901,11 @@ pub fn parse_transaction_descriptor_header(data: &[u8]) -> Option<(u64, u32)> {
 /// A Transaction Descriptor header's HeaderLength: its own 6 bytes, then an
 /// 8-byte TransactionDescriptor and a 4-byte OutstandingRequestCount
 /// (MS-TDS 2.2.5.3.2).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
 
 /// A Trace Activity header's HeaderLength: its own 6 bytes, then a 16-byte
 /// activity GUID and a 4-byte ActivitySequence (MS-TDS 2.2.5.3.3).
+// Consumed by the upcoming SMP dispatcher (Part of #953).
 #[allow(dead_code)]
 const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
 
@@ -2296,6 +2300,21 @@ mod tests {
         for (case, body, requested) in [
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
+            (
+                "MARS length 2 running past body",
+                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01],
+                false,
+            ),
+            (
+                "MARS length 2 inside body",
+                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01, 0x00],
+                false,
+            ),
+            (
+                "MARS length 0",
+                vec![0x04, 0x00, 0x06, 0x00, 0x00, 0xFF, 0x01],
+                false,
+            ),
             (
                 "an entry ending the body, its data inside it",
                 vec![0x04, 0x00, 0x04, 0x00, 0x01],
@@ -3349,5 +3368,59 @@ mod tests {
         let qn = check_request_body(PacketType::SqlBatch, &bad_qn, 0x7400_0004);
         assert!(qn.breaches.iter().any(|b| b.contains("NotifyId")));
         assert!(qn.breaches.iter().any(|b| b.contains("NotifyTimeout")));
+    }
+
+    #[test]
+    fn fixed_width_tlv_parsers_reject_wrong_length_and_truncated_entries() {
+        // Login7 FeatureExt with Data Classification declaring 2 bytes (1 present)
+        // or 2 bytes (2 present): MS-TDS 2.2.6.4 fixes the version payload at 1 byte.
+        for (feat_len, data_bytes) in [(2u32, &[2u8][..]), (2u32, &[2u8, 0][..])] {
+            let mut payload = BytesMut::zeroed(64);
+            payload[27] = 0x10;
+            payload[56] = 60;
+            payload[60..64].copy_from_slice(&64u32.to_le_bytes());
+            payload.put_u8(FEATURE_EXT_DATA_CLASSIFICATION);
+            payload.put_u32_le(feat_len);
+            payload.put_slice(data_bytes);
+            assert_eq!(
+                parse_login7_auth(&payload).data_classification_version,
+                None,
+                "feat_len={feat_len}, data={data_bytes:?}"
+            );
+        }
+
+        // Login7 SessionRecovery whose declared FeatureDataLen runs past the packet.
+        let mut truncated_recovery = BytesMut::zeroed(64);
+        truncated_recovery[27] = 0x10;
+        truncated_recovery[56] = 60;
+        truncated_recovery[60..64].copy_from_slice(&64u32.to_le_bytes());
+        truncated_recovery.put_u8(FEATURE_EXT_SESSION_RECOVERY);
+        truncated_recovery.put_u32_le(100);
+        truncated_recovery.put_slice(&[1, 2, 3]);
+        assert_eq!(
+            parse_login7(&truncated_recovery).1,
+            SessionRecoveryRequest::default()
+        );
+
+        // TransactionDescriptor header whose HeaderLength is 20 instead of 18 (MS-TDS 2.2.5.3.2).
+        let mut wide_td = Vec::new();
+        wide_td.extend_from_slice(&24u32.to_le_bytes());
+        wide_td.extend_from_slice(&20u32.to_le_bytes());
+        wide_td.extend_from_slice(&HEADER_TYPE_TRANSACTION_DESCRIPTOR.to_le_bytes());
+        wide_td.extend_from_slice(&0u64.to_le_bytes());
+        wide_td.extend_from_slice(&1u32.to_le_bytes());
+        wide_td.extend_from_slice(&[0, 0]);
+        assert_eq!(parse_transaction_descriptor_header(&wide_td), None);
+
+        // TransactionManager request with TotalLength < 4 (MS-TDS 2.2.5.3).
+        for bad_total in [0u32, 3] {
+            let mut body = bad_total.to_le_bytes().to_vec();
+            body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+            assert_eq!(
+                parse_transaction_manager_request(&body),
+                None,
+                "total={bad_total}"
+            );
+        }
     }
 }

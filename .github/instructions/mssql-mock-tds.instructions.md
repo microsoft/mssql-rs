@@ -20,6 +20,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
+- **Propagate framing and header parse errors on every connection path.** Whenever a packet-header
+  or frame parser rejects malformed peer input, every connection loop, pre-handshake reader, and
+  mid-delay attention reader must propagate the error to close the connection rather than
+  returning `Ok(None)` or continuing with unconsumed bytes pinned at the head of the buffer. Ask
+  whether any reader still swallows parse errors on plain, strict-TLS, or delayed paths, and pin
+  each path with a socket-level test asserting immediate EOF.
+- **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
+  spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
+  `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a
+  leading byte. Ask whether an oversized or truncated declared length can be accepted as valid,
+  and test lengths `0`, `N - 1`, `N`, and `N + 1` (both in-bounds and extending past the buffer).
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the
@@ -44,6 +55,12 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   knobs acting on the same response path. Each row asserts both effects, and unsupported
   combinations fail loudly instead of silently dropping one effect. A setter that resets other
   settings documents that behavior, and a test pins it.
+- **Wire every public configuration knob end-to-end.** Do not expose a public setter or registry
+  control whose stored value is never read by the server's active request handler (including when
+  carving a multi-PR change). Ask which request handler reads each new setter and whether it works
+  on both registered and unregistered requests, and test the observable wire response through the
+  server processor alongside sibling knobs (delays, close-after, reset ack) rather than only on
+  the registry or token builders in isolation.
 - Keep package-facing inventory tables and limitations in
   [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
   supported behavior, using absolute links.

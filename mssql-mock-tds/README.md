@@ -111,7 +111,12 @@ The registry includes `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3` by default
 Registering the same query again replaces its response.
 
 Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
-or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses. `ATTENTION_DELAY_KEY`
+or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses.
+`TM_BEGIN_COMPLETION_DELAY_KEY` sends a BEGIN's transaction `ENVCHANGE` at once
+and holds back its DONE, so a timeout or cancellation lands after the
+transaction began. `TM_COMMIT_ERROR_KEY` makes a commit fail with error 3902,
+and the `info_tokens` of a response registered under `TM_INFO_KEY` precede
+every transaction response. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
 query, so tests can exercise unresponsive-peer cleanup.
 
@@ -248,7 +253,12 @@ recovery. A request carrying `RESETCONNECTION` on SQL batch, RPC, or
 transaction-manager requests is acknowledged with its `ENVCHANGE` (type 18)
 before its response tokens (including delayed transaction-begin replies) by
 default; call `set_reset_connection_ack(false)` to model a server that omits
-the acknowledgement.
+the acknowledgement. `set_database_change` and `set_language_change` prefix a
+SQL batch's answer with a Database or Language `ENVCHANGE` whether or not the
+batch is registered; `set_update_count` answers a SQL batch with a final
+`DONE_COUNT` reporting updated rows while still honoring any registered delay
+and `close_connection_after`. Registering a query clears its per-query settings,
+so call these setters after `register`.
 
 ## Current limitations
 
