@@ -82,7 +82,7 @@ def main():
     if not entries:
         raise RuntimeError("pip download produced no wheel files")
     lines = [
-        "# Generated with CPython 3.10, pip 23.0.1.",
+        f"# Generated with CPython 3.10, pip {PIP_VERSION}.",
         "# Regenerate from the repository root with:",
         "# python scripts/schannel-2016/update_requirements.py",
         "# Target: win_amd64, CPython 3.10, ABI cp310; hashes cover compatible wheels.",
