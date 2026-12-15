@@ -332,7 +332,7 @@ async fn unsupported_deferred_vector_retracts_the_partially_sent_rpc() {
     );
     assert!(matches!(
         client.end_streamed_param_with_deferred_value(value).await,
-        Err(UsageError(message)) if message.contains("negotiated vector version 2")
+        Err(crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. })
     ));
     {
         let wire = sent.lock().unwrap();
