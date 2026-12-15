@@ -36,13 +36,20 @@ if [ "${ACES_INSTALL_PWSH:-false}" = "true" ] && ! command -v pwsh >/dev/null 2>
 fi
 
 # msodbcsql on arm64 dlopens only <brew>/opt/openssl/lib/libssl.dylib (the
-# unversioned alias), see DynamicOpenSSL.cpp SSL_PREFIX in msodbcsql.
+# unversioned alias), see DynamicOpenSSL.cpp SSL_PREFIX in msodbcsql, and
+# supports only OpenSSL 1.0, 1.1 and 3. The ACES Sequoia image points that alias
+# at openssl@4 (build 200146), so point it at openssl@3 whatever it resolves to.
 ssl_alias="$(brew --prefix)/opt/openssl"
-if [ ! -e "${ssl_alias}/lib/libssl.dylib" ]; then
-    echo "No ${ssl_alias}/lib/libssl.dylib; linking it to openssl@3."
-    ln -sfn "$(brew --prefix openssl@3)" "${ssl_alias}"
+ssl3="$(brew --prefix openssl@3)"
+if [ "$(cd "${ssl_alias}" 2>/dev/null && pwd -P)" != "$(cd "${ssl3}" && pwd -P)" ]; then
+    echo "${ssl_alias} -> $(readlink "${ssl_alias}" || echo missing); repointing it at openssl@3."
+    ln -sfn "${ssl3}" "${ssl_alias}"
 fi
 ls -l "${ssl_alias}" "${ssl_alias}/lib/libssl.dylib"
+case "$(cd "${ssl_alias}/lib" && pwd -P)" in
+    */openssl@3/*) ;;
+    *) echo "##vso[task.logissue type=error]${ssl_alias} does not resolve to openssl@3."; exit 1 ;;
+esac
 
 "$(brew --prefix "python@${py_ver}")/bin/python${py_ver}" -m venv --clear "${venv}"
 "${venv}/bin/python" -m pip install --quiet --upgrade pip
