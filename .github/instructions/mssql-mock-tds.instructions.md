@@ -48,8 +48,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Thread the completion-token family through every statement branch.** When a response builder
   is parameterized by completion token (`DONE` for batches vs `DONEINPROC` inside procedures,
   MS-TDS 2.2.7.6–2.2.7.7), every branch that closes a statement — leading errors, terminal errors,
-  and row sets alike — must emit that parameter rather than calling a hard-coded `DONE` helper.
-  Test each error and result-set combination under both batch and procedure contexts.
+  and row sets alike — must emit that parameter rather than calling a hard-coded `DONE` helper or
+  early-returning a batch builder unless a recorded SQL Server trace in
+  `docs/protocols/spec-ambiguities.md` proves that divergence. Test each error and result-set
+  combination (including first-set terminal errors) under both batch and procedure contexts.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the
@@ -76,10 +78,12 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   settings documents that behavior, and a test pins it.
 - **Wire every public configuration knob end-to-end.** Do not expose a public setter or registry
   control whose stored value is never read by the server's active request handler (including when
-  carving a multi-PR change). Ask which request handler reads each new setter and whether it works
-  on both registered and unregistered requests, and test the observable wire response through the
-  server processor alongside sibling knobs (delays, close-after, reset ack) rather than only on
-  the registry or token builders in isolation.
+  carving a multi-PR change, even when a doc comment scopes it to a future feature not yet landed
+  — defer the setter and ahead-of-code doc comments to the PR that implements its handler). Ask
+  which active request handler reads each new setter, whether its doc comments match the code at
+  this commit, and whether it works on both registered and unregistered requests, and test the
+  observable wire response through the server processor alongside sibling knobs (delays,
+  close-after, reset ack) rather than only on the registry or token builders in isolation.
 - Keep package-facing inventory tables and limitations in
   [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
   supported behavior, using absolute links.

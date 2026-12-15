@@ -588,7 +588,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   tests with lengths `0` and `N + 1` both inside and past the buffer. When a change (especially a
   carved slice) exposes a new public configuration setter, trace it to an active request handler
   and require an end-to-end processor test combined with sibling knobs so no public setter lands
-  as a silent no-op. When a serializer writes a `u8` or `u16` length prefix (such as a UTF-16
+  as a silent no-op — do not accept a "future feature" doc comment as justification, and verify
+  carved doc comments describe only behavior active at this commit. When a serializer writes a `u8` or `u16` length prefix (such as a UTF-16
   code-unit count, column count, or token-body length), flag any truncating `as u8` / `as u16`
   cast and require `try_from` / checked arithmetic plus validation at public setter boundaries,
   tested at `max` BMP, `max + 1` BMP, and supplementary characters (`chars().count() <= max` with
@@ -597,8 +598,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   skipping its length field with a fixed offset, tested at length `0` with trailing valid bytes
   and with truncated/overrunning lengths. When a token emitter is parameterized by completion-token
   family (`DONE` vs `DONEINPROC`), verify every statement-closing branch (leading errors, terminal
-  errors, and row sets) forwards that parameter instead of calling a hard-coded `DONE` helper,
-  tested in both batch and procedure contexts.
+  errors at every position including the first set, and row sets) forwards that parameter instead
+  of calling a hard-coded `DONE` helper or early-returning a batch builder (unless backed by a
+  SQL Server trace in `docs/protocols/spec-ambiguities.md`), tested in both batch and procedure
+  contexts.
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

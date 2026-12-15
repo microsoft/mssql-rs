@@ -416,16 +416,16 @@ pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to an
 /// RPC request that matched no specific registration.
 ///
-/// Statement-carrying system RPCs (`sp_executesql`, `sp_prepare`,
-/// `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`)
-/// parse their `@stmt` parameter and match it case-insensitively and exact;
-/// other RPCs fall back to [`QueryRegistry::find_by_contained_utf16_text`].
-/// Calls whose procedure name no registration matches — such as a catalog
-/// procedure, `sp_datatype_info`, `sp_describe_undeclared_parameters`, or
-/// `sp_unprepare` — are delayed by this key instead, so a test can prove
-/// `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC itself rather than only the steps
-/// around it. Like [`TM_BEGIN_DELAY_KEY`], only its [`QueryResponse::delay`]
-/// is consulted.
+/// RPC responses are matched by finding the longest registered (upper-cased)
+/// query text inside the request body via
+/// [`QueryRegistry::find_by_contained_utf16_text`], which works for
+/// `sp_prepexec`-style calls that carry caller-controlled uppercase SQL. It
+/// cannot address a call whose wire text the test does not choose — a catalog
+/// procedure, `sp_datatype_info` or `sp_describe_undeclared_parameters` —
+/// because the driver sends those proc names in lower case. This key delays
+/// those instead, so a test can prove `SQL_ATTR_QUERY_TIMEOUT` bounds the RPC
+/// itself rather than only the steps around it. Like [`TM_BEGIN_DELAY_KEY`],
+/// only its [`QueryResponse::delay`] is consulted.
 pub const RPC_DELAY_KEY: &str = "__MOCK_TDS_RPC_DELAY__";
 
 /// Reserved [`QueryRegistry`] key that delays the mock server's answer to a
@@ -450,8 +450,6 @@ pub struct QueryRegistry {
     following_result_sets: HashMap<String, Vec<ResultSetResponse>>,
     /// Queries after whose response the server closes the connection.
     closing_queries: HashSet<String>,
-    /// Queries after whose response the server closes their `[MC-SMP]` session.
-    fin_queries: HashSet<String>,
     /// Database each listed SQL batch changes to (see [`Self::set_database_change`]).
     database_changes: HashMap<String, String>,
     /// Language each listed SQL batch changes to (see [`Self::set_language_change`]).
@@ -487,7 +485,6 @@ impl QueryRegistry {
             data_classification: HashMap::new(),
             following_result_sets: HashMap::new(),
             closing_queries: HashSet::new(),
-            fin_queries: HashSet::new(),
             database_changes: HashMap::new(),
             language_changes: HashMap::new(),
             update_counts: HashMap::new(),
@@ -513,7 +510,6 @@ impl QueryRegistry {
     /// tokens set by [`register_with_trailing_info`](Self::register_with_trailing_info):
     /// leaving those behind would pair a new response with the old warnings.
     /// It also clears what [`close_connection_after`](Self::close_connection_after),
-    /// [`fin_session_after`](Self::fin_session_after),
     /// [`set_database_change`](Self::set_database_change),
     /// [`set_language_change`](Self::set_language_change) and
     /// [`set_update_count`](Self::set_update_count) set for `query`, so call
@@ -525,7 +521,6 @@ impl QueryRegistry {
         self.data_classification.remove(&query);
         self.following_result_sets.remove(&query);
         self.closing_queries.remove(&query);
-        self.fin_queries.remove(&query);
         self.database_changes.remove(&query);
         self.language_changes.remove(&query);
         self.update_counts.remove(&query);
@@ -542,21 +537,6 @@ impl QueryRegistry {
     /// Whether the connection closes after answering `query`.
     pub fn closes_connection_after(&self, query: &str) -> bool {
         self.closing_queries.contains(&query.to_uppercase())
-    }
-
-    /// Under MARS, closes the session that ran `query` with a server `FIN`
-    /// (`MC-SMP 3.1.4.4`) once its response, and an ATTENTION's acknowledgment
-    /// the session still owes, are sent. A query an ATTENTION cancels gets no
-    /// `FIN`, and one also given
-    /// [`close_connection_after`](Self::close_connection_after) closes the
-    /// connection instead, with no `FIN` first. Applies to SQL batches.
-    pub fn fin_session_after(&mut self, query: impl Into<String>) {
-        self.fin_queries.insert(query.into().to_uppercase());
-    }
-
-    /// Whether the session that ran `query` is closed after its response.
-    pub fn fins_session_after(&self, query: &str) -> bool {
-        self.fin_queries.contains(&query.to_uppercase())
     }
 
     /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
@@ -765,11 +745,10 @@ impl QueryRegistry {
     /// UTF-16LE, matching the wire encoding of an RPC string parameter —
     /// anywhere inside `haystack`.
     ///
-    /// Used as a fallback for RPCs that do not carry a parsed `@stmt`
-    /// parameter (such as `sp_cursorexecute` or a substring-matched catalog
-    /// call) without needing a full RPC parameter parser. Statement-carrying
-    /// system procedures parse `@stmt` and look it up via [`get`](Self::get)
-    /// instead.
+    /// Used to match `sp_prepexec` / `sp_execute` RPC requests (whose `@stmt`
+    /// / declared SQL text carries the query verbatim) without needing a full
+    /// RPC parameter parser: the mock server only needs to recognize a
+    /// specific, test-registered statement, not decode arbitrary parameters.
     ///
     /// The comparison is byte-exact against the *uppercased* registered
     /// query (matching `register`'s case-insensitive key), so callers using
@@ -974,14 +953,12 @@ mod tests {
         let mut registry = QueryRegistry::new();
         registry.register(QUERY, QueryResponse::select_one());
         registry.close_connection_after(QUERY);
-        registry.fin_session_after(QUERY);
         registry.set_database_change(QUERY, "tempdb");
         registry.set_language_change(QUERY, "Deutsch");
         registry.set_update_count(QUERY, 3);
         let settings = |registry: &QueryRegistry| {
             (
                 registry.closes_connection_after(QUERY),
-                registry.fins_session_after(QUERY),
                 registry.database_change(QUERY).map(str::to_owned),
                 registry.language_change(QUERY).map(str::to_owned),
                 registry.update_count(QUERY),
@@ -991,7 +968,6 @@ mod tests {
             settings(&registry),
             (
                 true,
-                true,
                 Some("tempdb".to_owned()),
                 Some("Deutsch".to_owned()),
                 Some(3)
@@ -1000,7 +976,7 @@ mod tests {
 
         registry.register(QUERY, QueryResponse::select_one());
 
-        assert_eq!(settings(&registry), (false, false, None, None, None));
+        assert_eq!(settings(&registry), (false, None, None, None));
     }
 
     /// The same key re-registered with new trailing info must carry only the

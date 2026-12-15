@@ -1378,8 +1378,8 @@ pub fn build_query_results(
 /// (MS-TDS 2.2.2.5-2.2.2.7): its result sets as [`build_query_results`] sends
 /// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
 /// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
-/// DONEPROC. A terminal error in the first set is answered as by
-/// [`build_query_results`]; one in a later set is the last set sent.
+/// DONEPROC. A terminal error in any set is the last set sent, closing with
+/// `DONEINPROC` before `RETURNSTATUS` and `DONEPROC`.
 pub fn build_procedure_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1387,9 +1387,6 @@ pub fn build_procedure_results(
     trailing_info: &[crate::query_response::InfoMessage],
     handle: Option<i32>,
 ) -> BytesMut {
-    if response.terminal_error.is_some() {
-        return build_query_results(response, data_classification, following, trailing_info);
-    }
     let mut result = BytesMut::new();
     append_result_sets(
         &mut result,
@@ -3324,16 +3321,11 @@ mod tests {
                 "batch, {case}"
             );
 
-            // A procedure answers a terminal first set as a batch does.
-            let procedure = if sent_before == 0 {
-                batch
-            } else {
-                let mut bytes = empty_set(TokenType::DoneInProc).repeat(sent_before);
-                bytes.extend_from_slice(&error);
-                bytes.extend(done(TokenType::DoneInProc, DONE_ERROR | DONE_MORE, 0xC1));
-                bytes.extend_from_slice(&procedure_end);
-                bytes
-            };
+            // Every set in a procedure closes with DONEINPROC before RETURNSTATUS and DONEPROC.
+            let mut procedure = empty_set(TokenType::DoneInProc).repeat(sent_before);
+            procedure.extend_from_slice(&error);
+            procedure.extend(done(TokenType::DoneInProc, DONE_ERROR | DONE_MORE, 0xC1));
+            procedure.extend_from_slice(&procedure_end);
             assert_eq!(
                 &build_procedure_results(&sets[0], &[], &following, &trailing, None)
                     [PACKET_HEADER_SIZE..],
