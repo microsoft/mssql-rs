@@ -2312,6 +2312,85 @@ mod tests {
     }
 
     #[test]
+    fn json_tvp_wchar_declared_length_counts_odd_application_bytes() {
+        use crate::api::exports::{SQLParamData, SQLPutData};
+        use crate::api::odbc_types::{
+            SQL_C_WCHAR, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_SS_JSON, SQL_SUCCESS,
+        };
+
+        for (declared, second_put, close) in [
+            (6, SQL_SUCCESS, SQL_NEED_DATA),
+            (7, SQL_SUCCESS, SQL_ERROR),
+            (5, SQL_ERROR, SQL_ERROR),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut indicator = SQL_LEN_DATA_AT_EXEC_OFFSET - declared;
+            let mut json = DaeParam::unbounded(0, 1usize as SqlPointer, None)
+                .with_binding_types(SQL_C_WCHAR, SQL_SS_JSON)
+                .with_target(DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 0,
+                    column_index: 0,
+                });
+            json.binding.strlen_or_ind_ptr = &raw mut indicator;
+            json.binding.octet_length_ptr = &raw mut indicator;
+            json.set_buffered(true);
+            let mut trailing = DaeParam::unbounded(1, 2usize as SqlPointer, None)
+                .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+            trailing.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(
+                DaeState::new(
+                    crate::handles::wire::WireLease::detached_for_test(
+                        mssql_tds::test_client_support::tds_client_from_tokens(Vec::new()),
+                        h.stmt,
+                    ),
+                    None,
+                    None,
+                    vec![json, trailing],
+                )
+                .with_tvp_row_counts(std::collections::BTreeMap::from([(0, 1)]))
+                .deferred(Vec::new(), Some("SELECT ?, ?".into()), 0),
+            );
+            let mut token = std::ptr::null_mut();
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, 1usize as SqlPointer);
+            let mut first = [0x5b_u8, 0, 0xff];
+            let mut second = [0x5d_u8, 0, 0xaa];
+            assert_eq!(
+                unsafe { SQLPutData(h.stmt, first.as_mut_ptr().cast(), 3) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { SQLPutData(h.stmt, second.as_mut_ptr().cast(), 3) },
+                second_put,
+                "declared {declared}"
+            );
+            if second_put == SQL_SUCCESS {
+                assert_eq!(
+                    unsafe { SQLParamData(h.stmt, &mut token) },
+                    close,
+                    "declared {declared}"
+                );
+            }
+            let state = stmt.inner.lock().unwrap();
+            if close == SQL_NEED_DATA {
+                assert_eq!(token, 2usize as SqlPointer);
+                assert_eq!(
+                    state.dae.as_ref().unwrap().tvp_cells[0].bytes,
+                    [0x5b, 0, 0x5d, 0]
+                );
+            } else {
+                assert_eq!(
+                    state.diag_records[0].sql_state,
+                    ERR_DAE_LENGTH_MISMATCH.state
+                );
+                assert!(state.dae.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn json_buffered_cp932_partial_character_is_rejected_before_substitution() {
         use crate::api::odbc_types::{SQL_SS_JSON, SQL_SUCCESS};
         use crate::api::put_data::sql_put_data;

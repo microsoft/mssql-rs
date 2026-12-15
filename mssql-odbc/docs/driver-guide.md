@@ -162,6 +162,8 @@ uses non-strict client decoding, preserving the platform codec's output and
 substituting its default character when it reports invalid input. WCHAR input
 copies complete UTF-16 code units, including unmatched surrogates, and drops
 an odd trailing byte from a bound value or each `SQLPutData` contribution.
+`SQL_LEN_DATA_AT_EXEC(n)` still counts all application-supplied bytes, including
+those dropped trailing bytes; a total other than `n` fails with `22026`.
 Invalid binary UTF-8 fails with
 `22018`. SQL Server validates JSON syntax.
 

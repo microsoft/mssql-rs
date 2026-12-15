@@ -562,6 +562,10 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 ## 10. Testing
 
+- When conversion drops or normalizes input, ask whether declared-length checks
+  count application bytes or retained bytes. Cross odd per-call WCHAR lengths
+  with exact, short and excess declared totals through the exported DAE calls;
+  assert payload bytes, error timing and SQLSTATE independently.
 - Platform codec success and error recovery are distinct contracts. Ask whether
   each backend reports the same invalid sequence as an error before sharing an
   expected replacement. Pin fixed input/output bytes per backend and retain

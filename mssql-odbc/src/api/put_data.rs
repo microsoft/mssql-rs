@@ -552,8 +552,9 @@ unsafe fn sql_put_data_operation(
                 ERR_ATTEMPT_TO_CONCATENATE_NULL,
             );
         }
-        // Native PutParamData rewrites JSON TVP cells to WVARCHAR before
-        // ValidatePutDataLength floors each WCHAR contribution to whole units.
+        // Native sqlccmd.cpp::PutParamData counts cbDataAppGiven before
+        // ValidatePutDataLength floors WCHAR contributions to whole units.
+        let app_total = dae.progress.bytes_sent.saturating_add(byte_count);
         let byte_count = if dae.current_param().is_some_and(|param| {
             matches!(param.target, DaeTarget::TvpCell { .. })
                 && param.binding.sql_type == SQL_SS_JSON
@@ -563,7 +564,6 @@ unsafe fn sql_put_data_operation(
         } else {
             byte_count
         };
-        let app_total = dae.progress.bytes_sent.saturating_add(byte_count);
         if let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
             && app_total > expected
         {
