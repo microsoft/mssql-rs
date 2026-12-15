@@ -201,15 +201,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn non_strict_legacy_decode_retains_darwin_system_conversion() {
-        // Darwin consumes this pair without EILSEQ. Globalization.h::Convert
-        // preserves successful iconv output rather than adding a default.
-        let encoding = ClientEncoding::for_code_page(932).unwrap();
-        assert_eq!(encoding.decode_lossy(b"a\x82 b").unwrap(), "ab");
-    }
-
     #[test]
     fn e2e_test_override_reports_invalid_values_instead_of_panicking() {
         use std::ffi::OsStr;
@@ -846,6 +837,30 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn non_strict_legacy_decode_respects_the_system_error_contract() {
+            let input = b"a\x82 b";
+            let mut converter = Converter::open(c"UTF-8", c"CP932").unwrap();
+            let mut output = [0; 32];
+            // Probe the OS primitive, not decode_lossy's recovery logic.
+            // Globalization.h::Convert preserves successful iconv output.
+            let converted = converter.convert(Some(input), &mut output);
+            let expected = match converted.error {
+                None => {
+                    assert_eq!(converted.read, input.len());
+                    assert_eq!(&output[..converted.written], b"ab");
+                    "ab"
+                }
+                Some(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EILSEQ));
+                    assert_eq!(converted.read, 1);
+                    assert_eq!(&output[..converted.written], b"a");
+                    "a\u{30fb}b"
+                }
+            };
+            assert_eq!(ClientEncoding(932).decode_lossy(input).unwrap(), expected);
+        }
 
         #[test]
         fn supported_iso_codesets_round_trip_without_windows_aliases() {
