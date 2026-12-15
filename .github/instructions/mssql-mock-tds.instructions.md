@@ -39,6 +39,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   a supplementary-character string whose `chars().count()` fits can still overflow its UTF-16
   code-unit prefix, and test `max` BMP, `max + 1` BMP, and supplementary characters exceeding
   `max` UTF-16 code units.
+- **Bound every sequential or nested length-prefixed sub-block by its own declared length.**
+  Never skip a sub-block's length field with a fixed offset addition and decode from the enclosing
+  slice; read the length field and slice the sub-block to `[header..header + declared_len]` with
+  checked arithmetic before reading inner fields. Test declared length `0` followed by valid
+  trailing bytes, a length shorter than the inner field, and a length extending past the outer
+  buffer.
+- **Thread the completion-token family through every statement branch.** When a response builder
+  is parameterized by completion token (`DONE` for batches vs `DONEINPROC` inside procedures,
+  MS-TDS 2.2.7.6–2.2.7.7), every branch that closes a statement — leading errors, terminal errors,
+  and row sets alike — must emit that parameter rather than calling a hard-coded `DONE` helper.
+  Test each error and result-set combination under both batch and procedure contexts.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the

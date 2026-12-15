@@ -592,7 +592,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   code-unit count, column count, or token-body length), flag any truncating `as u8` / `as u16`
   cast and require `try_from` / checked arithmetic plus validation at public setter boundaries,
   tested at `max` BMP, `max + 1` BMP, and supplementary characters (`chars().count() <= max` with
-  UTF-16 code units `> max`).
+  UTF-16 code units `> max`). When a parser decodes sequential or nested length-prefixed
+  sub-blocks, ask whether every sub-block is sliced to its own declared length rather than
+  skipping its length field with a fixed offset, tested at length `0` with trailing valid bytes
+  and with truncated/overrunning lengths. When a token emitter is parameterized by completion-token
+  family (`DONE` vs `DONEINPROC`), verify every statement-closing branch (leading errors, terminal
+  errors, and row sets) forwards that parameter instead of calling a hard-coded `DONE` helper,
+  tested in both batch and procedure contexts.
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

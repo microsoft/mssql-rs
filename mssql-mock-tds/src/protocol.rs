@@ -296,7 +296,9 @@ pub(crate) struct SessionRecoveryRequest {
 /// initial one is sent with length 0.
 fn replayed_recovery_database(feature_data: &[u8]) -> Option<String> {
     let initial_len = u32::from_le_bytes(*feature_data.first_chunk::<4>()?) as usize;
-    let replayed = feature_data.get(initial_len.checked_add(8)?..)?;
+    let second_block = feature_data.get(initial_len.checked_add(4)?..)?;
+    let replayed_len = u32::from_le_bytes(*second_block.first_chunk::<4>()?) as usize;
+    let replayed = second_block.get(4..replayed_len.checked_add(4)?)?;
     let chars = usize::from(*replayed.first()?);
     if chars == 0 {
         return None;
@@ -1196,22 +1198,29 @@ fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     buf
 }
 
-/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
-/// and ERROR flags. Models a statement-scoped error inside a multi-statement
-/// batch: the batch is not aborted, so the server keeps streaming afterward.
-/// The returned bytes are raw tokens (no packet wrapper).
-pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+fn build_leading_error_tokens_with_done(
+    error: &crate::query_response::LeadingError,
+    done: TokenType,
+) -> BytesMut {
     let mut buf = build_error_token(error.number, error.severity, &error.message);
 
-    // DONE with DONE_MORE (0x01) | DONE_ERROR (0x02): the batch continues.
+    // DONE / DONEINPROC with DONE_MORE (0x01) | DONE_ERROR (0x02): the batch or procedure continues.
     buf.extend_from_slice(&build_done_family_token(
-        TokenType::Done,
+        done,
         DONE_MORE | DONE_ERROR,
         0x00C1,
         0,
     ));
 
     buf
+}
+
+/// Build a raw ERROR token (0xAA) followed by a DONE token carrying the MORE
+/// and ERROR flags. Models a statement-scoped error inside a multi-statement
+/// batch: the batch is not aborted, so the server keeps streaming afterward.
+/// The returned bytes are raw tokens (no packet wrapper).
+pub fn build_leading_error_tokens(error: &crate::query_response::LeadingError) -> BytesMut {
+    build_leading_error_tokens_with_done(error, TokenType::Done)
 }
 
 /// Tokens SQL Server answers a COMMIT with when no transaction is active.
@@ -1437,12 +1446,13 @@ fn append_result_sets(
     more_after_last: bool,
 ) {
     // A statement-scoped error preceding the result set: emit the ERROR token
-    // and its DONE (MORE) before the ColMetadata so the row set still streams.
-    // A terminal error takes precedence over it.
+    // and its completion token (DONE or DONEINPROC, carrying MORE | ERROR)
+    // before the ColMetadata so the row set still streams. A terminal error
+    // takes precedence over it.
     if let Some(leading_error) = &response.leading_error
         && response.terminal_error.is_none()
     {
-        result.extend_from_slice(&build_leading_error_tokens(leading_error));
+        result.extend_from_slice(&build_leading_error_tokens_with_done(leading_error, done));
     }
 
     let sets = std::iter::once((response, data_classification)).chain(
@@ -2913,19 +2923,52 @@ mod tests {
         }
         let moved = [block("master"), block("tempdb")].concat();
         let kept = [block("master"), block("")].concat();
+        let mut empty_second = [block("master"), block("tempdb")].concat();
+        let second_len_at = block("master").len();
+        empty_second[second_len_at..second_len_at + 4].copy_from_slice(&0u32.to_le_bytes());
+        let mut truncated_second = [block("master"), block("tempdb")].concat();
+        truncated_second[second_len_at..second_len_at + 4].copy_from_slice(&100u32.to_le_bytes());
+        let mut short_second = [block("master"), block("tempdb")].concat();
+        short_second[second_len_at..second_len_at + 4].copy_from_slice(&3u32.to_le_bytes());
+        let truncated_first = [100u32.to_le_bytes().to_vec(), block("tempdb")].concat();
 
         let cases = [
-            (moved.as_slice(), true, Some("tempdb")),
-            (kept.as_slice(), true, None),
-            (&[][..], false, None),
+            ("moved", moved.as_slice(), true, Some("tempdb")),
+            ("kept", kept.as_slice(), true, None),
+            (
+                "empty second block length",
+                empty_second.as_slice(),
+                true,
+                None,
+            ),
+            (
+                "truncated second block length",
+                truncated_second.as_slice(),
+                true,
+                None,
+            ),
+            (
+                "second block shorter than database",
+                short_second.as_slice(),
+                true,
+                None,
+            ),
+            (
+                "truncated first block",
+                truncated_first.as_slice(),
+                true,
+                None,
+            ),
+            ("empty feature data", &[][..], false, None),
         ];
-        for (feature_data, carries_session_state, database) in cases {
+        for (case, feature_data, carries_session_state, database) in cases {
             assert_eq!(
                 parse_login7(&login(feature_data)).1,
                 SessionRecoveryRequest {
                     carries_session_state,
                     database: database.map(str::to_string),
-                }
+                },
+                "{case}"
             );
         }
     }
@@ -3594,6 +3637,55 @@ mod tests {
             })
             .is_err(),
             "Enhanced Routing ENVCHANGE u16 overflow must be rejected"
+        );
+    }
+
+    /// Inside a procedure (`MS-TDS 2.2.7.7`), a statement-scoped leading error
+    /// closes with `DONEINPROC` (`0xFF`, `DONE_MORE | DONE_ERROR`), not `DONE`
+    /// (`0xFD`), matching the row set's own `DONEINPROC` before `RETURNSTATUS`
+    /// and `DONEPROC`. A SQL batch still closes the leading error with `DONE`.
+    #[test]
+    fn procedure_results_use_doneinproc_for_leading_error() {
+        use crate::query_response::{LeadingError, QueryResponse};
+
+        let response =
+            QueryResponse::select_one().with_leading_error(LeadingError::new(1222, 16, "lock"));
+        let error_bytes = build_error_token(1222, 16, "lock");
+
+        // Procedure: ERROR + DONEINPROC(MORE|ERROR) + COLMETADATA + ROW +
+        // DONEINPROC(MORE, 1) + RETURNSTATUS(0) + RETURNVALUE(@handle=7) + DONEPROC(0).
+        let proc_wire = build_procedure_results(&response, &[], &[], &[], Some(7));
+        let proc_payload = test_oracle::message_payload(&proc_wire);
+        assert!(proc_payload.starts_with(&error_bytes));
+        let after_error = &proc_payload[error_bytes.len()..];
+        assert_eq!(
+            &after_error[..13],
+            &[0xFF, 0x03, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            "leading error inside procedure must close with DONEINPROC"
+        );
+        // Followed by ColMetadata (0x81), Row (0xD1), DONEINPROC (0xFF, MORE, 1 row).
+        assert_eq!(after_error[13], 0x81);
+        let row_done_start = 13 + 12 + 6;
+        assert_eq!(
+            &after_error[row_done_start..row_done_start + 13],
+            &[0xFF, 0x01, 0x00, 0xC1, 0x00, 1, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let proc_tail = &after_error[row_done_start + 13..];
+        assert_eq!(&proc_tail[..5], &[0x79, 0, 0, 0, 0]); // RETURNSTATUS 0
+        assert_eq!(proc_tail[5], 0xAC); // RETURNVALUE @handle
+        assert_eq!(
+            &proc_tail[proc_tail.len() - 13..],
+            &[0xFE, 0x00, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0], // DONEPROC
+        );
+
+        // SQL batch: leading error still closes with DONE (0xFD, MORE|ERROR).
+        let batch_wire = build_query_results(&response, &[], &[], &[]);
+        let batch_payload = test_oracle::message_payload(&batch_wire);
+        assert!(batch_payload.starts_with(&error_bytes));
+        assert_eq!(
+            &batch_payload[error_bytes.len()..error_bytes.len() + 13],
+            &[0xFD, 0x03, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            "leading error in SQL batch must close with DONE"
         );
     }
 }
