@@ -174,13 +174,17 @@ For SDK authors integrating the native runtime:
   starts, pending transactions and unread cursor results remain available.
 - Internal async pooling uses a loop-bound native `_AsyncPool` adapter with
   explicit acquisition, cleanup and shutdown budgets. It supports SQL password
-  and explicit user-assigned managed identity with a trusted tenant
-  (`managed_identity_tenant`). Provider failures raise `OperationalError` with
-  a sanitized cause; SDK exception messages, tracebacks and notes are not exposed.
-  Cancellation and driver-generated tenant diagnostics remain distinct.
-  It does not enable a public pooling API or change
-  the sync pool. Trusted and other Entra pooling, MARS and Always Encrypted
-  remain unsupported; pooled transparent recovery is disabled. See the
+  plus explicit user-assigned managed identity and client-secret service
+  principal authentication with a trusted tenant (`entra_tenant`);
+  `managed_identity_tenant` remains a compatibility alias for managed identity.
+  The service-principal key and binding include a process-keyed secret
+  fingerprint, so credential rotation opens a different physical session.
+  Provider failures raise `OperationalError` with a sanitized cause; SDK
+  exception messages, tracebacks and notes are not exposed. Cancellation and
+  driver-generated tenant diagnostics remain distinct. It does not enable a
+  public pooling API or change the sync pool. Certificate credentials, trusted
+  and other Entra pooling, MARS and Always Encrypted remain unsupported; pooled
+  transparent recovery is disabled. See the
   [native integration contract](https://github.com/microsoft/mssql-rs/blob/main/docs/async-connection-pooling-mssql-python-integration.md#84-native-sql-password-integration-ab50008)
   for SDK integration and release gates.
 - [Connection settings](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)

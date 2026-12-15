@@ -216,12 +216,14 @@ impl PyAsyncConnection {
     /// or credential-close completions.
     /// TDS connect failures use DB-API exceptions regardless of authentication
     /// mode; async Entra cancellation raises asyncio.CancelledError.
-    /// With `pool`, `managed_identity_tenant` is the trusted concrete tenant for
-    /// explicit user-assigned `ActiveDirectoryMSI` (client ID in `user_name`).
-    /// It is part of the pool key; FEDAUTHINFO authorities must match it.
+    /// With `pool`, `entra_tenant` is the trusted concrete tenant for explicit
+    /// user-assigned `ActiveDirectoryMSI` and client-secret
+    /// `ActiveDirectoryServicePrincipal`. `managed_identity_tenant` remains a
+    /// managed-identity-only compatibility alias. Tenant configuration is part
+    /// of the pool key; FEDAUTHINFO authorities must match it.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, managed_identity_tenant=None))]
+    #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None))]
     fn connect<'py>(
         cls: &Bound<'py, PyType>,
         client_context_dict: &Bound<'_, PyDict>,
@@ -231,6 +233,7 @@ impl PyAsyncConnection {
         pool: Option<PyRef<'_, PyAsyncPool>>,
         acquire_timeout: Option<&Bound<'_, PyAny>>,
         isolation_level: Option<String>,
+        entra_tenant: Option<String>,
         managed_identity_tenant: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let started = Instant::now();
@@ -250,11 +253,17 @@ impl PyAsyncConnection {
                 acquire_timeout,
                 isolation_level.as_deref(),
                 token_provider.is_some(),
+                entra_tenant.as_deref(),
                 managed_identity_tenant.as_deref(),
                 autocommit,
                 dispatch.clone(),
                 started,
             );
+        }
+        if entra_tenant.is_some() {
+            return Err(InterfaceError::new_err(
+                "entra_tenant requires a private async pool",
+            ));
         }
         if managed_identity_tenant.is_some() {
             return Err(InterfaceError::new_err(

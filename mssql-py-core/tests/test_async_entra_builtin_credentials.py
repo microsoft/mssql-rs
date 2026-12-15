@@ -907,6 +907,7 @@ def test_actual_sdk_construction_and_close_without_token_network(
 
     asyncio.run(run())
 
+
 # Pooled user-assigned managed identity through the private async pool. Credentials are
 # synthetic and the mock server uses plaintext loopback TCP, so these cover native ownership
 # and keying, not TLS or a real Entra identity.
@@ -965,6 +966,175 @@ def context(server):
 
 def valid_token(instance):
     return SimpleNamespace(token=instance.token, expires_on=int(time.time()) + 3600)
+
+
+SERVICE_PRINCIPAL_ID = "31111111-2222-4333-8444-555555555555"
+OTHER_SERVICE_PRINCIPAL_ID = "41111111-2222-4333-8444-555555555555"
+SERVICE_PRINCIPAL_CREDENTIAL = "secret"
+ROTATED_SERVICE_PRINCIPAL_CREDENTIAL = "secret123"
+
+
+def service_principal_context(
+    server, client_id=SERVICE_PRINCIPAL_ID, credential=SERVICE_PRINCIPAL_CREDENTIAL
+):
+    return {
+        "server": server.sql_address,
+        "database": "master",
+        "authentication": "ActiveDirectoryServicePrincipal",
+        "user_name": client_id,
+        "password": credential,
+        "encryption": "Optional",
+    }
+
+
+def pooled_service_principal_connect(context, pool, *, tenant=TENANT, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return mssql_py_core.PyAsyncConnection.connect(
+            context, autocommit=True, pool=pool, entra_tenant=tenant, **kwargs
+        )
+
+
+def test_service_principal_hit_is_token_free_and_closes_owned_credential(server, builtin_sdk):
+    async def run():
+        caller = contextvars.ContextVar("pool-service-principal-caller")
+        observed = []
+
+        async def token(instance):
+            observed.append(caller.get())
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        context = service_principal_context(server)
+        async with identity_pool() as active:
+            caller.set("miss")
+            connection = await pooled_service_principal_connect(context, active)
+            await select_one(connection)
+            await connection.close()
+            logins = server.connection_count()
+
+            caller.set("hit")
+            connection = await pooled_service_principal_connect(
+                dict(reversed(list(context.items()))), active
+            )
+            await select_one(connection)
+            await connection.close()
+            assert server.connection_count() == logins
+
+        assert observed == ["miss"]
+        assert len(builtin_sdk.instances) == 1
+        credential = builtin_sdk.instances[0]
+        assert credential.name == "ClientSecretCredential"
+        assert credential.kwargs == {
+            "tenant_id": TENANT,
+            "client_id": SERVICE_PRINCIPAL_ID,
+            "client_secret": SERVICE_PRINCIPAL_CREDENTIAL,
+            "authority": "login.microsoftonline.com",
+        }
+        assert credential.close_calls == 1
+        assert credential.close_finished
+
+    asyncio.run(run())
+
+
+def test_service_principal_client_and_credential_changes_open_distinct_sessions(
+    server, builtin_sdk
+):
+    async def run():
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        contexts = [
+            service_principal_context(server),
+            service_principal_context(server, credential=ROTATED_SERVICE_PRINCIPAL_CREDENTIAL),
+            service_principal_context(server, client_id=OTHER_SERVICE_PRINCIPAL_ID),
+        ]
+        async with identity_pool() as active:
+            for context in contexts:
+                connection = await pooled_service_principal_connect(context, active)
+                await connection.close()
+
+        assert server.connection_count() == 3
+        assert len(builtin_sdk.instances) == 3
+        assert [instance.kwargs["client_id"] for instance in builtin_sdk.instances] == [
+            SERVICE_PRINCIPAL_ID,
+            SERVICE_PRINCIPAL_ID,
+            OTHER_SERVICE_PRINCIPAL_ID,
+        ]
+        assert [instance.kwargs["client_secret"] for instance in builtin_sdk.instances] == [
+            SERVICE_PRINCIPAL_CREDENTIAL,
+            ROTATED_SERVICE_PRINCIPAL_CREDENTIAL,
+            SERVICE_PRINCIPAL_CREDENTIAL,
+        ]
+        assert all(
+            instance.close_calls == 1 and instance.close_finished
+            for instance in builtin_sdk.instances
+        )
+
+    asyncio.run(run())
+
+
+def test_service_principal_rejects_server_tenant_before_credential_construction(
+    server, builtin_sdk
+):
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.OperationalError) as rejected:
+                await pooled_service_principal_connect(
+                    service_principal_context(server),
+                    active,
+                    tenant="other-tenant",
+                )
+        assert isinstance(rejected.value.__cause__, ValueError)
+        assert str(rejected.value.__cause__) == "Entra authority tenant changed"
+        assert not builtin_sdk.instances
+        assert server.get_last_access_token() is None
+
+    asyncio.run(run())
+
+
+def test_service_principal_rejects_ambiguous_tenant_inputs_before_io(server, builtin_sdk):
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.InterfaceError):
+                mssql_py_core.PyAsyncConnection.connect(
+                    service_principal_context(server),
+                    pool=active,
+                    entra_tenant=TENANT,
+                    managed_identity_tenant=TENANT,
+                )
+        assert not builtin_sdk.instances
+        assert server.connection_count() == 0
+
+    asyncio.run(run())
+
+
+def test_service_principal_constructor_failure_redacts_the_credential(
+    server, builtin_sdk, monkeypatch
+):
+    import azure.identity.aio as aio
+
+    credential = "raw-credential-sentinel"
+
+    def construct(**kwargs):
+        raise RuntimeError(f"private constructor received {kwargs['client_secret']}")
+
+    monkeypatch.setattr(aio, "ClientSecretCredential", construct)
+
+    async def run():
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.OperationalError) as caught:
+                await pooled_service_principal_connect(
+                    service_principal_context(server, credential=credential),
+                    active,
+                )
+        rendered = "".join(traceback.format_exception(caught.value))
+        assert credential not in rendered
+        assert not builtin_sdk.instances
+        assert server.get_last_access_token() is None
+
+    asyncio.run(run())
 
 
 def test_hit_is_token_free_and_replacement_uses_the_current_callers_context(

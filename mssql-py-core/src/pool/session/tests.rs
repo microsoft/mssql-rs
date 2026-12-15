@@ -118,7 +118,7 @@ fn managed_identity_spec() -> ConnectSpec {
     context.tds_authentication_method =
         mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
     context.user_name = "11111111-2222-3333-4444-555555555555".into();
-    ConnectSpec::user_assigned_identity(context, binding(), "tenant".into())
+    ConnectSpec::entra(context, binding(), "tenant".into())
 }
 
 fn token_connection(client: TdsClient, seconds: i64) -> OpenedConnection {
@@ -361,7 +361,32 @@ fn managed_identity_admission_requires_its_prepared_mode() {
     let mut sql = spec().context().clone();
     sql.connect_retry_count = 0;
     assert!(
-        ConnectSpec::user_assigned_identity(sql, binding(), "tenant".into())
+        ConnectSpec::entra(sql, binding(), "tenant".into())
+            .validate_pool()
+            .is_err()
+    );
+}
+
+#[test]
+fn service_principal_admission_requires_tenant_client_id_and_credential() {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.tds_authentication_method =
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryServicePrincipal;
+    context.user_name = "31111111-2222-4333-8444-555555555555".into();
+    context.password = "secret".into();
+    ConnectSpec::entra(context.clone(), binding(), "tenant".into())
+        .validate_pool()
+        .unwrap();
+
+    assert!(
+        ConnectSpec::new(context.clone(), binding())
+            .validate_pool()
+            .is_err()
+    );
+    context.password.clear();
+    assert!(
+        ConnectSpec::entra(context, binding(), "tenant".into())
             .validate_pool()
             .is_err()
     );

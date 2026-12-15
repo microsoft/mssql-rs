@@ -388,6 +388,7 @@ pub(crate) fn connect<'py>(
     timeout: Option<&Bound<'_, PyAny>>,
     level: Option<&str>,
     token_provider: bool,
+    entra_tenant: Option<&str>,
     managed_identity_tenant: Option<&str>,
     autocommit: bool,
     dispatch: Option<tracing::Dispatch>,
@@ -401,7 +402,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password or user-assigned managed identity authentication",
+            "Pooled connections support only SQL password, user-assigned managed identity, or client-secret service principal authentication",
         ));
     }
     let options = options.copy()?;
@@ -429,26 +430,41 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_connection(&options, managed_identity_tenant)
-        .map_err(|error| {
-            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-                InterfaceError::new_err("Invalid or unsupported pooled connection options")
-            } else {
-                InternalError::new_err("Failed to prepare pooled connection options")
-            }
-        })?;
+    let prepared =
+        crate::connection_key::prepare_connection(&options, entra_tenant, managed_identity_tenant)
+            .map_err(|error| {
+                if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+                    InterfaceError::new_err("Invalid or unsupported pooled connection options")
+                } else {
+                    InternalError::new_err("Failed to prepare pooled connection options")
+                }
+            })?;
     let (key, spec) = prepared.into_parts();
     let mut auth_cancellation_callback = None;
     // Build on the caller's running loop; the per-key manager never stores it.
-    let factory: Box<dyn ConnectionFactory> = match spec.managed_identity_tenant() {
-        None => Box::new(SqlConnectionFactory),
-        Some(tenant) => {
-            let adapter = AsyncPythonEntraIdTokenFactory::built_in(
-                py,
+    let factory: Box<dyn ConnectionFactory> = match spec.context().tds_authentication_method {
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::Password => {
+            Box::new(SqlConnectionFactory)
+        }
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+        | mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
+            let tenant = spec.entra_tenant().ok_or_else(|| {
+                InterfaceError::new_err("Invalid or unsupported pooled connection options")
+            })?;
+            let credential = if matches!(
+                spec.context().tds_authentication_method,
+                mssql_tds::connection::client_context::TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+            ) {
                 BuiltInEntraCredential::ManagedIdentity {
                     client_id: Some(spec.context().user_name.clone()),
-                },
-            )?
+                }
+            } else {
+                BuiltInEntraCredential::ClientSecret {
+                    client_id: spec.context().user_name.clone(),
+                    secret: spec.context().password.clone(),
+                }
+            };
+            let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
             // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
             .with_cleanup_guard(Arc::new(pool.inner.register()?));
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
@@ -466,6 +482,11 @@ pub(crate) fn connect<'py>(
                     )
                     .map_err(map_pool_error)?,
             )
+        }
+        _ => {
+            return Err(InterfaceError::new_err(
+                "Invalid or unsupported pooled connection options",
+            ));
         }
     };
     let attempt = pool.inner.register()?;

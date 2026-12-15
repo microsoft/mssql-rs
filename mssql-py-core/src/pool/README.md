@@ -233,31 +233,44 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 ## Authentication rollout boundary
 
-Pooled admission supports SQL password and explicitly selected user-assigned
-managed identity in Azure Public. Other Entra, trusted and raw-token modes stay
-gated.
+Pooled admission supports SQL password, explicitly selected user-assigned
+managed identity and client-secret service principal authentication in Azure
+Public. Certificate credentials and other Entra, trusted and raw-token modes
+stay gated.
 
 For managed identity, the caller passes the trusted concrete tenant as
-`managed_identity_tenant` with `ActiveDirectoryMSI` and the client ID in
-`user_name`. Preparation rejects multi-tenant aliases, a missing, nil or invalid
-client UUID, and any password, then binds tenant, selector, provider, authority
-and SQL scope before lookup, including hits. The built-in selector is immutable
-configuration, so it has no account-switch epoch; no identity is taken from JWT
-claims. Tenant comparison is case-insensitive text: a domain alias is not
-resolved to a GUID.
+`entra_tenant` with `ActiveDirectoryMSI` and the client ID in `user_name`.
+`managed_identity_tenant` remains a managed-identity-only compatibility alias;
+supplying both tenant inputs is rejected. Preparation rejects multi-tenant
+aliases, a missing, nil or invalid client UUID, and any password, then binds
+tenant, selector, provider, authority and SQL scope before lookup, including
+hits. The built-in selector is immutable configuration, so it has no
+account-switch epoch; no identity is taken from JWT claims. Tenant comparison
+is case-insensitive text: a domain alias is not resolved to a GUID.
 
-Each pooled connect creates `ManagedIdentityCredential` through the existing
-`azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`
-and uses it for the physical open (pooled or disabled-at-admission). The scope
-ends once login completes; idle clients keep only the weak callback. Healthy
-hits acquire no token. Checkout and final locked publication check the configured
-margin against the login's UTC and monotonic validity; an ineligible cached client
-is destroyed and replaced through the current call's factory, never refreshed in
-place. Owned credentials close after their task settles. Provider failures chain
-a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
-nested chain or notes. Driver-generated tenant diagnostics remain available and
-`CancelledError` is preserved. A fresh token inside the
-margin fails closed; the pool cannot force the SDK to refresh its cache.
+For service principal authentication, the caller supplies `entra_tenant`,
+`ActiveDirectoryServicePrincipal`, a client UUID in `user_name` and a non-empty
+client secret in `password`. The canonical key and authentication binding include
+the mode, normalized tenant and client ID, and a process-keyed fingerprint of
+the secret. The raw secret is not serialized into either descriptor or exposed
+through diagnostics. Rotating it selects a different physical session.
+
+Each pooled connect creates a loop-bound operation adapter. A managed-identity
+physical open constructs `ManagedIdentityCredential` through the existing
+`azure.identity.aio` bridge; a service-principal physical open constructs
+`ClientSecretCredential` through the same bridge. Each call activates a fresh
+`OperationAuth` and uses it for the physical open (pooled or
+disabled-at-admission). FEDAUTHINFO Azure Public authority and tenant validation
+precedes credential construction. The scope ends once login completes; idle
+clients keep only the weak callback. Healthy hits acquire no token. Checkout and
+final locked publication check the configured margin against the login's UTC and
+monotonic validity; an ineligible cached client is destroyed and replaced through
+the current call's factory, never refreshed in place. Owned credentials close
+after their task settles. Provider failures chain a new sanitized `RuntimeError`,
+never the SDK exception's message, traceback, nested chain or notes.
+Driver-generated tenant diagnostics remain available and `CancelledError` is
+preserved. A fresh token inside the margin fails closed; the pool cannot force
+the SDK to refresh its cache.
 
 The bridge retains a separate pool attempt through Python task completion and
 owned-credential cleanup, even after the native acquisition is cancelled or
