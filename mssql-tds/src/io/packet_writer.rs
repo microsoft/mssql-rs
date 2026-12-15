@@ -483,11 +483,75 @@ impl<'a> PacketWriter<'a> {
     ///   server. If this flag is set to true, the `is_last_packet` flag also must be set to true
     ///   as specified by the TDS protocol.
     /// ```
+    /// Records wire-visible accounting for a packet that has been sent or
+    /// atomically committed (MC-SMP 3.1.4.3). Shared between normal completion,
+    /// expiry/cancellation after commit, and drop reconciliation so every exit
+    /// leaves `PacketWriter` and `NetworkWriter` consistent.
+    fn account_committed_packet(
+        &mut self,
+        is_last_packet: bool,
+        is_ignore_packet: bool,
+        reset_mode: ResetConnectionMode,
+    ) {
+        self.send_attempted = true;
+        self.send_incomplete = false;
+        // Set before anything that can fail later: once these bytes are on the
+        // wire the server is mid-message, whatever the caller returns.
+        self.message_complete = is_last_packet && !is_ignore_packet;
+
+        // The header just written reached the wire, so any reset bit it carried
+        // is now the server's to acknowledge. An ignore packet asks the server
+        // to discard the message, so it is deliberately not recorded — treating
+        // it as carrying the reset could condemn a healthy session.
+        //
+        // Not recording is not enough on its own for a multi-packet message:
+        // packet #1 already recorded the dispatch, a later ignore packet does not
+        // undo it, and the server discards the whole message with the reset in
+        // it. Callers of `cancel_current_message` must hand the bit back —
+        // `TdsClient::rearm_withdrawn_reset` does so for both withdrawal paths.
+        if reset_mode != ResetConnectionMode::None && !is_ignore_packet {
+            self.network_writer.note_reset_dispatched();
+        }
+
+        self.is_first_packet = false;
+        self.packet_id = self.packet_id.wrapping_add(1);
+        // A non-final flush leaves the message unterminated; a final packet
+        // terminates it. `finalize` uses this to know whether it still needs to
+        // send a trailing EOM packet when the buffer ends empty.
+        self.eom_pending = !is_last_packet;
+    }
+
     async fn populate_header_and_send(
         &mut self,
         is_last_packet: bool,
         is_ignore_packet: bool,
     ) -> TdsResult<()> {
+        struct AtomicSendGuard<'w, 'a> {
+            writer: &'w mut PacketWriter<'a>,
+            is_last_packet: bool,
+            is_ignore_packet: bool,
+            reset_mode: ResetConnectionMode,
+            saved_position: u64,
+            active: bool,
+        }
+
+        impl Drop for AtomicSendGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if self.writer.network_writer.take_last_send_committed() {
+                    self.writer.account_committed_packet(
+                        self.is_last_packet,
+                        self.is_ignore_packet,
+                        self.reset_mode,
+                    );
+                } else {
+                    self.writer.payload_cursor.set_position(self.saved_position);
+                }
+            }
+        }
+
         // If the ignore bit is set, it must be the end of the message per the protocol.
         assert!(is_last_packet || !is_ignore_packet);
 
@@ -523,10 +587,10 @@ impl<'a> PacketWriter<'a> {
             is_ignore_packet,
             reset_mode,
         );
-        let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
 
         let handle = self.cancel_handle.as_ref();
         if handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            self.payload_cursor.set_position(saved_position);
             return Err(OperationCancelledError("Request was cancelled".to_string()));
         }
         let deadline = self
@@ -538,6 +602,7 @@ impl<'a> PacketWriter<'a> {
         };
         // The timer driver may not have observed expiry during synchronous work.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.payload_cursor.set_position(saved_position);
             return Err(TimeoutError(TimeoutErrorType::String(
                 "Timeout expired".to_string(),
             )));
@@ -545,48 +610,57 @@ impl<'a> PacketWriter<'a> {
         // MC-SMP 3.1.4.3: the multiplexer writes a committed DATA frame whole, so
         // a dropped send leaves the packet either fully committed or never sent.
         let atomic = self.network_writer.atomic_packet_sends();
-        if atomic {
-            self.network_writer.begin_packet_send();
-        }
         let elapsed = async {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => std::future::pending::<()>().await,
             }
         };
-        let send_data_fut = async {
-            if !atomic {
-                self.send_attempted = true;
-                self.send_incomplete = true;
-            }
-            self.network_writer.send(data_slice).await
-        };
         let mut cancelled = false;
         if atomic {
-            // Neither expiry nor cancellation waits for the packet: a committed
-            // frame goes out regardless, and an uncommitted one must not.
-            let sent = async {
-                match handle {
-                    Some(handle) => handle.cancel_token.run_until_cancelled(send_data_fut).await,
-                    None => Some(send_data_fut.await),
+            self.network_writer.begin_packet_send();
+            let mut guard = AtomicSendGuard {
+                writer: self,
+                is_last_packet,
+                is_ignore_packet,
+                reset_mode,
+                saved_position,
+                active: true,
+            };
+            let (outcome, local) = {
+                let writer = &mut *guard.writer;
+                let data_slice = &writer.payload_cursor.get_ref().as_slice()[..packet_length];
+                let handle = writer.cancel_handle.as_ref();
+                let send_data_fut = writer.network_writer.send(data_slice);
+                // Neither expiry nor cancellation waits for the packet: a committed
+                // frame goes out regardless, and an uncommitted one must not.
+                let sent = async {
+                    match handle {
+                        Some(handle) => {
+                            handle.cancel_token.run_until_cancelled(send_data_fut).await
+                        }
+                        None => Some(send_data_fut.await),
+                    }
+                };
+                // `local` marks this writer's own expiry or cancellation. A failure the
+                // send reports, such as the timeout an aborted driver gives every frame it
+                // still holds, means the packet may never be written.
+                tokio::select! {
+                    biased;
+                    () = elapsed => (Err(TimeoutError(TimeoutErrorType::String(
+                        "Timeout expired".to_string(),
+                    ))), true),
+                    sent = sent => match sent {
+                        Some(result) => (result, false),
+                        None => (
+                            Err(OperationCancelledError("Request was cancelled".to_string())),
+                            true,
+                        ),
+                    },
                 }
             };
-            // `local` marks this writer's own expiry or cancellation. A failure the
-            // send reports, such as the timeout an aborted driver gives every frame it
-            // still holds, means the packet may never be written.
-            let (outcome, local) = tokio::select! {
-                biased;
-                () = elapsed => (Err(TimeoutError(TimeoutErrorType::String(
-                    "Timeout expired".to_string(),
-                ))), true),
-                sent = sent => match sent {
-                    Some(result) => (result, false),
-                    None => (
-                        Err(OperationCancelledError("Request was cancelled".to_string())),
-                        true,
-                    ),
-                },
-            };
+            guard.active = false;
+            drop(guard);
             let committed = self.network_writer.take_last_send_committed() || outcome.is_ok();
             match outcome {
                 Ok(()) => {}
@@ -595,70 +669,63 @@ impl<'a> PacketWriter<'a> {
                 Err(OperationCancelledError(_)) if committed && local => cancelled = true,
                 Err(error) => {
                     self.send_attempted |= committed;
+                    if !committed {
+                        self.payload_cursor.set_position(saved_position);
+                    }
                     return Err(error);
                 }
             }
-            self.send_attempted = true;
-        } else if let Some(handle) = handle
-            && handle.has_settlement_budget()
-        {
-            tokio::pin!(send_data_fut);
-            tokio::select! {
-                biased;
-                () = elapsed => {
-                    // The write may have stopped inside a packet or TLS record.
-                    // Keep send_incomplete set so the caller retires the stream.
-                    return Err(TimeoutError(TimeoutErrorType::String(
-                        "Timeout expired".to_string(),
-                    )));
-                }
-                result = &mut send_data_fut => result?,
-                () = handle.cancel_token.cancelled() => {
-                    cancelled = true;
-                    // Finish the same packet/TLS record within both deadlines.
-                    // On expiry send_incomplete stays set: no further write is safe.
-                    let cancellation_deadline =
-                        handle.settlement_deadline(std::time::Duration::ZERO);
-                    let completion_deadline = deadline
-                        .map_or(cancellation_deadline, |request| request.min(cancellation_deadline));
-                    tokio::time::timeout_at(
-                        completion_deadline,
-                        &mut send_data_fut,
-                    ).await.map_err(|_| OperationCancelledError(
-                        "Cancellation timed out completing the current packet".to_string(),
-                    ))??;
-                }
-            }
-        } else if deadline.is_some() {
-            tokio::select! {
-                biased;
-                () = elapsed => return Err(TimeoutError(TimeoutErrorType::String(
-                    "Timeout expired".to_string(),
-                ))),
-                result = CancelHandle::run_until_cancelled(handle, send_data_fut) => result?,
-            }
         } else {
-            CancelHandle::run_until_cancelled(handle, send_data_fut).await?;
+            let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
+            let send_data_fut = async {
+                self.send_attempted = true;
+                self.send_incomplete = true;
+                self.network_writer.send(data_slice).await
+            };
+            if let Some(handle) = handle
+                && handle.has_settlement_budget()
+            {
+                tokio::pin!(send_data_fut);
+                tokio::select! {
+                    biased;
+                    () = elapsed => {
+                        // The write may have stopped inside a packet or TLS record.
+                        // Keep send_incomplete set so the caller retires the stream.
+                        return Err(TimeoutError(TimeoutErrorType::String(
+                            "Timeout expired".to_string(),
+                        )));
+                    }
+                    result = &mut send_data_fut => result?,
+                    () = handle.cancel_token.cancelled() => {
+                        cancelled = true;
+                        // Finish the same packet/TLS record within both deadlines.
+                        // On expiry send_incomplete stays set: no further write is safe.
+                        let cancellation_deadline =
+                            handle.settlement_deadline(std::time::Duration::ZERO);
+                        let completion_deadline = deadline
+                            .map_or(cancellation_deadline, |request| request.min(cancellation_deadline));
+                        tokio::time::timeout_at(
+                            completion_deadline,
+                            &mut send_data_fut,
+                        ).await.map_err(|_| OperationCancelledError(
+                            "Cancellation timed out completing the current packet".to_string(),
+                        ))??;
+                    }
+                }
+            } else if deadline.is_some() {
+                tokio::select! {
+                    biased;
+                    () = elapsed => return Err(TimeoutError(TimeoutErrorType::String(
+                        "Timeout expired".to_string(),
+                    ))),
+                    result = CancelHandle::run_until_cancelled(handle, send_data_fut) => result?,
+                }
+            } else {
+                CancelHandle::run_until_cancelled(handle, send_data_fut).await?;
+            }
         }
-        self.send_incomplete = false;
-
-        // Set before anything that can fail below: once these bytes are on the
-        // wire the server is mid-message, whatever this call returns.
-        self.message_complete = is_last_packet && !is_ignore_packet;
-
-        // The header just written reached the wire, so any reset bit it carried
-        // is now the server's to acknowledge. An ignore packet asks the server
-        // to discard the message, so it is deliberately not recorded — treating
-        // it as carrying the reset could condemn a healthy session.
-        //
-        // Not recording is not enough on its own for a multi-packet message:
-        // packet #1 already recorded the dispatch, a later ignore packet does not
-        // undo it, and the server discards the whole message with the reset in
-        // it. Callers of `cancel_current_message` must hand the bit back —
-        // `TdsClient::rearm_withdrawn_reset` does so for both withdrawal paths.
-        if reset_mode != ResetConnectionMode::None && !is_ignore_packet {
-            self.network_writer.note_reset_dispatched();
-        }
+        let was_first_packet = self.is_first_packet;
+        self.account_committed_packet(is_last_packet, is_ignore_packet, reset_mode);
 
         // A ready send wins the race; account for its bytes before reporting expiry.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -673,6 +740,7 @@ impl<'a> PacketWriter<'a> {
             packet_length
         );
         use pretty_hex::PrettyHex;
+        let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
         event!(
             tracing::Level::DEBUG,
             "Packet content: {:?}",
@@ -680,20 +748,11 @@ impl<'a> PacketWriter<'a> {
         );
 
         // Invoke the first-packet callback if needed.
-        if self.is_first_packet {
+        if was_first_packet {
             self.packet_type
                 .first_packet_callback(self.network_writer)
                 .await?;
-            self.is_first_packet = false;
         }
-
-        // Add the counter for the packet and increment by 1 for the next packet.
-        self.packet_id = self.packet_id.wrapping_add(1);
-
-        // A non-final flush leaves the message unterminated; a final packet
-        // terminates it. `finalize` uses this to know whether it still needs to
-        // send a trailing EOM packet when the buffer ends empty.
-        self.eom_pending = !is_last_packet;
 
         // Restore the cursor position.
         self.payload_cursor.set_position(saved_position);
@@ -2317,6 +2376,9 @@ pub(crate) mod tests {
             assert!(!message.send_incomplete());
             assert_eq!(message.nothing_sent(), !committed);
             assert_eq!(message.message_complete(), committed && final_packet);
+            assert_eq!(message.is_first_packet, !committed);
+            assert_eq!(message.packet_id, if committed { 2 } else { 1 });
+            assert_eq!(message.eom_pending, committed && !final_packet);
             let sent = match (committed, final_packet) {
                 (false, _) => 0,
                 (true, true) => 8 + 4,
@@ -2324,6 +2386,184 @@ pub(crate) mod tests {
             };
             assert_eq!(mock.data.len(), sent);
         }
+    }
+
+    /// Dropping a pending atomic send future externally (e.g. via outer
+    /// `select!` or `timeout`) must still reconcile whether the underlying
+    /// transport committed the packet — including `message_complete`,
+    /// `is_first_packet`, `packet_id`, `eom_pending`, and reset-dispatch
+    /// accounting — whether the caller detaches with `take_message`/`suspend`
+    /// or drops the writer directly.
+    #[tokio::test]
+    async fn dropped_atomic_send_reconciles_committed_and_uncommitted_packets() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        // 1. First non-final packet via `write_async` (with RESETCONNECTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            poll_pending_then_drop(writer.write_async(&[0xAB; 9]));
+            let position_after_drop = writer.position();
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, committed, "{stall:?}");
+            assert_eq!(mock.take_reset_dispatched(), committed, "{stall:?}");
+            assert_eq!(mock.data.len(), if committed { 16 } else { 0 }, "{stall:?}");
+            if !committed {
+                assert_eq!(position_after_drop, 8, "{stall:?}");
+                message.abandon(&mut mock);
+                assert_eq!(mock.take_reset_mode(), ResetConnectionMode::Reset);
+            }
+        }
+
+        // 2. Single-packet EOM via `finalize` (with RESETCONNECTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            writer.write_async(&[0xCD; 4]).await.unwrap();
+            poll_pending_then_drop(writer.finalize());
+            let position_after_drop = writer.position();
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert!(!message.eom_pending, "{stall:?}");
+            assert_eq!(mock.take_reset_dispatched(), committed, "{stall:?}");
+            assert_eq!(mock.data.len(), if committed { 12 } else { 0 }, "{stall:?}");
+            if !committed {
+                assert_eq!(position_after_drop, 4, "{stall:?}");
+                message.abandon(&mut mock);
+                assert_eq!(mock.take_reset_mode(), ResetConnectionMode::Reset);
+            }
+        }
+
+        // 3. Multi-packet EOM via `finalize` after packet 1 already sent.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0xEF; 9]).await.unwrap();
+            let partial = writer.suspend();
+            assert!(mock.take_reset_dispatched());
+            assert_eq!(mock.data.len(), 16);
+
+            mock.atomic_stall = Some(stall);
+            let mut writer = PacketWriter::resume(partial, &mut mock);
+            poll_pending_then_drop(writer.finalize());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert!(!message.nothing_sent(), "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert!(!message.is_first_packet, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 3 } else { 2 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, !committed, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            assert_eq!(
+                mock.data.len(),
+                if committed { 16 + 9 } else { 16 },
+                "{stall:?}"
+            );
+        }
+
+        // 4. Header-only EOM via `finalize_without_data` (ATTENTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            let mut writer = PacketWriter::new(PacketType::Attention, &mut mock, None, None);
+            poll_pending_then_drop(writer.finalize_without_data());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert!(!message.eom_pending, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            if committed {
+                assert_eq!(mock.data, crate::test_packet_support::ATTENTION_PACKET);
+            } else {
+                assert!(mock.data.is_empty());
+            }
+        }
+
+        // 5. EOM | IGNORE via `cancel_current_message` never marks message_complete
+        //    or reset_dispatched, even when dropped after commit.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0x11; 9]).await.unwrap();
+            let partial = writer.suspend();
+            assert!(mock.take_reset_dispatched());
+
+            mock.atomic_stall = Some(stall);
+            let mut writer = PacketWriter::resume(partial, &mut mock);
+            poll_pending_then_drop(writer.cancel_current_message());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert!(!message.nothing_sent(), "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+            assert!(!message.is_first_packet, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 3 } else { 2 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, !committed, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            assert_eq!(
+                mock.data.len(),
+                if committed { 16 + 8 } else { 16 },
+                "{stall:?}"
+            );
+        }
+
+        // 6. Direct drop of `PacketWriter` (without calling `take_message` or
+        //    `suspend`) still reconciles reset dispatch and clears the commit flag.
+        let mut mock = MockNetworkWriter::atomic(16, CommitStall::AfterCommit);
+        mock.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0x22; 4]).await.unwrap();
+            poll_pending_then_drop(writer.finalize());
+        }
+        assert!(mock.take_reset_dispatched());
+        assert!(!mock.take_last_send_committed());
+        assert_eq!(mock.data.len(), 12);
     }
 
     /// A send that fails after committing its packet, as every frame an aborted

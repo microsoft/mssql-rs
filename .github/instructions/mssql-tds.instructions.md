@@ -39,11 +39,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
   state change (BEGIN, SET, INSERT BULK), arm the guard *before* sending, disarm it only when the
-  server confirms, and retire the session or connection when it drops still armed. Reset
+  server confirms, and retire the session or connection when it drops still armed. When an async
+  send or operation reconciles side effects that a callee may already have committed before
+  yielding `Pending` (such as an atomic frame commit, end-of-message boundary, sequence counter, or
+  reset dispatch), perform that reconciliation through an RAII drop guard armed before the `.await`
+  so an external future drop leaves every state field and transport hook accurate even without a
+  caller-side detach step. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
+  For post-`.await` commit reconciliation, test external future drop (poll to `Pending`, then drop
+  the future) both before and after commit across non-final, final, header-only, and abort/ignore
+  sends, plus direct owner drop without detaching.
 - Charge every wait to one deadline. Derive one absolute deadline when an operation starts, from
   the caller's deadline or the operation's own timeout, and charge every await to it: admission,
   lock or barrier waits, the send and the response drain. A `timeout(budget, …)` whose budget is
