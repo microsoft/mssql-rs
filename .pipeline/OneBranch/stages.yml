@@ -803,8 +803,7 @@ stages:
         CARGO_TARGET_DIR: $(Build.SourcesDirectory)
         pyCoreWheelVersion: $[ dependencies.ComputeWheelVersion.outputs['compute.pyCoreWheelVersion'] ]
       steps:
-      - script: bash .pipeline/scripts/configure-macos-dns.sh
-        displayName: 'Configure macOS fallback DNS'
+      - template: /.pipeline/templates/checkout-macos.yml
       - template: /.pipeline/templates/cargo-authenticate-template.yml
         parameters:
           osType: MacOS

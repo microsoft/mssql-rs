@@ -409,13 +409,25 @@ resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
 (`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
 `https://index.crates.io/config.json`).
 
-Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
-jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+All six hosted `Azure Pipelines` `vmImage: macOS-*` jobs use the shared
+`checkout-macos.yml` template: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
 (`.pipeline/templates/validation-stages.yml` /
 `test-mssql-python-macos-template.yml`), `MacOS_universal2`
 (`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
 (`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
 (`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+
+The template first runs an inline Python bootstrap from `Agent.TempDirectory`,
+then explicitly checks out the repository, then runs this script. An implicit
+checkout would run before YAML scripts and could fail before DNS repair was
+available. The bootstrap leaves healthy DNS unchanged. When GitHub or Azure
+DevOps resolution fails or exceeds 20 seconds, it probes public resolvers,
+preserves static/DHCP resolvers behind reachable candidates, and verifies OS
+resolution before allowing checkout. Failed or interrupted repairs restore the
+original static DNS or DHCP configuration and fail the step; rollback failures
+also fail. The post-checkout script retains the broader diagnostics and HTTPS
+verification described below. Neither bootstrap can clean up after forced
+termination (`KILL`) or agent loss.
 
 **Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
 required macOS tools are missing, no active network service is found, the

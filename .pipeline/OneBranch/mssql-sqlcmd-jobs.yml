@@ -161,8 +161,7 @@ jobs:
   variables:
     ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
   steps:
-  - script: bash .pipeline/scripts/configure-macos-dns.sh
-    displayName: 'Configure macOS fallback DNS'
+  - template: /.pipeline/templates/checkout-macos.yml
   - template: /.pipeline/templates/cargo-authenticate-template.yml
     parameters:
       osType: MacOS

@@ -478,8 +478,7 @@ extends:
           mockWheelVersion: $[ dependencies.PreflightVersionCheck.outputs['computeVersion.mockWheelVersion'] ]
           CARGO_TARGET_DIR: $(Build.SourcesDirectory)
         steps:
-        - script: bash .pipeline/scripts/configure-macos-dns.sh
-          displayName: 'Configure macOS fallback DNS'
+        - template: /.pipeline/templates/checkout-macos.yml@self
         - template: /.pipeline/templates/cargo-authenticate-template.yml@self
           parameters:
             osType: MacOS

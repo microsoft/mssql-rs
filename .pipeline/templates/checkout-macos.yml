@@ -1,0 +1,100 @@
+# Bootstrap must be inline: the repository is unavailable until checkout succeeds.
+steps:
+- script: |
+    python3 - <<'PY'
+    import ipaddress
+    import re
+    import signal
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def run(*args, check=True):
+        return subprocess.run(args, check=check, capture_output=True, text=True, timeout=20)
+
+    def resolves():
+        try:
+            result = run(
+                sys.executable, "-c",
+                "import socket; "
+                "[socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM) "
+                "for h in ('github.com', 'sqlclientdrivers.visualstudio.com')]",
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            print("##[warning]macOS DNS lookup timed out.", flush=True)
+            return False
+        if result.returncode:
+            print(f"##[warning]macOS DNS lookup failed: {result.stderr.strip()}", flush=True)
+            return False
+        return True
+
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+
+    if resolves():
+        print("Pre-checkout DNS healthy; leaving network configuration unchanged.", flush=True)
+    else:
+        route = run("route", "-n", "get", "default").stdout
+        interface = re.search(r"interface:\s*(\S+)", route)
+        if interface is None:
+            raise RuntimeError("Cannot identify the default-route interface for DNS repair")
+        services = run("networksetup", "-listnetworkserviceorder").stdout
+        service = None
+        for name, device in re.findall(
+            r"(?m)^\(\d+\)\s+(.+)\n[^\n]*Device:\s*([^,)]+)", services
+        ):
+            if device.strip() == interface.group(1):
+                service = name.strip()
+                break
+        if service is None:
+            raise RuntimeError("Cannot identify the active network service for DNS repair")
+
+        configured = run("networksetup", "-getdnsservers", service).stdout.strip()
+        original = [] if "There aren't any DNS Servers set" in configured else configured.splitlines()
+        for address in original:
+            ipaddress.ip_address(address)
+        existing = original or re.findall(
+            r"(?m)^nameserver\s+(\S+)", Path("/etc/resolv.conf").read_text()
+        )
+        candidates = []
+        for address in ("1.1.1.1", "8.8.8.8"):
+            result = run("dig", "+time=2", "+tries=1", "+short", f"@{address}", "github.com", "A", check=False)
+            if result.returncode == 0 and any(
+                re.fullmatch(r"\d+\.\d+\.\d+\.\d+", line)
+                for line in result.stdout.splitlines()
+            ):
+                candidates.append(address)
+        if not candidates:
+            raise RuntimeError("No public DNS resolver reachable; checkout cannot proceed")
+        target = list(dict.fromkeys(candidates + existing))
+        verified = False
+        previous_handlers = {}
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous_handlers[sig] = signal.signal(sig, interrupted)
+        try:
+            print(f"Repairing pre-checkout DNS on {service}: {target}", flush=True)
+            run("sudo", "-n", "networksetup", "-setdnsservers", service, *target)
+            run("dscacheutil", "-flushcache")
+            if not resolves():
+                raise RuntimeError("Pre-checkout DNS repair did not restore hostname resolution")
+            verified = True
+            print("Pre-checkout DNS repair verified.", flush=True)
+        finally:
+            try:
+                if not verified:
+                    for sig in previous_handlers:
+                        signal.signal(sig, signal.SIG_IGN)
+                    print("##[warning]Restoring original DNS after unsuccessful repair.", flush=True)
+                    run("sudo", "-n", "networksetup", "-setdnsservers", service, *(original or ["Empty"]))
+            finally:
+                for sig, handler in previous_handlers.items():
+                    signal.signal(sig, handler)
+    PY
+  displayName: Bootstrap macOS DNS before checkout
+  workingDirectory: $(Agent.TempDirectory)
+
+- checkout: self
+
+- script: bash .pipeline/scripts/configure-macos-dns.sh
+  displayName: Configure macOS fallback DNS

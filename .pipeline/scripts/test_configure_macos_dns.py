@@ -19,14 +19,17 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 SCRIPT = HERE / "configure-macos-dns.sh"
+CHECKOUT = REPO_ROOT / ".pipeline" / "templates" / "checkout-macos.yml"
 BASH = shutil.which("bash")
 
 DEFAULT_SCUTIL = """\
@@ -338,6 +341,8 @@ def _resolve_first_step(
         )
         if not target.is_file():
             return None, cont
+        if target.resolve() == (repo_root / ".pipeline/templates/checkout-macos.yml").resolve():
+            return "template: checkout-macos.yml", cont
         t_lines = target.read_text(encoding="utf-8").splitlines()
         for idx, t_line in enumerate(t_lines):
             if t_line.strip() == "steps:":
@@ -993,8 +998,113 @@ class ConfigureMacosDnsTests(unittest.TestCase):
         self.assertNotIn("curl https://", calls)
 
 
+class PreCheckoutDnsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        template = CHECKOUT.read_text(encoding="utf-8")
+        self.code = textwrap.dedent(template.split("    python3 - <<'PY'\n", 1)[1].split("    PY\n", 1)[0])
+
+    def execute(self, lookups, *, configured=None, blocked=False, fail_set=None):
+        lookups = iter(lookups)
+        self.calls = []
+        self.setters = []
+
+        def run(args, **kwargs):
+            self.calls.append(args)
+            self.assertEqual(kwargs, dict(check=args[0] not in (sys.executable, "dig"),
+                                         capture_output=True, text=True, timeout=20))
+            output = ""
+            if args[0] == sys.executable:
+                # The actual resolver runs in a killable child, not this test process.
+                self.assertEqual(args[1:], (
+                    "-c",
+                    "import socket; "
+                    "[socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM) "
+                    "for h in ('github.com', 'sqlclientdrivers.visualstudio.com')]",
+                ))
+                outcome = next(lookups)
+                if outcome == "timeout":
+                    raise subprocess.TimeoutExpired(args, 20)
+                return subprocess.CompletedProcess(args, 0 if outcome else 1, "", "DNS unavailable" if not outcome else "")
+            if args[:3] == ("route", "-n", "get"):
+                output = "interface: en0\n"
+            elif args == ("networksetup", "-listnetworkserviceorder"):
+                output = DEFAULT_SERVICE_ORDER
+            elif args == ("networksetup", "-getdnsservers", "Ethernet"):
+                output = configured if configured is not None else "There aren't any DNS Servers set on Ethernet.\n"
+            elif args == ("dscacheutil", "-flushcache"):
+                pass
+            elif args[0] == "dig":
+                self.assertIn(args[-3], ("@1.1.1.1", "@8.8.8.8"))
+                self.assertEqual(args[-2:], ("github.com", "A"))
+                return subprocess.CompletedProcess(args, 9 if blocked else 0, "" if blocked else "140.82.112.4\n", "")
+            elif args[:4] == ("sudo", "-n", "networksetup", "-setdnsservers"):
+                self.setters.append(args[4:])
+                if len(self.setters) == fail_set:
+                    raise subprocess.CalledProcessError(1, args)
+                if len(self.setters) == 1 and fail_set == "interrupt":
+                    raise SystemExit(143)
+            else:
+                self.fail(f"Unexpected command: {args}")
+            return subprocess.CompletedProcess(args, 0, output, "")
+
+        with (
+            mock.patch("subprocess.run", side_effect=run),
+            mock.patch.object(Path, "read_text", return_value="nameserver 192.168.64.1\n"),
+            mock.patch("signal.SIGHUP", 1, create=True),
+            mock.patch("signal.signal", return_value=signal.SIG_DFL),
+            mock.patch("builtins.print"),
+        ):
+            # Execute the inline program with only OS commands available.
+            exec(compile(self.code, str(CHECKOUT), "exec"), {"__name__": "__main__"})
+
+    def test_healthy_dns_is_not_changed_on_repeated_runs(self):
+        for _ in range(2):
+            self.execute([True])
+            self.assertEqual(len(self.calls), 1)
+            self.assertEqual(self.setters, [])
+
+    def test_broken_or_timed_out_dns_is_repaired_before_checkout(self):
+        for initial in (False, "timeout"):
+            with self.subTest(initial=initial):
+                self.execute([initial, True])
+                self.assertEqual(self.setters, [("Ethernet", "1.1.1.1", "8.8.8.8", "192.168.64.1")])
+                self.assertEqual(self.calls[0][0], sys.executable)
+                self.assertEqual(self.calls[-1][0], sys.executable)
+
+    def test_static_dns_is_preserved(self):
+        self.execute([False, True], configured="9.9.9.9\n")
+        self.assertEqual(self.setters, [("Ethernet", "1.1.1.1", "8.8.8.8", "9.9.9.9")])
+
+    def test_failed_or_timed_out_verification_restores_dhcp_or_static_dns(self):
+        for configured, restored in ((None, "Empty"), ("9.9.9.9\n", "9.9.9.9")):
+            for verification in (False, "timeout"):
+                with self.subTest(configured=configured, verification=verification):
+                    with self.assertRaisesRegex(RuntimeError, "did not restore"):
+                        self.execute([False, verification], configured=configured)
+                    self.assertEqual(len(self.setters), 2)
+                    self.assertEqual(self.setters[-1], ("Ethernet", restored))
+
+    def test_unreachable_public_dns_does_not_change_network_configuration(self):
+        with self.assertRaisesRegex(RuntimeError, "No public DNS resolver reachable"):
+            self.execute([False], blocked=True)
+        self.assertEqual(self.setters, [])
+
+    def test_failed_or_interrupted_mutation_restores_dns(self):
+        for failure, error in ((1, subprocess.CalledProcessError), ("interrupt", SystemExit)):
+            with self.subTest(failure=failure):
+                with self.assertRaises(error):
+                    self.execute([False], fail_set=failure)
+                self.assertEqual(self.setters[-1], ("Ethernet", "Empty"))
+                self.assertEqual(len(self.setters), 2)
+
+    def test_rollback_failure_is_not_reported_as_success(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.execute([False, False], fail_set=2)
+        self.assertEqual(len(self.setters), 2)
+
+
 class HostedMacosWiringTests(unittest.TestCase):
-    EXPECTED_CMD = "bash .pipeline/scripts/configure-macos-dns.sh"
+    EXPECTED_CMD = "template: checkout-macos.yml"
     # Documented exclusions: map (repo-relative posix path, job name) -> reason.
     # Keep empty unless a hosted macOS job intentionally skips DNS setup.
     ALLOWLIST: dict[tuple[str, str], str] = {}
