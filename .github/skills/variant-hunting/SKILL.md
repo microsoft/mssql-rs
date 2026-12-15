@@ -59,7 +59,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
      restored on each. Cross the drop with each state the call can hold at that `.await`, such
-     as an open result set or a parked write, not only with calls that start a command.
+     as an open result set or a parked write, not only with calls that start a command. For
+     native API calls, deterministically exercise failure mapping and assert the returned
+     status, context and diagnostic.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its

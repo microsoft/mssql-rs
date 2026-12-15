@@ -74,6 +74,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - For OS-version-dependent API selection, does the production path use the detected version
   and preserve the compatibility boundary? Test the selector on both sides and compare the
   live detection path with an independent OS version source.
+- For native API error paths, can a deterministic failure verify that the returned error keeps
+  the original status, context and diagnostic? Exercise the production result-mapping branch
+  with a synthetic status when the OS API cannot be made to fail reliably.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).

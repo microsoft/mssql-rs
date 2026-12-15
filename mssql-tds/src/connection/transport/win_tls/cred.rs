@@ -176,7 +176,7 @@ pub(crate) fn get_or_acquire(kind: CredKind) -> io::Result<Arc<CredHandle>> {
 /// then run a post-handshake CertGetCertificateChain +
 /// CertVerifyCertificateChainPolicy with policy-specific overrides.
 ///
-/// We diverge on two axes:
+/// We diverge on four axes:
 ///
 /// 1. We add SCH_USE_STRONG_CRYPTO unconditionally. ODBC doesn't,
 ///    deferring to the system SCHANNEL\Protocols / Ciphers registry
@@ -206,6 +206,17 @@ pub(crate) fn get_or_acquire(kind: CredKind) -> io::Result<Arc<CredHandle>> {
 ///    level. Both approaches are valid; ours keeps the per-call ISC
 ///    flags minimal at the cost of a richer cache key (CredKind,
 ///    server_name).
+///
+/// 3. We select the credential structure from the OS version rather than
+///    trying `SCH_CREDENTIALS` first and falling back to `SCHANNEL_CRED` when
+///    acquisition fails, as ODBC does (`SNI_SslProvider.cpp:200-256`). This
+///    avoids probing an unsupported structure on older Windows; an acquisition
+///    failure for the selected structure is returned to the caller.
+///
+/// 4. We explicitly restrict the legacy credential to TLS 1.2, whereas
+///    ODBC leaves `grbitEnabledProtocols` unset in its fallback structure
+///    (`SNI_SslProvider.cpp:200-256`). This avoids enabling older protocols
+///    merely to use the legacy structure.
 fn cred_flags_for(kind: CredKind) -> u32 {
     // Common across all kinds:
     //   SCH_USE_STRONG_CRYPTO: rejects weak ciphers + protocols.
@@ -326,27 +337,37 @@ fn acquire_client_cred_with_format(
             &mut handle,
             ptr::null_mut(),
         );
-        if status == Foundation::SEC_E_OK {
-            debug!(
+        let result = credential_acquisition_result(status, handle);
+        match &result {
+            Ok(_) => debug!(
                 kind = ?kind,
                 format = ?format,
                 flags = format!("0x{:08x}", cred_flags),
                 "win_tls: AcquireCredentialsHandle OK"
-            );
-            Ok(CredHandle(handle))
-        } else {
-            debug!(
+            ),
+            Err(_) => debug!(
                 kind = ?kind,
                 format = ?format,
                 flags = format!("0x{:08x}", cred_flags),
                 status = format!("0x{:08x}", status as u32),
                 "win_tls: AcquireCredentialsHandle FAILED"
-            );
-            Err(sec_status_to_io_error(
-                status,
-                "AcquireCredentialsHandleW(UNISP_NAME) failed",
-            ))
+            ),
         }
+        result
+    }
+}
+
+fn credential_acquisition_result(
+    status: i32,
+    handle: Credentials::SecHandle,
+) -> io::Result<CredHandle> {
+    if status == Foundation::SEC_E_OK {
+        Ok(CredHandle(handle))
+    } else {
+        Err(sec_status_to_io_error(
+            status,
+            "AcquireCredentialsHandleW(UNISP_NAME) failed",
+        ))
     }
 }
 
@@ -410,11 +431,28 @@ mod tests {
         let build: u32 = build_text
             .parse()
             .unwrap_or_else(|e| panic!("invalid CurrentBuildNumber {build_text:?}: {e}"));
-        let expected = CredentialFormat::for_windows_version(10, 0, build);
+        let expected = if build >= 17763 {
+            CredentialFormat::Modern
+        } else {
+            CredentialFormat::Legacy
+        };
         assert_eq!(
             CredentialFormat::current().unwrap(),
             expected,
             "build {build}"
+        );
+    }
+
+    #[test]
+    fn credential_acquisition_failure_preserves_status_diagnostics() {
+        let handle: Credentials::SecHandle = unsafe { std::mem::zeroed() };
+        let error = credential_acquisition_result(Foundation::SEC_E_UNKNOWN_CREDENTIALS, handle)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "AcquireCredentialsHandleW(UNISP_NAME) failed: SEC_E_UNKNOWN_CREDENTIALS (status=0x8009030D)"
         );
     }
 

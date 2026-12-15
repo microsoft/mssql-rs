@@ -333,6 +333,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Test cleanup must cover mutations made by the code under test.** Can a key initially
   absent be created after the test's cleanup registration? Assert the post-test environment
   for absent, empty, and non-empty originals, and register cleanup before the call.
+- **Success-only tests can leave native API error branches untouched.** Can the API fail and
+  does its error reach the caller with status and context? Exercise the production mapping
+  branch with a deterministic synthetic status when OS failure is unreliable.
+- **A compatibility change can introduce undocumented reference-driver divergence.** Does the
+  implementation change selection, fallback or protocol defaults? Compare the reference path
+  and record each intentional difference in the existing parity note.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
