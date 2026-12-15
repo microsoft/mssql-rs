@@ -1546,10 +1546,11 @@ fn append_result_set(
     // Serialize each column
     for col in &response.columns {
         result.put_u32_le(0); // UserType
-        // MS-TDS 2.2.5.4.2-2.2.5.4.3: SQL Server sends INTN only for nullable
-        // columns, and SqlClient reads a non-nullable INTN column as fixed-length
-        // INT4, skipping the length byte (docs/protocols/spec-ambiguities.md).
-        // Every column here accepts NULL, so all carry fNullable.
+        // MS-TDS 2.2.5.4.2-2.2.5.4.3 and 2.2.7.4: SQL Server sends INTN (0x26) only
+        // for nullable columns, and Microsoft.Data.SqlClient 8.0.0 (TdsParser.cs:
+        // `col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`)
+        // reads a non-nullable INTN column as fixed-length INT4, misreading its
+        // length byte as data. Every column here accepts NULL, so all carry fNullable.
         result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
@@ -1961,10 +1962,10 @@ const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
 #[allow(dead_code)]
 const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
 
-/// The error answering a request MS-TDS 2.2.5.3.3 requires the server to
-/// reject "with a TDS protocol error". The spec names no error and SQL
-/// Server's is unverified, so this is the mock's own stand-in
-/// (`docs/protocols/spec-ambiguities.md`).
+/// The error answering a request `MS-TDS 2.2.5.3.3` requires the server to
+/// reject "with a TDS protocol error". Neither `2.2.5.3.3` nor `3.3.5.9` names
+/// a specific error number or message and SQL Server's is unverified, so this
+/// is the mock's own stand-in.
 #[allow(dead_code)]
 pub(crate) const TRACE_ACTIVITY_REJECTION: &str =
     "TDS protocol error: a Trace Activity header below TDS 7.4 (MS-TDS 2.2.5.3.3)";
@@ -1990,9 +1991,10 @@ pub(crate) struct RequestBodyCheck {
 /// server granted, below 7.4 of which a Trace Activity header is forbidden
 /// and its request rejected.
 ///
-/// Header values are not checked: Microsoft.Data.SqlClient sends an
-/// OutstandingRequestCount above 1 under MARS (MS-TDS 2.2.5.3.2 in
-/// `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
+/// Header values are not checked: under MARS, `Microsoft.Data.SqlClient` 8.0.0
+/// (`TdsParser.cs` `WriteMarsHeaderData`, writing `IncrementAndObtainOpenResultCount`)
+/// sends an `OutstandingRequestCount` above 1 for concurrent autocommit readers
+/// (`MS-TDS 2.2.5.3.2`). SQLText is not decoded, as a lone
 /// surrogate is text rather than wire structure, and it follows ALL_HEADERS
 /// directly because the mock negotiates no enclave (2.2.6.7). The body starts
 /// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
