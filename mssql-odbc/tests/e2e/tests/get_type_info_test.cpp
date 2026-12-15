@@ -273,6 +273,8 @@ TEST_F(GetTypeInfoLiveTest, IntervalTypeReturnsEmptyResultSet) {
 
 // Legacy catalogs can return no VECTOR row; accepting the filter does not
 // require a VECTOR-capable server or parameter-binding support.
+// VectorTest.NegotiatedTypeInfoReportsTheVectorRow covers the negotiated
+// sp_datatype_info_170 row against a vector-capable server.
 TEST_F(GetTypeInfoLiveTest, VectorTypeIsAValidCatalogFilter) {
     SQLRETURN rc = SQLGetTypeInfo(stmt_, SQL_SS_VECTOR);
     ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);

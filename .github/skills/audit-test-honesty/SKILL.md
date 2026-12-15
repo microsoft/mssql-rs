@@ -46,7 +46,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    counts) but not the violations the mock recorded while answering is this smell: the mock may
    still answer deviations a server tolerates, so the evidence looks right for a broken client.
    *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it.
+   fail the check and name it. A **partial emitted-value oracle** is the same smell: asserting a
+   stable prefix or command marker in generated shell, CLI or YAML output can stay green after a
+   discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
+   still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
+   for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
+   accept an invalid input and confirm the test fails for that mutation.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
@@ -89,13 +94,23 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       test that counts polls or wakes through the guard can pass while the future never yielded;
     - a gate or check whose failure path no test executes, so a green run says nothing about
       whether it can fail;
+    - a fail-closed guard keyed on a flag that a script sets partway through, checked only by
+      asserting the source order of the flag and the guard, so an earlier successful exit that
+      skips setting the flag also skips the guard;
     - the environment overrides the configuration the test requests: a server that forces
       encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
       encryption modes can run one transport twice;
+    - the host exposes multiple accepted outputs for mutually exclusive configurations (for
+      example, equivalent artifacts registered for two registry bitnesses), so a wrong selector
+      passes a smoke assertion by coincidence;
     - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
       also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
       can take the weaker arm and still pass.
 
+    **Audit question:** could the configuration or branch fail while the host-dependent outcome
+    still satisfies the assertion? **Required test shape:** pin the selector independently of
+    host state, with distinct fixtures or a platform-independent source/assertion check, and
+    retain the host-dependent check only as a separate integration smoke.
     *Fix:* drive the real state transition and verify both sides of the branch (hit vs. miss, fast
     path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
     frame trace — not only the outcome, and count wakes on the future's own waker. Removing the
@@ -132,6 +147,37 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     starts and stops, and make an untimed request fail while a counter window is open. *Falsify:*
     a scripted counter that advances only between windows must leave the total unchanged, and an
     untimed request moved inside a window must fail the sample.
+    Likewise, a multi-phase timeout test whose injected delays sum to less than the budget relies
+    on incidental polling or process-spawn overhead to cross the deadline and can validly succeed
+    on a faster host. *Audit question:* do the injected phase delays alone exceed the total budget
+    with zero polling overhead while each phase remains below a freshly reset per-phase limit?
+    *Fix:* size injected delays so their sum exceeds the budget independently of polling latency,
+    and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
+    deadline to a fresh per-phase budget and confirm the test catches it.
+    Two related timing-test traps appear when shrinking budgets to speed up tests:
+    - **Live-clock assertions across shared-deadline loops:** a `1s` budget on an
+      integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts
+      when a second boundary falls between reading the clock and computing remaining time; and
+      whenever multiple bounded calls (such as liveness `inspect` and probe `exec`) share one
+      live deadline, the final second can legitimately expire inside an adjacent call rather than
+      the asserted exit branch, so tuning the live window (`5s -> 7s`) never makes an exact
+      branch message or iteration-count oracle deterministic under load on slower shells. *Audit
+      question:* can a clock tick or an adjacent bounded command legitimately catch the live
+      deadline under CPU load and bypass the asserted log line or iteration count? *Fix:*
+      separate the invariants — test single-call bounding with a deterministic hang-then-succeed
+      fixture under a generous outer deadline (giving the shared per-call timeout `>= 2–3s` so
+      the nominally-succeeding call cannot cross a `1s` whole-second boundary during process
+      startup/reaping on slower shells), and drive multi-phase or attempt-deadline expiry
+      with a deterministic fake clock that advances only at simulated slow calls (or accept every
+      valid deadline exit). Leave `>= 2s` before any real-clock single call (`>= 4s` when a
+      preceding command shares the window) and stress-test under parallel CPU load on the slower
+      host.
+    - **Undistinguished sibling timeout knobs:** raising a sibling timeout or keeping an elapsed
+      upper bound wider than a sibling timeout lets a mutant that substitutes the sibling knob
+      pass silently. *Audit question:* after any budget edit, does replacing the tested timeout
+      knob with each sibling knob exceed the test's elapsed bound or break a phase assertion?
+      *Fix:* set sibling timeouts strictly above the elapsed ceiling (or assert phase-specific
+      retries) and re-falsify every sibling-knob substitution mutant after tightening budgets.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the

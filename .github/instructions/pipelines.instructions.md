@@ -1,5 +1,5 @@
 ---
-description: "Use when adding or changing Azure Pipelines jobs, pools or steps under .pipeline/. Covers agent pool selection and when to reuse existing jobs."
+description: "Use when adding or changing Azure Pipelines jobs, pools or steps under .pipeline/. Covers agent pool selection, when to reuse existing jobs, and keeping template parameters coupled to their guards."
 applyTo: ".pipeline/**"
 ---
 
@@ -18,6 +18,7 @@ The hosted `Azure Pipelines` pool has a small number of parallel slots shared ac
 - Never use `vmImage: windows-*` or `ubuntu-*` in validation. `test_hosted_azure_pipelines_pool_is_reserved_for_macos` in `scripts/test_sql_pool_keys_runner.py` enforces this for `validation-stages.yml` and `validation-pipeline-ci.yml`.
 - Only a small number of infrequent non-macOS jobs may use `Azure Pipelines` when a dedicated pool is not justified. For regular or sustained workloads, use an existing self-hosted pool or establish a dedicated 1ES Hosted Pool.
 - Self-hosted Linux agents run Azure Linux 3, which has no `apt-get` or `dpkg`. Run Ubuntu-specific steps inside `ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04` via `.pipeline/scripts/docker-cargo-run.sh`.
+- A container that mounts the host Cargo registry must run through `.pipeline/scripts/docker-cargo-run.sh` or pass `-e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`; otherwise Cargo's automatic cleanup can delete crates a later `--frozen` step needs. `test_every_pipeline_registry_mount_disables_cache_cleanup` in `scripts/test_docker_cargo_run.py` sweeps every `.pipeline/**` launch.
 
 ## Prefer existing jobs over new ones
 
@@ -34,3 +35,14 @@ Each new job pays for its own agent, checkout, toolchain setup and Rust build, w
 If a check must also run on non-PR builds, give its step a non-PR condition. Do not add a separate job for this. Give each extra nextest run its own profile so its JUnit file does not overwrite another run's results.
 
 Add a new job only for a different OS or architecture, isolation the existing jobs cannot provide, or work that would push a job past its timeout. Explain why in a YAML comment.
+
+## Template parameters and their guards
+
+A template parameter that selects an input (producer job, output step, artifact or path) must drive every guard, pattern and download that depends on that input. Otherwise, inline the value. A guard that hard-codes one value turns every non-default override into a failure. Pin the coupling with a test that derives the expected guard from the selector actually wired. Then mutate either side: the test must fail.
+
+## Overlapped background steps and startup budgets
+
+- **Pin overlapped resources against intervening housekeeping.** Any image, file, or state produced by a background step before intervening steps run can be evicted by housekeeping (such as disk-pressure `docker image prune -af` in a container wrapper) if nothing holds a live reference until the consumer step. Before shipping an overlap, ask what intervening steps can prune or clean that resource and how the pin is released on both success and failure. Pin the contract with a test that executes the real intervening wrapper under its eviction trigger between background completion and consumption, plus a failure-cleanup test confirming later housekeeping can reclaim the resource once the pin is removed.
+- **Charge every startup phase to one absolute deadline and bound teardown.** Helper scripts that compute a relative phase budget before launch and start a fresh deadline in readiness, or call external CLIs (preflight, launch, liveness, diagnostics, cleanup) without a wall-clock bound, can overrun their budget or hang past the outer step timeout and skip scripted cleanup. Ask whether every CLI call is bounded, whether launch and readiness share one absolute deadline capped at the total budget, and whether total budget plus bounded diagnostics and cleanup fit inside the step's `timeoutInMinutes`. Test with a delayed launch whose launch + readiness crosses the total budget (must fail) alongside a within-budget launch (must pass), plus hung launch, preflight, diagnostics, and cleanup cases that exit inside their bounds. Size the injected phase delays so their sum alone exceeds the total budget with zero polling overhead, while each individual phase stays below a freshly reset per-phase limit.
+- **Keep serial CI helper tests off production poll and kill-grace floors.** Serial pipeline-script unit tests that exercise timeout-bounded wrappers with production poll intervals (`sleep 2`) and kill-grace delays (`sleep 5`) quietly add minutes to the job's critical path. Ask whether new or changed helper tests add noticeable wall-clock sleep to a serial CI step, expose validated optional poll/kill-grace overrides (preserving production defaults when unset), pin invalid/default/override behavior in unit tests, and keep timing-test budgets as small as possible while still satisfying `sum(injected delays) > total_budget` and `each_phase < per_phase_limit`.
+- **Generate test credentials instead of hardcoding password-shaped literals.** Pipeline helper tests that embed password-shaped string literals (even against mocks) trip credential scanners and break generated-credential redaction checks. Ask whether every test credential comes from a single module-level generator (such as `secrets.token_hex`), and assert the generated value does not appear in captured stdout or stderr.

@@ -29,7 +29,7 @@ live in each `Cargo.toml`, and [`clippy.toml`](../clippy.toml) enables `check-pr
 Supporting non-Cargo directories:
 - `mssql-odbc-bench/` — C++ benchmark harness comparing ODBC drivers via the Driver Manager.
 - `docs/` — cross-crate design docs, plans, release guides, and [`docs/protocols/`](./protocols/README.md).
-- `scripts/` — cross-workspace check/build/release helpers (`bfmt.*`, `bclippy.*` include the excluded `mssql-py-core`; `mssql-mock-tds-py` is also excluded from the workspace and checked separately).
+- `scripts/` — cross-workspace check/build/release helpers (`bfmt.*`, `bclippy.*` include the excluded `mssql-py-core` and `mssql-mock-tds-py`).
 - `dev/` — local dev helpers (`dev-launchsql.sh`, `devtests.*`, `test-python.sh`, `hooks/`).
 - `kerberos-test/`, `containers/`, `conf/` — Docker Kerberos/SQL test fixtures.
 - `.pipeline/` & `.github/workflows/` — Azure DevOps validation/release pipelines and GitHub PR checks.
@@ -217,8 +217,8 @@ Never use bare `cargo test` — this repository uses `cargo nextest` and `cargo-
 
 | Scope | Commands |
 |---|---|
-| Format (workspace + `mssql-py-core`) | `.\scripts\bfmt.ps1` (Windows) or `./scripts/bfmt.sh` (Unix); workspace-only: `cargo bfmt` (check `mssql-mock-tds-py/` separately when modified) |
-| Lint (`mssql-tds` prod-config + workspace + `mssql-py-core`, `-D warnings`) | `.\scripts\bclippy.ps1` (Windows) or `./scripts/bclippy.sh` (Unix) — also runs `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` (unlike workspace-only `cargo bclippy`, which enables `--all-features`); check `mssql-mock-tds-py/` separately when modified |
+| Format (workspace + `mssql-py-core` + `mssql-mock-tds-py`) | `.\scripts\bfmt.ps1` (Windows) or `./scripts/bfmt.sh` (Unix); workspace-only: `cargo bfmt` |
+| Lint (`mssql-tds` prod-config + workspace + `mssql-py-core` + `mssql-mock-tds-py`, `-D warnings`) | `.\scripts\bclippy.ps1` (Windows) or `./scripts/bclippy.sh` (Unix) — also runs `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` (unlike workspace-only `cargo bclippy`, which enables `--all-features`) |
 | Targeted unit tests | `cargo nextest run -p mssql-tds --lib <filter>` (or `-p mssql-rs`, `-p mssqlodbc`, `-p mssql-mock-tds`, `-p mssql-sqlcmd`) |
 | Full workspace tests + coverage | `cargo btest` |
 | Live SQL Server integration (`mssql-tds`) | Start SQL Server via `dev/dev-launchsql.sh`, configure `.env` (see [`mssql-tds/tests/TRANSPORT_TESTS_README.md`](../mssql-tds/tests/TRANSPORT_TESTS_README.md)), then `cargo nextest run -p mssql-tds --test <name>` |
@@ -233,8 +233,7 @@ Never use bare `cargo test` — this repository uses `cargo nextest` and `cargo-
 
 1. **Forgetting the excluded crates:** Root `cargo bfmt`/`bclippy`/`btest` skip `mssql-py-core` and
    `mssql-mock-tds-py` because they are excluded from `Cargo.toml`. Use
-   `.\scripts\bfmt.ps1` / `.\scripts\bclippy.ps1` for `mssql-py-core`, and run `cargo fmt` /
-   `cargo clippy` separately inside `mssql-mock-tds-py/` when it is touched.
+   `.\scripts\bfmt.ps1` / `.\scripts\bclippy.ps1` (or the `.sh` scripts), which cover both.
 2. **Wrong ODBC package flag:** Directory is `mssql-odbc/`, but the Cargo package name is
    `mssqlodbc` (`-p mssqlodbc`).
 3. **Arguing ODBC behavior from the spec:** `msodbcsql` is the parity contract; verify against

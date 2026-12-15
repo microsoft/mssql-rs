@@ -298,9 +298,10 @@ pub(crate) fn contains_float16(value: &SqlType) -> bool {
 }
 
 pub(crate) fn float16_vector_version_error(version: u8) -> Error {
-    Error::UsageError(format!(
-        "Vector float16 parameters require negotiated vector version 2; current version is {version}."
-    ))
+    Error::VectorVersionUnsupported {
+        version,
+        operation: crate::error::VectorOperation::Parameters,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2244,7 +2245,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             param.ensure_vector_version_supported(1),
-            Err(Error::UsageError(_))
+            Err(Error::VectorVersionUnsupported {
+                version: 1,
+                operation: crate::error::VectorOperation::Parameters
+            })
         ));
         param.ensure_vector_version_supported(2).unwrap();
         let mut mock = MockNetworkWriter::new(4096);

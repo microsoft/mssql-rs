@@ -396,7 +396,54 @@ Sourced helper providing `run_bounded <seconds> <command...>`. macOS ships no
 coreutils `timeout`, so long-running commands are bounded by running them in the
 background and killing them on overrun. Deadlines use elapsed wall-clock time,
 not the number of polling sleeps, so scheduling delays count too. Returns 124
-on timeout. On external SIGTERM, it stops the bounded process group before exiting.
+on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
+process group before exiting (`143`, `130`, or `129`), allowing any caller
+`EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
+
+**Environment overrides (for tests):** `RUN_BOUNDED_POLL_SECONDS` (default `2`)
+and `RUN_BOUNDED_KILL_GRACE_SECONDS` (default `5`) accept positive decimal
+seconds and fail closed with exit `2` before spawning the command or mutating
+signal traps when invalid. Covered by `test_run_bounded.py`.
+
+### configure-macos-dns.sh
+Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
+`192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
+resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
+`networksetup -setdnsservers`, flushing `mDNSResponder`, and verifying
+`socket.getaddrinfo` (bounded with `run-bounded.sh`) plus HTTPS reachability
+(`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
+`https://index.crates.io/config.json`).
+
+Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
+jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+(`.pipeline/templates/validation-stages.yml` /
+`test-mssql-python-macos-template.yml`), `MacOS_universal2`
+(`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
+(`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
+(`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+
+**Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
+required macOS tools are missing, no active network service is found, the
+pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
+output, external UDP port 53 is unreachable, `sudo -n` is denied, or
+post-change verification fails and rollback succeeds. An `EXIT` guard restores
+the original static servers or DHCP `Empty` on unexpected failures or handled
+`TERM`/`INT`/`HUP` signals before verification completes, preserving the failure status.
+Failed restoration emits `##vso[task.logissue type=error]` and exits `1`, so
+downstream steps never run on unverified mutated DNS. Forced termination (`KILL`)
+or loss of the agent cannot run shell cleanup.
+
+**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (default 20,
+range 1..300), `MACOS_DNS_SETTLE_SECONDS` (default 1, range 0..60) must be
+decimal integers without leading zeros. `MACOS_DNS_RESOLV_CONF` (default
+`/etc/resolv.conf`) must be an absolute path, without line breaks, to a readable
+UTF-8 regular file if present; a missing file or dangling symlink (such as
+`/etc/resolv.conf -> /var/run/resolv.conf` on macOS when no resolver is
+configured) is allowed because resolver discovery also uses `scutil` and the
+authoritative static-DNS snapshot.
+Invalid overrides warn and exit `0` before any mutation.
+Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
+wiring scanner).
 
 ### start-colima-macos.sh
 Boots a Colima VM on a hosted macOS agent from the packaged toolchain, retrying
@@ -552,6 +599,29 @@ runs, and a healthy readiness wait maxes out at 157s over 97 runs. An earlier
 `READY_TIMEOUT_SECONDS` (240), `MAX_START_ATTEMPTS` (3),
 `PROBE_LOGIN_TIMEOUT_SECONDS` (5), `PROBE_INTERVAL_SECONDS` (3).
 
+### start-sql-server-linux.sh
+Pulls and starts the Linux x64 SQL Server test container in
+`build-template-container.yml` via two subcommands:
+
+```bash
+start-sql-server-linux.sh pull
+start-sql-server-linux.sh start
+```
+
+`pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
+(default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`,
+and pins the pulled image with a stopped `sqlserver-image-hold` container
+(`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
+prunes (`docker image prune -af`) cannot delete it before `start` runs.
+`start` charges preflight file/image/network checks, `docker rm`/`docker run
+--pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
+absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
+`DIAGNOSTICS_TIMEOUT_SECONDS` and `CLEANUP_TIMEOUT_SECONDS`, and releases
+`sqlserver-image-hold` once `sqlserver` is ready (or on failure; `Cleanup Docker
+resources` also removes it on early step failures).
+Covered by `test_start_sql_server_linux.py`.
+
 ### background-step.sh
 Runs a command detached from one pipeline step and joins it in a later one:
 
@@ -571,7 +641,7 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-The macOS jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure, builds, and reporting:
 
 - `sql-setup-template.yml` boots Colima and SQL Server in the background while
   the Rust test binaries compile. The job joins them
@@ -583,6 +653,10 @@ The macOS jobs use it to overlap infrastructure, builds, and reporting:
 - `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
   Cobertura report while the ODBC e2e suite runs. The job then joins and
   publishes it.
+- `build-template-container.yml` (Linux x64 PRs) overlaps
+  `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
+  `Check Format`, joins before `Start SQL Server in Docker`, and stops any
+  unfinished pull in `Cleanup Docker resources`.
 
 ## Pipeline Integration
 

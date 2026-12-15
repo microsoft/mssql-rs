@@ -37,6 +37,9 @@ impl TdsClient {
     /// [`cancel_query`](Self::cancel_query); `timeout_secs` bounds that
     /// settlement.
     pub async fn abandon_query(&mut self, timeout_secs: u32) -> TdsResult<()> {
+        if let CursorPoll::Ready(()) = self.try_abandon_query() {
+            return Ok(());
+        }
         let reported = self.info_messages.len();
         self.discarding_response = true;
         let result = if !self.has_open_batch() || self.transport.response_fully_received() {
@@ -56,6 +59,25 @@ impl TdsClient {
             }
             result => result,
         }
+    }
+
+    /// [`abandon_query`](Self::abandon_query) without entering an async runtime
+    /// when the response has already been read to its end, so there is nothing
+    /// to drain or cancel. [`CursorPoll::Pending`] while a batch is open.
+    pub fn try_abandon_query(&mut self) -> CursorPoll<()> {
+        if self.has_open_batch() {
+            return CursorPoll::Pending;
+        }
+        self.close_finished_query();
+        self.prepared_batch = None;
+        CursorPoll::Ready(())
+    }
+
+    /// The part of [`close_query`](Self::close_query) that runs when no batch is
+    /// open: the request is over even when the walk already reached its end.
+    fn close_finished_query(&mut self) {
+        self.interrupted_read_settled = false;
+        self.reset_statement_walk_state();
     }
 
     /// Drains all remaining result sets and resets the client for the next request.
@@ -84,12 +106,11 @@ impl TdsClient {
     /// transparently.
     #[instrument(skip(self), level = "info")]
     pub async fn close_query(&mut self) -> TdsResult<()> {
-        self.interrupted_read_settled = false;
         if !self.has_open_batch() {
-            // The request is over even when the walk already reached its end.
-            self.reset_statement_walk_state();
+            self.close_finished_query();
             return Ok(());
         }
+        self.interrupted_read_settled = false;
         // Statement errors skipped under `Continue`; see below. Only the errors
         // are carried: every `SqlServerError` reaching this drain is built by
         // `Error::from_sql_errors` (statement_error_keeping_batch_open,

@@ -10,10 +10,10 @@ use crate::api::odbc_types::{
     SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_CHAR, SQL_DECIMAL, SQL_DOUBLE, SQL_ERROR, SQL_GUID,
     SQL_INTEGER, SQL_INVALID_HANDLE, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NO_NULLS,
     SQL_NULLABLE, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TIME2,
-    SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO,
-    SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIMESTAMP, SQL_UNKNOWN_TYPE, SQL_VARBINARY, SQL_VARCHAR,
-    SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlHandle, SqlReturn, SqlSmallInt, SqlUSmallInt,
-    SqlWChar,
+    SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SUCCESS,
+    SQL_SUCCESS_WITH_INFO, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIMESTAMP, SQL_UNKNOWN_TYPE,
+    SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlHandle, SqlReturn,
+    SqlSmallInt, SqlUSmallInt, SqlWChar,
 };
 use crate::api::sqlstate::{
     ERR_FUNCTION_SEQUENCE, ERR_INVALID_DESCRIPTOR_INDEX, ERR_NOT_CURSOR_SPECIFICATION,
@@ -249,9 +249,7 @@ pub(crate) fn odbc_sql_type(meta: &mssql_tds::query::metadata::ColumnMetadata) -
         // reporting the column as character data hides the variant entirely.
         TdsDataType::SsVariant => SQL_SS_VARIANT,
         TdsDataType::Udt => SQL_SS_UDT,
-        // Result delivery does not support SQL_C_SS_VECTOR yet; retaining the
-        // character type keeps SQL_C_DEFAULT fetches on the working text path.
-        TdsDataType::Vector => SQL_VARCHAR,
+        TdsDataType::Vector => SQL_SS_VECTOR,
         _ => SQL_UNKNOWN_TYPE,
     }
 }
@@ -267,6 +265,9 @@ pub(crate) fn column_size(meta: &mssql_tds::query::metadata::ColumnMetadata) -> 
         return 0;
     }
     match meta.data_type {
+        TdsDataType::Vector => crate::conversion::vector::metadata_dimensions(meta)
+            .map(crate::conversion::vector::buffer_size)
+            .map_or(0, |size| size as u64),
         TdsDataType::Int1 => 3,
         TdsDataType::Int2 => 5,
         TdsDataType::Int4 => 10,
@@ -352,6 +353,73 @@ mod tests {
     use super::*;
     use crate::test_support::TestHandles;
     use mssql_tds::test_client_support::{int_columns, udt_column};
+
+    #[test]
+    fn vector_metadata_reports_client_layout_for_both_base_types() {
+        use crate::api::odbc_types::{SQL_CA_SS_VECTOR_DIMENSION, SQL_DESC_SCALE, SqlLen};
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        for (base, subtype) in [(VectorBaseType::Float32, 0), (VectorBaseType::Float16, 1)] {
+            for dimensions in [3, usize::from(base.max_dimensions())] {
+                let h = TestHandles::with_env_dbc_stmt();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let column = vector_column(dimensions, base);
+                {
+                    let mut state = stmt.inner.lock().unwrap();
+                    state.set_state(STMT_STATE_EXEC_CONTEXT);
+                    state.column_metadata = vec![column.clone()];
+                }
+                super::super::ird::populate_ird(stmt, &[column], None).unwrap();
+                let mut sql_type = 0;
+                let mut size = 0;
+                let mut scale = -1;
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLDescribeColW(
+                            h.stmt,
+                            1,
+                            ptr::null_mut(),
+                            0,
+                            ptr::null_mut(),
+                            &mut sql_type,
+                            &mut size,
+                            &mut scale,
+                            ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(sql_type, SQL_SS_VECTOR);
+                assert_eq!(size, buffer_size(dimensions) as u64);
+                assert_eq!(scale, subtype);
+                for (field, expected) in [
+                    (SQL_DESC_SCALE, SqlLen::from(subtype)),
+                    (SQL_CA_SS_VECTOR_DIMENSION, dimensions as SqlLen),
+                    (
+                        crate::api::odbc_types::SQL_DESC_DISPLAY_SIZE,
+                        dimensions as SqlLen * 18,
+                    ),
+                ] {
+                    let mut value = -1;
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLColAttributeW(
+                                h.stmt,
+                                1,
+                                field,
+                                ptr::null_mut(),
+                                0,
+                                ptr::null_mut(),
+                                &mut value,
+                            )
+                        },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!(value, expected);
+                }
+            }
+        }
+    }
 
     /// Calls `sql_describe_col_w` with default-ish out pointers. Intended for
     /// error-path tests where the values of the out params are irrelevant.

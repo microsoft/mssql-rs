@@ -71,11 +71,11 @@ cargo btest      # Tests with coverage via nextest
 
 These workspace aliases are defined in [.cargo/config.toml](.cargo/config.toml).
 Use `scripts/bfmt.ps1` and `scripts/bclippy.ps1` on Windows, or their `.sh`
-counterparts, to also check `mssql-py-core`. Integration tests require a configured
+counterparts, to also check `mssql-py-core` and `mssql-mock-tds-py`. Integration tests require a configured
 SQL Server; see the [TDS test setup](mssql-tds/tests/TRANSPORT_TESTS_README.md).
 
 For a regular clone, `bash dev/setup-hooks.sh` installs the optional formatting
-hook. It formats the workspace and `mssql-py-core`; it does not run lint or tests.
+hook. It formats the workspace, `mssql-py-core`, and `mssql-mock-tds-py`; it does not run lint or tests.
 The installer expects a `.git` directory and does not support linked worktrees.
 
 ## Contributing

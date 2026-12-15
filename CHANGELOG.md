@@ -8,6 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-odbc`: native FLOAT32 and FLOAT16 `vector` support, consistent with
+  Microsoft ODBC Driver 18.7.1.1. Negotiation is off by default; enable it with
+  `VectorTypeSupport=v1|v2` or `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405). Covers
+  `SQL_C_SS_VECTOR`/`SQL_C_BINARY` parameters, arrays, output parameters,
+  data-at-execution, fetch, metadata, `SQL_CA_SS_VECTOR_DIMENSION`, and
+  SQLSTATEs `22027`–`22031` (AB#50911).
+
+- `mssql-tds`: `TdsClient::reuses_prepared` reports whether `execute_prepared`
+  would reuse a statement's live handle through `sp_execute` rather than
+  re-declare it after a reconnect or connection reset (AB#50911).
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name
@@ -298,6 +309,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Changed
 
+- `mssql-tds`: sending a FLOAT16 vector when the server acknowledged only
+  vector v1, as a parameter or by bulk copy, returns the new
+  `Error::VectorVersionUnsupported { version, operation }` instead of
+  `Error::UsageError`. Its display text is unchanged, and `mssql-py-core`
+  raises the same Python exceptions as before. Code that exhaustively matches
+  `Error` needs a new arm; this is a breaking public API change.
 - `mssql-sqlcmd`: sqlcmd diagnose tries a server's IPv4 addresses first when
   no `IpAddressPreference` is given, as the ODBC driver does, so the address
   order `tcpConnect` reports changes for every run; the text `Client:` line
@@ -619,3 +636,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   idle-connection reconnect (`TdsClient::reconnect`) now wraps each attempt's
   full connect (DNS through login) in the attempt's remaining budget instead
   of only capping the post-resolution TCP connect step.
+
+- `mssql-tds`: a TDS 7.x TLS handshake packet whose header gives a Length
+  shorter than the 8-byte header now fails the connection with a protocol
+  error naming the length, as packets after the handshake already do. Before,
+  debug builds panicked and release builds read the rest of the stream as one
+  packet. A header-only handshake packet (Length 8) is now skipped instead of
+  ending the handshake as if the server had closed the connection (#983).
+
+- `mssql-tds`: a TDS 7.x TLS handshake now completes when the network splits a
+  server packet's 8-byte header across reads, and fails with `UnexpectedEof` if
+  the peer closes mid-header or mid-payload. Before, a split header panicked
+  (integer underflow in debug, failed assertion in release after overwriting
+  earlier bytes), and a mid-packet close returned a clean EOF that silently
+  truncated the framed packet.

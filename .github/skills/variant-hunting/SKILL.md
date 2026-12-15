@@ -32,6 +32,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
 1. **Classify the undertested axis.** Name the variable existing tests held constant:
    - **Shape / value-space:** flag or variant tested at one value (e.g., nullable vs `NOT NULL`,
      empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
+     For snapshot/restore logic, cross initially absent vs pre-existing state (including
+     pre-existing but empty, so existence is recorded separately from content), missing vs
+     present values, each stored value type (including forms a convenience reader rewrites,
+     such as expandable strings), and sibling entries that cleanup must preserve.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's
@@ -58,7 +62,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      reads each TLS record, and each message on its message-type named pipes, as one unit.
      Shared memory and LocalDB both connect over named pipes. A charge to a deadline is a knob
      too: cross each charge source (admission, recovery, a lock wait) with each path that
-     carries it and with each point the clock starts (before the wait, after it, none).
+     carries it and with each point the clock starts (before the wait, after it, none). A
+     template or function parameter tested only at its default is a knob too: change it and
+     ask whether every guard, pattern or path that depends on it follows.
    - **Every emitting site:** each place that writes to the wire or the peer, timers and
      background tasks included, in every state (open, closing, after its own close, after an
      error).

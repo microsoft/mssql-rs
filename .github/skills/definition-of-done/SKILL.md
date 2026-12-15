@@ -110,8 +110,8 @@ There is no "silently partial" bucket:
    run [`audit-test-honesty`](../audit-test-honesty/SKILL.md) on new/changed tests.
 5. **Run all applicable repo gates**, and record each one's exit code from its full log on the
    final head:
-   - Workspace + `mssql-py-core` formatting: `.\scripts\bfmt.ps1` (or `./scripts/bfmt.sh`); check `mssql-mock-tds-py/` separately when affected
-   - Workspace + `mssql-py-core` lint: `.\scripts\bclippy.ps1` (or `./scripts/bclippy.sh`); check `mssql-mock-tds-py/` separately when affected
+   - Workspace + `mssql-py-core` + `mssql-mock-tds-py` formatting: `.\scripts\bfmt.ps1` (or `./scripts/bfmt.sh`)
+   - Workspace + `mssql-py-core` + `mssql-mock-tds-py` lint: `.\scripts\bclippy.ps1` (or `./scripts/bclippy.sh`)
    - Workspace tests: `cargo btest` or targeted `cargo nextest run -p <crate>`
    - Binding suites when touched: `mssql-js` (`yarn build`, `yarn test`, `yarn lint`,
      `yarn format:check`), `mssql-py-core` (`./dev/test-python.sh` / `pytest`), `mssql-odbc` e2e
@@ -121,7 +121,9 @@ There is no "silently partial" bucket:
    or resolve every command, target and anchor a changed doc names. When a
    change alters a caching, ownership, or layout invariant, re-read the entire enclosing section of
    any affected design doc (not just keyword grep hits) and audit sibling `///` doc comments in the
-   touched modules so adjacent bullets and comments cannot contradict each other. A package
+   touched modules so adjacent bullets and comments cannot contradict each other. When a change
+   alters which crates or files a check script, hook or alias covers, grep for every doc describing
+   that scope and update it. A package
    README's inventories (its module table, features, limitations and future work) change with the
    public surface: list each public module a change adds, and drop the future work it delivers.
 
@@ -142,6 +144,9 @@ There is no "silently partial" bucket:
   referencing host-specific sub-agents or tools name a fallback, feature-specific crate
   instructions land with (not ahead of) the feature they describe, and every count or measurement
   names its revision.
+- Every rule added to a multi-branch skill or instruction is scoped to its applicable branches in
+  both the body and `Validate` without contradicting sibling branches, and conditional requirements
+  state their trigger rather than using a discretionary label such as `optional`.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.
