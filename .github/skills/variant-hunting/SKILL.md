@@ -38,6 +38,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      pre-existing but empty, so existence is recorded separately from content), missing vs
      present values, each stored value type (including forms a convenience reader rewrites,
      such as expandable strings), and sibling entries that cleanup must preserve.
+     For test harnesses that mutate environment variables, check restoration after the test
+     for absent, empty, and non-empty original values.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's

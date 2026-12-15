@@ -47,5 +47,8 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
 - For transport-specific integration tests, can server policy override the requested mode?
   Assert the observed mode on the connection under test; required harness legs must fail, not
   skip, on a mismatch. Test both matching and overridden observations.
+- If tested code mutates an environment variable, does teardown restore it when initially
+  absent as well as present? Register the key with `monkeypatch.setenv` before the call and
+  assert restoration for absent, empty, and non-empty initial values.
 - Run Python suites via `./dev/test-python.sh` (or `--skip-integration` / `--mssql-python` as
   needed) and Rust unit tests via `cargo nextest` inside `mssql-py-core/`.

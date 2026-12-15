@@ -330,6 +330,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A server override can divert a transport test.** Does the harness fail if its required
   session mode was overridden, rather than passing or skipping the leg? Observe the mode on
   the tested connection and inject both matching and mismatched observations.
+- **Test cleanup must cover mutations made by the code under test.** Can a key initially
+  absent be created after the test's cleanup registration? Assert the post-test environment
+  for absent, empty, and non-empty originals, and register cleanup before the call.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
