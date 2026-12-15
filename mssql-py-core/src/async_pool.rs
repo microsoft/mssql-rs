@@ -445,9 +445,13 @@ pub(crate) fn connect<'py>(
         Some(tenant) => {
             let client_id =
                 (!spec.context().user_name.is_empty()).then(|| spec.context().user_name.clone());
+            let exclude_workload_identity = client_id.is_none();
             let adapter = AsyncPythonEntraIdTokenFactory::built_in(
                 py,
-                BuiltInEntraCredential::ManagedIdentity { client_id },
+                BuiltInEntraCredential::ManagedIdentity {
+                    client_id,
+                    exclude_workload_identity,
+                },
             )?
             // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
             .with_cleanup_guard(Arc::new(pool.inner.register()?));

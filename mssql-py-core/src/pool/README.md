@@ -258,6 +258,10 @@ a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
 nested chain or notes. Driver-generated tenant diagnostics remain available and
 `CancelledError` is preserved. A fresh token inside the
 margin fails closed; the pool cannot force the SDK to refresh its cache.
+System-assigned construction disables Azure Identity's workload-identity
+fallback, so environment `AZURE_CLIENT_ID` cannot select an unbound principal
+under the selector-free system-assigned key. Direct async authentication keeps
+its existing SDK selection behavior.
 
 The bridge retains a separate pool attempt through Python task completion and
 owned-credential cleanup, even after the native acquisition is cancelled or

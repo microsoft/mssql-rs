@@ -48,9 +48,7 @@ def connect(context, **kwargs):
 
 @pytest.fixture
 def builtin_context(mock_client_context):
-    return {
-        key: value for key, value in mock_client_context.items() if key != "access_token"
-    }
+    return {key: value for key, value in mock_client_context.items() if key != "access_token"}
 
 
 @pytest.fixture
@@ -162,9 +160,7 @@ def test_builtin_mode_constructs_aio_credential_and_sends_token(
     asyncio.run(run())
 
 
-def test_constructor_failure_is_not_retried(
-    builtin_context, builtin_sdk, monkeypatch
-):
+def test_constructor_failure_is_not_retried(builtin_context, builtin_sdk, monkeypatch):
     import azure.identity.aio as aio
 
     calls = []
@@ -211,9 +207,7 @@ def test_get_token_startup_failure_still_closes_owned_credential(
 
     async def run():
         expected = (
-            asyncio.CancelledError
-            if failure == "cancelled"
-            else mssql_py_core.OperationalError
+            asyncio.CancelledError if failure == "cancelled" else mssql_py_core.OperationalError
         )
         with pytest.raises(expected):
             await connect(dict(builtin_context, authentication="ActiveDirectoryDefault"))
@@ -224,9 +218,7 @@ def test_get_token_startup_failure_still_closes_owned_credential(
     asyncio.run(run())
 
 
-def test_owned_close_timeout_does_not_send_token(
-    builtin_context, builtin_sdk, mock_tds_server
-):
+def test_owned_close_timeout_does_not_send_token(builtin_context, builtin_sdk, mock_tds_server):
     async def run():
         cancelled = asyncio.Event()
 
@@ -319,8 +311,7 @@ def test_cleanup_failure_trace_uses_connection_logger_without_sdk_diagnostics(
                 python_logger=Logger(),
             )
         assert any(
-            "Failed to close driver-owned async Entra credential" in message
-            for message in messages
+            "Failed to close driver-owned async Entra credential" in message for message in messages
         )
         assert "private-sdk-close-diagnostic" not in "\n".join(messages)
         assert "private-sdk-close-diagnostic" not in str(caught.value)
@@ -363,9 +354,7 @@ def test_owned_credential_cleanup_on_failure(
         async def get_token(instance):
             if failure in ("get-token", "both"):
                 raise RuntimeError("private-sdk-diagnostic")
-            return SimpleNamespace(
-                token=None if failure == "invalid-token" else instance.token
-            )
+            return SimpleNamespace(token=None if failure == "invalid-token" else instance.token)
 
         async def close(instance):
             if failure in ("close", "both"):
@@ -503,6 +492,7 @@ def test_cancelled_connect_cannot_send_token_before_tokio_processes_cancellation
 
             def queue_completion(callback, *args, context=None):
                 if type(callback).__name__ == completion_type:
+
                     def complete_before_observer():
                         callback(*args)
                         # Let Tokio settle while asyncio's done callbacks remain queued.
@@ -705,10 +695,7 @@ def test_transport_retry_preserves_credential_ownership_and_native_login_budget(
             assert len(transport_attempts) == 2
             assert len(acquisitions) == 1
             assert len(builtin_sdk.instances) == 1
-            assert all(
-                item.close_calls == (1 if owned else 0)
-                for item in builtin_sdk.instances
-            )
+            assert all(item.close_calls == (1 if owned else 0) for item in builtin_sdk.instances)
             assert owned_closed.is_set() == owned
         finally:
             if connection is not None:
@@ -749,9 +736,7 @@ def test_scheduling_failure_discards_unstarted_coroutine(
     asyncio.run(run())
 
 
-def test_cleanup_failure_preserves_provider_cancellation(
-    builtin_context, builtin_sdk
-):
+def test_cleanup_failure_preserves_provider_cancellation(builtin_context, builtin_sdk):
     async def run():
         async def get_token(instance):
             raise asyncio.CancelledError
@@ -772,17 +757,13 @@ def test_owned_credentials_are_not_reused_or_closed_again_on_connection_close(
     builtin_context, builtin_sdk
 ):
     async def run():
-        connection = await connect(
-            dict(builtin_context, authentication="ActiveDirectoryDefault")
-        )
+        connection = await connect(dict(builtin_context, authentication="ActiveDirectoryDefault"))
         instance = builtin_sdk.instances[-1]
         assert instance.close_calls == 1
         await connection.close()
         await connection.close()
         assert instance.close_calls == 1
-        assert not [
-            task for task in asyncio.all_tasks() if task is not asyncio.current_task()
-        ]
+        assert not [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
 
     asyncio.run(run())
     asyncio.run(run())
@@ -821,9 +802,7 @@ def test_dependency_initialization_error_is_a_safe_native_exception(monkeypatch)
     assert "private-dependency" not in str(caught.value)
 
 
-def test_non_entra_and_custom_provider_do_not_require_sdk(
-    mock_client_context, monkeypatch
-):
+def test_non_entra_and_custom_provider_do_not_require_sdk(mock_client_context, monkeypatch):
     async def run():
         monkeypatch.setitem(sys.modules, "azure.identity.aio", None)
         monkeypatch.setitem(sys.modules, "aiohttp", None)
@@ -835,9 +814,7 @@ def test_non_entra_and_custom_provider_do_not_require_sdk(
                 return SimpleNamespace(token="custom-without-sdk")
 
         context = {
-            key: value
-            for key, value in mock_client_context.items()
-            if key != "access_token"
+            key: value for key, value in mock_client_context.items() if key != "access_token"
         }
         custom = await connect(context, token_provider=Credential())
         await custom.close()
@@ -906,6 +883,7 @@ def test_actual_sdk_construction_and_close_without_token_network(
         assert len(closed) == 1
 
     asyncio.run(run())
+
 
 # Pooled managed identity through the private async pool. Credentials are synthetic and the
 # mock server uses plaintext loopback TCP, so these cover native ownership and keying, not TLS
@@ -986,10 +964,53 @@ def test_system_assigned_identity_hit_reuses_session_without_client_id(
 
         assert server.connection_count() == 1
         assert len(builtin_sdk.instances) == 1
-        assert builtin_sdk.instances[0].kwargs == {}
+        assert builtin_sdk.instances[0].kwargs == {"_exclude_workload_identity_credential": True}
         assert builtin_sdk.instances[0].close_calls == 1
 
     asyncio.run(run())
+
+
+def test_system_assigned_identity_excludes_workload_identity_fallback(
+    context, server, monkeypatch, tmp_path
+):
+    aio = pytest.importorskip("azure.identity.aio")
+    pytest.importorskip("aiohttp")
+    real_credential = aio.ManagedIdentityCredential
+    selected = []
+    token_file = tmp_path / "federated-token"
+    token_file.write_text("synthetic-token")
+    monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    monkeypatch.delenv("MSI_ENDPOINT", raising=False)
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    monkeypatch.setenv("AZURE_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+
+    class Credential:
+        def __init__(self, **kwargs):
+            self.actual = real_credential(**kwargs)
+            selected.append(type(self.actual._credential).__name__)
+
+        async def get_token(self, scope):
+            assert scope == "https://database.windows.net/.default"
+            return SimpleNamespace(token="opaque", expires_on=int(time.time()) + 3600)
+
+        async def close(self):
+            await self.actual.close()
+
+    monkeypatch.setattr(aio, "ManagedIdentityCredential", Credential)
+
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+        async with identity_pool() as active:
+            connection = await pooled_connect(system_assigned, active)
+            await select_one(connection)
+            await connection.close()
+
+    asyncio.run(run())
+    assert selected == ["ImdsCredential"]
+    assert server.connection_count() == 1
 
 
 def test_hit_is_token_free_and_replacement_uses_the_current_callers_context(
@@ -1077,9 +1098,7 @@ def test_identity_and_physical_options_never_hit_another_keys_session(
     asyncio.run(run())
 
 
-def test_unexpected_server_tenant_is_rejected_before_credential_use(
-    context, server, builtin_sdk
-):
+def test_unexpected_server_tenant_is_rejected_before_credential_use(context, server, builtin_sdk):
     async def run():
         async with identity_pool() as active:
             with pytest.raises(mssql_py_core.OperationalError) as rejected:
@@ -1181,8 +1200,14 @@ def test_idle_client_retains_no_owned_credential(context, monkeypatch):
 @pytest.mark.parametrize(
     "failure",
     [
-        "get-token", "constructor", "close", "spoofed-tenant", "token-property",
-        "expiry-property", "spoofed-validation-type", "spoofed-validation-value",
+        "get-token",
+        "constructor",
+        "close",
+        "spoofed-tenant",
+        "token-property",
+        "expiry-property",
+        "spoofed-validation-type",
+        "spoofed-validation-value",
     ],
 )
 def test_provider_failure_redacts_the_complete_exception_chain(
@@ -1197,10 +1222,12 @@ def test_provider_failure_redacts_the_complete_exception_chain(
             error_type, message = {
                 "spoofed-tenant": (ValueError, "Entra authority tenant changed"),
                 "spoofed-validation-type": (
-                    TypeError, "Async token provider must return integer expires_on"
+                    TypeError,
+                    "Async token provider must return integer expires_on",
                 ),
                 "spoofed-validation-value": (
-                    ValueError, "Async token provider returned an empty token"
+                    ValueError,
+                    "Async token provider returned an empty token",
                 ),
             }.get(failure, (ValueError, "private-sdk-diagnostic"))
             error = error_type(message)
@@ -1213,6 +1240,7 @@ def test_provider_failure_redacts_the_complete_exception_chain(
     async def run():
         async def token(instance):
             if failure in ("token-property", "expiry-property"):
+
                 class TokenResult:
                     @property
                     def token(self):
@@ -1549,8 +1577,16 @@ def test_ineligible_token_metadata_fails_without_sending_the_token(
 @pytest.mark.parametrize(
     "token,cause_type,cause_message",
     [
-        (Ellipsis, TypeError, "Async token provider must return an object with a non-empty string token"),
-        (None, TypeError, "Async token provider must return an object with a non-empty string token"),
+        (
+            Ellipsis,
+            TypeError,
+            "Async token provider must return an object with a non-empty string token",
+        ),
+        (
+            None,
+            TypeError,
+            "Async token provider must return an object with a non-empty string token",
+        ),
         ("", ValueError, "Async token provider returned an empty token"),
         (" \t ", ValueError, "Async token provider returned an empty token"),
     ],
@@ -1639,8 +1675,13 @@ def test_driver_validation_cause_survives_credential_close_failure(
         ({"unknown": "sensitive-value"}, TENANT),
     ],
     ids=[
-        "password", "invalid-selector", "default-chain", "sql-with-tenant",
-        "multi-tenant", "empty-tenant", "unknown-option",
+        "password",
+        "invalid-selector",
+        "default-chain",
+        "sql-with-tenant",
+        "multi-tenant",
+        "empty-tenant",
+        "unknown-option",
     ],
 )
 def test_unapproved_identity_configuration_fails_before_credentials_or_io(
