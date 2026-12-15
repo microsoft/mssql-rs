@@ -5,11 +5,13 @@ use super::bulk_binary::checked_plp_total;
 use super::{BulkWriteState, StreamingBulkLoadWriter};
 use crate::core::TdsResult;
 use crate::datatypes::bulk_copy_metadata::SqlDbType;
-use crate::datatypes::sql_string::{ResolvedEncoding, encode_narrow_with, try_resolve_collation};
+use crate::datatypes::sql_string::{
+    NARROW_SUBSTITUTE_BYTE, ResolvedEncoding, try_resolve_collation,
+};
 use crate::datatypes::tds_value_serializer::PLP_NULL;
 use crate::error::Error;
 use crate::io::packet_writer::TdsPacketWriter;
-use encoding_rs::{Decoder, DecoderResult};
+use encoding_rs::{Decoder, DecoderResult, EncoderResult};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -47,7 +49,7 @@ pub enum TextEncoding {
 /// empty producers must return `Pending`, not zero bytes.
 ///
 /// Driver storage is a 64 KiB input buffer, the shared PLP writer's 64 KiB
-/// output buffer, and fixed-size codec/carry state and small conversion scratch.
+/// output buffer, and fixed-size codec/carry state and reusable conversion scratch.
 /// No input is polled during a blocked packet write. Reader-owned backing
 /// allocations, packet buffers, metadata and retained diagnostics are separate
 /// categories; this is not a measured allocation, RSS or throughput guarantee.
@@ -334,7 +336,7 @@ impl<R> Transcoder<R> {
         }
     }
 
-    fn encode(&mut self, text: &str) {
+    fn encode(&mut self, text: &str) -> io::Result<()> {
         let text = if self.first_xml_text && !text.is_empty() {
             self.first_xml_text = false;
             text.strip_prefix('\u{feff}').unwrap_or(text)
@@ -351,13 +353,42 @@ impl<R> Transcoder<R> {
                     self.pending_end += 2;
                 }
             }
+            Target::Narrow(encoding)
+                if text.is_ascii()
+                    || encoding == Some(ResolvedEncoding::EncodingRs(encoding_rs::UTF_8)) =>
+            {
+                self.pending[..text.len()].copy_from_slice(text.as_bytes());
+                self.pending_end = text.len();
+            }
             Target::Narrow(Some(encoding)) => {
-                // Reuse the ready serializer's OEM/encoding_rs substitution
-                // policy on at most four UTF-8 bytes, never on a whole value.
-                let encoded = encode_narrow_with(text, encoding);
-                self.had_loss |= encoded.had_loss;
-                self.pending[..encoded.bytes.len()].copy_from_slice(&encoded.bytes);
-                self.pending_end = encoded.bytes.len();
+                let mut remaining = text;
+                loop {
+                    let (result, read, written) = encoding
+                        .encode_narrow_chunk(remaining, &mut self.pending[self.pending_end..]);
+                    self.pending_end += written;
+                    remaining = &remaining[read..];
+                    match result {
+                        EncoderResult::InputEmpty => break,
+                        EncoderResult::Unmappable(character) => {
+                            // Match the ready serializer: one '?' per UTF-16 unit.
+                            let end = self.pending_end + character.len_utf16();
+                            let replacement =
+                                self.pending.get_mut(self.pending_end..end).ok_or_else(|| {
+                                    io::Error::other(
+                                        "Streamed text encoding exceeded scratch capacity",
+                                    )
+                                })?;
+                            replacement.fill(NARROW_SUBSTITUTE_BYTE);
+                            self.pending_end = end;
+                            self.had_loss = true;
+                        }
+                        EncoderResult::OutputFull => {
+                            return Err(io::Error::other(
+                                "Streamed text encoding exceeded scratch capacity",
+                            ));
+                        }
+                    }
+                }
             }
             Target::Narrow(None) => {
                 for c in text.chars() {
@@ -374,6 +405,7 @@ impl<R> Transcoder<R> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -422,7 +454,170 @@ impl<R: AsyncRead + Unpin> AsyncRead for Transcoder<R> {
             this.finished = this.eof && result == DecoderResult::InputEmpty;
             let text = std::str::from_utf8(&decoded[..written])
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            this.encode(text);
+            this.encode(text)?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn note_allocation() {
+        ALLOCATIONS.with(|count| {
+            if let Some(value) = count.get() {
+                count.set(Some(value + 1));
+            }
+        });
+    }
+
+    // SAFETY: Every operation forwards the original pointer/layout to System.
+    // The thread-local counter neither allocates nor changes allocation behavior.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies the GlobalAlloc layout contract.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies the GlobalAlloc layout contract.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            note_allocation();
+            // SAFETY: The caller supplies a live allocation and valid new size.
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: The caller supplies the allocation's original layout.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    struct AllocationScope;
+
+    impl Drop for AllocationScope {
+        fn drop(&mut self) {
+            ALLOCATIONS.with(|count| count.set(None));
+        }
+    }
+
+    #[test]
+    fn narrow_transcoding_reuses_storage_without_per_chunk_allocations() {
+        for (target, sample, expected, had_loss) in [
+            (
+                encoding_rs::WINDOWS_1252.into(),
+                "AAAA",
+                &b"AAAA"[..],
+                false,
+            ),
+            (encoding_rs::SHIFT_JIS.into(), "AAAA", &b"AAAA"[..], false),
+            (ResolvedEncoding::Oem437, "AAAA", &b"AAAA"[..], false),
+            (ResolvedEncoding::Oem850, "AAAA", &b"AAAA"[..], false),
+            (encoding_rs::UTF_8.into(), "AAAA", &b"AAAA"[..], false),
+            (
+                encoding_rs::UTF_8.into(),
+                "\u{e9}\u{1f600}",
+                &b"\xc3\xa9\xf0\x9f\x98\x80"[..],
+                false,
+            ),
+            (
+                encoding_rs::WINDOWS_1252.into(),
+                "\u{e9}",
+                &b"\xe9"[..],
+                false,
+            ),
+            (
+                encoding_rs::SHIFT_JIS.into(),
+                "\u{65e5}",
+                &b"\x93\xfa"[..],
+                false,
+            ),
+            (ResolvedEncoding::Oem437, "\u{3b1}", &b"\xe0"[..], false),
+            (ResolvedEncoding::Oem850, "\u{f8}", &b"\x9b"[..], false),
+            (
+                encoding_rs::WINDOWS_1252.into(),
+                "?\u{65e5}\u{1f600}Z",
+                &b"????Z"[..],
+                true,
+            ),
+            (
+                encoding_rs::SHIFT_JIS.into(),
+                "?\u{e9}\u{1f600}Z",
+                &b"????Z"[..],
+                true,
+            ),
+            (
+                ResolvedEncoding::Oem437,
+                "?\u{65e5}\u{1f600}Z",
+                &b"????Z"[..],
+                true,
+            ),
+            (
+                ResolvedEncoding::Oem850,
+                "?\u{65e5}\u{1f600}Z",
+                &b"????Z"[..],
+                true,
+            ),
+        ] {
+            let repeats = (1024 * 1024) / sample.len();
+            let text = sample.repeat(repeats);
+            for source_encoding in [TextEncoding::Utf8, TextEncoding::Utf16Le] {
+                let input: Vec<u8> = match source_encoding {
+                    TextEncoding::Utf8 => text.as_bytes().to_vec(),
+                    TextEncoding::Utf16Le => {
+                        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+                    }
+                };
+                let mut reader = Transcoder::new(
+                    io::Cursor::new(input),
+                    source_encoding,
+                    Target::Narrow(Some(target)),
+                    false,
+                );
+                let mut output = [0; INPUT_BYTES];
+                let mut context = Context::from_waker(std::task::Waker::noop());
+                let mut total = 0;
+                ALLOCATIONS.with(|count| count.set(Some(0)));
+                let scope = AllocationScope;
+                loop {
+                    let mut buffer = ReadBuf::new(&mut output);
+                    match Pin::new(&mut reader).poll_read(&mut context, &mut buffer) {
+                        Poll::Ready(Ok(())) => {}
+                        other => panic!("unexpected transcode result: {other:?}"),
+                    }
+                    if buffer.filled().is_empty() {
+                        break;
+                    }
+                    for &byte in buffer.filled() {
+                        assert_eq!(byte, expected[total % expected.len()]);
+                        total += 1;
+                    }
+                }
+                let allocations = ALLOCATIONS.with(Cell::get).unwrap();
+                drop(scope);
+                assert_eq!(total, expected.len() * repeats);
+                assert_eq!(reader.had_loss, had_loss);
+                assert_eq!(
+                    allocations, 0,
+                    "{target:?}, {source_encoding:?}, {sample:?}"
+                );
+            }
         }
     }
 }
