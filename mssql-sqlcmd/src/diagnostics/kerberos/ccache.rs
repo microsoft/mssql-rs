@@ -808,12 +808,26 @@ mod tests {
             out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
             out.extend_from_slice(bytes);
         }
+        /// A name's parts as MIT krb5 writes the name: split at each `/`
+        /// that no `\` escapes, without the escapes.
+        fn parts(name: &str) -> Vec<String> {
+            let mut parts = vec![String::new()];
+            let mut chars = name.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => parts.last_mut().unwrap().extend(chars.next()),
+                    '/' => parts.push(String::new()),
+                    c => parts.last_mut().unwrap().push(c),
+                }
+            }
+            parts
+        }
         fn name(out: &mut Vec<u8>, principal: &str) {
             let (components, realm) = principal.rsplit_once('@').unwrap();
-            let components: Vec<&str> = components.split('/').collect();
+            let components = parts(components);
             out.extend_from_slice(&1_u32.to_be_bytes());
             out.extend_from_slice(&u32::try_from(components.len()).unwrap().to_be_bytes());
-            data(out, realm.as_bytes());
+            data(out, parts(realm).join("/").as_bytes());
             for component in components {
                 data(out, component.as_bytes());
             }
@@ -961,6 +975,42 @@ mod tests {
                 named: false,
             }
         );
+    }
+
+    /// RFC 4120 names the ticket-granting service with two components,
+    /// `krbtgt` and a realm, and MIT krb5 takes a principal of three for
+    /// another service (`IS_TGS_PRINC`): with no other ticket, the cache has
+    /// no ticket-granting ticket. A realm with a `/` in its name, which the
+    /// library escapes when it writes the principal's name, is still one
+    /// component. Where the library is not installed, nothing is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ticket_granting_ticket_has_two_components() {
+        let now = u32::try_from(super::super::credentials::unix_now()).unwrap();
+        let read = |principal: &str, server: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "sqlcmd-diagnose-ccache-tgs-{}-{}",
+                std::process::id(),
+                server.len()
+            ));
+            let entries = [(principal, server, now + 3600)];
+            std::fs::write(&path, file_cache(None, principal, &entries)).unwrap();
+            let name = std::ffi::CString::new(format!("FILE:{}", path.display())).unwrap();
+            let credentials = mit::read_named(None, &name);
+            std::fs::remove_file(&path).unwrap();
+            credentials
+        };
+        let Some(three) = read(
+            "testuser@EXAMPLE.LOCAL",
+            "krbtgt/OTHER.LOCAL/extra@EXAMPLE.LOCAL",
+        ) else {
+            return;
+        };
+        assert_eq!(three.state, State::NoTicket, "{three:#?}");
+
+        let x500 = read(r"testuser@C=US\/O=OSF", r"krbtgt/C=US\/O=OSF@C=US\/O=OSF").unwrap();
+        assert_eq!(x500.principal.as_deref(), Some(r"testuser@C=US\/O=OSF"));
+        assert_eq!(x500.state, State::Valid, "{x500:#?}");
     }
 
     /// A thread keyring is the keyring of the thread that reads it, and the

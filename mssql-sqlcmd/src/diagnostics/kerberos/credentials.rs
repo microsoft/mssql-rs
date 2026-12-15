@@ -844,15 +844,32 @@ pub(crate) fn no_cache(code: i32) -> bool {
     matches!(code, super::KRB5_FCC_NOFILE | super::KRB5_CC_NOTFOUND)
 }
 
-/// The realm a ticket-granting service principal (`krbtgt/REALM@...`)
-/// grants tickets for. `krbtgt` compares as the platform's library compares
-/// names: MIT krb5 takes those bytes alone (`IS_TGS_PRINC`), so a
+/// The realm a ticket-granting service principal grants tickets for: the
+/// second of its two components, `krbtgt/REALM@...`, as RFC 4120 names the
+/// service and MIT krb5 takes it (`IS_TGS_PRINC`). A third component, after
+/// a `/` that no `\` escapes, makes another service's principal; a `/` in
+/// the realm's own name, which the library escapes when it writes the name
+/// (`krbtgt/C=US\/O=OSF`), does not. `krbtgt` compares as the platform's
+/// library compares names: MIT krb5 takes those bytes alone, so a
 /// `KRBTGT/...` ticket is a service ticket to it; Windows ignores case.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn tgs_realm(server: &str) -> Option<&str> {
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     let (service, realm) = name.split_once('/')?;
-    (same_name(service, "krbtgt") && !realm.is_empty()).then_some(realm)
+    (same_name(service, "krbtgt") && !realm.is_empty() && !separates_components(realm))
+        .then_some(realm)
+}
+
+/// Whether `part` of a name, as the Kerberos library writes it, holds a
+/// component separator: a `/` that no `\` escapes.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn separates_components(part: &str) -> bool {
+    let mut escaped = false;
+    part.chars().any(|c| {
+        let separator = c == '/' && !escaped;
+        escaped = c == '\\' && !escaped;
+        separator
+    })
 }
 
 /// Whether `server`, a ticket's service principal, is SQL Server's service
@@ -1393,6 +1410,35 @@ mod tests {
             finding,
             "{upper:#?}"
         );
+
+        // The ticket-granting service has two components: a third, after a
+        // `/` no `\` escapes, makes a service ticket, and the finding stands.
+        // A realm whose name holds an escaped `/` is still one component.
+        let mut three = cache(false);
+        three.principal = Some("testuser@EXAMPLE.LOCAL".to_string());
+        three.read_tickets(
+            &[listed(
+                "krbtgt/OTHER.LOCAL/extra@EXAMPLE.LOCAL",
+                200,
+                false,
+                18,
+            )],
+            None,
+        );
+        assert_eq!(three.state, State::NoTicket, "{three:#?}");
+        assert!(three.missing_ticket_finding().is_some(), "{three:#?}");
+        let mut x500 = cache(false);
+        x500.principal = Some(r"testuser@C=US\/O=OSF".to_string());
+        let mut tgt = listed(r"krbtgt/C=US\/O=OSF@C=US\/O=OSF", 200, false, 18);
+        tgt.client = r"testuser@C=US\/O=OSF".to_string();
+        x500.read_tickets(&[tgt], None);
+        assert_eq!(x500.state, State::Valid, "{x500:#?}");
+        let mut escaped_escape = cache(false);
+        escaped_escape.read_tickets(
+            &[listed(r"krbtgt/A\\/B@EXAMPLE.LOCAL", 200, false, 18)],
+            None,
+        );
+        assert_eq!(escaped_escape.state, State::NoTicket, "{escaped_escape:#?}");
     }
 
     fn value<'a>(fields: &'a [Field], key: &str) -> Option<&'a str> {
