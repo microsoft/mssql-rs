@@ -589,6 +589,10 @@ fn do_connect(
     // (`TdsHlp.cpp: BATCHCTX::NewPacketSize`), a separate internal detail.
     state.effective_packet_size = Some(resolved_packet_size);
     state.server_version = client.server_version();
+    // Recorded now, not only when a lease returns: after a login to a
+    // case-sensitive database, the first call to claim the client would
+    // otherwise leave `SQL_IDENTIFIER_CASE` answering from a stale `false`.
+    state.case_sensitive_collation_seen = client.case_sensitive_collation_seen();
     state.wire.install(client);
     state.applied_max_length = Some(0);
     state.connection_state = ConnectionState::Connected;

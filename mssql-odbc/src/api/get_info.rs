@@ -2649,41 +2649,39 @@ mod tests {
         [(SQL_SUCCESS, odbc::SQL_IC_SENSITIVE, 2); 2];
 
     /// `Latin1_General_CS_AS` in TDS form: `fIgnoreCase` (bit 20) clear.
+    const CS_AS: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x00];
+
     fn case_sensitive_collation() -> mssql_tds::token::tokens::SqlCollation {
-        mssql_tds::token::tokens::SqlCollation::try_from(&[0x09, 0x04, 0xC0, 0x00, 0x00][..])
-            .unwrap()
+        mssql_tds::token::tokens::SqlCollation::try_from(&CS_AS[..]).unwrap()
     }
 
-    /// `SQL_Latin1_General_CP1_CI_AS` in TDS form.
     fn case_insensitive_collation() -> mssql_tds::token::tokens::SqlCollation {
-        mssql_tds::token::tokens::SqlCollation::try_from(&[0x09, 0x04, 0xD0, 0x00, 0x34][..])
-            .unwrap()
+        mssql_tds::token::tokens::SqlCollation::try_from(
+            &mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION[..],
+        )
+        .unwrap()
     }
 
-    /// AB#49812: msodbcsql answers `SQL_IC_SENSITIVE` once the connection has
-    /// reported a case-sensitive database collation, and never reverts
-    /// (`sqlcinfo.cpp:1082-1094`, `sqlctokn.cpp:2994-2998`). The mock server
-    /// logs in with a case-insensitive collation; a collation applied to the
-    /// leased client stands in for a database-change `ENVCHANGE`.
-    #[test]
-    fn identifier_case_follows_the_session_across_leases_and_disconnect() {
-        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
+    /// Connects `dbc` through `SQLDriverConnectW` to a mock server whose login
+    /// reports `collation`. The returned closure stops the server.
+    fn connect_to_mock(dbc: SqlHandle, collation: [u8; 5]) -> impl FnOnce() {
+        use crate::api::exports::SQLDriverConnectW;
         use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO};
-        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
         use mssql_mock_tds::MockTdsServer;
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (address, shutdown, server_task) = runtime.block_on(async {
             let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            server
+                .query_registry()
+                .lock()
+                .await
+                .set_login_collation(collation);
             let address = server.local_addr();
             let (shutdown, receiver) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
             (address, shutdown, task)
         });
-
-        let h = TestHandles::with_env_dbc();
-        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert_eq!(identifier_cases(h.dbc), MIXED, "before connect");
 
         let input: Vec<u16> = crate::test_support::cs(&format!(
             "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
@@ -2695,7 +2693,7 @@ mod tests {
         .collect();
         let rc = unsafe {
             SQLDriverConnectW(
-                h.dbc,
+                dbc,
                 ptr::null_mut(),
                 input.as_ptr(),
                 SQL_NTS as SqlSmallInt,
@@ -2709,6 +2707,27 @@ mod tests {
             matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
             "connect: {rc}"
         );
+        move || {
+            shutdown.send(()).unwrap();
+            runtime.block_on(server_task).unwrap().unwrap();
+        }
+    }
+
+    /// AB#49812: msodbcsql answers `SQL_IC_SENSITIVE` once the connection has
+    /// reported a case-sensitive database collation, and never reverts
+    /// (`sqlcinfo.cpp:1082-1094`, `sqlctokn.cpp:2994-2998`). The mock server
+    /// logs in with a case-insensitive collation; a collation applied to the
+    /// leased client stands in for a database-change `ENVCHANGE`.
+    #[test]
+    fn identifier_case_follows_the_session_across_leases_and_disconnect() {
+        use crate::api::exports::SQLDisconnect;
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(identifier_cases(h.dbc), MIXED, "before connect");
+
+        let stop = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION);
         assert_eq!(identifier_cases(h.dbc), MIXED, "case-insensitive login");
 
         let claim = || {
@@ -2745,9 +2764,38 @@ mod tests {
         assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
         assert_eq!(identifier_cases(h.dbc), MIXED, "after disconnect");
         assert!(!dbc_ref.inner.lock().unwrap().case_sensitive_collation_seen);
+        stop();
+    }
 
-        shutdown.send(()).unwrap();
-        runtime.block_on(server_task).unwrap().unwrap();
+    /// A login straight into a case-sensitive database answers
+    /// `SQL_IC_SENSITIVE` even while the first call holds the client, before
+    /// any lease has returned, because the connect records the flag.
+    #[test]
+    fn identifier_case_is_sensitive_while_a_case_sensitive_logins_first_lease_is_out() {
+        use crate::api::exports::SQLDisconnect;
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+
+        let h = TestHandles::with_env_dbc();
+        let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stop = connect_to_mock(h.dbc, CS_AS);
+
+        let lease = dbc_ref
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+            .expect("connect installs an idle client");
+        assert!(
+            lease.case_sensitive_collation_seen(),
+            "the mock logged in _CS_"
+        );
+        assert!(dbc_ref.inner.lock().unwrap().wire.client().is_none());
+        assert_eq!(identifier_cases(h.dbc), SENSITIVE);
+
+        assert!(dbc_ref.return_lease(lease, LeaseReturn::Release));
+        assert_eq!(unsafe { SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        stop();
     }
 
     /// A connection that logs straight in to a case-sensitive database has
