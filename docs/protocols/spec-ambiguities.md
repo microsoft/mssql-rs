@@ -69,5 +69,6 @@ type 17 identically to `CommitTransaction`/`RollbackTransaction`.
 **Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
 `test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`,
 `test_parse_transaction_envchanges_reject_malformed_descriptors`,
-`test_parse_transaction_envchanges_reject_invalid_token_length`;
+`test_parse_transaction_envchanges_reject_invalid_token_length`,
+`test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
 `mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`.

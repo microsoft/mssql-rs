@@ -27,12 +27,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   ([`spec-cited-comments`](../skills/spec-cited-comments/SKILL.md)).
 - Keep endianness explicit (`byteorder` / `*_le` / `*_be`). TDS is predominantly little-endian,
   while packet-header `Length`/`SPID` and `PRELOGIN` offsets/lengths are big-endian.
-- Validate the outer `Length` field of every length-prefixed token or sub-block before consuming
-  or accepting its inner fields so a malformed length cannot read into the next token or leave
-  trailing bytes unparsed. Test malformed outer lengths (`0`, short, `expected - 1`,
-  `expected + 1`) paired with valid inner bytes and a trailing sentinel byte (asserting a protocol
-  error with zero payload bytes over-read), and separately test malformed inner field lengths whose
-  sum still equals the valid outer length so both guards are independently falsifiable.
+- Validate the outer `Length` field of every length-prefixed token or sub-block — and each inner
+  fixed-size field's length prefix — *before* consuming payload bytes (never call an unbounded
+  `read_*_varbyte` helper before checking the length prefix) so a malformed outer or inner length
+  cannot read into the next token, leave trailing bytes unparsed, or stall on network I/O. Test
+  malformed outer lengths (`0`, short, `expected - 1`, `expected + 1`) paired with valid inner
+  bytes and a trailing sentinel byte (asserting a protocol error with zero payload bytes
+  over-read), malformed inner field lengths whose sum still equals the valid outer length, and a
+  valid outer length paired with an oversized inner length (`expected + 1` with a trailing
+  sentinel and `u8::MAX` with no extra bytes) asserting `ProtocolError` with the payload and
+  trailing sentinel left unread.
 - Remember packet flush boundaries: `PacketWriter` buffers until `max_payload_size` overflow or
   `finalize()`; trace failure/cancellation blast radius both before and after a wire flush.
 

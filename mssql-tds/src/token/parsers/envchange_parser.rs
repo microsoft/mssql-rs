@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 use async_trait::async_trait;
-use byteorder::{ByteOrder, LittleEndian};
 use tracing::event;
 
 use super::super::tokens::{EnvChangeToken, Tokens};
@@ -34,6 +33,25 @@ const MAX_ALTERNATE_DATABASE_CHARS: usize = 128;
 /// `ENVCHANGE` subtypes (1B subtype + 1B NEWVALUE len + 1B OLDVALUE len + 8B LE descriptor).
 const TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN: u16 = 11;
 
+async fn read_transaction_descriptor_field<T: TdsPacketReader + Send + Sync>(
+    reader: &mut T,
+    expected_len: u8,
+    field: &str,
+    sub_type: EnvChangeTokenSubType,
+) -> TdsResult<u64> {
+    let len = reader.read_byte().await?;
+    if len != expected_len {
+        return Err(crate::error::Error::ProtocolError(format!(
+            "Invalid {field} transaction descriptor length {len} in {sub_type:?} \
+             (expected {expected_len})"
+        )));
+    }
+    if expected_len == 0 {
+        return Ok(0);
+    }
+    reader.read_uint64().await
+}
+
 async fn parse_transaction_descriptor_envchange<T: TdsPacketReader + Send + Sync>(
     reader: &mut T,
     token_length: u16,
@@ -47,26 +65,10 @@ async fn parse_transaction_descriptor_envchange<T: TdsPacketReader + Send + Sync
         )));
     }
     let (expected_new_len, expected_old_len) = if descriptor_in_new { (8, 0) } else { (0, 8) };
-    let new_value = reader.read_u8_varbyte().await?;
-    let new_descriptor = match (new_value.len(), expected_new_len) {
-        (8, 8) => LittleEndian::read_u64(&new_value),
-        (0, 0) => 0u64,
-        _ => {
-            return Err(crate::error::Error::ProtocolError(format!(
-                "Invalid new transaction descriptor in {sub_type:?}"
-            )));
-        }
-    };
-    let old_value = reader.read_u8_varbyte().await?;
-    let old_descriptor = match (old_value.len(), expected_old_len) {
-        (8, 8) => LittleEndian::read_u64(&old_value),
-        (0, 0) => 0u64,
-        _ => {
-            return Err(crate::error::Error::ProtocolError(format!(
-                "Invalid old transaction descriptor in {sub_type:?}"
-            )));
-        }
-    };
+    let new_descriptor =
+        read_transaction_descriptor_field(reader, expected_new_len, "new", sub_type).await?;
+    let old_descriptor =
+        read_transaction_descriptor_field(reader, expected_old_len, "old", sub_type).await?;
     Ok(EnvChangeContainer::from((old_descriptor, new_descriptor)))
 }
 
@@ -1374,6 +1376,98 @@ mod tests {
                 "{sub_type:?} short_wire: {result:?}"
             );
             assert_eq!(reader.remaining(), 2);
+        }
+    }
+
+    /// With a valid outer `Length = 11`, an oversized inner `B_VARBYTE` length
+    /// prefix (e.g. `9` or `255` on the 8-byte side, or `1`/`255` on the empty
+    /// side) must fail with `ProtocolError` *before* reading payload bytes so it
+    /// cannot consume a following token's first byte or stall on network I/O.
+    #[tokio::test]
+    async fn test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading() {
+        let descriptor = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        let subtypes = [
+            (EnvChangeTokenSubType::BeginTransaction, true),
+            (EnvChangeTokenSubType::CommitTransaction, false),
+            (EnvChangeTokenSubType::RollbackTransaction, false),
+            (EnvChangeTokenSubType::EnlistDtcTransaction, true),
+            (EnvChangeTokenSubType::DefectTransaction, true),
+            (EnvChangeTokenSubType::TransactionEnded, false),
+        ];
+
+        for (sub_type, descriptor_in_new) in subtypes {
+            // 1. Oversized inner length (9) on the descriptor side with 8 descriptor bytes + 0xFD sentinel.
+            // 2. Max inner length (0xFF) on the descriptor side with no extra bytes (must not EOF/wait).
+            for (bad_len, trailing_sentinel) in [(9u8, true), (u8::MAX, false)] {
+                let mut wire = Vec::new();
+                wire.extend_from_slice(&11u16.to_le_bytes());
+                wire.push(sub_type.as_u8());
+                let bytes_before_bad_payload = if descriptor_in_new {
+                    wire.push(bad_len);
+                    wire.extend_from_slice(&descriptor);
+                    wire.push(0x00);
+                    4 // 2B len + 1B subtype + 1B bad NEWVALUE len
+                } else {
+                    wire.push(0x00);
+                    wire.push(bad_len);
+                    wire.extend_from_slice(&descriptor);
+                    5 // 2B len + 1B subtype + 1B NEWVALUE len(0) + 1B bad OLDVALUE len
+                };
+                if trailing_sentinel {
+                    wire.push(0xFD);
+                }
+                let expected_remaining = wire.len() - bytes_before_bad_payload;
+
+                let mut reader = MockReader::new(wire);
+                let result = EnvChangeTokenParser::default()
+                    .parse(&mut reader, &ParserContext::default())
+                    .await;
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{sub_type:?} bad_descriptor_len={bad_len}: {result:?}"
+                );
+                assert_eq!(
+                    reader.remaining(),
+                    expected_remaining,
+                    "{sub_type:?} bad_descriptor_len={bad_len}: must reject before reading payload or sentinel"
+                );
+            }
+
+            // 3. Non-zero inner length (1 with trailing sentinel, or 0xFF with no extra bytes) on the empty side.
+            for (bad_empty_len, trailing_sentinel) in [(1u8, true), (u8::MAX, false)] {
+                let mut wire = Vec::new();
+                wire.extend_from_slice(&11u16.to_le_bytes());
+                wire.push(sub_type.as_u8());
+                let bytes_before_bad_payload = if descriptor_in_new {
+                    wire.push(8);
+                    wire.extend_from_slice(&descriptor);
+                    wire.push(bad_empty_len);
+                    13 // 2B len + 1B subtype + 1B len(8) + 8B desc + 1B bad OLDVALUE len
+                } else {
+                    wire.push(bad_empty_len);
+                    wire.push(8);
+                    wire.extend_from_slice(&descriptor);
+                    4 // 2B len + 1B subtype + 1B bad NEWVALUE len
+                };
+                if trailing_sentinel {
+                    wire.push(0xFD);
+                }
+                let expected_remaining = wire.len() - bytes_before_bad_payload;
+
+                let mut reader = MockReader::new(wire);
+                let result = EnvChangeTokenParser::default()
+                    .parse(&mut reader, &ParserContext::default())
+                    .await;
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{sub_type:?} bad_empty_len={bad_empty_len}: {result:?}"
+                );
+                assert_eq!(
+                    reader.remaining(),
+                    expected_remaining,
+                    "{sub_type:?} bad_empty_len={bad_empty_len}: must reject before reading payload or sentinel"
+                );
+            }
         }
     }
 
