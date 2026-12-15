@@ -556,6 +556,143 @@ fn process_keys_are_private() {
     assert_ne!(child("1"), child("2"));
 }
 
+fn exact_context() -> ClientContext {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433");
+    context.connect_retry_count = 0;
+    context
+}
+
+fn opaque_token(id: u8) -> String {
+    String::from_utf8(vec![b'a' + id; 32]).unwrap()
+}
+
+#[test]
+fn exact_token_preparation_reuses_only_identical_tokens() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(1);
+    let first = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let same = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let different = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(opaque_token(2), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_eq!(first.key, same.key);
+    assert_eq!(first.spec.expected_auth(), same.spec.expected_auth());
+    assert_ne!(first.key, different.key);
+    assert_ne!(first.spec.expected_auth(), different.spec.expected_auth());
+    assert!(
+        first
+            .spec
+            .context()
+            .access_token
+            .as_ref()
+            .is_some_and(|actual| actual.as_bytes() == token.as_bytes())
+    );
+    assert_eq!(format!("{first:?}"), "PreparedSqlConnection([REDACTED])");
+    assert_eq!(
+        format!("{:?}", ResolvedAccessToken::new(token, None).unwrap()),
+        "ResolvedAccessToken([REDACTED])"
+    );
+}
+
+#[test]
+fn exact_token_expiry_knowledge_is_explicit_and_conservative() {
+    let margin = Duration::from_secs(30);
+    let token = opaque_token(3);
+    let unknown = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let known_expiry = chrono::Utc::now() + chrono::Duration::hours(1);
+    let known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), Some(known_expiry)).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let later_known = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token, Some(known_expiry + chrono::Duration::minutes(1))).unwrap(),
+        margin,
+    )
+    .unwrap();
+
+    assert_ne!(unknown.key, known.key);
+    assert_eq!(known.key, later_known.key);
+    assert!(matches!(
+        unknown.spec.exact_token_expiry(),
+        Some(TokenExpiry::UnknownRawToken)
+    ));
+    assert!(matches!(
+        known.spec.exact_token_expiry(),
+        Some(TokenExpiry::Known(validity)) if validity.utc == known_expiry
+    ));
+    let error = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(
+            opaque_token(4),
+            Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
+        )
+        .unwrap(),
+        margin,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with("Resolved access token is expired")
+    );
+}
+
+#[test]
+fn exact_token_key_still_partitions_effective_connection_options() {
+    let margin = Duration::ZERO;
+    let token = opaque_token(5);
+    let baseline = prepare_exact_token_connection(
+        exact_context(),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    let mut changed = exact_context();
+    changed.database = "CaseSensitiveDatabase".into();
+    let changed = prepare_exact_token_connection(
+        changed,
+        ResolvedAccessToken::new(token, None).unwrap(),
+        margin,
+    )
+    .unwrap();
+    assert_ne!(baseline.key, changed.key);
+}
+
+#[test]
+fn exact_token_preparation_rejects_transparent_recovery() {
+    let token = opaque_token(6);
+    let error = prepare_exact_token_connection(
+        ClientContext::with_data_source("tcp:localhost,1433"),
+        ResolvedAccessToken::new(token.clone(), None).unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), invalid_options().to_string());
+    assert!(!error.to_string().contains(&token));
+}
+
 // Hex letters make the uppercase spelling a real normalization case.
 const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 

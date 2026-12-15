@@ -138,6 +138,121 @@ fn token_connection(client: TdsClient, seconds: i64) -> OpenedConnection {
     )
 }
 
+fn opaque_token(id: u8) -> String {
+    String::from_utf8(vec![b'k' + id; 32]).unwrap()
+}
+
+fn exact_prepared(id: u8) -> (PoolKey, ConnectSpec) {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.tds_authentication_method =
+        mssql_tds::connection::client_context::TdsAuthenticationMethod::AccessToken;
+    context.access_token = Some(opaque_token(id));
+    let binding = AuthBinding::new(vec![id].into_boxed_slice()).unwrap();
+    (
+        PoolKey::exact_token(vec![id].into_boxed_slice(), vec![255].into_boxed_slice()).unwrap(),
+        ConnectSpec::exact_token(context, binding, TokenExpiry::UnknownRawToken),
+    )
+}
+
+fn exact_connection(client: TdsClient, spec: &ConnectSpec) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec.expected_auth().clone(),
+            expiry: spec.exact_token_expiry().unwrap().clone(),
+        },
+    )
+}
+
+#[tokio::test]
+async fn exact_token_identity_reuses_same_token_and_separates_rotation() {
+    let manager = manager(1);
+    let (key, spec) = exact_prepared(1);
+    let first_factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ]),
+        &spec,
+    )]);
+    manager
+        .acquire(
+            key,
+            &spec,
+            &first_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+
+    let (same_key, same_spec) = exact_prepared(1);
+    let hit_factory = Factory::new(vec![]);
+    manager
+        .acquire(
+            same_key,
+            &same_spec,
+            &hit_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(first_factory.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hit_factory.calls.load(Ordering::SeqCst), 0);
+
+    let (rotated_key, rotated_spec) = exact_prepared(2);
+    let rotated_factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![done_no_more()]),
+        &rotated_spec,
+    )]);
+    manager
+        .acquire(
+            rotated_key,
+            &rotated_spec,
+            &rotated_factory,
+            isolation(),
+            control(CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rotated_factory.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn exact_token_binding_mismatch_fails_before_publication() {
+    let manager = manager(1);
+    let (key, spec) = exact_prepared(3);
+    let (_, other) = exact_prepared(4);
+    let factory = Factory::new(vec![exact_connection(
+        tds_client_from_tokens(vec![]),
+        &other,
+    )]);
+    assert!(matches!(
+        manager
+            .acquire(
+                key,
+                &spec,
+                &factory,
+                isolation(),
+                control(CancellationToken::new()),
+            )
+            .await,
+        Err(PoolError::IdentityMismatch)
+    ));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn managed_identity_hit_is_token_free_and_expiry_replaces_with_the_current_factory() {
     let manager = manager(1);

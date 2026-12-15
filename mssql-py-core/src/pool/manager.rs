@@ -218,6 +218,23 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
         let now = Instant::now();
+        // Keep one settled exact-token generation per effective connection.
+        // Busy generations remain alive only until their outstanding owners settle.
+        let mut rotated = Vec::new();
+        for (other_key, pool) in &state.pools {
+            if key.same_exact_token_family(other_key)
+                && Arc::strong_count(pool) == 1
+                && !pool.busy()?
+            {
+                rotated.push(other_key.clone());
+            }
+        }
+        for victim in rotated {
+            if let Some(pool) = state.pools.remove(&victim) {
+                retirements.push(pool.maintain(now, true)?);
+                evicted.push(pool);
+            }
+        }
         let interval = state.config.idle_timeout().max(Duration::from_secs(1));
         if now.saturating_duration_since(state.last_sweep) >= interval {
             let mut inactive = Vec::new();

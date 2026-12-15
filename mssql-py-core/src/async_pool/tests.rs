@@ -52,6 +52,103 @@ fn manager() -> AsyncPoolManager {
 }
 
 #[test]
+fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
+    Python::attach(|py| {
+        let start = PyCFunction::new_closure(py, None, None, move |args, _| {
+            let provider = args.get_item(0)?.unbind();
+            let budget = Duration::from_secs_f64(args.get_item(1)?.extract::<f64>()?);
+            let factory = AsyncPythonEntraIdTokenFactory::new(args.py(), provider)?;
+            let control =
+                AcquireControl::from_timeout(Instant::now(), budget, CancellationToken::new())
+                    .map_err(map_pool_error)?;
+            let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- No transport is opened by this preparation test.
+            context.connect_retry_count = 0;
+            pyo3_async_runtimes::tokio::future_into_py(args.py(), async move {
+                let prepared = resolve_exact_token_connection(
+                    context,
+                    &factory,
+                    "https://database.windows.net/",
+                    "",
+                    &control,
+                    Duration::ZERO,
+                )
+                .await?;
+                let (_, spec) = prepared.into_parts();
+                Ok((
+                    spec.context().access_token.is_some(),
+                    matches!(spec.exact_token_expiry(), Some(TokenExpiry::Known(_))),
+                ))
+            })
+            .map(Bound::unbind)
+        })
+        .unwrap();
+        let globals = PyDict::new(py);
+        globals.set_item("start", start).unwrap();
+        globals
+            .set_item("OperationalError", py.get_type::<OperationalError>())
+            .unwrap();
+        py.run(
+            pyo3::ffi::c_str!(
+                r#"
+import asyncio
+import contextvars
+import time
+
+marker = contextvars.ContextVar("marker")
+
+async def run():
+    calls = 0
+
+    class Provider:
+        async def get_token(self, scope):
+            nonlocal calls
+            calls += 1
+            assert marker.get() == "caller-context"
+            await asyncio.sleep(0)
+            result = type("TokenResult", (), {})()
+            result.token = chr(113) * 32
+            result.expires_on = int(time.time()) + 3600
+            return result
+
+    marker.set("caller-context")
+    assert await start(Provider(), 5) == (True, True)
+    assert calls == 1
+
+    class ProviderWithoutExpiry:
+        async def get_token(self, scope):
+            result = type("TokenResult", (), {})()
+            result.token = chr(114) * 32
+            return result
+
+    assert await start(ProviderWithoutExpiry(), 5) == (True, False)
+
+    cancelled = asyncio.Event()
+    class SlowProvider:
+        async def get_token(self, scope):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    try:
+        await start(SlowProvider(), 0.01)
+        assert False
+    except OperationalError as error:
+        assert error.pool_reason == "AcquireTimeout"
+        assert "ResolveToken" in str(error)
+    await asyncio.wait_for(cancelled.wait(), 1)
+
+asyncio.run(run())
+"#
+            ),
+            Some(&globals),
+            None,
+        )
+        .unwrap();
+    });
+}
+
+#[test]
 fn publication_cancels_private_bridge_before_completing_public_future() {
     Python::attach(|py| {
         let start = PyCFunction::new_closure(py, None, None, move |args, _| {

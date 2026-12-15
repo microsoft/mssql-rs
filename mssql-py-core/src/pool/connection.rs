@@ -19,7 +19,10 @@ use super::error::{OpenError, PoolError, PoolResult};
 
 /// Accepts the key adapter's fingerprint, never a connection string or token.
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub(crate) struct PoolKey(Box<[u8]>);
+pub(crate) struct PoolKey {
+    fingerprint: Box<[u8]>,
+    exact_token_family: Option<Box<[u8]>>,
+}
 
 impl PoolKey {
     /// Rejects empty fingerprints; the caller owns canonicalization.
@@ -30,7 +33,29 @@ impl PoolKey {
                 reason: "must not be empty",
             });
         }
-        Ok(Self(fingerprint))
+        Ok(Self {
+            fingerprint,
+            exact_token_family: None,
+        })
+    }
+
+    /// Marks a key as one exact-token generation in a bounded rotation family.
+    pub(crate) fn exact_token(fingerprint: Box<[u8]>, family: Box<[u8]>) -> PoolResult<Self> {
+        let mut key = Self::new(fingerprint)?;
+        if family.is_empty() {
+            return Err(PoolError::InvalidRequest {
+                field: "key",
+                reason: "exact-token family must not be empty",
+            });
+        }
+        key.exact_token_family = Some(family);
+        Ok(key)
+    }
+
+    pub(super) fn same_exact_token_family(&self, other: &Self) -> bool {
+        self != other
+            && self.exact_token_family.is_some()
+            && self.exact_token_family == other.exact_token_family
     }
 }
 
@@ -63,6 +88,34 @@ impl fmt::Debug for AuthBinding {
     }
 }
 
+/// One already-resolved opaque token and optional provider-supplied expiry.
+pub(crate) struct ResolvedAccessToken {
+    token: String,
+    expires_on: Option<DateTime<Utc>>,
+}
+
+impl ResolvedAccessToken {
+    pub(crate) fn new(token: String, expires_on: Option<DateTime<Utc>>) -> PoolResult<Self> {
+        if token.is_empty() {
+            return Err(PoolError::InvalidRequest {
+                field: "authentication",
+                reason: "resolved access token must not be empty",
+            });
+        }
+        Ok(Self { token, expires_on })
+    }
+
+    pub(crate) fn into_parts(self) -> (String, Option<DateTime<Utc>>) {
+        (self.token, self.expires_on)
+    }
+}
+
+impl fmt::Debug for ResolvedAccessToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResolvedAccessToken([REDACTED])")
+    }
+}
+
 /// Expiry information for evaluating token reuse, not a credential-refresh policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TokenExpiry {
@@ -70,7 +123,7 @@ pub(crate) enum TokenExpiry {
     NonToken,
     /// Known validity captured from the successful login attempt.
     Known(TokenValidity),
-    /// A raw token's expiry is unknown, not unlimited.
+    /// An exact token's unavailable expiry is unknown, not unlimited.
     UnknownRawToken,
 }
 
@@ -104,6 +157,14 @@ impl TokenValidity {
         }
         Ok(())
     }
+
+    fn earlier(&self, other: &Self) -> Self {
+        if self.deadline <= other.deadline {
+            self.clone()
+        } else {
+            other.clone()
+        }
+    }
 }
 
 /// Authentication binding and expiry reported by a physical open.
@@ -123,11 +184,17 @@ impl AuthMetadata {
     }
 }
 
+enum ConnectAuth {
+    SqlPassword,
+    UserAssignedIdentity { tenant: String },
+    ExactToken { expiry: TokenExpiry },
+}
+
 /// Caller-validated connection options and expected authentication binding.
 pub(crate) struct ConnectSpec {
     context: ClientContext,
     expected_auth: AuthBinding,
-    managed_identity_tenant: Option<String>,
+    auth: ConnectAuth,
 }
 
 impl ConnectSpec {
@@ -136,7 +203,7 @@ impl ConnectSpec {
         Self {
             context,
             expected_auth,
-            managed_identity_tenant: None,
+            auth: ConnectAuth::SqlPassword,
         }
     }
 
@@ -149,12 +216,34 @@ impl ConnectSpec {
         Self {
             context,
             expected_auth,
-            managed_identity_tenant: Some(tenant),
+            auth: ConnectAuth::UserAssignedIdentity { tenant },
+        }
+    }
+
+    pub(crate) fn exact_token(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        expiry: TokenExpiry,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            auth: ConnectAuth::ExactToken { expiry },
         }
     }
 
     pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
-        self.managed_identity_tenant.as_deref()
+        match &self.auth {
+            ConnectAuth::UserAssignedIdentity { tenant } => Some(tenant),
+            ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
+        }
+    }
+
+    pub(crate) fn exact_token_expiry(&self) -> Option<&TokenExpiry> {
+        match &self.auth {
+            ConnectAuth::ExactToken { expiry } => Some(expiry),
+            ConnectAuth::SqlPassword | ConnectAuth::UserAssignedIdentity { .. } => None,
+        }
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -166,23 +255,34 @@ impl ConnectSpec {
 
     pub(super) fn validate_pool(&self) -> PoolResult<()> {
         let context = self.context();
-        let supported = match context.tds_authentication_method {
-            TdsAuthenticationMethod::Password => self.managed_identity_tenant.is_none(),
-            TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
-                self.managed_identity_tenant.is_some()
+        let supported = match (&context.tds_authentication_method, &self.auth) {
+            (TdsAuthenticationMethod::Password, ConnectAuth::SqlPassword) => {
+                context.access_token.is_none()
+            }
+            (
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
+                ConnectAuth::UserAssignedIdentity { .. },
+            ) => {
+                context.access_token.is_none()
                     && uuid::Uuid::try_parse(&context.user_name).is_ok()
                     && context.password.is_empty()
             }
+            (TdsAuthenticationMethod::AccessToken, ConnectAuth::ExactToken { .. }) => {
+                context
+                    .access_token
+                    .as_ref()
+                    .is_some_and(|token| !token.is_empty())
+                    && context.user_name.is_empty()
+                    && context.password.is_empty()
+                    && context.connect_retry_count == 0
+            }
             _ => false,
         };
-        if !supported
-            || context.access_token.is_some()
-            || !context.auth_method_map.is_empty()
-            || !context.change_password.is_empty()
+        if !supported || !context.auth_method_map.is_empty() || !context.change_password.is_empty()
         {
             return Err(PoolError::InvalidRequest {
                 field: "authentication",
-                reason: "only SQL password or prepared user-assigned managed identity is enabled",
+                reason: "prepared authentication metadata does not match the connection context",
             });
         }
         if context.column_encryption_setting != ColumnEncryptionSetting::Disabled {
@@ -251,13 +351,53 @@ impl OpenedConnection {
         Ok(())
     }
 
+    pub(super) fn prepare_auth(&mut self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
+        self.auth.verify_binding(spec.expected_auth())?;
+        if let ConnectAuth::ExactToken { expiry } = &spec.auth {
+            self.auth.expiry = match (&self.auth.expiry, expiry) {
+                (TokenExpiry::UnknownRawToken, TokenExpiry::UnknownRawToken) => {
+                    TokenExpiry::UnknownRawToken
+                }
+                (TokenExpiry::Known(stored), TokenExpiry::Known(current)) => {
+                    stored.verify(margin)?;
+                    current.verify(margin)?;
+                    TokenExpiry::Known(stored.earlier(current))
+                }
+                _ => {
+                    return Err(PoolError::InvalidRequest {
+                        field: "authentication",
+                        reason: "exact-token expiry metadata does not match its pool key",
+                    });
+                }
+            };
+        }
+        self.verify_auth(spec, margin)
+    }
+
     pub(crate) fn verify_auth(&self, spec: &ConnectSpec, margin: Duration) -> PoolResult<()> {
         self.auth.verify_binding(spec.expected_auth())?;
-        match (&self.auth.expiry, spec.managed_identity_tenant()) {
-            (TokenExpiry::NonToken, None) => Ok(()),
-            (TokenExpiry::Known(validity), Some(_)) if self.recovery.is_some() => {
+        match (&self.auth.expiry, &spec.auth) {
+            (TokenExpiry::NonToken, ConnectAuth::SqlPassword) if self.recovery.is_none() => Ok(()),
+            (TokenExpiry::Known(validity), ConnectAuth::UserAssignedIdentity { .. })
+                if self.recovery.is_some() =>
+            {
                 validity.verify(margin)
             }
+            (
+                TokenExpiry::Known(validity),
+                ConnectAuth::ExactToken {
+                    expiry: TokenExpiry::Known(current),
+                },
+            ) if self.recovery.is_none() => {
+                validity.verify(margin)?;
+                current.verify(margin)
+            }
+            (
+                TokenExpiry::UnknownRawToken,
+                ConnectAuth::ExactToken {
+                    expiry: TokenExpiry::UnknownRawToken,
+                },
+            ) if self.recovery.is_none() => Ok(()),
             _ => Err(PoolError::InvalidRequest {
                 field: "authentication",
                 reason: "login metadata does not match the prepared authentication mode",
@@ -268,6 +408,17 @@ impl OpenedConnection {
 
 pub(crate) struct SqlConnectionFactory;
 
+async fn open_client(spec: &ConnectSpec, cancel: &CancelHandle) -> Result<TdsClient, OpenError> {
+    TdsConnectionProvider {}
+        .create_client(
+            spec.context().clone(),
+            &spec.context().data_source,
+            Some(cancel),
+        )
+        .await
+        .map_err(|error| OpenError::Tds(Box::new(error)))
+}
+
 #[async_trait]
 impl ConnectionFactory for SqlConnectionFactory {
     async fn open(
@@ -275,19 +426,39 @@ impl ConnectionFactory for SqlConnectionFactory {
         spec: &ConnectSpec,
         cancel: &CancelHandle,
     ) -> Result<OpenedConnection, OpenError> {
-        let client = TdsConnectionProvider {}
-            .create_client(
-                spec.context().clone(),
-                &spec.context().data_source,
-                Some(cancel),
-            )
-            .await
-            .map_err(|error| OpenError::Tds(Box::new(error)))?;
+        let client = open_client(spec, cancel).await?;
         Ok(OpenedConnection::new(
             client,
             AuthMetadata {
                 binding: spec.expected_auth().clone(),
                 expiry: TokenExpiry::NonToken,
+            },
+        ))
+    }
+}
+
+/// Physical opens can only reuse the token already frozen into `ConnectSpec`.
+pub(crate) struct ExactTokenConnectionFactory;
+
+#[async_trait]
+impl ConnectionFactory for ExactTokenConnectionFactory {
+    async fn open(
+        &self,
+        spec: &ConnectSpec,
+        cancel: &CancelHandle,
+    ) -> Result<OpenedConnection, OpenError> {
+        let expiry = spec.exact_token_expiry().cloned().ok_or_else(|| {
+            OpenError::Provider(Box::new(PoolError::InvalidRequest {
+                field: "authentication",
+                reason: "exact-token factory requires exact-token preparation",
+            }))
+        })?;
+        let client = open_client(spec, cancel).await?;
+        Ok(OpenedConnection::new(
+            client,
+            AuthMetadata {
+                binding: spec.expected_auth().clone(),
+                expiry,
             },
         ))
     }
@@ -323,6 +494,10 @@ mod tests {
         assert_eq!(format!("{binding:?}"), "AuthBinding([REDACTED])");
         assert!(matches!(
             PoolKey::new(Box::default()),
+            Err(PoolError::InvalidRequest { field: "key", .. })
+        ));
+        assert!(matches!(
+            PoolKey::exact_token(Box::new([1]), Box::default()),
             Err(PoolError::InvalidRequest { field: "key", .. })
         ));
         assert!(matches!(
@@ -414,6 +589,95 @@ mod tests {
             Err(OpenError::Tds(error))
                 if matches!(*error, mssql_tds::error::Error::OperationCancelledError(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn exact_token_factory_accepts_only_a_frozen_exact_token_spec() {
+        let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Cancellation fixture never opens a transport.
+        context.connect_retry_count = 0;
+        context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
+        context.access_token = Some(String::from_utf8(vec![b'x'; 32]).unwrap());
+        let spec = ConnectSpec::exact_token(
+            context,
+            AuthBinding::new(Box::new([1])).unwrap(),
+            TokenExpiry::UnknownRawToken,
+        );
+        spec.validate_pool().unwrap();
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        assert!(matches!(
+            ExactTokenConnectionFactory.open(&spec, &cancel).await,
+            Err(OpenError::Tds(error))
+                if matches!(*error, mssql_tds::error::Error::OperationCancelledError(_))
+        ));
+        assert!(matches!(
+            ExactTokenConnectionFactory
+                .open(
+                    &ConnectSpec::new(
+                        ClientContext::default(),
+                        AuthBinding::new(Box::new([1])).unwrap(),
+                    ),
+                    &cancel,
+                )
+                .await,
+            Err(OpenError::Provider(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn exact_token_factory_reuses_frozen_token_on_physical_miss() {
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr();
+        let connections = server.connection_store();
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        let token = String::from_utf8(vec![b'z'; 32]).unwrap();
+        let data_source = format!("tcp:{},{}", address.ip(), address.port());
+        let mut context = ClientContext::with_data_source(&data_source);
+        context.connect_retry_count = 0;
+        context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
+        context.access_token = Some(token.clone());
+        context.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        let spec = ConnectSpec::exact_token(
+            context,
+            AuthBinding::new(Box::new([1])).unwrap(),
+            TokenExpiry::UnknownRawToken,
+        );
+        spec.validate_pool().unwrap();
+        let opened = ExactTokenConnectionFactory
+            .open(&spec, &CancelHandle::new())
+            .await
+            .unwrap();
+        opened.verify_auth(&spec, Duration::ZERO).unwrap();
+        drop(opened);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let store = connections.lock().await;
+                if let Some(connection) = store.all().values().next() {
+                    let matches = connection
+                        .received_token_as_string()
+                        .is_some_and(|received| received.as_bytes() == token.as_bytes());
+                    assert!(matches);
+                    break;
+                }
+                drop(store);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = shutdown.send(());
+        task.await.unwrap().unwrap();
     }
 
     #[test]

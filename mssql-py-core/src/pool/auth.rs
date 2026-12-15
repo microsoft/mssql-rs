@@ -263,14 +263,15 @@ impl EntraIdTokenFactory for RecoveryAuth {
         }
         self.verify_active_binding(&active)
             .map_err(|_| binding_changed())?;
-        let expiry = TokenValidity::new(token.expires_on.ok_or_else(inactive)?, active.margin)
-            .map_err(|_| {
+        let (token, expires_on) = token.into_parts();
+        let expiry =
+            TokenValidity::new(expires_on.ok_or_else(inactive)?, active.margin).map_err(|_| {
                 Error::Security(SecurityError::AuthenticationDenied(
                     "Entra token is expired or inside the refresh margin".into(),
                 ))
             })?;
         *active.login.lock().unwrap() = Some(expiry);
-        Ok(token.bytes)
+        Ok(token.encode_utf16().flat_map(u16::to_le_bytes).collect())
     }
 }
 

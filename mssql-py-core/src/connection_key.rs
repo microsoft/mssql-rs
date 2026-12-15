@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 //! Private pooled-connection preparation shared by keying and physical opening.
+//! Stable authentication uses trusted configuration; unknown identity is keyed
+//! only from one already-resolved opaque token without inspecting its contents.
 
-use std::{fmt, sync::OnceLock};
+use std::{fmt, sync::OnceLock, time::Duration};
 
 use mssql_tds::{
     connection::client_context::{ClientContext, IPAddressPreference, TdsAuthenticationMethod},
@@ -21,7 +23,9 @@ use crate::{
     connection::PyCoreConnection,
     pool::{
         auth::validate_tenant,
-        connection::{AuthBinding, ConnectSpec, PoolKey},
+        connection::{
+            AuthBinding, ConnectSpec, PoolKey, ResolvedAccessToken, TokenExpiry, TokenValidity,
+        },
     },
 };
 
@@ -138,7 +142,11 @@ pub(crate) fn prepare_connection(
     context
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
-    let secret = PROCESS_KEY
+    fingerprint(context, auth, process_key()?)
+}
+
+fn process_key() -> PyResult<&'static [u8; 32]> {
+    PROCESS_KEY
         .get_or_init(|| {
             let mut secret = [0; 32];
             fill_random(&mut secret)
@@ -146,8 +154,33 @@ pub(crate) fn prepare_connection(
                 .map_err(|_| "Cannot initialize the private connection fingerprint key")
         })
         .as_ref()
-        .map_err(|message| PyRuntimeError::new_err(*message))?;
-    fingerprint(context, auth, secret)
+        .map_err(|message| PyRuntimeError::new_err(*message))
+}
+
+/// Finalizes one pre-resolved token into the only spec a physical miss may use.
+#[allow(
+    dead_code,
+    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+)]
+pub(crate) fn prepare_exact_token_connection(
+    mut context: ClientContext,
+    token: ResolvedAccessToken,
+    margin: Duration,
+) -> PyResult<PreparedSqlConnection> {
+    if context.access_token.is_some()
+        || !context.auth_method_map.is_empty()
+        || !context.user_name.is_empty()
+        || !context.password.is_empty()
+        || !context.change_password.is_empty()
+        || context.connect_retry_count != 0
+    {
+        return Err(invalid_options());
+    }
+    context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
+    context
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    fingerprint_exact_token(context, token, margin, process_key()?)
 }
 
 fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
@@ -230,6 +263,109 @@ fn fingerprint(
     auth: PooledAuth,
     secret: &[u8; 32],
 ) -> PyResult<PreparedSqlConnection> {
+    let (auth_mode, tenant) = match &auth {
+        PooledAuth::SqlPassword => ("sql-password", None),
+        PooledAuth::UserAssignedIdentity { tenant } => {
+            ("user-assigned-managed-identity", Some(tenant.as_str()))
+        }
+    };
+    let mut auth_descriptor = match tenant {
+        None => serde_json::to_vec(&(
+            "mssql-python/sql-auth/v1",
+            &context.user_name,
+            &context.password,
+        )),
+        Some(tenant) => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "user-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            &context.user_name,
+        )),
+    }
+    .map_err(|_| invalid_options())?;
+    let binding = hmac_sha256(secret, &auth_descriptor);
+    auth_descriptor.fill(0);
+    let binding =
+        binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+
+    let mut descriptor = connection_descriptor(&context, auth_mode, tenant, Some(&binding))?;
+    let key = hmac_sha256(secret, &descriptor);
+    descriptor.fill(0);
+    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+    let key = PoolKey::new(Box::new(key))
+        .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
+    let binding = AuthBinding::new(Box::new(binding))
+        .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
+    let spec = match auth {
+        PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
+        PooledAuth::UserAssignedIdentity { tenant } => {
+            ConnectSpec::user_assigned_identity(context, binding, tenant)
+        }
+    };
+    Ok(PreparedSqlConnection { key, spec })
+}
+
+#[allow(
+    dead_code,
+    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
+)]
+fn fingerprint_exact_token(
+    mut context: ClientContext,
+    token: ResolvedAccessToken,
+    margin: Duration,
+    secret: &[u8; 32],
+) -> PyResult<PreparedSqlConnection> {
+    let (token, expires_on) = token.into_parts();
+    let (expiry, auth_mode) = match expires_on {
+        Some(expires_on) => (
+            TokenExpiry::Known(
+                TokenValidity::new(expires_on, margin)
+                    .map_err(|_| PyValueError::new_err("Resolved access token is expired"))?,
+            ),
+            "exact-access-token-known-expiry",
+        ),
+        None => (
+            TokenExpiry::UnknownRawToken,
+            "exact-access-token-unknown-expiry",
+        ),
+    };
+    let mut binding_key = hmac_sha256(secret, b"mssql-python/exact-token-binding-key/v1")
+        .map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+    let binding = hmac_sha256(&binding_key, token.as_bytes());
+    binding_key.fill(0);
+    let binding =
+        binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
+
+    let mut descriptor = connection_descriptor(&context, auth_mode, None, Some(&binding))?;
+    let key = hmac_sha256(secret, &descriptor);
+    descriptor.fill(0);
+    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+
+    let mut family_descriptor = connection_descriptor(&context, "exact-access-token", None, None)?;
+    let family = hmac_sha256(secret, &family_descriptor);
+    family_descriptor.fill(0);
+    let family = family.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
+
+    context.access_token = Some(token);
+    let key = PoolKey::exact_token(Box::new(key), Box::new(family))
+        .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
+    let binding = AuthBinding::new(Box::new(binding))
+        .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
+    Ok(PreparedSqlConnection {
+        key,
+        spec: ConnectSpec::exact_token(context, binding, expiry),
+    })
+}
+
+fn connection_descriptor(
+    context: &ClientContext,
+    auth_mode: &str,
+    tenant: Option<&str>,
+    auth_binding: Option<&[u8]>,
+) -> PyResult<Vec<u8>> {
     let encryption = match context.encryption_options.mode {
         EncryptionSetting::PreferOff => "optional",
         EncryptionSetting::On | EncryptionSetting::Required => "mandatory",
@@ -253,13 +389,7 @@ fn fingerprint(
         .as_ref()
         .map(|path| path.to_str().ok_or_else(invalid_options))
         .transpose()?;
-    let (auth_mode, tenant) = match &auth {
-        PooledAuth::SqlPassword => ("sql-password", None),
-        PooledAuth::UserAssignedIdentity { tenant } => {
-            ("user-assigned-managed-identity", Some(tenant.as_str()))
-        }
-    };
-    let mut descriptor = serde_json::to_vec(&(
+    serde_json::to_vec(&(
         "mssql-python/async-pool/v2",
         (
             "endpoint",
@@ -273,8 +403,7 @@ fn fingerprint(
             "login",
             auth_mode,
             tenant,
-            &context.user_name,
-            &context.password,
+            auth_binding,
             &context.database,
             &context.application_name,
             intent,
@@ -313,43 +442,7 @@ fn fingerprint(
             &context.user_agent.runtime,
         ),
     ))
-    .map_err(|_| invalid_options())?;
-    let key = hmac_sha256(secret, &descriptor);
-    descriptor.fill(0);
-    let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
-
-    let mut auth_descriptor = match tenant {
-        None => serde_json::to_vec(&(
-            "mssql-python/sql-auth/v1",
-            &context.user_name,
-            &context.password,
-        )),
-        Some(tenant) => serde_json::to_vec(&(
-            "mssql-python/managed-identity/v1",
-            "user-assigned",
-            "azure.identity.aio.ManagedIdentityCredential",
-            "https://login.microsoftonline.com",
-            "https://database.windows.net/.default",
-            tenant,
-            &context.user_name,
-        )),
-    }
-    .map_err(|_| invalid_options())?;
-    let binding = hmac_sha256(secret, &auth_descriptor);
-    auth_descriptor.fill(0);
-    let binding =
-        binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
-    let key = PoolKey::new(Box::new(key))
-        .map_err(|_| PyRuntimeError::new_err("Invalid connection fingerprint"))?;
-    let binding = AuthBinding::new(Box::new(binding))
-        .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
-    let spec = match auth {
-        PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
-        PooledAuth::UserAssignedIdentity { tenant } => {
-            ConnectSpec::user_assigned_identity(context, binding, tenant)
-        }
-    };
-    Ok(PreparedSqlConnection { key, spec })
+    .map_err(|_| invalid_options())
 }
 
 #[cfg(test)]

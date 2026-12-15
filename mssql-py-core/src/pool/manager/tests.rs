@@ -72,6 +72,10 @@ fn key(id: u8) -> PoolKey {
     PoolKey::new(vec![id].into_boxed_slice()).unwrap()
 }
 
+fn exact_key(id: u8) -> PoolKey {
+    PoolKey::exact_token(vec![id].into_boxed_slice(), vec![255].into_boxed_slice()).unwrap()
+}
+
 fn control() -> AcquireControl {
     AcquireControl::from_timeout(
         Instant::now(),
@@ -514,6 +518,45 @@ async fn wider_sweep_prunes_other_keys_and_empty_cached_slots_do_not_prevent_evi
     let state = manager.state.lock().unwrap();
     assert_eq!(state.pools.len(), 1);
     assert!(state.pools.contains_key(&key(4)));
+}
+
+#[tokio::test]
+async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owners() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+
+    let mut busy = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    busy.install(Client::new(1, &observations)).unwrap();
+    busy.publish().unwrap();
+
+    let mut current = manager
+        .reserve(exact_key(2), control())
+        .await
+        .unwrap()
+        .unwrap();
+    current.install(Client::new(2, &observations)).unwrap();
+    current.return_quiescent().unwrap();
+    assert_eq!(manager.state.lock().unwrap().pools.len(), 2);
+
+    drop(busy);
+    drop(
+        manager
+            .reserve(exact_key(3), control())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let state = manager.state.lock().unwrap();
+    assert_eq!(state.pools.len(), 1);
+    assert!(state.pools.contains_key(&exact_key(3)));
+    drop(state);
+    let destroyed = &observations.lock().unwrap().destroyed;
+    assert!(destroyed.contains(&1));
+    assert!(destroyed.contains(&2));
 }
 
 #[tokio::test(start_paused = true)]
