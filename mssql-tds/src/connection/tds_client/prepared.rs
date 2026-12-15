@@ -9,8 +9,9 @@ impl TdsClient {
     /// client still holds its live handle, and the pre-send connection check
     /// will not recover the session first. A reconnect or connection reset
     /// clears the handles, so either makes the next execute re-declare through
-    /// `sp_prepexec`. A socket that dies after this call is still recovered,
-    /// and the statement then re-declares.
+    /// `sp_prepexec`. A socket that dies, or a liveness check interval that
+    /// ends, after this call is still recovered, and the statement then
+    /// re-declares.
     ///
     /// `false` while a command is busy, which `execute_prepared` refuses
     /// anyway: the liveness poll may consume a byte, so it runs only on an idle
@@ -25,10 +26,12 @@ impl TdsClient {
 
     /// The recovery condition of the pre-send connection check
     /// (`check_connection`): recovery allowed, and the connection dead by
-    /// verdict or by its non-blocking poll.
+    /// verdict or by its non-blocking poll, which that check skips within the
+    /// liveness check interval of the last response.
     fn recovers_before_send(&self) -> bool {
         self.recovery_allowed()
-            && (self.transport.connection_known_dead() || self.transport.is_connection_dead())
+            && (self.transport.connection_known_dead()
+                || (!self.liveness_poll_skipped() && self.transport.is_connection_dead()))
     }
 
     /// Executes `statement`, transparently recovering the connection and

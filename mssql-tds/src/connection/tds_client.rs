@@ -1765,6 +1765,23 @@ impl TdsClient {
                 .is_some_and(|context| context.connect_retry_count > 0)
     }
 
+    fn liveness_check_interval(&self) -> Duration {
+        self.recovery_context
+            .client_context
+            .as_ref()
+            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval)
+    }
+
+    /// Whether the pre-send connection check skips its non-blocking poll: a
+    /// complete response arrived within [`ClientContext::liveness_check_interval`].
+    /// Shared with [`reuses_prepared`](Self::reuses_prepared) so the two cannot
+    /// drift.
+    pub(crate) fn liveness_poll_skipped(&self) -> bool {
+        let interval = self.liveness_check_interval();
+        !interval.is_zero()
+            && response_is_recent(self.transport.last_response_at(), Instant::now(), interval)
+    }
+
     fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
         let Some(deadline) = deadline else {
             return Ok(None);
@@ -1800,12 +1817,6 @@ impl TdsClient {
             return Ok(self.admit(elapsed));
         }
 
-        let liveness_check_interval = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval);
-
         // A cached dead verdict is authoritative. Without this gate, callers
         // with recovery disabled (including intentionally closed clients and
         // clients retired after protocol desynchronization) would fall through
@@ -1828,21 +1839,10 @@ impl TdsClient {
         // by a fatal ERROR token or a failed drain stays unusable however
         // healthy its socket still looks.
         if !known_dead {
-            if liveness_check_interval.is_zero() {
-                if !self.transport.is_connection_dead() {
-                    return Ok(self.admit(Duration::ZERO));
-                }
-            } else {
-                if response_is_recent(
-                    self.transport.last_response_at(),
-                    Instant::now(),
-                    liveness_check_interval,
-                ) {
-                    return Ok(self.admit(Duration::ZERO));
-                }
-                if !self.transport.is_connection_dead() {
-                    return Ok(self.admit(Duration::ZERO));
-                }
+            if self.liveness_poll_skipped() || !self.transport.is_connection_dead() {
+                return Ok(self.admit(Duration::ZERO));
+            }
+            if !self.liveness_check_interval().is_zero() {
                 // Cache the verdict so later requests are rejected or recovered
                 // without probing again.
                 self.transport.mark_known_dead();
@@ -1905,12 +1905,7 @@ impl TdsClient {
     /// check interval, counting from now. Called right after login and after
     /// recovery, each of which has just read a complete response.
     fn start_response_clock(&mut self) {
-        if self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .is_some_and(|ctx| !ctx.liveness_check_interval.is_zero())
-        {
+        if !self.liveness_check_interval().is_zero() {
             self.transport.restart_response_clock(Instant::now());
         }
     }
@@ -1930,11 +1925,7 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn expire_liveness_check_for_test(&mut self) {
-        let interval = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .map_or(Duration::ZERO, |ctx| ctx.liveness_check_interval);
+        let interval = self.liveness_check_interval();
         self.transport.restart_response_clock(
             Instant::now()
                 .checked_sub(interval + Duration::from_millis(1))
