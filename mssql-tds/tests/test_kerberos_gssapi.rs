@@ -173,6 +173,72 @@ fn test_has_valid_credentials() {
     println!("Has valid Kerberos credentials: {}", has_creds);
 }
 
+/// Requires the port-only SPN fixture from kerberos-test/configure-kerberos.sh.
+#[test]
+#[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
+fn test_kerberos_spn_port_and_explicit_formats() {
+    if env::var("KERBEROS_TEST").is_err() {
+        println!("Skipping Kerberos test - set KERBEROS_TEST=1 to enable");
+        return;
+    }
+
+    assert!(has_valid_credentials(), "Run kinit before testing SPNs");
+    for (spn, imported) in [
+        (None, "MSSQLSvc@sql.example.local:1433"),
+        (
+            Some("MSSQLSvc/sql.example.local:1433"),
+            "MSSQLSvc@sql.example.local:1433",
+        ),
+        (
+            Some("MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL"),
+            "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+        ),
+        (
+            Some("MSSQLSvc@sql.example.local:1433"),
+            "MSSQLSvc@sql.example.local:1433",
+        ),
+    ] {
+        let config = match spn {
+            Some(spn) => IntegratedAuthConfig::with_spn(spn.to_string()),
+            None => IntegratedAuthConfig::new(),
+        };
+        let mut ctx = GssapiContext::new(&config, "sql.example.local", 1433).unwrap();
+        let token = ctx.generate_token(None).unwrap();
+        assert_eq!(ctx.imported_name(), imported);
+        assert_eq!(token.data.first(), Some(&0x60), "{spn:?}");
+        assert_eq!(ctx.negotiation().package.as_deref(), Some("Kerberos"));
+    }
+
+    for (config, port) in [
+        (IntegratedAuthConfig::new(), 14333),
+        (
+            IntegratedAuthConfig::with_spn("MSSQLSvc/sql.example.local:14333".to_string()),
+            1433,
+        ),
+        (
+            IntegratedAuthConfig::with_spn(
+                "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL".to_string(),
+            ),
+            1433,
+        ),
+        (
+            IntegratedAuthConfig::with_spn("MSSQLSvc/sql.example.local".to_string()),
+            1433,
+        ),
+    ] {
+        let mut ctx = GssapiContext::new(&config, "sql.example.local", port).unwrap();
+        let error = ctx.generate_token(None).unwrap_err();
+        match error {
+            mssql_tds::security::SecurityError::GssapiError { minor, .. } => {
+                // RFC 4120 section 7.5.9: KDC_ERR_S_PRINCIPAL_UNKNOWN (7),
+                // represented by MIT/Heimdal's krb5 error-table base plus 7.
+                assert_eq!(minor, 0x96c73a07, "{}", ctx.spn());
+            }
+            other => panic!("Expected an unknown service principal, got {other}"),
+        }
+    }
+}
+
 // =============================================================================
 // Full End-to-End TDS Client Tests with Kerberos Authentication
 // =============================================================================

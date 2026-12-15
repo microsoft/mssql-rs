@@ -81,6 +81,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    is tested alone while the other options acting on the same output are never combined with it.
    *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
    [`variant-hunting`](../variant-hunting/SKILL.md).
+   Authentication fixtures with multiple principal aliases on one account can hide a wrong target.
+   Ask whether removing the intended port or realm would still authenticate through an alias.
+   Require a fixture with only the intended principal, a wrong-target rejection, and exact
+   imported-name/name-type assertions for generated and explicit targets.
 10. **Diverted path: the test never runs the branch it names.** Setup or the harness sends
     execution elsewhere while the outcome assertion still passes:
     - setup pokes internal state (a private setter clears a cache tag, a generation counter is
