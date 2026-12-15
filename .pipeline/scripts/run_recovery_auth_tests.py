@@ -45,6 +45,7 @@ def main():
     run_lifecycle = os.environ.get("RUN_PLATFORM_LIFECYCLE_TESTS") == "true"
     # Keep the SQL password out of the venv bootstrap, builds, and mock suite.
     sql_password = os.environ.pop("LIFECYCLE_SQL_PASSWORD", "")
+    sql_server = os.environ.pop("LIFECYCLE_SQL_SERVER", "") or "localhost,1433"
     if run_lifecycle and not sql_password:
         raise RuntimeError("The live lifecycle suite requires LIFECYCLE_SQL_PASSWORD")
 
@@ -126,7 +127,7 @@ def main():
                 cwd=ROOT / "mssql-py-core",
                 env={
                     **env,
-                    "SQL_SERVER": "localhost,1433",
+                    "SQL_SERVER": sql_server,
                     "SQL_DATABASE": "master",
                     "DB_USERNAME": "sa",
                     "SQL_PASSWORD": sql_password,

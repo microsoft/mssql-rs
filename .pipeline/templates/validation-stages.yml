@@ -185,11 +185,12 @@ stages:
           - job: Test_MacOS.__default
             sentinel: test_macos
         sqlImageTag: ${{ parameters.sqlImageTag }}
-        maxLifetimeMinutes: 200
+        maxLifetimeMinutes: 230
     - template: vpn-signer-template.yml
       parameters:
         clientId: test_macos
         consumerSentinel: test_macos
+        consumerJob: Test_MacOS.__default
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
         serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
@@ -655,8 +656,12 @@ stages:
     displayName: Test MacOS
     # Colima startup plus the Rust and ODBC suites can exceed 90m: build 188168
     # reached ODBC test 72/78 with every completed case passing before cancellation.
-    # Keep per-test hang limits intact; this is the whole job's budget.
-    timeoutInMinutes: 120
+    # Keep per-test hang limits intact; this is the whole job's budget. ACES
+    # VMs are slower and also run the Rust suite over the VPN on CI.
+    ${{ if eq(parameters.macOSRemoteSql, true) }}:
+      timeoutInMinutes: 180
+    ${{ else }}:
+      timeoutInMinutes: 120
     pool:
       ${{ if eq(parameters.macOSRemoteSql, true) }}:
         name: ${{ parameters.macOSAcesPool }}
@@ -710,6 +715,7 @@ stages:
           backgroundCoverageReport: true
           ${{ if eq(parameters.macOSRemoteSql, true) }}:
             usePythonVersionTask: false
+            remoteSql: true
             beforeTestSteps:
               - template: macos-vpn-template.yml
                 parameters:
@@ -744,7 +750,10 @@ stages:
           fi
           brew install unixodbc
         displayName: 'Install ODBC C++ e2e dependencies (macOS)'
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+        ${{ if eq(parameters.macOSRemoteSql, true) }}:
+          condition: succeeded()
+        ${{ else }}:
+          condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
       - script: |
           set -euo pipefail
           CMAKE_PREFIX_PATH="$(brew --prefix unixodbc)${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
@@ -753,7 +762,10 @@ stages:
           bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3 \
             --test-jobs="$(( cpus < 4 ? cpus : 4 ))"
         displayName: 'Run ODBC C++ e2e tests (macOS)'
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+        ${{ if eq(parameters.macOSRemoteSql, true) }}:
+          condition: succeeded()
+        ${{ else }}:
+          condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
         env:
           ${{ if eq(parameters.macOSRemoteSql, true) }}:
             ODBC_TEST_SERVER: '$(DB_HOST),$(DB_PORT)'
@@ -765,7 +777,10 @@ stages:
           RUST_BACKTRACE: full
       - task: PublishTestResults@2
         displayName: 'Publish ODBC e2e test results (macOS)'
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+        ${{ if eq(parameters.macOSRemoteSql, true) }}:
+          condition: succeededOrFailed()
+        ${{ else }}:
+          condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
         inputs:
           testResultsFormat: JUnit
           testResultsFiles: $(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml
@@ -1052,6 +1067,7 @@ stages:
       parameters:
         clientId: py_macos
         consumerSentinel: py_macos
+        consumerJob: Build_mssql_python_MacOS.__default
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
         serviceConnection: ${{ parameters.vpnSignerServiceConnection }}

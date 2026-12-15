@@ -20,6 +20,11 @@ parameters:
   # job ends before requesting a certificate.
   - name: consumerSentinel
     type: string
+  # Stage-relative timeline id of the macOS job (e.g. Test_MacOS.__default).
+  # This job stays running until it finishes and fails when it fails, so
+  # "retry failed jobs" also reruns the signer for the new CSR.
+  - name: consumerJob
+    type: string
   - name: poolName
     type: string
   - name: poolImageOverride
@@ -42,7 +47,7 @@ jobs:
   - job: Vpn_Signer_${{ parameters.clientId }}
     displayName: 'VPN signer (${{ parameters.clientId }})'
     condition: ${{ parameters.jobCondition }}
-    timeoutInMinutes: 120
+    timeoutInMinutes: 240
     pool:
       name: ${{ parameters.poolName }}
       demands:
@@ -79,3 +84,16 @@ jobs:
           SYSTEM_TEAMPROJECT: $(System.TeamProject)
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+      - bash: bash .pipeline/scripts/vpn/watch-consumer.sh
+        displayName: 'Wait for the macOS job'
+        env:
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          MAX_LIFETIME_MINUTES: '220'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

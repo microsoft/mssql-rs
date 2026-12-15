@@ -84,6 +84,7 @@ def load_hosted_macos(name):
 
 
 def native_test_steps(template):
+    template = _resolve_remote(template, remote=False)
     return [
         item
         for step in template["steps"]
@@ -2822,6 +2823,135 @@ def test_mssql_python_remote_sql_puts_the_port_in_db_host(tmp_path):
     assert "Server=tcp:10.0.0.5,14333;" in conn
 
 
+def test_remote_sql_runs_pr_sql_tests_on_ci_against_the_vpn_host():
+    def flat(steps):
+        out = []
+        for step in steps:
+            if isinstance(step, dict) and len(step) == 1 and next(iter(step)).startswith("${{"):
+                out += flat(next(iter(step.values())))
+            elif isinstance(step, dict):
+                out.append(step)
+        return out
+
+    template = load_template("build-template.yml")
+    remote = flat(_resolve_remote(template, remote=True)["steps"])
+    hosted = flat(_resolve_remote(template, remote=False)["steps"])
+    by_name = lambda steps, name: next(s for s in steps if s.get("displayName") == name)
+    for name in (
+        "Clean up old coverage files",
+        "Build tests (Rust workspace driver packages)",
+        "Run tests (Rust workspace driver packages)",
+        "Publish test results",
+        "Run pool contracts, stack regression and live SQL tests (mssql-py-core)",
+        "Publish pool test results (mssql-py-core)",
+    ):
+        assert "PullRequest" not in by_name(remote, name)["condition"], name
+        assert "eq(variables['Build.Reason'], 'PullRequest')" in by_name(hosted, name)["condition"]
+    for name in ("Run tests (Rust workspace driver packages)",
+                 "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"):
+        env = by_name(remote, name)["env"]
+        assert (env["DB_HOST"], env["DB_PORT"]) == ("$(DB_HOST)", "$(DB_PORT)")
+    assert by_name(hosted, "Run pool contracts, stack regression and live SQL tests (mssql-py-core)")[
+        "env"]["DB_HOST"] == "localhost"
+    assert "DB_HOST" not in by_name(hosted, "Run tests (Rust workspace driver packages)")["env"]
+
+    recovery = next(
+        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
+        for group in template["steps"]
+        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
+    )
+    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
+    ci = combined[
+        "${{ elseif and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(parameters.remoteSql, true)) }}"
+    ]
+    assert ci["env"]["LIFECYCLE_SQL_SERVER"] == "$(DB_HOST),$(DB_PORT)"
+    assert ci["env"]["RUN_PLATFORM_LIFECYCLE_TESTS"] == "true"
+
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
+    rust = next(step for step in job["steps"] if step.get("template") == "build-template.yml")
+    assert rust["parameters"]["remoteSql"] is True
+    for name in ("Install ODBC C++ e2e dependencies (macOS)", "Run ODBC C++ e2e tests (macOS)",
+                 "Publish ODBC e2e test results (macOS)"):
+        assert "PullRequest" not in by_name(job["steps"], name)["condition"]
+    assert "PullRequest" in by_name(job["steps"], "Publish Cobertura coverage artifact")["condition"]
+
+
+@pytest.mark.parametrize("server, expected", [(None, "localhost,1433"), ("10.0.0.5,14333", "10.0.0.5,14333")])
+def test_recovery_runner_points_lifecycle_tests_at_the_configured_server(monkeypatch, server, expected):
+    text = (_ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py").read_text(encoding="utf-8")
+    assert '"SQL_SERVER": sql_server,' in text
+    namespace = {"os": os}
+    if server is None:
+        monkeypatch.delenv("LIFECYCLE_SQL_SERVER", raising=False)
+    else:
+        monkeypatch.setenv("LIFECYCLE_SQL_SERVER", server)
+    line = next(l.strip() for l in text.splitlines() if l.strip().startswith("sql_server = "))
+    exec(line, namespace)
+    assert namespace["sql_server"] == expected
+    assert "LIFECYCLE_SQL_SERVER" not in os.environ
+
+
+def test_vpn_signer_waits_for_and_fails_with_its_consumer():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    signers = [
+        job["parameters"] for stage in stages for job in stage.get("jobs", [])
+        if job.get("template") == "vpn-signer-template.yml"
+    ]
+    assert {(s["clientId"], s["consumerJob"]) for s in signers} == {
+        ("test_macos", "Test_MacOS.__default"),
+        ("py_macos", "Build_mssql_python_MacOS.__default"),
+    }
+    job, = load_template("vpn-signer-template.yml")["jobs"]
+    watch = job["steps"][-1]
+    assert watch["bash"] == "bash .pipeline/scripts/vpn/watch-consumer.sh"
+    assert "condition" not in watch
+    assert watch["env"]["EXPECTED_CONSUMERS"] == (
+        '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+    )
+    assert watch["env"]["SENTINEL_SUFFIX"] == "-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)"
+    assert int(watch["env"]["MAX_LIFETIME_MINUTES"]) < job["timeoutInMinutes"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("result, sentinel, code", [
+    ("failed", False, 1),
+    ("canceled", False, 1),
+    ("succeeded", True, 0),
+])
+def test_vpn_watch_consumer_exit_code_follows_the_consumer(tmp_path, result, sentinel, code):
+    timeline = {"records": [
+        {"type": "Stage", "identifier": "Build", "attempt": 2, "startTime": "2026-01-01T00:00:00Z"},
+        {"type": "Job", "identifier": "Build.Test_MacOS.__default", "attempt": 2,
+         "state": "completed", "result": result, "finishTime": "2026-01-01T01:00:00Z"},
+    ]}
+    artifacts = {"value": [{"name": "test_macos-g-2"}] if sentinel else []}
+    (tmp_path / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+    (tmp_path / "artifacts.json").write_text(json.dumps(artifacts), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(
+        '#!/usr/bin/env bash\nfor a; do u="$a"; done\n'
+        'case "$u" in *timeline*) cat "$FAKE/timeline.json";; *) cat "$FAKE/artifacts.json";; esac\n',
+        encoding="utf-8", newline="\n",
+    )
+    env = {
+        **os.environ,
+        "FAKE": tmp_path.as_posix(),
+        "EXPECTED_CONSUMERS": '[{"job":"Test_MacOS.__default","sentinel":"test_macos"}]',
+        "SENTINEL_SUFFIX": "-g-2", "SYSTEM_STAGENAME": "Build", "SYSTEM_STAGEATTEMPT": "2",
+        "BUILD_BUILDID": "1", "SYSTEM_COLLECTIONURI": "https://example/", "SYSTEM_TEAMPROJECT": "p",
+        "SYSTEM_ACCESSTOKEN": "t", "POLL_INTERVAL_SECONDS": "0", "MAX_LIFETIME_MINUTES": "1",
+    }
+    script = (_ROOT / ".pipeline" / "scripts" / "vpn" / "watch-consumer.sh").as_posix()
+    command = f'chmod +x bin/curl; PATH="$PWD/bin:$PATH" bash "{script}"'
+    proc = subprocess.run([_BASH, "-c", command], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, timeout=90)
+    assert proc.returncode == code, proc.stdout + proc.stderr
+
+
 def test_macos_hosted_path_has_no_aces_or_vpn_pieces():
     text = str(load_hosted_macos("validation-stages.yml")["stages"]) + str(
         load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
@@ -2982,7 +3112,7 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     assert all("maturin develop" not in item.get("script", "") for item in macos)
     recovery = next(
         group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
-        for group in load_template("build-template.yml")["steps"]
+        for group in load_hosted_macos("build-template.yml")["steps"]
         if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
     )
     combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
