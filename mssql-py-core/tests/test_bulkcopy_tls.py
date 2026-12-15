@@ -3,6 +3,8 @@
 
 """Bulk copy over full-session and login-only TLS."""
 
+import os
+
 import mssql_py_core
 import pytest
 
@@ -34,6 +36,20 @@ def test_bulkcopy_tls(client_context, use_arrow, encryption, trust_cert):
     conn = mssql_py_core.PyCoreConnection(context)
     try:
         cursor = conn.cursor()
+        cursor.execute(
+            "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+        )
+        actual = cursor.fetchone()[0]
+        expected = "TRUE" if encryption == "Mandatory" else "FALSE"
+        if (
+            encryption == "Optional"
+            and actual == "TRUE"
+            and os.environ.get("MSSQL_BULKCOPY_TLS_REQUIRE_MODES") != "1"
+        ):
+            pytest.skip("Server forced encryption; login-only TLS was not exercised")
+        assert actual == expected, (
+            f"{encryption} expected encrypt_option {expected}, got {actual}"
+        )
         cursor.execute("CREATE TABLE #BulkCopyTls (id INT, value INT)")
         bulkcopy = cursor.bulkcopy_arrow if use_arrow else cursor.bulkcopy
         result = bulkcopy("#BulkCopyTls", source, batch_size=2, keep_nulls=True)

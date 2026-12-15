@@ -44,5 +44,8 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
 - When asserting observed configuration, does the expectation use the driver's canonical form?
   Exercise accepted equivalent spellings, such as uppercase and compact UUIDs, rather than
   comparing normalized values with raw environment text.
+- For transport-specific integration tests, can server policy override the requested mode?
+  Assert the observed mode on the connection under test; required harness legs must fail, not
+  skip, on a mismatch. Test both matching and overridden observations.
 - Run Python suites via `./dev/test-python.sh` (or `--skip-integration` / `--mssql-python` as
   needed) and Rust unit tests via `cargo nextest` inside `mssql-py-core/`.

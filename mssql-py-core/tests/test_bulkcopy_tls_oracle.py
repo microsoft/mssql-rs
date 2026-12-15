@@ -1,0 +1,135 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Test that bulk-copy TLS cases distinguish the server's actual session mode."""
+
+import importlib.util
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from . import test_bulkcopy_tls as tls
+
+
+@pytest.fixture
+def simulated_session(monkeypatch):
+    class FakeCursor:
+        def __init__(self, mode):
+            self.mode = mode
+            self.queries = []
+            self.bulkcopy_called = False
+
+        def execute(self, query):
+            self.queries.append(query)
+
+        def fetchone(self):
+            return (self.mode,)
+
+        def bulkcopy(self, *args, **kwargs):
+            self.bulkcopy_called = True
+            return {"rows_copied": 3, "batch_count": 2}
+
+        bulkcopy_arrow = bulkcopy
+
+        def fetchall(self):
+            return [(1, 100), (2, None), (3, -300)]
+
+    def install(mode):
+        cursor = FakeCursor(mode)
+
+        class FakeConnection:
+            def __init__(self, context):
+                pass
+
+            def cursor(self):
+                return cursor
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(tls.mssql_py_core, "PyCoreConnection", FakeConnection)
+        return cursor
+
+    return install
+
+
+@pytest.mark.parametrize("use_arrow", [False, True])
+@pytest.mark.parametrize(
+    ("encryption", "trust_cert", "expected"),
+    [
+        ("Mandatory", True, "TRUE"),
+        ("Optional", True, "FALSE"),
+        ("Optional", False, "FALSE"),
+    ],
+)
+def test_bulkcopy_tls_checks_session_mode(
+    monkeypatch, simulated_session, use_arrow, encryption, trust_cert, expected
+):
+    monkeypatch.setenv("MSSQL_BULKCOPY_TLS_REQUIRE_MODES", "1")
+    cursor = simulated_session(expected)
+    tls.test_bulkcopy_tls({}, use_arrow, encryption, trust_cert)
+    assert cursor.queries[0] == (
+        "SELECT encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+    )
+    assert cursor.bulkcopy_called
+
+
+@pytest.mark.parametrize("use_arrow", [False, True])
+@pytest.mark.parametrize(
+    ("encryption", "trust_cert", "actual"),
+    [
+        ("Mandatory", True, "FALSE"),
+        ("Optional", True, "TRUE"),
+        ("Optional", False, "TRUE"),
+    ],
+)
+def test_bulkcopy_tls_rejects_wrong_session_mode(
+    monkeypatch, simulated_session, use_arrow, encryption, trust_cert, actual
+):
+    monkeypatch.setenv("MSSQL_BULKCOPY_TLS_REQUIRE_MODES", "1")
+    cursor = simulated_session(actual)
+    try:
+        with pytest.raises(AssertionError, match="encrypt_option"):
+            tls.test_bulkcopy_tls({}, use_arrow, encryption, trust_cert)
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"Required TLS mode was skipped: {exc}")
+    assert not cursor.bulkcopy_called
+
+
+@pytest.mark.parametrize("use_arrow", [False, True])
+def test_bulkcopy_tls_skips_overridden_optional_mode_outside_harness(
+    monkeypatch, simulated_session, use_arrow
+):
+    monkeypatch.delenv("MSSQL_BULKCOPY_TLS_REQUIRE_MODES", raising=False)
+    cursor = simulated_session("TRUE")
+    with pytest.raises(pytest.skip.Exception, match="login-only TLS was not exercised"):
+        tls.test_bulkcopy_tls({}, use_arrow, "Optional", True)
+    assert not cursor.bulkcopy_called
+
+
+def test_server_2016_harness_requires_session_modes(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "scripts" / "schannel-2016" / "run_tests.py"
+    spec = importlib.util.spec_from_file_location("schannel_2016_run_tests", path)
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    monkeypatch.setattr(
+        harness.sys, "getwindowsversion", lambda: SimpleNamespace(major=10, minor=0, build=14393),
+        raising=False,
+    )
+    monkeypatch.setattr(harness.os, "chdir", lambda _: None)
+    monkeypatch.setenv("SQL_SERVER", "unused")
+    monkeypatch.setenv("SQL_PASSWORD", "unused")
+    monkeypatch.delenv("MSSQL_BULKCOPY_TLS_REQUIRE_MODES", raising=False)
+    observed = {}
+
+    def run_pytest(args):
+        observed["strict"] = os.environ.get("MSSQL_BULKCOPY_TLS_REQUIRE_MODES")
+        observed["args"] = args
+        return 0
+
+    monkeypatch.setattr(harness.pytest, "main", run_pytest)
+    assert harness.main() == 0
+    assert observed["strict"] == "1"
+    assert Path(observed["args"][0]).name == "test_bulkcopy_tls.py"

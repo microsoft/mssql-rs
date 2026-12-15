@@ -27,6 +27,7 @@ def main():
 
     print(f"Native extension: {mssql_py_core.__file__}", flush=True)
     print(f"PyArrow: {pyarrow.__version__}", flush=True)
+    os.environ["MSSQL_BULKCOPY_TLS_REQUIRE_MODES"] = "1"
     return pytest.main(
         [
             str(harness / "test_bulkcopy_tls.py"),

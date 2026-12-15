@@ -38,9 +38,10 @@ from their public distribution endpoints. Only the wheel and named test files
 are sent as build context; credentials are passed at container runtime.
 It asserts that the client really reports Windows build 14393, imports both
 native modules without skips, and runs six cases covering both bulk-copy APIs,
-Mandatory TLS, and Optional TLS with both trust settings. JUnit output is saved
-in the output directory alongside TLS traces. Treat traces as sensitive test
-artifacts; do not upload them without checking their contents.
+Mandatory TLS, and Optional TLS with both trust settings. Each case checks the
+server-reported encryption mode; Optional cases fail if encryption is forced.
+JUnit output is saved in the output directory alongside TLS traces. Treat traces
+as sensitive test artifacts; do not upload them without checking their contents.
 
 To compare before/after behavior, use separate output directories and invoke
 the script first with the published affected wheel and then with the locally

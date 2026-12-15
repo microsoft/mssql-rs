@@ -125,6 +125,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     not only host-speed gates, and record the value and the arm it took. Record in output the run
     keeps: nextest prints a passing test's output only with `--success-output` (or the profile's
     `success-output`) or `--no-capture`, and pytest only with `-s`, `-rP` or `-rA`.
+    When a required environment-specific leg cannot run, can the harness turn that leg into a
+    skip and still report success? Require a hard mismatch failure in the dedicated harness;
+    outside it, report the unmet precondition as a skip, not a passed case. Inject both matching
+    and overridden observations to falsify the guard.
 11. **Aggregate-keyed oracle.** A gate or assertion keys on an aggregate (combined throughput,
     pooled connections, whole-run counts) while the behavior under test is per unit (per session,
     leg, or connection), so it can pass when no unit qualifies and fail falsely when one does.

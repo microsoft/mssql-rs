@@ -327,6 +327,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A successful handshake does not prove its security configuration.** Can a broader
   protocol mask still pass? Assert the requested mask independently of host policy and
   verify the effective credential; falsify both default and widened masks.
+- **A server override can divert a transport test.** Does the harness fail if its required
+  session mode was overridden, rather than passing or skipping the leg? Observe the mode on
+  the tested connection and inject both matching and mismatched observations.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
