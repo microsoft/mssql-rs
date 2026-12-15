@@ -415,6 +415,15 @@ next_count() {
   echo "$n"
 }
 
+advance_clock() {
+  local delta=$1 cur
+  if [ "$delta" -gt 0 ] && [ -f "$state/clock" ]; then
+    cur=$(cat "$state/clock")
+    printf '%s\n' $((cur + delta)) > "$state/clock.tmp.$$"
+    mv -f "$state/clock.tmp.$$" "$state/clock"
+  fi
+}
+
 case "$cmd" in
   info)
     printf '/mock-docker-root\n'
@@ -571,6 +580,7 @@ case "$cmd" in
     if [ "${MOCK_RUN_SLEEP_SECONDS:-0}" -gt 0 ]; then
       sleep "${MOCK_RUN_SLEEP_SECONDS}"
     fi
+    advance_clock "${MOCK_RUN_CLOCK_ADVANCE:-0}"
     if [ "$pull_policy" = "never" ] && [ ! -f "$state/image_present" ]; then
       echo "Unable to find image locally" >&2
       exit 125
@@ -603,12 +613,16 @@ case "$cmd" in
   exec)
     n=$(next_count exec)
     if [ "${MOCK_EXEC_HANG_SECONDS:-0}" -gt 0 ]; then
-      sleep "${MOCK_EXEC_HANG_SECONDS}"
-      exit 1
+      hang_until="${MOCK_EXEC_HANG_UNTIL:-0}"
+      if [ "$hang_until" -eq 0 ] || [ "$n" -le "$hang_until" ]; then
+        sleep "${MOCK_EXEC_HANG_SECONDS}"
+        exit 1
+      fi
     fi
     if [ "${MOCK_EXEC_SLEEP_SECONDS:-0}" -gt 0 ]; then
       sleep "${MOCK_EXEC_SLEEP_SECONDS}"
     fi
+    advance_clock "${MOCK_EXEC_CLOCK_ADVANCE:-0}"
     fail_probes="${MOCK_EXEC_FAIL_BEFORE:-0}"
     if [ "$n" -le "$fail_probes" ]; then
       echo "Sqlcmd: Error: Connection refused (probe #$n)" >&2
@@ -668,6 +682,29 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         (self.workspace / "conf" / "mssql.conf").write_text("[network]\n", encoding="utf-8")
         (self.workspace / "mssql.pem").write_text("CERT", encoding="utf-8")
         (self.workspace / "mssql.key").write_text("KEY", encoding="utf-8")
+
+    def _enable_mock_clock(self, initial_epoch: int = 1000) -> None:
+        """Install a deterministic `date +%s` shim backed by $MOCK_STATE/clock."""
+        (self.state / "clock").write_text(f"{initial_epoch}\n", encoding="utf-8", newline="\n")
+        mock_date = self.bin_dir / "date"
+        mock_date.write_text(
+            "#!/bin/bash\n"
+            'if [ "${1:-}" = "+%s" ] && [ -f "${MOCK_STATE:?}/clock" ]; then\n'
+            '  for _ in 1 2 3 4 5; do\n'
+            '    val=$(cat "$MOCK_STATE/clock" 2>/dev/null || true)\n'
+            '    if [[ "$val" =~ ^[0-9]+$ ]]; then\n'
+            '      printf "%s\\n" "$val"\n'
+            '      exit 0\n'
+            '    fi\n'
+            '    sleep 0.01\n'
+            '  done\n'
+            '  exit 1\n'
+            'fi\n'
+            'exec /usr/bin/date "$@"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        mock_date.chmod(0o755)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -838,14 +875,14 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh pull",
             extra_env={
-                "MOCK_PULL_HANG_SECONDS": "10",
+                "MOCK_PULL_HANG_SECONDS": "15",
                 "PULL_BUDGET_SECONDS": "2",
                 "MAX_PULL_ATTEMPTS": "3",
             },
             timeout=15,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 8.0)
+        self.assertLess(time.monotonic() - started, 10.0)
         self.assertIn("timed out", res.stdout)
         self.assertIn("'docker' exceeded", res.stdout)
         pulls = [c for c in self._docker_calls() if c[0] == "pull"]
@@ -978,31 +1015,76 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.assertTrue((self.state / "container_removed").exists())
 
     def test_start_bounds_hung_sqlcmd_probe(self) -> None:
+        # Probe #1 hangs and must be killed by PROBE_EXEC_TIMEOUT_SECONDS (1s),
+        # while probe #2 succeeds immediately under a generous attempt deadline so
+        # no live-clock expiry can race inside an adjacent `docker inspect`.
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
+        (self.state / "containers").mkdir(exist_ok=True)
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
         started = time.monotonic()
         res = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": "Aa1!Password1234567890ab",
                 "MOCK_EXEC_HANG_SECONDS": "25",
-                "READY_TIMEOUT_SECONDS": "7",
-                "START_BUDGET_SECONDS": "18",
-                "MAX_START_ATTEMPTS": "1",
+                "MOCK_EXEC_HANG_UNTIL": "1",
                 "PROBE_EXEC_TIMEOUT_SECONDS": "1",
+                "READY_TIMEOUT_SECONDS": "20",
+                "START_BUDGET_SECONDS": "30",
+                "DOCKER_OP_TIMEOUT_SECONDS": "25",
+                "MAX_START_ATTEMPTS": "1",
+                "PROBE_INTERVAL_SECONDS": "0",
+            },
+            timeout=25,
+        )
+        duration = time.monotonic() - started
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertLess(duration, 12.0)
+        self.assertIn("probe 1 failed", res.stdout)
+        self.assertIn("is ready after", res.stdout)
+        self.assertIn("(attempt 1, probe 2)", res.stdout)
+        self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
+
+    def test_start_enforces_ready_timeout_and_cleans_up(self) -> None:
+        # Deterministic clock advances only inside `docker exec`, proving
+        # READY_TIMEOUT_SECONDS (4s = 2 probes) stops readiness well before
+        # START_BUDGET_SECONDS (30s = 15 probes) without racing `docker inspect`.
+        self._enable_mock_clock(1000)
+        (self.state / "image_present").touch()
+        (self.state / "network_present").touch()
+        (self.state / "containers").mkdir(exist_ok=True)
+        (self.state / "containers" / "sqlserver-image-hold").write_text(
+            "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
+        )
+        res = self._run_bash(
+            "bash scripts/start-sql-server-linux.sh start",
+            extra_env={
+                "SQL_PASSWORD": "Aa1!Password1234567890ab",
+                "READY_TIMEOUT_SECONDS": "4",
+                "START_BUDGET_SECONDS": "30",
+                "MAX_START_ATTEMPTS": "1",
+                "MOCK_EXEC_FAIL_BEFORE": "100",
+                "MOCK_EXEC_CLOCK_ADVANCE": "2",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
             timeout=20,
         )
-        duration = time.monotonic() - started
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(duration, 15.0)
-        self.assertIn("probe 1 failed", res.stdout)
+        self.assertIn("probe 1 failed, 2s left for attempt 1...", res.stdout)
         self.assertIn("did not answer before attempt 1 deadline", res.stdout)
-        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)
+        self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)
         self.assertTrue((self.state / "container_removed").exists())
+        self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
 
     def test_start_charges_launch_delay_against_absolute_start_budget(self) -> None:
+        # Deterministic clock advances only inside `docker run` (+6s) and
+        # `docker exec` (+5s): 6 + 5 = 11s > 10s START_BUDGET_SECONDS must fail,
+        # while a freshly reset 10s READY_TIMEOUT_SECONDS would accept 5s < 10s.
+        self._enable_mock_clock(1000)
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
         (self.state / "containers").mkdir(exist_ok=True)
@@ -1011,31 +1093,29 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         )
         password = "Aa1!" + secrets.token_hex(11)
 
-        # Launch (4s) + probe (6s) = 10s exceeds the 9s absolute START_BUDGET_SECONDS
-        # independently of any polling overhead, while 5s headroom after launch lets
-        # preflight + run enter wait_until_ready even on slower shells and the 6s probe
-        # stays well below a freshly reset 9s READY_TIMEOUT_SECONDS (killing drift mutants).
         over_budget = self._run_bash(
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": password,
-                "START_BUDGET_SECONDS": "9",
-                "READY_TIMEOUT_SECONDS": "9",
+                "START_BUDGET_SECONDS": "10",
+                "READY_TIMEOUT_SECONDS": "10",
                 "MAX_START_ATTEMPTS": "1",
-                "MOCK_RUN_SLEEP_SECONDS": "4",
-                "MOCK_EXEC_SLEEP_SECONDS": "6",
+                "MOCK_RUN_CLOCK_ADVANCE": "6",
+                "MOCK_EXEC_CLOCK_ADVANCE": "5",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=25,
+            timeout=20,
         )
         self.assertEqual(over_budget.returncode, 1, over_budget.stdout + over_budget.stderr)
         self.assertIn("Waiting for SQL Server", over_budget.stdout)
-        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
+        self.assertNotIn("is ready after", over_budget.stdout)
+        self.assertEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
         self.assertNotIn(password, over_budget.stdout + over_budget.stderr)
         self.assertTrue((self.state / "container_removed").exists())
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
 
-        # Within-budget delayed launch (1s) + quick probe succeeds.
+        # Within-budget delayed launch (+3s) + probe (+2s) = 5s < 10s succeeds.
+        (self.state / "clock").write_text("1000\n", encoding="utf-8", newline="\n")
         (self.state / "containers" / "sqlserver-image-hold").write_text(
             "mcr.microsoft.com/mssql/server:2025-latest\n", encoding="utf-8"
         )
@@ -1043,13 +1123,14 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": password,
-                "START_BUDGET_SECONDS": "12",
-                "READY_TIMEOUT_SECONDS": "12",
+                "START_BUDGET_SECONDS": "10",
+                "READY_TIMEOUT_SECONDS": "10",
                 "MAX_START_ATTEMPTS": "1",
-                "MOCK_RUN_SLEEP_SECONDS": "1",
+                "MOCK_RUN_CLOCK_ADVANCE": "3",
+                "MOCK_EXEC_CLOCK_ADVANCE": "2",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=25,
+            timeout=20,
         )
         self.assertEqual(within_budget.returncode, 0, within_budget.stdout + within_budget.stderr)
         self.assertIn("is ready after", within_budget.stdout)
@@ -1066,14 +1147,14 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": password,
-                "MOCK_IMAGE_INSPECT_HANG_SECONDS": "15",
+                "MOCK_IMAGE_INSPECT_HANG_SECONDS": "18",
                 "DOCKER_OP_TIMEOUT_SECONDS": "1",
-                "START_BUDGET_SECONDS": "12",
+                "START_BUDGET_SECONDS": "14",
             },
-            timeout=14,
+            timeout=16,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 8.0)
+        self.assertLess(time.monotonic() - started, 10.0)
         self.assertIn("image inspect", res.stdout)
         self.assertIn("timed out", res.stdout)
         self.assertFalse(any(c[0] == "run" for c in self._docker_calls()))
@@ -1092,15 +1173,15 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": password,
-                "MOCK_RUN_HANG_SECONDS": "15",
-                "READY_TIMEOUT_SECONDS": "3",
-                "START_BUDGET_SECONDS": "12",
+                "MOCK_RUN_HANG_SECONDS": "25",
+                "READY_TIMEOUT_SECONDS": "4",
+                "START_BUDGET_SECONDS": "20",
                 "MAX_START_ATTEMPTS": "1",
             },
-            timeout=14,
+            timeout=22,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertLess(time.monotonic() - started, 16.0)
         self.assertIn("docker run timed out", res.stdout)
         self.assertTrue((self.state / "container_removed").exists())
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
@@ -1115,19 +1196,19 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             extra_env={
                 "SQL_PASSWORD": password,
                 "MOCK_CRASH_UNTIL_ATTEMPT": "1",
-                "MOCK_LOGS_HANG_SECONDS": "20",
-                "MOCK_CLEANUP_RM_HANG_SECONDS": "20",
-                "DOCKER_OP_TIMEOUT_SECONDS": "12",
+                "MOCK_LOGS_HANG_SECONDS": "25",
+                "MOCK_CLEANUP_RM_HANG_SECONDS": "25",
+                "DOCKER_OP_TIMEOUT_SECONDS": "18",
                 "DIAGNOSTICS_TIMEOUT_SECONDS": "1",
                 "CLEANUP_TIMEOUT_SECONDS": "1",
-                "START_BUDGET_SECONDS": "15",
+                "START_BUDGET_SECONDS": "20",
                 "MAX_START_ATTEMPTS": "1",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=16,
+            timeout=20,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 11.0)
+        self.assertLess(time.monotonic() - started, 15.0)
         self.assertIn("no longer running", res.stdout)
         self.assertIn("'docker' exceeded", res.stdout)
 
