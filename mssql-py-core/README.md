@@ -235,8 +235,6 @@ client OS. Windows versions older than Windows 10 version 1809 (build 17763),
 including Windows Server 2016, use the legacy format with TLS 1.2. Windows 10
 version 1809 / Windows Server 2019 and newer retain the modern format, including
 TLS 1.3 where supported by the OS. Certificate validation settings are unchanged.
-This compatibility path is included in source and requires an updated native
-wheel; installing an older published wheel does not pick up the change.
 
 ## License
 

@@ -25,11 +25,8 @@ This applies to Rust-backed Python bulk copy as well as direct Rust connections.
 `Encrypt=no` can still require TLS for the login exchange, so it does not bypass
 Schannel initialization.
 
-To validate the down-level path end to end, run the client on Windows Server
-2016 or an equivalent build-14393 Windows environment. A Linux SQL Server
-container can supply the database, but cannot reproduce the client's Schannel
-version. Unit tests exercise legacy credential acquisition on newer Windows
-without changing the production OS selection.
+For the down-level end-to-end validation procedure, see the
+[Server 2016 Schannel reproduction](https://github.com/microsoft/mssql-rs/blob/main/scripts/README.md#server-2016-schannel-reproduction).
 
 ## Quick start
 
