@@ -24,13 +24,13 @@ parameters:
   type: string
   default: RUST-AZL3
 
-# Needs Key Vault certificate create/get, secret get/set on the vault, and
-# Network Contributor on the gateway. Separate from the per-build signer
-# connection, which only reads.
+# Needs Key Vault certificate import/get and secret get/set on the vault, and
+# Network Contributor on the gateway. Must run on a pool whose subnet the vault
+# firewall admits (RUST-UTIL-WUS3 / snet-rust-util-01).
 - name: serviceConnection
   displayName: Azure service connection (rotation)
   type: string
-  default: sc-rust-p2s-rotation
+  default: Magnitude Test-mssql-rs
 
 - name: keyVault
   type: string

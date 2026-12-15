@@ -90,7 +90,7 @@ parameters:
 # authorize this pipeline, or the run pauses for approval.
 - name: vpnSignerServiceConnection
   type: string
-  default: sc-rust-p2s-signer
+  default: Magnitude Test-mssql-rs
 
 - name: vpnKeyVault
   type: string
