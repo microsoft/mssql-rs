@@ -1,5 +1,7 @@
-# Generated for CPython 3.10 on Windows x64 from requirements.in.
-# Contains hashes only for compatible wheels; install with --require-hashes.
+# Generated with CPython 3.10, pip 23.0.1.
+# Regenerate from the repository root with:
+# python scripts/schannel-2016/update_requirements.py
+# Target: win_amd64, CPython 3.10, ABI cp310; hashes cover compatible wheels.
 
 backports-asyncio-runner==1.2.0 \
     --hash=sha256:0da0a936a8aeb554eccb426dc55af3ba63bcdc69fa1a600b5bb305413a4477b5
