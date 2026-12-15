@@ -1323,6 +1323,267 @@ async fn sync_cursor_claims_parked_rows_without_advancing() {
     assert_eq!(client.try_next_row_cursor().unwrap(), CursorPoll::Pending);
 }
 
+fn tail_done_bytes(kind: TokenType, status: DoneStatus) -> Vec<u8> {
+    let mut bytes = vec![kind as u8];
+    bytes.extend_from_slice(&status.bits().to_le_bytes());
+    bytes.extend_from_slice(&(CurrentCommand::Select as u16).to_le_bytes());
+    bytes.extend_from_slice(&1_u64.to_le_bytes());
+    bytes
+}
+
+fn tail_info_bytes(message: &str) -> Vec<u8> {
+    let text = crate::test_packet_support::encode_utf16_le(message);
+    let mut body = Vec::new();
+    body.extend_from_slice(&50_000_u32.to_le_bytes());
+    body.extend_from_slice(&[1, 10]);
+    body.extend_from_slice(&u16::try_from(text.len() / 2).unwrap().to_le_bytes());
+    body.extend_from_slice(&text);
+    body.extend_from_slice(&[0, 0]);
+    body.extend_from_slice(&7_u32.to_le_bytes());
+    let mut bytes = vec![TokenType::Info as u8];
+    bytes.extend_from_slice(&u16::try_from(body.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+/// The tokens after `SELECT ?` run through `sp_execute`'s last row.
+fn rpc_row_set_tail() -> Vec<u8> {
+    let mut tail = tail_info_bytes("tail");
+    tail.extend(tail_done_bytes(
+        TokenType::DoneInProc,
+        DoneStatus::MORE | DoneStatus::COUNT,
+    ));
+    tail.push(TokenType::ReturnStatus as u8);
+    tail.extend_from_slice(&0_i32.to_le_bytes());
+    tail.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+    tail
+}
+
+/// A client positioned after the last row of a one-INT result set, reading
+/// `packets` (the first byte of the first is a primer the setup consumes).
+async fn client_after_last_row(packets: &[Vec<u8>]) -> TdsClient {
+    let mut transport = create_network_transport_with_data(&packets.concat());
+    assert_eq!(transport.read_byte().await.unwrap(), 0xff);
+    let mut client = create_test_client_with_any_transport(AnyTransport::network(transport));
+    client.current_metadata = Some(int_column_metadata(1));
+    client.current_result_set_has_been_read_till_end = false;
+    client.execution_context.set_has_open_batch(true);
+    client
+}
+
+fn tail_packet(payload: &[u8], last: bool) -> Vec<u8> {
+    let mut packet =
+        TestPacketBuilder::new(crate::message::messages::PacketType::TabularResult);
+    packet.append_bytes(payload);
+    if !last {
+        packet.continuation();
+    }
+    packet.build()
+}
+
+#[tokio::test]
+async fn sync_tail_reads_a_buffered_rpc_tail_like_async() {
+    let mut payload = vec![0xff];
+    payload.extend(rpc_row_set_tail());
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+
+    assert_eq!(
+        client.try_peek_past_current_row().unwrap(),
+        CursorPoll::Ready(false)
+    );
+    assert!(client.current_result_set_has_been_read_till_end);
+    assert!(client.current_result_ended_with_done_in_proc);
+    assert_eq!(client.last_result_row_count, Some(1));
+    assert!(client.has_open_batch());
+    assert_eq!(client.take_info_messages().len(), 1);
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Ready(true)
+    );
+    assert!(!client.has_open_batch());
+    assert_eq!(client.get_return_status(), Some(0));
+}
+
+/// A tail split across packets cannot be read from the buffer: the sync
+/// attempt consumes nothing and the async path reads all of it.
+#[tokio::test]
+async fn sync_tail_split_across_packets_falls_back_to_async() {
+    let mut stream = vec![0xff];
+    stream.extend(rpc_row_set_tail());
+    let info_len = tail_info_bytes("tail").len();
+    let done_in_proc_end = 1 + info_len + 13;
+    // Split inside the INFO, inside the DONEINPROC, and inside the DONEPROC.
+    for split in [1 + info_len / 2, done_in_proc_end - 4, stream.len() - 3] {
+        let packets = [
+            tail_packet(&stream[..split], false),
+            tail_packet(&stream[split..], true),
+        ];
+        let mut client = client_after_last_row(&packets).await;
+
+        let peek = client.try_peek_past_current_row().unwrap();
+        if split < done_in_proc_end {
+            assert_eq!(peek, CursorPoll::Pending, "split at {split}");
+            assert!(!client.current_result_set_has_been_read_till_end);
+            assert!(client.info_messages.is_empty(), "split at {split}");
+            assert!(!client.peek_past_current_row().await.unwrap());
+        } else {
+            assert_eq!(peek, CursorPoll::Ready(false), "split at {split}");
+        }
+        assert_eq!(client.take_info_messages().len(), 1, "split at {split}");
+
+        if split == stream.len() - 3 {
+            assert_eq!(
+                client.try_complete_current_result().unwrap(),
+                CursorPoll::Pending
+            );
+            assert_eq!(client.get_return_status(), None);
+            assert!(client.has_open_batch());
+        }
+        assert!(client.complete_current_result().await.unwrap());
+        assert_eq!(client.get_return_status(), Some(0), "split at {split}");
+    }
+}
+
+/// Tokens the async path parks or processes beyond the plain tail keep it.
+#[tokio::test]
+async fn sync_tail_leaves_other_tokens_to_async() {
+    let error_done = tail_done_bytes(TokenType::Done, DoneStatus::ERROR);
+    let mut more_proc = tail_done_bytes(TokenType::DoneInProc, DoneStatus::MORE);
+    more_proc.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::MORE));
+    let mut client = client_after_last_row(&[tail_packet(
+        &[[0xff].as_slice(), &error_done].concat(),
+        true,
+    )])
+    .await;
+    assert_eq!(
+        client.try_peek_past_current_row().unwrap(),
+        CursorPoll::Pending
+    );
+    assert!(!client.current_result_set_has_been_read_till_end);
+
+    let mut client =
+        client_after_last_row(&[tail_packet(&[[0xff].as_slice(), &more_proc].concat(), true)])
+            .await;
+    assert_eq!(
+        client.try_peek_past_current_row().unwrap(),
+        CursorPoll::Ready(false)
+    );
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert!(!client.complete_current_result().await.unwrap());
+    assert!(client.has_open_batch());
+}
+
+/// A parameter-array row set ends through `observe_prepared_batch_done`, which
+/// closes its parameter set. The buffered row-end path must not skip it.
+#[tokio::test]
+async fn sync_tail_closes_a_prepared_batch_parameter_set_like_async() {
+    let payload = [
+        [0xff].as_slice(),
+        &tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL),
+    ]
+    .concat();
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.prepared_batch = Some(Box::new(PreparedBatchReadState {
+        current: Some(PreparedBatchReadState::next_row(0)),
+        remaining: Vec::new().into_iter(),
+        completed: Vec::new(),
+        discarded: None,
+    }));
+
+    let has_row = match client.try_peek_past_current_row().unwrap() {
+        CursorPoll::Ready(has_row) => has_row,
+        CursorPoll::Pending => client.peek_past_current_row().await.unwrap(),
+    };
+
+    assert!(!has_row);
+    let results = client.take_prepared_batch_results().unwrap();
+    assert_eq!(results.rows.len(), 1, "the parameter set was never closed");
+    assert!(results.complete);
+}
+
+/// The same for the RPC tail after a parameter set's DONEINPROC.
+#[tokio::test]
+async fn sync_rpc_tail_closes_a_prepared_batch_parameter_set_like_async() {
+    let payload = [
+        [0xff].as_slice(),
+        &tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL),
+    ]
+    .concat();
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.current_result_set_has_been_read_till_end = true;
+    client.current_result_ended_with_done_in_proc = true;
+    client.prepared_batch = Some(Box::new(PreparedBatchReadState {
+        current: Some(PreparedBatchReadState::next_row(0)),
+        remaining: Vec::new().into_iter(),
+        completed: Vec::new(),
+        discarded: None,
+    }));
+
+    let batch_done = match client.try_complete_current_result().unwrap() {
+        CursorPoll::Ready(done) => done,
+        CursorPoll::Pending => client.complete_current_result().await.unwrap(),
+    };
+
+    assert!(batch_done);
+    let results = client.take_prepared_batch_results().unwrap();
+    assert_eq!(results.rows.len(), 1, "the parameter set was never closed");
+    assert!(results.complete);
+}
+
+/// A client whose row set ended on DONEINPROC MORE, with a buffered RPC tail
+/// (RETURNSTATUS and a final DONEPROC) that the sync path could read whole.
+async fn client_before_buffered_rpc_tail() -> TdsClient {
+    let mut payload = vec![0xff, TokenType::ReturnStatus as u8];
+    payload.extend_from_slice(&0_i32.to_le_bytes());
+    payload.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+    let mut client = client_after_last_row(&[tail_packet(&payload, true)]).await;
+    client.current_result_set_has_been_read_till_end = true;
+    client.current_result_ended_with_done_in_proc = true;
+    client
+}
+
+/// A token parked by an earlier look-ahead precedes the buffered bytes, so the
+/// tail behind it must not be settled first.
+#[tokio::test]
+async fn sync_rpc_tail_leaves_a_parked_token_to_async() {
+    let mut client = client_before_buffered_rpc_tail().await;
+    client.parked_token = Some(Box::new(Tokens::DoneInProc(DoneToken {
+        status: DoneStatus::MORE,
+        cur_cmd: CurrentCommand::Select,
+        row_count: 0,
+    })));
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert!(client.parked_token.is_some());
+    assert!(!client.complete_current_result().await.unwrap());
+    assert!(client.has_open_batch());
+    assert_eq!(client.get_return_status(), None);
+}
+
+/// A cancelled request must take the ATTENTION settlement path, even when its
+/// tail is already buffered.
+#[tokio::test]
+async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
+    let mut client = client_before_buffered_rpc_tail().await;
+    let cancellation = CancelHandle::new();
+    client.cancel_handle = Some(cancellation.child_handle());
+    cancellation.cancel();
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert_eq!(client.get_return_status(), None);
+    assert!(client.has_open_batch());
+}
+
 #[tokio::test]
 async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
     for synchronous in [false, true] {

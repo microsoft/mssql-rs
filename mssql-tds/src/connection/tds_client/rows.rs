@@ -274,10 +274,13 @@ impl TdsClient {
 
     /// Attempts to position the cursor from bytes already buffered by the transport.
     /// A row parked by lookahead is claimed without reading from the transport.
+    /// When the row set's INFO and DONE tokens are buffered instead of a row,
+    /// they are read and the row set ends with [`CursorPoll::Ready`]`(false)`.
     ///
     /// Returns [`CursorPoll::Pending`] without consuming bytes or cursor state
     /// when the current row must first be drained, the next token needs async
-    /// parsing, encryption keys need resolving, or the row header is incomplete.
+    /// parsing, encryption keys need resolving, or a row header or the row
+    /// set's ending tokens are incomplete.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
         let result = self.try_next_row_cursor_inner();
         self.end_walk_on_try_read_error(result)
@@ -324,13 +327,70 @@ impl TdsClient {
             .try_receive_row_header(&context)
             .map_err(Self::buffered_read_error)?;
         let Some(pause_state) = pause_state else {
-            return Ok(CursorPoll::Pending);
+            return self.try_end_row_set_from_buffer();
         };
         if let Some(start) = start {
             self.update_remaining_timeout(start);
         }
         self.active_row_read_state = ActiveRowReadState::RowPaused(Box::new(pause_state));
         Ok(CursorPoll::Ready(true))
+    }
+
+    /// Reads the INFO tokens and the DONE that end the current row set, as
+    /// [`handle_row_read_token`](Self::handle_row_read_token) would, when all of
+    /// them are already in the current packet.
+    ///
+    /// [`CursorPoll::Pending`] consumes nothing. It is returned for any other
+    /// token, a DONE flagged ERROR, ATTN or SRVERROR, a token split across
+    /// packets, a prepared batch, and a row set whose statement errors are being
+    /// collected, all of which keep the async path.
+    fn try_end_row_set_from_buffer(&mut self) -> TdsResult<CursorPoll<bool>> {
+        if self.prepared_batch.is_some() || !self.row_set_errors.is_empty() {
+            return Ok(CursorPoll::Pending);
+        }
+        let mut infos = Vec::new();
+        let mut offset = 0;
+        let (done, done_length, in_proc) = loop {
+            let Some((token, length)) = self.transport.peek_buffered_tail_token(offset) else {
+                return Ok(CursorPoll::Pending);
+            };
+            offset += length;
+            match token {
+                Tokens::Info(info_token) => infos.push((info_token, length)),
+                Tokens::DoneInProc(done) if Self::is_plain_done(&done) => {
+                    break (done, length, true);
+                }
+                Tokens::DoneProc(done) | Tokens::Done(done) if Self::is_plain_done(&done) => {
+                    break (done, length, false);
+                }
+                _ => return Ok(CursorPoll::Pending),
+            }
+        };
+
+        let start = self.request_timeout_start();
+        for (info_token, length) in infos {
+            self.transport
+                .consume_buffered_token(length)
+                .map_err(Self::buffered_read_error)?;
+            info!(?info_token);
+            self.capture_info_message(&info_token);
+        }
+        self.transport
+            .consume_buffered_token(done_length)
+            .map_err(Self::buffered_read_error)?;
+        if let Some(start) = start {
+            self.update_remaining_timeout(start);
+        }
+        let handled = self.handle_row_done(done, in_proc)?;
+        Ok(CursorPoll::Ready(handled.unwrap_or(false)))
+    }
+
+    /// A DONE whose flags the synchronous tail readers handle exactly as the
+    /// async ones; every other DONE is left to the async path.
+    fn is_plain_done(done: &DoneToken) -> bool {
+        !done
+            .status
+            .intersects(DoneStatus::ERROR | DoneStatus::ATTN | DoneStatus::SERVER_ERROR)
     }
 
     /// Attempts to decode the next row directly into `writer` from bytes already
