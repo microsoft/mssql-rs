@@ -347,6 +347,7 @@ impl SqlString {
             .collect::<Vec<u8>>();
         SqlString::new(utf16_bytes, EncodingType::Utf16)
     }
+
     /// Decodes the stored bytes into a Rust `String` according to the encoding type.
     /// See [`Self::decode`] for how malformed input is handled.
     pub fn to_utf8_string(&self) -> String {
