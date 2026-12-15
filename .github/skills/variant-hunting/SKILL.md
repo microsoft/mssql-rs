@@ -54,10 +54,6 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be
      restored on each. Cross the drop with each state the call can hold at that `.await`, such
      as an open result set or a parked write, not only with calls that start a command.
-     Internal timeout or cancel-token arms inside a helper do not exercise external future drop:
-     when post-`.await` logic reconciles a side effect the callee may have committed before
-     returning `Pending`, cross external poll-then-drop before and after commit across every send
-     variant (non-final, final, header-only, abort/ignore) and direct owner drop without detach.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
