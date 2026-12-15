@@ -23,7 +23,8 @@ RUN [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tl
 
 WORKDIR C:\harness
 COPY *.whl C:\harness\
-RUN C:\Python\python.exe -m pip install --disable-pip-version-check --no-cache-dir pytest==8.4.2 pytest-asyncio==1.2.0 python-dotenv==1.1.1 pyarrow==19.0.1; `
+COPY requirements-harness.txt C:\harness\
+RUN C:\Python\python.exe -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r C:\harness\requirements-harness.txt; `
     if ($LASTEXITCODE -ne 0) { throw 'Test dependency installation failed' }; `
     $wheel = Get-ChildItem C:\harness\*.whl; `
     C:\Python\python.exe -m pip install --disable-pip-version-check --no-cache-dir --no-deps $wheel.FullName; `

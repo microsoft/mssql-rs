@@ -36,6 +36,7 @@ $context = Join-Path $output ("build-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $context | Out-Null
 $sources = @(
     (Join-Path $PSScriptRoot "schannel-2016\Dockerfile"),
+    (Join-Path $PSScriptRoot "schannel-2016\requirements-harness.txt"),
     (Join-Path $PSScriptRoot "schannel-2016\run_tests.py"),
     (Join-Path $root "mssql-py-core\tests\conftest.py"),
     (Join-Path $root "mssql-py-core\tests\test_bulkcopy_tls.py"),

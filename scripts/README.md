@@ -33,9 +33,13 @@ $env:DB_USERNAME = "sa"
     -OutputDirectory C:\artifacts\schannel-2016
 ```
 
-The harness installs Python 3.10.11, the VC runtime, and pinned test dependencies
-from their public distribution endpoints. Only the wheel and named test files
-are sent as build context; credentials are passed at container runtime.
+The harness installs Python 3.10.11, the VC runtime, and hash-locked test
+dependencies from their public distribution endpoints. Installer integrity is
+verified before execution. Test dependencies are defined in
+`scripts/schannel-2016/requirements.in`; the companion lock pins every
+transitive dependency and its CPython 3.10 Windows x64 wheel hash. Only the wheel,
+locked requirements, and named test files are sent as build context; credentials
+are passed at container runtime.
 It asserts that the client really reports Windows build 14393, imports both
 native modules without skips, and runs six cases covering both bulk-copy APIs,
 Mandatory TLS, and Optional TLS with both trust settings. Each case checks the

@@ -336,9 +336,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Fixture teardown can create false confidence in cleanup tests.** Does the assertion run
   before a nested context restores the test setup value, and does it inspect the code's own
   cleanup rather than only the fixture's?
-- **Build images can execute unverified downloaded installers.** Is each fixed artifact
-  checked against a pinned digest, and is each evergreen publisher URL verified by a trusted
-  signature before the installer runs?
+- **Build images can execute unverified downloaded code.** Are fixed installers checked
+  against pinned digests, evergreen installers verified by a trusted signature, and package
+  dependencies installed from a complete hash-locked requirements set?
 - **Success-only tests can leave native API error branches untouched.** Can the API fail and
   does its error reach the caller with status and context? Exercise the production mapping
   branch with a deterministic synthetic status when OS failure is unreliable.
