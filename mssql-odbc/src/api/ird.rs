@@ -178,6 +178,9 @@ fn ird_record_from_metadata(meta: &ColumnMetadata) -> DescRecord {
         data_bound: false,
         // IPD-only flag; meaningless on an IRD record.
         explicitly_bound: false,
+        vector_dimension: crate::conversion::vector::metadata_dimensions(meta)
+            .and_then(|dimensions| u16::try_from(dimensions).ok())
+            .unwrap_or(0),
     }
 }
 

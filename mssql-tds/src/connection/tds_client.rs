@@ -1733,6 +1733,19 @@ impl TdsClient {
             .await
     }
 
+    /// Session recovery was negotiated and the server allows a retry: the part
+    /// of the pre-send connection check that decides whether a dead connection
+    /// is recovered or refused. Shared with
+    /// [`reuses_prepared`](Self::reuses_prepared) so the two cannot drift.
+    pub(crate) fn recovery_allowed(&self) -> bool {
+        self.recovery_context.session_recovery_negotiated
+            && self
+                .recovery_context
+                .client_context
+                .as_ref()
+                .is_some_and(|context| context.connect_retry_count > 0)
+    }
+
     fn bulk_copy_time_remaining(deadline: Option<Instant>) -> TdsResult<Option<Duration>> {
         let Some(deadline) = deadline else {
             return Ok(None);
@@ -1768,30 +1781,19 @@ impl TdsClient {
             return Ok(self.admit(elapsed));
         }
 
-        let connect_retry_count = self
-            .recovery_context
-            .client_context
-            .as_ref()
-            .map_or(0, |ctx| ctx.connect_retry_count);
-
         // A cached dead verdict is authoritative. Without this gate, callers
         // with recovery disabled (including intentionally closed clients and
         // clients retired after protocol desynchronization) would fall through
         // and write another request to the unusable transport.
-        let recovery_enabled = allow_recovery && self.recovery_context.session_recovery_negotiated;
+        let recovery_enabled = allow_recovery && self.recovery_allowed();
         let known_dead = self.transport.connection_known_dead();
-        if known_dead && (!recovery_enabled || connect_retry_count == 0) {
+        if known_dead && !recovery_enabled {
             return Err(crate::error::Error::ConnectionClosed(
                 "Connection is dead and session recovery is unavailable".to_string(),
             ));
         }
 
-        // Only attempt recovery when session recovery was negotiated and
-        // the server supports retry (connect_retry_count > 0).
         if !recovery_enabled {
-            return Ok(self.admit(Duration::ZERO));
-        }
-        if connect_retry_count == 0 {
             return Ok(self.admit(Duration::ZERO));
         }
 
