@@ -137,7 +137,9 @@ forms use separate keys. Rotation admits at most one settled generation per
 effective connection family; busy generations remain tracked until they settle
 and are pruned on a later family admission or normal idle maintenance. Unsupported
 nondefault login features fail preparation unless their effective values are
-part of the canonical descriptor.
+part of the canonical descriptor. A pruned key keeps a retirement barrier until
+its physical clients are destroyed, so reacquiring that same key cannot create a
+replacement pool early; the wait retains the caller's deadline and cancellation.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than

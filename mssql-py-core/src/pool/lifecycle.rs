@@ -208,6 +208,14 @@ impl<C: Send + 'static> PerKeyPool<C> {
         (state.demand, state.retiring, state.pending.len())
     }
 
+    #[cfg(test)]
+    pub(super) fn poison_state(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = self.state.lock().unwrap();
+            panic!("pool state poison probe");
+        }));
+    }
+
     pub(super) fn inactive(&self) -> PoolResult<bool> {
         if self.busy()? {
             return Ok(false);

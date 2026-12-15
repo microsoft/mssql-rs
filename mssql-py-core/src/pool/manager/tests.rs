@@ -47,6 +47,47 @@ impl Drop for Client {
     }
 }
 
+type DestructionGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+struct DestructionRelease(DestructionGate);
+
+impl DestructionRelease {
+    fn release(&self) {
+        let (lock, ready) = &*self.0;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+}
+
+impl Drop for DestructionRelease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn paused_client(
+    id: usize,
+    observations: &Arc<Mutex<Observations>>,
+) -> (
+    Client,
+    tokio::sync::oneshot::Receiver<()>,
+    DestructionRelease,
+) {
+    let (started, observed) = tokio::sync::oneshot::channel();
+    let release: DestructionGate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let wait = release.clone();
+    let mut client = Client::new(id, observations);
+    client.on_drop = Some(Box::new(move || {
+        let _ = started.send(());
+        let (lock, ready) = &*wait;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = ready.wait(released).unwrap();
+        }
+    }));
+    (client, observed, DestructionRelease(release))
+}
+
 type TestManager = AsyncPoolManager<Client>;
 type Request = Pin<Box<dyn Future<Output = PoolResult<Option<SlotGuard<Client>>>> + Send>>;
 
@@ -112,6 +153,10 @@ fn ready(request: &mut Request) -> SlotGuard<Client> {
 
 fn pool(manager: &TestManager, id: u8) -> Arc<PerKeyPool<Client>> {
     manager.state.lock().unwrap().pools[&key(id)].clone()
+}
+
+fn exact_pool(manager: &TestManager, id: u8) -> Arc<PerKeyPool<Client>> {
+    manager.state.lock().unwrap().pools[&exact_key(id)].clone()
 }
 
 #[tokio::test]
@@ -566,6 +611,173 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
     let destroyed = &observations.lock().unwrap().destroyed;
     assert!(destroyed.contains(&1));
     assert!(destroyed.contains(&2));
+}
+
+#[tokio::test]
+async fn exact_token_family_validation_is_atomic_before_retirement() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let mut first = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    first.install(Client::new(1, &observations)).unwrap();
+    first.publish().unwrap();
+    let mut second = manager
+        .reserve(exact_key(2), control())
+        .await
+        .unwrap()
+        .unwrap();
+    second.install(Client::new(2, &observations)).unwrap();
+    second.return_quiescent().unwrap();
+    first.return_quiescent().unwrap();
+    exact_pool(&manager, 2).poison_state();
+
+    assert!(matches!(
+        manager.reserve(exact_key(3), control()).await,
+        Err(PoolError::Internal { .. })
+    ));
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 2);
+        assert!(seen.destroyed.is_empty());
+    }
+    let state = manager.state.lock().unwrap();
+    assert!(state.pools.contains_key(&exact_key(1)));
+    assert!(state.pools.contains_key(&exact_key(2)));
+    assert!(!state.pools.contains_key(&exact_key(3)));
+    assert!(state.retiring_keys.is_empty());
+    assert_eq!(state.exact_families[&[255][..]].len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exact_token_reacquisition_waits_for_same_key_destruction() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let (client, destruction_started, release) = paused_client(1, &observations);
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(client).unwrap();
+    cached.return_quiescent().unwrap();
+
+    let rotating = manager.clone();
+    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
+    destruction_started.await.unwrap();
+
+    let mut reacquire = Box::pin(manager.reserve(exact_key(1), control()));
+    assert!(poll(reacquire.as_mut()).is_pending());
+    {
+        let state = manager.state.lock().unwrap();
+        assert!(state.retiring_keys.contains_key(&exact_key(1)));
+        assert!(!state.pools.contains_key(&exact_key(1)));
+        assert!(state.pools.contains_key(&exact_key(2)));
+    }
+    assert_eq!(observations.lock().unwrap().live, 1);
+
+    release.release();
+    let rotated = rotation.await.unwrap().unwrap().unwrap();
+    let mut replacement = reacquire.await.unwrap().unwrap();
+    {
+        let seen = observations.lock().unwrap();
+        assert_eq!(seen.live, 0);
+        assert_eq!(seen.destroyed, [1]);
+    }
+    replacement.install(Client::new(2, &observations)).unwrap();
+    assert_eq!(observations.lock().unwrap().peak, 1);
+    drop(replacement);
+    drop(rotated);
+    let state = manager.state.lock().unwrap();
+    assert!(state.retiring_keys.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exact_token_retirement_wait_honors_cancellation_and_disable() {
+    let config = config(1, None, 600);
+    let manager = manager(config.clone());
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let (client, destruction_started, release) = paused_client(1, &observations);
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(client).unwrap();
+    cached.return_quiescent().unwrap();
+
+    let rotating = manager.clone();
+    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
+    destruction_started.await.unwrap();
+
+    let cancellation = CancellationToken::new();
+    let mut cancelled = Box::pin(
+        manager.reserve(
+            exact_key(1),
+            AcquireControl::from_timeout(
+                Instant::now(),
+                Duration::from_secs(30),
+                cancellation.clone(),
+            )
+            .unwrap(),
+        ),
+    );
+    assert!(poll(cancelled.as_mut()).is_pending());
+    cancellation.cancel();
+    assert!(matches!(
+        poll(cancelled.as_mut()),
+        Poll::Ready(Err(PoolError::Cancelled))
+    ));
+
+    let mut waiting = Box::pin(manager.reserve(exact_key(1), control()));
+    assert!(poll(waiting.as_mut()).is_pending());
+    manager.disable();
+    release.release();
+    assert!(matches!(rotation.await.unwrap(), Err(PoolError::Closed)));
+    assert!(waiting.await.unwrap().is_none());
+    assert!(manager.state.lock().unwrap().retiring_keys.is_empty());
+
+    manager.enable(config).unwrap();
+    drop(
+        manager
+            .reserve(exact_key(1), control())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_exact_token_keyed_retirement() {
+    let manager = manager(config(1, None, 600));
+    let observations: Arc<Mutex<Observations>> = Arc::default();
+    let (client, destruction_started, release) = paused_client(1, &observations);
+    let mut cached = manager
+        .reserve(exact_key(1), control())
+        .await
+        .unwrap()
+        .unwrap();
+    cached.install(client).unwrap();
+    cached.return_quiescent().unwrap();
+
+    let rotating = manager.clone();
+    let rotation = tokio::spawn(async move { rotating.reserve(exact_key(2), control()).await });
+    destruction_started.await.unwrap();
+    let closing = manager.clone();
+    let shutdown = tokio::spawn(async move { closing.shutdown().await });
+    while manager.state.lock().unwrap().lifecycle != Lifecycle::ShuttingDown {
+        tokio::task::yield_now().await;
+    }
+    assert!(!shutdown.is_finished());
+
+    release.release();
+    assert!(matches!(rotation.await.unwrap(), Err(PoolError::Closed)));
+    shutdown.await.unwrap().unwrap();
+    let state = manager.state.lock().unwrap();
+    assert_eq!(state.lifecycle, Lifecycle::Closed);
+    assert!(state.retiring_keys.is_empty());
 }
 
 #[tokio::test]
