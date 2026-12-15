@@ -1876,3 +1876,25 @@ msodbcsql build is measured.
     (`mssql-odbc/tests/e2e/tests/vector_test.cpp`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+
+55. **The pre-request liveness probe counts its 5 ms window from the last
+    server response, not from the last probe.** With session recovery
+    negotiated and `ConnectRetryCount > 0`, both drivers poll the socket before
+    a request to reconnect a connection the server closed while idle.
+    msodbcsql's `CheckConnection(false)` polls only when
+    `GetTickCount() - last > CHECK_CONNECTION_INTERVAL` (5 ms), where `last`
+    is set after every poll, at login and at recovery, never by ordinary I/O
+    (`tds/TdsParser.h:1263-1282,1456`; `odbc/connectionrecoverymanager.cpp:747`;
+    `tds/netconn.cpp:1405`; `tds/Parse.cpp:715`). This driver skips the poll
+    while the last complete server response, login or recovery is at most
+    5 ms old, as SqlClient does (`CheckConnectionWindow`,
+    `TdsParserStateObject.ValidateSNIConnection`). Both miss a close that
+    arrives inside the window, and that request fails instead of reconnecting
+    first; the difference is which requests fall inside it. Back-to-back
+    requests here never poll, where msodbcsql polls about once every 5 ms. The
+    forced `SQL_ATTR_CONNECTION_DEAD` check is unchanged. Chosen because a
+    server response is better evidence of a live connection than a poll and
+    the per-request cost is lower; the visible difference is limited to which
+    request fails after a close within 5 ms of a response. Approved by the
+    project owner on 2026-12-15 for
+    [AB#51038](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51038).

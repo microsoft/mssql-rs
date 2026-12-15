@@ -274,13 +274,14 @@ pub struct ClientContext {
     /// Default: 10 seconds per SQL Server client defaults.
     /// Note: Not yet implemented internally - this field is reserved for future use.
     pub connect_retry_interval: u32,
-    /// Least time between live socket probes in the pre-request recovery
-    /// check, counted from the last probe, login or recovery. Zero (the
-    /// default) probes before every request. Inside the interval an unobserved
-    /// server close is not detected first: that request fails with a
-    /// connection error, the connection is marked dead, and recovery happens
-    /// only if the caller sends another request on it instead of discarding
-    /// it. mssql-odbc sets 5 ms, msodbcsql's `CHECK_CONNECTION_INTERVAL`.
+    /// How long after a complete server response the pre-request recovery
+    /// check skips its live socket probe; login and recovery count as
+    /// responses. Zero (the default) probes before every request and reads no
+    /// clock. Inside the interval an unobserved server close is not detected
+    /// first: that request fails with a connection error, the connection is
+    /// marked dead, and recovery happens only if the caller sends another
+    /// request on it instead of discarding it. mssql-odbc sets 5 ms, the
+    /// window SqlClient uses (`CheckConnectionWindow`).
     pub liveness_check_interval: std::time::Duration,
     /// Connection timeout in seconds.
     ///

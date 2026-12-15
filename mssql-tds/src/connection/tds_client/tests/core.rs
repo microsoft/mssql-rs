@@ -42,6 +42,7 @@ async fn cancel_query_without_an_open_batch_does_not_touch_transport() {
 #[derive(Debug)]
 struct TestTransport {
     closed: bool,
+    last_response_at: Option<Instant>,
     close_calls: Arc<std::sync::atomic::AtomicUsize>,
     close_should_hang: bool,
     pending_tokens: VecDeque<Tokens>,
@@ -127,6 +128,7 @@ impl TestTransport {
     fn new() -> Self {
         Self {
             closed: false,
+            last_response_at: None,
             close_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             close_should_hang: false,
             pending_tokens: VecDeque::new(),
@@ -572,6 +574,12 @@ impl TdsTransport for TestTransport {
     }
     fn mark_known_dead(&mut self) {
         self.known_dead = true;
+    }
+    fn last_response_at(&self) -> Option<Instant> {
+        self.last_response_at
+    }
+    fn restart_response_clock(&mut self, at: Instant) {
+        self.last_response_at = Some(at);
     }
 }
 

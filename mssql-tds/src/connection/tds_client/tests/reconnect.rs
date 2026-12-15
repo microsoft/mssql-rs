@@ -257,33 +257,39 @@ fn assert_reconnect_attempted(result: TdsResult<Duration>) {
 const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
 
 fn create_throttled_test_client() -> TdsClient {
-    let mut client = create_test_client();
+    let mut client_context = ClientContext::with_data_source("tcp:localhost,1433");
+    client_context.liveness_check_interval = TEST_LIVENESS_INTERVAL;
+    let mut client = TdsClient::new(
+        AnyTransport::dynamic(TestTransport::new()),
+        crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+        ExecutionContext::new(),
+        client_context,
+        Vec::new(),
+    );
     client.recovery_context.session_recovery_negotiated = true;
-    client
-        .recovery_context
-        .client_context
-        .as_mut()
-        .unwrap()
-        .liveness_check_interval = TEST_LIVENESS_INTERVAL;
     client
 }
 
 #[test]
-fn liveness_probe_is_due_only_after_the_interval() {
-    let client = create_test_client();
-    let last = client.last_liveness_check;
+fn a_response_is_recent_only_within_the_interval() {
+    let at = Instant::now();
     let interval = TEST_LIVENESS_INTERVAL;
-    assert!(!client.liveness_probe_due(last, interval));
-    assert!(!client.liveness_probe_due(last + interval, interval));
-    assert!(client.liveness_probe_due(last + interval + Duration::from_nanos(1), interval));
+    assert!(!response_is_recent(None, at, interval));
+    assert!(response_is_recent(Some(at), at, interval));
+    assert!(response_is_recent(Some(at), at + interval, interval));
+    assert!(!response_is_recent(Some(at), at + interval + Duration::from_nanos(1), interval));
+    assert!(response_is_recent(Some(at + interval), at, interval));
 }
 
 #[tokio::test]
 async fn zero_liveness_interval_probes_every_request() {
     let mut client = create_test_client();
+    assert_eq!(client.transport.last_response_at(), None, "no clock is read");
     client.recovery_context.session_recovery_negotiated = true;
     client.transport.close_transport().await.unwrap();
-    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
 
     assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
 }
@@ -293,7 +299,9 @@ async fn liveness_probe_is_skipped_within_the_interval() {
     let mut client = create_throttled_test_client();
     client.transport.close_transport().await.unwrap();
     // Hold the window open regardless of scheduling delays.
-    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
 
     let elapsed = client.check_and_reconnect(Some(1), None).await.unwrap();
     assert_eq!(elapsed, Duration::ZERO);
@@ -315,7 +323,9 @@ async fn throttled_dead_verdict_rejects_requests_inside_the_interval() {
         Err(crate::error::Error::ConnectionClosed(_))
     ));
 
-    client.last_liveness_check = Instant::now() + Duration::from_secs(3600);
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
     assert!(matches!(
         client.check_and_reconnect(Some(1), None).await,
         Err(crate::error::Error::ConnectionClosed(_))
@@ -324,17 +334,19 @@ async fn throttled_dead_verdict_rejects_requests_inside_the_interval() {
 }
 
 #[tokio::test]
-async fn liveness_interval_restarts_at_login_probe_and_recovery() {
+async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_probe() {
     let before = Instant::now();
     let mut client = create_throttled_test_client();
-    assert!(client.last_liveness_check >= before, "login");
+    assert!(
+        client.transport.last_response_at().is_some_and(|at| at >= before),
+        "login"
+    );
 
     client.expire_liveness_check_for_test();
-    let before = Instant::now();
+    let expired = client.transport.last_response_at();
     client.check_and_reconnect(Some(1), None).await.unwrap();
-    assert!(client.last_liveness_check >= before, "probe");
+    assert_eq!(client.transport.last_response_at(), expired, "probe");
 
-    client.expire_liveness_check_for_test();
     let before = Instant::now();
     client
         .adopt_recovered_session(
@@ -345,9 +357,11 @@ async fn liveness_interval_restarts_at_login_probe_and_recovery() {
             &[],
         )
         .unwrap();
-    assert!(client.last_liveness_check >= before, "recovery");
+    assert!(
+        client.transport.last_response_at().is_some_and(|at| at >= before),
+        "recovery"
+    );
 }
-
 // ── deduct_timeout tests ──
 
 #[test]

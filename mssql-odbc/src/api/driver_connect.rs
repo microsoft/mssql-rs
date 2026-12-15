@@ -349,9 +349,10 @@ fn parse_odbc_driver_version() -> DriverVersion {
 fn configure_driver_identity(context: &mut ClientContext) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
-    // msodbcsql's `CHECK_CONNECTION_INTERVAL` for the pre-request
-    // `CheckConnection(false)` (`TdsParser.h`). ODBC recovers on the next
-    // request after one fails on a connection closed inside the window.
+    // SqlClient's `CheckConnectionWindow`, counted from the last response.
+    // msodbcsql's 5 ms `CHECK_CONNECTION_INTERVAL` counts from its last probe
+    // instead, so it probes about every 5 ms in a busy loop. ODBC recovers on
+    // the next request after one fails on a connection closed in the window.
     context.liveness_check_interval = std::time::Duration::from_millis(5);
     context
         .user_agent

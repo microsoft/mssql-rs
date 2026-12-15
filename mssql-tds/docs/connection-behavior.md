@@ -266,9 +266,10 @@ Recovery and the subsequent request share the command timeout. Without one,
 recovery uses the connection timeout.
 
 By default the pre-send check polls the socket before every request. A nonzero
-`ClientContext::liveness_check_interval` polls at most once per interval,
-counted from the last poll, login or recovery; mssql-odbc sets 5 ms, as
-msodbcsql does (`CHECK_CONNECTION_INTERVAL`). Inside that window an unobserved
+`ClientContext::liveness_check_interval` skips the poll while the last complete
+server response (or login, or recovery) is newer than the interval, as SqlClient
+does; mssql-odbc sets 5 ms. Back-to-back requests therefore never poll, and a
+connection idle for longer than the interval always does. Inside that window an unobserved
 server close is not detected first: the request fails with a connection error
 instead of reconnecting, and the connection is marked dead. The next request on
 it recovers if the session is still recoverable, so set an interval only when
