@@ -985,18 +985,18 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh start",
             extra_env={
                 "SQL_PASSWORD": "Aa1!Password1234567890ab",
-                "MOCK_EXEC_HANG_SECONDS": "20",
-                "READY_TIMEOUT_SECONDS": "5",
-                "START_BUDGET_SECONDS": "14",
+                "MOCK_EXEC_HANG_SECONDS": "25",
+                "READY_TIMEOUT_SECONDS": "7",
+                "START_BUDGET_SECONDS": "18",
                 "MAX_START_ATTEMPTS": "1",
                 "PROBE_EXEC_TIMEOUT_SECONDS": "1",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=18,
+            timeout=20,
         )
         duration = time.monotonic() - started
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(duration, 13.0)
+        self.assertLess(duration, 15.0)
         self.assertIn("probe 1 failed", res.stdout)
         self.assertIn("did not answer before attempt 1 deadline", res.stdout)
         self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)

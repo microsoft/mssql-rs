@@ -155,13 +155,17 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
     deadline to a fresh per-phase budget and confirm the test catches it.
     Two related timing-test traps appear when shrinking budgets to speed up tests:
-    - **Whole-second clock truncation:** a `1s` budget on an integer-second clock (such as
-      `date +%s`) can drop to `0s` before the timed command starts when a second boundary falls
-      between reading the clock and computing remaining time — passing on fast Linux while
-      flaking or always failing on slower shells. *Audit question:* can a single clock tick or
-      preceding command reduce the remaining budget to `0` before the target call runs? *Fix:*
-      leave at least `2s` before a single call (or `>= 3s` when a preceding command shares the
-      window) and verify with repeat runs on the slower host.
+    - **Whole-second clock truncation and multi-iteration probe windows:** a `1s` budget on an
+      integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts
+      when a second boundary falls between reading the clock and computing remaining time, and a
+      tight attempt window paired with a multi-iteration count assertion (such as `>= 2` probes)
+      can be exhausted by setup plus the first iteration's spawn and kill-grace overhead on slower
+      shells — passing on fast Linux while flaking on Windows Git Bash. *Audit question:* can a
+      single clock tick, preceding command, or shell process-spawn overhead leave zero slack
+      before the target call or `N`th iteration? *Fix:* leave at least `2s` before a single call,
+      `>= 3s` when a preceding command shares the window, and explicit multi-second slack past
+      iteration `N` (with `>= 3–4s` elapsed-ceiling headroom) for multi-iteration count
+      assertions, verified with 20–30 repeat runs on the slower host.
     - **Undistinguished sibling timeout knobs:** raising a sibling timeout or keeping an elapsed
       upper bound wider than a sibling timeout lets a mutant that substitutes the sibling knob
       pass silently. *Audit question:* after any budget edit, does replacing the tested timeout
