@@ -174,9 +174,9 @@ For SDK authors integrating the native runtime:
   starts, pending transactions and unread cursor results remain available.
 - Internal async pooling uses a loop-bound native `_AsyncPool` adapter with
   explicit acquisition, cleanup and shutdown budgets. It supports SQL password
-  and explicit user-assigned managed identity with a trusted tenant
-  (`managed_identity_tenant`). Provider failures raise `OperationalError` with
-  a sanitized cause; SDK exception messages, tracebacks and notes are not exposed.
+  and system- or user-assigned managed identity with a trusted tenant
+  (`managed_identity_tenant`). Provider failures raise `OperationalError` with a
+  sanitized cause; SDK exception messages, tracebacks and notes are not exposed.
   Cancellation and driver-generated tenant diagnostics remain distinct.
   It does not enable a public pooling API or change
   the sync pool. Trusted and other Entra pooling, MARS and Always Encrypted

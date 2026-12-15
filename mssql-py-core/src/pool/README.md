@@ -3,7 +3,7 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password
-and explicit user-assigned managed identity pooling. It exposes no Deadpool
+and managed identity pooling. It exposes no Deadpool
 objects or caller-supplied keys.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
@@ -41,11 +41,11 @@ management is separate.
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
 | `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. The Rust preparation adapter must supply a fingerprint, never a raw connection string or token; this type only rejects empty input, not noncanonical keys. |
-| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password and explicit user-assigned managed identity. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
+| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password and system- or user-assigned managed identity. Validates Python-adapted options, freezes native endpoint policy, and derives a process-private HMAC key and authentication binding paired with the same immutable `ConnectSpec`. Consumed by native pooled connect, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or user-assigned managed identity only when preparation recorded a trusted tenant. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
@@ -233,18 +233,18 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 ## Authentication rollout boundary
 
-Pooled admission supports SQL password and explicitly selected user-assigned
-managed identity in Azure Public. Other Entra, trusted and raw-token modes stay
-gated.
+Pooled admission supports SQL password and system- or user-assigned managed
+identity in Azure Public. Other Entra, trusted and raw-token modes stay gated.
 
 For managed identity, the caller passes the trusted concrete tenant as
-`managed_identity_tenant` with `ActiveDirectoryMSI` and the client ID in
-`user_name`. Preparation rejects multi-tenant aliases, a missing, nil or invalid
-client UUID, and any password, then binds tenant, selector, provider, authority
-and SQL scope before lookup, including hits. The built-in selector is immutable
-configuration, so it has no account-switch epoch; no identity is taken from JWT
-claims. Tenant comparison is case-insensitive text: a domain alias is not
-resolved to a GUID.
+`managed_identity_tenant` with `ActiveDirectoryMSI`; an empty `user_name`
+selects system-assigned identity, while a client UUID selects user-assigned
+identity. Preparation rejects multi-tenant aliases, a nil or invalid non-empty
+client UUID, and any password, then binds tenant, assignment mode, selector,
+provider, authority and SQL scope before lookup, including hits. The built-in
+selection is immutable configuration, so it has no account-switch epoch; no
+identity is taken from JWT claims. Tenant comparison is case-insensitive text:
+a domain alias is not resolved to a GUID.
 
 Each pooled connect creates `ManagedIdentityCredential` through the existing
 `azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`

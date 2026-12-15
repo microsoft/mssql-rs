@@ -907,9 +907,9 @@ def test_actual_sdk_construction_and_close_without_token_network(
 
     asyncio.run(run())
 
-# Pooled user-assigned managed identity through the private async pool. Credentials are
-# synthetic and the mock server uses plaintext loopback TCP, so these cover native ownership
-# and keying, not TLS or a real Entra identity.
+# Pooled managed identity through the private async pool. Credentials are synthetic and the
+# mock server uses plaintext loopback TCP, so these cover native ownership and keying, not TLS
+# or a real Entra identity.
 
 CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
@@ -965,6 +965,31 @@ def context(server):
 
 def valid_token(instance):
     return SimpleNamespace(token=instance.token, expires_on=int(time.time()) + 3600)
+
+
+def test_system_assigned_identity_hit_reuses_session_without_client_id(
+    context, server, builtin_sdk
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            for _ in range(2):
+                connection = await pooled_connect(system_assigned, active)
+                await select_one(connection)
+                await connection.close()
+
+        assert server.connection_count() == 1
+        assert len(builtin_sdk.instances) == 1
+        assert builtin_sdk.instances[0].kwargs == {}
+        assert builtin_sdk.instances[0].close_calls == 1
+
+    asyncio.run(run())
 
 
 def test_hit_is_token_free_and_replacement_uses_the_current_callers_context(
@@ -1606,7 +1631,6 @@ def test_driver_validation_cause_survives_credential_close_failure(
     "options, tenant",
     [
         ({"password": "client-secret"}, TENANT),
-        ({"user_name": ""}, TENANT),
         ({"user_name": "not-a-uuid"}, TENANT),
         ({"authentication": "ActiveDirectoryDefault"}, TENANT),
         ({"authentication": "SqlPassword", "password": "pw"}, TENANT),
@@ -1615,8 +1639,8 @@ def test_driver_validation_cause_survives_credential_close_failure(
         ({"unknown": "sensitive-value"}, TENANT),
     ],
     ids=[
-        "password", "missing-selector", "invalid-selector", "default-chain",
-        "sql-with-tenant", "multi-tenant", "empty-tenant", "unknown-option",
+        "password", "invalid-selector", "default-chain", "sql-with-tenant",
+        "multi-tenant", "empty-tenant", "unknown-option",
     ],
 )
 def test_unapproved_identity_configuration_fails_before_credentials_or_io(

@@ -141,7 +141,7 @@ impl ConnectSpec {
     }
 
     /// The tenant must come from trusted configuration, not FEDAUTHINFO or token claims.
-    pub(crate) fn user_assigned_identity(
+    pub(crate) fn managed_identity(
         context: ClientContext,
         expected_auth: AuthBinding,
         tenant: String,
@@ -170,8 +170,10 @@ impl ConnectSpec {
             TdsAuthenticationMethod::Password => self.managed_identity_tenant.is_none(),
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
                 self.managed_identity_tenant.is_some()
-                    && uuid::Uuid::try_parse(&context.user_name).is_ok()
                     && context.password.is_empty()
+                    && (context.user_name.is_empty()
+                        || uuid::Uuid::try_parse(&context.user_name)
+                            .is_ok_and(|client_id| !client_id.is_nil()))
             }
             _ => false,
         };
@@ -182,7 +184,7 @@ impl ConnectSpec {
         {
             return Err(PoolError::InvalidRequest {
                 field: "authentication",
-                reason: "only SQL password or prepared user-assigned managed identity is enabled",
+                reason: "only SQL password or prepared managed identity is enabled",
             });
         }
         if context.column_encryption_setting != ColumnEncryptionSetting::Disabled {

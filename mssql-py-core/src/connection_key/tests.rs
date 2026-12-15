@@ -574,6 +574,41 @@ fn prepared_identity(options: &Bound<'_, PyDict>, tenant: &str) -> PreparedSqlCo
     prepare_connection(options, Some(tenant)).unwrap()
 }
 
+fn system_identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = identity_options(py);
+    options.del_item("user_name").unwrap();
+    options
+}
+
+#[test]
+fn system_assigned_identity_is_tenant_keyed_and_distinct_from_user_assigned() {
+    Python::attach(|py| {
+        let first = prepared_identity(&system_identity_options(py), "tenant.example");
+        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
+        assert!(first.spec.context().user_name.is_empty());
+        assert_eq!(
+            first.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+        );
+
+        let equivalent = prepared_identity(&system_identity_options(py), "TENANT.EXAMPLE");
+        assert_eq!(first.key, equivalent.key);
+        assert_eq!(first.spec.expected_auth(), equivalent.spec.expected_auth());
+
+        for changed in [
+            prepared_identity(&system_identity_options(py), "other.example"),
+            prepared_identity(&identity_options(py), "tenant.example"),
+        ] {
+            assert_ne!(first.key, changed.key);
+            assert_ne!(first.spec.expected_auth(), changed.spec.expected_auth());
+        }
+
+        let secret = system_identity_options(py);
+        secret.set_item("password", "client-secret").unwrap();
+        assert!(prepare_connection(&secret, Some("tenant.example")).is_err());
+    });
+}
+
 #[test]
 fn managed_identity_binding_partitions_tenant_selector_and_mode_before_lookup() {
     Python::attach(|py| {
@@ -631,7 +666,6 @@ fn managed_identity_requires_trusted_tenant_explicit_selector_and_no_secret() {
             );
         }
         for (field, value) in [
-            ("user_name", ""),
             ("user_name", "not-a-uuid"),
             ("user_name", "00000000-0000-0000-0000-000000000000"),
             ("password", "client-secret"),

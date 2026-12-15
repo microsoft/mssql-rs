@@ -80,6 +80,9 @@ fn invalid_options() -> PyErr {
 /// The pooled authentication modes that can establish a binding before lookup.
 enum PooledAuth {
     SqlPassword,
+    SystemAssignedIdentity {
+        tenant: String,
+    },
     /// The built-in selector is immutable configuration; it cannot switch accounts.
     UserAssignedIdentity {
         tenant: String,
@@ -122,16 +125,23 @@ pub(crate) fn prepare_connection(
             Some(tenant),
         ) => {
             validate_tenant(tenant).map_err(|_| invalid_options())?;
-            let client_id = uuid::Uuid::try_parse(&context.user_name)
-                .ok()
-                .filter(|client_id| !client_id.is_nil())
-                .ok_or_else(invalid_options)?;
-            context.user_name = client_id.hyphenated().to_string();
+            let auth = if context.user_name.is_empty() {
+                PooledAuth::SystemAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                }
+            } else {
+                let client_id = uuid::Uuid::try_parse(&context.user_name)
+                    .ok()
+                    .filter(|client_id| !client_id.is_nil())
+                    .ok_or_else(invalid_options)?;
+                context.user_name = client_id.hyphenated().to_string();
+                PooledAuth::UserAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                }
+            };
             context.tds_authentication_method =
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
-            PooledAuth::UserAssignedIdentity {
-                tenant: tenant.to_ascii_lowercase(),
-            }
+            auth
         }
         _ => return Err(invalid_options()),
     };
@@ -255,6 +265,9 @@ fn fingerprint(
         .transpose()?;
     let (auth_mode, tenant) = match &auth {
         PooledAuth::SqlPassword => ("sql-password", None),
+        PooledAuth::SystemAssignedIdentity { tenant } => {
+            ("system-assigned-managed-identity", Some(tenant.as_str()))
+        }
         PooledAuth::UserAssignedIdentity { tenant } => {
             ("user-assigned-managed-identity", Some(tenant.as_str()))
         }
@@ -318,13 +331,21 @@ fn fingerprint(
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
-    let mut auth_descriptor = match tenant {
-        None => serde_json::to_vec(&(
+    let mut auth_descriptor = match &auth {
+        PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
             &context.user_name,
             &context.password,
         )),
-        Some(tenant) => serde_json::to_vec(&(
+        PooledAuth::SystemAssignedIdentity { tenant } => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "system-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+        )),
+        PooledAuth::UserAssignedIdentity { tenant } => serde_json::to_vec(&(
             "mssql-python/managed-identity/v1",
             "user-assigned",
             "azure.identity.aio.ManagedIdentityCredential",
@@ -345,8 +366,9 @@ fn fingerprint(
         .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
     let spec = match auth {
         PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
-        PooledAuth::UserAssignedIdentity { tenant } => {
-            ConnectSpec::user_assigned_identity(context, binding, tenant)
+        PooledAuth::SystemAssignedIdentity { tenant }
+        | PooledAuth::UserAssignedIdentity { tenant } => {
+            ConnectSpec::managed_identity(context, binding, tenant)
         }
     };
     Ok(PreparedSqlConnection { key, spec })

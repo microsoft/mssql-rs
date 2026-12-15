@@ -217,8 +217,9 @@ impl PyAsyncConnection {
     /// TDS connect failures use DB-API exceptions regardless of authentication
     /// mode; async Entra cancellation raises asyncio.CancelledError.
     /// With `pool`, `managed_identity_tenant` is the trusted concrete tenant for
-    /// explicit user-assigned `ActiveDirectoryMSI` (client ID in `user_name`).
-    /// It is part of the pool key; FEDAUTHINFO authorities must match it.
+    /// `ActiveDirectoryMSI`; an empty `user_name` selects system-assigned identity,
+    /// while a client ID selects user-assigned identity. It is part of the pool key;
+    /// FEDAUTHINFO authorities must match it.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, managed_identity_tenant=None))]

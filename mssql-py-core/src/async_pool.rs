@@ -401,7 +401,7 @@ pub(crate) fn connect<'py>(
     let requested = isolation(level)?;
     if token_provider {
         return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password or user-assigned managed identity authentication",
+            "Pooled connections support only SQL password or managed identity authentication",
         ));
     }
     let options = options.copy()?;
@@ -443,11 +443,11 @@ pub(crate) fn connect<'py>(
     let factory: Box<dyn ConnectionFactory> = match spec.managed_identity_tenant() {
         None => Box::new(SqlConnectionFactory),
         Some(tenant) => {
+            let client_id =
+                (!spec.context().user_name.is_empty()).then(|| spec.context().user_name.clone());
             let adapter = AsyncPythonEntraIdTokenFactory::built_in(
                 py,
-                BuiltInEntraCredential::ManagedIdentity {
-                    client_id: Some(spec.context().user_name.clone()),
-                },
+                BuiltInEntraCredential::ManagedIdentity { client_id },
             )?
             // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
             .with_cleanup_guard(Arc::new(pool.inner.register()?));
@@ -455,8 +455,8 @@ pub(crate) fn connect<'py>(
             let binding = spec.expected_auth().clone();
             let retained =
                 RecoveryAuth::new(binding.clone(), tenant.to_owned()).map_err(map_pool_error)?;
-            // The explicit selector is immutable configuration, so its prepared
-            // binding is the current identity epoch for this call.
+            // The managed-identity mode is immutable configuration, so its
+            // prepared binding is the current identity epoch for this call.
             Box::new(
                 retained
                     .activate(
