@@ -333,6 +333,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Test cleanup must cover mutations made by the code under test.** Can a key initially
   absent be created after the test's cleanup registration? Assert the post-test environment
   for absent, empty, and non-empty originals, and register cleanup before the call.
+- **Fixture teardown can create false confidence in cleanup tests.** Does the assertion run
+  before a nested context restores the test setup value, and does it inspect the code's own
+  cleanup rather than only the fixture's?
 - **Success-only tests can leave native API error branches untouched.** Can the API fail and
   does its error reach the caller with status and context? Exercise the production mapping
   branch with a deterministic synthetic status when OS failure is unreliable.

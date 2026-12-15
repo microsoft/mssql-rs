@@ -61,7 +61,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      restored on each. Cross the drop with each state the call can hold at that `.await`, such
      as an open result set or a parked write, not only with calls that start a command. For
      native API calls, deterministically exercise failure mapping and assert the returned
-     status, context and diagnostic.
+     status, context and diagnostic. When tests assert environment cleanup, put the assertion
+     before fixture/context teardown can restore the setup value on behalf of the code under test.
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its

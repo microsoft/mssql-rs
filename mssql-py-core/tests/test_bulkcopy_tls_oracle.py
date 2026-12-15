@@ -110,7 +110,7 @@ def test_bulkcopy_tls_skips_overridden_optional_mode_outside_harness(
 
 
 @pytest.mark.parametrize("original_mode", [None, "", "prior"])
-def test_server_2016_harness_requires_session_modes(monkeypatch, original_mode):
+def test_server_2016_harness_enables_strict_mode_for_pytest(monkeypatch, original_mode):
     path = Path(__file__).resolve().parents[2] / "scripts" / "schannel-2016" / "run_tests.py"
     spec = importlib.util.spec_from_file_location("schannel_2016_run_tests", path)
     harness = importlib.util.module_from_spec(spec)
@@ -136,9 +136,6 @@ def test_server_2016_harness_requires_session_modes(monkeypatch, original_mode):
         return 0
 
     monkeypatch.setattr(harness.pytest, "main", run_pytest)
-    with monkeypatch.context() as harness_env:
-        harness_env.setenv(key, "0")
-        assert harness.main() == 0
-        assert observed["strict"] == "1"
-        assert Path(observed["args"][0]).name == "test_bulkcopy_tls.py"
-    assert os.environ.get(key) == original_mode
+    assert harness.main() == 0
+    assert observed["strict"] == "1"
+    assert Path(observed["args"][0]).name == "test_bulkcopy_tls.py"

@@ -465,8 +465,15 @@ mod tests {
             CredKind::ManualValidate,
             CredKind::AutoValidate,
         ] {
+            let legacy = legacy_client_cred(cred_flags_for(kind));
             assert_eq!(
-                legacy_client_cred(cred_flags_for(kind)).grbitEnabledProtocols,
+                legacy.dwVersion,
+                Identity::SCHANNEL_CRED_VERSION,
+                "{kind:?}"
+            );
+            assert_eq!(legacy.dwFlags, cred_flags_for(kind), "{kind:?}");
+            assert_eq!(
+                legacy.grbitEnabledProtocols,
                 Identity::SP_PROT_TLS1_2_CLIENT,
                 "{kind:?}",
             );

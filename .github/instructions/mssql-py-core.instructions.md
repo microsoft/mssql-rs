@@ -50,5 +50,9 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
 - If tested code mutates an environment variable, does teardown restore it when initially
   absent as well as present? Register the key with `monkeypatch.setenv` before the call and
   assert restoration for absent, empty, and non-empty initial values.
+- Assert code-under-test environment changes before any nested monkeypatch context exits;
+  that context's teardown can restore its setup value and mask missing cleanup in the code.
+  For one-shot entrypoints, assert the value observed by the invoked worker instead of claiming
+  the entrypoint restores process state.
 - Run Python suites via `./dev/test-python.sh` (or `--skip-integration` / `--mssql-python` as
   needed) and Rust unit tests via `cargo nextest` inside `mssql-py-core/`.

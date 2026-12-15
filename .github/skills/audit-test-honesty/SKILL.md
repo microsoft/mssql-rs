@@ -100,6 +100,8 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     - a fail-closed guard keyed on a flag that a script sets partway through, checked only by
       asserting the source order of the flag and the guard, so an earlier successful exit that
       skips setting the flag also skips the guard;
+    - a fixture or nested context restores a test's environment before the assertion, so the
+      assertion passes even when the code under test leaves its mutation behind;
     - the environment overrides the configuration the test requests: a server that forces
       encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
       encryption modes can run one transport twice;
