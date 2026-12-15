@@ -192,8 +192,8 @@ fn column(sql_type: SqlDbType, collation: Option<SqlCollation>) -> BulkCopyColum
 
 fn collation(flags: u8, sort_id: u8, lcid: u32) -> SqlCollation {
     SqlCollation {
-        info: lcid,
-        lcid_language_id: 0,
+        info: lcid | (u32::from(flags) << 20),
+        lcid_language_id: i32::try_from(lcid).unwrap(),
         col_flags: flags,
         sort_id,
     }
@@ -391,6 +391,15 @@ async fn text_wire_parity_collations_and_every_input_boundary() {
                         "split {split}, {encoding:?}, {coll:?}"
                     );
                     assert_eq!(actual.2, loss);
+                    if coll.is_some_and(|collation| collation.utf8()) {
+                        assert_eq!(actual.0[0], TOKEN_COLMETADATA);
+                        assert_eq!(&actual.0[9..12], &[0xA7, 0xFF, 0xFF]);
+                        // Raw LCID 0x0409 with fUTF8 at bit 26, then sort ID 0.
+                        // Check emitted bytes independently of ready-value parity.
+                        assert_eq!(&actual.0[12..17], &[0x09, 0x04, 0x00, 0x04, 0x00]);
+                        assert_eq!(plp(&actual.1).1, text.as_bytes());
+                        assert!(!actual.2, "UTF-8 must not report conversion loss");
+                    }
                 }
             }
         }
