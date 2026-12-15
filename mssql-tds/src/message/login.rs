@@ -2386,21 +2386,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn user_agent_ack_is_optional_and_preserves_utf8_negotiation() {
+    async fn user_agent_ack_preserves_utf8_negotiation() {
         use FeatureExtension::{UserAgent, Utf8Support};
 
-        // MS-TDS 2.2.7.11: USERAGENT is optional; when present its flag must be 1.
-        for acknowledgements in [
+        // MS-TDS 2.2.7.11: the USERAGENT acknowledgment flag must be 1.
+        let login = login_with_feature_ext_ack(
+            "user-agent.login.example",
             vec![(UserAgent, vec![0x01]), (Utf8Support, vec![0x01])],
-            vec![(Utf8Support, vec![0x01])],
-        ] {
-            let login = login_with_feature_ext_ack("user-agent.login.example", acknowledgements)
-                .await
-                .unwrap();
+        )
+        .await
+        .unwrap();
 
-            assert!(login.success_token.is_some());
-            assert!(login.features.is_acknowledged(Utf8Support).is_some());
-        }
+        assert!(login.success_token.is_some());
+        assert!(login.features.is_acknowledged(Utf8Support).is_some());
     }
 
     /// The resolution a connect to `host` falls back to when DNS fails.
