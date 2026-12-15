@@ -324,6 +324,9 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A successful handshake does not prove its security configuration.** Can a broader
+  protocol mask still pass? Assert the requested mask independently of host policy and
+  verify the effective credential; falsify both default and widened masks.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
@@ -392,6 +395,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   check that it avoids newer-minor-only syntax (for example PEP 701 backslashes in
   f-string expressions before Python 3.12) and that a test compiles or runs it on the
   minimum supported version.
+  For build examples, can a fresh checkout without ignored lockfiles run them, and does
+  the artifact selector match the built version? Check both the fresh-checkout case and
+  the actual artifact. Check documented platform boundaries against the selector and
+  heading levels against the surrounding sections.
   Run each command,
   or its `list` or `--help` form when it needs a server; a check that only resolves
   names passes one missing its subcommand. A count or measurement names the revision it

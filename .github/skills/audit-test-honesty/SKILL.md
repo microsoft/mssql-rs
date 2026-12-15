@@ -81,6 +81,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    is tested alone while the other options acting on the same output are never combined with it.
    *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
    [`variant-hunting`](../variant-hunting/SKILL.md).
+   For security protocol masks, does the test assert the configured set as well as a successful
+   handshake? Assert the exact requested mask independently of host policy, then check the
+   effective credential; widening the mask or reverting to system defaults must fail.
 10. **Diverted path: the test never runs the branch it names.** Setup or the harness sends
     execution elsewhere while the outcome assertion still passes:
     - setup pokes internal state (a private setter clears a cache tag, a generation counter is

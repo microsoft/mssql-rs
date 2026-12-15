@@ -22,11 +22,13 @@ separate host reachable by the Windows container. Use that host's reachable
 address, not `localhost`, which refers to the client container.
 
 ```powershell
-python -m maturin build --manifest-path .\mssql-py-core\Cargo.toml --frozen --out C:\artifacts\schannel-wheels
+python -m maturin build --manifest-path .\mssql-py-core\Cargo.toml --out C:\artifacts\schannel-wheels
+$wheels = @(Get-ChildItem C:\artifacts\schannel-wheels\mssql_python_rs-*-cp310-abi3-win_amd64.whl)
+if ($wheels.Count -ne 1) { throw "Expected exactly one x64 ABI3 wheel; clean the output directory first." }
 # Supply SQL_PASSWORD securely in this process's environment.
 $env:DB_USERNAME = "sa"
 .\scripts\test-schannel-2016.ps1 `
-    -Wheel C:\artifacts\schannel-wheels\mssql_python_rs-0.3.0-cp310-abi3-win_amd64.whl `
+    -Wheel $wheels[0].FullName `
     -Server "sql-test-host,1433" `
     -OutputDirectory C:\artifacts\schannel-2016
 ```

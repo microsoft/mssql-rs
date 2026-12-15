@@ -227,15 +227,17 @@ NULL elements, non-finite elements and, for FLOAT16 sources, magnitudes
 above 65504 are rejected during serialization. Sliced lists and
 chunked inputs retain normal Arrow offsets. No Python row materialization or
 JSON/binary fallback is used for Arrow vectors.
-### Windows bulk-copy TLS
+
+## Windows bulk-copy TLS
 
 Rust-backed connections select a Schannel credential format compatible with the
-client OS. Windows Server 2016 / Windows 10 version 1607 use the legacy format
-with TLS 1.2; Windows 10 version 1809 / Windows Server 2019 and newer retain the
-modern format, including TLS 1.3 where supported by the OS. Certificate
-validation settings are unchanged. This compatibility path is included in
-source and requires an updated native wheel; installing an older published
-wheel does not pick up the change.
+client OS. Windows versions older than Windows 10 version 1809 (build 17763),
+including Windows Server 2016, use the legacy format with TLS 1.2. Windows 10
+version 1809 / Windows Server 2019 and newer retain the modern format, including
+TLS 1.3 where supported by the OS. Certificate validation settings are unchanged.
+This compatibility path is included in source and requires an updated native
+wheel; installing an older published wheel does not pick up the change.
+
 ## License
 
 Licensed under the [MIT License](https://github.com/microsoft/mssql-rs/blob/main/LICENSE).

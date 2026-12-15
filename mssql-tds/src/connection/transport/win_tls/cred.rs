@@ -277,6 +277,15 @@ fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
     acquire_client_cred_with_format(kind, CredentialFormat::current()?)
 }
 
+fn legacy_client_cred(flags: u32) -> Identity::SCHANNEL_CRED {
+    // SAFETY: Schannel permits zero for the optional fields.
+    let mut cred: Identity::SCHANNEL_CRED = unsafe { std::mem::zeroed() };
+    cred.dwVersion = Identity::SCHANNEL_CRED_VERSION;
+    cred.dwFlags = flags;
+    cred.grbitEnabledProtocols = Identity::SP_PROT_TLS1_2_CLIENT;
+    cred
+}
+
 fn acquire_client_cred_with_format(
     kind: CredKind,
     format: CredentialFormat,
@@ -289,7 +298,7 @@ fn acquire_client_cred_with_format(
     // layouts. The returned handle is initialised only on SEC_E_OK.
     unsafe {
         let mut modern: Identity::SCH_CREDENTIALS;
-        let mut legacy: Identity::SCHANNEL_CRED;
+        let legacy: Identity::SCHANNEL_CRED;
         let cred_data: *const std::ffi::c_void = match format {
             CredentialFormat::Modern => {
                 modern = std::mem::zeroed();
@@ -298,12 +307,9 @@ fn acquire_client_cred_with_format(
                 ptr::from_ref(&modern).cast()
             }
             CredentialFormat::Legacy => {
-                legacy = std::mem::zeroed();
-                legacy.dwVersion = Identity::SCHANNEL_CRED_VERSION;
-                legacy.dwFlags = cred_flags;
                 // Server 2016 cannot use SCH_CREDENTIALS or TLS 1.3. Do not
                 // enable older TLS versions to accommodate the legacy layout.
-                legacy.grbitEnabledProtocols = Identity::SP_PROT_TLS1_2_CLIENT;
+                legacy = legacy_client_cred(cred_flags);
                 ptr::from_ref(&legacy).cast()
             }
         };
@@ -376,8 +382,29 @@ mod tests {
             CredKind::ManualValidate,
             CredKind::AutoValidate,
         ] {
+            assert_eq!(
+                legacy_client_cred(cred_flags_for(kind)).grbitEnabledProtocols,
+                Identity::SP_PROT_TLS1_2_CLIENT,
+                "{kind:?}",
+            );
             let cred = acquire_client_cred_with_format(kind, CredentialFormat::Legacy)
                 .unwrap_or_else(|e| panic!("legacy acquire {kind:?} failed: {e}"));
+            let mut protocols: Identity::SecPkgCred_SupportedProtocols =
+                unsafe { std::mem::zeroed() };
+            // SAFETY: the live credential and output struct match the requested attribute.
+            let status = unsafe {
+                Identity::QueryCredentialsAttributesW(
+                    cred.raw(),
+                    Identity::SECPKG_ATTR_SUPPORTED_PROTOCOLS,
+                    ptr::from_mut(&mut protocols).cast(),
+                )
+            };
+            assert_eq!(status, Foundation::SEC_E_OK, "{kind:?}");
+            assert_eq!(
+                protocols.grbitProtocol,
+                Identity::SP_PROT_TLS1_2_CLIENT,
+                "{kind:?}"
+            );
             let mut handshake = Handshake::new(Arc::new(cred), kind, "localhost", None);
             let mut consumed = 0;
             let outcome = handshake.step(&mut [], &mut consumed).unwrap();

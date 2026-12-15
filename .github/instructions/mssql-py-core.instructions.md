@@ -34,6 +34,8 @@ Crate-specific rules for `mssql-py-core/` (published as `mssql-python-rs`, consu
   explicit close teardown contracts documented in [mssql-py-core/README.md](../../mssql-py-core/README.md).
 - Keep TDS protocol logic in `mssql-tds`; do not duplicate wire framing or type decoding here.
 - When changing `mssql-py-core/README.md`, keep links absolute (it is published verbatim to PyPI).
+- For documented platform compatibility, does the stated version range match the actual
+  selector? Check both sides of each boundary and the surrounding heading hierarchy.
 
 ## Testing
 
