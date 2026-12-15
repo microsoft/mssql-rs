@@ -1819,12 +1819,20 @@ msodbcsql build is measured.
     send re-declares without the record; the value sent is correct either
     way.
 
-    This driver keeps the previous IPD dimensions on pre-admission failure
-    or cancellation, including data-at-execution; admitted requests retain
-    the declared dimensions even on `22031`. All-ignored arrays retain their
-    existing declaration-only dimension update. Pinned by
+    msodbcsql records a DAE binding's dimension before `SQL_NEED_DATA`
+    (`SendParamList`, `odbc/sqlccmd.cpp:7696-7725`) and retains it after
+    a rejected deferred value or `SQLCancel`. This driver also exposes that
+    dimension at `SQL_NEED_DATA`, but restores the previous dimension when
+    buffered DAE fails or is cancelled before target-request admission.
+    This intentionally makes IPD updates transactional with admission:
+    an unsent execution does not replace the previous dimensions, while an
+    admitted request retains the declared dimensions even on `22031`.
+    All-ignored arrays retain their existing declaration-only update. Pinned by
     `vector_dimensions_follow_request_admission_and_array_declaration`
-    (`mssql-odbc/src/api/txn.rs`).
+    (`mssql-odbc/src/api/txn.rs`), specifically `deferred_conversion` and
+    `deferred_cancel` for buffered DAE. Maintainer sign-off for this deviation
+    is pending under
+    [AB#52026](https://dev.azure.com/SqlClientDrivers/mssql-rs/_workitems/edit/52026).
 
     Both drivers retain declaration-time dimensions for
     all-conversion-failed arrays; a failed struct-size check leaves the prior
@@ -1836,7 +1844,9 @@ msodbcsql build is measured.
     **Evidence level:** rebind, buffer-size and all-conversion-failed outcomes
     measured in the environment of entry 48; admission rollback tested with
     scripted clients; session recovery checked against reference source,
-    not measured live. Rebind and size behavior are pinned by
+    not measured live. Reference DAE cancellation retention is source-based;
+    retail IPD read-back after DAE cancellation remains to be measured.
+    Rebind and size behavior are pinned by
     `a_vector_value_checks_buffer_length_before_its_shape`
     (`mssql-odbc/src/conversion/param_convert.rs`) and
     `only_a_reused_plan_handle_keeps_the_ipd_vector_dimension` and
