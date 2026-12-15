@@ -111,6 +111,10 @@ protected:
 
 }  // namespace
 
+// Benefits-from-mock-tds: the descriptions only prove what the driver reports,
+// which is the same whether the repeat executes reused the cached COLMETADATA
+// or parsed it again. A mock TDS server could send byte-identical COLMETADATA
+// on each sp_execute and assert the metadata was reused.
 ODBC_TEST_F(PreparedMetadataRefreshTest, RepeatedExecuteReportsTheSameMetadata) {
     CreateTable("c INT NULL, v NVARCHAR(7) NOT NULL", "1, N'x'");
     PrepareWithFlag("c, v");
@@ -131,6 +135,9 @@ ODBC_TEST_F(PreparedMetadataRefreshTest, RepeatedExecuteReportsTheSameMetadata) 
     EXPECT_EQ(SQL_NULLABLE, first.nullable);
 }
 
+// Benefits-from-mock-tds: a mock TDS server could send byte-identical and then
+// changed COLMETADATA on sp_execute and assert the change was parsed again,
+// independent of when SQL Server recompiles the prepared statement.
 ODBC_TEST_F(PreparedMetadataRefreshTest, AlteredColumnTypeAndNullabilityAreReported) {
     CreateTable("c INT NULL", "1");
     PrepareWithFlag("c");
@@ -147,6 +154,9 @@ ODBC_TEST_F(PreparedMetadataRefreshTest, AlteredColumnTypeAndNullabilityAreRepor
     EXPECT_EQ(after, ExecuteAndDescribe());
 }
 
+// Benefits-from-mock-tds: as above, a mock TDS server could assert that
+// COLMETADATA differing only in a column length was parsed again rather than
+// reused, independent of when SQL Server recompiles the prepared statement.
 ODBC_TEST_F(PreparedMetadataRefreshTest, AlteredColumnLengthIsReported) {
     CreateTable("v VARCHAR(10) NULL", "'x'");
     PrepareWithFlag("v");
