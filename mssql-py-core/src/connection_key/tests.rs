@@ -670,7 +670,7 @@ fn managed_identity_physical_options_still_partition() {
     });
 }
 
-const SERVICE_PRINCIPAL_ID: &str = "31111111-2222-4333-8444-555555555555";
+const SERVICE_PRINCIPAL_ID: &str = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 fn service_principal_options(py: Python<'_>) -> Bound<'_, PyDict> {
     [
@@ -702,9 +702,9 @@ fn service_principal_key_and_binding_partition_identity_and_credential() {
         );
 
         let upper = service_principal_options(py);
-        upper
-            .set_item("user_name", SERVICE_PRINCIPAL_ID.to_ascii_uppercase())
-            .unwrap();
+        let upper_client_id = SERVICE_PRINCIPAL_ID.to_ascii_uppercase();
+        assert_ne!(upper_client_id, SERVICE_PRINCIPAL_ID);
+        upper.set_item("user_name", upper_client_id).unwrap();
         let equivalent = prepared_service_principal(&upper, "TENANT.EXAMPLE");
         assert_eq!(baseline.key, equivalent.key);
         assert_eq!(
