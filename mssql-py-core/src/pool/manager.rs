@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::runtime::{Handle, Id};
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 use super::config::PoolConfig;
 use super::connection::{OpenedConnection, PoolKey};
@@ -55,19 +54,12 @@ impl Drop for Admission {
     }
 }
 
-enum Admit<C: Send + 'static> {
-    Disabled,
-    Wait(CancellationToken, Admission),
-    Request(AcquireSlot<C>, Admission),
-}
-
 struct State<C: Send + 'static> {
     lifecycle: Lifecycle,
     generation: u64,
     config: PoolConfig,
     pools: HashMap<PoolKey, Arc<PerKeyPool<C>>>,
     exact_families: HashMap<Box<[u8]>, Vec<PoolKey>>,
-    retiring_keys: HashMap<PoolKey, CancellationToken>,
     last_sweep: Instant,
 }
 
@@ -118,7 +110,6 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 config,
                 pools: HashMap::new(),
                 exact_families: HashMap::new(),
-                retiring_keys: HashMap::new(),
                 last_sweep: Instant::now(),
             }),
             activity: Arc::default(),
@@ -229,31 +220,21 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         key: PoolKey,
         control: AcquireControl,
     ) -> PoolResult<Option<SlotGuard<C>>> {
-        loop {
-            self.check_runtime()?;
-            control.check(AcquireStage::Admission)?;
-            match self.admit(&key, &control)? {
-                Admit::Disabled => return Ok(None),
-                Admit::Wait(retirement, admission) => {
-                    let result = control
-                        .run(AcquireStage::Wait, async {
-                            retirement.cancelled().await;
-                            Ok(())
-                        })
-                        .await;
-                    drop(admission);
-                    result?;
-                }
-                Admit::Request(request, admission) => {
-                    let result = request.await.map(Some);
-                    drop(admission);
-                    return result;
-                }
-            }
-        }
+        self.check_runtime()?;
+        control.check(AcquireStage::Admission)?;
+        let Some((request, admission)) = self.admit(key, control)? else {
+            return Ok(None);
+        };
+        let result = request.await.map(Some);
+        drop(admission);
+        result
     }
 
-    fn admit(&self, key: &PoolKey, control: &AcquireControl) -> PoolResult<Admit<C>> {
+    fn admit(
+        &self,
+        key: PoolKey,
+        control: AcquireControl,
+    ) -> PoolResult<Option<(AcquireSlot<C>, Admission)>> {
         let mut retirements = Vec::new();
         let mut keyed_retirements = Vec::new();
         let mut evicted = Vec::new();
@@ -261,15 +242,12 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         let admission;
         let mut state = lock(&self.state)?;
         match state.lifecycle {
-            Lifecycle::Disabled => return Ok(Admit::Disabled),
+            Lifecycle::Disabled => return Ok(None),
             Lifecycle::ShuttingDown | Lifecycle::Closed => return Err(PoolError::Closed),
             Lifecycle::Enabled => {}
         }
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
-        if let Some(retirement) = state.retiring_keys.get(key) {
-            return Ok(Admit::Wait(retirement.clone(), admission));
-        }
         let now = Instant::now();
         let mut exact_candidates = Vec::new();
         if let Some(family) = key.exact_token_family() {
@@ -278,17 +256,12 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 .get(family)
                 .into_iter()
                 .flatten()
-                .filter(|other| *other != key)
+                .filter(|other| **other != key)
             {
                 let pool = state.pools.get(other_key).ok_or(PoolError::Internal {
                     reason: "exact-token family index is inconsistent",
                 })?;
-                if Arc::strong_count(pool) == 1 && !pool.busy()? {
-                    if state.retiring_keys.contains_key(other_key) {
-                        return Err(PoolError::Internal {
-                            reason: "pool key already has a retirement barrier",
-                        });
-                    }
+                if !pool.busy()? {
                     exact_candidates.push(other_key.clone());
                 }
             }
@@ -297,7 +270,13 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         if now.saturating_duration_since(state.last_sweep) >= interval {
             let mut inactive = Vec::new();
             for (other_key, pool) in &state.pools {
-                if other_key != key {
+                if exact_candidates
+                    .iter()
+                    .any(|candidate| candidate == other_key)
+                {
+                    continue;
+                }
+                if *other_key != key {
                     if Arc::strong_count(pool) == 1 && pool.inactive()? {
                         inactive.push(other_key.clone());
                     } else {
@@ -310,7 +289,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
             }
             state.last_sweep = now;
         }
-        let pool = match state.pools.get(key) {
+        let pool = match state.pools.get(&key) {
             Some(pool) => pool.clone(),
             None => {
                 let pool = PerKeyPool::new(
@@ -323,59 +302,63 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 pool
             }
         };
-        let request = pool.request(AcquireControl::new(
-            control.deadline(),
-            control.cancellation().clone(),
-        ))?;
+        let request = pool.request(control)?;
         retirements.push(pool.maintain(now, false)?);
         // Keep one settled generation; busy generations remain tracked until a
         // later admission can retire them.
         for victim in exact_candidates {
-            if let Some(pool) = state.pools.get(&victim)
-                && Arc::strong_count(pool) == 1
-            {
-                let retirement = match pool.maintain(now, true) {
-                    Ok(retirement) => retirement,
+            if let Some(pool) = state.pools.get(&victim) {
+                let retirement = match pool.retire_cached_if_settled(now) {
+                    Ok(Some(retirement)) => retirement,
+                    Ok(None) => continue,
                     Err(error) => {
                         preparation_error = Some(error);
                         break;
                     }
                 };
-                let removed = state
-                    .remove_pool(&victim)
-                    .expect("prepared pool remains under the manager lock");
-                let completion = CancellationToken::new();
-                state
-                    .retiring_keys
-                    .insert(victim.clone(), completion.clone());
-                evicted.push(removed);
-                keyed_retirements.push((victim, completion, retirement));
+                keyed_retirements.push((victim, pool.clone(), retirement));
             }
         }
         drop(state);
-        drop(evicted);
         let mut error = preparation_error;
-        for (key, completion, retirement) in keyed_retirements {
+        let mut completed_keyed = Vec::new();
+        for (key, pool, retirement) in keyed_retirements {
             if let Err(failure) = retirement.finish() {
                 error = Some(failure);
             }
-            match lock(&self.state) {
-                Ok(mut state) => {
-                    state.retiring_keys.remove(&key);
-                }
-                Err(failure) => error = Some(failure),
-            }
-            completion.cancel();
+            completed_keyed.push((key, pool));
         }
         for retirement in retirements {
             if let Err(failure) = retirement.finish() {
                 error = Some(failure);
             }
         }
+        for (key, pool) in completed_keyed {
+            match lock(&self.state) {
+                Ok(mut state) => {
+                    let current = state.pools.get(&key);
+                    let inactive = match pool.inactive() {
+                        Ok(inactive) => inactive,
+                        Err(failure) => {
+                            error = Some(failure);
+                            false
+                        }
+                    };
+                    let removable = current.is_some_and(|current| Arc::ptr_eq(current, &pool))
+                        && Arc::strong_count(&pool) == 2
+                        && inactive;
+                    if removable {
+                        evicted.extend(state.remove_pool(&key));
+                    }
+                }
+                Err(failure) => error = Some(failure),
+            }
+        }
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Admit::Request(request, admission))
+        drop(evicted);
+        Ok(Some((request, admission)))
     }
 
     pub(crate) async fn shutdown(&self) -> PoolResult<()> {

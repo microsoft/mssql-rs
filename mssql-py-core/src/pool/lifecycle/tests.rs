@@ -149,7 +149,7 @@ async fn assigned_reclamation_preserves_idle_age_or_destroys_ineligible_payloads
             tokio::time::advance(Duration::from_secs(10)).await;
         }
         cancel.cancel();
-        let retirement = pool.refresh(Instant::now(), close, false).unwrap();
+        let retirement = pool.refresh(Instant::now(), close, false, false).unwrap();
         assert_eq!(retirement.slots.len(), if close { 2 } else { 1 });
         assert_eq!(retirement.clients.len(), usize::from(expire || close));
         retirement.finish().unwrap();
@@ -275,7 +275,7 @@ async fn assigned_retirement_after_closure(reenable: bool) {
             .is_pending()
     );
     cancel.cancel();
-    let retirement = pool.refresh(Instant::now(), false, false).unwrap();
+    let retirement = pool.refresh(Instant::now(), false, false, false).unwrap();
     assert_eq!(retirement.slots.len(), 1);
     assert!(retirement.clients.is_empty());
     barrier.finish().unwrap();
