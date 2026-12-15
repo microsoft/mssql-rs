@@ -165,7 +165,9 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       question:* can a clock tick or an adjacent bounded command legitimately catch the live
       deadline under CPU load and bypass the asserted log line or iteration count? *Fix:*
       separate the invariants — test single-call bounding with a deterministic hang-then-succeed
-      fixture under a generous outer deadline, and drive multi-phase or attempt-deadline expiry
+      fixture under a generous outer deadline (giving the shared per-call timeout `>= 2–3s` so
+      the nominally-succeeding call cannot cross a `1s` whole-second boundary during process
+      startup/reaping on slower shells), and drive multi-phase or attempt-deadline expiry
       with a deterministic fake clock that advances only at simulated slow calls (or accept every
       valid deadline exit). Leave `>= 2s` before any real-clock single call (`>= 4s` when a
       preceding command shares the window) and stress-test under parallel CPU load on the slower

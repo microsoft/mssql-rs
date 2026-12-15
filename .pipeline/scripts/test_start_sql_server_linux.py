@@ -1015,9 +1015,10 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         self.assertTrue((self.state / "container_removed").exists())
 
     def test_start_bounds_hung_sqlcmd_probe(self) -> None:
-        # Probe #1 hangs and must be killed by PROBE_EXEC_TIMEOUT_SECONDS (1s),
+        # Probe #1 hangs and must be killed by PROBE_EXEC_TIMEOUT_SECONDS (3s),
         # while probe #2 succeeds immediately under a generous attempt deadline so
-        # no live-clock expiry can race inside an adjacent `docker inspect`.
+        # neither probe #2's spawn/reap latency nor an adjacent `docker inspect`
+        # can cross a 1s whole-second boundary under Windows Git Bash load.
         (self.state / "image_present").touch()
         (self.state / "network_present").touch()
         (self.state / "containers").mkdir(exist_ok=True)
@@ -1031,7 +1032,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "SQL_PASSWORD": "Aa1!Password1234567890ab",
                 "MOCK_EXEC_HANG_SECONDS": "25",
                 "MOCK_EXEC_HANG_UNTIL": "1",
-                "PROBE_EXEC_TIMEOUT_SECONDS": "1",
+                "PROBE_EXEC_TIMEOUT_SECONDS": "3",
                 "READY_TIMEOUT_SECONDS": "20",
                 "START_BUDGET_SECONDS": "30",
                 "DOCKER_OP_TIMEOUT_SECONDS": "25",
@@ -1042,7 +1043,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         )
         duration = time.monotonic() - started
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertLess(duration, 12.0)
+        self.assertLess(duration, 14.0)
         self.assertIn("probe 1 failed", res.stdout)
         self.assertIn("is ready after", res.stdout)
         self.assertIn("(attempt 1, probe 2)", res.stdout)
@@ -1199,7 +1200,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "MOCK_LOGS_HANG_SECONDS": "25",
                 "MOCK_CLEANUP_RM_HANG_SECONDS": "25",
                 "DOCKER_OP_TIMEOUT_SECONDS": "18",
-                "DIAGNOSTICS_TIMEOUT_SECONDS": "1",
+                "DIAGNOSTICS_TIMEOUT_SECONDS": "2",
                 "CLEANUP_TIMEOUT_SECONDS": "1",
                 "START_BUDGET_SECONDS": "20",
                 "MAX_START_ATTEMPTS": "1",
