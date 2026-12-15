@@ -164,6 +164,11 @@ including unmatched surrogates, and drops an odd trailing byte from a bound
 value or each `SQLPutData` contribution. Invalid binary UTF-8 fails with
 `22018`. SQL Server validates JSON syntax.
 
+Unix legacy-code-page recovery follows the native converter: an invalid
+sequence can consume the following non-NUL byte, even in a single-byte code
+page. For example, CP1253 bytes `D2 78` become `?`, not `?x`. Do not rely on
+malformed CHAR input preserving subsequent bytes.
+
 These rules follow the descriptor rewrite in native `feature/JsonFeature`'s
 `sqlcmisc.cpp` and `sqlccmd.cpp`, at the revision cited above, rather than
 scalar JSON validation. They are source-aligned, not measured retail parity;

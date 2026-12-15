@@ -181,7 +181,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_strict_cp932_decode_matches_native_invalid_sequence_consumption() {
+    fn non_strict_legacy_decode_matches_native_invalid_sequence_consumption() {
         let encoding = ClientEncoding::for_code_page(932).unwrap();
         for (bytes, expected) in [
             (&b"a\x82 b"[..], "a\u{30fb}b"),
@@ -193,6 +193,11 @@ mod tests {
         assert_eq!(
             encoding.decode_lossy(&b"\x82 ".repeat(32)).unwrap(),
             "\u{30fb}".repeat(32)
+        );
+        let encoding = ClientEncoding::for_code_page(1253).unwrap();
+        assert_eq!(
+            encoding.decode_lossy(b"{\"k\":\"\xd2x\"}").unwrap(),
+            "{\"k\":\"?\"}"
         );
     }
 
@@ -704,8 +709,8 @@ mod platform {
                         }
                         output[written..written + replacement.len()].copy_from_slice(replacement);
                         written += replacement.len();
-                        // Globalization.h::Convert uses SkipDoubleCh for an
-                        // invalid DBCS sequence, SkipSingleCh for an incomplete one.
+                        // Globalization.h::Convert uses SkipDoubleCh for every
+                        // char-source EILSEQ, including single-byte code pages.
                         read += if error.raw_os_error() == Some(libc::EILSEQ)
                             && input.get(read + 1).is_some_and(|byte| *byte != 0)
                         {
@@ -868,7 +873,7 @@ mod platform {
                 (c"UTF-8", c"unsupported-client-encoding"),
             ] {
                 assert_eq!(
-                    convert_all(b"A", to, from, None).unwrap_err(),
+                    convert_all(b"A", to, from, None, None).unwrap_err(),
                     ConvError::Internal
                 );
             }
@@ -1044,7 +1049,7 @@ mod platform {
         fn failed_transliteration_substitutes_utf16_units() {
             let text = "[漢][😀]\0Z";
             let (bytes, loss) =
-                convert_all(text.as_bytes(), c"CP1252", c"UTF-8", Some(text)).unwrap();
+                convert_all(text.as_bytes(), c"CP1252", c"UTF-8", Some(text), None).unwrap();
             assert_eq!(bytes, b"[?][??]\0Z");
             assert!(loss);
         }
