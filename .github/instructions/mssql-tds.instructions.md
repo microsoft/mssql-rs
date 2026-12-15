@@ -73,7 +73,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 - For OS-version-dependent API selection, does the production path use the detected version
   and preserve the compatibility boundary? Test the selector on both sides and compare the
-  live detection path with an independent OS version source.
+  live detection path with an independent OS version source. Gate live calls in tests when an
+  API is unavailable below the selected format's OS support floor; keep pure layout and selector
+  assertions runnable on both sides.
 - For each native credential layout, assert every security-relevant field (version, flags and
   enabled protocols) for every policy kind; successful acquisition alone does not verify them.
 - For native API error paths, can a deterministic failure verify that the returned error keeps

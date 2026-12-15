@@ -355,6 +355,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   artifact, registry view, transport or provider. Require a separate platform-independent
   selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
   alternative to verify the test fails.
+- **A live platform API test can fail on a correctly supported fallback OS.** Ask whether the
+  test invokes an API newer than the running OS even when production selects a fallback. Gate
+  live calls by the detected production format and keep pure layout and selector assertions
+  runnable across the compatibility boundary.
 - **A refactor can remove an invariant comment while leaving the invariant in force.** When a
   diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
   the invariant still needs explanation at its new location; retain or move non-obvious rationale,

@@ -381,6 +381,10 @@ fn credential_acquisition_result(
 mod tests {
     use super::*;
 
+    fn modern_credentials_supported(format: CredentialFormat) -> bool {
+        format == CredentialFormat::Modern
+    }
+
     fn supported_protocols(cred: &CredHandle, kind: CredKind) -> u32 {
         // SAFETY: the output contains only a protocol bitmask.
         let mut protocols: Identity::SecPkgCred_SupportedProtocols = unsafe { std::mem::zeroed() };
@@ -416,7 +420,13 @@ mod tests {
     }
 
     #[test]
-    fn modern_credentials_keep_os_protocol_defaults() {
+    fn modern_credentials_keep_os_protocol_defaults_when_supported() {
+        if !modern_credentials_supported(
+            CredentialFormat::current().expect("detect credential format"),
+        ) {
+            return;
+        }
+
         for kind in [
             CredKind::NoValidate,
             CredKind::ManualValidate,
@@ -451,6 +461,12 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn modern_live_credential_test_is_gated_by_format_support() {
+        assert!(!modern_credentials_supported(CredentialFormat::Legacy));
+        assert!(modern_credentials_supported(CredentialFormat::Modern));
     }
 
     #[test]

@@ -57,7 +57,9 @@ There is no "silently partial" bucket:
   that the step lists the target. Two quieter forms: a step added to a template branch no caller
   selects (an `${{ if eq(parameters.osType, 'Linux') }}` arm that no pipeline passes) — name the
   caller that selects it — and a CI filter such as `-E 'test(…)'` narrower than the tests the
-  target declares, so the rest of the target runs nowhere.
+  target declares, so the rest of the target runs nowhere. For OS-version-gated APIs, live test
+  calls must use only APIs supported by the host's selected format; keep pure layout and selector
+  assertions available on both sides, and name any OS test leg that CI does not execute.
 - **A gate that cannot fail.** A gate whose failure path no test executes may never fail: give
   each gate a test that drives it to its failure. A gate that reads a cost through one of several
   counters of different scope cannot fail on a cost its counter does not see: name, for each
@@ -148,5 +150,7 @@ There is no "silently partial" bucket:
   both the body and `Validate` without contradicting sibling branches, and conditional requirements
   state their trigger rather than using a discretionary label such as `optional`.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
+- Every live test of an OS-version-gated API respects the host's support floor, with pure
+  compatibility-boundary assertions runnable on both sides and unexecuted OS legs named.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.

@@ -35,7 +35,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      For documented platform selectors, check versions on both sides of each boundary and
      all related package READMEs.
      For OS-version-dependent APIs, cover both sides of the production cutoff and verify live
-     version detection against an independent OS source, not only a pure selector helper.
+     version detection against an independent OS source, not only a pure selector helper. Gate
+     live test calls to APIs by the host's supported format; keep pure layout assertions runnable
+     on older supported systems.
      For snapshot/restore logic, cross initially absent vs pre-existing state (including
      pre-existing but empty, so existence is recorded separately from content), missing vs
      present values, each stored value type (including forms a convenience reader rewrites,
