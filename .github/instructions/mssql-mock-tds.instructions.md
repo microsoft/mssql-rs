@@ -28,11 +28,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   header parser without a live response or disconnect path, and reject unexpected packet types in
   the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls clients. Pin
   each path and unexpected packet type with a socket-level test asserting immediate EOF.
-- **Continue in-flight packet numbering on every split-response exit.** When a response flushes
-  non-EOM packet(s) before a wait or delay, every exit that finishes that response — normal
-  completion and an interrupting `Attention` acknowledgment alike — must continue from `next_id`
-  rather than restarting packet numbering at `1`. Test delayed partial responses interrupted by
-  `Attention` through a packet-sequence oracle for both single-packet and multi-packet prefixes.
+- **Continue in-flight packet numbering and route every cancellation exit through response
+  finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
+  that finishes that response — normal completion and an interrupting `Attention` acknowledgment
+  alike — must continue from `next_id` rather than restarting packet numbering at `1`. Likewise,
+  delayed `Attention` exits must flow through the same post-dispatch finalization (such as
+  prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and asserting packet bounds) instead of
+  early-returning past it, without duplicating an acknowledgment already flushed in an earlier
+  partial write. Test delayed partial responses interrupted by `Attention` through a
+  packet-sequence oracle (single- and multi-packet prefixes), and cross `RESETCONNECTION` with
+  delays and `Attention` across every request kind.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

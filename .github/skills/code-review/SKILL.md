@@ -587,7 +587,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   stalls clients waiting for a response instead of disconnecting. When a response flushes non-EOM
   packet(s) before a delay, check that an interrupting `Attention` acknowledgment continues the
   in-flight packet ID sequence from `next_id` rather than calling a fixed-ID-1 builder, verified
-  with a packet-sequence oracle across single-packet and multi-packet prefixes. When a parser decodes
+  with a packet-sequence oracle across single-packet and multi-packet prefixes, and verify no
+  delayed `Attention` early-return bypasses post-dispatch finalization (such as a still-owed
+  `RESETCONNECTION` acknowledgment) or duplicates one already flushed in the early prefix. When a parser decodes
   a fixed-width option, header, or TLV field of length `N`, check that it requires `length == N`
   and checked `offset + length <= buf.len()` rather than `length >= N` reading a prefix — require
   tests with lengths `0` and `N + 1` both inside and past the buffer. When a change (especially a

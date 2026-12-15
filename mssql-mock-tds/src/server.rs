@@ -689,17 +689,19 @@ impl ConnectionProcessor {
                             if let Some((delay, packet)) = answer {
                                 info!("Found registered response for query");
                                 match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                                    DelayOutcome::Closed => return Ok(None),
-                                    DelayOutcome::Elapsed => {}
+                                    DelayOutcome::Attention(ack) => Some(ack),
+                                    DelayOutcome::Closed => None,
+                                    DelayOutcome::Elapsed => {
+                                        let registry = self.query_registry.lock().await;
+                                        self.close_after_response =
+                                            registry.closes_connection_after(&sql);
+                                        Some(prepend_env_changes(
+                                            packet,
+                                            registry.database_change(&sql),
+                                            registry.language_change(&sql),
+                                        ))
+                                    }
                                 }
-                                let registry = self.query_registry.lock().await;
-                                self.close_after_response = registry.closes_connection_after(&sql);
-                                Some(prepend_env_changes(
-                                    packet,
-                                    registry.database_change(&sql),
-                                    registry.language_change(&sql),
-                                ))
                             } else {
                                 info!("No registered response, returning empty result");
                                 // Return DONE token
@@ -773,16 +775,15 @@ impl ConnectionProcessor {
                             .wait_out_delay_or_attention(socket, response_data.delay, 1)
                             .await?
                         {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
+                            DelayOutcome::Attention(ack) => Some(ack),
+                            DelayOutcome::Closed => None,
+                            DelayOutcome::Elapsed => Some(build_query_results(
+                                &response_data,
+                                &data_classification,
+                                &following_result_sets,
+                                &trailing_info,
+                            )),
                         }
-                        Some(build_query_results(
-                            &response_data,
-                            &data_classification,
-                            &following_result_sets,
-                            &trailing_info,
-                        ))
                     } else {
                         info!("No registered response for RPC request, returning empty result");
                         // A test can still delay this answer via the reserved
@@ -798,18 +799,19 @@ impl ConnectionProcessor {
                             .get(RPC_DELAY_KEY)
                             .and_then(|r| r.delay);
                         match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
+                            DelayOutcome::Attention(ack) => Some(ack),
+                            DelayOutcome::Closed => None,
+                            DelayOutcome::Elapsed => {
+                                let response = build_done_token(0);
+                                let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
+                                let mut packet = BytesMut::with_capacity(total_length as usize);
+                                let resp_header =
+                                    PacketHeader::new(PacketType::TabularResult, total_length, 1);
+                                resp_header.write(&mut packet);
+                                packet.extend_from_slice(&response);
+                                Some(packet)
+                            }
                         }
-                        let response = build_done_token(0);
-                        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(total_length as usize);
-                        let resp_header =
-                            PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                        resp_header.write(&mut packet);
-                        packet.extend_from_slice(&response);
-                        Some(packet)
                     }
                 }
             }
@@ -846,37 +848,47 @@ impl ConnectionProcessor {
                     .wait_out_delay_or_attention(socket, answer.delay, 1)
                     .await?
                 {
-                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                    DelayOutcome::Closed => return Ok(None),
-                    DelayOutcome::Elapsed => {}
-                }
-
-                let mut tokens = answer.tokens;
-                if reset_ack_pending {
-                    let mut acked = build_reset_connection_envchange_token();
-                    acked.extend_from_slice(&tokens);
-                    tokens = acked;
-                    reset_ack_pending = false;
-                }
-                let mut first_id = 1;
-                if let Some(delay) = answer.completion_delay {
-                    let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
-                    let (packets, next_id) =
-                        frame_packets(PacketType::TabularResult, &begun, first_id, false);
-                    socket.write_all(&packets).await?;
-                    socket.flush().await?;
-                    first_id = next_id;
-                    match self
-                        .wait_out_delay_or_attention(socket, Some(delay), first_id)
-                        .await?
-                    {
-                        DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                        DelayOutcome::Closed => return Ok(None),
-                        DelayOutcome::Elapsed => {}
+                    DelayOutcome::Attention(ack) => Some(ack),
+                    DelayOutcome::Closed => None,
+                    DelayOutcome::Elapsed => {
+                        let mut tokens = answer.tokens;
+                        if reset_ack_pending {
+                            let mut acked = build_reset_connection_envchange_token();
+                            acked.extend_from_slice(&tokens);
+                            tokens = acked;
+                            reset_ack_pending = false;
+                        }
+                        let mut first_id = 1;
+                        if let Some(delay) = answer.completion_delay {
+                            let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
+                            let (packets, next_id) =
+                                frame_packets(PacketType::TabularResult, &begun, first_id, false);
+                            socket.write_all(&packets).await?;
+                            socket.flush().await?;
+                            first_id = next_id;
+                            match self
+                                .wait_out_delay_or_attention(socket, Some(delay), first_id)
+                                .await?
+                            {
+                                DelayOutcome::Attention(ack) => Some(ack),
+                                DelayOutcome::Closed => None,
+                                DelayOutcome::Elapsed => Some(
+                                    frame_packets(
+                                        PacketType::TabularResult,
+                                        &tokens,
+                                        first_id,
+                                        true,
+                                    )
+                                    .0,
+                                ),
+                            }
+                        } else {
+                            Some(
+                                frame_packets(PacketType::TabularResult, &tokens, first_id, true).0,
+                            )
+                        }
                     }
                 }
-
-                Some(frame_packets(PacketType::TabularResult, &tokens, first_id, true).0)
             }
 
             other => {
@@ -2616,5 +2628,124 @@ mod tests {
                 "{case}: final DONE carries DONE_ATTN"
             );
         }
+    }
+
+    /// Cancelling a reset-carrying request during its initial delay still leads
+    /// `DONE_ATTN` with `ENVCHANGE` type 18 across SQL batch, registered RPC,
+    /// unmatched (`RPC_DELAY_KEY`) RPC, and transaction-manager delays, and
+    /// respects `set_reset_connection_ack(false)`.
+    #[tokio::test]
+    async fn cancelled_reset_requests_acknowledge_reset_across_all_delayed_paths() {
+        use crate::protocol::TM_BEGIN_XACT;
+        use crate::protocol::test_oracle::{message_payload, token_names};
+        use crate::query_response::{QueryResponse, RPC_DELAY_KEY, TM_BEGIN_DELAY_KEY};
+        use tokio::io::AsyncWriteExt;
+
+        let mut registry = QueryRegistry::new();
+        registry.register(
+            "SELECT SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        registry.close_connection_after("SELECT SLOW");
+        registry.register(
+            "RPC SLOW",
+            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+        );
+        registry.register(
+            RPC_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        registry.register(
+            TM_BEGIN_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
+        );
+        let registry = Arc::new(Mutex::new(registry));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry.clone(), None);
+        processor.is_authenticated = true;
+
+        let rpc_body = |text: &str| -> Vec<u8> {
+            let mut body = Vec::from(4u32.to_le_bytes());
+            body.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            body
+        };
+        let mut begin_body = Vec::from(4u32.to_le_bytes());
+        begin_body.extend_from_slice(&TM_BEGIN_XACT.to_le_bytes());
+
+        let cases = [
+            (
+                "delayed SqlBatch + RESETCONNECTION",
+                PacketType::SqlBatch,
+                0x08u8,
+                batch_body("SELECT SLOW"),
+            ),
+            (
+                "delayed registered RPC + RESETCONNECTIONSKIPTRAN",
+                PacketType::RpcRequest,
+                0x10u8,
+                rpc_body("RPC SLOW"),
+            ),
+            (
+                "delayed unmatched RPC (RPC_DELAY_KEY) + RESETCONNECTION",
+                PacketType::RpcRequest,
+                0x08u8,
+                rpc_body("sp_datatype_info"),
+            ),
+            (
+                "delayed TransactionManager BEGIN + RESETCONNECTION",
+                PacketType::TransactionManager,
+                0x08u8,
+                begin_body,
+            ),
+        ];
+
+        for (case, pkt_type, reset_bit, body) in cases {
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(pkt_type, 0x01 | reset_bit, &body));
+            let (mut server_io, mut client_io) = tokio::io::duplex(256);
+            client_io
+                .write_all(&packet(PacketType::Attention, 0x01, &[]))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                processor.process_packet(&mut server_io),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: Attention timed out"))
+            .unwrap()
+            .unwrap();
+            let payload = message_payload(&reply);
+            assert_eq!(token_names(&payload), ["ENVCHANGE 18", "DONE"], "{case}");
+            assert_eq!(
+                u16::from_le_bytes([payload[payload.len() - 12], payload[payload.len() - 11]]),
+                0x0020,
+                "{case}: DONE_ATTN"
+            );
+            assert!(
+                !processor.close_requested(),
+                "{case}: cancelled query must not close"
+            );
+        }
+
+        // With reset ack disabled, a cancelled reset request gets only DONE_ATTN.
+        registry.lock().await.set_reset_connection_ack(false);
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01 | 0x08,
+            &batch_body("SELECT SLOW"),
+        ));
+        let (mut server_io, mut client_io) = tokio::io::duplex(256);
+        client_io
+            .write_all(&packet(PacketType::Attention, 0x01, &[]))
+            .await
+            .unwrap();
+        let reply = processor
+            .process_packet(&mut server_io)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(token_names(&message_payload(&reply)), ["DONE"]);
     }
 }
