@@ -350,32 +350,17 @@ def test_odbc_driver_path_is_pinned_to_the_x64_registry_selector():
     ), function
 
 
-@pytest.mark.parametrize("runner", ["bash", "pwsh", "powershell"])
-@pytest.mark.skipif(shutil.which("cargo") is None, reason="Cargo is unavailable")
-@pytest.mark.parametrize(
-    "failure",
-    [None, "candidate", "baseline", "missing-members", "duplicate-members", "stale-source"],
-)
-def test_bench_builds_isolate_workspace_and_restore_inputs(tmp_path, runner, failure):
-    executable = BASH if runner == "bash" else shutil.which(runner)
-    if executable is None:
-        pytest.skip(f"{runner} is unavailable")
-
-    def write(path, text):
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-
-    def git(*args):
-        return subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
-        ).stdout.strip()
-
-    workspace = """[workspace]
+# The current mssql-odbc and mssql-mock-tds request an mssql-tds feature the baseline
+# commit lacks, so the baseline build resolves only if the runner isolates the workspace.
+FEATURE = 'features = ["azure-authentication"]'
+SIBLING_DEPENDENCIES = {
+    "mssql-mock-tds": f'mssql-tds = {{ path = "../mssql-tds", version = "0.6.0", {FEATURE} }}',
+    "mssql-odbc": f'mssql-tds = {{ path = "../mssql-tds", {FEATURE} }}',
+    "mssql-tds-bench": 'mssql-tds = { path = "../mssql-tds" }',
+}
+WORKSPACE = """[workspace]
 resolver = "2"
-members = [
-    "mssql-tds", "mssql-tds-bench", "mssql-mock-tds", "mssql-odbc",
-]
+{members}
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -383,10 +368,15 @@ unsafe_code = "forbid"
 [profile.release]
 opt-level = 0
 """
-    write("Cargo.toml", workspace)
-    core_manifest = """[package]
+MULTI_LINE_MEMBERS = """members = [
+    "mssql-tds", "mssql-tds-bench", "mssql-mock-tds", "mssql-odbc",
+]"""
+SINGLE_LINE_MEMBERS = (
+    'members = ["mssql-tds", "mssql-tds-bench", "mssql-mock-tds", "mssql-odbc"]'
+)
+TDS_MANIFEST = """[package]
 name = "mssql-tds"
-version = "VERSION"
+version = "{version}"
 edition = "2021"
 
 [lib]
@@ -394,50 +384,75 @@ bench = false
 
 [features]
 test-util = []
-FEATURE
+{feature}
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-mssql-mock-tds = { path = "../mssql-mock-tds" }
+mssql-mock-tds = {{ path = "../mssql-mock-tds" }}
 """
-    write(
-        "mssql-tds/Cargo.toml",
-        core_manifest.replace("VERSION", "0.4.0").replace("FEATURE", ""),
-    )
-    baseline_code = 'pub fn marker() -> &\'static str { "baseline" }'
-    write("mssql-tds/src/lib.rs", "invalid Rust" if failure == "baseline" else baseline_code)
-    for package in ["mssql-mock-tds", "mssql-odbc", "mssql-tds-bench"]:
-        features = (
-            'features = ["azure-authentication"]'
-            if package == "mssql-odbc"
-            else 'version = "0.6.0"'
-        )
-        write(
-            f"{package}/Cargo.toml",
-            f"""[package]
-name = "{package}"
-version = "0.1.0"
-edition = "2021"
+MARKER = 'pub fn marker() -> &\'static str {{ "{}" }}'
+STALE_SENTINEL = ".mssql-tds-candidate/sentinel"
+RESTORED_FILES = ["Cargo.toml", "mssql-tds/Cargo.toml", "mssql-tds/src/lib.rs"]
+EXPECTED_ERRORS = {
+    "candidate": "candidate bench compilation failed",
+    "baseline": "baseline bench compilation failed",
+    "missing-members": "expected one [workspace] members array",
+    "unexpected-member": "perf workspace members are",
+    "stale-source": "an earlier run did not finish restoring",
+}
 
-[lib]
-bench = false
 
-[dependencies]
-mssql-tds = {{ path = "../mssql-tds", {features} }}
-""",
-        )
-        write(f"{package}/src/lib.rs", "")
-    with (tmp_path / "mssql-tds-bench/Cargo.toml").open("a") as manifest:
+def _write(root, path, text):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+
+
+def _git(root, *args):
+    return subprocess.run(
+        ["git", *args], cwd=root, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def _write_tds(root, side, case):
+    feature = "azure-authentication = []" if side == "candidate" else ""
+    source = "invalid Rust" if case == side else MARKER.format(side)
+    version = "0.6.0" if side == "candidate" else "0.4.0"
+    _write(root, "mssql-tds/Cargo.toml", TDS_MANIFEST.format(version=version, feature=feature))
+    _write(root, "mssql-tds/src/lib.rs", source)
+
+
+def _write_siblings(root, case):
+    for name, dependency in SIBLING_DEPENDENCIES.items():
+        if name == "mssql-tds-bench" and case == "unexpected-member":
+            dependency += '\nmssql-mock-tds = { path = "../mssql-mock-tds" }'
+        manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+        manifest += f"\n[lib]\nbench = false\n\n[dependencies]\n{dependency}\n"
+        _write(root, f"{name}/Cargo.toml", manifest)
+        _write(root, f"{name}/src/lib.rs", "")
+    with (root / "mssql-tds-bench/Cargo.toml").open("a") as manifest:
         manifest.write('\n[[bench]]\nname = "probe"\nharness = false\n')
-    write(
+    _write(
+        root,
         "mssql-tds-bench/benches/probe.rs",
         'fn main() { println!("{}", mssql_tds::marker()); }',
     )
-    git("init", "--quiet")
-    git("add", ".")
-    git(
+
+
+def _make_fixture(root, case):
+    """Commits the baseline mssql-tds, then writes the candidate. Returns the baseline SHA."""
+    members = SINGLE_LINE_MEMBERS if case == "single-line-members" else MULTI_LINE_MEMBERS
+    if case == "missing-members":
+        members = members.replace("members", "default-members")
+    _write(root, "Cargo.toml", WORKSPACE.format(members=members))
+    _write_siblings(root, case)
+    _write_tds(root, "baseline", case)
+    _git(root, "init", "--quiet")
+    _git(root, "add", ".")
+    _git(
+        root,
         "-c",
         "user.name=Test",
         "-c",
@@ -447,115 +462,110 @@ mssql-tds = {{ path = "../mssql-tds", {features} }}
         "-m",
         "baseline",
     )
-    baseline = git("rev-parse", "HEAD")
-    write(
-        "mssql-tds/Cargo.toml",
-        core_manifest.replace("VERSION", "0.6.0").replace(
-            "FEATURE", "azure-authentication = []"
-        ),
-    )
-    candidate_code = 'pub fn marker() -> &\'static str { "candidate" }'
-    write(
-        "mssql-tds/src/lib.rs",
-        "invalid Rust" if failure == "candidate" else candidate_code,
-    )
-    if failure == "missing-members":
-        write("Cargo.toml", workspace.replace("members =", "default-members ="))
-    elif failure == "duplicate-members":
-        write("Cargo.toml", workspace + '\n[workspace.metadata.fixture]\nmembers = []\n')
-    elif failure == "stale-source":
-        write(".mssql-tds-candidate/sentinel", "do not replace")
-    original = {
-        path: (tmp_path / path).read_bytes()
-        for path in ["Cargo.toml", "mssql-tds/Cargo.toml", "mssql-tds/src/lib.rs"]
-    }
+    _write_tds(root, "candidate", case)
+    if case == "stale-source":
+        _write(root, STALE_SENTINEL, "do not replace")
+    return _git(root, "rev-parse", "HEAD")
 
+
+def _section(source, start, end):
+    return source[source.index(start) : source.index(end)]
+
+
+def _runner_command(runner, executable, root, baseline):
+    """Writes the runner's build section, with a warm-up that records the workspace it
+    saw, to a script file and returns the command that runs it."""
     extension = "sh" if runner == "bash" else "ps1"
-    source = (
-        ROOT / "mssql-tds-bench/perf-lab" / f"run-benchmarks.{extension}"
-    ).read_text(encoding="utf-8")
-    block = source[source.index("# --- Build both sides,") :]
-    end = 'echo ">>> Interleaving' if runner == "bash" else "Write-Host '>>> Interleaving"
-    block = block.split(end, 1)[0]
-    env = os.environ.copy()
-    env["CARGO_NET_OFFLINE"] = "true"
-    env.pop("CARGO_TARGET_DIR", None)
+    source = (ROOT / "mssql-tds-bench/perf-lab" / f"run-benchmarks.{extension}").read_text(
+        encoding="utf-8"
+    )
     if runner == "bash":
+        block = _section(source, "# --- Build both sides,", 'echo ">>> Interleaving')
         # Git Bash may resolve python3 to the Windows Store alias.
-        command = f"""set -euo pipefail
+        script = f"""set -euo pipefail
 python3() {{ "{Path(sys.executable).as_posix()}" "$@"; }}
 REPO_ROOT="$(pwd)"
-RESULTS_DIR="$REPO_ROOT/results"
 BASELINE_COMMIT={baseline}
 warmup_pass() {{
     cp Cargo.toml warmup-Cargo.toml
     cargo metadata --format-version 1 --offline > warmup-metadata.json
 }}
-# --- Build both sides,
 {block}
 printf '%s\\n' "$CAND_BINS" > candidate-bins.txt
 printf '%s\\n' "$BASE_BINS" > baseline-bins.txt
 """
-        args = [executable, "-c", command]
-    else:
-        native = source.split("function Invoke-Native", 1)[1].split(
-            "# Read an integer", 1
-        )[0]
-        command = f"""$ErrorActionPreference = 'Stop'
-function Invoke-Native{native}
+        _write(root, "runner.sh", script)
+        return [executable, "runner.sh"]
+    native = _section(source, "function Invoke-Native", "# Read an integer")
+    block = _section(source, "# --- Build both sides,", "Write-Host '>>> Interleaving")
+    script = f"""$ErrorActionPreference = 'Stop'
+{native}
 $RepoRoot = (Get-Location).Path
 $BaselineCommit = '{baseline}'
 function Invoke-WarmupPass {{
     Copy-Item Cargo.toml warmup-Cargo.toml
-    Invoke-Native {{ cargo metadata --format-version 1 --offline | Set-Content warmup-metadata.json -Encoding utf8 }}
+    Invoke-Native {{ cargo metadata --format-version 1 --offline }} | Set-Content warmup-metadata.json -Encoding utf8
 }}
-# --- Build both sides,
 {block}
-$script:CandBins | ConvertTo-Json | Set-Content candidate-bins.json -Encoding utf8
-$script:BaseBins | ConvertTo-Json | Set-Content baseline-bins.json -Encoding utf8
+foreach ($side in 'candidate', 'baseline') {{
+    $bins = if ($side -eq 'candidate') {{ $script:CandBins }} else {{ $script:BaseBins }}
+    $bins.GetEnumerator() | ForEach-Object {{ "$($_.Key)`t$($_.Value)" }} |
+        Set-Content "$side-bins.txt" -Encoding utf8
+}}
 """
-        args = [executable, "-NoProfile", "-NonInteractive", "-Command", command]
-    result = subprocess.run(args, cwd=tmp_path, env=env, capture_output=True, text=True)
+    _write(root, "runner.ps1", script)
+    return [executable, "-NoProfile", "-NonInteractive", "-File", "runner.ps1"]
+
+
+def _bench_binary(root, side):
+    (entry,) = (root / f"{side}-bins.txt").read_text(encoding="utf-8-sig").splitlines()
+    name, binary = entry.split("\t")
+    assert name == "probe"
+    return binary
+
+
+def _assert_isolated_build(root):
+    metadata = json.loads((root / "warmup-metadata.json").read_text(encoding="utf-8-sig"))
+    assert sorted(p["name"] for p in metadata["packages"]) == ["mssql-tds", "mssql-tds-bench"]
+    manifest = (root / "warmup-Cargo.toml").read_text(encoding="utf-8")
+    assert '[workspace.lints.rust]\nunsafe_code = "forbid"' in manifest
+    assert "[profile.release]\nopt-level = 0" in manifest
+    for side in ("candidate", "baseline"):
+        probe = subprocess.run(
+            [_bench_binary(root, side)], check=True, capture_output=True, text=True
+        )
+        assert probe.stdout.strip() == side
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="Cargo is unavailable")
+@pytest.mark.parametrize("runner", ["bash", "pwsh", "powershell"])
+@pytest.mark.parametrize("case", [None, "single-line-members", *EXPECTED_ERRORS])
+def test_bench_builds_isolate_workspace_and_restore_inputs(tmp_path, runner, case):
+    executable = BASH if runner == "bash" else shutil.which(runner)
+    if executable is None:
+        pytest.skip(f"{runner} is unavailable")
+    baseline = _make_fixture(tmp_path, case)
+    preserved = RESTORED_FILES + ([STALE_SENTINEL] if case == "stale-source" else [])
+    original = {path: (tmp_path / path).read_bytes() for path in preserved}
+    env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
+    env.pop("CARGO_TARGET_DIR", None)
+
+    result = subprocess.run(
+        _runner_command(runner, executable, tmp_path, baseline),
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
     output = result.stdout + result.stderr
-    if failure:
+    if case in EXPECTED_ERRORS:
         assert result.returncode != 0, output
-        if failure in ("candidate", "baseline"):
-            assert f"{failure} bench compilation failed" in output
-        elif failure in ("missing-members", "duplicate-members"):
-            assert "expected exactly one workspace members array" in output
-        else:
-            assert "an earlier run did not finish restoring" in output
-            sentinel = tmp_path / ".mssql-tds-candidate/sentinel"
-            assert sentinel.read_text() == "do not replace"
+        assert EXPECTED_ERRORS[case] in output
     else:
         assert result.returncode == 0, output
-        metadata = json.loads(
-            (tmp_path / "warmup-metadata.json").read_text(encoding="utf-8-sig")
-        )
-        assert sorted(p["name"] for p in metadata["packages"]) == [
-            "mssql-mock-tds",
-            "mssql-tds",
-            "mssql-tds-bench",
-        ]
-        warmup_manifest = (tmp_path / "warmup-Cargo.toml").read_text()
-        assert '[workspace.lints.rust]\nunsafe_code = "forbid"' in warmup_manifest
-        assert "[profile.release]\nopt-level = 0" in warmup_manifest
-        for side, expected in [("candidate", "candidate"), ("baseline", "baseline")]:
-            if runner == "bash":
-                entries = (tmp_path / f"{side}-bins.txt").read_text().splitlines()
-                assert len(entries) == 1
-                name, binary = entries[0].split("\t")
-                assert name == "probe"
-            else:
-                bins = json.loads(
-                    (tmp_path / f"{side}-bins.json").read_text(encoding="utf-8-sig")
-                )
-                assert list(bins) == ["probe"]
-                binary = bins["probe"]
-            probe = subprocess.run([binary], check=True, capture_output=True, text=True)
-            assert probe.stdout.strip() == expected
+        _assert_isolated_build(tmp_path)
     for path, content in original.items():
         assert (tmp_path / path).read_bytes() == content
-    if failure != "stale-source":
-        assert not (tmp_path / ".mssql-tds-candidate").exists()
-    assert git("worktree", "list", "--porcelain").count("worktree ") == 1
+    assert (tmp_path / ".mssql-tds-candidate").exists() == (case == "stale-source")
+    assert _git(tmp_path, "worktree", "list", "--porcelain").count("worktree ") == 1

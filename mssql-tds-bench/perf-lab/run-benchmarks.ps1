@@ -418,11 +418,25 @@ $CandidateSrc = Join-Path $RepoRoot 'mssql-tds'
 $StashedSrc   = Join-Path $RepoRoot '.mssql-tds-candidate'
 $BaselineTree = Join-Path ([System.IO.Path]::GetTempPath()) "perf-baseline-$([System.Guid]::NewGuid().ToString('N'))"
 
+# Windows PowerShell 5.1 (what the perf image ships) defaults Get-Content and Set-Content
+# to the active ANSI code page, which would transcode a manifest's non-ASCII characters
+# into bytes cargo cannot read as UTF-8. Manifests are always read and written as UTF-8
+# without a BOM, as the result files written further down already are.
+function Read-ManifestLines {
+    param([Parameter(Mandatory)][string] $Manifest)
+    [System.IO.File]::ReadAllLines($Manifest, [System.Text.Encoding]::UTF8)
+}
+
+function Write-ManifestLines {
+    param([Parameter(Mandatory)][string] $Manifest, [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Lines)
+    [System.IO.File]::WriteAllLines($Manifest, $Lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 # Read the [package] version from a Cargo manifest.
 function Get-PackageVersion {
     param([Parameter(Mandatory)][string] $Manifest)
     $inPkg = $false
-    foreach ($line in Get-Content -LiteralPath $Manifest) {
+    foreach ($line in Read-ManifestLines $Manifest) {
         if ($line -match '^\[') { $inPkg = $line -match '^\[package\]'; continue }
         if ($inPkg -and $line -match '^version\s*=\s*"([^"]*)"') { return $Matches[1] }
     }
@@ -434,28 +448,91 @@ function Set-PackageVersion {
     param([Parameter(Mandatory)][string] $Manifest, [Parameter(Mandatory)][string] $Version)
     $inPkg = $false
     $done  = $false
-    $lines = foreach ($line in Get-Content -LiteralPath $Manifest) {
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
         if ($line -match '^\[') { $inPkg = $line -match '^\[package\]'; $line; continue }
         if ($inPkg -and -not $done -and $line -match '^version\s*=') { $done = $true; "version = `"$Version`""; continue }
         $line
     }
-    # Windows PowerShell 5.1 (what the perf image ships) defaults Set-Content to the
-    # active ANSI code page, which would transcode this manifest's non-ASCII characters
-    # into bytes cargo cannot read as UTF-8. Pin UTF-8 without BOM, as the result files
-    # written further down already do.
-    [System.IO.File]::WriteAllLines($Manifest, [string[]] $lines, (New-Object System.Text.UTF8Encoding($false)))
+    Write-ManifestLines $Manifest $lines
 }
 
-# Sibling workspace crates pin mssql-tds by version (e.g. mssql-mock-tds declares
-# `mssql-tds = { path = "../mssql-tds", version = "0.2.0" }`). Cargo resolves the whole
-# workspace, so once main bumps the crate version the older baseline source no longer
-# satisfies that requirement and the entire baseline build fails.
-#
+# Cargo resolves every workspace member, and every member's path dev-dependencies,
+# even for `cargo bench -p`. A current sibling crate (mssql-odbc, mssql-mock-tds, ...)
+# that requests an mssql-tds feature the pinned baseline lacks would fail the baseline
+# build. Both builds therefore see only the harness and mssql-tds. Dev-dependencies
+# never reach the bench binaries, so dropping them leaves the measured code unchanged.
+$BenchWorkspaceMembers = 'mssql-tds mssql-tds-bench'
+$WorkspaceManifest = Join-Path $RepoRoot 'Cargo.toml'
+$TdsManifest = Join-Path $CandidateSrc 'Cargo.toml'
+
+# Replace the [workspace] members array with the harness alone; Cargo adds mssql-tds as
+# its path dependency.
+function Set-WorkspaceMembers {
+    param([Parameter(Mandatory)][string] $Manifest)
+    $inWorkspace = $false
+    $skipping = $false
+    $replaced = 0
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
+        if ($skipping) { $skipping = $line -notmatch '\]'; continue }
+        if ($line -match '^\s*\[') { $inWorkspace = $line -match '^\[workspace\]\s*$' }
+        if ($inWorkspace -and $line -match '^members\s*=') {
+            'members = ["mssql-tds-bench"]'
+            $replaced++
+            $skipping = $line -notmatch '\]'
+            continue
+        }
+        $line
+    }
+    if ($replaced -ne 1) { throw "expected one [workspace] members array ($Manifest)" }
+    Write-ManifestLines $Manifest $lines
+}
+
+# Remove every [dev-dependencies] table, plain or target-specific.
+function Remove-DevDependencies {
+    param([Parameter(Mandatory)][string] $Manifest)
+    $skip = $false
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
+        if ($line -match '^\s*\[') { $skip = $line -match '^\[(target\..+\.)?dev-dependencies(\..+)?\]\s*$' }
+        if (-not $skip) { $line }
+    }
+    Write-ManifestLines $Manifest $lines
+}
+
+# Fail unless Cargo sees exactly the harness and mssql-tds as workspace members, so a
+# manifest shape the rewrites above miss cannot silently reintroduce a sibling crate.
+function Confirm-BenchWorkspace {
+    $metadata = Invoke-Native { cargo metadata --no-deps --format-version 1 --manifest-path $WorkspaceManifest }
+    $members = (($metadata -join "`n" | ConvertFrom-Json).packages.name | Sort-Object) -join ' '
+    if ($members -ne $BenchWorkspaceMembers) {
+        throw "perf workspace members are '$members', expected '$BenchWorkspaceMembers'."
+    }
+}
+
+function Initialize-BenchWorkspace {
+    Set-WorkspaceMembers $WorkspaceManifest
+    Remove-DevDependencies $TdsManifest
+    Confirm-BenchWorkspace
+}
+
+# Byte-exact copies of the two manifests Initialize-BenchWorkspace rewrites.
+function Backup-BenchManifests {
+    @{
+        $WorkspaceManifest = [System.IO.File]::ReadAllBytes($WorkspaceManifest)
+        $TdsManifest       = [System.IO.File]::ReadAllBytes($TdsManifest)
+    }
+}
+
+# Must follow Restore-CandidateSource so the candidate mssql-tds manifest is the one restored.
+function Restore-BenchManifests {
+    param([Parameter(Mandatory)][hashtable] $Backup)
+    foreach ($manifest in $Backup.Keys) { [System.IO.File]::WriteAllBytes($manifest, $Backup[$manifest]) }
+}
+
 # Stamp the candidate's version onto the baseline manifest. CARGO_PKG_VERSION is
 # compiled into the driver — DriverVersion::from_cargo_version() goes into the TDS login
 # packet and UserAgent::default().driver_version into the login metadata — so stamping
-# also makes that compiled-in metadata IDENTICAL on both sides. That removes a
-# difference between the two builds rather than introducing one.
+# makes that compiled-in metadata IDENTICAL on both sides. That removes a difference
+# between the two builds rather than introducing one.
 function Sync-BaselineVersion {
     $manifest = Join-Path $script:CandidateSrc 'Cargo.toml'
     $cand = Get-PackageVersion (Join-Path $script:StashedSrc 'Cargo.toml')
@@ -471,6 +548,8 @@ function Set-BaselineSource {
     Move-Item $script:CandidateSrc $script:StashedSrc
     Copy-Item -Recurse (Join-Path $script:BaselineTree 'mssql-tds') $script:CandidateSrc
     Sync-BaselineVersion
+    Remove-DevDependencies $TdsManifest
+    Confirm-BenchWorkspace
 }
 # Idempotent, and safe on every path that can reach the finally block. Both directories
 # are checked: a second call finds no stash, and a Copy-Item failure in Set-BaselineSource
@@ -483,33 +562,31 @@ function Restore-CandidateSource {
     Move-Item $script:StashedSrc $script:CandidateSrc
 }
 
-# Cargo resolves every workspace member even with -p. Keep unrelated consumers'
-# newer feature requirements out of BOTH builds, retaining profiles and lints.
-$WorkspaceManifest = Join-Path $RepoRoot 'Cargo.toml'
-$WorkspaceBytes = [System.IO.File]::ReadAllBytes($WorkspaceManifest)
-try {
-    $workspace = [System.Text.Encoding]::UTF8.GetString($WorkspaceBytes)
-    $membersPattern = '(?m)^members\s*=\s*\[[^\]]*\]'
-    if ([regex]::Matches($workspace, $membersPattern).Count -ne 1) {
-        throw 'expected exactly one workspace members array'
+# A stash here means an earlier run died before restoring (only reachable outside the
+# lab, where the VM is rebuilt per run). Refuse rather than proceed: Move-Item moves
+# INTO an existing directory, so the live source would nest inside the stale stash and
+# the restore would then put the stale tree back without throwing - silent corruption.
+# Checked before anything is rewritten, so a refusal leaves nothing to clean up.
+function Confirm-NoStaleStash {
+    if (Test-Path -LiteralPath $StashedSrc) {
+        throw "$StashedSrc already exists - an earlier run did not finish restoring. Move the real mssql-tds source back out of it, remove it, then re-run."
     }
-    $workspace = [regex]::Replace($workspace, $membersPattern, 'members = ["mssql-tds", "mssql-tds-bench", "mssql-mock-tds"]')
-    [System.IO.File]::WriteAllText($WorkspaceManifest, $workspace, (New-Object System.Text.UTF8Encoding($false)))
+}
 
+function Build-CandidateBenches {
     Write-Host '>>> Building candidate bench binaries (target/)...'
     Invoke-CompileBenches (Join-Path $RepoRoot 'target') 'candidate'
     $script:CandBins = Get-BenchBinaries (Join-Path $RepoRoot 'target')
     if ($script:CandBins.Count -eq 0) { throw 'no candidate bench binaries found' }
+}
 
-    # Refuse a stale stash: Move-Item would nest the live source inside it.
-    if (Test-Path -LiteralPath $StashedSrc) {
-        throw "$StashedSrc already exists - an earlier run did not finish restoring. Move the real mssql-tds source back out of it, remove it, then re-run."
-    }
-
+function Build-BaselineBenches {
     Write-Host ">>> Adding baseline worktree for $BaselineCommit at $BaselineTree..."
     Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
     Write-Host '>>> Building baseline bench binaries (target-base/)...'
-    # Arm source cleanup before the fallible swap and version stamping.
+    # Set-BaselineSource runs INSIDE the try: it is itself fallible (the version stamping
+    # can throw), and from the moment the source moves, any throw must still reach the
+    # finally. Restore-CandidateSource is a no-op until the stash exists.
     try {
         Set-BaselineSource
         Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
@@ -519,11 +596,19 @@ try {
         git worktree remove --force $BaselineTree 2>&1 | Out-Null
     }
     if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
+}
 
-    # Warm-up once; interleaving keeps each candidate/baseline pair adjacent.
+Confirm-NoStaleStash
+$manifestBackup = Backup-BenchManifests
+try {
+    Initialize-BenchWorkspace
+    Build-CandidateBenches
+    Build-BaselineBenches
+    # Warm-up once; interleaving keeps each candidate/baseline pair adjacent so one
+    # warm-up is enough to prime SQL Server / the OS caches.
     Invoke-WarmupPass
 } finally {
-    [System.IO.File]::WriteAllBytes($WorkspaceManifest, $WorkspaceBytes)
+    Restore-BenchManifests $manifestBackup
 }
 
 Write-Host '>>> Interleaving candidate/baseline per bench binary...'
