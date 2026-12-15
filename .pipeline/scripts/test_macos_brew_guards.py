@@ -405,6 +405,156 @@ def _is_brew_binary(token: str) -> bool:
     return token == "brew" or token.endswith("/brew")
 
 
+def _unwrap_command_prefix(
+    tokens: list[str], base_env: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    """Strip leading env assignments and shell execution wrappers.
+
+    Preserves read-only `command -v` / `command -V` queries unchanged so
+    existence checks and `command -v brew` probes are never treated as
+    executing the named binary.
+    """
+    cmd_env = dict(base_env)
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        m = _ENV_ASSIGN_RE.match(tok)
+        if m:
+            cmd_env[m.group(1)] = m.group(2)
+            idx += 1
+            continue
+
+        if tok == "env":
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-i", "--ignore-environment", "-"):
+                    cmd_env.clear()
+                    idx += 1
+                    continue
+                if arg in ("-u", "--unset") and idx + 1 < n:
+                    cmd_env.pop(tokens[idx + 1], None)
+                    idx += 2
+                    continue
+                if arg.startswith("--unset="):
+                    cmd_env.pop(arg.split("=", 1)[1], None)
+                    idx += 1
+                    continue
+                m2 = _ENV_ASSIGN_RE.match(arg)
+                if m2:
+                    cmd_env[m2.group(1)] = m2.group(2)
+                    idx += 1
+                    continue
+                if arg.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if tok == "command":
+            j = idx + 1
+            is_query = False
+            while j < n:
+                arg = tokens[j]
+                if arg == "--":
+                    j += 1
+                    break
+                if arg.startswith("-") and len(arg) > 1:
+                    if not arg.startswith("--") and any(
+                        ch in ("v", "V") for ch in arg[1:]
+                    ):
+                        is_query = True
+                        break
+                    j += 1
+                    continue
+                break
+            if is_query:
+                break
+            idx = j
+            continue
+
+        if tok == "exec":
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg == "-c":
+                    cmd_env.clear()
+                    idx += 1
+                    continue
+                if arg == "-a" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if tok in ("time", "nohup"):
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg.startswith("-") and len(arg) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if tok == "nice":
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in ("-n", "--adjustment") and idx + 1 < n:
+                    idx += 2
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if tok == "sudo":
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if (
+                    arg in ("-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U")
+                    and idx + 1 < n
+                ):
+                    idx += 2
+                    continue
+                m2 = _ENV_ASSIGN_RE.match(arg)
+                if m2:
+                    cmd_env[m2.group(1)] = m2.group(2)
+                    idx += 1
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+
+        break
+
+    return tokens[idx:], cmd_env
+
+
 def _parse_existence_guard(tokens: list[str]) -> tuple[bool, set[str]] | None:
     """Return `(negated, guarded_packages)` if `tokens` is an existence check."""
     if not tokens:
@@ -414,14 +564,15 @@ def _parse_existence_guard(tokens: list[str]) -> tuple[bool, set[str]] | None:
     while idx < len(tokens) and tokens[idx] == "!":
         negated = not negated
         idx += 1
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    rest = tokens[idx:]
+    rest, _ = _unwrap_command_prefix(tokens[idx:], {})
     if not rest:
         return None
 
-    # `command -v <cmd>`
-    if rest[0] == "command" and "-v" in rest[1:]:
+    # `command -v <cmd>` (including combined short flags like `command -pv <cmd>`)
+    if rest[0] == "command" and any(
+        t.startswith("-") and not t.startswith("--") and "v" in t[1:]
+        for t in rest[1:]
+    ):
         args = [t for t in rest[1:] if not t.startswith("-")]
         if len(args) == 1:
             cmd = args[0]
@@ -597,33 +748,12 @@ def audit_shell_script(
             else:
                 last_positive_guard = set()
 
-            # Parse leading inline env assignments and optional `env VAR=VAL`.
-            cmd_env = dict(exported_env)
-            idx = 0
-            while idx < len(tokens):
-                m = _ENV_ASSIGN_RE.match(tokens[idx])
-                if m:
-                    cmd_env[m.group(1)] = m.group(2)
-                    idx += 1
-                    continue
-                if tokens[idx] == "env":
-                    idx += 1
-                    while idx < len(tokens):
-                        m2 = _ENV_ASSIGN_RE.match(tokens[idx])
-                        if m2:
-                            cmd_env[m2.group(1)] = m2.group(2)
-                            idx += 1
-                        elif tokens[idx].startswith("-"):
-                            idx += 1
-                        else:
-                            break
-                    continue
-                break
-
-            if idx >= len(tokens) or not _is_brew_binary(tokens[idx]):
+            # Unwrap leading inline env assignments and shell execution wrappers.
+            unwrapped, cmd_env = _unwrap_command_prefix(tokens, exported_env)
+            if not unwrapped or not _is_brew_binary(unwrapped[0]):
                 continue
 
-            brew_args = tokens[idx + 1 :]
+            brew_args = unwrapped[1:]
             if not brew_args:
                 continue
             sub_idx = 0
@@ -880,6 +1010,76 @@ class PipelineBrewGuardAuditTests(unittest.TestCase):
                 "",
             ),
             (
+                "command_prefix_install.yml",
+                "steps:\n- script: |\n    command brew install cmake\n",
+                "unguarded 'brew install cmake'",
+                "HOMEBREW_NO_AUTO_UPDATE=1",
+            ),
+            (
+                "command_prefix_uninstall.yml",
+                "steps:\n- script: |\n    command brew uninstall cmake\n",
+                "forbidden mutating Homebrew command 'brew uninstall'",
+                "",
+            ),
+            (
+                "command_p_double_dash_install.yml",
+                "steps:\n- script: |\n    command -p -- brew install krb5\n",
+                "unguarded 'brew install krb5'",
+                "",
+            ),
+            (
+                "exec_prefix_uninstall.yml",
+                "steps:\n- script: |\n    exec brew uninstall cmake\n",
+                "forbidden mutating Homebrew command 'brew uninstall'",
+                "",
+            ),
+            (
+                "time_prefix_install.yml",
+                "steps:\n- script: |\n    time -p brew install krb5\n",
+                "unguarded 'brew install krb5'",
+                "",
+            ),
+            (
+                "nohup_prefix_upgrade.yml",
+                "steps:\n- script: |\n    nohup brew upgrade unixodbc\n",
+                "forbidden mutating Homebrew command 'brew upgrade'",
+                "",
+            ),
+            (
+                "nice_prefix_install.yml",
+                "steps:\n- script: |\n    nice -n 10 brew install cmake\n",
+                "unguarded 'brew install cmake'",
+                "",
+            ),
+            (
+                "sudo_prefix_install.yml",
+                "steps:\n- script: |\n    sudo -E brew install krb5\n",
+                "unguarded 'brew install krb5'",
+                "",
+            ),
+            (
+                "env_unset_breaks_required_var.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      env -u HOMEBREW_NO_AUTO_UPDATE brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "",
+            ),
+            (
+                "env_ignore_clears_required_vars.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      env -i brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
                 "scripts/unguarded.sh",
                 "#!/bin/bash\nset -euo pipefail\nbrew install unixodbc\n",
                 "unguarded 'brew install unixodbc'",
@@ -932,6 +1132,12 @@ steps:
     if ! brew list --versions krb5 >/dev/null 2>&1; then
       brew install krb5
     fi
+    # Read-only `command -v` / `command -V` queries on `brew` must remain allowed.
+    command -v brew >/dev/null 2>&1
+    command -V brew >/dev/null 2>&1
+    if ! command brew list --versions git >/dev/null 2>&1; then
+      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 command brew install git
+    fi
     PREFIX="$(brew --prefix krb5)"
     echo "$PREFIX"
   displayName: 'Valid guarded installs'
@@ -954,6 +1160,7 @@ steps:
                     (".pipeline/templates/valid.yml", "python"),
                     (".pipeline/templates/valid.yml", "ninja"),
                     (".pipeline/templates/valid.yml", "krb5"),
+                    (".pipeline/templates/valid.yml", "git"),
                 },
             )
 
@@ -981,15 +1188,21 @@ case "${1:-}" in
       printf '1\\n' > "${FAKE_KRB5_PREFIX_READY_FLAG:?}"
     fi
     if [ "$pkg" = "python" ] && [ -n "${FAKE_PYTHON_STAGING:-}" ]; then
+      # Model real Homebrew layout: unversioned `python`/`pip` live under
+      # `<python_prefix>/libexec/bin`, never directly on the default PATH.
       "${FAKE_HOST_PYTHON:?}" -c '
 import os, pathlib, shutil, sys
 staging = pathlib.Path(sys.argv[1])
-dest = pathlib.Path(sys.argv[2])
+dest = pathlib.Path(sys.argv[2]) / "libexec" / "bin"
+dest.mkdir(parents=True, exist_ok=True)
 for name in ("python", "pip"):
     target = dest / name
     shutil.copyfile(staging / name, target)
     os.chmod(target, 0o755)
-' "${FAKE_PYTHON_STAGING}" "${FAKE_BIN:?}"
+' "${FAKE_PYTHON_STAGING}" "${FAKE_PYTHON_PREFIX_HOST:?}"
+      if [ -n "${FAKE_PYTHON_READY_FLAG:-}" ]; then
+        printf '1\\n' > "${FAKE_PYTHON_READY_FLAG}"
+      fi
     fi
     exit 0
     ;;
@@ -1004,6 +1217,14 @@ for name in ("python", "pip"):
         printf '%s\\n' "${FAKE_MISSING_PREFIX:?}"
       else
         printf '%s\\n' "${FAKE_KRB5_PREFIX:?}"
+      fi
+      exit 0
+    fi
+    if [ "$pkg" = "python" ]; then
+      if [ -n "${FAKE_PYTHON_READY_FLAG:-}" ] && [ ! -f "${FAKE_PYTHON_READY_FLAG}" ]; then
+        printf '%s\\n' "${FAKE_MISSING_PREFIX:?}"
+      else
+        printf '%s\\n' "${FAKE_PYTHON_PREFIX:?}"
       fi
       exit 0
     fi
@@ -1065,7 +1286,8 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
         self.installed_dir.mkdir()
         self.krb5_prefix = self.root / "opt-krb5"
         self.krb5_prefix.mkdir()
-        self.missing_prefix = self.root / "does-not-exist-krb5"
+        self.python_prefix = self.root / "opt-python"
+        self.missing_prefix = self.root / "does-not-exist"
         self.brew_log = self.root / "brew.log"
         self.call_log = self.root / "calls.log"
         self.staging = self.root / "staging"
@@ -1103,6 +1325,8 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
             "FAKE_CALL_LOG": self.call_log.as_posix(),
             "FAKE_INSTALLED_DIR": self.installed_dir.as_posix(),
             "FAKE_KRB5_PREFIX": self.krb5_prefix.as_posix(),
+            "FAKE_PYTHON_PREFIX": self.python_prefix.as_posix(),
+            "FAKE_PYTHON_PREFIX_HOST": str(self.python_prefix),
             "FAKE_MISSING_PREFIX": self.missing_prefix.as_posix(),
         }
         if os.name == "nt":
@@ -1113,11 +1337,14 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
             env.update(extra_env)
         wrapped = (
             'if command -v cygpath >/dev/null 2>&1; then\n'
+            '  FAKE_KRB5_PREFIX="$(cygpath -u "${FAKE_KRB5_PREFIX:?}")"\n'
+            '  FAKE_PYTHON_PREFIX="$(cygpath -u "${FAKE_PYTHON_PREFIX:?}")"\n'
+            '  FAKE_MISSING_PREFIX="$(cygpath -u "${FAKE_MISSING_PREFIX:?}")"\n'
             '  PATH="$(cygpath -u "${FAKE_BIN:?}")"\n'
             'else\n'
             '  PATH="${FAKE_BIN:?}"\n'
             'fi\n'
-            'export PATH\n'
+            'export PATH FAKE_KRB5_PREFIX FAKE_PYTHON_PREFIX FAKE_MISSING_PREFIX\n'
             + script
         )
         return subprocess.run(
@@ -1146,27 +1373,45 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
                 "brew|||--prefix krb5",
             ],
         )
-        prefix = self.krb5_prefix.as_posix()
         out_lines = res.stdout.splitlines()
         self.assertIn("/fake/python/prefix", out_lines)
-        self.assertIn(f"##vso[task.setvariable variable=LDFLAGS]-L{prefix}/lib", out_lines)
-        self.assertIn(f"##vso[task.setvariable variable=CPPFLAGS]-I{prefix}/include", out_lines)
-        self.assertIn(
-            f"##vso[task.setvariable variable=PKG_CONFIG_PATH]{prefix}/lib/pkgconfig",
-            out_lines,
-        )
+        ldflags = [l for l in out_lines if l.startswith("##vso[task.setvariable variable=LDFLAGS]")]
+        cppflags = [l for l in out_lines if l.startswith("##vso[task.setvariable variable=CPPFLAGS]")]
+        pkgconfig = [
+            l for l in out_lines if l.startswith("##vso[task.setvariable variable=PKG_CONFIG_PATH]")
+        ]
         path_lines = [
             line for line in out_lines if line.startswith("##vso[task.setvariable variable=PATH]")
         ]
+        self.assertEqual(len(ldflags), 1)
+        self.assertEqual(len(cppflags), 1)
+        self.assertEqual(len(pkgconfig), 1)
         self.assertEqual(len(path_lines), 1)
-        expected_prefix = f"##vso[task.setvariable variable=PATH]{prefix}/bin:"
-        self.assertTrue(path_lines[0].startswith(expected_prefix), path_lines[0])
-        rest_path = path_lines[0][len(expected_prefix) :]
         if os.name == "nt":
-            self.assertNotIn(":", rest_path)
-            self.assertTrue(rest_path.endswith(f"/{self.fake_bin.name}"), rest_path)
+            self.assertTrue(ldflags[0].endswith(f"/{self.krb5_prefix.name}/lib"), ldflags[0])
+            self.assertTrue(cppflags[0].endswith(f"/{self.krb5_prefix.name}/include"), cppflags[0])
+            self.assertTrue(
+                pkgconfig[0].endswith(f"/{self.krb5_prefix.name}/lib/pkgconfig"), pkgconfig[0]
+            )
+            path_val = path_lines[0].split("]", 1)[1]
+            parts = path_val.split(":")
+            self.assertEqual(len(parts), 2, path_lines[0])
+            self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+            self.assertTrue(parts[1].endswith(f"/{self.fake_bin.name}"), path_lines[0])
         else:
-            self.assertEqual(rest_path, self.fake_bin.as_posix())
+            prefix = self.krb5_prefix.as_posix()
+            self.assertEqual(ldflags[0], f"##vso[task.setvariable variable=LDFLAGS]-L{prefix}/lib")
+            self.assertEqual(
+                cppflags[0], f"##vso[task.setvariable variable=CPPFLAGS]-I{prefix}/include"
+            )
+            self.assertEqual(
+                pkgconfig[0],
+                f"##vso[task.setvariable variable=PKG_CONFIG_PATH]{prefix}/lib/pkgconfig",
+            )
+            self.assertEqual(
+                path_lines[0],
+                f"##vso[task.setvariable variable=PATH]{prefix}/bin:{self.fake_bin.as_posix()}",
+            )
         self.assertIn("install-rustup", self.call_log.read_text(encoding="utf-8").splitlines())
 
     def test_install_dependencies_preserves_existing_python_home(self) -> None:
@@ -1210,27 +1455,103 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
         _write_exec(self.staging / "python", FAKE_PYTHON)
         _write_exec(self.staging / "pip", FAKE_PIP)
         self._mark_installed("krb5")
+        ready_flag = self.root / "python-ready"
 
         res = self._run_step(
             ".pipeline/templates/install-dependencies.yml",
             "Install MacOS dependencies",
-            extra_env={"FAKE_PYTHON_STAGING": self.staging.as_posix()},
+            extra_env={
+                "FAKE_PYTHON_STAGING": self.staging.as_posix(),
+                "FAKE_PYTHON_READY_FLAG": ready_flag.as_posix(),
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        # Ensure stubs were placed only under <python_prefix>/libexec/bin, never in fake_bin.
+        self.assertFalse((self.fake_bin / "python").exists())
+        self.assertFalse((self.fake_bin / "pip").exists())
+        self.assertTrue((self.python_prefix / "libexec" / "bin" / "python").exists())
+        self.assertEqual(
+            self._read_brew_log(),
+            [
+                "brew|||list --versions python",
+                "brew|1|1|install python",
+                "brew|||--prefix python",
+                "brew|||list --versions krb5",
+                "brew|||--prefix krb5",
+            ],
+        )
+        out_lines = res.stdout.splitlines()
+        self.assertIn("/fake/python/prefix", out_lines)
+        path_lines = [
+            line for line in out_lines if line.startswith("##vso[task.setvariable variable=PATH]")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        parts = path_lines[0].split("]", 1)[1].split(":")
+        self.assertEqual(len(parts), 3, path_lines[0])
+        self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+        self.assertTrue(
+            parts[1].endswith(f"/{self.python_prefix.name}/libexec/bin"), path_lines[0]
+        )
+        self.assertTrue(parts[2].endswith(f"/{self.fake_bin.name}"), path_lines[0])
+
+    def test_install_dependencies_exposes_preinstalled_brew_python_without_reinstalling(
+        self,
+    ) -> None:
+        # Homebrew already has `python` installed, but unversioned `python` is absent from PATH.
+        libexec_bin = self.python_prefix / "libexec" / "bin"
+        _write_exec(libexec_bin / "python", FAKE_PYTHON)
+        _write_exec(libexec_bin / "pip", FAKE_PIP)
+        self._mark_installed("python")
+        self._mark_installed("krb5")
+
+        res = self._run_step(
+            ".pipeline/templates/install-dependencies.yml",
+            "Install MacOS dependencies",
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(
             self._read_brew_log(),
             [
-                "brew|1|1|install python",
+                "brew|||list --versions python",
+                "brew|||--prefix python",
                 "brew|||list --versions krb5",
                 "brew|||--prefix krb5",
             ],
         )
+        self.assertIn("/fake/python/prefix", res.stdout.splitlines())
 
     def test_install_dependencies_fails_closed_on_install_or_prefix_errors(self) -> None:
+        with self.subTest("brew --prefix python fails during fallback"):
+            self._mark_installed("python")
+            self._mark_installed("krb5")
+            res = self._run_step(
+                ".pipeline/templates/install-dependencies.yml",
+                "Install MacOS dependencies",
+                extra_env={"FAKE_PREFIX_FAIL": "python"},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("##vso[task.setvariable", res.stdout)
+
+        with self.subTest("brew --prefix python lacks libexec/bin directory"):
+            self.brew_log.unlink(missing_ok=True)
+            self._mark_installed("python")
+            self._mark_installed("krb5")
+            res = self._run_step(
+                ".pipeline/templates/install-dependencies.yml",
+                "Install MacOS dependencies",
+                extra_env={"FAKE_PYTHON_PREFIX": self.missing_prefix.as_posix()},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Homebrew python libexec/bin not found", res.stderr)
+            self.assertNotIn("##vso[task.setvariable", res.stdout)
+
+        (self.installed_dir / "python").unlink(missing_ok=True)
+        (self.installed_dir / "krb5").unlink(missing_ok=True)
         _write_exec(self.fake_bin / "python", FAKE_PYTHON)
         _write_exec(self.fake_bin / "pip", FAKE_PIP)
 
         with self.subTest("brew install krb5 fails"):
+            self.brew_log.unlink(missing_ok=True)
             res = self._run_step(
                 ".pipeline/templates/install-dependencies.yml",
                 "Install MacOS dependencies",
@@ -1238,7 +1559,10 @@ class MacosBrewStepExecutionTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertNotIn("##vso[task.setvariable", res.stdout)
-            self.assertFalse(self.call_log.exists() and "install-rustup" in self.call_log.read_text(encoding="utf-8"))
+            self.assertFalse(
+                self.call_log.exists()
+                and "install-rustup" in self.call_log.read_text(encoding="utf-8")
+            )
 
         self._mark_installed("krb5")
         with self.subTest("brew --prefix krb5 fails"):

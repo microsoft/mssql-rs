@@ -61,7 +61,16 @@ steps:
   - script: |
       set -euo pipefail
       if ! command -v python >/dev/null 2>&1; then
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python
+        if ! brew list --versions python >/dev/null 2>&1; then
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python
+        fi
+        # Homebrew places unversioned `python`/`pip` shims in `<prefix>/libexec/bin`, not `bin/`.
+        PYTHON_PREFIX="$(brew --prefix python)"
+        if [ -z "$PYTHON_PREFIX" ] || [ ! -d "${PYTHON_PREFIX}/libexec/bin" ]; then
+          echo "##[error]Homebrew python libexec/bin not found under prefix: '${PYTHON_PREFIX}'" >&2
+          exit 1
+        fi
+        export PATH="${PYTHON_PREFIX}/libexec/bin:${PATH}"
       fi
       python --version
       pip --version && pip install pipenv
