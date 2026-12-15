@@ -1378,7 +1378,7 @@ mod tests {
             state ^= state << 17;
             (state % n as u64) as usize
         };
-        let (mut grants, mut deferred, mut refunds) = (0, 0, 0);
+        let (mut grants, mut deferred, mut refunds, mut drop_refunds) = (0, 0, 0, 0);
         let at = Instant::now();
         for step in 0..600u16 {
             let pick = next(sessions.len().max(1));
@@ -1418,7 +1418,9 @@ mod tests {
                     refunds += usize::from(before > 0 && s.granted == 0);
                 }
                 5 if !sessions.is_empty() => {
-                    drop(sessions.swap_remove(pick));
+                    let removed = sessions.swap_remove(pick);
+                    drop_refunds += usize::from(removed.granted > 0);
+                    drop(removed);
                 }
                 _ => {}
             }
@@ -1428,8 +1430,8 @@ mod tests {
         sessions.clear();
         assert_eq!(pool.available(), POOL);
         assert!(
-            grants > 0 && deferred > 0 && refunds > 0,
-            "schedule exercised grants {grants}, deferred {deferred}, refunds {refunds}"
+            grants > 0 && deferred > 0 && refunds > 0 && drop_refunds > 0,
+            "schedule exercised grants {grants}, deferred {deferred}, refunds {refunds}, drop_refunds {drop_refunds}"
         );
     }
 
@@ -1734,122 +1736,164 @@ mod tests {
         ];
 
         let payload_buf = vec![0x5Au8; 4096];
+        let mut valid_sends = 0u32;
+        let mut rejected_sends = 0u32;
+        let mut recv_copied = 0u32;
+        let mut recv_taken = 0u32;
+        let mut recv_empty = 0u32;
+        let mut consumed_packets = 0u32;
+        let mut acks_sent = 0u32;
+        let mut peer_acks = 0u32;
+        let mut growth_events = 0u32;
+        let mut growth_reclaims = 0u32;
+        let mut send_wraps = 0u32;
+        let mut recv_wraps = 0u32;
+        let mut client_first_closes = 0u32;
+        let mut server_first_closes = 0u32;
+
         for step in 0..600u32 {
             let idx = (next_u64() as usize) % sessions.len();
-            let op = next_u64() % 10;
             let h = &mut sessions[idx];
-            match op {
-                // Valid outbound DATA
-                0..=1 => {
-                    if h.core.try_reserve_send() {
-                        let len = ((next_u64() % 512) as usize) + 1;
-                        let hdr = h.core.stamp_data(len).unwrap();
-                        h.check_header(&hdr);
-                    }
+            if step > 0 && step % 60 == 0 {
+                // Periodic close & recycle overrides the random op so both FIN
+                // orderings are guaranteed to run across wraparound sessions.
+                let sid = h.core.sid;
+                let had_growth = h.core.granted_growth() > 0;
+                if (step / 60) % 2 == 0 {
+                    assert!(h.core.mark_closing());
+                    let (fin, recycle) = h.core.stamp_fin().unwrap();
+                    h.check_header(&fin);
+                    assert!(!recycle);
+                    let peer_fin = SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
+                    let out = h.core.on_recv_fin(&peer_fin).unwrap();
+                    assert!(out.recycle_sid);
+                    assert_eq!(h.core.state, SmpSessionState::Closed);
+                    client_first_closes += 1;
+                } else {
+                    let peer_fin = SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
+                    h.core.on_recv_fin(&peer_fin).unwrap();
+                    while h.core.consume_recv_packet(|| h.now).is_some() {}
+                    assert!(h.core.mark_closing());
+                    let (fin, recycle) = h.core.stamp_fin().unwrap();
+                    h.check_header(&fin);
+                    assert!(recycle);
+                    assert_eq!(h.core.state, SmpSessionState::Closed);
+                    server_first_closes += 1;
                 }
-                // Rejected outbound DATA (unencodable payload_len) must not perturb state
-                2 => {
-                    if h.core.try_reserve_send() {
-                        let before = (
-                            h.core.seq_num_for_send,
-                            h.core.last_high_water_for_recv,
-                            h.core.block_packets,
-                            h.core.block_bytes,
-                            h.core.block_start,
-                        );
-                        assert!(matches!(
-                            h.core.stamp_data(usize::MAX),
-                            Err(Error::ProtocolError(_))
-                        ));
-                        assert_eq!(
-                            (
+                assert_eq!(h.core.granted_growth(), 0);
+                if had_growth {
+                    growth_reclaims += 1;
+                }
+                *h = SessionHarness::open(sid, &pool, u32::MAX - 3, h.now);
+            } else {
+                let op = next_u64() % 9;
+                match op {
+                    // Valid outbound DATA
+                    0..=1 => {
+                        if h.core.try_reserve_send() {
+                            let prev_seq = h.last_sent_seq;
+                            let len = ((next_u64() % 512) as usize) + 1;
+                            let hdr = h.core.stamp_data(len).unwrap();
+                            h.check_header(&hdr);
+                            if prev_seq == u32::MAX && hdr.seqnum == 0 {
+                                send_wraps += 1;
+                            }
+                            valid_sends += 1;
+                        }
+                    }
+                    // Rejected outbound DATA (unencodable payload_len) must not perturb state
+                    2 => {
+                        if h.core.try_reserve_send() {
+                            let before = (
                                 h.core.seq_num_for_send,
                                 h.core.last_high_water_for_recv,
                                 h.core.block_packets,
                                 h.core.block_bytes,
                                 h.core.block_start,
-                            ),
-                            before,
-                            "step {step}: rejected stamp_data mutated state"
-                        );
-                    }
-                }
-                // Inbound DATA (alternating copied arena vs taken read-buffer payload)
-                3..=5 => {
-                    let next_recv = h.peer_sent_seq.wrapping_add(1);
-                    if h.core.state == SmpSessionState::Established
-                        && seq_le(next_recv, h.last_advertised_wndw)
-                    {
-                        let len = if next_u64() % 5 == 0 {
-                            0
-                        } else {
-                            ((next_u64() % 4) as usize + 1) * 1024
-                        };
-                        let hdr =
-                            SmpHeader::data(h.core.sid, len, next_recv, h.peer_high_water).unwrap();
-                        let res = if step % 2 == 0 {
-                            h.core.on_recv_data(&hdr, &payload_buf[..len])
-                        } else {
-                            h.core.on_recv_taken_data(
-                                &hdr,
-                                Bytes::copy_from_slice(&payload_buf[..len]),
-                            )
-                        };
-                        res.unwrap();
-                        h.peer_sent_seq = next_recv;
-                    }
-                }
-                // Consume received packet (fast or slow clock) + emit ACK if due
-                6..=7 => {
-                    let gap = if next_u64() % 3 == 0 {
-                        Duration::from_millis(50)
-                    } else {
-                        Duration::from_micros(5)
-                    };
-                    h.now += gap;
-                    let now = h.now;
-                    if let Some((_, should_ack)) = h.core.consume_recv_packet(|| now)
-                        && should_ack
-                        && let Some(ack) = h.core.stamp_ack_if_needed()
-                    {
-                        h.check_header(&ack);
-                    }
-                }
-                // Peer ACK granting send credit
-                8 => {
-                    if h.core.state == SmpSessionState::Established {
-                        h.peer_high_water = h.peer_high_water.wrapping_add(2);
-                        let ack = SmpHeader::ack(h.core.sid, h.peer_sent_seq, h.peer_high_water);
-                        h.core.on_recv_ack(&ack).unwrap();
-                    }
-                }
-                // Periodic close & recycle (alternating client-first vs server-first FIN)
-                _ => {
-                    if step > 0 && step % 60 == 0 {
-                        let sid = h.core.sid;
-                        if (step / 60) % 2 == 0 {
-                            if h.core.mark_closing()
-                                && let Some((fin, recycle)) = h.core.stamp_fin()
-                            {
-                                h.check_header(&fin);
-                                assert!(!recycle);
-                                let peer_fin =
-                                    SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
-                                let out = h.core.on_recv_fin(&peer_fin).unwrap();
-                                assert!(out.recycle_sid);
-                                assert_eq!(h.core.state, SmpSessionState::Closed);
-                            }
-                        } else {
-                            let peer_fin = SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
-                            h.core.on_recv_fin(&peer_fin).unwrap();
-                            while h.core.consume_recv_packet(|| h.now).is_some() {}
-                            assert!(h.core.mark_closing());
-                            let (fin, recycle) = h.core.stamp_fin().unwrap();
-                            h.check_header(&fin);
-                            assert!(recycle);
-                            assert_eq!(h.core.state, SmpSessionState::Closed);
+                            );
+                            assert!(matches!(
+                                h.core.stamp_data(usize::MAX),
+                                Err(Error::ProtocolError(_))
+                            ));
+                            assert_eq!(
+                                (
+                                    h.core.seq_num_for_send,
+                                    h.core.last_high_water_for_recv,
+                                    h.core.block_packets,
+                                    h.core.block_bytes,
+                                    h.core.block_start,
+                                ),
+                                before,
+                                "step {step}: rejected stamp_data mutated state"
+                            );
+                            rejected_sends += 1;
                         }
-                        *h = SessionHarness::open(sid, &pool, u32::MAX - 3, h.now);
+                    }
+                    // Inbound DATA (alternating copied arena vs taken read-buffer payload)
+                    3..=5 => {
+                        let prev_recv = h.peer_sent_seq;
+                        let next_recv = prev_recv.wrapping_add(1);
+                        if h.core.state == SmpSessionState::Established
+                            && seq_le(next_recv, h.last_advertised_wndw)
+                        {
+                            let len = if next_u64() % 5 == 0 {
+                                0
+                            } else {
+                                ((next_u64() % 4) as usize + 1) * 1024
+                            };
+                            let hdr =
+                                SmpHeader::data(h.core.sid, len, next_recv, h.peer_high_water)
+                                    .unwrap();
+                            let res = if step % 2 == 0 {
+                                recv_copied += 1;
+                                h.core.on_recv_data(&hdr, &payload_buf[..len])
+                            } else {
+                                recv_taken += 1;
+                                h.core.on_recv_taken_data(
+                                    &hdr,
+                                    Bytes::copy_from_slice(&payload_buf[..len]),
+                                )
+                            };
+                            res.unwrap();
+                            if len == 0 {
+                                recv_empty += 1;
+                            }
+                            if prev_recv == u32::MAX && next_recv == 0 {
+                                recv_wraps += 1;
+                            }
+                            h.peer_sent_seq = next_recv;
+                        }
+                    }
+                    // Consume received packet (fast or slow clock) + emit ACK if due
+                    6..=7 => {
+                        let gap = if next_u64() % 3 == 0 {
+                            Duration::from_millis(50)
+                        } else {
+                            Duration::from_micros(5)
+                        };
+                        h.now += gap;
+                        let now = h.now;
+                        let granted_before = h.core.granted_growth();
+                        if let Some((_, should_ack)) = h.core.consume_recv_packet(|| now) {
+                            consumed_packets += 1;
+                            if h.core.granted_growth() > granted_before {
+                                growth_events += 1;
+                            }
+                            if should_ack && let Some(ack) = h.core.stamp_ack_if_needed() {
+                                h.check_header(&ack);
+                                acks_sent += 1;
+                            }
+                        }
+                    }
+                    // Peer ACK granting send credit
+                    _ => {
+                        if h.core.state == SmpSessionState::Established {
+                            h.peer_high_water = h.peer_high_water.wrapping_add(2);
+                            let ack =
+                                SmpHeader::ack(h.core.sid, h.peer_sent_seq, h.peer_high_water);
+                            h.core.on_recv_ack(&ack).unwrap();
+                            peer_acks += 1;
+                        }
                     }
                 }
             }
@@ -1862,6 +1906,31 @@ mod tests {
                 "step {step}: growth pool conservation violated"
             );
         }
+
+        // Verify every arm of the seeded schedule actually executed (no vacuous branches).
+        assert!(valid_sends > 0, "expected outbound DATA sends");
+        assert!(rejected_sends > 0, "expected rejected stamp_data calls");
+        assert!(recv_copied > 0, "expected arena-copied inbound DATA");
+        assert!(recv_taken > 0, "expected taken-buffer inbound DATA");
+        assert!(recv_empty > 0, "expected zero-byte inbound DATA");
+        assert!(consumed_packets > 0, "expected consumed inbound packets");
+        assert!(acks_sent > 0, "expected outbound ACKs");
+        assert!(peer_acks > 0, "expected inbound peer ACKs");
+        assert!(growth_events > 0, "expected window growth events");
+        assert!(growth_reclaims > 0, "expected growth reclaims on close");
+        assert_eq!(
+            client_first_closes, 4,
+            "expected client-first FIN closes at steps 120, 240, 360, 480"
+        );
+        assert_eq!(
+            server_first_closes, 5,
+            "expected server-first FIN closes at steps 60, 180, 300, 420, 540"
+        );
+        assert!(send_wraps > 0, "expected send SEQNUM to wrap past u32::MAX");
+        assert!(
+            recv_wraps > 0,
+            "expected receive SEQNUM to wrap past u32::MAX"
+        );
 
         // Verify wraparound actually occurred on both send and receive counters.
         assert!(
