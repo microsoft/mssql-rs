@@ -45,12 +45,20 @@ thread or review id, PR, file:line or scope, class, severity, owner, decision).
 
 - **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
   included, are sometimes wrong, so never fix a claim you haven't reproduced.
+  - For an unthreaded **"Needs a closer look" + "No open issues"** callout, do not dismiss the
+    concern as an environment or scope limitation without genuine empirical effort. Before choosing
+    `track` or `decline`, check what can be verified directly — locally installed reference
+    drivers (such as `.NET` / `Microsoft.Data.SqlClient`), live SQL Server, cross-crate decoding
+    tests, or real wire/multi-packet fixtures — and run an empirical probe to either prove the
+    behavior or uncover and fix a real defect.
 - **Decision:**
   - `fix` (follow steps 2–5 for both inline threads and verified unthreaded summary defects);
   - `dedupe` (the same class as another finding, so link that thread or review);
-  - `track` (out of scope: open an issue with a repro);
-  - `decline` (evidence required — including an unthreaded summary that only flags intentional
-    scope or human-review focus rather than a defect).
+  - `track` (out of scope: open an issue with a repro; for an unthreaded summary callout, only
+    after exhausting feasible empirical checks and citing the concrete probe evidence or local
+    checks run);
+  - `decline` (evidence required; for an unthreaded summary callout, only after exhausting
+    feasible empirical checks and citing the concrete probe evidence or local checks run).
 - **Severity:**
   - High: wrong results, a hang, a panic, data loss, or security.
   - Medium: incorrect edge behavior or misleading docs.
@@ -147,11 +155,13 @@ than one reasonable fix (including fixes suggested by the reviewer), and omit it
 findings. Keep the other bullets brief; **Alternatives considered** may use concise sub-bullets
 when comparing multiple options.
 
-For `decline`, give only **Decision** and **Evidence** bullets (including the non-defect rationale
-when an unthreaded summary only flags intentional scope or human-review focus); for `dedupe`, link
-the owning thread or review; for `track`, link the tracking issue and state why it is out of scope
-— none of these use **Alternatives considered**. Resolve a `fix` thread — or record an unthreaded
-summary `fix` disposition — only after the fix is pushed and its validation is green.
+For `decline`, give only **Decision** and **Evidence** bullets; for `dedupe`, link the owning
+thread or review; for `track`, link the tracking issue and state why it is out of scope — none of
+these use **Alternatives considered**. When recording `track` or `decline` for an unthreaded
+**"Needs a closer look" + "No open issues"** callout, cite the concrete empirical probe
+(command/fixture and result) or the feasible local checks exhausted before closing it. Resolve a
+`fix` thread — or record an unthreaded summary `fix` disposition — only after the fix is pushed
+and its validation is green.
 
 After a round, give the author one summary: per PR, counts by decision and escape class, plus the
 preventions that landed, listed by home (file and section).
@@ -164,7 +174,9 @@ preventions that landed, listed by home (file and section).
   triage row and a decision.
 - No inline thread is resolved without a pushed, validated fix or a stated reason, and every
   triaged unthreaded summary finding has its disposition recorded in the PR description or a
-  concise PR comment (for `fix`, only after the fix is pushed and its validation is green).
+  concise PR comment (for `fix`, only after the fix is pushed and its validation is green; for
+  `track` or `decline`, only after exhausting feasible empirical checks and citing the concrete
+  probe evidence or local checks run).
 - Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
 - A prevention landed in the same change for every escaped class.
 - Prevention names a pattern and a guidance home, never a specific test or function.
