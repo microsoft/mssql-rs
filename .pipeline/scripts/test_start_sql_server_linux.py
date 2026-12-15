@@ -839,12 +839,12 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             "bash scripts/start-sql-server-linux.sh pull",
             extra_env={
                 "MOCK_PULL_HANG_SECONDS": "10",
-                "PULL_BUDGET_SECONDS": "1",
+                "PULL_BUDGET_SECONDS": "2",
                 "MAX_PULL_ATTEMPTS": "3",
             },
             timeout=15,
         )
-        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertLess(time.monotonic() - started, 8.0)
         self.assertIn("timed out", res.stdout)
         self.assertIn("'docker' exceeded", res.stdout)
@@ -987,7 +987,7 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "SQL_PASSWORD": "Aa1!Password1234567890ab",
                 "MOCK_EXEC_HANG_SECONDS": "20",
                 "READY_TIMEOUT_SECONDS": "5",
-                "START_BUDGET_SECONDS": "12",
+                "START_BUDGET_SECONDS": "14",
                 "MAX_START_ATTEMPTS": "1",
                 "PROBE_EXEC_TIMEOUT_SECONDS": "1",
                 "PROBE_INTERVAL_SECONDS": "0",
@@ -996,9 +996,10 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
         )
         duration = time.monotonic() - started
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(duration, 18.0)
+        self.assertLess(duration, 13.0)
+        self.assertIn("probe 1 failed", res.stdout)
         self.assertIn("did not answer before attempt 1 deadline", res.stdout)
-        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 1)
+        self.assertGreaterEqual(len([c for c in self._docker_calls() if c[0] == "exec"]), 2)
         self.assertTrue((self.state / "container_removed").exists())
 
     def test_start_charges_launch_delay_against_absolute_start_budget(self) -> None:
@@ -1067,12 +1068,12 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "SQL_PASSWORD": password,
                 "MOCK_IMAGE_INSPECT_HANG_SECONDS": "15",
                 "DOCKER_OP_TIMEOUT_SECONDS": "1",
-                "START_BUDGET_SECONDS": "5",
+                "START_BUDGET_SECONDS": "12",
             },
-            timeout=12,
+            timeout=14,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 12.0)
+        self.assertLess(time.monotonic() - started, 8.0)
         self.assertIn("image inspect", res.stdout)
         self.assertIn("timed out", res.stdout)
         self.assertFalse(any(c[0] == "run" for c in self._docker_calls()))
@@ -1092,14 +1093,14 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
             extra_env={
                 "SQL_PASSWORD": password,
                 "MOCK_RUN_HANG_SECONDS": "15",
-                "READY_TIMEOUT_SECONDS": "1",
-                "START_BUDGET_SECONDS": "5",
+                "READY_TIMEOUT_SECONDS": "3",
+                "START_BUDGET_SECONDS": "12",
                 "MAX_START_ATTEMPTS": "1",
             },
-            timeout=12,
+            timeout=14,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 12.0)
+        self.assertLess(time.monotonic() - started, 10.0)
         self.assertIn("docker run timed out", res.stdout)
         self.assertTrue((self.state / "container_removed").exists())
         self.assertFalse((self.state / "containers" / "sqlserver-image-hold").exists())
@@ -1116,17 +1117,17 @@ class StartSqlServerLinuxScriptTests(unittest.TestCase):
                 "MOCK_CRASH_UNTIL_ATTEMPT": "1",
                 "MOCK_LOGS_HANG_SECONDS": "20",
                 "MOCK_CLEANUP_RM_HANG_SECONDS": "20",
-                "DOCKER_OP_TIMEOUT_SECONDS": "5",
+                "DOCKER_OP_TIMEOUT_SECONDS": "12",
                 "DIAGNOSTICS_TIMEOUT_SECONDS": "1",
                 "CLEANUP_TIMEOUT_SECONDS": "1",
                 "START_BUDGET_SECONDS": "15",
                 "MAX_START_ATTEMPTS": "1",
                 "PROBE_INTERVAL_SECONDS": "0",
             },
-            timeout=18,
+            timeout=16,
         )
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertLess(time.monotonic() - started, 18.0)
+        self.assertLess(time.monotonic() - started, 11.0)
         self.assertIn("no longer running", res.stdout)
         self.assertIn("'docker' exceeded", res.stdout)
 

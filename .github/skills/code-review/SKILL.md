@@ -588,7 +588,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   budget without relying on incidental polling overhead. Also audit the wall-clock cost of new
   serial CI helper tests: mocked tests hitting production poll/kill-grace sleeps (`sleep 2` /
   `sleep 5`) can add minutes to the job's critical path instead of using validated fast overrides
-  and minimal budget-exceeding delays.
+  and minimal budget-exceeding delays. When shrinking test budgets on whole-second clocks
+  (`date +%s`), check that no `1s` budget can truncate to `0` before the tested command starts on
+  slower shells (such as Windows Git Bash) and that elapsed ceilings still fail if a mutant
+  substitutes a sibling timeout knob.
 
 ## Reviewing Alongside Other Reviewers
 

@@ -154,6 +154,20 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Fix:* size injected delays so their sum exceeds the budget independently of polling latency,
     and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
     deadline to a fresh per-phase budget and confirm the test catches it.
+    Two related timing-test traps appear when shrinking budgets to speed up tests:
+    - **Whole-second clock truncation:** a `1s` budget on an integer-second clock (such as
+      `date +%s`) can drop to `0s` before the timed command starts when a second boundary falls
+      between reading the clock and computing remaining time — passing on fast Linux while
+      flaking or always failing on slower shells. *Audit question:* can a single clock tick or
+      preceding command reduce the remaining budget to `0` before the target call runs? *Fix:*
+      leave at least `2s` before a single call (or `>= 3s` when a preceding command shares the
+      window) and verify with repeat runs on the slower host.
+    - **Undistinguished sibling timeout knobs:** raising a sibling timeout or keeping an elapsed
+      upper bound wider than a sibling timeout lets a mutant that substitutes the sibling knob
+      pass silently. *Audit question:* after any budget edit, does replacing the tested timeout
+      knob with each sibling knob exceed the test's elapsed bound or break a phase assertion?
+      *Fix:* set sibling timeouts strictly above the elapsed ceiling (or assert phase-specific
+      retries) and re-falsify every sibling-knob substitution mutant after tightening budgets.
 13. **Self-counted reuse.** A reuse or caching test asserts only the cache's own hit and miss
     counters, which cannot see the reused resource reallocated, re-created or grown on a hit.
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
