@@ -5011,6 +5011,71 @@ mod tests {
     }
 
     #[test]
+    fn variant_vector_bindings_defer_validation_until_a_value_is_read() {
+        use crate::api::odbc_types::SQL_C_SS_VECTOR;
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+        use mssql_tds::test_client_support::col_metadata;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::SsVariant;
+        columns[0].type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client =
+            tds_client_from_tokens(vec![col_metadata(columns.clone()), done_select_no_more()]);
+        dbc.runtime
+            .block_on(client.execute("SELECT CAST(NULL AS sql_variant) WHERE 1=0".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(columns);
+        }
+        let mut output = [0xcc_u8; 16];
+        let mut indicator = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    output.as_mut_ptr().cast(),
+                    output.len() as SqlLen,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_NO_DATA
+        );
+        assert_eq!(indicator, -7);
+        assert_eq!(output, [0xcc; 16]);
+
+        let ard = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ard()) };
+        let binding = ColumnBinding::from_record(1, &ard.inner.lock().unwrap().records[0]).unwrap();
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Null, TextOutput::UTF8) },
+            RowOutcome::Success
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Int(42), TextOutput::UTF8) },
+            RowOutcome::Error(RowIssue::Restricted)
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(output, [0xcc; 16]);
+    }
+
+    #[test]
     fn max_rows_bounds_the_whole_row_dispatch_loop() {
         let h = TestHandles::with_env_dbc_stmt();
         h.mark_dbc_connected();

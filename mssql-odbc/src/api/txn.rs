@@ -3523,6 +3523,7 @@ mod tests {
                 "deferred_cancel",
                 "deferred_conversion",
                 "mixed_admission",
+                "streaming_admission",
                 "admitted_refusal",
             ]
             .map(|failure| (prepared, failure))
@@ -3603,7 +3604,7 @@ mod tests {
             };
             assert_eq!(rc, SQL_SUCCESS);
             let mut text_indicator = SQL_DATA_AT_EXEC;
-            if failure == "mixed_admission" {
+            if matches!(failure, "mixed_admission" | "streaming_admission") {
                 assert_eq!(SQL_SUCCESS, unsafe {
                     crate::api::SQLBindParameter(
                         h.stmt,
@@ -3619,7 +3620,7 @@ mod tests {
                     )
                 });
             }
-            let sql: Vec<u16> = if failure == "mixed_admission" {
+            let sql: Vec<u16> = if matches!(failure, "mixed_admission" | "streaming_admission") {
                 "SELECT ?, ?"
             } else {
                 "SELECT ?"

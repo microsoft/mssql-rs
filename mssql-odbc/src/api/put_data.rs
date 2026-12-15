@@ -893,6 +893,8 @@ unsafe fn put_vector_contribution(
     }
     // SendParamList checks the declared total before the pieces check
     // (sqlccmd.cpp:4539-4553), so overflow is 22026 rather than HY019.
+    // A Driver Manager ends the sequence after either error, so the driver
+    // ends it too (parity registry entry 54).
     if strlen_or_ind > 0
         && let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
         && dae

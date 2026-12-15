@@ -1701,29 +1701,17 @@ msodbcsql build is measured.
     drivers declare ordinary input as `varchar(max)` NULL, ignoring
     `ColumnSize` and `DecimalDigits` (`odbc/sqlccmd.cpp:7289-7300`). This driver
     keeps the IPD's vector type and dimension instead of mutating its type to
-    `varchar`, so `SQL_CA_SS_VECTOR_DIMENSION` remains readable. A later
-    indicator change between this NULL and typed data-at-execution also
-    invalidates a prepared declaration without requiring a rebind, including
-    separate indicator and octet-length pointers (the latter selects DAE).
-    NULL-pointer vector arrays conservatively invalidate cached declarations:
-    their declaration-producing row is unknown until conversion, and can follow
-    ignored or failed rows. The next scalar execute also re-declares. A NULL
-    with a struct still uses its struct shape, and a NULL supplied through
-    `SQLPutData` still uses the binding's vector shape. TVP cells are unchanged.
+    `varchar`, so `SQL_CA_SS_VECTOR_DIMENSION` remains readable without
+    changing the application binding. A NULL with a struct and a NULL supplied
+    through `SQLPutData` remain typed vectors. TVP cells are unchanged.
 
-    **Evidence level: measured.** Retail 18.7.1.1
-    (`SQL_DRIVER_VER=18.07.0001`) and this driver on Windows x64 against Azure SQL with v2:
-    24 native C++ cases agree on result metadata and untouched NULL output
-    buffers (both C types, prepared/direct, shapes `(0,0)`, `(28,0)`,
-    `(28,7)`, and `SELECT ?`/`SELECT CAST(? AS vector(3))`). Before the fix,
-    `SELECT ?` reported size 28 here instead of 0. The declaration fix is tracked
-    in [AB#52026](https://dev.azure.com/SqlClientDrivers/mssql-rs/_workitems/edit/52026)
-    and pinned by `null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed`,
-    `null_pointer_vector_indicator_changes_reprepare_without_rebinding`, and
+    **Evidence level: measured** for ordinary NULL result metadata and
+    untouched output buffers: retail 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`)
+    and this driver, Windows x64 against Azure SQL with v2. The IPD-type
+    difference is source-based. Pinned by
+    `null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed` and
     `VectorTest.NullValuePointerIgnoresVectorShapeForOrdinaryInput`.
-    Prepared-cache edge regressions also cover
-    `null_pointer_vector_array_declarations_reprepare_before_reuse` and
-    `null_pointer_vector_separate_octet_length_changes_reprepare`.
+    Tracked in [AB#52026](https://dev.azure.com/SqlClientDrivers/mssql-rs/_workitems/edit/52026).
     Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
@@ -1771,10 +1759,8 @@ msodbcsql build is measured.
     Two cases differ:
     - A struct put with a different dimension or base type: msodbcsql sends
       it under the binding's declaration, and the server fails the final
-      `SQLParamData` with `42000` (42204 "The vector dimensions 4 and 3 do
-      not match", or 42206 "Bad Header" for a FLOAT16 struct on a FLOAT32
-      binding). mssql-tds checks every vector against its declaration before
-      sending, so this driver fails the same call with `22027` for the
+      `SQLParamData` with `42000`. This driver validates before sending and
+      fails the same call with `22027` for the
       dimension or `22029` for the base type.
     - `SQL_LEN_DATA_AT_EXEC(0)`, which is -100: msodbcsql's vector code
       compares strictly below that value (`:7699`, `:7712`). So there it
@@ -1784,13 +1770,12 @@ msodbcsql build is measured.
       takes the shape from `ColumnSize`, because a data-at-execution value
       pointer is an application token it must not dereference.
 
-    **Evidence level: measured.** Same environment as entry 48, `SELECT ?`
-    through `SQLExecDirect`, `SQLParamData` and `SQLPutData`, covering matching,
-    wrong-dimension and wrong-base-type puts, `SQL_LEN_DATA_AT_EXEC(n)` with a
-    matching and a mismatching `n`, and -100 with a zeroed and a valid token
-    struct. msodbcsql retains the binding's IPD dimension even when a deferred
-    value is rejected; this driver restores its previous dimension if the
-    deferred execution fails before request admission (entry 53). Pinned by
+    msodbcsql retains the binding's IPD dimension after a deferred value is
+    rejected; this driver's pre-admission rollback is described in entry 53.
+
+    **Evidence level: measured.** Same environment as entry 48, direct
+    data-at-execution calls with matching and mismatching shapes and lengths.
+    Pinned by
     `a_data_at_exec_vector_is_shaped_by_its_binding` and
     `a_data_at_exec_vector_skips_the_struct_check`
     (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
@@ -1834,33 +1819,24 @@ msodbcsql build is measured.
     send re-declares without the record; the value sent is correct either
     way.
 
-    A request rejected before admission restores the previous IPD dimensions;
-    a request admitted and then refused with `22031` retains the new ones.
-    Deferred data-at-execution retains the rollback snapshot until its final
-    `SQLParamData`, including cancellation before sending. All-ignored arrays
-    retain their existing declaration-only dimension update. Pinned by
+    This driver keeps the previous IPD dimensions on pre-admission failure
+    or cancellation, including data-at-execution; admitted requests retain
+    the declared dimensions even on `22031`. All-ignored arrays retain their
+    existing declaration-only dimension update. Pinned by
     `vector_dimensions_follow_request_admission_and_array_declaration`
     (`mssql-odbc/src/api/txn.rs`).
 
-    All-conversion-failed arrays also retain the declaration's dimensions.
-    Measured against retail 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`) on Azure
-    SQL with v2: two three-element structs with null data pointers fail with
-    `22027` for `SQL_C_SS_VECTOR` in both drivers. A struct-sized `BufferLength` records dimension
-    3, while a mismatching struct-plus-elements `BufferLength` leaves a prior
-    dimension of 9 unchanged. The dimensions also agree for `SQL_C_BINARY`;
-    retail returns a misleading `HY090` for the header-only binary value,
-    while this driver retains the specific `22027` vector-buffer error. Pinned by
+    Both drivers retain declaration-time dimensions for
+    all-conversion-failed arrays; a failed struct-size check leaves the prior
+    dimension unchanged. For header-only `SQL_C_BINARY`, retail returns
+    `HY090`, while this driver retains the specific `22027` vector-buffer
+    error. The all-failed case is pinned by
     `VectorTest.AllFailedVectorArraysKeepTheDeclarationDimension`.
 
-    **Evidence level: measured**, except the session-recovery case above,
-    which is a source reading; measuring it needs a session killed between
-    two executes of a prepared vector statement. Same environment as entry
-    48, `SQLPrepare("SELECT ?")` and a first execution with a three-element
-    struct. The re-execute followed a rebind to `ColumnSize` for four
-    elements, a rebind to `DecimalDigits` 1 with a FLOAT16 struct, a rebind
-    and an in-place change to a four-element struct under the same
-    `ColumnSize`, `BufferLength` 40 with indicator 28 and with indicator 40,
-    and `SQL_CA_SS_VECTOR_DIMENSION` set to 9 between executions. Pinned by
+    **Evidence level:** rebind, buffer-size and all-conversion-failed outcomes
+    measured in the environment of entry 48; admission rollback tested with
+    scripted clients; session recovery checked against reference source,
+    not measured live. Rebind and size behavior are pinned by
     `a_vector_value_checks_buffer_length_before_its_shape`
     (`mssql-odbc/src/conversion/param_convert.rs`) and
     `only_a_reused_plan_handle_keeps_the_ipd_vector_dimension` and

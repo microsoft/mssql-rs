@@ -210,6 +210,39 @@ TEST_F(VectorTest, NullValuePointerIgnoresVectorShapeForOrdinaryInput) {
     }
 }
 
+TEST_F(VectorTest, VariantColumnsDeferVectorConversionUntilFetchValues) {
+    RequireVectorType();
+    if (IsSkipped()) return;
+    const std::array<std::pair<const char*, SQLRETURN>, 3> cases = {{
+        {"SELECT CAST(NULL AS sql_variant) WHERE 1=0", SQL_NO_DATA},
+        {"SELECT CAST(NULL AS sql_variant)", SQL_SUCCESS},
+        {"SELECT CAST(1 AS sql_variant)", SQL_ERROR},
+    }};
+    for (const auto& [query, expected] : cases) {
+        SCOPED_TRACE(query);
+        ASSERT_SQL_OK(Exec(query), SQL_HANDLE_STMT, stmt_);
+        std::array<unsigned char, sizeof(SQL_SS_VECTOR_STRUCT)> output = {};
+        output.fill(0x5a);
+        const auto before = output;
+        SQLLEN indicator = 7;
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SS_VECTOR, output.data(),
+                                 output.size(), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(expected, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        if (expected == SQL_ERROR) {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07006");
+        }
+        EXPECT_EQ(expected == SQL_SUCCESS ? SQL_NULL_DATA : 7, indicator);
+        EXPECT_EQ(before, output);
+        if (expected != SQL_NO_DATA) {
+            EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+        }
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
 TEST_F(VectorTest, AllFailedVectorArraysKeepTheDeclarationDimension) {
     RequireVectorType();
     if (IsSkipped()) return;

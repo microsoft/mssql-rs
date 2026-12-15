@@ -70,9 +70,10 @@ pub(crate) fn metadata_dimensions(meta: &ColumnMetadata) -> Option<usize> {
 }
 
 /// msodbcsql's checks for reading `meta` into `target_type`, made from the
-/// column's metadata before any value is read, so a NULL row fails them too:
+/// column's metadata before any value is read, including non-variant NULLs:
 /// `IsValidColumnConversion` (`sqlcresl.cpp:401-404`, `:513-521`) and
 /// `VerifyUserVectorBufferSize` (`sqlcdata.cpp:520-528`, `sqlccurs.cpp:1643`).
+/// `sql_variant` defers validation until its value is read (`sqlcresl.cpp:389-391`).
 /// The size check compares against the column's wire size, which for FLOAT16
 /// is smaller than the buffer the value needs; the value path checks that.
 pub(crate) fn column_target_error(
@@ -80,6 +81,9 @@ pub(crate) fn column_target_error(
     target_type: SqlSmallInt,
     buffer_length: SqlLen,
 ) -> Option<DiagMsg> {
+    if meta.data_type == TdsDataType::SsVariant {
+        return None;
+    }
     let is_vector = meta.data_type == TdsDataType::Vector;
     match target_type {
         SQL_C_CHAR | SQL_C_WCHAR if is_vector => Some(ERR_RESTRICTED_DATA_TYPE),
@@ -94,8 +98,10 @@ pub(crate) fn column_target_error(
     }
 }
 
-/// 07006 rejects the whole fetch; otherwise delivery stops before the first
-/// undersized explicit vector binding. SQL_C_DEFAULT is checked per value.
+/// msodbcsql validates every binding before reading a row (`sqlccurs.cpp:1453`),
+/// so 07006 rejects the whole fetch. It checks a vector buffer's size per row
+/// and stops delivery there (`sqlccurs.cpp:1643-1653`). Both test the bound
+/// C type, so SQL_C_DEFAULT is checked per value instead.
 pub(crate) fn first_undersized_column(
     columns: &[ColumnMetadata],
     bindings: &[crate::handles::stmt::ColumnBinding],

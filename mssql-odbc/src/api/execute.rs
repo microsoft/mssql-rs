@@ -1892,9 +1892,6 @@ mod tests {
         }
     }
 
-    /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
-    /// `DecimalDigits` changes; this driver re-prepares, as for every other
-    /// type (parity registry entry 53).
     #[test]
     fn null_pointer_vector_indicator_changes_reprepare_without_rebinding() {
         use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_NULL_DATA, SQL_SS_VECTOR};
@@ -2148,6 +2145,9 @@ mod tests {
         }
     }
 
+    /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
+    /// `DecimalDigits` changes; this driver re-prepares, as for every other
+    /// type (parity registry entry 53).
     #[test]
     fn a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan() {
         use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
