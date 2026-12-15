@@ -39,7 +39,9 @@ _SCRIPT_KEY_RE = re.compile(
 _DISPLAY_NAME_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?P<dash>-\s+)?displayName:\s*(?P<value>.+?)\s*$"
 )
-_BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?(\d+)?(?:\s+#.*)?$")
+_BLOCK_SCALAR_RE = re.compile(
+    r"^(?P<style>[|>])(?:[+-](?P<ind1>\d+)?|(?P<ind2>\d+)[+-]?)?(?:\s+#.*)?$"
+)
 _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 EXPECTED_PIPELINE_BREW_INSTALLS = frozenset(
@@ -81,8 +83,58 @@ def _unquote_yaml_scalar(raw: str) -> str:
     if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
         return value[1:-1].replace("''", "'")
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        inner = value[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                if nxt == "n":
+                    out.append("\n")
+                elif nxt == "t":
+                    out.append("\t")
+                elif nxt == "r":
+                    out.append("\r")
+                elif nxt in ('"', "\\"):
+                    out.append(nxt)
+                else:
+                    out.append("\\" + nxt)
+                i += 2
+                continue
+            out.append(inner[i])
+            i += 1
+        return "".join(out)
     return value
+
+
+def _fold_yaml_block_lines(content_lines: list[str]) -> str:
+    """Fold YAML 1.2 folded block scalar (`>`) content lines.
+
+    Adjacent non-empty lines at the base block indentation fold into a single
+    space; blank lines between them become newlines; more-indented lines keep
+    their surrounding line breaks verbatim.
+    """
+    if not content_lines:
+        return ""
+    out: list[str] = []
+    empty_run = 0
+    prev_kind: str | None = None  # "normal" or "indented"
+    for line in content_lines:
+        if line == "":
+            empty_run += 1
+            continue
+        kind = "indented" if line[0] in (" ", "\t") else "normal"
+        if prev_kind is None:
+            if empty_run:
+                out.append("\n" * empty_run)
+        elif prev_kind == "normal" and kind == "normal":
+            out.append("\n" * empty_run if empty_run else " ")
+        else:
+            out.append("\n" * (empty_run + 1))
+        out.append(line)
+        empty_run = 0
+        prev_kind = kind
+    return "".join(out)
 
 
 def _find_step_display_name(
@@ -150,9 +202,9 @@ def extract_yaml_script_blocks(path: Path, root: Path) -> list[ScriptBlock]:
 
         block_match = _BLOCK_SCALAR_RE.match(rest)
         if block_match:
-            explicit_indent = (
-                int(block_match.group(1)) if block_match.group(1) is not None else None
-            )
+            style = block_match.group("style")
+            ind_str = block_match.group("ind1") or block_match.group("ind2")
+            explicit_indent = int(ind_str) if ind_str is not None else None
             start_line = i + 2
             content_lines: list[str] = []
             block_indent: int | None = (
@@ -177,27 +229,53 @@ def extract_yaml_script_blocks(path: Path, root: Path) -> list[ScriptBlock]:
             while content_lines and content_lines[-1] == "":
                 content_lines.pop()
             display_name = _find_step_display_name(lines, i, key_col, j)
+            body = (
+                _fold_yaml_block_lines(content_lines)
+                if style == ">"
+                else "\n".join(content_lines)
+            )
             blocks.append(
                 ScriptBlock(
                     rel_path=rel_path,
                     display_name=display_name,
                     start_line=start_line,
-                    text="\n".join(content_lines) + "\n",
+                    text=body + "\n",
                 )
             )
             i = j
             continue
 
-        display_name = _find_step_display_name(lines, i, key_col, i + 1)
+        # Plain or quoted scalar, including YAML multi-line scalar continuations.
+        scalar_lines = [rest]
+        j = i + 1
+        pending_empty = 0
+        while j < len(lines):
+            cand = lines[j]
+            if not cand.strip():
+                pending_empty += 1
+                j += 1
+                continue
+            cand_indent = len(cand) - len(cand.lstrip(" "))
+            if cand_indent <= key_col:
+                break
+            stripped_cand = cand.strip()
+            if stripped_cand.startswith("#") and rest[0] not in ("'", '"'):
+                break
+            scalar_lines.extend([""] * pending_empty)
+            pending_empty = 0
+            scalar_lines.append(stripped_cand)
+            j += 1
+        display_name = _find_step_display_name(lines, i, key_col, j)
+        folded_scalar = _fold_yaml_block_lines(scalar_lines)
         blocks.append(
             ScriptBlock(
                 rel_path=rel_path,
                 display_name=display_name,
                 start_line=i + 1,
-                text=_unquote_yaml_scalar(rest) + "\n",
+                text=_unquote_yaml_scalar(folded_scalar) + "\n",
             )
         )
-        i += 1
+        i = j
     return blocks
 
 
@@ -290,6 +368,15 @@ def _split_shell_segments(line: str) -> list[tuple[str, str]]:
                 continue
             if paren_depth == 0:
                 two = line[i : i + 2]
+                if two == ";;":
+                    seg = "".join(buf).strip()
+                    if seg:
+                        segments.append((leading_op, seg))
+                    segments.append((";", ";;"))
+                    buf = []
+                    leading_op = ";"
+                    i += 2
+                    continue
                 if two in ("&&", "||"):
                     seg = "".join(buf).strip()
                     if seg:
@@ -597,14 +684,27 @@ def _parse_existence_guard(tokens: list[str]) -> tuple[bool, set[str]] | None:
 
 
 @dataclasses.dataclass
-class _IfFrame:
+class _ScopeFrame:
+    kind: str  # "if", "loop", "case"
+    entry_env: dict[str, str]
+    branch_envs: list[dict[str, str]]
+    has_else: bool
     then_guards: set[str]
     else_guards: set[str]
-    branch: str  # "cond", "then", "else"
+    branch: str  # "cond", "then", "else", "body"
     cond_clauses: list[tuple[str, tuple[bool, set[str]] | None]]
 
 
-def _finalize_if_condition(frame: _IfFrame) -> None:
+def _intersect_envs(envs: list[dict[str, str]]) -> dict[str, str]:
+    if not envs:
+        return {}
+    common = dict(envs[0])
+    for other in envs[1:]:
+        common = {k: v for k, v in common.items() if other.get(k) == v}
+    return common
+
+
+def _finalize_if_condition(frame: _ScopeFrame) -> None:
     clauses = frame.cond_clauses
     if not clauses or any(clause is None for _, clause in clauses):
         frame.then_guards = set()
@@ -630,14 +730,146 @@ def _finalize_if_condition(frame: _IfFrame) -> None:
     frame.else_guards = set()
 
 
-def _active_guards(if_stack: list[_IfFrame], or_guards: set[str]) -> set[str]:
+def _count_leading_trailing_subshells(segment: str) -> tuple[int, int]:
+    """Count unmatched leading `(` and trailing `)` subshell delimiters."""
+    s = segment.strip()
+    opens = 0
+    while s.startswith("("):
+        opens += 1
+        s = s[1:].lstrip()
+    closes = 0
+    while s.endswith(")") and not s.endswith("()"):
+        # Avoid stripping the closing `)` of a balanced `$(...)` or `(...)` expression.
+        depth = 0
+        in_single = False
+        in_double = False
+        escaped = False
+        unmatched_close = False
+        for ch in s:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                continue
+            if not in_single and not in_double:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        unmatched_close = True
+        if not unmatched_close:
+            break
+        closes += 1
+        s = s[:-1].rstrip()
+    return opens, closes
+
+
+def _active_guards(scope_stack: list[_ScopeFrame], or_guards: set[str]) -> set[str]:
     guarded = set(or_guards)
-    for frame in if_stack:
+    for frame in scope_stack:
+        if frame.kind != "if":
+            continue
         if frame.branch == "then":
             guarded.update(frame.then_guards)
         elif frame.branch == "else":
             guarded.update(frame.else_guards)
     return guarded
+
+
+def _apply_env_mutation(
+    tokens: list[str],
+    guaranteed_env: dict[str, str],
+    scope_stack: list[_ScopeFrame],
+    *,
+    can_strengthen: bool,
+    can_weaken: bool,
+) -> bool:
+    """Apply shell env-mutating statements to `guaranteed_env`.
+
+    Returns True if `tokens` was completely handled as a pure env mutation
+    (no external command invoked).
+    """
+    if not tokens:
+        return False
+
+    def _weaken_key(key: str, new_val: str | None) -> None:
+        if not can_weaken:
+            return
+        if key in guaranteed_env:
+            if new_val is not None and can_strengthen:
+                guaranteed_env[key] = new_val
+            elif new_val is None or guaranteed_env[key] != new_val:
+                guaranteed_env.pop(key, None)
+        if scope_stack and scope_stack[-1].branch == "cond":
+            entry = scope_stack[-1].entry_env
+            if key in entry and (new_val is None or entry[key] != new_val):
+                entry.pop(key, None)
+
+    head = tokens[0]
+    if head == "export":
+        flags = {t for t in tokens[1:] if t.startswith("-")}
+        args = [t for t in tokens[1:] if not t.startswith("-")]
+        unexport = any("n" in f[1:] for f in flags if not f.startswith("--"))
+        for arg in args:
+            if unexport:
+                _weaken_key(arg.split("=", 1)[0], None)
+                continue
+            m = _ENV_ASSIGN_RE.match(arg)
+            if m:
+                k, v = m.group(1), m.group(2)
+                if can_strengthen:
+                    guaranteed_env[k] = v
+                else:
+                    _weaken_key(k, v)
+        return True
+
+    if head == "unset":
+        for arg in tokens[1:]:
+            if not arg.startswith("-"):
+                _weaken_key(arg, None)
+        return True
+
+    if head in ("declare", "typeset", "local", "readonly"):
+        flags = [t for t in tokens[1:] if t.startswith(("-", "+"))]
+        args = [t for t in tokens[1:] if not t.startswith(("-", "+"))]
+        adds_export = any(
+            f.startswith("-") and not f.startswith("--") and "x" in f[1:]
+            for f in flags
+        )
+        drops_export = any(f.startswith("+") and "x" in f[1:] for f in flags)
+        for arg in args:
+            m = _ENV_ASSIGN_RE.match(arg)
+            if m:
+                k, v = m.group(1), m.group(2)
+                if drops_export:
+                    _weaken_key(k, None)
+                elif adds_export and can_strengthen:
+                    guaranteed_env[k] = v
+                else:
+                    _weaken_key(k, v)
+            elif drops_export:
+                _weaken_key(arg, None)
+        return True
+
+    # Bare shell assignment(s) with no following command (`VAR=`, `VAR=0`, etc.).
+    # Reassigning an already-exported variable updates/clears the exported value
+    # in Bash; assigning an un-exported variable does not export it.
+    if all(_ENV_ASSIGN_RE.match(t) for t in tokens):
+        for tok in tokens:
+            m = _ENV_ASSIGN_RE.match(tok)
+            if m:
+                _weaken_key(m.group(1), m.group(2))
+        return True
+
+    return False
 
 
 def audit_shell_script(
@@ -650,8 +882,8 @@ def audit_shell_script(
 ) -> BrewAuditResult:
     discovered_installs: list[tuple[str, str]] = []
     violations: list[str] = []
-    exported_env: dict[str, str] = dict(inherited_env or {})
-    if_stack: list[_IfFrame] = []
+    guaranteed_env: dict[str, str] = dict(inherited_env or {})
+    scope_stack: list[_ScopeFrame] = []
 
     for line_no, raw_line in _join_logical_lines(script_text, start_line):
         clean_line = _strip_shell_comment(raw_line).strip()
@@ -660,8 +892,10 @@ def audit_shell_script(
 
         or_guards: set[str] = set()
         last_positive_guard: set[str] = set()
+        segments = _split_shell_segments(clean_line)
 
-        for op, segment in _split_shell_segments(clean_line):
+        for seg_idx, (op, segment) in enumerate(segments):
+            next_op = segments[seg_idx + 1][0] if seg_idx + 1 < len(segments) else ""
             if op == "||":
                 or_guards = set(last_positive_guard)
             else:
@@ -671,8 +905,14 @@ def audit_shell_script(
                 if op != "&&":
                     last_positive_guard = set()
 
+            if segment == ";;":
+                if scope_stack and scope_stack[-1].kind == "case":
+                    scope_stack[-1].branch_envs.append(dict(guaranteed_env))
+                    guaranteed_env = dict(scope_stack[-1].entry_env)
+                continue
+
             # Recursively audit any command substitutions inside the segment.
-            sub_guards = _active_guards(if_stack, or_guards) | set(
+            sub_guards = _active_guards(scope_stack, or_guards) | set(
                 inherited_guards or ()
             )
             for sub in _extract_command_substitutions(segment):
@@ -682,21 +922,57 @@ def audit_shell_script(
                     rel_path,
                     start_line=line_no,
                     inherited_guards=sub_guards,
-                    inherited_env=exported_env,
+                    inherited_env=guaranteed_env,
                 )
                 discovered_installs.extend(sub_res.discovered_installs)
                 violations.extend(sub_res.violations)
 
+            sub_opens, sub_closes = _count_leading_trailing_subshells(segment)
+            for _ in range(sub_opens):
+                scope_stack.append(
+                    _ScopeFrame(
+                        kind="subshell",
+                        entry_env=dict(guaranteed_env),
+                        branch_envs=[],
+                        has_else=False,
+                        then_guards=set(),
+                        else_guards=set(),
+                        branch="body",
+                        cond_clauses=[],
+                    )
+                )
+
+            in_pipeline = op == "|" or next_op == "|"
             tokens = _tokenize_simple_command(segment)
             if not tokens:
+                for _ in range(sub_closes):
+                    if scope_stack and scope_stack[-1].kind == "subshell":
+                        guaranteed_env = dict(scope_stack.pop().entry_env)
                 continue
 
-            # Consume leading shell control keywords (`if`, `elif`, `then`, `else`, `fi`, `do`, `done`).
-            while tokens and tokens[0] in ("if", "elif", "then", "else", "fi", "do", "done"):
+            # Consume leading shell control keywords and maintain branch-safe env snapshots.
+            while tokens and tokens[0] in (
+                "if",
+                "elif",
+                "then",
+                "else",
+                "fi",
+                "for",
+                "while",
+                "until",
+                "do",
+                "done",
+                "case",
+                "esac",
+            ):
                 kw = tokens.pop(0)
                 if kw == "if":
-                    if_stack.append(
-                        _IfFrame(
+                    scope_stack.append(
+                        _ScopeFrame(
+                            kind="if",
+                            entry_env=dict(guaranteed_env),
+                            branch_envs=[],
+                            has_else=False,
                             then_guards=set(),
                             else_guards=set(),
                             branch="cond",
@@ -704,43 +980,112 @@ def audit_shell_script(
                         )
                     )
                 elif kw == "elif":
-                    if if_stack:
-                        if_stack[-1].branch = "cond"
-                        if_stack[-1].cond_clauses = []
-                        if_stack[-1].then_guards = set()
-                        if_stack[-1].else_guards = set()
+                    if scope_stack and scope_stack[-1].kind == "if":
+                        frame = scope_stack[-1]
+                        frame.branch_envs.append(dict(guaranteed_env))
+                        guaranteed_env = dict(frame.entry_env)
+                        frame.branch = "cond"
+                        frame.cond_clauses = []
+                        frame.then_guards = set()
+                        frame.else_guards = set()
                 elif kw == "then":
-                    if if_stack and if_stack[-1].branch == "cond":
-                        _finalize_if_condition(if_stack[-1])
-                        if_stack[-1].branch = "then"
+                    if (
+                        scope_stack
+                        and scope_stack[-1].kind == "if"
+                        and scope_stack[-1].branch == "cond"
+                    ):
+                        frame = scope_stack[-1]
+                        _finalize_if_condition(frame)
+                        frame.branch = "then"
+                        guaranteed_env = dict(frame.entry_env)
                 elif kw == "else":
-                    if if_stack:
-                        if_stack[-1].branch = "else"
+                    if scope_stack and scope_stack[-1].kind == "if":
+                        frame = scope_stack[-1]
+                        frame.branch_envs.append(dict(guaranteed_env))
+                        frame.has_else = True
+                        frame.branch = "else"
+                        guaranteed_env = dict(frame.entry_env)
                 elif kw == "fi":
-                    if if_stack:
-                        if_stack.pop()
+                    if scope_stack and scope_stack[-1].kind == "if":
+                        frame = scope_stack.pop()
+                        frame.branch_envs.append(dict(guaranteed_env))
+                        if not frame.has_else:
+                            frame.branch_envs.append(dict(frame.entry_env))
+                        guaranteed_env = _intersect_envs(frame.branch_envs)
+                elif kw in ("for", "while", "until"):
+                    scope_stack.append(
+                        _ScopeFrame(
+                            kind="loop",
+                            entry_env=dict(guaranteed_env),
+                            branch_envs=[dict(guaranteed_env)],
+                            has_else=False,
+                            then_guards=set(),
+                            else_guards=set(),
+                            branch="cond",
+                            cond_clauses=[],
+                        )
+                    )
+                elif kw == "do":
+                    if scope_stack and scope_stack[-1].kind == "loop":
+                        scope_stack[-1].branch = "body"
+                        guaranteed_env = dict(scope_stack[-1].entry_env)
+                elif kw == "done":
+                    if scope_stack and scope_stack[-1].kind == "loop":
+                        frame = scope_stack.pop()
+                        frame.branch_envs.append(dict(guaranteed_env))
+                        guaranteed_env = _intersect_envs(frame.branch_envs)
+                elif kw == "case":
+                    scope_stack.append(
+                        _ScopeFrame(
+                            kind="case",
+                            entry_env=dict(guaranteed_env),
+                            branch_envs=[dict(guaranteed_env)],
+                            has_else=False,
+                            then_guards=set(),
+                            else_guards=set(),
+                            branch="body",
+                            cond_clauses=[],
+                        )
+                    )
+                    # Remainder of `case <word> in` is not a command.
+                    tokens = []
+                elif kw == "esac":
+                    if scope_stack and scope_stack[-1].kind == "case":
+                        frame = scope_stack.pop()
+                        frame.branch_envs.append(dict(guaranteed_env))
+                        guaranteed_env = _intersect_envs(frame.branch_envs)
 
             if not tokens:
+                for _ in range(sub_closes):
+                    if scope_stack and scope_stack[-1].kind == "subshell":
+                        guaranteed_env = dict(scope_stack.pop().entry_env)
                 continue
 
-            # Track `export VAR=VAL` and `unset VAR`.
-            if tokens[0] == "export":
-                for arg in tokens[1:]:
-                    m = _ENV_ASSIGN_RE.match(arg)
-                    if m:
-                        exported_env[m.group(1)] = m.group(2)
-                continue
-            if tokens[0] == "unset":
-                for arg in tokens[1:]:
-                    if not arg.startswith("-"):
-                        exported_env.pop(arg, None)
+            in_cond = bool(scope_stack and scope_stack[-1].branch == "cond")
+            can_strengthen = not (in_pipeline or op in ("&&", "||") or in_cond)
+            can_weaken = not in_pipeline
+
+            if _apply_env_mutation(
+                tokens,
+                guaranteed_env,
+                scope_stack,
+                can_strengthen=can_strengthen,
+                can_weaken=can_weaken,
+            ):
+                for _ in range(sub_closes):
+                    if scope_stack and scope_stack[-1].kind == "subshell":
+                        guaranteed_env = dict(scope_stack.pop().entry_env)
                 continue
 
             # Record condition clauses when inside an `if`/`elif` condition.
-            if if_stack and if_stack[-1].branch == "cond":
+            if (
+                scope_stack
+                and scope_stack[-1].kind == "if"
+                and scope_stack[-1].branch == "cond"
+            ):
                 clause = _parse_existence_guard(tokens)
-                clause_op = op if if_stack[-1].cond_clauses else ""
-                if_stack[-1].cond_clauses.append((clause_op, clause))
+                clause_op = op if scope_stack[-1].cond_clauses else ""
+                scope_stack[-1].cond_clauses.append((clause_op, clause))
 
             guard_check = _parse_existence_guard(tokens)
             if guard_check is not None and not guard_check[0]:
@@ -749,54 +1094,53 @@ def audit_shell_script(
                 last_positive_guard = set()
 
             # Unwrap leading inline env assignments and shell execution wrappers.
-            unwrapped, cmd_env = _unwrap_command_prefix(tokens, exported_env)
-            if not unwrapped or not _is_brew_binary(unwrapped[0]):
-                continue
-
-            brew_args = unwrapped[1:]
-            if not brew_args:
-                continue
-            sub_idx = 0
-            while sub_idx < len(brew_args) and brew_args[sub_idx].startswith("-"):
-                sub_idx += 1
-            if sub_idx >= len(brew_args):
-                continue
-            subcmd = brew_args[sub_idx]
-
-            if subcmd in FORBIDDEN_BREW_SUBCOMMANDS:
-                violations.append(
-                    f"{source_label}:{line_no}: forbidden mutating Homebrew command "
-                    f"'brew {subcmd}' (pre-installed formulae must not be uninstalled, "
-                    "upgraded, or refreshed on hosted Intel macOS)"
-                )
-                continue
-
-            if subcmd == "install":
-                pkgs = [arg for arg in brew_args[sub_idx + 1 :] if not arg.startswith("-")]
-                if not pkgs:
-                    violations.append(
-                        f"{source_label}:{line_no}: 'brew install' with no formula name"
-                    )
-                    continue
-
-                active = _active_guards(if_stack, or_guards) | set(
-                    inherited_guards or ()
-                )
-                for pkg in pkgs:
-                    discovered_installs.append((rel_path, pkg))
-                    if pkg not in active:
+            unwrapped, cmd_env = _unwrap_command_prefix(tokens, guaranteed_env)
+            if unwrapped and _is_brew_binary(unwrapped[0]):
+                brew_args = unwrapped[1:]
+                sub_idx = 0
+                while sub_idx < len(brew_args) and brew_args[sub_idx].startswith("-"):
+                    sub_idx += 1
+                if sub_idx < len(brew_args):
+                    subcmd = brew_args[sub_idx]
+                    if subcmd in FORBIDDEN_BREW_SUBCOMMANDS:
                         violations.append(
-                            f"{source_label}:{line_no}: unguarded 'brew install {pkg}' "
-                            f"(active guards: {sorted(active)}; guard with "
-                            f"'command -v {pkg}' or 'brew list --versions {pkg}')"
+                            f"{source_label}:{line_no}: forbidden mutating Homebrew command "
+                            f"'brew {subcmd}' (pre-installed formulae must not be uninstalled, "
+                            "upgraded, or refreshed on hosted Intel macOS)"
                         )
-                for env_name, expected_val in REQUIRED_BREW_ENV:
-                    actual_val = cmd_env.get(env_name)
-                    if actual_val != expected_val:
-                        violations.append(
-                            f"{source_label}:{line_no}: 'brew install {' '.join(pkgs)}' "
-                            f"must set {env_name}={expected_val} (got {actual_val!r})"
-                        )
+                    elif subcmd == "install":
+                        pkgs = [
+                            arg
+                            for arg in brew_args[sub_idx + 1 :]
+                            if not arg.startswith("-")
+                        ]
+                        if not pkgs:
+                            violations.append(
+                                f"{source_label}:{line_no}: 'brew install' with no formula name"
+                            )
+                        else:
+                            active = _active_guards(scope_stack, or_guards) | set(
+                                inherited_guards or ()
+                            )
+                            for pkg in pkgs:
+                                discovered_installs.append((rel_path, pkg))
+                                if pkg not in active:
+                                    violations.append(
+                                        f"{source_label}:{line_no}: unguarded 'brew install {pkg}' "
+                                        f"(active guards: {sorted(active)}; guard with "
+                                        f"'command -v {pkg}' or 'brew list --versions {pkg}')"
+                                    )
+                            for env_name, expected_val in REQUIRED_BREW_ENV:
+                                actual_val = cmd_env.get(env_name)
+                                if actual_val != expected_val:
+                                    violations.append(
+                                        f"{source_label}:{line_no}: 'brew install {' '.join(pkgs)}' "
+                                        f"must set {env_name}={expected_val} (got {actual_val!r})"
+                                    )
+
+            for _ in range(sub_closes):
+                if scope_stack and scope_stack[-1].kind == "subshell":
+                    guaranteed_env = dict(scope_stack.pop().entry_env)
 
     return BrewAuditResult(
         discovered_installs=discovered_installs,
@@ -1080,6 +1424,166 @@ class PipelineBrewGuardAuditTests(unittest.TestCase):
                 "HOMEBREW_NO_INSTALL_UPGRADE=1",
             ),
             (
+                "folded_scalar_uninstall.yml",
+                "steps:\n- script: >\n    brew\n    uninstall cmake\n",
+                "forbidden mutating Homebrew command 'brew uninstall'",
+                "",
+            ),
+            (
+                "folded_scalar_chomp_indent_install.yml",
+                "steps:\n- script: >2-\n    brew\n    install krb5\n",
+                "unguarded 'brew install krb5'",
+                "HOMEBREW_NO_AUTO_UPDATE=1",
+            ),
+            (
+                "multiline_plain_scalar_uninstall.yml",
+                "steps:\n- script: brew\n    uninstall cmake\n",
+                "forbidden mutating Homebrew command 'brew uninstall'",
+                "",
+            ),
+            (
+                "multiline_quoted_scalar_install.yml",
+                'steps:\n- script: "brew\n    install cmake"\n',
+                "unguarded 'brew install cmake'",
+                "",
+            ),
+            (
+                "conditional_branch_only_export.yml",
+                "steps:\n- script: |\n"
+                "    if false; then\n"
+                "      export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "      export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    fi\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
+                "if_else_one_branch_export.yml",
+                "steps:\n- script: |\n"
+                "    if [ -n \"${CI:-}\" ]; then\n"
+                "      export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "      export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    else\n"
+                "      echo skipping\n"
+                "    fi\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
+                "bare_reassignment_clears_export.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    HOMEBREW_NO_AUTO_UPDATE=\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "",
+            ),
+            (
+                "bare_reassignment_zero_overwrites_export.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    HOMEBREW_NO_INSTALL_UPGRADE=0\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_INSTALL_UPGRADE=1",
+                "",
+            ),
+            (
+                "conditional_branch_clears_prior_export.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    if [ -n \"${CI:-}\" ]; then\n"
+                "      HOMEBREW_NO_AUTO_UPDATE=\n"
+                "    fi\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "",
+            ),
+            (
+                "export_dash_n_unexports.yml",
+                "steps:\n- script: |\n"
+                "    export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    export -n HOMEBREW_NO_AUTO_UPDATE\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "",
+            ),
+            (
+                "unexported_bare_assignment_not_inherited.yml",
+                "steps:\n- script: |\n"
+                "    HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
+                "and_list_conditional_export.yml",
+                "steps:\n- script: |\n"
+                "    false && export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "    export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "",
+            ),
+            (
+                "subshell_export_does_not_escape.yml",
+                "steps:\n- script: |\n"
+                "    (export HOMEBREW_NO_AUTO_UPDATE=1; export HOMEBREW_NO_INSTALL_UPGRADE=1)\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
+                "multiline_subshell_export_does_not_escape.yml",
+                "steps:\n- script: |\n"
+                "    (\n"
+                "      export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "      export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    )\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
+                "loop_body_export_does_not_escape.yml",
+                "steps:\n- script: |\n"
+                "    for x in ; do\n"
+                "      export HOMEBREW_NO_AUTO_UPDATE=1\n"
+                "      export HOMEBREW_NO_INSTALL_UPGRADE=1\n"
+                "    done\n"
+                "    if ! command -v cmake >/dev/null 2>&1; then\n"
+                "      brew install cmake\n"
+                "    fi\n",
+                "must set HOMEBREW_NO_AUTO_UPDATE=1",
+                "HOMEBREW_NO_INSTALL_UPGRADE=1",
+            ),
+            (
                 "scripts/unguarded.sh",
                 "#!/bin/bash\nset -euo pipefail\nbrew install unixodbc\n",
                 "unguarded 'brew install unixodbc'",
@@ -1138,9 +1642,24 @@ steps:
     if ! command brew list --versions git >/dev/null 2>&1; then
       HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 command brew install git
     fi
+    if [ -n "${CI:-}" ]; then
+      export HOMEBREW_NO_AUTO_UPDATE=1
+      export HOMEBREW_NO_INSTALL_UPGRADE=1
+    else
+      export HOMEBREW_NO_AUTO_UPDATE=1
+      export HOMEBREW_NO_INSTALL_UPGRADE=1
+    fi
+    if ! brew list --versions jq >/dev/null 2>&1; then
+      brew install jq
+    fi
     PREFIX="$(brew --prefix krb5)"
     echo "$PREFIX"
   displayName: 'Valid guarded installs'
+- script: >
+    command -v curl >/dev/null 2>&1 ||
+    HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+    brew install curl
+  displayName: 'Valid folded guarded install'
 """,
                 encoding="utf-8",
                 newline="\n",
@@ -1161,6 +1680,8 @@ steps:
                     (".pipeline/templates/valid.yml", "ninja"),
                     (".pipeline/templates/valid.yml", "krb5"),
                     (".pipeline/templates/valid.yml", "git"),
+                    (".pipeline/templates/valid.yml", "jq"),
+                    (".pipeline/templates/valid.yml", "curl"),
                 },
             )
 
