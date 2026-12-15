@@ -790,7 +790,7 @@ fn native_json_results_require_the_current_sessions_acknowledgement() {
         columns[0].data_type = TdsDataType::Json;
         let result = client.accept_response_token(
             None,
-            Ok(Tokens::ColMetadata(ColMetadataToken {
+            Ok(Tokens::from(ColMetadataToken {
                 columns,
                 ..Default::default()
             })),
@@ -818,7 +818,7 @@ async fn unnegotiated_json_retires_the_connection_in_both_error_modes() {
         let error = client
             .accept_response_token(
                 None,
-                Ok(Tokens::ColMetadata(ColMetadataToken {
+                Ok(Tokens::from(ColMetadataToken {
                     columns,
                     ..Default::default()
                 })),
