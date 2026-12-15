@@ -395,6 +395,8 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(modern.dwFlags, cred_flags_for(kind), "{kind:?}");
+            assert_eq!(modern.cTlsParameters, 0, "{kind:?}");
+            assert_eq!(modern.pTlsParameters, ptr::null_mut(), "{kind:?}");
         }
     }
 

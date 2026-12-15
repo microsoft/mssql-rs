@@ -139,3 +139,27 @@ def test_server_2016_harness_enables_strict_mode_for_pytest(monkeypatch, origina
     assert harness.main() == 0
     assert observed["strict"] == "1"
     assert Path(observed["args"][0]).name == "test_bulkcopy_tls.py"
+
+
+def test_server_2016_harness_rejects_other_windows_build(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "scripts" / "schannel-2016" / "run_tests.py"
+    spec = importlib.util.spec_from_file_location("schannel_2016_run_tests_other_build", path)
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    monkeypatch.setattr(
+        harness.sys, "getwindowsversion", lambda: SimpleNamespace(major=10, minor=0, build=17763),
+        raising=False,
+    )
+    monkeypatch.setattr(harness.os, "chdir", lambda _: None)
+    monkeypatch.setenv("SQL_SERVER", "unused")
+    monkeypatch.setenv("SQL_PASSWORD", "unused")
+    monkeypatch.setitem(harness.sys.modules, "mssql_py_core", SimpleNamespace(__file__="mock"))
+    monkeypatch.setitem(harness.sys.modules, "pyarrow", SimpleNamespace(__version__="mock"))
+    pytest_started = []
+    monkeypatch.setattr(harness.pytest, "main", lambda args: pytest_started.append(args) or 0)
+
+    with pytest.raises(
+        RuntimeError, match="This reproduction requires Windows Server 2016 build 14393"
+    ):
+        harness.main()
+    assert not pytest_started
