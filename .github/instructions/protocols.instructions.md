@@ -15,6 +15,10 @@ applyTo: "docs/protocols/**"
   - Record only empirically verified spec ambiguities or real SQL Server / reference-driver
     contradictions, sorted by document (`MS-TDS`, then `MC-SMP`) and section number, with an
     authoritative source and a pinned `mssql-rs` test.
+  - When carving a protocol feature across multiple PRs, land each ledger entry — and each clause
+    of a resolution — only in the PR whose code and tests pin it at that commit; audit every
+    **Resolution** claim, **Pinned by** file/test path, and companion design-doc bullet against
+    the PR's diff so no unlanded behavior or absent file is described as current.
 
 ## Local-Only Spec Copies (`docs/protocols/.local/`)
 

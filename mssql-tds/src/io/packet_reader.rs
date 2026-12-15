@@ -102,7 +102,10 @@ macro_rules! define_tds_packet_reader {
             }
 
             /// A DONE or DONEPROC that ends the response was read: the server has
-            /// finished it (MS-TDS 2.2.7.6, 2.2.7.8), whatever packets still frame it.
+            /// finished that response (MS-TDS 2.2.7.6, 2.2.7.8), whatever packets
+            /// still frame it. Does not satisfy an outstanding `ATTENTION`
+            /// acknowledgement (`DONE_ATTN`, MS-TDS 2.2.1.7), which a transport
+            /// must track independently until `DONE_ATTN` arrives.
             #[inline]
             fn note_response_done(&mut self) {}
 

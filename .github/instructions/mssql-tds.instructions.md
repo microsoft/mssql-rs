@@ -87,6 +87,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).
+- Pin every dark-launched protocol classifier or default-no-op trait hook in the commit that
+  introduces it: pair a flag-matrix unit test with a counting or recording test implementation of
+  the trait, and falsify it by dropping each bit from the classifier mask. Do not let a no-op
+  default trait body leave the dispatch path unexercised until a later PR.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config

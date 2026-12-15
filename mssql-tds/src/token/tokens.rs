@@ -1572,6 +1572,32 @@ mod coverage_tests {
         assert!(!token2.has_error());
     }
 
+    #[test]
+    fn done_token_ends_response_classifies_status_flags() {
+        let cases = [
+            (DoneStatus::FINAL, true),
+            (DoneStatus::COUNT, true),
+            (DoneStatus::ERROR, true),
+            (DoneStatus::ATTN, true),
+            (DoneStatus::SERVER_ERROR, true),
+            (DoneStatus::MORE, false),
+            (DoneStatus::MORE | DoneStatus::ATTN, false),
+            (DoneStatus::MORE | DoneStatus::COUNT, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::COUNT, false),
+            (DoneStatus::MORE | DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::ATTN, false),
+        ];
+        for (status, expected) in cases {
+            let token = DoneToken {
+                status,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            };
+            assert_eq!(token.ends_response(), expected, "status={status:?}");
+        }
+    }
+
     // ── CurrentCommand::try_from ──
 
     #[test]

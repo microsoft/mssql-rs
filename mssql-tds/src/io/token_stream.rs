@@ -1542,6 +1542,7 @@ mod tests {
         buffered: bool,
         buffered_limit: Option<usize>,
         async_scalar_reads: usize,
+        response_done_notes: usize,
         /// When set, the next `read_bytes` fills only this many bytes and
         /// reports that count, modelling a reader that does not fully fill.
         short_read: Option<usize>,
@@ -1555,6 +1556,7 @@ mod tests {
                 buffered: false,
                 buffered_limit: None,
                 async_scalar_reads: 0,
+                response_done_notes: 0,
                 short_read: None,
             }
         }
@@ -1598,6 +1600,10 @@ mod tests {
             } else {
                 None
             }
+        }
+
+        fn note_response_done(&mut self) {
+            self.response_done_notes += 1;
         }
 
         async fn read_byte(&mut self) -> TdsResult<u8> {
@@ -2575,5 +2581,76 @@ mod tests {
             };
             check(error, &reader, "row header");
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_notifies_reader_only_on_response_ending_done_and_doneproc() {
+        use crate::token::tokens::DoneStatus;
+
+        fn encode_done(token_type_byte: u8, status: DoneStatus) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(13);
+            bytes.push(token_type_byte);
+            bytes.extend_from_slice(&status.bits().to_le_bytes());
+            bytes.extend_from_slice(&0x00C1u16.to_le_bytes()); // SELECT
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes
+        }
+
+        let registry = GenericTokenParserRegistry::default();
+        let statuses = [
+            (DoneStatus::FINAL, true),
+            (DoneStatus::COUNT, true),
+            (DoneStatus::ERROR, true),
+            (DoneStatus::ATTN, true),
+            (DoneStatus::MORE, false),
+            (DoneStatus::MORE | DoneStatus::ATTN, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::MORE | DoneStatus::RPC_IN_BATCH, false),
+        ];
+
+        for (label, token_byte, is_done_in_proc) in [
+            ("DONE", TokenType::Done as u8, false),
+            ("DONEPROC", TokenType::DoneProc as u8, false),
+            ("DONEINPROC", TokenType::DoneInProc as u8, true),
+        ] {
+            for (status, ends_if_done_or_doneproc) in statuses {
+                let mut reader = TestByteReader::new(encode_done(token_byte, status));
+                let token =
+                    receive_token_internal(&mut reader, &registry, &ParserContext::default())
+                        .await
+                        .unwrap();
+                let expected = if is_done_in_proc {
+                    0
+                } else {
+                    usize::from(ends_if_done_or_doneproc)
+                };
+                assert_eq!(
+                    reader.response_done_notes, expected,
+                    "token_type={label} status={status:?} parsed={token:?}"
+                );
+            }
+        }
+
+        // Stream sequence: only final DONEPROC and DONE(ATTN) increment the counter.
+        let mut stream = Vec::new();
+        for (token_byte, status) in [
+            (TokenType::DoneInProc as u8, DoneStatus::FINAL),
+            (TokenType::DoneInProc as u8, DoneStatus::ATTN),
+            (TokenType::Done as u8, DoneStatus::MORE),
+            (TokenType::DoneProc as u8, DoneStatus::RPC_IN_BATCH),
+            (TokenType::DoneProc as u8, DoneStatus::FINAL),
+            (TokenType::Done as u8, DoneStatus::ATTN),
+        ] {
+            stream.extend_from_slice(&encode_done(token_byte, status));
+        }
+        let mut reader = TestByteReader::new(stream);
+        let mut observed = Vec::new();
+        for _ in 0..6 {
+            receive_token_internal(&mut reader, &registry, &ParserContext::default())
+                .await
+                .unwrap();
+            observed.push(reader.response_done_notes);
+        }
+        assert_eq!(observed, vec![0, 0, 0, 0, 1, 2]);
     }
 }
