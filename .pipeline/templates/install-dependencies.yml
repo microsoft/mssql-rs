@@ -60,13 +60,12 @@ steps:
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
       set -euo pipefail
-      if ! command -v python >/dev/null 2>&1; then
+      PYTHON_BIN=""
+      if command -v python >/dev/null 2>&1; then
+        PYTHON_BIN="python"
+      else
         bash .pipeline/scripts/ensure-macos-brew-pkg.sh python
-        # Homebrew marks its Python externally managed (PEP 668) and keeps
-        # unversioned `python` outside default PATH; create a job-local venv
-        # so `pip install pipenv` and downstream steps use it cleanly.
         PYTHON_PREFIX="$(brew --prefix python)"
-        PYTHON_BIN=""
         if [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/bin/python3" ]; then
           PYTHON_BIN="${PYTHON_PREFIX}/bin/python3"
         elif [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/libexec/bin/python" ]; then
@@ -75,6 +74,11 @@ steps:
           echo "##[error]Homebrew python executable not found under prefix: '${PYTHON_PREFIX}'" >&2
           exit 1
         fi
+      fi
+      # Isolate off-PATH Homebrew fallbacks and on-PATH PEP 668 externally-managed
+      # interpreters in a job-local venv so `pip install pipenv` and downstream steps
+      # succeed without `--break-system-packages`.
+      if [ "$PYTHON_BIN" != "python" ] || "$PYTHON_BIN" -c "import os, sys, sysconfig; stdlib = sysconfig.get_path('stdlib') or ''; sys.exit(0 if (sys.prefix == sys.base_prefix and os.path.exists(os.path.join(stdlib, 'EXTERNALLY-MANAGED'))) else 1)"; then
         PYTHON_VENV="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/macos-python-venv"
         "$PYTHON_BIN" -m venv "$PYTHON_VENV"
         export PATH="${PYTHON_VENV}/bin:${PATH}"

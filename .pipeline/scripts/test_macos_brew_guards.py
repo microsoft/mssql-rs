@@ -34,7 +34,7 @@ _ALLOWED_BREW_SUFFIX_RE = re.compile(
     rf"^(?:\s+--prefix\s+{_FORMULA_RE}|\s+list\s+--versions\s+{_FORMULA_RE})(?=$|[\s)\"'`;|&>])"
 )
 _ALLOWED_COMMAND_V_PREFIX_RE = re.compile(
-    r"(?:^|[\s;|&(])command\s+-[pvV]*[vV][pvV]*\s+$"
+    r"(?:^|[\s;|&])command\s+-[pvV]*[vV][pvV]*\s+$"
 )
 
 EXPECTED_HELPER_CALLS: tuple[tuple[str, str], ...] = (
@@ -114,8 +114,12 @@ def audit_pipeline_brew_allowlist(
                 suffix = raw_line[match.end() :]
                 is_readonly_brew = bool(_ALLOWED_BREW_SUFFIX_RE.match(suffix))
                 is_command_v_query = bool(
-                    _ALLOWED_COMMAND_V_PREFIX_RE.search(prefix)
-                    and (not suffix or suffix[0] in " \t;|&)>\"'")
+                    "$(" not in prefix
+                    and "`" not in prefix
+                    and _ALLOWED_COMMAND_V_PREFIX_RE.search(prefix)
+                    and (not suffix or suffix[0] in " \t;|&>")
+                    and ")" not in suffix
+                    and "`" not in suffix
                 )
                 if not (is_readonly_brew or is_command_v_query):
                     violations.append(
@@ -249,6 +253,22 @@ class PipelineBrewAllowlistAuditTests(unittest.TestCase):
             (
                 "exec_sudo_full_path.yml",
                 "steps:\n- script: |\n    exec sudo /usr/local/bin/brew install krb5\n",
+            ),
+            (
+                "command_v_subshell_install.yml",
+                "steps:\n- script: |\n    $(command -v brew) install cmake\n",
+            ),
+            (
+                "command_v_subshell_uninstall.yml",
+                "steps:\n- script: |\n    $(command -v brew) uninstall cmake\n",
+            ),
+            (
+                "command_v_spaced_subshell_install.yml",
+                "steps:\n- script: |\n    $( command -v brew ) install cmake\n",
+            ),
+            (
+                "command_v_backtick_uninstall.yml",
+                "steps:\n- script: |\n    `command -v brew` uninstall cmake\n",
             ),
             (
                 "prefix_chained_with_uninstall.yml",
@@ -391,8 +411,10 @@ if [ "${1:-}" = "--version" ]; then
   exit 0
 fi
 if [ "${1:-}" = "-c" ]; then
-  printf '/fake/system/python/prefix\\n'
-  exit 0
+  case "${2:-}" in
+    *EXTERNALLY-MANAGED*) exit 1 ;;
+    *) printf '/fake/system/python/prefix\\n'; exit 0 ;;
+  esac
 fi
 exit 0
 """
@@ -454,6 +476,12 @@ fi
 if [ "${1:-}" = "--version" ]; then
   printf 'Python 3.13.0-brew\\n'
   exit 0
+fi
+if [ "${1:-}" = "-c" ]; then
+  case "${2:-}" in
+    *EXTERNALLY-MANAGED*) exit 0 ;;
+    *) printf '/fake/brew/python/prefix\\n'; exit 0 ;;
+  esac
 fi
 exit 0
 """
@@ -735,6 +763,35 @@ class InstallDependenciesMacosFallbackTests(_IsolatedBashTestCase):
                 "brew|||list --versions krb5",
                 "brew|||--prefix krb5",
             ],
+        )
+        calls = self._read_call_log()
+        self.assertIn("venv-pip|install pipenv", calls)
+        self.assertFalse(any(c.startswith("brew-pip|") for c in calls), calls)
+
+        path_lines = [
+            l for l in res.stdout.splitlines() if l.startswith("##vso[task.setvariable variable=PATH]")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        parts = path_lines[0].split("]", 1)[1].split(":")
+        self.assertEqual(len(parts), 3, path_lines[0])
+        self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+        self.assertTrue(parts[1].endswith("/macos-python-venv/bin"), path_lines[0])
+        self.assertTrue(parts[2].endswith(f"/{self.fake_bin.name}"), path_lines[0])
+
+    def test_on_path_externally_managed_python_isolates_in_venv_and_exports_path(
+        self,
+    ) -> None:
+        # Homebrew's PEP 668 Python is already on PATH before the step runs.
+        self._stage_brew_python(preinstalled=False)
+        _write_exec(self.fake_bin / "python", FAKE_BREW_PYTHON)
+        _write_exec(self.fake_bin / "pip", FAKE_BREW_PIP_PEP668)
+        self._mark_installed("krb5")
+
+        res = self._run_bash(_extract_install_macos_deps_script())
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self._read_brew_log(),
+            ["brew|||list --versions krb5", "brew|||--prefix krb5"],
         )
         calls = self._read_call_log()
         self.assertIn("venv-pip|install pipenv", calls)
