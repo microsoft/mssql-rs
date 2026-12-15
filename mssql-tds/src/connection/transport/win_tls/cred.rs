@@ -381,6 +381,21 @@ fn credential_acquisition_result(
 mod tests {
     use super::*;
 
+    fn supported_protocols(cred: &CredHandle, kind: CredKind) -> u32 {
+        // SAFETY: the output contains only a protocol bitmask.
+        let mut protocols: Identity::SecPkgCred_SupportedProtocols = unsafe { std::mem::zeroed() };
+        // SAFETY: the live credential and output struct match the requested attribute.
+        let status = unsafe {
+            Identity::QueryCredentialsAttributesW(
+                cred.raw(),
+                Identity::SECPKG_ATTR_SUPPORTED_PROTOCOLS,
+                ptr::from_mut(&mut protocols).cast(),
+            )
+        };
+        assert_eq!(status, Foundation::SEC_E_OK, "{kind:?}");
+        protocols.grbitProtocol
+    }
+
     #[test]
     fn modern_credentials_preserve_version_and_flags_for_each_kind() {
         for kind in [
@@ -397,6 +412,44 @@ mod tests {
             assert_eq!(modern.dwFlags, cred_flags_for(kind), "{kind:?}");
             assert_eq!(modern.cTlsParameters, 0, "{kind:?}");
             assert_eq!(modern.pTlsParameters, ptr::null_mut(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn modern_credentials_keep_os_protocol_defaults() {
+        for kind in [
+            CredKind::NoValidate,
+            CredKind::ManualValidate,
+            CredKind::AutoValidate,
+        ] {
+            let modern = acquire_client_cred_with_format(kind, CredentialFormat::Modern)
+                .unwrap_or_else(|e| panic!("modern acquire {kind:?} failed: {e}"));
+            // SAFETY: zero is valid for the optional SCH_CREDENTIALS fields.
+            let mut reference: Identity::SCH_CREDENTIALS = unsafe { std::mem::zeroed() };
+            reference.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
+            reference.dwFlags = cred_flags_for(kind);
+            let mut handle: Credentials::SecHandle = unsafe { std::mem::zeroed() };
+            // SAFETY: reference and handle remain valid for the acquisition call.
+            let status = unsafe {
+                Identity::AcquireCredentialsHandleW(
+                    ptr::null(),
+                    Identity::UNISP_NAME_W,
+                    Identity::SECPKG_CRED_OUTBOUND,
+                    ptr::null_mut(),
+                    ptr::from_ref(&reference).cast(),
+                    None,
+                    ptr::null_mut(),
+                    &mut handle,
+                    ptr::null_mut(),
+                )
+            };
+            let reference = credential_acquisition_result(status, handle)
+                .unwrap_or_else(|e| panic!("reference acquire {kind:?} failed: {e}"));
+            assert_eq!(
+                supported_protocols(&modern, kind),
+                supported_protocols(&reference, kind),
+                "{kind:?}"
+            );
         }
     }
 
@@ -504,19 +557,8 @@ mod tests {
             );
             let cred = acquire_client_cred_with_format(kind, CredentialFormat::Legacy)
                 .unwrap_or_else(|e| panic!("legacy acquire {kind:?} failed: {e}"));
-            let mut protocols: Identity::SecPkgCred_SupportedProtocols =
-                unsafe { std::mem::zeroed() };
-            // SAFETY: the live credential and output struct match the requested attribute.
-            let status = unsafe {
-                Identity::QueryCredentialsAttributesW(
-                    cred.raw(),
-                    Identity::SECPKG_ATTR_SUPPORTED_PROTOCOLS,
-                    ptr::from_mut(&mut protocols).cast(),
-                )
-            };
-            assert_eq!(status, Foundation::SEC_E_OK, "{kind:?}");
             assert_eq!(
-                protocols.grbitProtocol,
+                supported_protocols(&cred, kind),
                 Identity::SP_PROT_TLS1_2_CLIENT,
                 "{kind:?}"
             );
