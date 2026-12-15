@@ -163,3 +163,30 @@ def test_server_2016_harness_rejects_other_windows_build(monkeypatch):
     ):
         harness.main()
     assert not pytest_started
+
+
+@pytest.mark.parametrize("missing", ["SQL_SERVER", "SQL_PASSWORD"])
+def test_server_2016_harness_requires_sql_environment(monkeypatch, missing):
+    path = Path(__file__).resolve().parents[2] / "scripts" / "schannel-2016" / "run_tests.py"
+    spec = importlib.util.spec_from_file_location("schannel_2016_run_tests_missing_env", path)
+    harness = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(harness)
+    monkeypatch.setattr(
+        harness.sys, "getwindowsversion", lambda: SimpleNamespace(major=10, minor=0, build=14393),
+        raising=False,
+    )
+    monkeypatch.delenv("SQL_SERVER", raising=False)
+    monkeypatch.delenv("SQL_PASSWORD", raising=False)
+    other = "SQL_PASSWORD" if missing == "SQL_SERVER" else "SQL_SERVER"
+    monkeypatch.setenv(other, "unused")
+    monkeypatch.setattr(harness.os, "chdir", lambda _: None)
+    monkeypatch.setitem(harness.sys.modules, "mssql_py_core", SimpleNamespace(__file__="mock"))
+    monkeypatch.setitem(harness.sys.modules, "pyarrow", SimpleNamespace(__version__="mock"))
+    pytest_started = []
+    monkeypatch.setattr(harness.pytest, "main", lambda args: pytest_started.append(args) or 0)
+
+    with pytest.raises(
+        RuntimeError, match=f"{missing} must be supplied at container runtime"
+    ):
+        harness.main()
+    assert not pytest_started
