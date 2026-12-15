@@ -20,7 +20,7 @@ pub const PACKET_HEADER_SIZE: usize = 8;
 pub const MAX_PACKET_SIZE: usize = 4096;
 
 const PLP_TYPE_LENGTH_MARKER: u16 = 0xFFFF;
-const MAX_BOUNDED_STRING_BYTES: u16 = 8000;
+pub(crate) const MAX_BOUNDED_STRING_BYTES: u16 = 8000;
 /// DONE status flag: more result sets follow in this response.
 const DONE_MORE: u16 = 0x0001;
 /// DONE status flag: the completed statement failed (MS-TDS 2.2.7.6).

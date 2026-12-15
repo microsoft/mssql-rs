@@ -590,10 +590,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and require an end-to-end processor test combined with sibling knobs so no public setter lands
   as a silent no-op — do not accept a "future feature" doc comment as justification, and verify
   carved doc comments describe only behavior active at this commit. When a serializer writes a `u8` or `u16` length prefix (such as a UTF-16
-  code-unit count, column count, or token-body length), flag any truncating `as u8` / `as u16`
-  cast and require `try_from` / checked arithmetic plus validation at public setter boundaries,
-  tested at `max` BMP, `max + 1` BMP, and supplementary characters (`chars().count() <= max` with
-  UTF-16 code units `> max`). When a parser decodes sequential or nested length-prefixed
+  code-unit count, column count, bounded row value, or token-body length), flag any truncating
+  `as u8` / `as u16` cast AND any ceiling that stops at the integer width (`u16::MAX`) instead of
+  the spec or declared `COLMETADATA` maximum (such as 8,000 bytes for bounded `USHORTCHARBINLEN`
+  values); require `try_from` / checked arithmetic against the shared limit plus validation at
+  public setter boundaries, tested at `max` BMP, `max + 1` BMP, and supplementary characters
+  (`chars().count() <= max` crossing `max` UTF-16 code units / bytes). When a parser decodes sequential or nested length-prefixed
   sub-blocks, ask whether every sub-block is sliced to its own declared length rather than
   skipping its length field with a fixed offset, tested at length `0` with trailing valid bytes
   and with truncated/overrunning lengths. When a token emitter is parameterized by completion-token

@@ -31,14 +31,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a
   leading byte. Ask whether an oversized or truncated declared length can be accepted as valid,
   and test lengths `0`, `N - 1`, `N`, and `N + 1` (both in-bounds and extending past the buffer).
-- **Never truncate length prefixes with `as u8` or `as u16`.** Every serialized string, column
-  count, row-value length, and token-body length (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`)
-  must convert via `try_from` / checked arithmetic — and public setters whose values flow into
-  narrow wire fields must validate those limits before mutating state — so oversized values fail
-  loudly instead of wrapping the length prefix while still emitting the full payload. Ask whether
-  a supplementary-character string whose `chars().count()` fits can still overflow its UTF-16
-  code-unit prefix, and test `max` BMP, `max + 1` BMP, and supplementary characters exceeding
-  `max` UTF-16 code units.
+- **Never truncate length prefixes with `as u8` or `as u16`, and enforce declared spec/metadata
+  maxima.** Every serialized string, column count, row-value length, and token-body length
+  (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`, `USHORTCHARBINLEN`) must convert via `try_from` /
+  checked arithmetic and enforce the spec's or declared `COLMETADATA`'s maximum width (such as
+  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding) rather
+  than only the integer field's max (`u16::MAX`). Public setters whose values flow into narrow
+  wire fields must validate those limits before mutating state. Ask whether a value between the
+  declared metadata limit and the integer type's max, or a supplementary-character string whose
+  `chars().count()` fits, can still overflow its UTF-16 code-unit or byte bound, and test `max`
+  BMP, `max + 1` BMP, and supplementary characters crossing `max`.
 - **Bound every sequential or nested length-prefixed sub-block by its own declared length.**
   Never skip a sub-block's length field with a fixed offset addition and decode from the enclosing
   slice; read the length field and slice the sub-block to `[header..header + declared_len]` with

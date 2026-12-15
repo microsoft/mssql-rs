@@ -117,15 +117,19 @@ impl ColumnValue {
                 buf.put_i64_le(*v);
             }
             ColumnValue::NVarChar(v) => {
-                // MS-TDS 2.2.5.4.3: USHORTCHARBINLEN reserves 0xFFFF for NULL; UTF-16LE
-                // byte length is always even, so max non-NULL length is 65,534 bytes.
+                // MS-TDS 2.2.5.4.3: COLMETADATA declares bounded NVARCHAR with
+                // MAX_BOUNDED_STRING_BYTES (8,000 bytes / 4,000 UTF-16 units);
+                // larger values must use NVarCharMax (PLP).
                 let byte_len = v
                     .encode_utf16()
                     .count()
                     .checked_mul(2)
                     .and_then(|n| u16::try_from(n).ok())
-                    .filter(|&n| n != u16::MAX)
-                    .expect("NVarChar value exceeds TDS u16 byte length prefix limit");
+                    .filter(|&n| n <= crate::protocol::MAX_BOUNDED_STRING_BYTES)
+                    .expect(
+                        "NVarChar value exceeds bounded NVARCHAR limit of 8,000 bytes \
+                         (4,000 UTF-16 code units); use NVarCharMax for larger values",
+                    );
                 buf.put_u16_le(byte_len);
                 for unit in v.encode_utf16() {
                     buf.put_u16_le(unit);
@@ -136,7 +140,13 @@ impl ColumnValue {
                 buf.put_u64_le(total);
                 for chunk in chunks {
                     assert!(!chunk.is_empty(), "an empty PLP chunk ends the value");
-                    buf.put_u32_le((chunk.len() * 2).try_into().expect("PLP chunk length"));
+                    buf.put_u32_le(
+                        chunk
+                            .len()
+                            .checked_mul(2)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .expect("PLP chunk length"),
+                    );
                     for unit in chunk {
                         buf.put_u16_le(*unit);
                     }
@@ -1135,19 +1145,41 @@ mod tests {
     }
 
     #[test]
-    fn nvarchar_row_value_rejects_u16_byte_length_overflow() {
-        let mut ok_buf = BytesMut::new();
-        ColumnValue::NVarChar("a".repeat(32_767)).write_to_buffer(&mut ok_buf);
-        assert_eq!(&ok_buf[..2], &65_534u16.to_le_bytes());
-        assert_eq!(ok_buf.len(), 2 + 65_534);
+    fn nvarchar_row_value_enforces_8000_byte_bounded_limit() {
+        let bmp_4000 = "a".repeat(4_000);
+        let bmp_4001 = "a".repeat(4_001);
+        let supp_2000 = "\u{1F4A1}".repeat(2_000);
+        let supp_2001 = "\u{1F4A1}".repeat(2_001);
+        assert_eq!(supp_2000.encode_utf16().count(), 4_000);
+        assert_eq!(supp_2001.chars().count(), 2_001);
+        assert_eq!(supp_2001.encode_utf16().count(), 4_002);
 
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut buf = BytesMut::new();
-                ColumnValue::NVarChar("a".repeat(32_768)).write_to_buffer(&mut buf);
-            })
-            .is_err(),
-            "32768-unit NVarChar (65536 bytes) must not wrap u16 length to 0"
-        );
+        for (case, value) in [
+            ("4,000 BMP units", &bmp_4000),
+            ("2,000 supplementary chars (4,000 units)", &supp_2000),
+        ] {
+            let mut ok_buf = BytesMut::new();
+            ColumnValue::NVarChar(value.clone()).write_to_buffer(&mut ok_buf);
+            assert_eq!(&ok_buf[..2], &8_000u16.to_le_bytes(), "{case}");
+            assert_eq!(ok_buf.len(), 2 + 8_000, "{case}");
+        }
+
+        for (case, value) in [
+            ("4,001 BMP units (8,002 bytes)", bmp_4001),
+            (
+                "2,001 supplementary chars (4,002 units / 8,004 bytes)",
+                supp_2001,
+            ),
+            ("32,768 BMP units (u16 wrap)", "a".repeat(32_768)),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut buf = BytesMut::new();
+                    ColumnValue::NVarChar(value).write_to_buffer(&mut buf);
+                })
+                .is_err(),
+                "{case} must be rejected"
+            );
+        }
     }
 }
