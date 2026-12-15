@@ -345,6 +345,9 @@ stages:
 
   - job: Build_Linux
     displayName: Build Linux
+    # Full Linux PR validation runs 53-58m even with fast image pulls, leaving
+    # too little headroom under the 60m default when MCR pulls slow down.
+    timeoutInMinutes: 90
     pool:
       name: ${{ parameters.poolName }}
       demands:
@@ -495,6 +498,8 @@ stages:
 
   - job: Build_Linux_ARM
     displayName: Build Linux ARM
+    # Slow cross-pool SQL host pulls can push ARM64 PR runs to the 60m default (59.1m observed).
+    timeoutInMinutes: 90
     pool:
       name: ${{ parameters.armPoolName }}
       demands:
@@ -549,6 +554,8 @@ stages:
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
     displayName: Build and test macOS (no SQL Server)
+    # Hosted macOS dependency setup, Clippy, pool-key contracts, and JS build can exceed 60m.
+    timeoutInMinutes: 90
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest
