@@ -5,19 +5,19 @@
 
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
-    FEATURE_EXT_SESSION_RECOVERY, MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketStatus,
-    PacketType, ProtocolError, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT, TM_ROLLBACK_XACT,
-    build_attention_ack_packet, build_done_token, build_error_response, build_feature_ext_ack,
-    build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
-    build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
-    build_routing_login_response, build_transaction_manager_response,
-    build_transaction_manager_response_for, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request,
+    FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
+    answer_transaction_manager_request, build_attention_ack_packet, build_done_token,
+    build_error_response, build_feature_ext_ack, build_feature_ext_ack_fedauth,
+    build_fedauth_challenge_response, build_login_ack, build_prelogin_response,
+    build_prelogin_response_with_fedauth, build_query_results,
+    build_reset_connection_envchange_token, build_routing_login_response,
+    build_transaction_manager_response, debug_assert_packets_fit, frame_packets,
+    parse_fedauth_token, parse_login7, parse_login7_auth, parse_sql_batch,
+    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    parse_transaction_manager_request, prepend_reset_connection_ack,
 };
 use crate::query_response::{
     ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
-    TM_BEGIN_COMPLETION_DELAY_KEY, TM_BEGIN_DELAY_KEY, TM_COMMIT_DELAY_KEY, TM_ROLLBACK_DELAY_KEY,
 };
 use bytes::BytesMut;
 use native_tls::Identity;
@@ -34,21 +34,6 @@ use tracing::{debug, error, info, warn};
 
 const FEDAUTH_CHALLENGE_STS_URL: &str = "https://login.microsoftonline.com/test-tenant/";
 const FEDAUTH_CHALLENGE_SPN: &str = "https://database.windows.net/";
-
-fn prepend_reset_ack(packet: &mut BytesMut) -> Result<(), ProtocolError> {
-    const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
-    let length = packet.len() + RESET_ACK.len();
-    if length > MAX_PACKET_SIZE {
-        return Err(ProtocolError::InvalidPacketSize(length));
-    }
-    let mut acknowledged = BytesMut::with_capacity(packet.len() + RESET_ACK.len());
-    acknowledged.extend_from_slice(&packet[..PACKET_HEADER_SIZE]);
-    acknowledged[2..4].copy_from_slice(&(length as u16).to_be_bytes());
-    acknowledged.extend_from_slice(&RESET_ACK);
-    acknowledged.extend_from_slice(&packet[PACKET_HEADER_SIZE..]);
-    *packet = acknowledged;
-    Ok(())
-}
 
 /// Outcome of [`ConnectionProcessor::wait_out_delay_or_attention`].
 enum DelayOutcome {
@@ -503,7 +488,7 @@ impl ConnectionProcessor {
             && self.query_registry.lock().await.reset_connection_ack();
 
         // Process the packet and build response
-        let mut response = match header.packet_type {
+        let response = match header.packet_type {
             PacketType::Login7 => {
                 debug!("Handling Login7 from {}", self.addr);
 
@@ -521,7 +506,7 @@ impl ConnectionProcessor {
 
                 // Parse Login7 packet body (skip header) for authentication info
                 let packet_body = &packet_data[PACKET_HEADER_SIZE..];
-                let (auth_info, carries_session_state) = parse_login7(packet_body);
+                let (auth_info, recovery) = parse_login7(packet_body);
                 self.user_agent = auth_info.user_agent.clone();
 
                 // Log the server name sent by client (important for verifying redirection behavior)
@@ -541,7 +526,7 @@ impl ConnectionProcessor {
                 self.fedauth_workflow = auth_info.fedauth_workflow;
                 self.login_details = LoginDetails {
                     data_classification_requested: auth_info.data_classification_version,
-                    recovery_login: carries_session_state,
+                    recovery_login: recovery.carries_session_state,
                 };
 
                 // Check if redirection is configured
@@ -844,69 +829,47 @@ impl ConnectionProcessor {
                     .push((request_type, flags));
                 self.record_to_store().await;
 
-                let delay_key = match request_type {
-                    TM_BEGIN_XACT => Some(TM_BEGIN_DELAY_KEY),
-                    TM_COMMIT_XACT => Some(TM_COMMIT_DELAY_KEY),
-                    TM_ROLLBACK_XACT => Some(TM_ROLLBACK_DELAY_KEY),
-                    _ => None,
-                };
-                if let Some(delay_key) = delay_key {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(delay_key)
-                        .and_then(|r| r.delay);
-                    match self.wait_out_delay_or_attention(socket, delay).await? {
+                let answer = answer_transaction_manager_request(
+                    &*self.query_registry.lock().await,
+                    request_type,
+                    flags,
+                    None,
+                );
+                match self
+                    .wait_out_delay_or_attention(socket, answer.delay)
+                    .await?
+                {
+                    DelayOutcome::Attention(ack) => return Ok(Some(ack)),
+                    DelayOutcome::Closed => return Ok(None),
+                    DelayOutcome::Elapsed => {}
+                }
+
+                let mut tokens = answer.tokens;
+                if reset_ack_pending {
+                    let mut acked = build_reset_connection_envchange_token();
+                    acked.extend_from_slice(&tokens);
+                    tokens = acked;
+                    reset_ack_pending = false;
+                }
+                let mut first_id = 1;
+                if let Some(delay) = answer.completion_delay {
+                    let begun = tokens.split_to(tokens.len() - build_done_token(0).len());
+                    let (packets, next_id) =
+                        frame_packets(PacketType::TabularResult, &begun, first_id, false);
+                    socket.write_all(&packets).await?;
+                    socket.flush().await?;
+                    first_id = next_id;
+                    match self
+                        .wait_out_delay_or_attention(socket, Some(delay))
+                        .await?
+                    {
                         DelayOutcome::Attention(ack) => return Ok(Some(ack)),
                         DelayOutcome::Closed => return Ok(None),
                         DelayOutcome::Elapsed => {}
                     }
                 }
 
-                let mut tokens = build_transaction_manager_response_for(
-                    request_type,
-                    flags.is_some_and(|flags| flags & TM_BEGIN_NEW_XACT != 0),
-                );
-                let mut packet_id = 1;
-                if request_type == TM_BEGIN_XACT {
-                    let delay = self
-                        .query_registry
-                        .lock()
-                        .await
-                        .get(TM_BEGIN_COMPLETION_DELAY_KEY)
-                        .and_then(|r| r.delay);
-                    if delay.is_some() {
-                        let envchange = tokens.split_to(tokens.len() - build_done_token(0).len());
-                        let length = (PACKET_HEADER_SIZE + envchange.len()) as u16;
-                        let mut packet = BytesMut::with_capacity(usize::from(length));
-                        let mut header = PacketHeader::new(PacketType::TabularResult, length, 1);
-                        header.status = PacketStatus::normal();
-                        header.write(&mut packet);
-                        packet.extend_from_slice(&envchange);
-                        if reset_ack_pending {
-                            prepend_reset_ack(&mut packet)?;
-                            reset_ack_pending = false;
-                        }
-                        socket.write_all(&packet).await?;
-                        socket.flush().await?;
-                        packet_id = 2;
-                        match self.wait_out_delay_or_attention(socket, delay).await? {
-                            DelayOutcome::Attention(ack) => return Ok(Some(ack)),
-                            DelayOutcome::Closed => return Ok(None),
-                            DelayOutcome::Elapsed => {}
-                        }
-                    }
-                }
-
-                let total_length = (PACKET_HEADER_SIZE + tokens.len()) as u16;
-                let mut packet = BytesMut::with_capacity(total_length as usize);
-                let resp_header =
-                    PacketHeader::new(PacketType::TabularResult, total_length, packet_id);
-                resp_header.write(&mut packet);
-                packet.extend_from_slice(&tokens);
-
-                Some(packet)
+                Some(frame_packets(PacketType::TabularResult, &tokens, first_id, true).0)
             }
 
             _ => {
@@ -918,8 +881,13 @@ impl ConnectionProcessor {
             }
         };
 
-        if reset_ack_pending && let Some(packet) = response.as_mut() {
-            prepend_reset_ack(packet)?;
+        let response = if reset_ack_pending {
+            response.map(prepend_reset_connection_ack)
+        } else {
+            response
+        };
+        if let Some(response) = &response {
+            debug_assert_packets_fit(response);
         }
 
         Ok(response)
@@ -1914,51 +1882,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_ack_accepts_responses_through_the_advertised_packet_limit() {
-        for size in [4089, 4090] {
+    fn reset_ack_reframes_responses_around_the_advertised_packet_limit() {
+        use crate::protocol::test_oracle::message_payload;
+
+        for size in [4089, 4090, 4091, 4096] {
             let body = vec![0xAD; size - PACKET_HEADER_SIZE];
             let original = packet(PacketType::TabularResult, 0x01, &body);
-            let mut response = BytesMut::from(original.as_slice());
+            let response = prepend_reset_connection_ack(BytesMut::from(original.as_slice()));
 
-            prepend_reset_ack(&mut response).unwrap();
-
-            assert_eq!(response.len(), size + 6);
-            assert_eq!(
-                usize::from(u16::from_be_bytes([response[2], response[3]])),
-                response.len()
-            );
-            assert_eq!(&response[..2], &original[..2]);
-            assert_eq!(
-                &response[4..PACKET_HEADER_SIZE],
-                &original[4..PACKET_HEADER_SIZE]
-            );
-            assert_eq!(
-                &response[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
-                &[0xE3, 3, 0, 0x12, 0, 0]
-            );
-            assert_eq!(&response[PACKET_HEADER_SIZE + 6..], body.as_slice());
-        }
-    }
-
-    #[test]
-    fn reset_ack_rejects_oversized_responses_without_mutating_them() {
-        for (size, header_length) in [
-            (4091, 4091u16),
-            (4096, 4096),
-            (65_535, 65_535),
-            (65_636, 100),
-        ] {
-            // The checked fixture helper cannot build a response whose length field wrapped.
-            let mut original = packet(PacketType::TabularResult, 0x01, &[]);
-            original.resize(size, 0xAD);
-            original[2..4].copy_from_slice(&header_length.to_be_bytes());
-            let mut response = BytesMut::from(original.as_slice());
-
-            assert!(matches!(
-                prepend_reset_ack(&mut response),
-                Err(ProtocolError::InvalidPacketSize(length)) if length == size + 6
-            ));
-            assert_eq!(&response[..], original.as_slice());
+            debug_assert_packets_fit(&response);
+            let payload = message_payload(&response);
+            assert_eq!(payload.len(), body.len() + 6, "size {size}");
+            assert_eq!(&payload[..6], &[0xE3, 3, 0, 0x12, 0, 0], "size {size}");
+            assert_eq!(&payload[6..], body.as_slice(), "size {size}");
         }
     }
 
@@ -2051,7 +1987,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opted_in_reset_requests_are_acknowledged_before_the_reply() {
+    async fn reset_connection_ack_toggle_controls_batch_acknowledgement() {
         const COLMETADATA: u8 = 0x81;
         const ENVCHANGE: u8 = 0xE3;
         const RESET_CONNECTION: u8 = 0x08;
@@ -2075,10 +2011,23 @@ mod tests {
                 .unwrap()
         }
 
-        // Not opted in: a reset request gets the ordinary reply.
+        // Enabled by default: a reset request is acknowledged before the reply.
+        let default_acknowledged = reply(&mut processor, batch(RESET_CONNECTION)).await;
+        assert_eq!(
+            &default_acknowledged[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 6],
+            &[ENVCHANGE, 3, 0, 0x12, 0, 0]
+        );
+
+        // Disabled via toggle: a reset request gets the ordinary reply.
+        registry.lock().await.set_reset_connection_ack(false);
         let plain = reply(&mut processor, batch(RESET_CONNECTION)).await;
         assert_eq!(plain[PACKET_HEADER_SIZE], COLMETADATA);
+        assert_eq!(
+            &default_acknowledged[PACKET_HEADER_SIZE + 6..],
+            &plain[PACKET_HEADER_SIZE..]
+        );
 
+        // Re-enabled: both reset flags prepend ENVCHANGE type 18.
         registry.lock().await.set_reset_connection_ack(true);
         for status in [RESET_CONNECTION, RESET_CONNECTION_SKIP_TRAN] {
             let acknowledged = reply(&mut processor, batch(status)).await;
@@ -2103,6 +2052,9 @@ mod tests {
 
     #[tokio::test]
     async fn transaction_reset_ack_precedes_begin_including_delayed_completion() {
+        use crate::protocol::{TM_BEGIN_XACT, build_transaction_manager_response_for};
+        use crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY;
+
         const RESET_ACK: [u8; 6] = [0xE3, 3, 0, 0x12, 0, 0];
         let expected = build_transaction_manager_response_for(TM_BEGIN_XACT, false);
         for enabled in [false, true] {
