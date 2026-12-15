@@ -117,12 +117,19 @@ impl ColumnValue {
                 buf.put_i64_le(*v);
             }
             ColumnValue::NVarChar(v) => {
-                let utf16_bytes: Vec<u8> = v
+                // MS-TDS 2.2.5.4.3: USHORTCHARBINLEN reserves 0xFFFF for NULL; UTF-16LE
+                // byte length is always even, so max non-NULL length is 65,534 bytes.
+                let byte_len = v
                     .encode_utf16()
-                    .flat_map(|ch| ch.to_le_bytes().into_iter())
-                    .collect();
-                buf.put_u16_le(utf16_bytes.len() as u16);
-                buf.put_slice(&utf16_bytes);
+                    .count()
+                    .checked_mul(2)
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|&n| n != u16::MAX)
+                    .expect("NVarChar value exceeds TDS u16 byte length prefix limit");
+                buf.put_u16_le(byte_len);
+                for unit in v.encode_utf16() {
+                    buf.put_u16_le(unit);
+                }
             }
             ColumnValue::NVarCharMax(chunks) => {
                 let total: u64 = chunks.iter().map(|chunk| chunk.len() as u64 * 2).sum();
@@ -554,9 +561,15 @@ impl QueryRegistry {
 
     /// Makes the answer to the SQL batch `query` start with a Database `ENVCHANGE`
     /// (`MS-TDS 2.2.7.9`) to `database`, as a batch running `USE database` does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `database` exceeds TDS `B_VARCHAR`'s 255 UTF-16 code-unit limit.
     pub fn set_database_change(&mut self, query: impl Into<String>, database: impl Into<String>) {
+        let database = database.into();
+        crate::protocol::assert_b_varchar_len(&database, "ENVCHANGE database");
         self.database_changes
-            .insert(query.into().to_uppercase(), database.into());
+            .insert(query.into().to_uppercase(), database);
     }
 
     /// The database the answer to `query` changes to, if any.
@@ -569,9 +582,15 @@ impl QueryRegistry {
     /// Makes the answer to the SQL batch `query` start with a Language
     /// `ENVCHANGE` (`MS-TDS 2.2.7.9`) to `language`, as a batch running
     /// `SET LANGUAGE` does; it follows the Database `ENVCHANGE` when both are set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `language` exceeds TDS `B_VARCHAR`'s 255 UTF-16 code-unit limit.
     pub fn set_language_change(&mut self, query: impl Into<String>, language: impl Into<String>) {
+        let language = language.into();
+        crate::protocol::assert_b_varchar_len(&language, "ENVCHANGE language");
         self.language_changes
-            .insert(query.into().to_uppercase(), language.into());
+            .insert(query.into().to_uppercase(), language);
     }
 
     /// The language the answer to `query` changes to, if any.
@@ -1101,5 +1120,58 @@ mod tests {
                 "tie attempt {attempt}"
             );
         }
+    }
+
+    #[test]
+    fn envchange_setters_reject_values_exceeding_b_varchar_limit_without_mutating() {
+        let bmp_255 = "a".repeat(255);
+        let bmp_256 = "a".repeat(256);
+        let supp_255 = format!("{}a", "\u{1F4A1}".repeat(127));
+        let supp_256 = "\u{1F4A1}".repeat(128);
+
+        let mut registry = QueryRegistry::new();
+        registry.set_database_change("USE X", bmp_255.clone());
+        registry.set_language_change("USE X", supp_255.clone());
+        assert_eq!(registry.database_change("USE X"), Some(bmp_255.as_str()));
+        assert_eq!(registry.language_change("USE X"), Some(supp_255.as_str()));
+
+        for (case, value) in [("256 BMP", &bmp_256), ("128 supplementary", &supp_256)] {
+            let res_db = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.set_database_change("USE X", value.clone());
+            }));
+            assert!(res_db.is_err(), "set_database_change accepted {case}");
+            assert_eq!(
+                registry.database_change("USE X"),
+                Some(bmp_255.as_str()),
+                "failed set_database_change mutated registry ({case})"
+            );
+
+            let res_lang = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.set_language_change("USE X", value.clone());
+            }));
+            assert!(res_lang.is_err(), "set_language_change accepted {case}");
+            assert_eq!(
+                registry.language_change("USE X"),
+                Some(supp_255.as_str()),
+                "failed set_language_change mutated registry ({case})"
+            );
+        }
+    }
+
+    #[test]
+    fn nvarchar_row_value_rejects_u16_byte_length_overflow() {
+        let mut ok_buf = BytesMut::new();
+        ColumnValue::NVarChar("a".repeat(32_767)).write_to_buffer(&mut ok_buf);
+        assert_eq!(&ok_buf[..2], &65_534u16.to_le_bytes());
+        assert_eq!(ok_buf.len(), 2 + 65_534);
+
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut buf = BytesMut::new();
+                ColumnValue::NVarChar("a".repeat(32_768)).write_to_buffer(&mut buf);
+            })
+            .is_err(),
+            "32768-unit NVarChar (65536 bytes) must not wrap u16 length to 0"
+        );
     }
 }

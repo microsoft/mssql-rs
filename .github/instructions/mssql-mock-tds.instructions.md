@@ -31,6 +31,14 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a
   leading byte. Ask whether an oversized or truncated declared length can be accepted as valid,
   and test lengths `0`, `N - 1`, `N`, and `N + 1` (both in-bounds and extending past the buffer).
+- **Never truncate length prefixes with `as u8` or `as u16`.** Every serialized string, column
+  count, row-value length, and token-body length (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`)
+  must convert via `try_from` / checked arithmetic — and public setters whose values flow into
+  narrow wire fields must validate those limits before mutating state — so oversized values fail
+  loudly instead of wrapping the length prefix while still emitting the full payload. Ask whether
+  a supplementary-character string whose `chars().count()` fits can still overflow its UTF-16
+  code-unit prefix, and test `max` BMP, `max + 1` BMP, and supplementary characters exceeding
+  `max` UTF-16 code units.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the

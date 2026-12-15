@@ -38,7 +38,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      such as expandable strings), and sibling entries that cleanup must preserve.
      For fixed-width options, headers, or TLV fields of spec length `N`, cross lengths `0`,
      `N - 1`, `N`, and `N + 1` (both fitting inside the buffer and overrunning its end) rather
-     than holding the declared length at `N`.
+     than holding the declared length at `N`. For length-prefixed UTF-16 wire strings and token
+     bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
+     whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's

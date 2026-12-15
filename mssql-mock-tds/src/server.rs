@@ -12,8 +12,8 @@ use crate::protocol::{
     build_prelogin_response_with_fedauth, build_query_results,
     build_reset_connection_envchange_token, build_routing_login_response,
     build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
-    frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth, parse_sql_batch,
-    parse_transaction_descriptor_header, parse_transaction_manager_flags,
+    frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
+    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
     parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
 };
 use crate::query_response::{
@@ -329,11 +329,7 @@ impl ConnectionProcessor {
         }
         response.extend_from_slice(&build_done_token(0));
 
-        let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-        let mut packet = BytesMut::with_capacity(total_length as usize);
-        PacketHeader::new(PacketType::TabularResult, total_length, 1).write(&mut packet);
-        packet.extend_from_slice(&response);
-        packet
+        frame_message(PacketType::TabularResult, response)
     }
 
     /// Waits out `delay` (if any) before a registered response is sent,

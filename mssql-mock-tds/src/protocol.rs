@@ -620,16 +620,61 @@ pub fn prepend_reset_connection_ack(packets: BytesMut) -> BytesMut {
     prepend_tokens(packets, &build_reset_connection_envchange_token())
 }
 
+/// Checks that `value` fits in a TDS `B_VARCHAR` (`MS-TDS 2.2.5.1`, at most
+/// 255 UTF-16 code units, counting supplementary characters as 2 units) and
+/// returns its unit count.
+pub(crate) fn assert_b_varchar_len(value: &str, field: &str) -> u8 {
+    let units = value.encode_utf16().count();
+    u8::try_from(units).unwrap_or_else(|_| {
+        panic!(
+            "{field} exceeds TDS B_VARCHAR limit of {} UTF-16 code units (got {units})",
+            u8::MAX
+        )
+    })
+}
+
+fn put_b_varchar(buf: &mut BytesMut, value: &str, field: &str) {
+    let count = assert_b_varchar_len(value, field);
+    buf.put_u8(count);
+    for unit in value.encode_utf16() {
+        buf.put_u16_le(unit);
+    }
+}
+
+fn put_us_varchar(buf: &mut BytesMut, value: &str, field: &str) {
+    let units = value.encode_utf16().count();
+    let count = u16::try_from(units).unwrap_or_else(|_| {
+        panic!(
+            "{field} exceeds TDS US_VARCHAR limit of {} UTF-16 code units (got {units})",
+            u16::MAX
+        )
+    });
+    buf.put_u16_le(count);
+    for unit in value.encode_utf16() {
+        buf.put_u16_le(unit);
+    }
+}
+
+fn checked_token_u16_len(len: usize, token: &str) -> u16 {
+    u16::try_from(len).unwrap_or_else(|_| {
+        panic!(
+            "{token} token body length {len} exceeds TDS u16 limit ({})",
+            u16::MAX
+        )
+    })
+}
+
 /// `ENVCHANGE` (`MS-TDS 2.2.7.9`) of the `B_VARCHAR` type `env_type` to
 /// `value`, with an empty old value.
 fn build_varchar_envchange_token(env_type: u8, value: &str) -> BytesMut {
-    let name: Vec<u16> = value.encode_utf16().collect();
-    let mut token = BytesMut::with_capacity(5 + 2 * name.len());
+    let unit_count = assert_b_varchar_len(value, "ENVCHANGE value");
+    let body_len = checked_token_u16_len(1 + 1 + 2 * usize::from(unit_count) + 1, "ENVCHANGE");
+    let mut token = BytesMut::with_capacity(3 + usize::from(body_len));
     token.put_u8(TokenType::EnvChange as u8);
-    token.put_u16_le((1 + 1 + 2 * name.len() + 1) as u16);
+    token.put_u16_le(body_len);
     token.put_u8(env_type);
-    token.put_u8(name.len() as u8);
-    for unit in name {
+    token.put_u8(unit_count);
+    for unit in value.encode_utf16() {
         token.put_u16_le(unit);
     }
     token.put_u8(0);
@@ -638,12 +683,20 @@ fn build_varchar_envchange_token(env_type: u8, value: &str) -> BytesMut {
 
 /// Database `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 1) to `database`, with an
 /// empty old value.
+///
+/// # Panics
+///
+/// Panics if `database` exceeds TDS `B_VARCHAR`'s 255 UTF-16 code-unit limit.
 pub fn build_database_envchange_token(database: &str) -> BytesMut {
     build_varchar_envchange_token(1, database)
 }
 
 /// Language `ENVCHANGE` (`MS-TDS 2.2.7.9`, type 2) to `language`, with an
 /// empty old value.
+///
+/// # Panics
+///
+/// Panics if `language` exceeds TDS `B_VARCHAR`'s 255 UTF-16 code-unit limit.
 pub fn build_language_envchange_token(language: &str) -> BytesMut {
     build_varchar_envchange_token(2, language)
 }
@@ -727,7 +780,9 @@ pub fn build_feature_ext_ack(features: &[(u8, Vec<u8>)]) -> BytesMut {
     token_data.put_u8(TokenType::FeatureExtAck as u8);
     for (feature_id, data) in features {
         token_data.put_u8(*feature_id);
-        token_data.put_u32_le(data.len() as u32);
+        token_data.put_u32_le(
+            u32::try_from(data.len()).expect("FeatureExtAck feature payload exceeds u32"),
+        );
         token_data.put_slice(data);
     }
     token_data.put_u8(FEATURE_EXT_TERMINATOR);
@@ -799,15 +854,19 @@ fn build_fedauth_info_token(sts_url: &str, spn: &str) -> BytesMut {
     let string_bytes_len: usize = encoded_values.iter().map(Vec::len).sum();
     let payload_len = size_of::<u32>() + option_headers_len + string_bytes_len;
 
-    token_data.put_i32_le(payload_len as i32);
-    token_data.put_u32_le(options.len() as u32);
+    token_data.put_i32_le(i32::try_from(payload_len).expect("FedAuthInfo payload exceeds i32"));
+    token_data.put_u32_le(u32::try_from(options.len()).expect("FedAuthInfo option count"));
 
-    let mut current_offset = (size_of::<u32>() + option_headers_len) as u32;
+    let mut current_offset =
+        u32::try_from(size_of::<u32>() + option_headers_len).expect("FedAuthInfo offset");
     for ((option_id, _), encoded) in options.iter().zip(encoded_values.iter()) {
+        let encoded_len = u32::try_from(encoded.len()).expect("FedAuthInfo option exceeds u32");
         token_data.put_u8(*option_id);
-        token_data.put_u32_le(encoded.len() as u32);
+        token_data.put_u32_le(encoded_len);
         token_data.put_u32_le(current_offset);
-        current_offset += encoded.len() as u32;
+        current_offset = current_offset
+            .checked_add(encoded_len)
+            .expect("FedAuthInfo offset overflow");
     }
 
     for encoded in encoded_values {
@@ -1093,39 +1152,23 @@ pub fn build_info_token(info: &crate::query_response::InfoMessage) -> BytesMut {
     let mut buf = BytesMut::new();
 
     buf.put_u8(TokenType::Info as u8);
-
-    let msg_units: Vec<u16> = info.message.encode_utf16().collect();
-    let srv_units: Vec<u16> = info.server_name.encode_utf16().collect();
-    let proc_units: Vec<u16> = info.proc_name.encode_utf16().collect();
-
-    // token_len covers everything after the 2-byte length field
-    let token_len: u16 = 4 + 1 + 1 // number, state, severity
-        + 2 + (msg_units.len() * 2) as u16  // US_VARCHAR
-        + 1 + (srv_units.len() * 2) as u16  // B_VARCHAR
-        + 1 + (proc_units.len() * 2) as u16 // B_VARCHAR
-        + 4; // line_number
-    buf.put_u16_le(token_len);
+    let length_pos = buf.len();
+    buf.put_u16_le(0); // placeholder for token length
 
     buf.put_u32_le(info.number);
     buf.put_u8(info.state);
     buf.put_u8(info.severity);
 
-    buf.put_u16_le(msg_units.len() as u16);
-    for u in &msg_units {
-        buf.put_u16_le(*u);
-    }
-
-    buf.put_u8(srv_units.len() as u8);
-    for u in &srv_units {
-        buf.put_u16_le(*u);
-    }
-
-    buf.put_u8(proc_units.len() as u8);
-    for u in &proc_units {
-        buf.put_u16_le(*u);
-    }
+    put_us_varchar(&mut buf, &info.message, "INFO message");
+    put_b_varchar(&mut buf, &info.server_name, "INFO server_name");
+    put_b_varchar(&mut buf, &info.proc_name, "INFO proc_name");
 
     buf.put_u32_le(info.line_number);
+
+    let token_len = checked_token_u16_len(buf.len() - length_pos - 2, "INFO");
+    let mut length_bytes = &mut buf[length_pos..length_pos + 2];
+    length_bytes.put_u16_le(token_len);
+
     buf
 }
 
@@ -1140,17 +1183,13 @@ fn build_error_token(number: u32, severity: u8, message: &str) -> BytesMut {
     buf.put_u8(1); // state
     buf.put_u8(severity);
 
-    let message_utf16: Vec<u16> = message.encode_utf16().collect();
-    buf.put_u16_le(message_utf16.len() as u16);
-    for ch in message_utf16 {
-        buf.put_u16_le(ch);
-    }
+    put_us_varchar(&mut buf, message, "ERROR message");
 
     buf.put_u8(0); // server name (empty)
     buf.put_u8(0); // procedure name (empty)
     buf.put_u32_le(1); // line number
 
-    let token_length = (buf.len() - length_pos - 2) as u16;
+    let token_length = checked_token_u16_len(buf.len() - length_pos - 2, "ERROR");
     let mut length_bytes = &mut buf[length_pos..length_pos + 2];
     length_bytes.put_u16_le(token_length);
 
@@ -1445,11 +1484,7 @@ fn build_int_return_value_token(ordinal: u16, name: &str, value: i32) -> BytesMu
     let mut token = BytesMut::new();
     token.put_u8(TokenType::ReturnValue as u8);
     token.put_u16_le(ordinal);
-    let name: Vec<u16> = name.encode_utf16().collect();
-    token.put_u8(name.len() as u8);
-    for unit in name {
-        token.put_u16_le(unit);
-    }
+    put_b_varchar(&mut token, name, "RETURNVALUE parameter name");
     token.put_u8(0x01); // Status: an output parameter.
     token.put_u32_le(0); // UserType
     token.put_u16_le(0x0001); // Flags: fNullable
@@ -1489,7 +1524,12 @@ fn append_result_set(
     }
 
     result.put_u8(TokenType::ColMetadata as u8);
-    result.put_u16_le(response.columns.len() as u16); // Column count
+    // MS-TDS 2.2.7.4 reserves 0xFFFF for NoMetaData.
+    let col_count = u16::try_from(response.columns.len())
+        .ok()
+        .filter(|&n| n != u16::MAX)
+        .expect("ColMetadata column count must be below 0xFFFF");
+    result.put_u16_le(col_count); // Column count
 
     // Serialize each column
     for col in &response.columns {
@@ -1529,11 +1569,7 @@ fn append_result_set(
         }
 
         // MS-TDS 2.2.5.1 and 2.2.7.4: B_VARCHAR length counts 16-bit units.
-        let name_len = col.name.encode_utf16().count() as u8;
-        result.put_u8(name_len);
-        for ch in col.name.encode_utf16() {
-            result.put_u16_le(ch);
-        }
+        put_b_varchar(result, &col.name, "ColMetadata column name");
     }
 
     // DATACLASSIFICATION follows COLMETADATA when the query reads classified columns.
@@ -1657,19 +1693,20 @@ pub fn build_routing_envchange_token(redirect_host: &str, redirect_port: u16) ->
     let server_bytes_len = 2 + (server_utf16.len() * 2); // u16 length + UTF-16LE chars
 
     // New routing value: protocol (1) + port (2) + server name with length
-    let new_value_len = 1 + 2 + server_bytes_len;
+    let new_value_len = checked_token_u16_len(1 + 2 + server_bytes_len, "Routing ENVCHANGE value");
 
     // Token body: subtype (1) + new_value_length (2) + new_value + old_value_length (2)
-    let token_body_len = 1 + 2 + new_value_len + 2;
+    let token_body_len =
+        checked_token_u16_len(1 + 2 + usize::from(new_value_len) + 2, "Routing ENVCHANGE");
 
     // Token length (little-endian)
-    token_data.put_u16_le(token_body_len as u16);
+    token_data.put_u16_le(token_body_len);
 
     // Subtype: Routing (0x14 = 20)
     token_data.put_u8(ENVCHANGE_ROUTING);
 
     // New value length (little-endian)
-    token_data.put_u16_le(new_value_len as u16);
+    token_data.put_u16_le(new_value_len);
 
     // Protocol: TCP (0x00)
     token_data.put_u8(0x00);
@@ -1678,7 +1715,9 @@ pub fn build_routing_envchange_token(redirect_host: &str, redirect_port: u16) ->
     token_data.put_u16_le(redirect_port);
 
     // Server name: u16 length in chars, then UTF-16LE encoded string
-    token_data.put_u16_le(server_utf16.len() as u16);
+    token_data.put_u16_le(
+        u16::try_from(server_utf16.len()).expect("Routing server name exceeds US_VARCHAR limit"),
+    );
     for ch in server_utf16 {
         token_data.put_u16_le(ch);
     }
@@ -1726,19 +1765,20 @@ pub fn build_enhanced_routing_envchange_token(
     routing_data.put_u8(0x00); // Protocol: TCP
     routing_data.put_u16_le(redirect_port);
     for value in [redirect_host, database] {
-        let utf16: Vec<u16> = value.encode_utf16().collect();
-        routing_data.put_u16_le(utf16.len() as u16);
-        for ch in utf16 {
-            routing_data.put_u16_le(ch);
-        }
+        put_us_varchar(&mut routing_data, value, "Enhanced routing field");
     }
 
+    let routing_len = checked_token_u16_len(routing_data.len(), "Enhanced routing ENVCHANGE value");
+    let token_len = checked_token_u16_len(
+        1 + 2 + usize::from(routing_len) + 2,
+        "Enhanced routing ENVCHANGE",
+    );
     let mut token_data = BytesMut::new();
     token_data.put_u8(TokenType::EnvChange as u8);
     // Subtype (1) + RoutingDataValueLength (2) + RoutingDataValue + empty old value (2)
-    token_data.put_u16_le((1 + 2 + routing_data.len() + 2) as u16);
+    token_data.put_u16_le(token_len);
     token_data.put_u8(ENVCHANGE_ENHANCED_ROUTING);
-    token_data.put_u16_le(routing_data.len() as u16);
+    token_data.put_u16_le(routing_len);
     token_data.extend_from_slice(&routing_data);
     token_data.put_u16_le(0);
 
@@ -3422,5 +3462,138 @@ mod tests {
                 "total={bad_total}"
             );
         }
+    }
+
+    #[test]
+    fn varchar_envchange_enforces_b_varchar_255_utf16_unit_limit() {
+        let bmp_255 = "a".repeat(255);
+        let bmp_256 = "a".repeat(256);
+        let supp_255 = format!("{}a", "\u{1F4A1}".repeat(127));
+        let supp_256 = "\u{1F4A1}".repeat(128);
+        assert_eq!(supp_255.encode_utf16().count(), 255);
+        assert_eq!(supp_256.chars().count(), 128);
+        assert_eq!(supp_256.encode_utf16().count(), 256);
+
+        for (case, value) in [
+            ("255 BMP", &bmp_255),
+            ("255 UTF-16 with surrogates", &supp_255),
+        ] {
+            for (env_type, token) in [
+                (1u8, build_database_envchange_token(value)),
+                (2u8, build_language_envchange_token(value)),
+            ] {
+                assert_eq!(token[0], TokenType::EnvChange as u8, "{case}");
+                assert_eq!(u16::from_le_bytes([token[1], token[2]]), 513, "{case}");
+                assert_eq!(token[3], env_type, "{case}");
+                assert_eq!(token[4], 255, "{case}");
+                assert_eq!(token.len(), 3 + 513, "{case}");
+                assert_eq!(*token.last().unwrap(), 0, "{case}");
+            }
+        }
+
+        for (case, value) in [
+            ("256 BMP", &bmp_256),
+            ("128 supplementary (256 units)", &supp_256),
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| build_database_envchange_token(value)).is_err(),
+                "database token accepted {case}"
+            );
+            assert!(
+                std::panic::catch_unwind(|| build_language_envchange_token(value)).is_err(),
+                "language token accepted {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn length_prefixed_token_builders_reject_truncating_overflow() {
+        use crate::query_response::{ColumnDefinition, InfoMessage, QueryResponse, SqlDataType};
+
+        let bmp_255 = "a".repeat(255);
+        let bmp_256 = "a".repeat(256);
+        let supp_256 = "\u{1F4A1}".repeat(128);
+        let u16_overflow = "a".repeat(32_765);
+
+        // INFO: 255-unit server/proc names succeed; 256 units (BMP or supplementary) and
+        // u16 token-body overflow are rejected.
+        let mut max_info = InfoMessage::new(1, 10, "ok");
+        max_info.server_name = bmp_255.clone();
+        max_info.proc_name = bmp_255.clone();
+        let encoded_info = build_info_token(&max_info);
+        assert_eq!(encoded_info[0], TokenType::Info as u8);
+
+        for (case, mut bad) in [
+            ("INFO server_name 256 BMP", InfoMessage::new(1, 10, "ok")),
+            (
+                "INFO server_name 256 surrogate units",
+                InfoMessage::new(1, 10, "ok"),
+            ),
+            ("INFO proc_name 256 BMP", InfoMessage::new(1, 10, "ok")),
+            (
+                "INFO message u16 token overflow",
+                InfoMessage::new(1, 10, u16_overflow.clone()),
+            ),
+        ] {
+            if case.contains("server_name 256 BMP") {
+                bad.server_name = bmp_256.clone();
+            } else if case.contains("server_name 256 surrogate") {
+                bad.server_name = supp_256.clone();
+            } else if case.contains("proc_name") {
+                bad.proc_name = bmp_256.clone();
+            }
+            assert!(
+                std::panic::catch_unwind(|| build_info_token(&bad)).is_err(),
+                "{case} must be rejected"
+            );
+        }
+
+        // ERROR token u16 body length overflow.
+        let ok_err = build_error_token(50000, 16, &"a".repeat(32_760));
+        assert_eq!(u16::from_le_bytes([ok_err[1], ok_err[2]]), 65_534);
+        assert!(
+            std::panic::catch_unwind(|| build_error_token(50000, 16, &"a".repeat(32_761))).is_err(),
+            "ERROR u16 token overflow must be rejected"
+        );
+
+        // ColMetadata column name B_VARCHAR overflow (BMP and supplementary).
+        let ok_col = QueryResponse::new(
+            vec![ColumnDefinition::new(bmp_255, SqlDataType::Int)],
+            Vec::new(),
+        );
+        assert!(!build_query_result(&ok_col).is_empty());
+        for (case, name) in [
+            ("ColMetadata 256 BMP", bmp_256.clone()),
+            ("ColMetadata 128 supplementary", supp_256.clone()),
+        ] {
+            let bad = QueryResponse::new(
+                vec![ColumnDefinition::new(name, SqlDataType::Int)],
+                Vec::new(),
+            );
+            assert!(
+                std::panic::catch_unwind(|| build_query_result(&bad)).is_err(),
+                "{case} must be rejected"
+            );
+        }
+
+        // RETURNVALUE parameter name B_VARCHAR overflow.
+        assert!(
+            std::panic::catch_unwind(|| build_int_return_value_token(0, &bmp_256, 1)).is_err(),
+            "RETURNVALUE 256-unit name must be rejected"
+        );
+
+        // Routing and Enhanced Routing ENVCHANGE u16 token-body overflow.
+        assert!(
+            std::panic::catch_unwind(|| build_routing_envchange_token(&u16_overflow, 1433))
+                .is_err(),
+            "Routing ENVCHANGE u16 overflow must be rejected"
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                build_enhanced_routing_envchange_token(&u16_overflow, 1433, "db")
+            })
+            .is_err(),
+            "Enhanced Routing ENVCHANGE u16 overflow must be rejected"
+        );
     }
 }

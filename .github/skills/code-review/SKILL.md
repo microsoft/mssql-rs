@@ -588,7 +588,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   tests with lengths `0` and `N + 1` both inside and past the buffer. When a change (especially a
   carved slice) exposes a new public configuration setter, trace it to an active request handler
   and require an end-to-end processor test combined with sibling knobs so no public setter lands
-  as a silent no-op.
+  as a silent no-op. When a serializer writes a `u8` or `u16` length prefix (such as a UTF-16
+  code-unit count, column count, or token-body length), flag any truncating `as u8` / `as u16`
+  cast and require `try_from` / checked arithmetic plus validation at public setter boundaries,
+  tested at `max` BMP, `max + 1` BMP, and supplementary characters (`chars().count() <= max` with
+  UTF-16 code units `> max`).
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
