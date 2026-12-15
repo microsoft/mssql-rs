@@ -2952,6 +2952,34 @@ def test_vpn_watch_consumer_exit_code_follows_the_consumer(tmp_path, result, sen
     assert proc.returncode == code, proc.stdout + proc.stderr
 
 
+def _find_templates(node, name):
+    if isinstance(node, dict):
+        if node.get("template") == name:
+            yield node
+        for value in node.values():
+            yield from _find_templates(value, name)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _find_templates(item, name)
+
+
+def test_only_macos_sql_hosts_turn_off_forced_encryption():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    hosts = {
+        job["parameters"]["instanceId"]: job["parameters"].get("forceEncryption", True)
+        for job in _find_templates(stages, "sql-host-template.yml")
+    }
+    assert {k for k, v in hosts.items() if not v} == {"macos", "macos_py"}
+    assert len(hosts) > 2
+    template = load_template("sql-host-template.yml")
+    param, = [p for p in template["parameters"] if p["name"] == "forceEncryption"]
+    assert param["default"] is True
+    boot, = [s for s in template["jobs"][0]["steps"] if s.get("name") == "publish"]
+    assert boot["env"]["SQL_FORCE_ENCRYPTION"] == (
+        "${{ iif(parameters.forceEncryption, 'true', 'false') }}"
+    )
+
+
 def test_macos_hosted_path_has_no_aces_or_vpn_pieces():
     text = str(load_hosted_macos("validation-stages.yml")["stages"]) + str(
         load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
