@@ -81,6 +81,14 @@ fi
 echo "CSR accepted: ${subject} (${bits}-bit)."
 
 echo "=== Reading root from ${KEY_VAULT} ==="
+vault_host="${KEY_VAULT}.vault.azure.net"
+if ! getent hosts "${vault_host}"; then
+    echo "##vso[task.logissue type=error]${vault_host} does not resolve on this agent."
+    nslookup "${vault_host}" || true
+    cat /etc/resolv.conf || true
+    exit 1
+fi
+curl -sS -o /dev/null -w "vault HTTPS reachable: HTTP %{http_code}\n" --max-time 15 "https://${vault_host}/healthstatus" || true
 version="$(az keyvault secret show --vault-name "${KEY_VAULT}" --name "${ROOT_ACTIVE_SECRET}" --query value -o tsv)"
 if [[ ! "${version}" =~ ^[0-9a-f]{32}$ ]]; then
     echo "ERROR: ${ROOT_ACTIVE_SECRET} does not hold a Key Vault version id." >&2
