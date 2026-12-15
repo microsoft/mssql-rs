@@ -3522,6 +3522,7 @@ mod tests {
                 "deferred_admission",
                 "deferred_cancel",
                 "deferred_conversion",
+                "deferred_put_error",
                 "mixed_admission",
                 "streaming_admission",
                 "admitted_refusal",
@@ -3665,7 +3666,13 @@ mod tests {
                         },
                         SQL_SUCCESS
                     );
-                    rc = unsafe { crate::api::SQLParamData(h.stmt, &mut token) };
+                    rc = if failure == "deferred_put_error" {
+                        unsafe {
+                            crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
+                        }
+                    } else {
+                        unsafe { crate::api::SQLParamData(h.stmt, &mut token) }
+                    };
                 }
             }
             assert_eq!(
@@ -3687,11 +3694,15 @@ mod tests {
                 },
                 "prepared={prepared}, failure={failure}"
             );
-            if failure == "admitted_refusal" {
+            if matches!(failure, "admitted_refusal" | "deferred_put_error") {
                 let stmt = unsafe { handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
                 assert_eq!(
                     stmt.inner.lock().unwrap().diag_records[0].sql_state,
-                    *b"22031"
+                    if failure == "deferred_put_error" {
+                        *b"HY019"
+                    } else {
+                        *b"22031"
+                    }
                 );
             }
             if matches!(failure, "array_conversion" | "array_bad_buffer") {
