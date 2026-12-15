@@ -40,8 +40,13 @@ verified before execution. Test dependencies are defined in
 transitive dependency and its CPython 3.10 Windows x64 wheel hash. Only the wheel,
 locked requirements, and named test files are sent as build context; credentials
 are passed at container runtime.
-Regenerate the lock from the repository root using 64-bit CPython 3.10 with pip
-23.0.1: `python scripts/schannel-2016/update_requirements.py`.
+Regenerate the lock from the repository root using 64-bit CPython 3.10 on
+Windows x64 (AMD64) with pip 23.0.1:
+`python scripts/schannel-2016/update_requirements.py`.
+The updater checks the running interpreter and architecture because pip's
+cross-target wheel options do not change how dependency environment markers
+are evaluated. Run its host-guard tests with
+`python scripts/schannel-2016/test_update_requirements.py`.
 It asserts that the client really reports Windows build 14393, imports both
 native modules without skips, and runs six cases covering both bulk-copy APIs,
 Mandatory TLS, and Optional TLS with both trust settings. Each case checks the

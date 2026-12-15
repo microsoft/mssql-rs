@@ -5,6 +5,7 @@
 
 import hashlib
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -18,9 +19,25 @@ HERE = Path(__file__).resolve().parent
 PIP_VERSION = "23.0.1"
 
 
+def _validate_environment(implementation, version, os_name, maxsize, machine):
+    if (
+        implementation != "cpython"
+        or version[:2] != (3, 10)
+        or os_name != "nt"
+        or maxsize <= 2**32
+        or machine.lower() not in ("amd64", "x86_64")
+    ):
+        raise RuntimeError("Run with 64-bit CPython 3.10 on Windows x64")
+
+
 def main():
-    if sys.version_info[:2] != (3, 10) or os.name != "nt" or sys.maxsize <= 2**32:
-        raise RuntimeError("Run with 64-bit CPython 3.10 on Windows")
+    _validate_environment(
+        sys.implementation.name,
+        sys.version_info,
+        os.name,
+        sys.maxsize,
+        platform.machine(),
+    )
     pip_version = subprocess.check_output(
         [sys.executable, "-m", "pip", "--version"], text=True
     ).split()[1]
