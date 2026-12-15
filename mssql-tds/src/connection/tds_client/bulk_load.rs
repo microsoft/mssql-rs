@@ -138,10 +138,10 @@ impl TdsClient {
                     && column.scale == crate::datatypes::sqldatatypes::VectorBaseType::Float16 as u8
             })
         {
-            return Err(UsageError(format!(
-                "Vector float16 bulk copy requires negotiated vector version 2; current version is {}.",
-                self.negotiated_settings.vector_version()
-            )));
+            return Err(crate::error::Error::VectorVersionUnsupported {
+                version: self.negotiated_settings.vector_version(),
+                operation: crate::error::VectorOperation::BulkCopy,
+            });
         }
         let insert_bulk_command =
             build_insert_bulk_command(&table_name, &mapped_column_metadata, &options)?;

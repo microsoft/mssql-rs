@@ -354,6 +354,116 @@ unsafe fn sql_put_data_operation(
         };
     }
 
+    // Vector DAE copies the external array now, before the application can release it.
+    {
+        let Ok(mut state) = stmt.inner.lock() else {
+            error!("SQLPutData: stmt mutex poisoned reading vector binding");
+            return SQL_ERROR;
+        };
+        let vector_binding = state
+            .dae
+            .as_ref()
+            .and_then(|dae| dae.current_param())
+            .is_some_and(|param| {
+                param.binding.sql_type == crate::api::odbc_types::SQL_SS_VECTOR
+                    && matches!(
+                        param.binding.c_type,
+                        crate::api::odbc_types::SQL_C_SS_VECTOR
+                            | crate::api::odbc_types::SQL_C_BINARY
+                    )
+            });
+        if vector_binding {
+            let Some(dae) = state.dae.as_mut() else {
+                post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            };
+            if dae.call_in_flight() {
+                post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            }
+            if dae.progress.is_null {
+                drop(state);
+                return abort_dae_with_diag(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    ERR_ATTEMPT_TO_CONCATENATE_NULL,
+                );
+            }
+            // msodbcsql counts every contribution against a declared
+            // `SQL_LEN_DATA_AT_EXEC(n)` total before anything else
+            // (`sqlccmd.cpp:4539-4553`), so an excess is 22026 rather than
+            // HY019. A Driver Manager ends the sequence after either error,
+            // so the driver ends it too (parity registry entry 54).
+            if strlen_or_ind > 0
+                && let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
+                && dae
+                    .progress
+                    .bytes_sent
+                    .saturating_add(strlen_or_ind.unsigned_abs())
+                    > expected
+            {
+                drop(state);
+                return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_DAE_LENGTH_MISMATCH);
+            }
+            if dae.progress.put_data_called {
+                drop(state);
+                return abort_dae_with_diag(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    ERR_NON_CHARACTER_DATA_IN_PIECES,
+                );
+            }
+            // SAFETY: the SQLPutData vector contract supplies a readable struct and array.
+            let header =
+                match unsafe { crate::conversion::vector::read_header(data_ptr, strlen_or_ind) } {
+                    Ok(header) => header,
+                    Err(error) => {
+                        drop(state);
+                        return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+                    }
+                };
+            let byte_count = match usize::try_from(strlen_or_ind) {
+                Ok(byte_count) => byte_count,
+                Err(_) => {
+                    drop(state);
+                    return abort_dae_with_diag(
+                        dbc,
+                        stmt,
+                        statement_handle,
+                        ERR_VECTOR_BUFFER_SIZE,
+                    );
+                }
+            };
+            if let Err(error) = reserve_dae_buffer(&mut dae.progress.buffer, byte_count) {
+                drop(state);
+                return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+            }
+            let header_size = size_of::<crate::api::odbc_types::SqlSsVectorLayout>();
+            dae.progress.buffer.resize(header_size, 0);
+            // SAFETY: the buffer has room for the unaligned struct, with initialized padding.
+            unsafe {
+                crate::conversion::vector::write_header(
+                    dae.progress.buffer.as_mut_ptr().cast(),
+                    crate::api::odbc_types::SqlSsVectorLayout {
+                        dimensions: header.dimensions,
+                        base_type: header.base_type,
+                        data: std::ptr::null_mut(),
+                    },
+                );
+            }
+            for index in 0..header.dimensions as usize {
+                // SAFETY: read_header validated the external array's dimension contract.
+                let value = unsafe { header.data.add(index).read_unaligned() };
+                dae.progress.buffer.extend_from_slice(&value.to_ne_bytes());
+            }
+            dae.progress.bytes_sent = dae.progress.buffer.len();
+            dae.progress.put_data_called = true;
+            return SQL_SUCCESS;
+        }
+    }
+
     // ── Positive (or zero) length: stream the bytes ─────────────────────────
     let byte_count = if strlen_or_ind == SQL_NTS as SqlLen {
         if data_ptr.is_null() {
@@ -864,6 +974,139 @@ mod tests {
             ],
             Some(0),
         )
+    }
+
+    #[test]
+    fn vector_dae_owns_external_elements_until_conversion() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        for c_type in [SQL_C_BINARY, SQL_C_SS_VECTOR] {
+            for subtype in [0, 1] {
+                let h = TestHandles::with_env_dbc_stmt();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                    .with_binding_types(c_type, SQL_SS_VECTOR);
+                param.set_buffered(true);
+                stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
+                let length = crate::conversion::vector::buffer_size(3) as SqlLen;
+                let mut elements = vec![1.0f32, -2.0, 3.5];
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 3,
+                    base_type: subtype,
+                    data: elements.as_mut_ptr(),
+                };
+                assert_eq!(
+                    unsafe { sql_put_data(h.stmt, (&raw mut header).cast(), length) },
+                    SQL_SUCCESS
+                );
+                elements.fill(99.0);
+                drop(elements);
+                header.data = std::ptr::null_mut();
+                assert!(header.data.is_null());
+                let state = stmt.inner.lock().unwrap();
+                let dae = state.dae.as_ref().unwrap();
+                let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
+                    &dae.current_param().unwrap().binding,
+                    &dae.progress.buffer,
+                    false,
+                )
+                .unwrap();
+                let mssql_tds::datatypes::sqltypes::SqlType::Vector(Some(value), dimensions, base) =
+                    value
+                else {
+                    panic!("expected native vector");
+                };
+                assert_eq!(dimensions, 3);
+                assert_eq!(base, crate::conversion::vector::base_type(subtype).unwrap());
+                assert_eq!(value.as_f32(), Some(&[1.0, -2.0, 3.5][..]));
+            }
+        }
+    }
+
+    #[test]
+    fn vector_dae_rejects_null_concatenation_and_excess_declared_length() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+        for (mark_null, expected_len, expected_diag) in [
+            (true, None, ERR_ATTEMPT_TO_CONCATENATE_NULL),
+            (false, Some(1), ERR_DAE_LENGTH_MISMATCH),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), expected_len)
+                .with_binding_types(SQL_C_SS_VECTOR, SQL_SS_VECTOR);
+            param.set_buffered(true);
+            let mut dae = DaeState::for_test(vec![param], Some(0));
+            dae.progress.is_null = mark_null;
+            dae.progress.put_data_called = mark_null;
+            stmt.inner.lock().unwrap().dae = Some(dae);
+            let mut elements = [1.0f32];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 1,
+                base_type: 0,
+                data: elements.as_mut_ptr(),
+            };
+            assert_eq!(
+                unsafe {
+                    sql_put_data(
+                        h.stmt,
+                        (&raw mut header).cast(),
+                        crate::conversion::vector::buffer_size(1) as SqlLen,
+                    )
+                },
+                SQL_ERROR
+            );
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, expected_diag.state);
+            assert!(state.dae.is_none());
+        }
+    }
+
+    /// A second contribution to a vector is HY019, as in msodbcsql
+    /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`). Under
+    /// `SQL_LEN_DATA_AT_EXEC(n)` the running total is checked first, so it is
+    /// 22026 instead (`:4539-4553`). Either error ends the sequence, as a
+    /// Driver Manager does, so the statement and connection stay usable.
+    #[test]
+    fn a_second_vector_put_fails_and_ends_the_sequence() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        let length = crate::conversion::vector::buffer_size(3);
+        for (c_type, declared) in [
+            (SQL_C_SS_VECTOR, None),
+            (SQL_C_BINARY, None),
+            (SQL_C_SS_VECTOR, Some(length)),
+            (SQL_C_BINARY, Some(length)),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), declared)
+                .with_binding_types(c_type, SQL_SS_VECTOR);
+            param.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
+            let length = length as SqlLen;
+            let mut first = [1.0f32, 2.0, 3.0];
+            let mut second = [7.0f32, 8.0, 9.0];
+            let put = |elements: &mut [f32; 3]| {
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 3,
+                    base_type: 0,
+                    data: elements.as_mut_ptr(),
+                };
+                unsafe { sql_put_data(h.stmt, (&raw mut header).cast(), length) }
+            };
+            assert_eq!(put(&mut first), SQL_SUCCESS);
+            assert_eq!(put(&mut second), SQL_ERROR, "C type {c_type}");
+            let state = stmt.inner.lock().unwrap();
+            let expected = if declared.is_some() {
+                ERR_DAE_LENGTH_MISMATCH.state
+            } else {
+                ERR_NON_CHARACTER_DATA_IN_PIECES.state
+            };
+            assert_eq!(state.diag_records[0].sql_state, expected, "{declared:?}");
+            assert!(state.dae.is_none(), "{declared:?}");
+        }
     }
 
     #[test]

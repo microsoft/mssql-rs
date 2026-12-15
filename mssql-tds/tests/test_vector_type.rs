@@ -1734,7 +1734,10 @@ mod vector_integration_tests {
             .await
             .expect_err("V1 must reject float16 RPC parameters, including typed NULLs");
         assert!(
-            matches!(&error, Error::UsageError(_) | Error::ProtocolError(_)),
+            matches!(
+                &error,
+                Error::VectorVersionUnsupported { .. } | Error::ProtocolError(_)
+            ),
             "Expected client-side vector-version rejection, got {error:?}"
         );
         let message = error.to_string().to_ascii_lowercase();
@@ -1951,8 +1954,10 @@ mod vector_integration_tests {
                     }
                     _ => unreachable!(),
                 };
-                assert!(matches!(result, Err(Error::UsageError(message))
-                    if message.contains("require negotiated vector version 2")));
+                assert!(matches!(
+                    result,
+                    Err(Error::VectorVersionUnsupported { .. })
+                ));
                 client.execute("SELECT 1".to_string(), ()).await.unwrap();
                 assert_eq!(
                     crate::common::get_scalar_value(&mut client).await.unwrap(),
