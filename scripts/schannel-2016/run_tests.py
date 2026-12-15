@@ -33,6 +33,7 @@ def main():
             str(harness / "test_bulkcopy_tls.py"),
             "-q",
             "-rA",
+            "--tb=short",
             "--junitxml=schannel-2016.xml",
         ]
     )

@@ -139,6 +139,7 @@ def test_server_2016_harness_enables_strict_mode_for_pytest(monkeypatch, origina
     assert harness.main() == 0
     assert observed["strict"] == "1"
     assert Path(observed["args"][0]).name == "test_bulkcopy_tls.py"
+    assert "--tb=short" in observed["args"]
 
 
 def test_server_2016_harness_rejects_other_windows_build(monkeypatch):
