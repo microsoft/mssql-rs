@@ -2385,6 +2385,24 @@ mod tests {
         login_replaying(host, vec![login_ack(), feature_ext_ack(acknowledged)]).await
     }
 
+    #[tokio::test]
+    async fn user_agent_ack_is_optional_and_preserves_utf8_negotiation() {
+        use FeatureExtension::{UserAgent, Utf8Support};
+
+        // MS-TDS 2.2.7.11: USERAGENT is optional; when present its flag must be 1.
+        for acknowledgements in [
+            vec![(UserAgent, vec![0x01]), (Utf8Support, vec![0x01])],
+            vec![(Utf8Support, vec![0x01])],
+        ] {
+            let login = login_with_feature_ext_ack("user-agent.login.example", acknowledgements)
+                .await
+                .unwrap();
+
+            assert!(login.success_token.is_some());
+            assert!(login.features.is_acknowledged(Utf8Support).is_some());
+        }
+    }
+
     /// The resolution a connect to `host` falls back to when DNS fails.
     async fn cached(host: &str) -> Option<Resolution> {
         DnsCache::global()
@@ -2410,15 +2428,9 @@ mod tests {
             "not allowed before a login acknowledges"
         );
 
-        login_with_feature_ext_ack(
-            host,
-            vec![
-                (FeatureExtension::UserAgent, vec![]),
-                (FeatureExtension::SqlDnsCaching, vec![0x01]),
-            ],
-        )
-        .await
-        .unwrap();
+        login_with_feature_ext_ack(host, vec![(FeatureExtension::SqlDnsCaching, vec![0x01])])
+            .await
+            .unwrap();
         assert_eq!(
             cached(host).await,
             Some(login_resolution(host)),
