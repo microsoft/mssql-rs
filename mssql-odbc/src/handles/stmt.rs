@@ -577,6 +577,9 @@ pub(crate) struct StmtState {
     /// Parameters bound via `SQLBindParameter`, indexed by `(ParameterNumber
     /// - 1)`. `None` slots are gaps left by binding a higher ordinal first.
     pub(crate) bound_params: Vec<Option<ParamSnapshot>>,
+    /// Vector declarations that depend on the current indicator rather than
+    /// the IPD: a NULL pointer with SQL_NULL_DATA declares varchar(max).
+    pub(crate) untyped_vector_nulls: Vec<usize>,
     /// Constituent columns of each table-valued parameter, captured while that
     /// parameter was the active `SQL_SOPT_SS_PARAM_FOCUS`. Keyed by the TVP's
     /// 1-based ordinal; each value holds the TVP's columns indexed by
@@ -1095,6 +1098,12 @@ pub(crate) struct DaeProgress {
     pub(crate) unit_carry: Vec<u8>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingVectorDimensions {
+    pub(crate) previous: Vec<(usize, u16)>,
+    pub(crate) requests_admitted: u64,
+}
+
 /// A data-at-execution sequence in progress: everything the statement holds
 /// between the `SQL_NEED_DATA` returned by `SQLExecute` / `SQLExecDirect` and
 /// the `SQLParamData` that finishes the streaming RPC.
@@ -1165,6 +1174,7 @@ pub(crate) struct DaeState {
     /// The TVP whose rows are being written into the open RPC. Its header went
     /// out when the RPC opened it; it closes when the cursor leaves its tokens.
     pub(crate) open_tvp: Option<usize>,
+    pub(crate) vector_dimensions: PendingVectorDimensions,
 }
 
 #[derive(Debug)]
@@ -1209,6 +1219,7 @@ impl DaeState {
             timeout_secs: 0,
             fractional_truncated: false,
             open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -1701,6 +1712,7 @@ impl DaeState {
             timeout_secs: 0,
             fractional_truncated: false,
             open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -2567,6 +2579,7 @@ impl StmtHandle {
                 parameter_metadata: Vec::new(),
                 parameter_udt_names: Vec::new(),
                 bound_params: Vec::new(),
+                untyped_vector_nulls: Vec::new(),
                 tvp_column_bindings: BTreeMap::new(),
                 tvp_column_overrides: BTreeMap::new(),
                 tvp_column_layouts: BTreeMap::new(),

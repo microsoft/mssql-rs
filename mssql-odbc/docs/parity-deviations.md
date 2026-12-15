@@ -1696,25 +1696,27 @@ msodbcsql build is measured.
     (`mssql-odbc/src/api/set_desc_rec.rs`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
-49. **A NULL vector input with a null value pointer is sent as a typed vector
-    NULL.** With `StrLen_or_IndPtr` at `SQL_NULL_DATA` and `ParameterValuePtr`
-    null, msodbcsql has no struct to take a shape from. It declares the
-    parameter `varchar` instead (`odbc/sqlccmd.cpp:7289-7300`), and the IPD
-    record stops answering `SQL_CA_SS_VECTOR_DIMENSION`. This driver declares
-    `vector` with the `ColumnSize`/`DecimalDigits` shape, so `SELECT ?`
-    describes as a vector and the IPD keeps reporting 0. A NULL with a struct
-    is declared from the struct in both drivers, without reading
-    `ColumnSize`/`DecimalDigits`. Inserting the NULL into a vector column
-    works in msodbcsql for any `ColumnSize`/`DecimalDigits`; here it needs a
-    valid vector shape, so `0, 0` fails with `22027` and a `DecimalDigits` of
-    7 with `22029`. mssql-python always binds a struct, so it never takes
-    this path. Tracked for a fix in
-    [AB#52019](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/52019).
+49. **An untyped NULL vector input preserves its IPD vector type.** With
+    `StrLen_or_IndPtr` at `SQL_NULL_DATA` and `ParameterValuePtr` null, both
+    drivers declare ordinary input as `varchar(max)` NULL, ignoring
+    `ColumnSize` and `DecimalDigits` (`odbc/sqlccmd.cpp:7289-7300`). This driver
+    keeps the IPD's vector type and dimension instead of mutating its type to
+    `varchar`, so `SQL_CA_SS_VECTOR_DIMENSION` remains readable. A later
+    indicator change between this NULL and typed data-at-execution also
+    invalidates a prepared declaration without requiring a rebind. A NULL
+    with a struct still uses its struct shape, and a NULL supplied through
+    `SQLPutData` still uses the binding's vector shape. TVP cells are unchanged.
 
-    **Evidence level: measured.** Same environment as entry 48:
-    `SQLDescribeCol` on `SELECT ?` reports column size 0 there and 28 here.
-    The insert results were measured in review against SQL Server 2025
-    RTM-CU11 with `VectorTypeSupport=v1`.
+    **Evidence level: measured.** Retail 18.7.1.1
+    (`SQL_DRIVER_VER=18.07.0001`) and this driver on Windows x64 against Azure SQL with v2:
+    24 native C++ cases agree on result metadata and untouched NULL output
+    buffers (both C types, prepared/direct, shapes `(0,0)`, `(28,0)`,
+    `(28,7)`, and `SELECT ?`/`SELECT CAST(? AS vector(3))`). Before the fix,
+    `SELECT ?` reported size 28 here instead of 0. The declaration fix is tracked
+    in [AB#52026](https://dev.azure.com/SqlClientDrivers/mssql-rs/_workitems/edit/52026)
+    and pinned by `null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed`,
+    `null_pointer_vector_indicator_changes_reprepare_without_rebinding`, and
+    `VectorTest.NullValuePointerIgnoresVectorShapeForOrdinaryInput`.
     Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
@@ -1779,7 +1781,9 @@ msodbcsql build is measured.
     through `SQLExecDirect`, `SQLParamData` and `SQLPutData`, covering matching,
     wrong-dimension and wrong-base-type puts, `SQL_LEN_DATA_AT_EXEC(n)` with a
     matching and a mismatching `n`, and -100 with a zeroed and a valid token
-    struct. The IPD reports the binding's dimension in both drivers. Pinned by
+    struct. msodbcsql retains the binding's IPD dimension even when a deferred
+    value is rejected; this driver restores its previous dimension if the
+    deferred execution fails before request admission (entry 53). Pinned by
     `a_data_at_exec_vector_is_shaped_by_its_binding` and
     `a_data_at_exec_vector_skips_the_struct_check`
     (`mssql-odbc/src/conversion/param_convert.rs`). Decided by the change author for
@@ -1813,8 +1817,8 @@ msodbcsql build is measured.
     fails with `22027`. This driver applies that check on every execution, so
     the re-execute fails with `22027` too.
 
-    Whether a request declares is asked of the connection when the execute
-    claims it (`TdsClient::reuses_prepared`): a reconnect or connection reset
+    Whether a request declares is asked of the claimed connection after
+    statement-option and timeout setup (`TdsClient::reuses_prepared`): a reconnect or connection reset
     clears the plan's handle, so that execute re-declares through
     `sp_prepexec` and records the struct's dimension, as msodbcsql does when
     it re-prepares after recovery (`FIsReprepareRequired`,
@@ -1822,6 +1826,24 @@ msodbcsql build is measured.
     `odbc/sqlccmd.cpp:1893`). Only a socket that dies between that check and the
     send re-declares without the record; the value sent is correct either
     way.
+
+    A request rejected before admission restores the previous IPD dimensions;
+    a request admitted and then refused with `22031` retains the new ones.
+    Deferred data-at-execution retains the rollback snapshot until its final
+    `SQLParamData`, including cancellation before sending. All-ignored arrays
+    retain their existing declaration-only dimension update. Pinned by
+    `vector_dimensions_follow_request_admission_and_array_declaration`
+    (`mssql-odbc/src/api/txn.rs`).
+
+    All-conversion-failed arrays also retain the declaration's dimensions.
+    Measured against retail 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`) on Azure
+    SQL with v2: two three-element structs with null data pointers fail with
+    `22027` for `SQL_C_SS_VECTOR` in both drivers. A struct-sized `BufferLength` records dimension
+    3, while a mismatching struct-plus-elements `BufferLength` leaves a prior
+    dimension of 9 unchanged. The dimensions also agree for `SQL_C_BINARY`;
+    retail returns a misleading `HY090` for the header-only binary value,
+    while this driver retains the specific `22027` vector-buffer error. Pinned by
+    `VectorTest.AllFailedVectorArraysKeepTheDeclarationDimension`.
 
     **Evidence level: measured**, except the session-recovery case above,
     which is a source reading; measuring it needs a session killed between

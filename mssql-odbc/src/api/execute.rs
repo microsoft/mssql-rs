@@ -232,7 +232,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
         Ok(s) => s,
         Err(rc) => return rc,
     };
-    // Recorded once the wire is claimed: a busy connection rejects the execute unsent.
+    // Recorded after statement setup, immediately before sending.
     // msodbcsql records the dimensions only while declaring (`sqlccmd.cpp:7755`),
     // and a reused plan runs through `sp_execute` with no declaration, so the
     // IPD keeps its dimensions then. Asked of the claimed client, because a
@@ -268,9 +268,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(|client| record_dimensions(client, &prepared.stmt))
-            {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
                 Ok(client) => client,
                 Err(rc) => {
                     // Staging moved the prepared statement (and any pending orphan) out;
@@ -328,6 +326,20 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 }
             };
 
+            let vector_dimensions = match record_dimensions(client, &prepared.stmt) {
+                Ok((claimed, pending)) => {
+                    client = claimed;
+                    pending
+                }
+                Err(rc) => {
+                    if let Ok(mut state) = stmt.inner.lock() {
+                        state.prepared = Some(prepared);
+                        state.pending_unprepare = orphaned;
+                    }
+                    return rc;
+                }
+            };
+
             // `execute_prepared` owns the whole recovery sequence: reconnect once up
             // front (mirrors msodbcsql `GetBatchCtxOrRecover`), charge it against the
             // command timeout, then reuse the cached handle or transparently re-prepare
@@ -360,6 +372,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             if let Err(e) = exec_result {
                 error!(%e, "SQLExecute: prepared execution failed");
                 pending.restore_if_unsent(stmt, &client);
+                vector_dimensions.restore_if_unsent(stmt, &client);
                 return fail_with_tds(dbc, stmt, statement_handle, client, &e);
             }
 
@@ -385,9 +398,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             mut orphaned,
             query_timeout,
         }) => {
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(|client| record_dimensions(client, &prepared.stmt))
-            {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
                 Ok(client) => client,
                 Err(rc) => {
                     // Same restore-on-failure contract as the non-streaming arm:
@@ -437,6 +448,20 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 }
             };
 
+            let vector_dimensions = match record_dimensions(client, &prepared.stmt) {
+                Ok((claimed, pending)) => {
+                    client = claimed;
+                    pending
+                }
+                Err(rc) => {
+                    if let Ok(mut state) = stmt.inner.lock() {
+                        state.prepared = Some(prepared);
+                        state.pending_unprepare = orphaned;
+                    }
+                    return rc;
+                }
+            };
+
             // A buffered parameter's declaration is not known until its bytes
             // are all in, so the RPC cannot be opened yet: park the sequence
             // with no request in flight and run the execute from the last
@@ -455,6 +480,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                     None,
                     query_timeout,
                     fractional_truncated,
+                    vector_dimensions,
                     "SQLExecute",
                 );
             }
@@ -515,6 +541,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                         stmt_state.prepared = Some(prepared);
                         stmt_state.pending_unprepare = orphaned;
                     }
+                    vector_dimensions.restore_if_unsent(stmt, &client);
                     fail_with_tds(dbc, stmt, statement_handle, client, &e)
                 }
             }
@@ -568,9 +595,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 return SQL_SUCCESS;
             }
 
-            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute")
-                .and_then(|client| record_dimensions(client, &prepared.stmt))
-            {
+            let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecute") {
                 Ok(client) => client,
                 Err(rc) => {
                     if let Ok(mut stmt_state) = stmt.inner.lock() {
@@ -613,6 +638,19 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 }
             };
 
+            let vector_dimensions = match record_dimensions(client, &prepared.stmt) {
+                Ok((claimed, pending)) => {
+                    client = claimed;
+                    pending
+                }
+                Err(rc) => {
+                    if let Ok(mut state) = stmt.inner.lock() {
+                        state.prepared = Some(prepared);
+                        state.pending_unprepare = orphaned;
+                    }
+                    return rc;
+                }
+            };
             let mut rows = PreparedRows {
                 bound_params: &bound_params,
                 active_rows: active_rows.iter(),
@@ -665,7 +703,8 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             }
             if all_rows_failed {
                 // No set reached the wire, so nothing ran and nothing was
-                // written. The status array above already describes each set.
+                // written. Keep the declaration's dimensions, as msodbcsql
+                // does even when every set fails conversion.
                 unsafe {
                     write_params_processed(outputs.params_processed_ptr, outputs.paramset_size);
                 }
@@ -685,6 +724,7 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 Err(error) => {
                     error!(%error, "SQLExecute: parameter-array execution failed");
                     pending.restore_if_unsent(stmt, &client);
+                    vector_dimensions.restore_if_unsent(stmt, &client);
                     return fail_with_tds(dbc, stmt, statement_handle, client, &error);
                 }
             };
@@ -1333,6 +1373,37 @@ fn stage_execution_claimed(
     // Only parameters the statement's markers declare reach the request.
     sent_dimensions.retain(|&(index, _)| index < marker_count);
 
+    let mut untyped_vector_nulls = Vec::new();
+    for index in 0..marker_count {
+        let Some(param) = stmt_state
+            .bound_params
+            .get(index)
+            .and_then(Option::as_ref)
+            .map(|snapshot| snapshot.param)
+        else {
+            continue;
+        };
+        if param.sql_type != crate::api::odbc_types::SQL_SS_VECTOR
+            || !param.parameter_value_ptr.is_null()
+        {
+            continue;
+        }
+        let positioned = match param.for_row(0, unsafe { header.bind_offset() }, header.bind_type) {
+            Ok(positioned) => positioned,
+            Err(_) => {
+                post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                return Err(SQL_ERROR);
+            }
+        };
+        if unsafe { crate::conversion::param_convert::is_untyped_vector_null(&positioned) } {
+            untyped_vector_nulls.push(index);
+        }
+    }
+    if stmt_state.untyped_vector_nulls != untyped_vector_nulls {
+        stmt_state.orphan_prepared_handle();
+        stmt_state.untyped_vector_nulls = untyped_vector_nulls;
+    }
+
     let paramset_size = header.array_size;
     if paramset_size > 1 {
         let row_count = paramset_size;
@@ -1817,6 +1888,49 @@ mod tests {
     /// msodbcsql keeps a prepared vector declaration when only `ColumnSize` or
     /// `DecimalDigits` changes; this driver re-prepares, as for every other
     /// type (parity registry entry 53).
+    #[test]
+    fn null_pointer_vector_indicator_changes_reprepare_without_rebinding() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_NULL_DATA, SQL_SS_VECTOR};
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let mut indicator = SQL_NULL_DATA;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SS_VECTOR,
+                    SQL_SS_VECTOR,
+                    buffer_size(3),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &raw mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let id = StatementId::from_raw_for_test(42);
+        materialize_test_plan(h.stmt, id);
+        assert_eq!(stage_and_restore_plan(h.stmt), (Some(id), None));
+        indicator = SQL_DATA_AT_EXEC;
+        assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
+        assert_eq!(indicator, SQL_DATA_AT_EXEC);
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.pending_unprepare = None;
+            let plan = state.prepared.as_mut().unwrap();
+            plan.stmt = PreparedStatement::materialized_for_test(plan.stmt.sql(), id);
+        }
+        indicator = SQL_NULL_DATA;
+        assert_eq!(stage_and_restore_plan(h.stmt), (None, Some(id)));
+        assert_eq!(indicator, SQL_NULL_DATA);
+    }
+
     #[test]
     fn a_vector_column_size_or_scale_rebind_invalidates_a_materialized_plan() {
         use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
@@ -3023,6 +3137,7 @@ mod tests {
                     None,
                     0,
                     false,
+                    Default::default(),
                     "test",
                 )
             } else {

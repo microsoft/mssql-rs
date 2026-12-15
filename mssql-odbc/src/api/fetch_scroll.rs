@@ -1120,38 +1120,17 @@ fn fill_rowset(
             post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
             return SQL_ERROR;
         }
-        // msodbcsql validates every binding's conversion before reading a row
-        // (`sqlccurs.cpp:1453`), so even a NULL row cannot get past it. It
-        // checks a vector buffer's size per row before reading the column and
-        // stops delivering that row there (`:1643-1653`). Both test the C type
-        // as bound, so a `SQL_C_DEFAULT` binding skips them: a NULL is
-        // delivered, and an undersized value fails in the row's conversion.
-        let mut first_undersized_vector = None;
-        for binding in bindings.iter() {
-            if default_columns.contains(&binding.column_number) {
-                continue;
+        let first_undersized_vector = match crate::conversion::vector::first_undersized_column(
+            &stmt_state.column_metadata,
+            bindings,
+            default_columns,
+        ) {
+            Ok(column) => column,
+            Err(diagnostic) => {
+                post_diag(&mut stmt_state, diagnostic);
+                return SQL_ERROR;
             }
-            let column = usize::from(binding.column_number);
-            let Some(meta) = stmt_state.column_metadata.get(column.saturating_sub(1)) else {
-                continue;
-            };
-            match crate::conversion::vector::column_target_error(
-                meta,
-                binding.target_type,
-                binding.buffer_length,
-            ) {
-                Some(diagnostic) if diagnostic == ERR_RESTRICTED_DATA_TYPE => {
-                    post_diag(&mut stmt_state, diagnostic);
-                    return SQL_ERROR;
-                }
-                Some(_) => {
-                    first_undersized_vector = Some(
-                        first_undersized_vector.map_or(column, |first: usize| first.min(column)),
-                    );
-                }
-                None => {}
-            }
-        }
+        };
         (
             row_budget(
                 stmt_state.max_rows,
