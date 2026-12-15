@@ -247,31 +247,9 @@ async fn check_and_reconnect_skips_when_no_client_context() {
     assert_eq!(elapsed, Duration::ZERO);
 }
 
-fn assert_reconnect_attempted(result: TdsResult<Duration>) {
-    assert!(
-        matches!(result, Err(crate::error::Error::ImplementationError(_))),
-        "Expected a reconnect attempt's configuration error, got: {result:?}"
-    );
-}
-
-const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
-
-fn create_throttled_test_client() -> TdsClient {
-    let mut client_context = ClientContext::with_data_source("tcp:localhost,1433");
-    client_context.liveness_check_interval = TEST_LIVENESS_INTERVAL;
-    let mut client = TdsClient::new(
-        AnyTransport::dynamic(TestTransport::new()),
-        crate::handler::handler_factory::create_test_negotiated_settings_internal(),
-        ExecutionContext::new(),
-        client_context,
-        Vec::new(),
-    );
-    client.recovery_context.session_recovery_negotiated = true;
-    client
-}
-
 #[test]
 fn a_response_is_recent_only_within_the_interval() {
+    use super::liveness::response_is_recent;
     let at = Instant::now();
     let interval = TEST_LIVENESS_INTERVAL;
     assert!(!response_is_recent(None, at, interval));
@@ -282,7 +260,7 @@ fn a_response_is_recent_only_within_the_interval() {
 }
 
 #[tokio::test]
-async fn zero_liveness_interval_probes_every_request() {
+async fn zero_liveness_interval_polls_every_request() {
     let mut client = create_test_client();
     assert_eq!(client.transport.last_response_at(), None, "no clock is read");
     client.recovery_context.session_recovery_negotiated = true;
@@ -295,7 +273,7 @@ async fn zero_liveness_interval_probes_every_request() {
 }
 
 #[tokio::test]
-async fn liveness_probe_is_skipped_within_the_interval() {
+async fn liveness_poll_is_skipped_within_the_interval() {
     let mut client = create_throttled_test_client();
     client.transport.close_transport().await.unwrap();
     // Hold the window open regardless of scheduling delays.
@@ -312,29 +290,29 @@ async fn liveness_probe_is_skipped_within_the_interval() {
     assert_eq!(client.requests_admitted(), 1);
 }
 
+/// A poll that finds the socket dead does not reopen the window, so a request
+/// refused recovery is followed by one that polls and is refused again, never
+/// by one sent on the dead socket.
 #[tokio::test]
-async fn throttled_dead_verdict_rejects_requests_inside_the_interval() {
+async fn a_dead_poll_does_not_reopen_the_window() {
     let mut client = create_throttled_test_client();
     client.transport.close_transport().await.unwrap();
     client.execution_context.set_transaction_descriptor(42);
     client.expire_liveness_check_for_test();
-    assert!(matches!(
-        client.check_and_reconnect(Some(1), None).await,
-        Err(crate::error::Error::ConnectionClosed(_))
-    ));
-
-    client
-        .transport
-        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
-    assert!(matches!(
-        client.check_and_reconnect(Some(1), None).await,
-        Err(crate::error::Error::ConnectionClosed(_))
-    ));
+    for attempt in 0..2 {
+        assert!(
+            matches!(
+                client.check_and_reconnect(Some(1), None).await,
+                Err(crate::error::Error::ConnectionClosed(_))
+            ),
+            "attempt {attempt}"
+        );
+    }
     assert_eq!(client.requests_admitted(), 0);
 }
 
 #[tokio::test]
-async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_probe() {
+async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_poll() {
     let before = Instant::now();
     let mut client = create_throttled_test_client();
     assert!(
@@ -345,7 +323,7 @@ async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_probe() {
     client.expire_liveness_check_for_test();
     let expired = client.transport.last_response_at();
     client.check_and_reconnect(Some(1), None).await.unwrap();
-    assert_eq!(client.transport.last_response_at(), expired, "probe");
+    assert_eq!(client.transport.last_response_at(), expired, "poll");
 
     let before = Instant::now();
     client

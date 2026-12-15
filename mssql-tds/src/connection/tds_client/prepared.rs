@@ -25,13 +25,10 @@ impl TdsClient {
     }
 
     /// The recovery condition of the pre-send connection check
-    /// (`check_connection`): recovery allowed, and the connection dead by
-    /// verdict or by its non-blocking poll, which that check skips within the
-    /// liveness check interval of the last response.
+    /// (`check_connection`): recovery allowed, and the connection found dead
+    /// the way that check finds it.
     fn recovers_before_send(&self) -> bool {
-        self.recovery_allowed()
-            && (self.transport.connection_known_dead()
-                || (!self.liveness_poll_skipped() && self.transport.is_connection_dead()))
+        self.recovery_allowed() && self.connection_found_dead()
     }
 
     /// Executes `statement`, transparently recovering the connection and

@@ -367,6 +367,20 @@ mod tests {
         );
     }
 
+    /// The driver skips the pre-send socket poll within 5 ms of a response, so
+    /// a test that closes the socket and expects the next execute to see it
+    /// must end that window first.
+    fn expire_liveness_check(dbc: SqlHandle) {
+        unsafe { handle_from_raw::<DbcHandle>(dbc) }
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .client_mut_for_test()
+            .unwrap()
+            .expire_liveness_check_for_test();
+    }
+
     fn ird(stmt: SqlHandle) -> SqlHandle {
         unsafe { handle_from_raw::<StmtHandle>(stmt) }.ird
     }
@@ -1755,14 +1769,7 @@ mod tests {
                 .is_some_and(|client| !client.is_connection_dead()),
             "the closed socket is not yet observed"
         );
-        // msodbcsql probes at most once per 5 ms; let this check probe.
-        dbc.inner
-            .lock()
-            .unwrap()
-            .wire
-            .client_mut_for_test()
-            .unwrap()
-            .expire_liveness_check_for_test();
+        expire_liveness_check(h.dbc);
 
         assert_eq!(unsafe { sql_execute(stmt) }, SQL_ERROR);
         assert_eq!(classification(ird(stmt)), (SQL_SUCCESS, payload));
@@ -2059,15 +2066,7 @@ mod tests {
         assert_eq!(unsafe { sql_close_cursor(stmt) }, SQL_SUCCESS);
 
         server.set_ack(DataClassificationAck::Version(1));
-        // msodbcsql probes at most once per 5 ms; let this check probe.
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner
-            .lock()
-            .unwrap()
-            .wire
-            .client_mut_for_test()
-            .unwrap()
-            .expire_liveness_check_for_test();
+        expire_liveness_check(h.dbc);
         exec(stmt, CLASSIFIED);
 
         assert_eq!(server.requested_versions(), [Some(2), Some(2)]);

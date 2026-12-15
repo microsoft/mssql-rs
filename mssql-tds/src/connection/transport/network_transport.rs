@@ -1462,7 +1462,7 @@ pub(crate) struct NetworkTransport {
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
     known_dead: bool,
-    /// See [`TdsTransport::last_response_at`]; `None` while not recording.
+    /// See [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at); `None` while not recording.
     last_response_at: Option<std::time::Instant>,
     /// Reusable NBCROW null-bitmap allocation. Refilled in place for every
     /// NBCROW row of a result set instead of reallocating per row; see
@@ -2129,10 +2129,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.tds_read_buffer.end_of_message = is_end_of_message;
-        if is_end_of_message && let Some(at) = &mut self.last_response_at {
-            *at = std::time::Instant::now();
-        }
+        self.set_end_of_message(is_end_of_message);
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -2156,6 +2153,16 @@ impl NetworkTransport {
                 .hex_dump()
         );
         Ok(Some(packet_size))
+    }
+
+    /// Records whether the packet just framed ends its message. Ending one is a
+    /// complete server response, so it also restarts the response clock when
+    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at)).
+    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+        self.tds_read_buffer.end_of_message = is_end_of_message;
+        if is_end_of_message && let Some(at) = &mut self.last_response_at {
+            *at = std::time::Instant::now();
+        }
     }
 
     /// Records an in-progress, not-yet-complete packet's read position so the next call to

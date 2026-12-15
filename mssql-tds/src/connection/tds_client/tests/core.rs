@@ -666,17 +666,45 @@ fn create_test_client_with_transport(transport: TestTransport) -> TdsClient {
 }
 
 fn create_test_client_with_any_transport(transport: AnyTransport) -> TdsClient {
-    let negotiated_settings =
-        crate::handler::handler_factory::create_test_negotiated_settings_internal();
-    let execution_context = crate::connection::execution_context::ExecutionContext::new();
-    let client_context = ClientContext::with_data_source("tcp:localhost,1433");
+    create_test_client_with_context(
+        transport,
+        ClientContext::with_data_source("tcp:localhost,1433"),
+    )
+}
+
+fn create_test_client_with_context(
+    transport: AnyTransport,
+    client_context: ClientContext,
+) -> TdsClient {
     TdsClient::new(
         transport,
-        negotiated_settings,
-        execution_context,
+        crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+        crate::connection::execution_context::ExecutionContext::new(),
         client_context,
         Vec::new(),
     )
+}
+
+const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
+
+/// A client whose context sets a liveness check interval and whose session
+/// negotiated recovery, so its pre-send check may skip the socket poll.
+fn create_throttled_test_client() -> TdsClient {
+    let mut client_context = ClientContext::with_data_source("tcp:localhost,1433");
+    client_context.liveness_check_interval = TEST_LIVENESS_INTERVAL;
+    let mut client =
+        create_test_client_with_context(AnyTransport::dynamic(TestTransport::new()), client_context);
+    client.recovery_context.session_recovery_negotiated = true;
+    client
+}
+
+/// The synthetic context has no resolved connection policy, so a recovery
+/// attempt fails with this configuration error.
+fn assert_reconnect_attempted(result: TdsResult<Duration>) {
+    assert!(
+        matches!(result, Err(crate::error::Error::ImplementationError(_))),
+        "Expected a reconnect attempt's configuration error, got: {result:?}"
+    );
 }
 
 #[test]
