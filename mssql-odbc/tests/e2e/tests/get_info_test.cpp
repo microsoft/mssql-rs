@@ -255,19 +255,33 @@ void ExecOrFail(SQLHSTMT stmt, const std::string& sql) {
 }
 
 // A database with |collation| under a name unique to this process (see
-// UniqueSuffix), dropped on scope exit. `created` is false, with the server's
-// reason in `error`, when the login may not CREATE DATABASE.
+// UniqueSuffix), dropped on scope exit. When CREATE DATABASE fails, `created`
+// is false with the server's reason in `error`, and `denied` says whether the
+// login lacks the permission (error 262). Only a denial is a reason to skip; any
+// other failure is a real one.
 struct CollatedDatabase {
     SQLHSTMT stmt;
     std::string name = "odbc_idcase_" + UniqueSuffix();
     bool created = false;
+    bool denied = false;
     std::string error;
 
     CollatedDatabase(SQLHSTMT statement, const std::string& collation) : stmt(statement) {
         SqlTString sql =
             ODBCTestUtils::ToSqlTStr("CREATE DATABASE [" + name + "] COLLATE " + collation);
         created = SQL_SUCCEEDED(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
-        if (!created) error = ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+        if (!created) {
+            SQLTCHAR state[6] = {};
+            SQLTCHAR message[1024] = {};
+            SQLINTEGER native = 0;
+            SQLSMALLINT length = 0;
+            if (SQL_SUCCEEDED(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, 1, state, &native, message,
+                                            static_cast<SQLSMALLINT>(std::size(message)),
+                                            &length))) {
+                denied = native == 262;
+                error = ODBCTestUtils::ToNarrow(SqlTString(message));
+            }
+        }
         SQLFreeStmt(stmt, SQL_CLOSE);
     }
 
@@ -1301,7 +1315,8 @@ TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
     }
     const std::string loginDatabase = QueryScalarString(stmt_, "SELECT DB_NAME()");
     CollatedDatabase cs(stmt_, "Latin1_General_CS_AS");
-    if (!cs.created) GTEST_SKIP() << "CREATE DATABASE unavailable: " << cs.error;
+    if (cs.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << cs.error;
+    ASSERT_TRUE(cs.created) << "CREATE DATABASE failed: " << cs.error;
     ExpectIdentifierCase(dbc_, SQL_IC_MIXED, "case-insensitive login database");
 
     ExecOrFail(stmt_, "USE [" + cs.name + "]");
@@ -1327,7 +1342,8 @@ TEST_F(GetInfoLiveTest, IdentifierCaseFollowsACaseSensitiveDatabase) {
 // the answer comes from the login collation alone.
 TEST_F(GetInfoLiveTest, IdentifierCaseIsSensitiveOnLoginToABinaryDatabase) {
     CollatedDatabase bin2(stmt_, "Latin1_General_BIN2");
-    if (!bin2.created) GTEST_SKIP() << "CREATE DATABASE unavailable: " << bin2.error;
+    if (bin2.denied) GTEST_SKIP() << "CREATE DATABASE permission denied: " << bin2.error;
+    ASSERT_TRUE(bin2.created) << "CREATE DATABASE failed: " << bin2.error;
 
     // The first Database= keyword wins, per SQLDriverConnect.
     ProbeConnection direct;
