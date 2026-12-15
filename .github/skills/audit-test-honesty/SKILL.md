@@ -86,9 +86,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     - setup pokes internal state (a private setter clears a cache tag, a generation counter is
       bumped instead of reconnecting, a gate is stubbed away), so the production branch is never
       reached;
-    - an optimistic mock writes installed stubs directly into an already-active search path (such
-      as the mocked `PATH` directory) instead of the real package manager's off-path layout (such
-      as a keg-only or `libexec/bin` prefix), hiding a missing `PATH` or environment export;
+    - an optimistic mock writes permissive stubs directly into an already-active search path
+      (such as the mocked `PATH` directory) instead of modeling the real package manager's
+      off-path layout and runtime restrictions (such as a keg-only/`libexec/bin` prefix or PEP 668
+      `externally-managed-environment`), hiding a missing `PATH` export or venv requirement;
     - the input takes another route than the one named (handled inline where the test means
       queued, or before the state the test set up exists);
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of

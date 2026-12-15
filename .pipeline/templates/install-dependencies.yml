@@ -61,16 +61,23 @@ steps:
   - script: |
       set -euo pipefail
       if ! command -v python >/dev/null 2>&1; then
-        if ! brew list --versions python >/dev/null 2>&1; then
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python
-        fi
-        # Homebrew places unversioned `python`/`pip` shims in `<prefix>/libexec/bin`, not `bin/`.
+        bash .pipeline/scripts/ensure-macos-brew-pkg.sh python
+        # Homebrew marks its Python externally managed (PEP 668) and keeps
+        # unversioned `python` outside default PATH; create a job-local venv
+        # so `pip install pipenv` and downstream steps use it cleanly.
         PYTHON_PREFIX="$(brew --prefix python)"
-        if [ -z "$PYTHON_PREFIX" ] || [ ! -d "${PYTHON_PREFIX}/libexec/bin" ]; then
-          echo "##[error]Homebrew python libexec/bin not found under prefix: '${PYTHON_PREFIX}'" >&2
+        PYTHON_BIN=""
+        if [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/bin/python3" ]; then
+          PYTHON_BIN="${PYTHON_PREFIX}/bin/python3"
+        elif [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/libexec/bin/python" ]; then
+          PYTHON_BIN="${PYTHON_PREFIX}/libexec/bin/python"
+        else
+          echo "##[error]Homebrew python executable not found under prefix: '${PYTHON_PREFIX}'" >&2
           exit 1
         fi
-        export PATH="${PYTHON_PREFIX}/libexec/bin:${PATH}"
+        PYTHON_VENV="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/macos-python-venv"
+        "$PYTHON_BIN" -m venv "$PYTHON_VENV"
+        export PATH="${PYTHON_VENV}/bin:${PATH}"
       fi
       python --version
       pip --version && pip install pipenv
@@ -80,9 +87,7 @@ steps:
       echo "$PYTHON_HOME"
 
       # Reuse pre-installed Kerberos (krb5) for GSSAPI support; avoid source upgrades on Intel macOS.
-      if ! brew list --versions krb5 >/dev/null 2>&1; then
-        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install krb5
-      fi
+      bash .pipeline/scripts/ensure-macos-brew-pkg.sh krb5
       KRB5_PREFIX="$(brew --prefix krb5)"
       if [ -z "$KRB5_PREFIX" ] || [ ! -d "$KRB5_PREFIX" ]; then
         echo "##[error]Homebrew krb5 prefix not found: '${KRB5_PREFIX}'" >&2

@@ -411,9 +411,7 @@ steps:
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - bash: |
         set -euo pipefail
-        if ! command -v cmake >/dev/null 2>&1; then
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install cmake
-        fi
+        bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
       displayName: Install CMake for JS source dependencies
   - bash: |
       set -e
