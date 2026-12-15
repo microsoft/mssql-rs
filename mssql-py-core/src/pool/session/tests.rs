@@ -155,6 +155,20 @@ fn exact_prepared(id: u8) -> (PoolKey, ConnectSpec) {
     )
 }
 
+fn exact_known_prepared(id: u8, valid_for: chrono::Duration) -> (PoolKey, ConnectSpec) {
+    let (key, spec) = exact_prepared(id);
+    (
+        key,
+        ConnectSpec::exact_token(
+            spec.context().clone(),
+            spec.expected_auth().clone(),
+            TokenExpiry::Known(
+                TokenValidity::new(chrono::Utc::now() + valid_for, Duration::ZERO).unwrap(),
+            ),
+        ),
+    )
+}
+
 fn exact_connection(client: TdsClient, spec: &ConnectSpec) -> OpenedConnection {
     OpenedConnection::new(
         client,
@@ -251,6 +265,31 @@ async fn exact_token_binding_mismatch_fails_before_publication() {
         Err(PoolError::IdentityMismatch)
     ));
     assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_exact_token_expiry_fails_before_factory_open() {
+    let manager = manager(1);
+    let (key, spec) = exact_known_prepared(5, chrono::Duration::seconds(301));
+    let held = manager
+        .reserve(key.clone(), control(CancellationToken::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    let factory = Factory::new(vec![]);
+    let mut acquire = Box::pin(manager.acquire(
+        key,
+        &spec,
+        &factory,
+        isolation(),
+        control(CancellationToken::new()),
+    ));
+    assert!(poll(acquire.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(held);
+    assert!(matches!(acquire.await, Err(PoolError::TokenExpired)));
+    assert_eq!(factory.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

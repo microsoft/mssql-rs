@@ -467,6 +467,7 @@ impl AsyncPoolManager {
             }
             slot = slot.retry().await?;
         }
+        spec.verify_open_auth(margin)?;
         let connection = slot
             .run(AcquireStage::Open, async {
                 let cancel = OperationCancel::new();

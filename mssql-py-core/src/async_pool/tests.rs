@@ -57,13 +57,18 @@ fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
         let start = PyCFunction::new_closure(py, None, None, move |args, _| {
             let provider = args.get_item(0)?.unbind();
             let budget = Duration::from_secs_f64(args.get_item(1)?.extract::<f64>()?);
+            let preexpired = args.get_item(2)?.extract::<bool>()?;
             let factory = AsyncPythonEntraIdTokenFactory::new(args.py(), provider)?;
-            let control =
-                AcquireControl::from_timeout(Instant::now(), budget, CancellationToken::new())
-                    .map_err(map_pool_error)?;
+            let cancellation = CancellationToken::new();
+            let control = if preexpired {
+                AcquireControl::new(Instant::now(), cancellation.clone())
+            } else {
+                AcquireControl::from_timeout(Instant::now(), budget, cancellation.clone())
+                    .map_err(map_pool_error)?
+            };
             let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- No transport is opened by this preparation test.
             context.connect_retry_count = 0;
-            pyo3_async_runtimes::tokio::future_into_py(args.py(), async move {
+            let future = pyo3_async_runtimes::tokio::future_into_py(args.py(), async move {
                 let prepared = resolve_exact_token_connection(
                     context,
                     &factory,
@@ -78,8 +83,12 @@ fn exact_token_resolution_is_once_context_bound_and_deadline_bounded() {
                     spec.context().access_token.is_some(),
                     matches!(spec.exact_token_expiry(), Some(TokenExpiry::Known(_))),
                 ))
-            })
-            .map(Bound::unbind)
+            })?;
+            let cancel = PyCFunction::new_closure(args.py(), None, None, move |_, _| {
+                cancellation.cancel();
+                Ok::<(), PyErr>(())
+            })?;
+            Ok::<_, PyErr>((future.unbind(), cancel.unbind()))
         })
         .unwrap();
         let globals = PyDict::new(py);
@@ -111,7 +120,8 @@ async def run():
             return result
 
     marker.set("caller-context")
-    assert await start(Provider(), 5) == (True, True)
+    future, _ = start(Provider(), 5, False)
+    assert await future == (True, True)
     assert calls == 1
 
     class ProviderWithoutExpiry:
@@ -120,22 +130,42 @@ async def run():
             result.token = chr(114) * 32
             return result
 
-    assert await start(ProviderWithoutExpiry(), 5) == (True, False)
+    future, _ = start(ProviderWithoutExpiry(), 5, False)
+    assert await future == (True, False)
 
+    prestart_calls = 0
+    class PreStartProvider:
+        async def get_token(self, scope):
+            nonlocal prestart_calls
+            prestart_calls += 1
+
+    future, _ = start(PreStartProvider(), 5, True)
+    try:
+        await future
+        assert False
+    except OperationalError as error:
+        assert error.pool_reason == "AcquireTimeout"
+        assert "ResolveToken" in str(error)
+    assert prestart_calls == 0
+
+    entered = asyncio.Event()
     cancelled = asyncio.Event()
     class SlowProvider:
         async def get_token(self, scope):
+            entered.set()
             try:
                 await asyncio.Event().wait()
             finally:
                 cancelled.set()
 
+    future, cancel = start(SlowProvider(), 5, False)
+    await asyncio.wait_for(entered.wait(), 1)
+    cancel()
     try:
-        await start(SlowProvider(), 0.01)
+        await future
         assert False
-    except OperationalError as error:
-        assert error.pool_reason == "AcquireTimeout"
-        assert "ResolveToken" in str(error)
+    except asyncio.CancelledError:
+        pass
     await asyncio.wait_for(cancelled.wait(), 1)
 
 asyncio.run(run())

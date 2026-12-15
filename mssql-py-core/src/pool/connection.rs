@@ -52,10 +52,8 @@ impl PoolKey {
         Ok(key)
     }
 
-    pub(super) fn same_exact_token_family(&self, other: &Self) -> bool {
-        self != other
-            && self.exact_token_family.is_some()
-            && self.exact_token_family == other.exact_token_family
+    pub(super) fn exact_token_family(&self) -> Option<&[u8]> {
+        self.exact_token_family.as_deref()
     }
 }
 
@@ -158,11 +156,14 @@ impl TokenValidity {
         Ok(())
     }
 
-    fn earlier(&self, other: &Self) -> Self {
-        if self.deadline <= other.deadline {
-            self.clone()
-        } else {
-            other.clone()
+    fn conservative(&self, other: &Self) -> Self {
+        Self {
+            utc: if self.utc <= other.utc {
+                self.utc
+            } else {
+                other.utc
+            },
+            deadline: self.deadline.min(other.deadline),
         }
     }
 }
@@ -244,6 +245,16 @@ impl ConnectSpec {
             ConnectAuth::ExactToken { expiry } => Some(expiry),
             ConnectAuth::SqlPassword | ConnectAuth::UserAssignedIdentity { .. } => None,
         }
+    }
+
+    pub(super) fn verify_open_auth(&self, margin: Duration) -> PoolResult<()> {
+        if let ConnectAuth::ExactToken {
+            expiry: TokenExpiry::Known(validity),
+        } = &self.auth
+        {
+            validity.verify(margin)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -361,7 +372,7 @@ impl OpenedConnection {
                 (TokenExpiry::Known(stored), TokenExpiry::Known(current)) => {
                     stored.verify(margin)?;
                     current.verify(margin)?;
-                    TokenExpiry::Known(stored.earlier(current))
+                    TokenExpiry::Known(stored.conservative(current))
                 }
                 _ => {
                     return Err(PoolError::InvalidRequest {
@@ -532,6 +543,27 @@ mod tests {
                 Err(PoolError::IdentityMismatch)
             ));
         }
+    }
+
+    #[test]
+    fn exact_token_validity_merge_keeps_independent_utc_and_monotonic_minima() {
+        let now = Instant::now();
+        let earlier_utc = Utc::now() + chrono::Duration::minutes(10);
+        let later_utc = earlier_utc + chrono::Duration::minutes(10);
+        let later_deadline = now + Duration::from_secs(1200);
+        let earlier_deadline = now + Duration::from_secs(600);
+        let utc_bound = TokenValidity {
+            utc: earlier_utc,
+            deadline: later_deadline,
+        };
+        let monotonic_bound = TokenValidity {
+            utc: later_utc,
+            deadline: earlier_deadline,
+        };
+
+        let merged = utc_bound.conservative(&monotonic_bound);
+        assert_eq!(merged.utc, earlier_utc);
+        assert_eq!(merged.deadline, earlier_deadline);
     }
 
     struct RejectingFactory(Arc<Mutex<Vec<String>>>);

@@ -8,7 +8,10 @@
 use std::{fmt, sync::OnceLock, time::Duration};
 
 use mssql_tds::{
-    connection::client_context::{ClientContext, IPAddressPreference, TdsAuthenticationMethod},
+    connection::client_context::{
+        ClientContext, ColumnEncryptionSetting, IPAddressPreference, TdsAuthenticationMethod,
+        VectorVersion,
+    },
     core::EncryptionSetting,
     message::login_options::ApplicationIntent,
     security::{fill_random, hmac_sha256},
@@ -167,8 +170,20 @@ pub(crate) fn prepare_exact_token_connection(
     token: ResolvedAccessToken,
     margin: Duration,
 ) -> PyResult<PreparedSqlConnection> {
-    if context.access_token.is_some()
+    if !context.attach_db_file.is_empty()
+        || context.access_token.is_some()
         || !context.auth_method_map.is_empty()
+        || context.column_encryption_setting != ColumnEncryptionSetting::Disabled
+        || context.enlist
+        || context.entra_integrated_sspi_fallback
+        || context.mars_enabled
+        || !context.new_password.is_empty()
+        || context.pooling
+        || context.replication
+        || context.requested_data_classification_version.is_some()
+        || context.security_context_provider.is_some()
+        || context.user_instance
+        || context.vector_version != VectorVersion::V2
         || !context.user_name.is_empty()
         || !context.password.is_empty()
         || !context.change_password.is_empty()

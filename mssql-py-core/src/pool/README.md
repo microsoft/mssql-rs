@@ -43,12 +43,12 @@ management is separate.
 | `PoolConfig` in [config.rs](config.rs) | Validated per-key capacity and queue limits, idle policy and separate acquisition/cleanup/shutdown budgets. Builders return updated settings; they do not reconfigure a running manager. |
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
-| `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. Exact-token keys also carry a private non-token family fingerprint so admission can prune settled rotated generations. The Rust preparation adapter supplies both; raw connection strings and tokens never enter this type. |
+| `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. Exact-token keys also carry a private non-token family fingerprint indexed separately by the manager, so stable-key admission does no rotation scan and exact admission examines only its family. Raw connection strings and tokens never enter this type. |
 | `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, explicit user-assigned managed identity and already-resolved exact tokens. It freezes native endpoint policy and pairs a process-private HMAC key/authentication binding with the same immutable `ConnectSpec`. Consumed internally, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
-| `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps the UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates the context/mode pair before reservation. Exact-token specs require a frozen token, explicit expiry kind and zero transparent recovery; public admission remains separately gated. |
+| `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates the context/mode pair before reservation and rechecks known exact-token validity immediately before a physical open. Exact-token specs require a frozen token, explicit expiry kind and zero transparent recovery; public admission remains separately gated. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -135,7 +135,9 @@ the miss specification. It never parses token contents. Provider expiry is kept
 as known metadata; absent expiry remains explicitly unknown. Known and unknown
 forms use separate keys. Rotation admits at most one settled generation per
 effective connection family; busy generations remain tracked until they settle
-and are pruned on a later family admission or normal idle maintenance.
+and are pruned on a later family admission or normal idle maintenance. Unsupported
+nondefault login features fail preparation unless their effective values are
+part of the canonical descriptor.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than

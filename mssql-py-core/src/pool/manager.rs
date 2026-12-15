@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::sync::{
     Arc, Mutex,
@@ -59,7 +59,34 @@ struct State<C: Send + 'static> {
     generation: u64,
     config: PoolConfig,
     pools: HashMap<PoolKey, Arc<PerKeyPool<C>>>,
+    exact_families: HashMap<Box<[u8]>, HashSet<PoolKey>>,
     last_sweep: Instant,
+}
+
+impl<C: Send + 'static> State<C> {
+    fn insert_pool(&mut self, key: PoolKey, pool: Arc<PerKeyPool<C>>) {
+        if let Some(family) = key.exact_token_family() {
+            self.exact_families
+                .entry(family.into())
+                .or_default()
+                .insert(key.clone());
+        }
+        self.pools.insert(key, pool);
+    }
+
+    fn remove_pool(&mut self, key: &PoolKey) -> Option<Arc<PerKeyPool<C>>> {
+        let pool = self.pools.remove(key)?;
+        if let Some(family) = key.exact_token_family() {
+            let remove_family = self.exact_families.get_mut(family).is_some_and(|keys| {
+                keys.remove(key);
+                keys.is_empty()
+            });
+            if remove_family {
+                self.exact_families.remove(family);
+            }
+        }
+        Some(pool)
+    }
 }
 
 /// Pure Rust lifecycle manager. The default payload owns a TDS client by value;
@@ -82,6 +109,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 generation: 0,
                 config,
                 pools: HashMap::new(),
+                exact_families: HashMap::new(),
                 last_sweep: Instant::now(),
             }),
             activity: Arc::default(),
@@ -125,6 +153,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 }
             }
             removed.extend(state.pools.drain().map(|(_, pool)| pool));
+            state.exact_families.clear();
         }
         let generation = state.generation.checked_add(1).ok_or(PoolError::Internal {
             reason: "generation overflow",
@@ -218,21 +247,31 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
         self.activity.in_flight.fetch_add(1, Ordering::SeqCst);
         admission = Admission(self.activity.clone());
         let now = Instant::now();
-        // Keep one settled exact-token generation per effective connection.
-        // Busy generations remain alive only until their outstanding owners settle.
-        let mut rotated = Vec::new();
-        for (other_key, pool) in &state.pools {
-            if key.same_exact_token_family(other_key)
-                && Arc::strong_count(pool) == 1
-                && !pool.busy()?
-            {
-                rotated.push(other_key.clone());
+        if let Some(family) = key.exact_token_family() {
+            // Keep one settled generation; busy generations remain tracked until
+            // a later admission can retire them.
+            let family_keys = state
+                .exact_families
+                .get(family)
+                .into_iter()
+                .flatten()
+                .filter(|other| **other != key)
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut rotated = Vec::new();
+            for other_key in family_keys {
+                let pool = state.pools.get(&other_key).ok_or(PoolError::Internal {
+                    reason: "exact-token family index is inconsistent",
+                })?;
+                if Arc::strong_count(pool) == 1 && !pool.busy()? {
+                    rotated.push(other_key);
+                }
             }
-        }
-        for victim in rotated {
-            if let Some(pool) = state.pools.remove(&victim) {
-                retirements.push(pool.maintain(now, true)?);
-                evicted.push(pool);
+            for victim in rotated {
+                if let Some(pool) = state.remove_pool(&victim) {
+                    retirements.push(pool.maintain(now, true)?);
+                    evicted.push(pool);
+                }
             }
         }
         let interval = state.config.idle_timeout().max(Duration::from_secs(1));
@@ -248,7 +287,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                 }
             }
             for victim in inactive {
-                evicted.extend(state.pools.remove(&victim));
+                evicted.extend(state.remove_pool(&victim));
             }
             state.last_sweep = now;
         }
@@ -261,7 +300,7 @@ impl<C: Send + 'static> AsyncPoolManager<C> {
                     self.activity.clone(),
                     self.runtime.id(),
                 )?;
-                state.pools.insert(key, pool.clone());
+                state.insert_pool(key, pool.clone());
                 pool
             }
         };

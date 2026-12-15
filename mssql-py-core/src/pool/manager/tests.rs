@@ -73,7 +73,11 @@ fn key(id: u8) -> PoolKey {
 }
 
 fn exact_key(id: u8) -> PoolKey {
-    PoolKey::exact_token(vec![id].into_boxed_slice(), vec![255].into_boxed_slice()).unwrap()
+    exact_key_in_family(id, 255)
+}
+
+fn exact_key_in_family(id: u8, family: u8) -> PoolKey {
+    PoolKey::exact_token(vec![id].into_boxed_slice(), vec![family].into_boxed_slice()).unwrap()
 }
 
 fn control() -> AcquireControl {
@@ -540,7 +544,11 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
         .unwrap();
     current.install(Client::new(2, &observations)).unwrap();
     current.return_quiescent().unwrap();
-    assert_eq!(manager.state.lock().unwrap().pools.len(), 2);
+    {
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.pools.len(), 2);
+        assert_eq!(state.exact_families[&[255][..]].len(), 2);
+    }
 
     drop(busy);
     drop(
@@ -553,10 +561,42 @@ async fn exact_token_rotation_prunes_settled_keys_without_interrupting_busy_owne
     let state = manager.state.lock().unwrap();
     assert_eq!(state.pools.len(), 1);
     assert!(state.pools.contains_key(&exact_key(3)));
+    assert_eq!(state.exact_families[&[255][..]].len(), 1);
     drop(state);
     let destroyed = &observations.lock().unwrap().destroyed;
     assert!(destroyed.contains(&1));
     assert!(destroyed.contains(&2));
+}
+
+#[tokio::test]
+async fn stable_keys_bypass_exact_token_family_index() {
+    let manager = manager(config(1, None, 600));
+    for id in 1..=64 {
+        drop(manager.reserve(key(id), control()).await.unwrap().unwrap());
+    }
+    assert!(manager.state.lock().unwrap().exact_families.is_empty());
+
+    for family in [1, 2] {
+        drop(
+            manager
+                .reserve(exact_key_in_family(65, family), control())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    drop(
+        manager
+            .reserve(exact_key_in_family(66, 1), control())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let state = manager.state.lock().unwrap();
+    assert!(!state.pools.contains_key(&exact_key_in_family(65, 1)));
+    assert!(state.pools.contains_key(&exact_key_in_family(65, 2)));
+    assert_eq!(state.exact_families[&[1][..]].len(), 1);
+    assert_eq!(state.exact_families[&[2][..]].len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
