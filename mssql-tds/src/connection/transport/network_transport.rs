@@ -1117,6 +1117,17 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so an SMP driver never merges frames into one write on
+    /// such a stream (`[MC-SMP] 2.1`).
+    ///
+    /// No default: a stream that holds another reports that stream's answer,
+    /// and a default `false` let the `TlsOverTdsStream` left around a named
+    /// pipe by login-only TLS pass for a byte stream.
+    fn delimits_writes(&self) -> bool;
 }
 
 impl Stream for TcpStream {
@@ -1145,6 +1156,10 @@ impl Stream for TcpStream {
             Ok(_) => false,
         }
     }
+
+    fn delimits_writes(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for Box<dyn Stream> {
@@ -1166,6 +1181,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -1270,6 +1289,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
@@ -4589,6 +4612,10 @@ pub(crate) mod tests {
         fn tls_handshake_completed(&mut self) {
             // No-op for duplex streams
         }
+
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) fn create_readable_network_transport(
@@ -4651,6 +4678,9 @@ pub(crate) mod tests {
     impl Stream for ErroringStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     struct HookTrackingStream {
@@ -4744,6 +4774,10 @@ pub(crate) mod tests {
         fn channel_binding_token(&self) -> Option<Vec<u8>> {
             Some(vec![1, 2, 3])
         }
+
+        fn delimits_writes(&self) -> bool {
+            self.inner.delimits_writes()
+        }
     }
 
     #[tokio::test]
@@ -4783,6 +4817,80 @@ pub(crate) mod tests {
                 if message.contains("still holds it")
         ));
         drop(outstanding.into_inner().unwrap());
+    }
+
+    /// A stream that only answers whether its writes are delimited.
+    struct Delimiting(bool);
+
+    impl AsyncRead for Delimiting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Delimiting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Delimiting {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Whether SQL Server reads each write on its own belongs to the physical
+    /// stream, so each wrapper the transport can hold reports its inner stream's
+    /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
+    /// around a named pipe (`[MC-SMP] 2.1`).
+    #[test]
+    fn every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes() {
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
+
+        for delimits in [true, false] {
+            let leaf = || -> Box<dyn Stream> { Box::new(Delimiting(delimits)) };
+            let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
+            let wrappers: [(&str, Box<dyn Stream>); 4] = [
+                ("Box<dyn Stream>", leaf()),
+                ("SharedStream", Box::new(SharedStream::new(leaf()))),
+                ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
+                ("ExtractableStream", Box::new(extractable)),
+            ];
+            for (wrapper, stream) in &wrappers {
+                assert_eq!(
+                    stream.delimits_writes(),
+                    delimits,
+                    "{wrapper} over a stream whose writes are delimited: {delimits}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_does_not_delimit_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        assert!(!client.unwrap().delimits_writes());
     }
 
     #[tokio::test]

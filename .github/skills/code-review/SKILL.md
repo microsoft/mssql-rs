@@ -424,6 +424,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   from state a normal return can also leave. Ask for a test that drops each call
   continuing a held resource at an `.await` reached while the resource is held, and
   asserts the resource is settled and the next call reports the interruption.
+  Similarly, when post-`.await` code reconciles a side effect an underlying callee may have
+  committed before yielding `Pending`, ask whether an external future drop (outer `select!` or
+  `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
+  stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
+  and after commit across every framing variant, including direct drop without detaching.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any

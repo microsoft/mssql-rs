@@ -61,6 +61,14 @@ impl QueryMetadataCache {
         }
     }
 
+    // Consumed by MARS session-cache reuse in a follow-up PR (#953).
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        if self.entries.capacity() > 0 {
+            self.entries = HashMap::new();
+        }
+    }
+
     /// Builds the cache key from the current database and the query text.
     ///
     /// The database name's length is prefixed so that a database name containing
@@ -189,5 +197,23 @@ mod tests {
         }
         // A trim actually happened (it did not simply keep every entry).
         assert!(cache.entries.len() <= 3);
+    }
+
+    #[test]
+    fn clear_empties_entries_and_releases_backing_capacity() {
+        let mut cache = QueryMetadataCache::new();
+        // Clearing an untouched cache is a no-op with zero allocation.
+        cache.clear();
+        assert_eq!(cache.entries.capacity(), 0);
+
+        let key = QueryMetadataCache::key("db", "SELECT 1");
+        cache.insert(key.clone(), describe());
+        assert!(cache.entries.capacity() > 0);
+        assert!(cache.get(&key).is_some());
+
+        cache.clear();
+        assert!(cache.get(&key).is_none());
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
     }
 }

@@ -4,8 +4,9 @@
 use crate::connection::bulk_copy::{BulkCopyOptions, BulkLoadRow, ResolvedColumnMapping};
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{ClientContext, ExecutionColumnEncryptionSetting};
-use crate::connection::session_recovery::RecoveryContext;
+use crate::connection::session_recovery::{RecoveryContext, SessionRecoveryData};
 use crate::connection::transport::any_transport::AnyTransport;
+use crate::connection_provider::tds_connection_provider::ConnectionParts;
 use crate::datatypes::bulk_copy_metadata::BulkCopyColumnMetadata;
 use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::row_writer::{DefaultRowWriter, DiscardRowWriter, RowWriter};
@@ -645,6 +646,33 @@ struct ResultSetClassification {
     classification: DataClassificationMetadata,
 }
 
+/// A result set's metadata and classification, detached from a client once a
+/// response ends so a caller can retain them while releasing or reusing the
+/// session client.
+// Consumed by MARS request result-set retention in a follow-up PR (#953).
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct ResultSetDescription {
+    metadata: Arc<ColMetadataToken>,
+    classification: Option<Box<ResultSetClassification>>,
+}
+
+#[allow(dead_code)]
+impl ResultSetDescription {
+    pub(crate) fn columns(&self) -> &Vec<ColumnMetadata> {
+        &self.metadata.columns
+    }
+
+    pub(crate) fn data_classification(&self) -> Option<&DataClassificationMetadata> {
+        let entry = self.classification.as_deref()?;
+        Arc::ptr_eq(&self.metadata, &entry.metadata).then_some(&entry.classification)
+    }
+
+    pub(crate) fn clear_classification(&mut self) {
+        self.classification = None;
+    }
+}
+
 /// Active TDS connection to a SQL Server instance.
 ///
 /// Created by [`TdsConnectionProvider::create_client()`](crate::connection_provider::tds_connection_provider::TdsConnectionProvider::create_client).
@@ -857,7 +885,7 @@ pub struct TdsClient {
 }
 
 /// Runs `fut` bounded by `remaining`, converting an elapsed timeout into
-/// `Error::TimeoutError`. Extracted out of `TdsClient::reconnect` so the
+/// `Error::TimeoutError`. Extracted out of [`reconnect_with_policy`] so the
 /// elapsed branch can be driven directly in a test (`tokio::time::pause` plus
 /// a future that never resolves) instead of needing a live, slow connect
 /// attempt to provoke it.
@@ -874,6 +902,119 @@ async fn attempt_within<T>(
                 ),
             ))
         })
+}
+
+/// Logs in again with `snapshot` replayed, under the one retry policy shared by
+/// plain and MARS session recovery.
+///
+/// The whole recovery is bounded by `timeout`. Each attempt (DNS resolution
+/// through login) is wrapped in whatever remains of that budget, and
+/// `connect_timeout` is capped to the same remaining budget so it can't ask for
+/// more than is left. Up to `connect_retry_count` attempts are made, with a
+/// cancellable `connect_retry_interval` sleep between them that is skipped,
+/// ending the recovery, when it would not fit. Cancellation and errors other
+/// than transient connect errors end the recovery at once; running out of
+/// attempts or time is [`SessionRecoveryFailed`](crate::error::Error::SessionRecoveryFailed).
+pub(crate) async fn reconnect_with_policy(
+    client_context: &ClientContext,
+    snapshot: &SessionRecoveryData,
+    timeout: Duration,
+    cancel_handle: Option<&CancelHandle>,
+) -> TdsResult<ConnectionParts> {
+    use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
+    use crate::error::Error;
+
+    let deadline = Instant::now() + timeout;
+    let connect_retry_count = client_context.connect_retry_count;
+    let connect_retry_interval = Duration::from_secs(client_context.connect_retry_interval as u64);
+    let transport_context = &client_context.transport_context;
+
+    let mut last_error: Option<Error> = None;
+    let mut attempts = 0;
+
+    for attempt in 0..connect_retry_count {
+        // Wait before retry (not before first attempt)
+        if attempt > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining < connect_retry_interval {
+                info!(
+                    attempt,
+                    "Not enough time for retry interval, aborting reconnection"
+                );
+                break;
+            }
+            // Cancellable sleep — if the caller cancels, abort immediately
+            // rather than blocking until the interval expires (matches ODBC's
+            // recoveryCancelledEvent.Wait() interruptible sleep).
+            CancelHandle::run_until_cancelled(cancel_handle, async {
+                tokio::time::sleep(connect_retry_interval).await;
+                Ok(())
+            })
+            .await?;
+        }
+
+        // Check deadline
+        if Instant::now() >= deadline {
+            info!("Reconnection deadline exceeded");
+            break;
+        }
+
+        // Inject recovery data into the client context clone
+        let mut reconnect_ctx = client_context.clone();
+
+        // Cap the per-attempt connect timeout to the remaining reconnect budget.
+        // `.max(1)`: `remaining` can be under a second this close to the deadline,
+        // and `as_secs()` truncates that to 0 — which `create_base_stream_sequential`
+        // has no "0 means default" fallback for, so it would time out the attempt
+        // on its first poll instead of giving it a real chance. The outer
+        // `attempt_within(remaining, ...)` below is the actual deadline backstop,
+        // so rounding up here can't make an attempt outlive the reconnect budget.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        reconnect_ctx.connect_timeout = reconnect_ctx
+            .connect_timeout
+            .min(remaining.as_secs().max(1) as u32);
+
+        info!(attempt, "Attempting reconnection");
+        attempts += 1;
+        // `connect_timeout` above only bounds the TCP-connect step inside
+        // `connect_with_transport_context`; DNS resolution ahead of it is
+        // otherwise unbounded here. Wrap the whole attempt (DNS through
+        // login) in `remaining` too, so a slow resolver can't make a
+        // single reconnect attempt outlive the overall reconnect deadline.
+        let connect_result = CancelHandle::run_until_cancelled(
+            cancel_handle,
+            attempt_within(
+                remaining,
+                TdsConnectionProvider::connect_with_transport_context(
+                    &reconnect_ctx,
+                    transport_context,
+                    Some(Box::new(snapshot.clone())),
+                    None,
+                ),
+            ),
+        )
+        .await;
+        match connect_result {
+            Ok(parts) => return Ok(parts),
+            Err(error @ (Error::OperationCancelledError(_) | Error::TokenAcquisitionCancelled)) => {
+                info!(attempt, "Reconnection cancelled");
+                return Err(error);
+            }
+            Err(e) => {
+                if !e.is_transient_connect_error() {
+                    return Err(e);
+                }
+                info!(attempt, "Reconnection attempt failed");
+                last_error = Some(e);
+            }
+        }
+    }
+
+    // All attempts exhausted
+    let message = last_error
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "Deadline exceeded".to_string());
+    Err(Error::SessionRecoveryFailed { attempts, message })
 }
 
 impl TdsClient {
@@ -950,20 +1091,14 @@ impl TdsClient {
         }
     }
 
-    /// Attempt to reconnect a dead connection by replaying session state.
-    ///
-    /// The overall reconnection is bounded by `timeout`. Each attempt (DNS
-    /// resolution through login) is wrapped in whatever remains of that
-    /// budget, and `connect_timeout` is capped to the same remaining budget
-    /// so it can't ask for more than is left. Before each retry sleep, we
-    /// verify enough time remains for the interval.
+    /// Attempt to reconnect a dead connection by replaying session state, under
+    /// [`reconnect_with_policy`].
     #[instrument(skip(self), level = "info")]
     pub(crate) async fn reconnect(
         &mut self,
         timeout: Duration,
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<()> {
-        use crate::connection_provider::tds_connection_provider::TdsConnectionProvider;
         use crate::error::Error;
 
         // Gate: session must be recoverable
@@ -976,13 +1111,10 @@ impl TdsClient {
             ));
         }
 
-        let client_context = match self.recovery_context.client_context.as_ref() {
-            Some(ctx) => ctx.clone(),
-            None => {
-                return Err(Error::SessionNotRecoverable(
-                    "No client context available for reconnection".to_string(),
-                ));
-            }
+        let Some(client_context) = self.recovery_context.client_context.as_deref() else {
+            return Err(Error::SessionNotRecoverable(
+                "No client context available for reconnection".to_string(),
+            ));
         };
 
         // Snapshot session state for the reconnection LOGIN7
@@ -992,135 +1124,33 @@ impl TdsClient {
             Some(self.negotiated_settings.database_collation),
         );
 
-        let deadline = Instant::now() + timeout;
         // A replacement must not overlap the old local transport or wait for
         // graceful TLS shutdown on a socket already known to be broken.
         self.transport.abort_transport();
-        let connect_retry_count = client_context.connect_retry_count;
-        let connect_retry_interval =
-            Duration::from_secs(client_context.connect_retry_interval as u64);
-        let transport_context = client_context.transport_context.clone();
+        let (new_transport, new_settings, new_exec_ctx, info_messages, session_state_tokens) =
+            reconnect_with_policy(client_context, &snapshot, timeout, cancel_handle).await?;
 
-        let mut last_error: Option<Error> = None;
-        let mut attempts = 0;
-
-        for attempt in 0..connect_retry_count {
-            // Wait before retry (not before first attempt)
-            if attempt > 0 {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining < connect_retry_interval {
-                    info!(
-                        attempt,
-                        "Not enough time for retry interval, aborting reconnection"
-                    );
-                    break;
-                }
-                // Cancellable sleep — if the caller cancels, abort immediately
-                // rather than blocking until the interval expires (matches ODBC's
-                // recoveryCancelledEvent.Wait() interruptible sleep).
-                CancelHandle::run_until_cancelled(cancel_handle, async {
-                    tokio::time::sleep(connect_retry_interval).await;
-                    Ok(())
-                })
-                .await?;
-            }
-
-            // Check deadline
-            if Instant::now() >= deadline {
-                info!("Reconnection deadline exceeded");
-                break;
-            }
-
-            // Inject recovery data into the client context clone
-            let mut reconnect_ctx = client_context.clone();
-
-            // Cap the per-attempt connect timeout to the remaining reconnect budget.
-            // `.max(1)`: `remaining` can be under a second this close to the deadline,
-            // and `as_secs()` truncates that to 0 — which `create_base_stream_sequential`
-            // has no "0 means default" fallback for, so it would time out the attempt
-            // on its first poll instead of giving it a real chance. The outer
-            // `attempt_within(remaining, ...)` below is the actual deadline backstop,
-            // so rounding up here can't make an attempt outlive the reconnect budget.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            reconnect_ctx.connect_timeout = reconnect_ctx
-                .connect_timeout
-                .min(remaining.as_secs().max(1) as u32);
-
-            info!(attempt, "Attempting reconnection");
-            attempts += 1;
-            // `connect_timeout` above only bounds the TCP-connect step inside
-            // `connect_with_transport_context`; DNS resolution ahead of it is
-            // otherwise unbounded here. Wrap the whole attempt (DNS through
-            // login) in `remaining` too, so a slow resolver can't make a
-            // single reconnect attempt outlive the overall reconnect deadline.
-            let connect_result = CancelHandle::run_until_cancelled(
-                cancel_handle,
-                attempt_within(
-                    remaining,
-                    TdsConnectionProvider::connect_with_transport_context(
-                        &reconnect_ctx,
-                        &transport_context,
-                        Some(Box::new((*snapshot).clone())),
-                        None,
-                    ),
-                ),
-            )
-            .await;
-            match connect_result {
-                Ok((
-                    new_transport,
-                    new_settings,
-                    new_exec_ctx,
-                    info_messages,
-                    session_state_tokens,
-                )) => {
-                    // Validate reconnection properties match original
-                    if let Err(validation_err) =
-                        self.recovery_context.validate_reconnection(&new_settings)
-                    {
-                        // Close the new transport — it's unusable
-                        let mut transport = new_transport;
-                        transport.abort_transport();
-                        info!("Reconnection validation failed");
-                        return Err(validation_err);
-                    }
-
-                    self.adopt_recovered_session(
-                        new_transport,
-                        new_settings,
-                        new_exec_ctx,
-                        info_messages,
-                        &session_state_tokens,
-                    )?;
-
-                    self.recovery_context.recovery_count += 1;
-                    info!(
-                        recovery_count = self.recovery_context.recovery_count,
-                        "Reconnection successful"
-                    );
-                    return Ok(());
-                }
-                Err(
-                    error @ (Error::OperationCancelledError(_) | Error::TokenAcquisitionCancelled),
-                ) => {
-                    info!(attempt, "Reconnection cancelled");
-                    return Err(error);
-                }
-                Err(e) => {
-                    if !e.is_transient_connect_error() {
-                        return Err(e);
-                    }
-                    info!(attempt, "Reconnection attempt failed");
-                    last_error = Some(e);
-                }
-            }
+        // Validate reconnection properties match original
+        if let Err(validation_err) = self.recovery_context.validate_reconnection(&new_settings) {
+            // Close the new transport — it's unusable
+            let mut transport = new_transport;
+            transport.abort_transport();
+            info!("Reconnection validation failed");
+            return Err(validation_err);
         }
 
-        // All attempts exhausted
-        let message = last_error
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "Deadline exceeded".to_string());
-        Err(Error::SessionRecoveryFailed { attempts, message })
+        self.adopt_recovered_session(
+            new_transport,
+            new_settings,
+            new_exec_ctx,
+            info_messages,
+            &session_state_tokens,
+        )?;
+        info!(
+            recovery_count = self.recovery_context.recovery_count,
+            "Reconnection successful"
+        );
+        Ok(())
     }
 
     /// Adopts a freshly recovered session: swaps in the new transport, settings,
@@ -1168,24 +1198,10 @@ impl TdsClient {
         self.remaining_request_timeout = None;
         self.cancel_handle = None;
 
-        // Mirror msodbcsql's recovery-login handling (ReadUpdatedSessionState,
-        // seq 0): the FEATUREEXTACK payload REPLACES the current (delta) table
-        // (reset-then-reload), then any reconnect SESSIONSTATE tokens apply on
-        // top. The initial baseline is untouched; both blocks serialize on the
-        // next reconnect. Read from `negotiated_settings` *after* the swap above
-        // so it is the recovered session's acknowledgement, not the dead one's.
-        if let Some(ack) = self
-            .negotiated_settings
-            .session_recovery_initial_state()
-            .map(|s| s.to_vec())
-        {
-            self.recovery_context
-                .session_state_table
-                .apply_feature_ack_to_delta(&ack);
-        }
-        for token in session_state_tokens {
-            self.recovery_context.process_session_state(token)?;
-        }
+        // Read from `negotiated_settings` *after* the swap above so it is the
+        // recovered session's acknowledgement, not the dead one's.
+        self.recovery_context
+            .adopt_reconnection(&self.negotiated_settings, session_state_tokens)?;
 
         // A pending reset is satisfied — more completely than RESETCONNECTION
         // would — by the fresh login: the new session is already at its login
@@ -1627,6 +1643,20 @@ impl TdsClient {
     /// zero. Routing and session recovery replace this with the new login's value.
     pub fn negotiated_json_version(&self) -> Option<u8> {
         self.negotiated_settings.session_settings.json_version()
+    }
+
+    /// Moves the current result set's description out, for a request whose
+    /// session client is handed back.
+    // Consumed by MARS request result-set retention in a follow-up PR (#953).
+    #[allow(dead_code)]
+    pub(crate) fn take_result_set_description(&mut self) -> Option<ResultSetDescription> {
+        let classification = self.current_data_classification.take();
+        self.current_metadata
+            .take()
+            .map(|metadata| ResultSetDescription {
+                metadata,
+                classification,
+            })
     }
 
     /// VECTOR version enabled for the current physical session, or zero when

@@ -742,3 +742,164 @@ async fn execute_prepared_keeps_the_handle_reachable_when_the_batch_errors() {
         "the caller can release the plan the failed prepare left behind"
     );
 }
+
+#[test]
+fn take_result_set_description_preserves_matching_classification_and_clears_client() {
+    use crate::token::data_classification::{
+        DataClassificationMetadata, DataClassificationVersion, SensitivityRank,
+    };
+
+    let mut client = create_test_client();
+    assert!(client.take_result_set_description().is_none());
+
+    let metadata = int_column_metadata(2);
+    let other_metadata = int_column_metadata(2);
+    let classification = DataClassificationMetadata {
+        version: DataClassificationVersion::Version2,
+        sensitivity_labels: Vec::new(),
+        information_types: Vec::new(),
+        rank: Some(SensitivityRank::Medium),
+        columns: Vec::new(),
+    };
+
+    // Matching metadata allocation surfaces classification and supports clearing.
+    client.current_metadata = Some(Arc::clone(&metadata));
+    client.current_data_classification = Some(Box::new(ResultSetClassification {
+        metadata: Arc::clone(&metadata),
+        classification: classification.clone(),
+    }));
+    let mut description = client
+        .take_result_set_description()
+        .expect("description taken from client with current metadata");
+    assert!(client.current_metadata.is_none());
+    assert!(client.current_data_classification.is_none());
+    assert_eq!(description.columns().len(), 2);
+    assert_eq!(
+        description.data_classification().and_then(|c| c.rank),
+        Some(SensitivityRank::Medium)
+    );
+    description.clear_classification();
+    assert!(description.data_classification().is_none());
+
+    // Mismatched metadata allocation hides stale classification.
+    client.current_metadata = Some(Arc::clone(&metadata));
+    client.current_data_classification = Some(Box::new(ResultSetClassification {
+        metadata: other_metadata,
+        classification,
+    }));
+    let mismatched = client
+        .take_result_set_description()
+        .expect("description taken even when classification allocation differs");
+    assert_eq!(mismatched.columns().len(), 2);
+    assert!(mismatched.data_classification().is_none());
+}
+
+#[tokio::test]
+async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budget() {
+    use crate::connection::session_recovery::SessionStateTable;
+    use tokio::sync::Notify;
+
+    let snapshot = SessionStateTable::new().snapshot(None, None, None);
+
+    // Zero retry count exhausts immediately with 0 attempts.
+    let zero_retries = ClientContext {
+        connect_retry_count: 0,
+        ..Default::default()
+    };
+    let err = reconnect_with_policy(&zero_retries, &snapshot, Duration::from_secs(5), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::SessionRecoveryFailed { attempts: 0, .. }
+        ),
+        "expected 0-attempt SessionRecoveryFailed, got: {err:?}"
+    );
+
+    // Already-cancelled handle aborts immediately before connecting.
+    let one_retry = ClientContext {
+        connect_retry_count: 1,
+        ..Default::default()
+    };
+    let cancel = CancelHandle::new();
+    cancel.cancel();
+    let err = reconnect_with_policy(
+        &one_retry,
+        &snapshot,
+        Duration::from_secs(5),
+        Some(&cancel),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::OperationCancelledError(_)),
+        "expected cancellation error, got: {err:?}"
+    );
+
+    // A transient connect failure (server immediately drops the socket) with a
+    // retry interval longer than the remaining budget stops after attempt 1
+    // instead of sleeping past the deadline.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(Notify::new());
+    let accepted_server = Arc::clone(&accepted);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            drop(stream);
+            accepted_server.notify_one();
+        }
+    });
+
+    let mut transient_ctx = ClientContext::with_data_source(&format!("tcp:127.0.0.1,{port}"));
+    transient_ctx.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
+    transient_ctx.connect_retry_count = 3;
+    transient_ctx.connect_retry_interval = 60;
+    transient_ctx.connect_timeout = 2;
+    transient_ctx.prepare_for_connect().unwrap();
+    let err = reconnect_with_policy(&transient_ctx, &snapshot, Duration::from_secs(3), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::error::Error::SessionRecoveryFailed { attempts: 1, .. }
+        ),
+        "expected 1-attempt SessionRecoveryFailed when retry interval exceeds remaining budget, got: {err:?}"
+    );
+    accepted.notified().await;
+
+    // A transient failure followed by a cancellable retry sleep aborts promptly
+    // when the CancelHandle fires during the sleep.
+    let mut sleep_ctx = ClientContext::with_data_source(&format!("tcp:127.0.0.1,{port}"));
+    sleep_ctx.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
+    sleep_ctx.connect_retry_count = 3;
+    sleep_ctx.connect_retry_interval = 10;
+    sleep_ctx.connect_timeout = 2;
+    sleep_ctx.prepare_for_connect().unwrap();
+    let sleep_cancel = CancelHandle::new();
+    let trigger = sleep_cancel.child_handle();
+    let accepted_cancel = Arc::clone(&accepted);
+    let canceller = tokio::spawn(async move {
+        accepted_cancel.notified().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep_cancel.cancel();
+    });
+    let err = reconnect_with_policy(
+        &sleep_ctx,
+        &snapshot,
+        Duration::from_secs(30),
+        Some(&trigger),
+    )
+    .await
+    .unwrap_err();
+    canceller.await.unwrap();
+    server.await.unwrap();
+    assert!(
+        matches!(err, crate::error::Error::OperationCancelledError(_)),
+        "expected cancellation during retry sleep, got: {err:?}"
+    );
+}

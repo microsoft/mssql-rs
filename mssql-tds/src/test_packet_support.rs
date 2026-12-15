@@ -19,6 +19,11 @@ use crate::connection::transport::network_transport::NetworkTransport;
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::message::messages::{PacketStatusFlags, PacketType};
 
+/// An ATTENTION, which carries no data (MS-TDS 2.2.3.1.1): its 8-byte packet
+/// header alone, with Type 6, Status EOM, Length 8 (big-endian), SPID 0,
+/// PacketID 1 and Window 0.
+pub(crate) const ATTENTION_PACKET: [u8; 8] = [0x06, 0x01, 0x00, 0x08, 0x00, 0x00, 0x01, 0x00];
+
 macro_rules! append_method {
     ($name:ident, $type:ty, $size:expr_2021, $write_fn:ident) => {
         pub(crate) fn $name(&mut self, number: $type) -> &mut TestPacketBuilder {
