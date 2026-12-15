@@ -1425,14 +1425,19 @@ async fn receive_token_with_metadata_cache(
 /// with what it parsed to.
 ///
 /// Re-executing a statement returns the same COLMETADATA every time. Parsing
-/// is a pure function of the payload and of whether Always Encrypted was
-/// negotiated, so a payload equal byte-for-byte to the cached one, under the
-/// same setting, parses to `metadata` and can share it.
+/// reads the payload left to right, decides where it ends only from bytes it
+/// has consumed, and depends on nothing else but whether Always Encrypted was
+/// negotiated. So buffered bytes that start with the cached payload, under the
+/// same setting, hold exactly that token and parse to `metadata`.
 struct ColMetadataCache {
     payload: Vec<u8>,
     column_encryption_supported: bool,
     metadata: Arc<ColMetadataToken>,
 }
+
+/// Largest COLMETADATA payload kept in [`ColMetadataCache`]. Bounds the copy
+/// each connection retains until its next result set.
+const COLMETADATA_CACHE_MAX_BYTES: usize = 16 * 1024;
 
 /// Mutable row-decoding state used while discarding a cancelled response.
 ///
@@ -1631,7 +1636,8 @@ impl NetworkTransport {
     ///
     /// Always Encrypted metadata is not cached: the cell decryptor is memoized
     /// per metadata allocation, and sharing one across executions would skip
-    /// re-resolving keys.
+    /// re-resolving keys. Neither is a payload over
+    /// [`COLMETADATA_CACHE_MAX_BYTES`].
     fn cache_colmetadata(
         &mut self,
         start: usize,
@@ -1639,7 +1645,8 @@ impl NetworkTransport {
         column_encryption_supported: bool,
         metadata: &Arc<ColMetadataToken>,
     ) {
-        if !metadata.cek_table.is_empty()
+        if consumed > COLMETADATA_CACHE_MAX_BYTES
+            || !metadata.cek_table.is_empty()
             || metadata
                 .columns
                 .iter()
@@ -7622,6 +7629,63 @@ pub(crate) mod tests {
         assert_eq!(column_name(&whole), "ab");
         assert!(!Arc::ptr_eq(&split, &whole));
         assert!(Arc::ptr_eq(&whole, &repeat));
+    }
+
+    /// A COLMETADATA whose column names have the given lengths in characters.
+    fn int4_colmetadata_with_names(name_lengths: &[usize]) -> Vec<u8> {
+        let mut bytes = vec![TokenType::ColMetadata as u8];
+        bytes.extend_from_slice(&u16::try_from(name_lengths.len()).unwrap().to_le_bytes());
+        for (index, &length) in name_lengths.iter().enumerate() {
+            bytes.extend_from_slice(&0_u32.to_le_bytes());
+            bytes.extend_from_slice(&0_u16.to_le_bytes());
+            bytes.push(TdsDataType::Int4 as u8);
+            bytes.push(u8::try_from(length).unwrap());
+            let name: String =
+                std::iter::repeat_n(char::from(b'a' + (index % 26) as u8), length).collect();
+            bytes.extend_from_slice(&encode_utf16_le(&name));
+        }
+        bytes
+    }
+
+    /// Payloads up to `COLMETADATA_CACHE_MAX_BYTES` are cached; a larger one is
+    /// not, and also drops the entry it would have replaced.
+    #[tokio::test]
+    async fn colmetadata_over_the_size_cap_is_not_cached() {
+        // 2 + 64 * (8 + 2 * name length) bytes: 63 names of 124 characters and
+        // one of 123 make 16384; one more character makes 16386.
+        let mut at_cap = vec![124; 63];
+        at_cap.push(123);
+        let mut over_cap = vec![124; 63];
+        over_cap.push(124);
+        let at_cap = int4_colmetadata_with_names(&at_cap);
+        let over_cap = int4_colmetadata_with_names(&over_cap);
+        assert_eq!(at_cap.len() - 1, COLMETADATA_CACHE_MAX_BYTES);
+        assert_eq!(over_cap.len() - 1, COLMETADATA_CACHE_MAX_BYTES + 2);
+
+        let mut stream = Vec::new();
+        for token in [&at_cap, &at_cap, &over_cap, &over_cap, &at_cap] {
+            stream.extend(
+                TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(token)
+                    .build(),
+            );
+        }
+        let mut transport = create_network_transport_with_data(&stream);
+        transport.tds_read_buffer.change_packet_size(32_767);
+
+        let first = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+        assert!(Arc::ptr_eq(&first, &repeat));
+
+        let large = read_colmetadata(&mut transport, false).await;
+        assert!(transport.colmetadata_cache.is_none());
+        let large_repeat = read_colmetadata(&mut transport, false).await;
+        assert!(!Arc::ptr_eq(&large, &large_repeat));
+
+        let after = read_colmetadata(&mut transport, false).await;
+        assert!(!Arc::ptr_eq(&first, &after));
+        assert_eq!(after.columns.len(), 64);
     }
 
     #[tokio::test]
