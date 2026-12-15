@@ -913,6 +913,8 @@ def test_actual_sdk_construction_and_close_without_token_network(
 
 CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
+SYSTEM_PRINCIPAL_ID = "31111111-2222-3333-4444-555555555555"
+OTHER_SYSTEM_PRINCIPAL_ID = "41111111-2222-3333-4444-555555555555"
 # The tenant in the mock server's FEDAUTHINFO authority.
 TENANT = "test-tenant"
 
@@ -923,7 +925,9 @@ def identity_pool(**overrides):
     return mssql_py_core._AsyncPool(**settings)
 
 
-def pooled_connect(context, pool, *, tenant=TENANT, **kwargs):
+def pooled_connect(context, pool, *, tenant=TENANT, principal_id=None, **kwargs):
+    if principal_id is not None:
+        kwargs["managed_identity_principal_id"] = principal_id
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
         return mssql_py_core.PyAsyncConnection.connect(
@@ -980,7 +984,11 @@ def test_system_assigned_identity_hit_reuses_session_without_client_id(
         builtin_sdk.get_hook = token
         async with identity_pool() as active:
             for _ in range(2):
-                connection = await pooled_connect(system_assigned, active)
+                connection = await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=SYSTEM_PRINCIPAL_ID,
+                )
                 await select_one(connection)
                 await connection.close()
 
@@ -1026,13 +1034,44 @@ def test_system_assigned_identity_excludes_workload_identity_fallback(
         system_assigned = dict(context)
         system_assigned.pop("user_name")
         async with identity_pool() as active:
-            connection = await pooled_connect(system_assigned, active)
+            connection = await pooled_connect(
+                system_assigned,
+                active,
+                principal_id=SYSTEM_PRINCIPAL_ID,
+            )
             await select_one(connection)
             await connection.close()
 
     asyncio.run(run())
     assert selected == ["ImdsCredential"]
     assert server.connection_count() == 1
+
+
+def test_system_assigned_identity_replacement_cannot_hit_the_old_principal(
+    context, server, builtin_sdk
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            for principal_id in (SYSTEM_PRINCIPAL_ID, OTHER_SYSTEM_PRINCIPAL_ID):
+                connection = await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=principal_id,
+                )
+                await select_one(connection)
+                await connection.close()
+
+        assert server.connection_count() == 2
+        assert len(builtin_sdk.instances) == 2
+
+    asyncio.run(run())
 
 
 def test_hit_is_token_free_and_replacement_uses_the_current_callers_context(
@@ -1709,12 +1748,40 @@ def test_managed_identity_without_a_trusted_tenant_is_not_pooled(context, server
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "principal_id",
+    [None, "not-a-uuid", "00000000-0000-0000-0000-000000000000"],
+)
+def test_system_assigned_identity_requires_a_trusted_principal_before_io(
+    context, server, builtin_sdk, principal_id
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.InterfaceError):
+                await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=principal_id,
+                )
+        assert not builtin_sdk.instances
+        assert server.connection_count() == 0
+
+    asyncio.run(run())
+
+
 def test_tenant_requires_the_private_pool(context, builtin_sdk):
     async def run():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
             with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
                 mssql_py_core.PyAsyncConnection.connect(context, managed_identity_tenant=TENANT)
+            with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
+                mssql_py_core.PyAsyncConnection.connect(
+                    context,
+                    managed_identity_principal_id=SYSTEM_PRINCIPAL_ID,
+                )
         assert not builtin_sdk.instances
 
     asyncio.run(run())

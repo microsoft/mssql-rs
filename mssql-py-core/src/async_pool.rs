@@ -389,6 +389,7 @@ pub(crate) fn connect<'py>(
     level: Option<&str>,
     token_provider: bool,
     managed_identity_tenant: Option<&str>,
+    managed_identity_principal_id: Option<&str>,
     autocommit: bool,
     dispatch: Option<tracing::Dispatch>,
     started: Instant,
@@ -429,14 +430,18 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_connection(&options, managed_identity_tenant)
-        .map_err(|error| {
-            if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-                InterfaceError::new_err("Invalid or unsupported pooled connection options")
-            } else {
-                InternalError::new_err("Failed to prepare pooled connection options")
-            }
-        })?;
+    let prepared = crate::connection_key::prepare_connection(
+        &options,
+        managed_identity_tenant,
+        managed_identity_principal_id,
+    )
+    .map_err(|error| {
+        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+            InterfaceError::new_err("Invalid or unsupported pooled connection options")
+        } else {
+            InternalError::new_err("Failed to prepare pooled connection options")
+        }
+    })?;
     let (key, spec) = prepared.into_parts();
     let mut auth_cancellation_callback = None;
     // Build on the caller's running loop; the per-key manager never stores it.

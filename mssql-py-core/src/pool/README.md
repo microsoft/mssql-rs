@@ -239,12 +239,15 @@ identity in Azure Public. Other Entra, trusted and raw-token modes stay gated.
 For managed identity, the caller passes the trusted concrete tenant as
 `managed_identity_tenant` with `ActiveDirectoryMSI`; an empty `user_name`
 selects system-assigned identity, while a client UUID selects user-assigned
-identity. Preparation rejects multi-tenant aliases, a nil or invalid non-empty
-client UUID, and any password, then binds tenant, assignment mode, selector,
-provider, authority and SQL scope before lookup, including hits. The built-in
-selection is immutable configuration, so it has no account-switch epoch; no
-identity is taken from JWT claims. Tenant comparison is case-insensitive text:
-a domain alias is not resolved to a GUID.
+identity. System-assigned identity also requires the trusted current ARM
+`principalId` as `managed_identity_principal_id`. Preparation rejects
+multi-tenant aliases, missing, nil or invalid UUIDs, a system principal supplied
+with user-assigned identity, and any password. It binds tenant, assignment mode,
+principal or selector, provider, authority and SQL scope before lookup,
+including hits. Replacing a system-assigned identity changes its ARM
+`principalId`, so the next connect cannot address the previous principal's pool
+key. No identity is taken from JWT claims. Tenant comparison is case-insensitive
+text: a domain alias is not resolved to a GUID.
 
 Each pooled connect creates `ManagedIdentityCredential` through the existing
 `azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`

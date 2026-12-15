@@ -128,6 +128,7 @@ pub(crate) struct ConnectSpec {
     context: ClientContext,
     expected_auth: AuthBinding,
     managed_identity_tenant: Option<String>,
+    managed_identity_principal_id: Option<String>,
 }
 
 impl ConnectSpec {
@@ -137,6 +138,7 @@ impl ConnectSpec {
             context,
             expected_auth,
             managed_identity_tenant: None,
+            managed_identity_principal_id: None,
         }
     }
 
@@ -145,16 +147,22 @@ impl ConnectSpec {
         context: ClientContext,
         expected_auth: AuthBinding,
         tenant: String,
+        principal_id: Option<String>,
     ) -> Self {
         Self {
             context,
             expected_auth,
             managed_identity_tenant: Some(tenant),
+            managed_identity_principal_id: principal_id,
         }
     }
 
     pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
         self.managed_identity_tenant.as_deref()
+    }
+
+    pub(crate) fn managed_identity_principal_id(&self) -> Option<&str> {
+        self.managed_identity_principal_id.as_deref()
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -171,9 +179,16 @@ impl ConnectSpec {
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity => {
                 self.managed_identity_tenant.is_some()
                     && context.password.is_empty()
-                    && (context.user_name.is_empty()
-                        || uuid::Uuid::try_parse(&context.user_name)
-                            .is_ok_and(|client_id| !client_id.is_nil()))
+                    && if context.user_name.is_empty() {
+                        self.managed_identity_principal_id
+                            .as_deref()
+                            .and_then(|value| uuid::Uuid::try_parse(value).ok())
+                            .is_some_and(|value| !value.is_nil())
+                    } else {
+                        self.managed_identity_principal_id.is_none()
+                            && uuid::Uuid::try_parse(&context.user_name)
+                                .is_ok_and(|client_id| !client_id.is_nil())
+                    }
             }
             _ => false,
         };
