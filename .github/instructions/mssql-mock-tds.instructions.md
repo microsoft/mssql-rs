@@ -20,12 +20,19 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
-- **Propagate framing and header parse errors on every connection path.** Whenever a packet-header
-  or frame parser rejects malformed peer input, every connection loop, pre-handshake reader, and
-  mid-delay attention reader must propagate the error to close the connection rather than
-  returning `Ok(None)` or continuing with unconsumed bytes pinned at the head of the buffer. Ask
-  whether any reader still swallows parse errors on plain, strict-TLS, or delayed paths, and pin
-  each path with a socket-level test asserting immediate EOF.
+- **Propagate framing and header parse errors on every connection path, and never silently ignore
+  accepted packet types.** Whenever a packet-header or frame parser rejects malformed peer input,
+  every connection loop, pre-handshake reader, and mid-delay attention reader must propagate the
+  error to close the connection rather than returning `Ok(None)` or continuing with unconsumed
+  bytes pinned at the head of the buffer. Similarly, never accept a request packet type in the
+  header parser without a live response or disconnect path, and reject unexpected packet types in
+  the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls clients. Pin
+  each path and unexpected packet type with a socket-level test asserting immediate EOF.
+- **Continue in-flight packet numbering on every split-response exit.** When a response flushes
+  non-EOM packet(s) before a wait or delay, every exit that finishes that response — normal
+  completion and an interrupting `Attention` acknowledgment alike — must continue from `next_id`
+  rather than restarting packet numbering at `1`. Test delayed partial responses interrupted by
+  `Attention` through a packet-sequence oracle for both single-packet and multi-packet prefixes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

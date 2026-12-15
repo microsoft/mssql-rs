@@ -582,7 +582,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   their callers.** When a parser starts rejecting malformed headers or frames, check every
   connection loop, pre-handshake reader, and mid-delay reader that calls it: returning `Ok(None)`
   or `continue` without draining the buffer pins the bad bytes and stalls the connection instead
-  of disconnecting — require socket-level EOF tests on every transport path. When a parser decodes
+  of disconnecting — require socket-level EOF tests on every transport path. Also check every
+  newly accepted packet type against the dispatcher: falling into a wildcard returning `Ok(None)`
+  stalls clients waiting for a response instead of disconnecting. When a response flushes non-EOM
+  packet(s) before a delay, check that an interrupting `Attention` acknowledgment continues the
+  in-flight packet ID sequence from `next_id` rather than calling a fixed-ID-1 builder, verified
+  with a packet-sequence oracle across single-packet and multi-packet prefixes. When a parser decodes
   a fixed-width option, header, or TLV field of length `N`, check that it requires `length == N`
   and checked `offset + length <= buf.len()` rather than `length >= N` reading a prefix — require
   tests with lengths `0` and `N + 1` both inside and past the buffer. When a change (especially a

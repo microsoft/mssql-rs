@@ -54,7 +54,6 @@ pub enum PacketType {
     PreLogin = 0x12,
     TabularResult = 0x04,
     Attention = 0x06,
-    BulkLoad = 0x07,
     Login7 = 0x10,
     RpcRequest = 0x03,
     TransactionManager = 0x0E,
@@ -70,7 +69,6 @@ impl TryFrom<u8> for PacketType {
             0x12 => Ok(PacketType::PreLogin),
             0x04 => Ok(PacketType::TabularResult),
             0x06 => Ok(PacketType::Attention),
-            0x07 => Ok(PacketType::BulkLoad),
             0x10 => Ok(PacketType::Login7),
             0x03 => Ok(PacketType::RpcRequest),
             0x0E => Ok(PacketType::TransactionManager),
@@ -1022,8 +1020,14 @@ pub fn build_done_token(row_count: u64) -> BytesMut {
 /// token carrying the DONE_ATTN flag (0x0020), matching real SQL Server's
 /// acknowledgment that it stopped processing the cancelled request.
 pub fn build_attention_ack_packet() -> BytesMut {
+    build_attention_ack_packet_from(1)
+}
+
+/// [`build_attention_ack_packet`], numbered from `first_id` to continue a
+/// response that has already flushed non-EOM packet(s).
+pub(crate) fn build_attention_ack_packet_from(first_id: u8) -> BytesMut {
     let response = build_done_token_with_status(0x0020, 0); // DONE_ATTN
-    frame_message(PacketType::TabularResult, response)
+    frame_packets(PacketType::TabularResult, &response, first_id, true).0
 }
 
 /// Transaction Manager request types (MS-TDS SQLTransactionManagerRequest).
