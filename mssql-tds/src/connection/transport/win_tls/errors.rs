@@ -25,6 +25,7 @@ pub(crate) fn sec_status_message(status: i32) -> &'static str {
         x if x == Foundation::SEC_E_NO_AUTHENTICATING_AUTHORITY as u32 => {
             "SEC_E_NO_AUTHENTICATING_AUTHORITY"
         }
+        x if x == Foundation::SEC_E_UNKNOWN_CREDENTIALS as u32 => "SEC_E_UNKNOWN_CREDENTIALS",
         x if x == Foundation::SEC_E_TARGET_UNKNOWN as u32 => "SEC_E_TARGET_UNKNOWN",
         x if x == Foundation::SEC_E_LOGON_DENIED as u32 => "SEC_E_LOGON_DENIED",
         x if x == Foundation::SEC_E_DECRYPT_FAILURE as u32 => "SEC_E_DECRYPT_FAILURE",
@@ -69,6 +70,10 @@ mod tests {
         (
             Foundation::SEC_E_NO_AUTHENTICATING_AUTHORITY,
             "SEC_E_NO_AUTHENTICATING_AUTHORITY",
+        ),
+        (
+            Foundation::SEC_E_UNKNOWN_CREDENTIALS,
+            "SEC_E_UNKNOWN_CREDENTIALS",
         ),
         (Foundation::SEC_E_TARGET_UNKNOWN, "SEC_E_TARGET_UNKNOWN"),
         (Foundation::SEC_E_LOGON_DENIED, "SEC_E_LOGON_DENIED"),

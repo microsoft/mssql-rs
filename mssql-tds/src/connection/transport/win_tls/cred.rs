@@ -6,13 +6,13 @@
 //! ODBC keeps three process-static `CredHandle`s — `s_hClientCred`,
 //! `s_hClientCredValidate`, and `s_hClientCredManualValidate` — and reuses
 //! them across every handshake in the process
-//! (`SNI_SslProvider.cpp:2185/2192/2199`). All three are acquired with
-//! identical `SCH_CREDENTIALS.dwFlags`
+//! (`SNI_SslProvider.cpp:2185/2192/2199`). ODBC acquires all three with
+//! identical credential flags
 //! (`SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION`) and the
 //! validation behaviour is switched at ISC time via
 //! `ISC_REQ_MANUAL_CRED_VALIDATION`. We follow the same per-call ISC bit
 //! mechanism (see [`CredKind::manual_validation_isc_bit`]) but additionally
-//! differentiate `SCH_CREDENTIALS.dwFlags` per kind so that:
+//! differentiate credential flags per kind so that:
 //!
 //! - [`CredKind::NoValidate`] sets `SCH_CRED_NO_SERVERNAME_CHECK`. Without
 //!   it Schannel's TLS 1.3 path raises `SEC_E_WRONG_PRINCIPAL` against a
@@ -87,9 +87,8 @@ impl CredHandle {
 
 /// Which of the three ODBC-equivalent credential buckets a handshake wants.
 ///
-/// All three buckets are acquired with identical `SCH_CREDENTIALS.dwFlags`
-/// (see module docs); the bucket discriminates the SSPI session-cache
-/// partition and tells the handshake driver which `ISC_REQ_*` bits to add.
+/// Each bucket has its own validation flags and SSPI session-cache partition
+/// and tells the handshake driver which `ISC_REQ_*` bits to add.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 #[allow(clippy::enum_variant_names)] // mirrors ODBC's s_hClientCred / Validate / ManualValidate naming
 pub(crate) enum CredKind {
@@ -161,7 +160,7 @@ pub(crate) fn get_or_acquire(kind: CredKind) -> io::Result<Arc<CredHandle>> {
     Ok(slot.get_or_init(move || acquired).clone())
 }
 
-/// Compute the `SCH_CREDENTIALS.dwFlags` for a credential bucket.
+/// Compute the credential flags shared by both Schannel credential formats.
 ///
 /// NOTE — divergence from ODBC (msodbcsql SNI_SslProvider.cpp).
 ///
@@ -237,33 +236,77 @@ fn cred_flags_for(kind: CredKind) -> u32 {
     }
 }
 
-/// Acquire one outbound Schannel client credential, with flags chosen
-/// to match the validation posture implied by `kind`.
-///
-/// The three CredKinds historically used identical `dwFlags` and relied
-/// on the per-call `ISC_REQ_MANUAL_CRED_VALIDATION` bit to switch
-/// validation off; that bit suppresses chain build, but Schannel's
-/// TLS 1.3 path still performs an internal server-name comparison that
-/// can fail with `SEC_E_WRONG_PRINCIPAL` even when the caller does not
-/// care (e.g. `TrustServerCertificate=Yes` against a self-signed cert
-/// whose CN does not match the connect string). Differentiating the
-/// dwFlags per kind avoids that.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum CredentialFormat {
+    Legacy,
+    Modern,
+}
+
+impl CredentialFormat {
+    fn for_windows_version(major: u32, minor: u32, build: u32) -> Self {
+        // SCH_CREDENTIALS first shipped in Windows 10 1809 / Server 2019.
+        if (major, minor, build) >= (10, 0, 17763) {
+            Self::Modern
+        } else {
+            Self::Legacy
+        }
+    }
+
+    fn current() -> io::Result<Self> {
+        use windows::Wdk::System::SystemServices::RtlGetVersion;
+        use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info has the size required by RtlGetVersion and remains valid
+        // for the call. Unlike GetVersionEx, this API is not manifest-dependent.
+        unsafe { RtlGetVersion(&mut info) }
+            .ok()
+            .map_err(|e| io::Error::other(format!("RtlGetVersion failed: {e}")))?;
+        Ok(Self::for_windows_version(
+            info.dwMajorVersion,
+            info.dwMinorVersion,
+            info.dwBuildNumber,
+        ))
+    }
+}
+
 fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
+    acquire_client_cred_with_format(kind, CredentialFormat::current()?)
+}
+
+fn acquire_client_cred_with_format(
+    kind: CredKind,
+    format: CredentialFormat,
+) -> io::Result<CredHandle> {
     let cred_flags = cred_flags_for(kind);
 
     // SAFETY: all pointers below are either valid Rust references or the
-    // documented null values. The returned `handle` is initialised by
-    // AcquireCredentialsHandleW on SEC_E_OK.
+    // documented null values. Both credential structs allow zeroed optional
+    // fields and remain alive through the call. Their version tags match their
+    // layouts. The returned handle is initialised only on SEC_E_OK.
     unsafe {
-        // Use the SCH_CREDENTIALS path (Windows 10 1809+ / Server 2019+)
-        // so TLS 1.3 is negotiable. We intentionally do NOT fall back to
-        // the legacy SCHANNEL_CRED (v4) struct on older OSes — Windows
-        // Server 2016 is therefore unsupported. AcquireCredentialsHandleW
-        // will fail with SEC_E_UNKNOWN_CREDENTIALS on those builds and the
-        // connection will be rejected at handshake time.
-        let mut cred_data: Identity::SCH_CREDENTIALS = std::mem::zeroed();
-        cred_data.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
-        cred_data.dwFlags = cred_flags;
+        let mut modern: Identity::SCH_CREDENTIALS;
+        let mut legacy: Identity::SCHANNEL_CRED;
+        let cred_data: *const std::ffi::c_void = match format {
+            CredentialFormat::Modern => {
+                modern = std::mem::zeroed();
+                modern.dwVersion = Identity::SCH_CREDENTIALS_VERSION;
+                modern.dwFlags = cred_flags;
+                ptr::from_ref(&modern).cast()
+            }
+            CredentialFormat::Legacy => {
+                legacy = std::mem::zeroed();
+                legacy.dwVersion = Identity::SCHANNEL_CRED_VERSION;
+                legacy.dwFlags = cred_flags;
+                // Server 2016 cannot use SCH_CREDENTIALS or TLS 1.3. Do not
+                // enable older TLS versions to accommodate the legacy layout.
+                legacy.grbitEnabledProtocols = Identity::SP_PROT_TLS1_2_CLIENT;
+                ptr::from_ref(&legacy).cast()
+            }
+        };
 
         let mut handle: Credentials::SecHandle = std::mem::zeroed();
         let status = Identity::AcquireCredentialsHandleW(
@@ -271,7 +314,7 @@ fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
             Identity::UNISP_NAME_W,
             Identity::SECPKG_CRED_OUTBOUND,
             ptr::null_mut(),
-            &cred_data as *const _ as *const _,
+            cred_data,
             None,
             ptr::null_mut(),
             &mut handle,
@@ -280,6 +323,7 @@ fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
         if status == Foundation::SEC_E_OK {
             debug!(
                 kind = ?kind,
+                format = ?format,
                 flags = format!("0x{:08x}", cred_flags),
                 "win_tls: AcquireCredentialsHandle OK"
             );
@@ -287,6 +331,7 @@ fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
         } else {
             debug!(
                 kind = ?kind,
+                format = ?format,
                 flags = format!("0x{:08x}", cred_flags),
                 status = format!("0x{:08x}", status as u32),
                 "win_tls: AcquireCredentialsHandle FAILED"
@@ -302,6 +347,50 @@ fn acquire_client_cred(kind: CredKind) -> io::Result<CredHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_format_matches_windows_api_availability() {
+        for (version, expected) in [
+            ((6, 3, 9600), CredentialFormat::Legacy),
+            ((10, 0, 14393), CredentialFormat::Legacy),
+            ((10, 0, 17762), CredentialFormat::Legacy),
+            ((10, 0, 17763), CredentialFormat::Modern),
+            ((10, 0, 20348), CredentialFormat::Modern),
+            ((10, 0, 26100), CredentialFormat::Modern),
+            ((11, 0, 0), CredentialFormat::Modern),
+        ] {
+            assert_eq!(
+                CredentialFormat::for_windows_version(version.0, version.1, version.2),
+                expected,
+                "{version:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_credentials_start_tls_handshake_for_each_kind() {
+        use super::super::handshake::{Handshake, StepOutcome};
+
+        for kind in [
+            CredKind::NoValidate,
+            CredKind::ManualValidate,
+            CredKind::AutoValidate,
+        ] {
+            let cred = acquire_client_cred_with_format(kind, CredentialFormat::Legacy)
+                .unwrap_or_else(|e| panic!("legacy acquire {kind:?} failed: {e}"));
+            let mut handshake = Handshake::new(Arc::new(cred), kind, "localhost", None);
+            let mut consumed = 0;
+            let outcome = handshake.step(&mut [], &mut consumed).unwrap();
+            match outcome {
+                StepOutcome::WantWriteThenRead(hello) => {
+                    assert!(!hello.is_empty(), "expected ClientHello for {kind:?}");
+                    assert_eq!(hello[0], 0x16, "expected a TLS handshake record");
+                }
+                _ => panic!("expected ClientHello for {kind:?}"),
+            }
+            assert_eq!(consumed, 0);
+        }
+    }
 
     #[test]
     fn acquire_each_kind_succeeds() {

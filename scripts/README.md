@@ -5,3 +5,43 @@
 This is not an Ubuntu developer setup script. It does not install or configure an SSH server or create SSH users.
 
 For local development prerequisites and build instructions, see [Getting Started](../README.md#getting-started) in the root README.
+
+## Server 2016 Schannel reproduction
+
+`test-schannel-2016.ps1` builds a Windows Server Core 2016 client image and runs
+the Python row/Arrow bulk-copy TLS matrix using a supplied native wheel.
+It requires a **Windows Docker engine with Hyper-V isolation**. Linux containers
+cannot run this image. On newer Windows hosts, process isolation is not a
+substitute for the build-14393 kernel. The script never switches Docker modes
+or stops other containers.
+
+Build the fixed x64 wheel on Windows, then run against a disposable SQL Server
+with SQL authentication and no forced encryption (the Optional cases exercise
+login-only TLS). The server may be a Linux SQL Server 2022 container on a
+separate host reachable by the Windows container. Use that host's reachable
+address, not `localhost`, which refers to the client container.
+
+```powershell
+python -m maturin build --manifest-path .\mssql-py-core\Cargo.toml --frozen --out C:\artifacts\schannel-wheels
+# Supply SQL_PASSWORD securely in this process's environment.
+$env:DB_USERNAME = "sa"
+.\scripts\test-schannel-2016.ps1 `
+    -Wheel C:\artifacts\schannel-wheels\mssql_python_rs-0.3.0-cp310-abi3-win_amd64.whl `
+    -Server "sql-test-host,1433" `
+    -OutputDirectory C:\artifacts\schannel-2016
+```
+
+The harness installs Python 3.10.11, the VC runtime, and pinned test dependencies
+from their public distribution endpoints. Only the wheel and named test files
+are sent as build context; credentials are passed at container runtime.
+It asserts that the client really reports Windows build 14393, imports both
+native modules without skips, and runs six cases covering both bulk-copy APIs,
+Mandatory TLS, and Optional TLS with both trust settings. JUnit output is saved
+in the output directory alongside TLS traces. Treat traces as sensitive test
+artifacts; do not upload them without checking their contents.
+
+To compare before/after behavior, use separate output directories and invoke
+the script first with the published affected wheel and then with the locally
+built fixed wheel. A baseline failure is returned as an error, not treated as
+a passing reproduction. Server 2016 image availability is not evidence that
+the harness has run successfully; the actual Hyper-V-isolated run is required.

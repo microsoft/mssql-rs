@@ -10,6 +10,27 @@ Low-level, async TDS client for SQL Server and Azure SQL Database, built on
 Tokio. Supports query and result-set streaming, RPC, bulk copy, transactions,
 TLS, and integrated authentication.
 
+## Windows TLS compatibility
+
+The default Schannel-direct backend selects its credential format using the
+client's Windows version. Windows 10 version 1809 / Windows Server 2019 and
+newer use `SCH_CREDENTIALS`, retaining TLS 1.3 negotiation where the OS supports
+it. Older clients, including Windows Server 2016 (build 14393), use
+`SCHANNEL_CRED` v4 with TLS 1.2 only. Both paths preserve the same certificate
+validation settings, strong-crypto flags, and separate credential caches for
+each validation policy. Credential acquisition failures are returned without
+retrying with a different security policy.
+
+This applies to Rust-backed Python bulk copy as well as direct Rust connections.
+`Encrypt=no` can still require TLS for the login exchange, so it does not bypass
+Schannel initialization.
+
+To validate the down-level path end to end, run the client on Windows Server
+2016 or an equivalent build-14393 Windows environment. A Linux SQL Server
+container can supply the database, but cannot reproduce the client's Schannel
+version. Unit tests exercise legacy credential acquisition on newer Windows
+without changing the production OS selection.
+
 ## Quick start
 
 These examples target version 0.4. If that version is not yet available on
