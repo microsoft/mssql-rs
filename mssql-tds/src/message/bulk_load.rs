@@ -14,7 +14,7 @@ use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::datatypes::tds_value_serializer::{TdsTypeContext, TdsValueSerializer};
 use crate::error::Error;
-use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
+use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::sql_identifier::{
     TABLE_INDEX, build_multipart_name, escape_identifier, parse_bulk_copy_target_identifier,
 };
@@ -530,8 +530,9 @@ impl<'a> StreamingBulkLoadWriter<'a> {
         self.packet_writer.code_page_conversion_loss()
     }
 
-    pub(crate) fn send_incomplete(&self) -> bool {
-        self.packet_writer.send_incomplete()
+    /// The message state, for settling a load that failed partway.
+    pub(crate) fn take_message(&mut self) -> SuspendedMessage {
+        self.packet_writer.take_message()
     }
 
     /// End streaming - write DONE token and finalize packet.

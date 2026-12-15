@@ -975,6 +975,15 @@ impl DoneToken {
     pub fn has_count(&self) -> bool {
         self.status.contains(DoneStatus::COUNT)
     }
+
+    /// As the status of a DONE or DONEPROC, ends the response: neither MORE nor
+    /// `DONE_RPCINBATCH`, which marks an RPC that is not its batch's last
+    /// (MS-TDS 2.2.7.8), is set.
+    pub(crate) fn ends_response(&self) -> bool {
+        !self
+            .status
+            .intersects(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH)
+    }
 }
 
 /// RETURNSTATUS Token - Return value from a stored procedure
