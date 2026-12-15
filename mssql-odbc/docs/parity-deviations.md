@@ -1703,7 +1703,11 @@ msodbcsql build is measured.
     keeps the IPD's vector type and dimension instead of mutating its type to
     `varchar`, so `SQL_CA_SS_VECTOR_DIMENSION` remains readable. A later
     indicator change between this NULL and typed data-at-execution also
-    invalidates a prepared declaration without requiring a rebind. A NULL
+    invalidates a prepared declaration without requiring a rebind, including
+    separate indicator and octet-length pointers (the latter selects DAE).
+    NULL-pointer vector arrays conservatively invalidate cached declarations:
+    their declaration-producing row is unknown until conversion, and can follow
+    ignored or failed rows. The next scalar execute also re-declares. A NULL
     with a struct still uses its struct shape, and a NULL supplied through
     `SQLPutData` still uses the binding's vector shape. TVP cells are unchanged.
 
@@ -1717,6 +1721,9 @@ msodbcsql build is measured.
     and pinned by `null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed`,
     `null_pointer_vector_indicator_changes_reprepare_without_rebinding`, and
     `VectorTest.NullValuePointerIgnoresVectorShapeForOrdinaryInput`.
+    Prepared-cache edge regressions also cover
+    `null_pointer_vector_array_declarations_reprepare_before_reuse` and
+    `null_pointer_vector_separate_octet_length_changes_reprepare`.
     Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.

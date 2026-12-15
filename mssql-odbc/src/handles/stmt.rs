@@ -579,7 +579,8 @@ pub(crate) struct StmtState {
     pub(crate) bound_params: Vec<Option<ParamSnapshot>>,
     /// Vector declarations that depend on the current indicator rather than
     /// the IPD: a NULL pointer with SQL_NULL_DATA declares varchar(max).
-    pub(crate) untyped_vector_nulls: Vec<usize>,
+    /// None means an array's declaration-producing row was not known at staging.
+    pub(crate) untyped_vector_nulls: Option<Vec<usize>>,
     /// Constituent columns of each table-valued parameter, captured while that
     /// parameter was the active `SQL_SOPT_SS_PARAM_FOCUS`. Keyed by the TVP's
     /// 1-based ordinal; each value holds the TVP's columns indexed by
@@ -2579,7 +2580,7 @@ impl StmtHandle {
                 parameter_metadata: Vec::new(),
                 parameter_udt_names: Vec::new(),
                 bound_params: Vec::new(),
-                untyped_vector_nulls: Vec::new(),
+                untyped_vector_nulls: Some(Vec::new()),
                 tvp_column_bindings: BTreeMap::new(),
                 tvp_column_overrides: BTreeMap::new(),
                 tvp_column_layouts: BTreeMap::new(),

@@ -369,13 +369,14 @@ pub(crate) unsafe fn buffered_dae_template(
 }
 
 /// # Safety
-/// A non-null indicator pointer must address a readable `SqlLen`.
+/// Each non-null indicator or octet-length pointer must address a readable `SqlLen`.
 pub(crate) unsafe fn is_untyped_vector_null(param: &BoundParam) -> bool {
     param.sql_type == SQL_SS_VECTOR
         && !is_output_only(param.input_output_type)
         && param.parameter_value_ptr.is_null()
         && !param.strlen_or_ind_ptr.is_null()
         && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA
+        && unsafe { data_at_exec_indicator(param) }.is_none()
 }
 
 /// msodbcsql checks an input vector's bound struct against `BufferLength`
