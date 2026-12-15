@@ -47,13 +47,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checked arithmetic before reading inner fields. Test declared length `0` followed by valid
   trailing bytes, a length shorter than the inner field, and a length extending past the outer
   buffer.
-- **Thread the completion-token family through every statement branch.** When a response builder
-  is parameterized by completion token (`DONE` for batches vs `DONEINPROC` inside procedures,
-  MS-TDS 2.2.7.6–2.2.7.7), every branch that closes a statement — leading errors, terminal errors,
-  and row sets alike — must emit that parameter rather than calling a hard-coded `DONE` helper or
-  early-returning a batch builder unless a recorded SQL Server trace in
-  `docs/protocols/spec-ambiguities.md` proves that divergence. Test each error and result-set
-  combination (including first-set terminal errors) under both batch and procedure contexts.
+- **Thread the completion-token family and failure status through every statement and procedure
+  branch.** When a response builder is parameterized by completion token (`DONE` for batches vs
+  `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch that closes a statement —
+  leading errors, terminal errors, and row sets alike — must emit that parameter rather than
+  calling a hard-coded `DONE` helper or early-returning a batch builder unless a recorded SQL
+  Server trace in `docs/protocols/spec-ambiguities.md` proves that divergence, and an enclosing
+  `DONEPROC` must carry `DONE_ERROR` when the procedure ended in a terminal error (while staying
+  `0x0000` when a succeeding result set followed a non-terminal error). Test each error and
+  result-set combination (including first-set terminal errors) under both batch and procedure
+  contexts.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the

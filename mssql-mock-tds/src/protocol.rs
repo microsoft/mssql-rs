@@ -1379,7 +1379,8 @@ pub fn build_query_results(
 /// them but each closed by DONEINPROC, then the procedure's RETURNSTATUS,
 /// `sp_prepexec`'s `@handle` output parameter when `handle` is given, and
 /// DONEPROC. A terminal error in any set is the last set sent, closing with
-/// `DONEINPROC` before `RETURNSTATUS` and `DONEPROC`.
+/// `DONEINPROC` before `RETURNSTATUS` and `DONEPROC` carrying `DONE_ERROR`
+/// (`MS-TDS 2.2.7.8`).
 pub fn build_procedure_results(
     response: &crate::query_response::QueryResponse,
     data_classification: &[u8],
@@ -1388,7 +1389,7 @@ pub fn build_procedure_results(
     handle: Option<i32>,
 ) -> BytesMut {
     let mut result = BytesMut::new();
-    append_result_sets(
+    let ended_with_error = append_result_sets(
         &mut result,
         response,
         data_classification,
@@ -1397,14 +1398,14 @@ pub fn build_procedure_results(
         TokenType::DoneInProc,
         true,
     );
-    append_procedure_end(&mut result, handle);
+    append_procedure_end(&mut result, handle, ended_with_error);
     frame_message(PacketType::TabularResult, result)
 }
 
 /// The answer to a procedure that returns no rows, such as `sp_unprepare`.
 pub fn build_procedure_done_response() -> BytesMut {
     let mut result = BytesMut::new();
-    append_procedure_end(&mut result, None);
+    append_procedure_end(&mut result, None, false);
     frame_message(PacketType::TabularResult, result)
 }
 
@@ -1414,15 +1415,17 @@ pub fn build_done_response() -> BytesMut {
 }
 
 /// RETURNSTATUS 0, the `@handle` output parameter when there is one, and
-/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9.
-fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>) {
+/// DONEPROC under `CurCmd` 0xE0, as in the RPC response of MS-TDS 4.9. Sets
+/// `DONE_ERROR` (`MS-TDS 2.2.7.8`) when `has_error` is true.
+fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>, has_error: bool) {
     result.extend_from_slice(&build_return_status_token(0));
     if let Some(handle) = handle {
         result.extend_from_slice(&build_int_return_value_token(0, "@handle", handle));
     }
+    let status = if has_error { DONE_ERROR } else { 0x0000 };
     result.extend_from_slice(&build_done_family_token(
         TokenType::DoneProc,
-        0x0000,
+        status,
         0x00E0,
         0,
     ));
@@ -1432,7 +1435,8 @@ fn append_procedure_end(result: &mut BytesMut, handle: Option<i32>) {
 /// `following` up to the first set with a terminal error: that error ends the
 /// batch, so its set takes `trailing_info` and nothing follows it. Every set
 /// is closed by `done`, which carries `DONE_MORE` unless it closes the last
-/// set and `more_after_last` is false.
+/// set and `more_after_last` is false. Returns `true` if a terminal error
+/// ended the response.
 fn append_result_sets(
     result: &mut BytesMut,
     response: &crate::query_response::QueryResponse,
@@ -1441,7 +1445,7 @@ fn append_result_sets(
     trailing_info: &[crate::query_response::InfoMessage],
     done: TokenType,
     more_after_last: bool,
-) {
+) -> bool {
     // A statement-scoped error preceding the result set: emit the ERROR token
     // and its completion token (DONE or DONEINPROC, carrying MORE | ERROR)
     // before the ColMetadata so the row set still streams. A terminal error
@@ -1457,10 +1461,10 @@ fn append_result_sets(
             .iter()
             .map(|set| (&set.response, set.data_classification.as_slice())),
     );
-    let last = sets
+    let terminal = sets
         .clone()
-        .position(|(set, _)| set.terminal_error.is_some())
-        .unwrap_or(following.len());
+        .position(|(set, _)| set.terminal_error.is_some());
+    let last = terminal.unwrap_or(following.len());
     for (index, (set, data_classification)) in sets.take(last + 1).enumerate() {
         let is_last = index == last;
         append_result_set(
@@ -1472,6 +1476,7 @@ fn append_result_sets(
             done,
         );
     }
+    terminal.is_some()
 }
 
 /// RETURNSTATUS (MS-TDS 2.2.7.18).
@@ -3285,9 +3290,9 @@ mod tests {
         let mut error = build_info_token(&InfoMessage::new(50001, 10, "note")).to_vec();
         error.extend_from_slice(&build_error_token(50000, 16, "boom"));
         error.extend_from_slice(&build_info_token(&trailing[0]));
-        // RETURNSTATUS 0 (MS-TDS 2.2.7.18) and DONEPROC.
+        // RETURNSTATUS 0 (MS-TDS 2.2.7.18) and DONEPROC carrying DONE_ERROR (2.2.7.8).
         let mut procedure_end = vec![TokenType::ReturnStatus as u8, 0, 0, 0, 0];
-        procedure_end.extend(done(TokenType::DoneProc, 0, 0xE0));
+        procedure_end.extend(done(TokenType::DoneProc, DONE_ERROR, 0xE0));
 
         for (case, sets, sent_before) in [
             ("first", [failing(50000), empty.clone(), empty.clone()], 0),

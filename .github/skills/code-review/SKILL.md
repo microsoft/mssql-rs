@@ -602,8 +602,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   family (`DONE` vs `DONEINPROC`), verify every statement-closing branch (leading errors, terminal
   errors at every position including the first set, and row sets) forwards that parameter instead
   of calling a hard-coded `DONE` helper or early-returning a batch builder (unless backed by a
-  SQL Server trace in `docs/protocols/spec-ambiguities.md`), tested in both batch and procedure
-  contexts.
+  SQL Server trace in `docs/protocols/spec-ambiguities.md`), and verify the enclosing `DONEPROC`
+  propagates `DONE_ERROR` when the procedure terminates on an error (`MS-TDS 2.2.7.8`) rather
+  than hard-coding status `0`, tested in both batch and procedure contexts.
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
