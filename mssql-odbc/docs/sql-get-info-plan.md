@@ -246,7 +246,12 @@ preserves identifier case works in both kinds of database.
 collation and every collation `ENVCHANGE`. It survives a connection reset and
 is carried across session recovery. The DBC records it at login and again from
 each lease as it returns or parks, so `SQLGetInfo` can answer while a statement
-holds the client. `SQLDisconnect` clears it.
+holds the client. `SQLDisconnect` clears it. A `SQLGetInfo` call on another
+thread while one call holds the client answers from the value recorded before
+that call; a database change inside the call shows once the call returns or
+parks the client, as for `SQL_DBMS_VER` and `SQL_COLLATION_SEQ`. The value
+never moves back to `SQL_IC_MIXED`, so the answer is one the connection had
+before the call ended.
 
 The Driver Manager did not pool this driver in the local measurement, because
 the DSN named the DLL by path rather than a registered driver: the second
@@ -363,7 +368,9 @@ logs in to a case-sensitive mock database and asks while the first lease is out.
 `identifier_case_reads_the_parked_client`,
 `publish_parked_lease_records_a_case_sensitive_collation` and
 `reset_connection_keeps_the_case_sensitive_collation_flag` pin the remaining
-paths. E2E `IdentifierCaseFollowsACaseSensitiveDatabase` and
+paths. E2E `IdentifierCaseMatchesTheLoginDatabase` derives the expected value
+from the login database's collation, so the suite also passes with a
+case-sensitive `ODBC_TEST_DATABASE`. `IdentifierCaseFollowsACaseSensitiveDatabase` and
 `IdentifierCaseIsSensitiveOnLoginToABinaryDatabase` create private databases
 and assert the same values on both drivers. They skip only when `CREATE
 DATABASE` is denied (error 262); any other failure fails the test.
