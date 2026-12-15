@@ -24,10 +24,17 @@ pub(crate) struct TdsReadBuffer {
     /// this to fail a short read instead of blocking on a socket that will stay
     /// silent.
     pub(crate) end_of_message: bool,
-    /// Advances whenever bytes may enter or move within `working_buffer`.
-    /// Equal values before and after a read prove it consumed only bytes that
-    /// were already buffered, and that they still sit where they were.
-    pub(crate) generation: u32,
+    /// Advances whenever bytes may enter or move within `working_buffer`; see
+    /// [`ReadMark`].
+    generation: u32,
+}
+
+/// Where a read began, so the bytes it consumed can be recovered afterwards.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadMark {
+    generation: u32,
+    start: usize,
+    remaining: usize,
 }
 
 impl TdsReadBuffer {
@@ -47,7 +54,7 @@ impl TdsReadBuffer {
 
     pub(crate) fn change_packet_size(&mut self, packet_size: u32) {
         if packet_size != self.max_packet_size as u32 {
-            self.generation = self.generation.wrapping_add(1);
+            self.invalidate_marks();
             self.max_packet_size = packet_size as usize;
             self.working_buffer.resize(packet_size as usize * 2, 0);
             self.buffer_position = 0;
@@ -186,14 +193,14 @@ impl TdsReadBuffer {
     /// packet, so the previous message's terminator says nothing about what
     /// comes next.
     pub(crate) fn reset_to_length(&mut self, length: usize) {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_marks();
         self.buffer_position = 0;
         self.buffer_length = length;
         self.end_of_message = false;
     }
 
     pub(crate) fn shift_data_to_front(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_marks();
         let remaining = self.get_remaining_byte_count();
 
         // Move the remaining data to front FIRST, before touching pending bytes.
@@ -216,7 +223,7 @@ impl TdsReadBuffer {
     }
 
     pub(crate) fn remove_header_from_packet(&mut self, new_packet_size: usize) {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_marks();
         self.working_buffer.copy_within(
             self.buffer_length + 8..self.buffer_length + new_packet_size,
             self.buffer_length,
@@ -237,6 +244,33 @@ impl TdsReadBuffer {
     /// after `buffer_length` cannot make an incomplete value appear complete.
     pub(crate) fn get_buffered_slice(&self) -> &[u8] {
         &self.working_buffer[self.buffer_position..self.buffer_length]
+    }
+
+    /// Marks the current read position for [`Self::consumed_since`].
+    pub(crate) fn mark(&self) -> ReadMark {
+        ReadMark {
+            generation: self.generation,
+            start: self.buffer_position,
+            remaining: self.get_remaining_byte_count(),
+        }
+    }
+
+    /// The bytes consumed since `mark`, or `None` if bytes were received or
+    /// moved meanwhile, so the range no longer holds exactly what was read.
+    pub(crate) fn consumed_since(&self, mark: ReadMark) -> Option<&[u8]> {
+        if mark.generation != self.generation {
+            return None;
+        }
+        let consumed = mark
+            .remaining
+            .checked_sub(self.get_remaining_byte_count())?;
+        self.working_buffer.get(mark.start..mark.start + consumed)
+    }
+
+    /// Called by every operation that can put bytes into, or move them within,
+    /// `working_buffer`, so an outstanding [`ReadMark`] stops matching.
+    fn invalidate_marks(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -731,6 +765,40 @@ mod tests {
         buf.consume_bytes(200)
             .expect("200 of 400 bytes must consume");
         assert_eq!(buf.get_remaining_byte_count(), 200);
+    }
+
+    fn buffer_holding(bytes: &[u8]) -> TdsReadBuffer {
+        let mut buf = TdsReadBuffer::new(4096);
+        buf.working_buffer[..bytes.len()].copy_from_slice(bytes);
+        buf.reset_to_length(bytes.len());
+        buf
+    }
+
+    #[test]
+    fn consumed_since_returns_the_bytes_read_after_the_mark() {
+        let mut buf = buffer_holding(&[1, 2, 3, 4, 5]);
+        buf.consume_bytes(1).unwrap();
+        let mark = buf.mark();
+        buf.consume_bytes(2).unwrap();
+        assert_eq!(buf.consumed_since(mark), Some(&[2, 3][..]));
+
+        // Draining the buffer resets its indices but leaves the bytes in place.
+        buf.consume_bytes(2).unwrap();
+        assert_eq!(buf.get_remaining_byte_count(), 0);
+        assert_eq!(buf.consumed_since(mark), Some(&[2, 3, 4, 5][..]));
+    }
+
+    #[test]
+    fn consumed_since_rejects_a_mark_from_before_bytes_moved() {
+        let mut buf = buffer_holding(&[1, 2, 3, 4]);
+        let mark = buf.mark();
+        buf.consume_bytes(1).unwrap();
+        buf.shift_data_to_front();
+        assert_eq!(buf.consumed_since(mark), None);
+
+        let mark = buf.mark();
+        buf.reset_to_length(0);
+        assert_eq!(buf.consumed_since(mark), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
 use crate::connection::transport::buffers::TdsReadBuffer;
+use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
 use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
@@ -31,8 +32,9 @@ use crate::io::reader_writer::{NetworkReader, NetworkReaderWriter, NetworkWriter
 use crate::io::token_stream::{
     BufferedToken, ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState,
     RowReadResult, TdsTokenStreamReader, dispatch_token, log_received_token,
-    measure_buffered_token, read_active_plp_bytes_internal, receive_row_header_internal,
-    receive_row_into_internal, receive_token_internal, resume_row_into_internal,
+    measure_buffered_token, read_active_plp_bytes_internal, read_token_type,
+    receive_row_header_internal, receive_row_into_internal, receive_token_internal,
+    resume_row_into_internal,
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
@@ -1392,52 +1394,39 @@ async fn receive_data_classification_internal(
 }
 
 /// [`receive_token_internal`] that answers a COLMETADATA identical to the last
-/// one from [`ColMetadataCache`] instead of parsing it again.
+/// one from the [`ColMetadataCache`] instead of parsing it again.
 async fn receive_token_with_metadata_cache(
     transport: &mut NetworkTransport,
     context: &ParserContext,
 ) -> TdsResult<Tokens> {
-    let token_type_byte = transport.read_byte().await?;
-    let token_type: TokenType = token_type_byte.try_into()?;
-    log_received_token(&token_type, token_type_byte);
+    let token_type = read_token_type(transport).await?;
     if token_type != TokenType::ColMetadata {
         return dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await;
     }
     let column_encryption_supported = context.is_column_encryption_supported();
-    if let Some(metadata) = transport.take_cached_colmetadata(column_encryption_supported) {
+    if let Some(metadata) = transport
+        .colmetadata_cache
+        .as_deref()
+        .and_then(|cache| cache.take(&mut transport.tds_read_buffer, column_encryption_supported))
+    {
         return Ok(Tokens::ColMetadata(metadata));
     }
-    let generation = transport.tds_read_buffer.generation;
-    let start = transport.tds_read_buffer.buffer_position;
-    let remaining = transport.tds_read_buffer.get_remaining_byte_count();
+    let mark = transport.tds_read_buffer.mark();
     let token = dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await?;
+    // A token split across packets was parsed from bytes that have since
+    // moved, so only one read whole from the buffer is cached.
     if let Tokens::ColMetadata(metadata) = &token
-        && transport.tds_read_buffer.generation == generation
-        && let Some(consumed) =
-            remaining.checked_sub(transport.tds_read_buffer.get_remaining_byte_count())
+        && let Some(payload) = transport.tds_read_buffer.consumed_since(mark)
     {
-        transport.cache_colmetadata(start, consumed, column_encryption_supported, metadata);
+        ColMetadataCache::store(
+            &mut transport.colmetadata_cache,
+            payload,
+            column_encryption_supported,
+            metadata,
+        );
     }
     Ok(token)
 }
-
-/// The last COLMETADATA payload parsed from bytes already in the read buffer,
-/// with what it parsed to.
-///
-/// Re-executing a statement returns the same COLMETADATA every time. Parsing
-/// reads the payload left to right, decides where it ends only from bytes it
-/// has consumed, and depends on nothing else but whether Always Encrypted was
-/// negotiated. So buffered bytes that start with the cached payload, under the
-/// same setting, hold exactly that token and parse to `metadata`.
-struct ColMetadataCache {
-    payload: Vec<u8>,
-    column_encryption_supported: bool,
-    metadata: Arc<ColMetadataToken>,
-}
-
-/// Largest COLMETADATA payload kept in [`ColMetadataCache`]. Bounds the copy
-/// each connection retains until its next result set.
-const COLMETADATA_CACHE_MAX_BYTES: usize = 16 * 1024;
 
 /// Mutable row-decoding state used while discarding a cancelled response.
 ///
@@ -1482,6 +1471,7 @@ pub(crate) struct NetworkTransport {
     data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    /// The last COLMETADATA, reused when a re-execute sends it again.
     colmetadata_cache: Option<Box<ColMetadataCache>>,
 }
 
@@ -1601,82 +1591,6 @@ impl NetworkTransport {
             data_classification_version: None,
             attention_settlement: None,
             colmetadata_cache: None,
-        }
-    }
-
-    /// Consumes a buffered COLMETADATA payload equal to the cached one and
-    /// returns the metadata it parses to.
-    fn take_cached_colmetadata(
-        &mut self,
-        column_encryption_supported: bool,
-    ) -> Option<Arc<ColMetadataToken>> {
-        let cache = self.colmetadata_cache.as_deref()?;
-        if cache.column_encryption_supported != column_encryption_supported
-            || !self
-                .tds_read_buffer
-                .get_buffered_slice()
-                .starts_with(&cache.payload)
-        {
-            return None;
-        }
-        let metadata = Arc::clone(&cache.metadata);
-        let consumed = self.tds_read_buffer.consume_bytes(cache.payload.len());
-        debug_assert!(
-            consumed.is_ok(),
-            "the payload was just matched in the buffer"
-        );
-        consumed.ok()?;
-        Some(metadata)
-    }
-
-    /// Remembers the COLMETADATA payload just parsed from
-    /// `working_buffer[start..start + consumed]`. Call only when the buffer
-    /// generation did not change during the parse, so those bytes are exactly
-    /// the ones parsed.
-    ///
-    /// Always Encrypted metadata is not cached: the cell decryptor is memoized
-    /// per metadata allocation, and sharing one across executions would skip
-    /// re-resolving keys. Neither is a payload over
-    /// [`COLMETADATA_CACHE_MAX_BYTES`].
-    fn cache_colmetadata(
-        &mut self,
-        start: usize,
-        consumed: usize,
-        column_encryption_supported: bool,
-        metadata: &Arc<ColMetadataToken>,
-    ) {
-        if consumed > COLMETADATA_CACHE_MAX_BYTES
-            || !metadata.cek_table.is_empty()
-            || metadata
-                .columns
-                .iter()
-                .any(|column| column.crypto_metadata.is_some())
-        {
-            self.colmetadata_cache = None;
-            return;
-        }
-        let Some(payload) = self
-            .tds_read_buffer
-            .working_buffer
-            .get(start..start + consumed)
-            .filter(|payload| !payload.is_empty())
-        else {
-            return;
-        };
-        match self.colmetadata_cache.as_deref_mut() {
-            Some(cache) => {
-                cache.payload.clear();
-                cache.payload.extend_from_slice(payload);
-                cache.column_encryption_supported = column_encryption_supported;
-                cache.metadata = Arc::clone(metadata);
-            }
-            None => {
-                self.colmetadata_cache = Some(Box::new(ColMetadataCache {
-                    payload: payload.to_vec(),
-                    column_encryption_supported,
-                    metadata: Arc::clone(metadata),
-                }));
-            }
         }
     }
 
@@ -7586,35 +7500,25 @@ pub(crate) mod tests {
         assert_eq!(transport.tds_read_buffer.get_remaining_byte_count(), 0);
     }
 
-    #[tokio::test]
-    async fn cached_colmetadata_requires_the_same_encryption_setting() {
-        let tokens = [int4_colmetadata_bytes("a"), int4_colmetadata_bytes("a")].concat();
-        let mut transport = create_network_transport_with_data(
-            &TestPacketBuilder::new(PacketType::TabularResult)
-                .append_bytes(&tokens)
-                .build(),
-        );
-        let first = read_colmetadata(&mut transport, false).await;
-        transport.tds_read_buffer.consume_bytes(1).unwrap();
-
-        assert!(transport.take_cached_colmetadata(true).is_none());
-        let cached = transport.take_cached_colmetadata(false).unwrap();
-        assert!(Arc::ptr_eq(&first, &cached));
-    }
-
     /// A token split across packets is parsed from bytes that moved in the
-    /// buffer, so it is not cached; the next whole one is.
+    /// buffer, so it is not cached; the next whole one is. Nothing follows the
+    /// split token in its packet, so only the buffer's mark, not a byte count,
+    /// can tell that the bytes moved.
     #[tokio::test]
     async fn colmetadata_split_across_packets_is_not_cached() {
         let token = int4_colmetadata_bytes("ab");
         let (head, tail) = token.split_at(5);
-        let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
-            .continuation()
-            .append_bytes(head)
-            .build();
+        let mut stream = Vec::new();
+        for part in [head, tail] {
+            stream.extend(
+                TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(part)
+                    .build(),
+            );
+        }
         stream.extend(
             TestPacketBuilder::new(PacketType::TabularResult)
-                .append_bytes(tail)
                 .append_bytes(&token)
                 .append_bytes(&token)
                 .build(),
@@ -7622,6 +7526,7 @@ pub(crate) mod tests {
         let mut transport = create_network_transport_with_data(&stream);
 
         let split = read_colmetadata(&mut transport, false).await;
+        assert!(transport.colmetadata_cache.is_none());
         let whole = read_colmetadata(&mut transport, false).await;
         let repeat = read_colmetadata(&mut transport, false).await;
 
@@ -7629,63 +7534,6 @@ pub(crate) mod tests {
         assert_eq!(column_name(&whole), "ab");
         assert!(!Arc::ptr_eq(&split, &whole));
         assert!(Arc::ptr_eq(&whole, &repeat));
-    }
-
-    /// A COLMETADATA whose column names have the given lengths in characters.
-    fn int4_colmetadata_with_names(name_lengths: &[usize]) -> Vec<u8> {
-        let mut bytes = vec![TokenType::ColMetadata as u8];
-        bytes.extend_from_slice(&u16::try_from(name_lengths.len()).unwrap().to_le_bytes());
-        for (index, &length) in name_lengths.iter().enumerate() {
-            bytes.extend_from_slice(&0_u32.to_le_bytes());
-            bytes.extend_from_slice(&0_u16.to_le_bytes());
-            bytes.push(TdsDataType::Int4 as u8);
-            bytes.push(u8::try_from(length).unwrap());
-            let name: String =
-                std::iter::repeat_n(char::from(b'a' + (index % 26) as u8), length).collect();
-            bytes.extend_from_slice(&encode_utf16_le(&name));
-        }
-        bytes
-    }
-
-    /// Payloads up to `COLMETADATA_CACHE_MAX_BYTES` are cached; a larger one is
-    /// not, and also drops the entry it would have replaced.
-    #[tokio::test]
-    async fn colmetadata_over_the_size_cap_is_not_cached() {
-        // 2 + 64 * (8 + 2 * name length) bytes: 63 names of 124 characters and
-        // one of 123 make 16384; one more character makes 16386.
-        let mut at_cap = vec![124; 63];
-        at_cap.push(123);
-        let mut over_cap = vec![124; 63];
-        over_cap.push(124);
-        let at_cap = int4_colmetadata_with_names(&at_cap);
-        let over_cap = int4_colmetadata_with_names(&over_cap);
-        assert_eq!(at_cap.len() - 1, COLMETADATA_CACHE_MAX_BYTES);
-        assert_eq!(over_cap.len() - 1, COLMETADATA_CACHE_MAX_BYTES + 2);
-
-        let mut stream = Vec::new();
-        for token in [&at_cap, &at_cap, &over_cap, &over_cap, &at_cap] {
-            stream.extend(
-                TestPacketBuilder::new(PacketType::TabularResult)
-                    .continuation()
-                    .append_bytes(token)
-                    .build(),
-            );
-        }
-        let mut transport = create_network_transport_with_data(&stream);
-        transport.tds_read_buffer.change_packet_size(32_767);
-
-        let first = read_colmetadata(&mut transport, false).await;
-        let repeat = read_colmetadata(&mut transport, false).await;
-        assert!(Arc::ptr_eq(&first, &repeat));
-
-        let large = read_colmetadata(&mut transport, false).await;
-        assert!(transport.colmetadata_cache.is_none());
-        let large_repeat = read_colmetadata(&mut transport, false).await;
-        assert!(!Arc::ptr_eq(&large, &large_repeat));
-
-        let after = read_colmetadata(&mut transport, false).await;
-        assert!(!Arc::ptr_eq(&first, &after));
-        assert_eq!(after.columns.len(), 64);
     }
 
     #[tokio::test]
