@@ -429,6 +429,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
   stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
   and after commit across every framing variant, including direct drop without detaching.
+- **A fallible state transition must not mutate accounting before validation succeeds.** In
+  protocol state machines and header/frame builders, ask whether any fallible check or wire
+  encoding runs after sequence numbers, advertised credit/window watermarks, or rate/block
+  counters have already been modified. Require constructing/validating first and a test that
+  triggers the error at the overflow boundary, asserts every accounting field is unchanged, and
+  verifies the next valid transition emits the expected sequence and credit.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any

@@ -29,6 +29,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   while packet-header `Length`/`SPID` and `PRELOGIN` offsets/lengths are big-endian.
 - Remember packet flush boundaries: `PacketWriter` buffers until `max_payload_size` overflow or
   `finalize()`; trace failure/cancellation blast radius both before and after a wire flush.
+- Keep fallible protocol state transitions atomic: validate inputs and construct any fallible wire
+  header or length encoding *before* advancing sequence numbers, credit/window watermarks, or
+  rate-accounting fields so a rejected call leaves the state machine intact. Test each error exit
+  of a mutating transition by asserting that accounting state is unchanged and that the next valid
+  transition emits the unskipped sequence and owed credit.
 
 ## Errors, Async & Performance
 

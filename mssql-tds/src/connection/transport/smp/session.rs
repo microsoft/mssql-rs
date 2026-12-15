@@ -413,17 +413,14 @@ impl SmpSessionCore {
                 self.sid, self.seq_num_for_send, self.high_water_for_send
             )));
         }
-        self.seq_num_for_send = self.seq_num_for_send.wrapping_add(1);
+        let next_seq = self.seq_num_for_send.wrapping_add(1);
+        let header = SmpHeader::data(self.sid, payload_len, next_seq, self.high_water_for_recv)?;
+        self.seq_num_for_send = next_seq;
         self.last_high_water_for_recv = self.high_water_for_recv;
         // A request or attention starts a new response, so the server's time to
         // answer never counts against the reader's rate.
         self.restart_rate_block();
-        SmpHeader::data(
-            self.sid,
-            payload_len,
-            self.seq_num_for_send,
-            self.high_water_for_recv,
-        )
+        Ok(header)
     }
 
     /// Stamps an `ACK` header if `high_water_for_recv` has advanced past
@@ -1581,5 +1578,57 @@ mod tests {
         consume(&mut s);
         s.release_recv_arena();
         assert_eq!(s.recv_arena_capacity(), 0);
+    }
+
+    /// Rejecting an unencodable `DATA` payload length must not advance `SEQNUM`,
+    /// record unadvertised receive credit, or wipe the active growth rate block.
+    #[test]
+    fn stamp_data_rejecting_an_unencodable_length_preserves_session_accounting() {
+        let now = Instant::now();
+        let pool = Arc::new(SmpRecvGrowthPool::new(12));
+        let mut s = SmpSessionCore::new(9, SmpRecvWindow { base: 4, max: 16 }, pool);
+        for seq in 1..=2u32 {
+            let hdr = SmpHeader::data(9, 100, seq, 4).unwrap();
+            s.on_recv_data(&hdr, &[0xAB; 100]).unwrap();
+        }
+        assert!(!s.consume_recv_packet(|| now).unwrap().1);
+        assert!(s.consume_recv_packet(|| now).unwrap().1);
+        assert_eq!(
+            (s.high_water_for_recv, s.last_high_water_for_recv),
+            (6, 4),
+            "receive credit is owed before the failed stamp"
+        );
+        assert_eq!((s.block_packets, s.block_bytes), (2, 200));
+        assert!(s.block_start.is_some());
+
+        let min_overflow =
+            (u32::MAX as usize) - crate::connection::transport::smp::header::SMP_HEADER_SIZE + 1;
+        for bad_len in [min_overflow, usize::MAX] {
+            assert!(s.try_reserve_send());
+            assert!(matches!(
+                s.stamp_data(bad_len),
+                Err(Error::ProtocolError(_))
+            ));
+            assert_eq!(s.reserved_sends, 0, "bad_len={bad_len}");
+            assert_eq!(s.seq_num_for_send, 0, "bad_len={bad_len}");
+            assert_eq!(s.last_high_water_for_recv, 4, "bad_len={bad_len}");
+            assert_eq!(
+                (s.block_packets, s.block_bytes),
+                (2, 200),
+                "bad_len={bad_len}"
+            );
+            assert!(s.block_start.is_some(), "bad_len={bad_len}");
+        }
+
+        // An ACK for the unadvertised credit is still due, and the next valid DATA
+        // frame starts at SEQNUM 1 rather than skipping ahead.
+        assert!(s.try_reserve_send());
+        let hdr = s.stamp_data(4).unwrap();
+        assert_eq!(hdr.seqnum, 1);
+        assert_eq!(hdr.wndw, 6);
+        assert_eq!(s.seq_num_for_send, 1);
+        assert_eq!(s.last_high_water_for_recv, 6);
+        assert_eq!((s.block_packets, s.block_bytes), (0, 0));
+        assert!(s.block_start.is_none());
     }
 }
