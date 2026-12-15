@@ -53,6 +53,10 @@ debugging loop.
    - *Pinned by* (exact `mssql-rs` source location + test name(s))
    Keep entries sorted by doc (`MS-TDS`, then `MC-SMP`) and section number, and mirror the one-line
    resolution in the `## Index` table.
+   When an entry cites sibling message or token subtypes as equivalent in layout or handling,
+   cross-check every named sibling against both the normative spec table (not a contradictory prose
+   note) and the crate's existing parser branch for that subtype so the ledger never contradicts
+   the table or recommends inverting an existing parser.
 3. **Pin with an independent-oracle test** per [`protocol-to-tests`](../protocol-to-tests/SKILL.md)
    — a fixed-bytes unit test plus an integration test when live server behavior is involved.
 4. **Cite at the fix site** per [`spec-cited-comments`](../spec-cited-comments/SKILL.md), naming
@@ -65,4 +69,6 @@ debugging loop.
 - At least one test pins the resolution and fails under the wrong (spec-literal) reading.
 - The section number matches the `[MS-TDS]` / `[MC-SMP]` specification (verified via
   `docs/protocols/.local/section-index.md` when present) and the index row matches the entry.
+- Every sibling subtype cited in an equivalence claim matches both the normative spec table and
+  the crate's existing parser branch.
 - The fix site cites both the section and the ledger where non-obvious.

@@ -40,7 +40,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's
      advertised limit, not only the wire field's numeric range. Include an oversized output
-     buffer whose serialized length field has wrapped.
+     buffer whose serialized length field has wrapped. For length-prefixed tokens whose test
+     builder auto-computes the outer length from the inner body, vary the outer length
+     independently (`0`, short, `expected - 1`, `expected + 1`) against a valid inner body plus a
+     trailing sentinel byte, and separately test malformed inner lengths whose sum still equals
+     `expected`.
    - **Canonical representation:** compare observed options with normalized expectations across
      accepted spellings (including case and separators), not only the spelling used by CI.
    - **Cross-path / sibling features:** same encoder, framing, cancellation, or error-mapping path

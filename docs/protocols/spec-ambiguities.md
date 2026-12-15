@@ -51,13 +51,13 @@ Mirror each entry's one-line resolution into the index table above.
 
 **What the spec says / leaves open.** The `ENVCHANGE` type table in `[MS-TDS] 2.2.7.9` specifies
 type 17 (`Transaction ended`) with `NEWVALUE` = `0` (empty `B_VARBYTE`) and `OLDVALUE` = 8-byte
-little-endian transaction descriptor — identical to types 9 (`CommitTransaction`), 10
-(`RollbackTransaction`), and 12 (`DefectTransaction`). However, an explanatory note later in the
-same section lists type 17 alongside types carrying `NEWVALUE`, contradicting the table.
+little-endian transaction descriptor — identical to types 9 (`CommitTransaction`) and 10
+(`RollbackTransaction`). However, an explanatory note later in the same section lists type 17
+alongside types carrying `NEWVALUE`, contradicting the table.
 
 **What really happens.** SQL Server emits `NEWVALUE` as length `0` and `OLDVALUE` as the 8-byte
 little-endian descriptor of the transaction that ended. Every production reference driver parses
-type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransaction`.
+type 17 identically to `CommitTransaction`/`RollbackTransaction`.
 
 **Resolution (what we do).** Parse `EnvChangeTokenSubType::TransactionEnded` (17) with empty
 `NEWVALUE` (returning `0`) and 8-byte LE `OLDVALUE`, and update the transaction descriptor to `0`.
@@ -68,5 +68,6 @@ type 17 identically to `CommitTransaction`/`RollbackTransaction`/`DefectTransact
 
 **Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
 `test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`,
-`test_parse_transaction_envchanges_reject_malformed_descriptors`;
+`test_parse_transaction_envchanges_reject_malformed_descriptors`,
+`test_parse_transaction_envchanges_reject_invalid_token_length`;
 `mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`.

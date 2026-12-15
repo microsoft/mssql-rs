@@ -429,6 +429,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
   stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
   and after commit across every framing variant, including direct drop without detaching.
+- **A length-prefixed token parser must validate its outer `Length` against the inner fields.**
+  When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`), ask whether any
+  branch reads and discards that length while parsing inner length-prefixed fields directly, which
+  lets a malformed outer length read into the next token or leave trailing bytes to be
+  misinterpreted. Require rejecting mismatched outer lengths before consuming payload bytes (or
+  verifying exact consumption), with tests that vary the outer length independently of a valid
+  inner body (plus a trailing sentinel byte) AND tests with malformed inner lengths whose sum
+  still equals the valid outer length.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any

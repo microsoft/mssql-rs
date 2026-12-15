@@ -30,6 +30,45 @@ pub struct EnvChangeTokenParser {
 const MAX_ALTERNATE_SERVER_CHARS: usize = 1024;
 /// [MS-TDS] 2.2.7.9: AlternateDatabase must not exceed 128 characters.
 const MAX_ALTERNATE_DATABASE_CHARS: usize = 128;
+/// [MS-TDS] 2.2.7.9: fixed `EnvValueData` byte length for all transaction-descriptor
+/// `ENVCHANGE` subtypes (1B subtype + 1B NEWVALUE len + 1B OLDVALUE len + 8B LE descriptor).
+const TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN: u16 = 11;
+
+async fn parse_transaction_descriptor_envchange<T: TdsPacketReader + Send + Sync>(
+    reader: &mut T,
+    token_length: u16,
+    sub_type: EnvChangeTokenSubType,
+    descriptor_in_new: bool,
+) -> TdsResult<EnvChangeContainer> {
+    if token_length != TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN {
+        return Err(crate::error::Error::ProtocolError(format!(
+            "Invalid {sub_type:?} ENVCHANGE token length {token_length} \
+             (expected {TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN})"
+        )));
+    }
+    let (expected_new_len, expected_old_len) = if descriptor_in_new { (8, 0) } else { (0, 8) };
+    let new_value = reader.read_u8_varbyte().await?;
+    let new_descriptor = match (new_value.len(), expected_new_len) {
+        (8, 8) => LittleEndian::read_u64(&new_value),
+        (0, 0) => 0u64,
+        _ => {
+            return Err(crate::error::Error::ProtocolError(format!(
+                "Invalid new transaction descriptor in {sub_type:?}"
+            )));
+        }
+    };
+    let old_value = reader.read_u8_varbyte().await?;
+    let old_descriptor = match (old_value.len(), expected_old_len) {
+        (8, 8) => LittleEndian::read_u64(&old_value),
+        (0, 0) => 0u64,
+        _ => {
+            return Err(crate::error::Error::ProtocolError(format!(
+                "Invalid old transaction descriptor in {sub_type:?}"
+            )));
+        }
+    };
+    Ok(EnvChangeContainer::from((old_descriptor, new_descriptor)))
+}
 
 fn malformed_routing(detail: &str) -> crate::error::Error {
     crate::error::Error::ProtocolError(format!("Malformed Routing ENVCHANGE: {detail}"))
@@ -168,73 +207,15 @@ where
                 EnvChangeContainer::from((old_collation, new_collation))
             }
             EnvChangeTokenSubType::BeginTransaction
-            | EnvChangeTokenSubType::EnlistDtcTransaction => {
-                let new_value = reader.read_u8_varbyte().await?;
-                let new_descriptor = match new_value.len() {
-                    8 => Ok(LittleEndian::read_u64(&new_value)),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid new transaction descriptor".to_string(),
-                    )),
-                }?;
-                let old_value = reader.read_u8_varbyte().await?;
-                let old_descriptor = match old_value.len() {
-                    0 => Ok(0u64),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid old transaction descriptor".to_string(),
-                    )),
-                }?;
-                EnvChangeContainer::from((old_descriptor, new_descriptor))
+            | EnvChangeTokenSubType::EnlistDtcTransaction
+            | EnvChangeTokenSubType::DefectTransaction => {
+                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, true)
+                    .await?
             }
-            EnvChangeTokenSubType::CommitTransaction => {
-                let new_value = reader.read_u8_varbyte().await?;
-                let new_descriptor: u64 = match new_value.len() {
-                    0 => Ok(0u64),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid new transaction descriptor".to_string(),
-                    )),
-                }?;
-                let old_value = reader.read_u8_varbyte().await?;
-                let old_descriptor = match old_value.len() {
-                    8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid old transaction descriptor".to_string(),
-                    )),
-                }?;
-                EnvChangeContainer::from((old_descriptor, new_descriptor))
-            }
-            EnvChangeTokenSubType::RollbackTransaction => {
-                let new_value = reader.read_u8_varbyte().await?;
-                let new_descriptor: u64 = match new_value.len() {
-                    0 => Ok(0u64),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid new transaction descriptor".to_string(),
-                    )),
-                }?;
-                let old_value = reader.read_u8_varbyte().await?;
-                let old_descriptor = match old_value.len() {
-                    8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid old transaction descriptor".to_string(),
-                    )),
-                }?;
-                EnvChangeContainer::from((old_descriptor, new_descriptor))
-            }
-            EnvChangeTokenSubType::DefectTransaction => {
-                let new_value = reader.read_u8_varbyte().await?;
-                let new_descriptor = match new_value.len() {
-                    8 => Ok(LittleEndian::read_u64(&new_value)),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid new transaction descriptor".to_string(),
-                    )),
-                }?;
-                let old_value = reader.read_u8_varbyte().await?;
-                let old_descriptor = match old_value.len() {
-                    0 => Ok(0u64),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid old transaction descriptor".to_string(),
-                    )),
-                }?;
-                EnvChangeContainer::from((old_descriptor, new_descriptor))
+            EnvChangeTokenSubType::CommitTransaction
+            | EnvChangeTokenSubType::RollbackTransaction => {
+                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, false)
+                    .await?
             }
             EnvChangeTokenSubType::DatabaseMirroringPartner => {
                 // MS-TDS 2.2.7.9: the new value carries the mirroring/failover
@@ -258,21 +239,8 @@ where
             EnvChangeTokenSubType::TransactionEnded => {
                 // MS-TDS 2.2.7.9 table: NEWVALUE = %x00, OLDVALUE = B_VARBYTE (8-byte LE ULONGLONG).
                 // See docs/protocols/spec-ambiguities.md for the MS-TDS 2.2.7.9 table-vs-note conflict.
-                let new_value = reader.read_u8_varbyte().await?;
-                let new_descriptor: u64 = match new_value.len() {
-                    0 => Ok(0u64),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid new transaction descriptor in TransactionEnded".to_string(),
-                    )),
-                }?;
-                let old_value = reader.read_u8_varbyte().await?;
-                let old_descriptor = match old_value.len() {
-                    8 => Ok(LittleEndian::read_u64(&old_value)),
-                    _ => Err(crate::error::Error::ProtocolError(
-                        "Invalid old transaction descriptor in TransactionEnded".to_string(),
-                    )),
-                }?;
-                EnvChangeContainer::from((old_descriptor, new_descriptor))
+                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, false)
+                    .await?
             }
             EnvChangeTokenSubType::ResetConnection => {
                 let new_value = reader.read_u8_varbyte().await?;
@@ -1263,35 +1231,64 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_transaction_ended_rejects_nonempty_new_value() {
-        let mut body = Vec::new();
-        body.extend_from_slice(&encode_u8_varbyte(&[0x01; 8])); // invalid non-empty NEWVALUE
-        body.extend_from_slice(&encode_u8_varbyte(&[0x02; 8]));
-        let data = build_envchange_token(EnvChangeTokenSubType::TransactionEnded.as_u8(), body);
+        // Inner-length mismatch with valid outer token_length == 11 (8B NEWVALUE + 0B OLDVALUE)
+        // as well as oversized payload (8B NEWVALUE + 8B OLDVALUE).
+        for (new_val, old_val) in [
+            (&[0x01u8; 8][..], &[][..]),
+            (&[0x01u8; 8][..], &[0x02u8; 8][..]),
+        ] {
+            let mut body = encode_u8_varbyte(new_val);
+            body.extend_from_slice(&encode_u8_varbyte(old_val));
+            let data = build_envchange_token(EnvChangeTokenSubType::TransactionEnded.as_u8(), body);
 
-        let mut reader = MockReader::new(data);
-        let parser = EnvChangeTokenParser::default();
-        let context = ParserContext::default();
-        let result = parser.parse(&mut reader, &context).await;
-        assert!(
-            matches!(result, Err(crate::error::Error::ProtocolError(_))),
-            "{result:?}"
-        );
+            let mut reader = MockReader::new(data);
+            let result = EnvChangeTokenParser::default()
+                .parse(&mut reader, &ParserContext::default())
+                .await;
+            assert!(
+                matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                "new={new_val:?} old={old_val:?}: {result:?}"
+            );
+        }
     }
 
     /// A transaction descriptor is 8 bytes on the side of the token that carries
     /// one and empty on the other (MS-TDS 2.2.7.9); any other length is a
     /// malformed token, a protocol error rather than an I/O failure.
+    ///
+    /// Includes cases whose inner lengths still sum to the valid 11-byte outer
+    /// `token_length` (swapped 8+0 and split 4+4) so both the outer-length guard
+    /// and the inner descriptor-length guards are independently pinned.
     #[tokio::test]
     async fn test_parse_transaction_envchanges_reject_malformed_descriptors() {
         let descriptor = [0x01u8; 8];
-        let cases: [(EnvChangeTokenSubType, &[u8], &[u8]); 7] = [
-            (EnvChangeTokenSubType::EnlistDtcTransaction, &[0x01; 4], &[]),
+        let half = [0x02u8; 4];
+        let cases: [(EnvChangeTokenSubType, &[u8], &[u8]); 19] = [
+            // Inner lengths summing to token_length == 11 (reaches inner guards directly).
+            (EnvChangeTokenSubType::BeginTransaction, &[], &descriptor),
+            (EnvChangeTokenSubType::BeginTransaction, &half, &half),
+            (
+                EnvChangeTokenSubType::EnlistDtcTransaction,
+                &[],
+                &descriptor,
+            ),
+            (EnvChangeTokenSubType::EnlistDtcTransaction, &half, &half),
+            (EnvChangeTokenSubType::DefectTransaction, &[], &descriptor),
+            (EnvChangeTokenSubType::DefectTransaction, &half, &half),
+            (EnvChangeTokenSubType::CommitTransaction, &descriptor, &[]),
+            (EnvChangeTokenSubType::CommitTransaction, &half, &half),
+            (EnvChangeTokenSubType::RollbackTransaction, &descriptor, &[]),
+            (EnvChangeTokenSubType::RollbackTransaction, &half, &half),
+            (EnvChangeTokenSubType::TransactionEnded, &descriptor, &[]),
+            (EnvChangeTokenSubType::TransactionEnded, &half, &half),
+            // Inner lengths producing non-11 outer lengths.
+            (EnvChangeTokenSubType::EnlistDtcTransaction, &half, &[]),
             (
                 EnvChangeTokenSubType::CommitTransaction,
                 &[0x01],
                 &descriptor,
             ),
-            (EnvChangeTokenSubType::CommitTransaction, &[], &[0x01; 4]),
+            (EnvChangeTokenSubType::CommitTransaction, &[], &half),
             (
                 EnvChangeTokenSubType::RollbackTransaction,
                 &[0x01],
@@ -1299,7 +1296,7 @@ mod tests {
             ),
             (EnvChangeTokenSubType::RollbackTransaction, &[], &[0x01; 9]),
             (EnvChangeTokenSubType::DefectTransaction, &[0x01; 7], &[]),
-            (EnvChangeTokenSubType::TransactionEnded, &[], &[0x01; 4]),
+            (EnvChangeTokenSubType::TransactionEnded, &[], &half),
         ];
         for (sub_type, new_value, old_value) in cases {
             let mut body = encode_u8_varbyte(new_value);
@@ -1312,6 +1309,71 @@ mod tests {
                 matches!(result, Err(crate::error::Error::ProtocolError(_))),
                 "{sub_type:?} {new_value:?} {old_value:?}: {result:?}"
             );
+        }
+    }
+
+    /// Every transaction-descriptor ENVCHANGE has a fixed 11-byte outer
+    /// `Length` (`1B type + 1B new_len + 1B old_len + 8B descriptor`, MS-TDS
+    /// 2.2.7.9). A malformed outer length must fail before reading the values
+    /// so it cannot consume a following token or leave trailing bytes behind.
+    #[tokio::test]
+    async fn test_parse_transaction_envchanges_reject_invalid_token_length() {
+        let descriptor = [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01];
+        let subtypes = [
+            (EnvChangeTokenSubType::BeginTransaction, true),
+            (EnvChangeTokenSubType::CommitTransaction, false),
+            (EnvChangeTokenSubType::RollbackTransaction, false),
+            (EnvChangeTokenSubType::EnlistDtcTransaction, true),
+            (EnvChangeTokenSubType::DefectTransaction, true),
+            (EnvChangeTokenSubType::TransactionEnded, false),
+        ];
+
+        for (sub_type, descriptor_in_new) in subtypes {
+            let valid_body = if descriptor_in_new {
+                [encode_u8_varbyte(&descriptor), encode_u8_varbyte(&[])].concat()
+            } else {
+                [encode_u8_varbyte(&[]), encode_u8_varbyte(&descriptor)].concat()
+            };
+
+            // Valid inner payload + trailing sentinel byte (e.g. next token) with wrong outer Length.
+            for bad_length in [0u16, 1, 3, 10, 12, 19, u16::MAX] {
+                let mut wire = Vec::with_capacity(3 + valid_body.len() + 1);
+                wire.extend_from_slice(&bad_length.to_le_bytes());
+                wire.push(sub_type.as_u8());
+                wire.extend_from_slice(&valid_body);
+                wire.push(0xFD); // sentinel next-token marker
+                let expected_remaining = wire.len() - 3;
+
+                let mut reader = MockReader::new(wire);
+                let result = EnvChangeTokenParser::default()
+                    .parse(&mut reader, &ParserContext::default())
+                    .await;
+                assert!(
+                    matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                    "{sub_type:?} bad_length={bad_length}: {result:?}"
+                );
+                assert_eq!(
+                    reader.remaining(),
+                    expected_remaining,
+                    "{sub_type:?} bad_length={bad_length}: must reject before reading payload bytes"
+                );
+            }
+
+            // Truncated payload matching a short outer Length (3) must still fail with ProtocolError,
+            // not wait for or consume bytes past the declared token length.
+            let mut short_wire = Vec::new();
+            short_wire.extend_from_slice(&3u16.to_le_bytes());
+            short_wire.push(sub_type.as_u8());
+            short_wire.extend_from_slice(&[0x00, 0x00]);
+            let mut reader = MockReader::new(short_wire);
+            let result = EnvChangeTokenParser::default()
+                .parse(&mut reader, &ParserContext::default())
+                .await;
+            assert!(
+                matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                "{sub_type:?} short_wire: {result:?}"
+            );
+            assert_eq!(reader.remaining(), 2);
         }
     }
 
