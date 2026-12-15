@@ -22,7 +22,8 @@ Follow this workflow for pull requests in `microsoft/mssql-rs`.
 - Fill out the PR template and keep the checklist current.
 - Run the relevant local validation before marking the PR ready for review. At minimum, use the repo checklist: `cargo bfmt`, `cargo bclippy`, and `cargo btest`. Use the broader repo scripts when changes affect areas outside the main workspace.
 - Request a Copilot review if that option is available.
-- Address Copilot and human review feedback with the [`address-review-feedback`](../skills/address-review-feedback/SKILL.md) skill (triage, root cause, variant hunt, fix, prevention, brief in-thread reply) before requesting human review.
+- Address Copilot and human review feedback with the [`address-review-feedback`](../skills/address-review-feedback/SKILL.md) skill (triage, root cause, variant hunt, fix, prevention, brief in-thread reply or recorded summary disposition) before marking the PR ready for review (and on each subsequent review round).
+  - Trigger summary-only triage only when Copilot's review overview shows **both "Needs a closer look" and "No open issues"** (`0` open issues in the overview / `0` open inline threads): triage those unthreaded concerns — fix, track, dedupe, or decline with rationale — and record their disposition before marking the PR ready for review. When open inline threads exist, they already explain the verdict and are tracked directly.
 - Watch PR validation pipelines and fix any failures.
 - Iterate until all feedback is addressed and validation passes on the latest commit.
 - Update the PR description to reflect the latest changes.

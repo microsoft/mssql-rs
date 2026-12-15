@@ -1,22 +1,28 @@
 ---
 name: address-review-feedback
 description: >-
-  Address PR review comments (Copilot or human) in microsoft/mssql-rs through a fixed
+  Address PR review feedback (Copilot or human) in microsoft/mssql-rs through a fixed
   protocol: triage, root-cause why the issue was missed, hunt variants, fix, prevent recurrence,
-  and reply with brief executive bullets. Use whenever acting on review threads, including across
-  a stacked PR series.
+  and reply or record dispositions with brief executive bullets. Use whenever acting on review
+  threads or on a Copilot "Needs a closer look" + "No open issues" review summary, including
+  across a stacked PR series.
 ---
 
 # Address Review Feedback
 
 A review finding is evidence that a bug class escaped every earlier check. Fixing only the flagged
-line leaves both the class and the blind spot open. Process every thread through the same six
-steps, and answer with the evidence.
+line leaves both the class and the blind spot open. Process every inline thread — and any
+unthreaded Copilot **"Needs a closer look" + "No open issues"** review summary — through the
+same six steps, and answer with the evidence.
 
 ## When to use
 
 - Acting on review threads on any mssql-rs PR, from Copilot or a human.
-- Batches of threads across stacked PRs: handle them in one bottom-up round.
+- Acting on a Copilot review summary that shows **both "Needs a closer look" and "No open issues"**
+  (`0` open issues in the overview / `0` open inline threads). When open issues are present, those
+  inline threads already explain why a closer look is needed and are tracked directly; do not
+  duplicate them as summary-only rows.
+- Batches of review findings across stacked PRs: handle them in one bottom-up round.
 
 ## When NOT to use
 
@@ -27,17 +33,24 @@ steps, and answer with the evidence.
 
 ### 1. Triage
 
-Record one row per thread before touching code (session SQL table `review_triage`, or a scratch
-table in your notes if the host has no session SQL tool: thread id, PR, file:line, class,
-severity, owner, decision).
+Check inline `reviewThreads`, and check whether Copilot's review overview shows **both "Needs a
+closer look" and "No open issues"** (`0` open issues in the overview / `0` open inline threads).
+Trigger summary-only triage **only** on that combination: when open issues are present, those
+inline threads already explain why a closer look is needed and are tracked directly.
+
+Record one row per inline thread — and, when the **"Needs a closer look" + "No open issues"**
+trigger applies, one row per unthreaded concern in that summary — before touching code (session
+SQL table `review_triage`, or a scratch table in your notes if the host has no session SQL tool:
+thread or review id, PR, file:line or scope, class, severity, owner, decision).
 
 - **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
   included, are sometimes wrong, so never fix a claim you haven't reproduced.
 - **Decision:**
-  - `fix`;
-  - `dedupe` (the same class as another thread, so link that thread);
+  - `fix` (follow steps 2–5 for both inline threads and verified unthreaded summary defects);
+  - `dedupe` (the same class as another finding, so link that thread or review);
   - `track` (out of scope: open an issue with a repro);
-  - `decline` (evidence required).
+  - `decline` (evidence required — including an unthreaded summary that only flags intentional
+    scope or human-review focus rather than a defect).
 - **Severity:**
   - High: wrong results, a hang, a panic, data loss, or security.
   - Medium: incorrect edge behavior or misleading docs.
@@ -108,9 +121,16 @@ the changed code for the pattern the new guidance names, not only the spot the f
 
 ### 6. Reply
 
-Reply inside the thread, not as a top-level PR comment. For `fix` replies, use brief, technical,
-executive bullets: at most six one-line bullets for the core fields below, plus a conditional
-**Alternatives considered** bullet when several fixes are viable (seven top-level bullets max).
+For inline threads, reply inside the thread, not as a top-level PR comment. For unthreaded
+summary findings triggered by a Copilot **"Needs a closer look" + "No open issues"** overview
+(which have no inline thread to reply to or resolve), record each finding's disposition in the PR
+description (or in one concise PR comment to keep the round's record in the PR conversation)
+rather than leaving the summary silently unaddressed.
+
+Use the same decision format for both inline replies and recorded summary dispositions. For `fix`,
+use brief, technical, executive bullets: at most six one-line bullets for the core fields below,
+plus a conditional **Alternatives considered** bullet when several fixes are viable (seven
+top-level bullets max).
 
 - **Fix:** what changed (`sha`)
 - **Root cause:** the mechanism
@@ -122,26 +142,32 @@ executive bullets: at most six one-line bullets for the core fields below, plus 
   concrete reason for each, why the chosen fix wins, and what would make another option worthwhile
   later
 
-On `fix` replies, include **Alternatives considered** whenever a finding offers or implies more
+On `fix` entries, include **Alternatives considered** whenever a finding offers or implies more
 than one reasonable fix (including fixes suggested by the reviewer), and omit it for single-fix
 findings. Keep the other bullets brief; **Alternatives considered** may use concise sub-bullets
 when comparing multiple options.
 
-For `decline`, give only **Decision** and **Evidence** bullets; for `dedupe`, link the owning
-thread; for `track`, link the tracking issue and state why it is out of scope — none of these use
-**Alternatives considered**. Resolve a `fix` thread only after the fix is pushed and its
-validation is green.
+For `decline`, give only **Decision** and **Evidence** bullets (including the non-defect rationale
+when an unthreaded summary only flags intentional scope or human-review focus); for `dedupe`, link
+the owning thread or review; for `track`, link the tracking issue and state why it is out of scope
+— none of these use **Alternatives considered**. Resolve a `fix` thread — or record an unthreaded
+summary `fix` disposition — only after the fix is pushed and its validation is green.
 
 After a round, give the author one summary: per PR, counts by decision and escape class, plus the
 preventions that landed, listed by home (file and section).
 
 ## Validate
 
-- Every thread has a triage row and a decision. No thread is resolved without a pushed fix or a
-  stated reason.
+- Inline review threads were inspected, and Copilot's review overview was checked for the
+  **"Needs a closer look" + "No open issues"** combination (`0` open inline threads). Every inline
+  thread — and, only when that combination is present, every unthreaded summary concern — has a
+  triage row and a decision.
+- No inline thread is resolved without a pushed, validated fix or a stated reason, and every
+  triaged unthreaded summary finding has its disposition recorded in the PR description or a
+  concise PR comment (for `fix`, only after the fix is pushed and its validation is green).
 - Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
 - A prevention landed in the same change for every escaped class.
 - Prevention names a pattern and a guidance home, never a specific test or function.
-- Replies follow their decision's format, link the commits, tests and issues, and, on `fix` replies,
-  include **Alternatives considered** whenever a finding offers or implies more than one reasonable
-  fix (and omit it for single-fix findings).
+- Inline replies and recorded summary dispositions follow their decision's format, link the commits,
+  tests and issues, and, on `fix` entries, include **Alternatives considered** whenever a finding
+  offers or implies more than one reasonable fix (and omit it for single-fix findings).
