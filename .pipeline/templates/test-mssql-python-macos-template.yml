@@ -142,6 +142,15 @@ steps:
 # ── 6. Run tests ─────────────────────────────────────────────────────────────
 - script: |
     set -euo pipefail
+    if [ -n "${REMOTE_SQL_HOST:-}" ]; then
+      # Exported here rather than through env: because DB_HOST is also a
+      # pipeline variable (bare IP from poll-for-endpoint.sh); build 200119
+      # ran the tests against that bare IP on port 1433 despite the override.
+      export DB_HOST="${REMOTE_SQL_HOST},${REMOTE_SQL_PORT}"
+      export SQL_SERVER="${DB_HOST}"
+      export DB_CONNECTION_STRING="Server=tcp:${DB_HOST};Database=master;Uid=sa;Pwd=${SQL_PASSWORD};TrustServerCertificate=yes"
+    fi
+    echo "Tests target DB_HOST=${DB_HOST:-} SQL_SERVER=${SQL_SERVER:-}"
     rc=0
     pytest $(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/ -v --tb=short --junitxml=$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml || rc=$?
     if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
@@ -155,10 +164,10 @@ steps:
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
     ${{ if eq(parameters.remoteSql, true) }}:
-      # The tests build Server=<DB_HOST> with no port, so carry it in the host.
-      DB_CONNECTION_STRING: 'Server=tcp:$(DB_HOST),$(DB_PORT);Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
-      DB_HOST: '$(DB_HOST),$(DB_PORT)'
-      SQL_SERVER: '$(DB_HOST),$(DB_PORT)'
+      # The tests build Server=<DB_HOST> with no port, so the script carries
+      # the port in the host.
+      REMOTE_SQL_HOST: $(DB_HOST)
+      REMOTE_SQL_PORT: $(DB_PORT)
     ${{ else }}:
       DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
       DB_HOST: '127.0.0.1'

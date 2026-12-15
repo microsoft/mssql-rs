@@ -2795,13 +2795,31 @@ def test_macos_remote_sql_pairs_aces_job_with_sql_host_and_signer(
     assert all(step.get("condition") == "always()" for step in steps[teardown + 1:])
 
 
-def test_mssql_python_remote_sql_puts_the_port_in_db_host():
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_mssql_python_remote_sql_puts_the_port_in_db_host(tmp_path):
     steps = _resolve_remote(
         load_template("test-mssql-python-macos-template.yml"), remote=True
     )["steps"]
-    env = next(step for step in steps if step.get("displayName") == "Run mssql-python tests")["env"]
-    assert env["DB_HOST"] == env["SQL_SERVER"] == "$(DB_HOST),$(DB_PORT)"
-    assert "Server=tcp:$(DB_HOST),$(DB_PORT);" in env["DB_CONNECTION_STRING"]
+    step = next(step for step in steps if step.get("displayName") == "Run mssql-python tests")
+    assert step["env"]["REMOTE_SQL_HOST"] == "$(DB_HOST)"
+    assert step["env"]["REMOTE_SQL_PORT"] == "$(DB_PORT)"
+    script = step["script"].replace("$(Build.SourcesDirectory)", "/workspace")
+    script = re.sub(r"\$\{\{.*?\}\}", "10m", script)
+    script_path = tmp_path / "run-step.sh"
+    # DB_HOST arrives as the bare IP, as the runtime pipeline variable did in build 200119.
+    script_path.write_text(
+        "BUILD_REASON=PullRequest DB_HOST=10.0.0.5 SQL_SERVER=10.0.0.5 "
+        "REMOTE_SQL_HOST=10.0.0.5 REMOTE_SQL_PORT=14333 SQL_PASSWORD=pw\n"
+        'pytest() { printf "%s|%s|%s\\n" "$DB_HOST" "$SQL_SERVER" "$DB_CONNECTION_STRING"; }\n'
+        + script,
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run([_BASH, script_path.name], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    seen = next(line for line in result.stdout.splitlines() if line.count("|") == 2)
+    db_host, sql_server, conn = seen.split("|")
+    assert db_host == sql_server == "10.0.0.5,14333"
+    assert "Server=tcp:10.0.0.5,14333;" in conn
 
 
 def test_macos_hosted_path_has_no_aces_or_vpn_pieces():

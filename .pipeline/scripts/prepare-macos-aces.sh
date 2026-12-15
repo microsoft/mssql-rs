@@ -35,6 +35,15 @@ if [ "${ACES_INSTALL_PWSH:-false}" = "true" ] && ! command -v pwsh >/dev/null 2>
     brew install --cask powershell
 fi
 
+# msodbcsql on arm64 dlopens only <brew>/opt/openssl/lib/libssl.dylib (the
+# unversioned alias), see DynamicOpenSSL.cpp SSL_PREFIX in msodbcsql.
+ssl_alias="$(brew --prefix)/opt/openssl"
+if [ ! -e "${ssl_alias}/lib/libssl.dylib" ]; then
+    echo "No ${ssl_alias}/lib/libssl.dylib; linking it to openssl@3."
+    ln -sfn "$(brew --prefix openssl@3)" "${ssl_alias}"
+fi
+ls -l "${ssl_alias}" "${ssl_alias}/lib/libssl.dylib"
+
 "$(brew --prefix "python@${py_ver}")/bin/python${py_ver}" -m venv --clear "${venv}"
 "${venv}/bin/python" -m pip install --quiet --upgrade pip
 "${venv}/bin/python" --version
