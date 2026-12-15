@@ -1566,6 +1566,85 @@ impl TdsClient {
         Ok(!self.execution_context.has_open_batch())
     }
 
+    /// [`complete_current_result`](Self::complete_current_result) without
+    /// entering an async runtime, when it needs no I/O.
+    ///
+    /// The RPC tail is settled here only when every token of it — RETURNSTATUS
+    /// tokens and the terminal DONEPROC — is already in the current packet.
+    /// Anything else the async look-ahead would park or process (RETURNVALUE,
+    /// ENVCHANGE, the next result, a DONEPROC with MORE or ERROR) returns
+    /// [`CursorPoll::Pending`], which consumes nothing.
+    pub fn try_complete_current_result(&mut self) -> TdsResult<CursorPoll<bool>> {
+        if !self.current_result_set_has_been_read_till_end {
+            return Ok(CursorPoll::Ready(false));
+        }
+        if !self.execution_context.has_open_batch() {
+            return Ok(CursorPoll::Ready(true));
+        }
+        if !self.current_result_ended_with_done_in_proc {
+            return Ok(CursorPoll::Ready(false));
+        }
+        if self.prepared_batch.is_some()
+            || self.parked_token.is_some()
+            || self
+                .cancel_handle
+                .as_ref()
+                .is_some_and(|handle| handle.cancel_token.is_cancelled())
+        {
+            return Ok(CursorPoll::Pending);
+        }
+        #[cfg(feature = "test-util")]
+        if self.reset_ack_filter.is_some() {
+            return Ok(CursorPoll::Pending);
+        }
+
+        let mut offset = 0;
+        loop {
+            match self.transport.peek_buffered_tail_token(offset) {
+                Some((Tokens::ReturnStatus(_), length)) => offset += length,
+                Some((Tokens::DoneProc(done), _)) if !done.has_more() && !done.has_error() => {
+                    break;
+                }
+                _ => return Ok(CursorPoll::Pending),
+            }
+        }
+
+        // Mirrors `settle_rpc_terminator` reading these tokens one at a time
+        // through `next_response_token`.
+        while let Some((token, length)) = self.transport.peek_buffered_tail_token(0) {
+            let start = self.request_timeout_start();
+            let consumed = self
+                .transport
+                .consume_buffered_token(length)
+                .map_err(Self::buffered_read_error);
+            if let Some(start) = start {
+                self.update_remaining_timeout(start);
+            }
+            if let Err(error) = consumed.and_then(|()| self.observe_response_token(&token)) {
+                let error = self.end_walk_on_read_error(error);
+                self.fail_rpc_terminator_look_ahead(&error);
+                self.current_metadata = None;
+                self.abort_pending_prepare_capture();
+                return Err(error);
+            }
+            match token {
+                Tokens::ReturnStatus(return_status) => {
+                    self.last_return_status = ReturnStatus::Received(return_status.value);
+                }
+                Tokens::DoneProc(_) => {
+                    self.remaining_request_timeout = None;
+                    self.cancel_handle = None;
+                    self.execution_context.set_has_open_batch(false);
+                    return Ok(CursorPoll::Ready(true));
+                }
+                _ => break,
+            }
+        }
+        Err(crate::error::Error::ImplementationError(
+            "Buffered RPC tail changed between its scan and its read".to_string(),
+        ))
+    }
+
     /// This functions returns to the next row in the result set.
     /// If there are no more rows, it returns None.
     // Not instrumented: the span pushes ResultSet::next_row over the 4 KiB

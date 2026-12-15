@@ -386,7 +386,7 @@ stages:
           python3 -m venv "$AGENT_TEMPDIRECTORY/pipeline-script-tests"
           TEST_PYTHON="$AGENT_TEMPDIRECTORY/pipeline-script-tests/bin/python"
           "$TEST_PYTHON" -m pip install --quiet pytest pyyaml
-          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py -q
+          "$TEST_PYTHON" -m pytest scripts/test_docker_cargo_run.py scripts/test_pre_commit_hook.py -q
         displayName: Unit test Bash pipeline scripts
       - bash: |
           set -euo pipefail
@@ -455,6 +455,15 @@ stages:
           testRunTitle: ODBC Miri (Linux x64)
           failTaskOnFailedTests: true
           failTaskOnMissingResultsFile: true
+      # The agent's single 98 GB disk holds the workspace and Docker storage, and
+      # the musl build below adds ~20 GB to the ~80% already used. Both builds
+      # dropped here are dead once their reports are published.
+      - bash: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf "$(Build.SourcesDirectory)/target/llvm-cov-target" "$(Build.SourcesDirectory)/target/miri"
+          df -h /
+        displayName: Free disk space before the Alpine build
       - template: build-template-alpine.yml
         parameters:
           osType: Linux
@@ -548,6 +557,8 @@ stages:
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       - template: cargo-authenticate-template.yml
         parameters:
           osType: MacOS
@@ -583,6 +594,8 @@ stages:
       ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
       TRUST_SERVER_CERTIFICATE: 'true'
     steps:
+      - script: bash .pipeline/scripts/configure-macos-dns.sh
+        displayName: 'Configure macOS fallback DNS'
       # Colima and SQL Server come up in the background while the Rust tests
       # compile; beforeTestSteps joins them once the binaries are built.
       - template: sql-setup-template.yml
@@ -982,7 +995,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Musl_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Musl_x64.artifactName'] ]
         nameSuffix: _musl
         matrix:
           Alpine3_18:
@@ -1049,7 +1062,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1085,7 +1098,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Musl_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Musl_arm64.artifactName'] ]
           targets:
             - name: Alpine3_18
               container: ghcr.io/microsoft/mssql-rs/import/alpine:3.18
@@ -1136,7 +1149,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_Linux_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_Linux_x64.artifactName'] ]
         matrix:
           DebianBookworm:
             container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1157,7 +1170,7 @@ stages:
       parameters:
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
-        artifactName: 'Odbc_glibc228_x64'
+        artifactName: $[ stageDependencies.Build.Build_Linux.outputs['odbcArtifact_Odbc_glibc228_x64.artifactName'] ]
         nameSuffix: _glibc228
         matrix:
           RHEL8:
@@ -1251,7 +1264,7 @@ stages:
           sentinelPrefix: 'odbc_'
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1281,7 +1294,7 @@ stages:
           nameSuffix: _glibc228
           sqlInstanceMode: shared
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
@@ -1328,7 +1341,7 @@ stages:
           sqlInstanceMode: per-job
           sentinelPrefix: 'odbc_'
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_Linux_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_Linux_arm64.artifactName'] ]
           targets:
             - name: DebianBookworm
               container: ghcr.io/microsoft/mssql-rs/import/debian:bookworm
@@ -1354,7 +1367,7 @@ stages:
           sentinelPrefix: 'odbc_'
           nameSuffix: _glibc228
           sqlImageTag: ${{ parameters.sqlImageTag }}
-          artifactName: 'Odbc_glibc228_arm64'
+          artifactName: $[ stageDependencies.Build.Build_Linux_ARM.outputs['odbcArtifact_Odbc_glibc228_arm64.artifactName'] ]
           targets:
             - name: RHEL8
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
@@ -1462,15 +1475,26 @@ stages:
           [ -f "$py" ] && inputs+=("$py::mssql-py-core")
           pyrust="$(Pipeline.Workspace)/cov-pycore-rust/pycore-rust-cobertura.xml"
           [ -f "$pyrust" ] && inputs+=("$pyrust::mssql-py-core")
+          # Coverage runs only after a successful PR Build, which always produces the
+          # Windows Rust report, so no inputs at all means broken artifact plumbing.
           if [ ${#inputs[@]} -eq 0 ]; then
-            echo "##vso[task.logissue type=warning]No coverage inputs found to merge"
-            exit 0
+            echo "##vso[task.logissue type=error]No coverage inputs found to merge"
+            exit 1
           fi
+          echo "##vso[task.setvariable variable=coverageInputs]true"
           python3 .pipeline/scripts/merge-cobertura.py \
             --output "$(Build.SourcesDirectory)/target/cobertura.xml" \
             "${inputs[@]}"
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
+      # An agent that ends the merge step early still reports it as succeeded, which
+      # skips every publish step and leaves the GitHub coverage report waiting for an
+      # artifact that never arrives. Fail here instead.
+      - bash: |
+          echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
+          exit 1
+        condition: and(succeeded(), eq(variables['coverageInputs'], 'true'), ne(variables['coverageMerged'], 'true'))
+        displayName: Fail when merged coverage is missing
       - task: PublishPipelineArtifact@1
         condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
         displayName: Publish merged Cobertura coverage artifact

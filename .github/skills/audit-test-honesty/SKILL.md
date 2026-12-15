@@ -46,7 +46,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    counts) but not the violations the mock recorded while answering is this smell: the mock may
    still answer deviations a server tolerates, so the evidence looks right for a broken client.
    *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it.
+   fail the check and name it. A **partial emitted-value oracle** is the same smell: asserting a
+   stable prefix or command marker in generated shell, CLI or YAML output can stay green after a
+   discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
+   still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
+   for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
+   accept an invalid input and confirm the test fails for that mutation.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
@@ -89,13 +94,23 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
       test that counts polls or wakes through the guard can pass while the future never yielded;
     - a gate or check whose failure path no test executes, so a green run says nothing about
       whether it can fail;
+    - a fail-closed guard keyed on a flag that a script sets partway through, checked only by
+      asserting the source order of the flag and the guard, so an earlier successful exit that
+      skips setting the flag also skips the guard;
     - the environment overrides the configuration the test requests: a server that forces
       encryption, or a provider override such as LocalDB's plaintext connection, so a loop over
       encryption modes can run one transport twice;
+    - the host exposes multiple accepted outputs for mutually exclusive configurations (for
+      example, equivalent artifacts registered for two registry bitnesses), so a wrong selector
+      passes a smoke assertion by coincidence;
     - a branch on an observed runtime value picks which assertion runs: a host-speed gate, but
       also a measured rate or count (`grew == 0`, a result inside an expected range), so a run
       can take the weaker arm and still pass.
 
+    **Audit question:** could the configuration or branch fail while the host-dependent outcome
+    still satisfies the assertion? **Required test shape:** pin the selector independently of
+    host state, with distinct fixtures or a platform-independent source/assertion check, and
+    retain the host-dependent check only as a separate integration smoke.
     *Fix:* drive the real state transition and verify both sides of the branch (hit vs. miss, fast
     path vs. fallback, stale vs. current). Assert the path taken — a probe, counter, exact error or
     frame trace — not only the outcome, and count wakes on the future's own waker. Removing the

@@ -214,8 +214,8 @@ Check these in addition to the general areas above.
   tests under `tests/`. Reuse existing fixtures and env helpers (`conftest.py` for
   Python) rather than inventing new patterns. Prefer `mssql-mock-tds` over requiring
   a live server.
-- **Excluded crate**: `mssql-py-core` is outside the workspace — if it changed,
-  confirm fmt/clippy were run against it separately.
+- **Excluded crates**: `mssql-py-core` and `mssql-mock-tds-py` are outside the workspace.
+  If either changed, verify formatting and lint with `scripts/bfmt.*` and `scripts/bclippy.*`.
 - **Validation**: the PR checklist claims `cargo bfmt`, `cargo bclippy`, and
   `cargo btest` pass. Flag a checked box that the CI run contradicts.
 - **No AI slop**: no comments restating what the code does, no filler phrases, no
@@ -329,6 +329,38 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   every token insertion, including a wrapped length field in below/at/above boundary tests.
   When tests observe normalized configuration,
   check equivalent accepted spellings against canonical expectations, not raw environment text.
+- **A host-dependent smoke result may not distinguish mutually exclusive configurations.**
+  Ask whether a wrong selector can still produce an accepted output from another installed
+  artifact, registry view, transport or provider. Require a separate platform-independent
+  selector assertion or distinct controlled fixtures, and mutate the selector to the rejected
+  alternative to verify the test fails.
+- **A refactor can remove an invariant comment while leaving the invariant in force.** When a
+  diff deletes comments around state restoration, snapshots, ownership or cleanup, ask whether
+  the invariant still needs explanation at its new location; retain or move non-obvious rationale,
+  but omit comments that only restate a clear function or variable name.
+- **A fail-closed guard misses every exit taken before its trigger is set.** When a guard step
+  or check fires on a flag or output that an earlier step sets, list every way that earlier
+  step can end successfully before setting it, such as a no-input early exit. Require a test
+  that executes the step for each such exit, including a no-input case, rather than asserting
+  source order.
+- **A protection added in a wrapper covers only callers that use it.** When a fix moves a
+  safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
+  resource without it. Require a repository-wide sweep test that fails on any unprotected call
+  site, and falsify it by removing the protection from one caller.
+- **A test helper can capture the diagnostic it then hides.** A subprocess helper using
+  `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
+  failing assertion inside the child process reports only an exit code. Ask whether a failure
+  shows the child's own message; assert on the return code with stderr as the failure message,
+  and make the child fail once to confirm the message appears.
+- **Scratch Git repositories still inherit user configuration.** Can signing or a configured
+  hook stop setup before the test runs? Pin the relevant settings on fixture commands without
+  changing the user's configuration. If the test runs its hook explicitly, use an empty scratch
+  hooks directory for setup and verify that setup still works with a failing hook configured.
+- **Scope changes can leave stale descriptions.** Which messages still describe the previous
+  target set? Search by command name, old scope phrases and member names, and each added or
+  removed target. Check installer output, READMEs, instructions, skills and prompts against
+  the actual scope. When installer output lists targets, derive the expected list from the
+  target set the behavior tests exercise rather than a literal.
 - **A documented residual failure still needs its blast radius traced.** When a PR
   accepts "this now fails later as `HY000` instead of `22001`", the review question is
   not only which SQLSTATE surfaces but what the failure *costs* — connection,
@@ -430,6 +462,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   applies to peer input: an error arm that only answers, or a fallback such as
   `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
   message unless it records it. The message grammar is part of the rules.
+- **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
+  split passes `=` in place of `+=`, and closing only after complete frames hides
+  clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
+  (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
+  one-byte-per-read tests span consecutive frames.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
@@ -453,6 +490,34 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   generation. A hook or callback must be installed before the work that can fire it
   starts. Ask for rows where the call itself triggers recovery, where a sibling recovers
   between check and admit, and where the operation fails before the hook would exist.
+- **Host-mutating setup scripts must snapshot cleanly, bound verification, and fail closed
+  on failed rollback.** Before a setup script mutates runner or OS configuration, ask
+  whether its rollback snapshot checks command exit status without `|| true` and validates
+  parsed values (rejecting diagnostic text), preserves validated authoritative static
+  settings in the fallback list independently of secondary discovery, bounds blocking
+  post-mutation verification probes with a process-level deadline, validates all
+  overrides before mutation (using symlink-following existence checks like `exists`, not
+  `lexists`, when an optional OS config path such as `/etc/resolv.conf` may be a
+  dangling symlink), arms cleanup before entering the mutation-to-verification
+  window (including unexpected exits and handled signals), and fails closed
+  (`exit 1`) if rollback itself fails after failed verification rather than swallowing
+  rollback errors with `|| true`. When a timeout or helper wrapper isolates a child in its
+  own process group, ask whether it cleans up that process group on every cancellation
+  signal the caller handles (`TERM`, `INT`, `HUP`) — preserving exit status and restoring
+  prior traps on return — rather than only `TERM`. Require unit tests for a failing or
+  malformed snapshot, failed secondary discovery with static config, a stalled
+  verification probe, each rollback branch returning non-zero, and signal interruption
+  during a bounded child asserting both rollback and child-group termination (plus pipe
+  EOF). Inject invalid configuration and an unexpected post-mutation abort: does the
+  former avoid mutation and the latter restore the exact snapshot, preserve failure
+  status, and fail closed if restoration fails?
+- **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
+  must stay evergreen.** When a setup step covers every job on a pool or image family, a
+  hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`
+  (resolving delegated step templates) by the actual pool or image selector, keep any
+  intentional exclusions in a stale-checked allowlist, and falsify the scanner on unwired
+  fixtures. Also ask whether any network-reachability probe copies a pinned toolchain or
+  dependency version instead of hitting an evergreen endpoint on the same host.
 - **A check that never runs protects nothing.** For each new test target, script test
   or customization file, name the CI step that runs or validates it: a crate missing
   from every CI test list, or a skill whose frontmatter does not parse, is invisible. A
@@ -475,6 +540,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   escapes `set -e` and runs the later checks in the wrong directory. Ask whether each
   verification reads what its consumer reads, or only reads back its own step's write
   through the channel that made it, which cannot fail.
+- **A partial assertion on emitted text is not an identity check.** For generated shell,
+  CLI or YAML output, compare the complete independently expected value in every
+  emitter branch, including retry, architecture, revision and quoting discriminators.
+  A prefix or command-marker assertion survives removal of the consumer-significant
+  suffix. Ask for the surgical mutation that must fail, and execute a validator with
+  accepted and rejected values rather than checking only that its source text exists.
+- **A configurable selector needs a guard that follows it.** When a template or function
+  makes an input selectable, such as a producer, output step or artifact family, while a
+  validator, pattern or path downstream still hard-codes the default, every override fails.
+  Tests that assert only parameter defaults stay green. Ask what happens when each selector
+  changes. Require either an inlined value or a test that derives the guard from the wired
+  selector and fails when either side changes.
 - **A cost gate reads the counter whose scope holds the cost.** A gate that measures one
   cost through counters of different scope, and defaults to one of them, cannot see a cost
   outside that counter: a worker-scoped counter misses I/O work outside that worker pool,
@@ -501,6 +578,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
+- **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
+  change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
+  mode branches it applies to and check every sibling branch and `Validate` bullet for
+  contradictions. Also verify conditional requirements state their trigger rather than calling
+  the field `optional`, which reads as discretionary.
 
 ## Reviewing Alongside Other Reviewers
 

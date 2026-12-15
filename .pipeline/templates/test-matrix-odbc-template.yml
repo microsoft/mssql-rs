@@ -13,7 +13,7 @@
 
 parameters:
   matrix: {}
-  artifactName: 'Odbc_Linux_x64'
+  artifactName: '' # Runtime expression selecting the producer's artifact output.
   nameSuffix: ''
   poolName: 'RUST-X64-WUS3'
   poolImageOverride: 'imageOverride -equals RUST-AZL3'
@@ -39,6 +39,8 @@ jobs:
   - job: Test_Odbc_Matrix${{ parameters.nameSuffix }}
     displayName: ${{ parameters.jobDisplayName }}
     timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+    variables:
+      odbcArtifactName: ${{ parameters.artifactName }}
     strategy:
       matrix: ${{ parameters.matrix }}
     pool:
@@ -55,12 +57,7 @@ jobs:
       - template: install-host-dependency.yaml
         parameters:
           installAzCli: false
-      - task: DownloadPipelineArtifact@2
-        inputs:
-          buildType: 'current'
-          artifactName: ${{ parameters.artifactName }}
-          targetPath: '$(Pipeline.Workspace)/odbc-drop'
-        displayName: 'Download ODBC drop'
+      - template: download-odbc-drop-template.yml
       - script: |
           set -e
           echo "container=$(container) entry=$(entry)"

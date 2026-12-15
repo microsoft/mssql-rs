@@ -3,6 +3,9 @@
 # (no TLS certs), then runs pytest with TrustServerCertificate=yes.
 
 steps:
+- script: bash .pipeline/scripts/configure-macos-dns.sh
+  displayName: 'Configure macOS fallback DNS'
+
 # Start infrastructure before the native builds; join before running tests.
 - template: sql-setup-template.yml
   parameters:

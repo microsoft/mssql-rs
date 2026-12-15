@@ -518,6 +518,18 @@ pub(crate) fn buffered_control_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
     Some((token, 1 + DONE_PAYLOAD_LEN))
 }
 
+/// [`buffered_control_token`], plus an INFO token held whole in `bytes`; see
+/// [`buffered_info_token`](crate::token::parsers::info_parser::buffered_info_token).
+pub(crate) fn buffered_tail_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
+    if let Some((&kind, payload)) = bytes.split_first()
+        && kind == TokenType::Info as u8
+    {
+        let (token, length) = crate::token::parsers::info_parser::buffered_info_token(payload)?;
+        return Some((Tokens::Info(token), 1 + length));
+    }
+    buffered_control_token(bytes)
+}
+
 /// How much of the next token the buffered bytes hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BufferedToken {

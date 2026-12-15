@@ -54,7 +54,6 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `cargo nextest run --frozen -p mssql-tds --test test_mock_server` (and any ignored
   reference-driver tests documented in [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md)
   when the .NET SDK is installed; TLS runs need the test certificates).
-- `cargo bfmt` and `cargo bclippy` for the workspace (or `.\scripts\bfmt.ps1` and
-  `.\scripts\bclippy.ps1`), and run `cargo fmt -- --check` and
-  `cargo clippy --frozen --all-features --all-targets -- -D warnings` inside `mssql-mock-tds-py/`
-  when modifying it.
+- `cargo bfmt` and `cargo bclippy` cover only the workspace. Run `.\scripts\bfmt.ps1` and
+  `.\scripts\bclippy.ps1` (or the `.sh` scripts) when modifying `mssql-mock-tds-py/`; they also
+  check that excluded crate.
