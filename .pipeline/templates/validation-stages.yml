@@ -649,9 +649,11 @@ stages:
       - script: |
           set -euo pipefail
           if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install cmake
           fi
-          brew install unixodbc
+          if ! brew list --versions unixodbc >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install unixodbc
+          fi
         displayName: 'Install ODBC C++ e2e dependencies (macOS)'
         condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
       - script: |

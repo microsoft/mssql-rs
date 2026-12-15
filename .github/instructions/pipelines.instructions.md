@@ -19,6 +19,7 @@ The hosted `Azure Pipelines` pool has a small number of parallel slots shared ac
 - Only a small number of infrequent non-macOS jobs may use `Azure Pipelines` when a dedicated pool is not justified. For regular or sustained workloads, use an existing self-hosted pool or establish a dedicated 1ES Hosted Pool.
 - Self-hosted Linux agents run Azure Linux 3, which has no `apt-get` or `dpkg`. Run Ubuntu-specific steps inside `ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04` via `.pipeline/scripts/docker-cargo-run.sh`.
 - A container that mounts the host Cargo registry must run through `.pipeline/scripts/docker-cargo-run.sh` or pass `-e CARGO_CACHE_AUTO_CLEAN_FREQUENCY=never`; otherwise Cargo's automatic cleanup can delete crates a later `--frozen` step needs. `test_every_pipeline_registry_mount_disables_cache_cleanup` in `scripts/test_docker_cargo_run.py` sweeps every `.pipeline/**` launch.
+- Never run unguarded `brew install`, `brew uninstall`, `brew upgrade`, `brew reinstall`, or `brew update` in `.pipeline/**`: hosted Intel macOS runners lost Homebrew bottles in September 2026, so upgrading or reinstalling a pre-installed formula triggers multi-minute from-source builds. Guard every fallback `brew install` with `command -v <cmd>` or `brew list --versions <formula>` and set `HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1`. `.pipeline/scripts/test_macos_brew_guards.py` sweeps every `.pipeline/**/*.{yml,yaml}` and `.pipeline/scripts/**/*.sh` file.
 
 ## Prefer existing jobs over new ones
 

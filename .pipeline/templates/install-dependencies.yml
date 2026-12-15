@@ -59,22 +59,30 @@ steps:
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
+      set -euo pipefail
+      if ! command -v python >/dev/null 2>&1; then
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python
+      fi
       python --version
       pip --version && pip install pipenv
-      if [ -z "$PYTHON_HOME" ]; then
-        export PYTHON_HOME=$(python -c "import sys; print(sys.prefix)")
+      if [ -z "${PYTHON_HOME:-}" ]; then
+        export PYTHON_HOME="$(python -c "import sys; print(sys.prefix)")"
       fi
-      echo $PYTHON_HOME
-      if ! command -v python &> /dev/null; then
-        brew install python
-      fi
+      echo "$PYTHON_HOME"
 
-      # Install Kerberos (krb5) for GSSAPI support
-      brew install krb5
-      echo "##vso[task.setvariable variable=PATH]$(brew --prefix krb5)/bin:$PATH"
-      echo "##vso[task.setvariable variable=LDFLAGS]-L$(brew --prefix krb5)/lib"
-      echo "##vso[task.setvariable variable=CPPFLAGS]-I$(brew --prefix krb5)/include"
-      echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$(brew --prefix krb5)/lib/pkgconfig"
+      # Reuse pre-installed Kerberos (krb5) for GSSAPI support; avoid source upgrades on Intel macOS.
+      if ! brew list --versions krb5 >/dev/null 2>&1; then
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install krb5
+      fi
+      KRB5_PREFIX="$(brew --prefix krb5)"
+      if [ -z "$KRB5_PREFIX" ] || [ ! -d "$KRB5_PREFIX" ]; then
+        echo "##[error]Homebrew krb5 prefix not found: '${KRB5_PREFIX}'" >&2
+        exit 1
+      fi
+      echo "##vso[task.setvariable variable=PATH]${KRB5_PREFIX}/bin:${PATH}"
+      echo "##vso[task.setvariable variable=LDFLAGS]-L${KRB5_PREFIX}/lib"
+      echo "##vso[task.setvariable variable=CPPFLAGS]-I${KRB5_PREFIX}/include"
+      echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]${KRB5_PREFIX}/lib/pkgconfig"
 
       # Install Rustup
       .pipeline/scripts/install-rustup.sh

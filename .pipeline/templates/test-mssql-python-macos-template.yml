@@ -23,8 +23,10 @@ steps:
     osType: MacOS
 
 - script: |
-    brew uninstall cmake --ignore-dependencies || echo "CMake not installed or already removed"
-    brew install cmake
+    set -euo pipefail
+    if ! command -v cmake >/dev/null 2>&1; then
+      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install cmake
+    fi
   displayName: 'Install CMake'
 
 # ── 2. Clone mssql-python ────────────────────────────────────────────────────
