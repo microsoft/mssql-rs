@@ -4,24 +4,23 @@ description: >-
   Address PR review feedback (Copilot or human) in microsoft/mssql-rs through a fixed
   protocol: triage, root-cause why the issue was missed, hunt variants, fix, prevent recurrence,
   and reply or record dispositions with brief executive bullets. Use whenever acting on review
-  threads or on a Copilot "Needs a closer look" + "No open issues" review summary, including
-  across a stacked PR series.
+  threads or on a Copilot "Needs a closer look" review summary, including across a stacked PR
+  series.
 ---
 
 # Address Review Feedback
 
 A review finding is evidence that a bug class escaped every earlier check. Fixing only the flagged
-line leaves both the class and the blind spot open. Process every inline thread — and any
-unthreaded Copilot **"Needs a closer look" + "No open issues"** review summary — through the
-same six steps, and answer with the evidence.
+line leaves both the class and the blind spot open. Process every inline thread — and every
+Copilot **"Needs a closer look"** review summary — through the same six steps, and answer with the
+evidence.
 
 ## When to use
 
 - Acting on review threads on any mssql-rs PR, from Copilot or a human.
-- Acting on a Copilot review summary that shows **both "Needs a closer look" and "No open issues"**
-  (`0` open issues in the overview / `0` open inline threads). When open issues are present, those
-  inline threads already explain why a closer look is needed and are tracked directly; do not
-  duplicate them as summary-only rows.
+- Acting on any Copilot review summary with a **"Needs a closer look"** verdict — whether or not
+  open inline threads are listed, because Copilot carries over unresolved threads from earlier
+  rounds while sometimes naming a distinct unthreaded concern in the verdict rationale.
 - Batches of review findings across stacked PRs: handle them in one bottom-up round.
 
 ## When NOT to use
@@ -33,32 +32,36 @@ same six steps, and answer with the evidence.
 
 ### 1. Triage
 
-Check inline `reviewThreads`, and check whether Copilot's review overview shows **both "Needs a
-closer look" and "No open issues"** (`0` open issues in the overview / `0` open inline threads).
-Trigger summary-only triage **only** on that combination: when open issues are present, those
-inline threads already explain why a closer look is needed and are tracked directly.
+Inspect inline `reviewThreads`, and check every Copilot review summary for a **"Needs a closer
+look"** verdict — even when open inline threads are listed, because Copilot's open-issues list
+carries over unresolved threads from earlier rounds while the verdict rationale can name a
+different, unthreaded concern.
 
-Record one row per inline thread — and, when the **"Needs a closer look" + "No open issues"**
-trigger applies, one row per unthreaded concern in that summary — before touching code (session
-SQL table `review_triage`, or a scratch table in your notes if the host has no session SQL tool:
-thread or review id, PR, file:line or scope, class, severity, owner, decision).
+Record one row per inline thread — and, for every **"Needs a closer look"** verdict, one row for
+each distinct concern in its verdict rationale — before touching code (session SQL table
+`review_triage`, or a scratch table in your notes if the host has no session SQL tool: thread or
+review id, PR, file:line or scope, class, severity, owner, decision). If a verdict rationale
+concern restates an open inline thread, mark it `dedupe` and link that thread; otherwise triage it
+as an unthreaded finding.
 
 - **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
   included, are sometimes wrong, so never fix a claim you haven't reproduced.
-  - For an unthreaded **"Needs a closer look" + "No open issues"** callout, do not dismiss the
-    concern as an environment or scope limitation without genuine empirical effort. Before choosing
-    `track` or `decline`, check what can be verified directly — locally installed reference
-    drivers (such as `.NET` / `Microsoft.Data.SqlClient`), live SQL Server, cross-crate decoding
-    tests, or real wire/multi-packet fixtures — and run an empirical probe to either prove the
-    behavior or uncover and fix a real defect.
+  - For an unthreaded **"Needs a closer look"** concern, do not dismiss it as an environment or
+    scope limitation without genuine empirical effort. Before choosing `track` or `decline`, check
+    what can be verified directly — locally installed reference drivers (such as `.NET` /
+    `Microsoft.Data.SqlClient`), live SQL Server, cross-crate decoding tests, or real
+    wire/multi-packet fixtures — and run an empirical probe to either prove the behavior or
+    uncover and fix a real defect.
 - **Decision:**
   - `fix` (follow steps 2–5 for both inline threads and verified unthreaded summary defects);
-  - `dedupe` (the same class as another finding, so link that thread or review);
-  - `track` (out of scope: open an issue with a repro; for an unthreaded summary callout, only
-    after exhausting feasible empirical checks and citing the concrete probe evidence or local
-    checks run);
-  - `decline` (evidence required; for an unthreaded summary callout, only after exhausting
-    feasible empirical checks and citing the concrete probe evidence or local checks run).
+  - `dedupe` (the same class or concern as another finding — including a **"Needs a closer look"**
+    verdict rationale that restates an open inline thread — so link that thread or review);
+  - `track` (out of scope: open an issue with a repro; for an unthreaded **"Needs a closer look"**
+    concern, only after exhausting feasible empirical checks and citing the concrete probe
+    evidence or local checks run);
+  - `decline` (evidence required; for an unthreaded **"Needs a closer look"** concern, only after
+    exhausting feasible empirical checks and citing the concrete probe evidence or local checks
+    run).
 - **Severity:**
   - High: wrong results, a hang, a panic, data loss, or security.
   - Medium: incorrect edge behavior or misleading docs.
@@ -130,10 +133,11 @@ the changed code for the pattern the new guidance names, not only the spot the f
 ### 6. Reply
 
 For inline threads, reply inside the thread, not as a top-level PR comment. For unthreaded
-summary findings triggered by a Copilot **"Needs a closer look" + "No open issues"** overview
-(which have no inline thread to reply to or resolve), record each finding's disposition in the PR
-description (or in one concise PR comment to keep the round's record in the PR conversation)
-rather than leaving the summary silently unaddressed.
+**"Needs a closer look"** concerns (concerns not covered by an open inline thread, which have no
+inline thread to reply to or resolve), record each finding's disposition in the PR description
+(or in one concise PR comment to keep the round's record in the PR conversation) rather than
+leaving the summary silently unaddressed. A verdict concern `dedupe`d to an open inline thread
+is answered in that thread and needs no separate PR-level note.
 
 Use the same decision format for both inline replies and recorded summary dispositions. For `fix`,
 use brief, technical, executive bullets: at most six one-line bullets for the core fields below,
@@ -158,23 +162,22 @@ when comparing multiple options.
 For `decline`, give only **Decision** and **Evidence** bullets; for `dedupe`, link the owning
 thread or review; for `track`, link the tracking issue and state why it is out of scope — none of
 these use **Alternatives considered**. When recording `track` or `decline` for an unthreaded
-**"Needs a closer look" + "No open issues"** callout, cite the concrete empirical probe
-(command/fixture and result) or the feasible local checks exhausted before closing it. Resolve a
-`fix` thread — or record an unthreaded summary `fix` disposition — only after the fix is pushed
-and its validation is green.
+**"Needs a closer look"** concern, cite the concrete empirical probe (command/fixture and result)
+or the feasible local checks exhausted before closing it. Resolve a `fix` thread — or record an
+unthreaded summary `fix` disposition — only after the fix is pushed and its validation is green.
 
 After a round, give the author one summary: per PR, counts by decision and escape class, plus the
 preventions that landed, listed by home (file and section).
 
 ## Validate
 
-- Inline review threads were inspected, and Copilot's review overview was checked for the
-  **"Needs a closer look" + "No open issues"** combination (`0` open inline threads). Every inline
-  thread — and, only when that combination is present, every unthreaded summary concern — has a
-  triage row and a decision.
+- Inline review threads and every Copilot **"Needs a closer look"** review summary were inspected.
+  Every inline thread — and every distinct concern in a **"Needs a closer look"** verdict rationale
+  — has a triage row and a decision (marked `dedupe` to its open inline thread when already
+  covered, or triaged as an unthreaded finding).
 - No inline thread is resolved without a pushed, validated fix or a stated reason, and every
-  triaged unthreaded summary finding has its disposition recorded in the PR description or a
-  concise PR comment (for `fix`, only after the fix is pushed and its validation is green; for
+  unthreaded **"Needs a closer look"** finding has its disposition recorded in the PR description
+  or a concise PR comment (for `fix`, only after the fix is pushed and its validation is green; for
   `track` or `decline`, only after exhausting feasible empirical checks and citing the concrete
   probe evidence or local checks run).
 - Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
