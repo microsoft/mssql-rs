@@ -50,8 +50,27 @@ impl ConfigFile {
         {
             fs::create_dir_all(folder).map_err(io_error)?;
         }
+        let path = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            // Saving replaces the file, which would otherwise replace the link
+            // and leave its target behind.
+            fs::canonicalize(&path).map_err(|source| ConfigError::Io {
+                path: path.clone(),
+                source,
+            })?
+        } else {
+            path
+        };
+        let io_error = |source| ConfigError::Io {
+            path: path.clone(),
+            source,
+        };
         if !path.exists() {
-            write_private(&path, "").map_err(io_error)?;
+            // Two commands can find the file missing together; only the first
+            // may make it, or the second would wipe what the first saved.
+            let _lock = lock(&path).map_err(io_error)?;
+            if !path.exists() {
+                write_private(&path, "").map_err(io_error)?;
+            }
         }
         let config = read_config(&path)?;
         Ok(Self { path, config })
@@ -59,11 +78,11 @@ impl ConfigFile {
 
     /// Applies `change` to what the file holds now and saves the result. Other
     /// sqlcmd processes wait their turn, so none of them loses its change to
-    /// another's.
-    pub fn update<T>(
+    /// another's. When `change` fails, nothing is saved.
+    pub fn update<T, E: From<ConfigError>>(
         &mut self,
-        change: impl FnOnce(&mut SqlConfig) -> Result<T, ConfigError>,
-    ) -> Result<T, ConfigError> {
+        change: impl FnOnce(&mut SqlConfig) -> Result<T, E>,
+    ) -> Result<T, E> {
         let _lock = lock(&self.path).map_err(|source| ConfigError::Io {
             path: self.path.clone(),
             source,
@@ -301,12 +320,14 @@ mod tests {
         let path = dir.path().join("sqlconfig");
         ConfigFile::open(&path).unwrap();
 
-        let writers: Vec<_> = (0..8u16)
-            .map(|number| {
-                let path = path.clone();
+        // Every writer holds the file as it was before any of the others wrote.
+        let files: Vec<_> = (0..8u16)
+            .map(|number| (number, ConfigFile::open(&path).unwrap()))
+            .collect();
+        let writers: Vec<_> = files
+            .into_iter()
+            .map(|(number, mut file)| {
                 std::thread::spawn(move || {
-                    // Each writer holds the file as it was before the others wrote.
-                    let mut file = ConfigFile::open(&path).unwrap();
                     let name = format!("context{number}");
                     file.update(|config| {
                         config.add_container_context(NewContainerContext {
@@ -327,6 +348,55 @@ mod tests {
         assert_eq!(saved.config().contexts.len(), 8);
         assert_eq!(saved.config().endpoints.len(), 8);
         assert_eq!(saved.config().users.len(), 8);
+    }
+
+    #[test]
+    fn writers_that_find_the_file_missing_together_do_not_wipe_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let writers: Vec<_> = (0..8u16)
+            .map(|number| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut file = ConfigFile::open(&path).unwrap();
+                    let name = format!("context{number}");
+                    file.update(|config| {
+                        config.add_container_context(NewContainerContext {
+                            context_name: &name,
+                            port: 1433 + number,
+                            ..context()
+                        })
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(ConfigFile::open(&path).unwrap().config().contexts.len(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_is_a_link_is_saved_through_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.yaml");
+        let link = dir.path().join("link.yaml");
+        fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let mut file = ConfigFile::open(&link).unwrap();
+        file.update(|config| config.add_container_context(context()))
+            .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::read_to_string(&target).unwrap().contains("mssql"));
     }
 
     #[test]

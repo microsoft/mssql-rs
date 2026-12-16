@@ -178,14 +178,19 @@ mod tests {
                 let runtime = Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
-                    server.query_registry().lock().await.register(
-                        "PRINT 'restored'",
-                        QueryResponse::new(
-                            vec![ColumnDefinition::new("id", SqlDataType::Int)],
-                            vec![Row::new(vec![ColumnValue::Int(1)])],
-                        )
-                        .with_info_tokens(vec![InfoMessage::new(0, 0, "restored")]),
-                    );
+                    let registry = server.query_registry();
+                    let mut registry = registry.lock().await;
+                    for message in ["restored", "second"] {
+                        registry.register(
+                            format!("PRINT '{message}'"),
+                            QueryResponse::new(
+                                vec![ColumnDefinition::new("id", SqlDataType::Int)],
+                                vec![Row::new(vec![ColumnValue::Int(1)])],
+                            )
+                            .with_info_tokens(vec![InfoMessage::new(0, 0, message)]),
+                        );
+                    }
+                    drop(registry);
                     address.send(server.local_addr().port()).unwrap();
                     let _ = server.run_with_shutdown(stopped).await;
                 });
@@ -224,9 +229,10 @@ mod tests {
         let server = MockServer::start();
         let mut session = TdsConnector.connect(&login(server.port)).unwrap();
         let (mut out, printed) = output(Verbosity::INFO);
-        session.query("SELECT 1", &mut out).unwrap();
-        session.query("SELECT 2", &mut out).unwrap();
-        assert_eq!(printed.text(), "");
+        session.query("PRINT 'second'", &mut out).unwrap();
+        session.query("PRINT 'restored'", &mut out).unwrap();
+        // Each batch ran, in order, and the same session took the next.
+        assert_eq!(printed.text(), "second\nrestored\n");
     }
 
     #[test]

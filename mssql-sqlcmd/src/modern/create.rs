@@ -9,7 +9,7 @@ use std::path::Path;
 use clap::Args;
 use reqwest::Url;
 
-use super::config::{ConfigFile, NewContainerContext};
+use super::config::{ConfigError, ConfigFile, NewContainerContext};
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
@@ -151,11 +151,10 @@ impl CreateMssql {
         };
 
         let backup = self
-            .using
-            .as_deref()
+            .using()
             .map(|using| validate_using_url(using, env))
             .transpose()?;
-        if let Some(database) = &self.user_database
+        if let Some(database) = self.user_database()
             && !is_valid_database_name(database)
         {
             return Err(CommandError::new(tr(
@@ -191,7 +190,7 @@ impl CreateMssql {
 
         // Saved before SQL Server is ready, so `delete` can remove the
         // container even if SQL Server never comes up.
-        let saved = config.update(|config| {
+        let saved: Result<_, ConfigError> = config.update(|config| {
             let previous_context = config.current_context.clone();
             let name = config.add_container_context(new_context(container_id.as_str()))?;
             Ok((name, previous_context))
@@ -219,7 +218,7 @@ impl CreateMssql {
             ),
         }
 
-        out.info(&tr("modern.create.sa_disabled", &[("user", &username)]));
+        out.info(&tr("modern.create.creating_user", &[("user", &username)]));
         let mut sql = env.sql.connect(&SqlLogin {
             address: "127.0.0.1".to_string(),
             port,
@@ -263,6 +262,18 @@ impl CreateMssql {
         ]);
         out.info_with_examples(&tr("modern.create.ready", &[("port", &port)]), &examples);
         Ok(())
+    }
+
+    /// `--using`, unless it is empty, which go-sqlcmd treats as not given.
+    fn using(&self) -> Option<&str> {
+        self.using.as_deref().filter(|using| !using.is_empty())
+    }
+
+    /// `--user-database`, unless it is empty, which go-sqlcmd treats as not given.
+    fn user_database(&self) -> Option<&str> {
+        self.user_database
+            .as_deref()
+            .filter(|database| !database.is_empty())
     }
 
     fn generate_password(&self) -> Result<String, SecretError> {
@@ -334,11 +345,11 @@ impl CreateMssql {
         password: &str,
         out: &mut Output,
     ) -> Result<(), CommandError> {
-        let default_database = self.user_database.as_deref().unwrap_or("master");
-        if let Some(database) = &self.user_database {
+        let default_database = self.user_database().unwrap_or("master");
+        if let Some(database) = self.user_database() {
             out.info(&tr(
                 "modern.create.creating_database",
-                &[("database", database)],
+                &[("database", &database)],
             ));
             query(
                 sql,
@@ -379,7 +390,8 @@ impl CreateMssql {
             out,
         )?;
         query(sql, "ALTER LOGIN [sa] DISABLE", out)?;
-        if self.user_database.is_some() {
+        out.info(&tr("modern.create.sa_disabled_done", &[]));
+        if self.user_database().is_some() {
             query(
                 sql,
                 &format!(
@@ -521,7 +533,7 @@ fn percent_decode(text: &str) -> Option<String> {
 
 /// `command` with `--sqlconfig` naming `path`, unless that is where sqlcmd
 /// looks anyway.
-fn with_sqlconfig(command: &str, path: &Path) -> String {
+pub(super) fn with_sqlconfig(command: &str, path: &Path) -> String {
     if path == ConfigFile::default_path() {
         return command.to_string();
     }
@@ -574,16 +586,28 @@ fn restore_database(
     // Fails when the folder exists, which is no reason to stop.
     env.runtime.exec(container, &["mkdir", BACKUP_FOLDER])?;
     let destination = format!("{BACKUP_FOLDER}/{file}");
-    let download = env
-        .runtime
-        .exec(container, &["wget", "-O", &destination, url])?;
+    // The URL can carry a signature, so it reaches the container in its
+    // environment and not on a command line.
+    let download = env.runtime.exec_with_env(
+        container,
+        &[
+            EnvVar::new("BACKUP_URL", url),
+            EnvVar::new("BACKUP_FILE", &destination),
+        ],
+        &["sh", "-c", r#"wget -O "$BACKUP_FILE" "$BACKUP_URL""#],
+    )?;
     if download.exit_code != Some(0) {
+        let base_url = url.split('?').next().unwrap_or(url);
+        let reason = download
+            .stderr
+            .replace(url.as_str(), "<backup URL>")
+            .replace(base_url, "<backup URL>");
         return Err(CommandError::caused_by(
             tr(
                 "modern.create.download_into_container_failed",
                 &[("file", file)],
             ),
-            download.stderr.trim(),
+            reason.trim(),
         ));
     }
 
@@ -600,18 +624,41 @@ fn restore_database(
     )
 }
 
+/// The start of the names the restored files get: the database's name with
+/// everything that is not a letter, digit, `_` or `-` replaced, so that a name
+/// with a path separator in it cannot move the files.
+fn file_prefix(database: &str) -> String {
+    let prefix: String = database
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if prefix.is_empty() {
+        "db".to_string()
+    } else {
+        prefix
+    }
+}
+
 /// T-SQL that restores `file` in the backup folder as `database`, moving each
 /// of the backup's files to the folder where the container's SQL Server keeps
 /// its own, under names made from the database's, whatever the paths in the
 /// backup were.
 fn restore_script(database: &str, file: &str) -> String {
     let path = quote_escape(&format!("{BACKUP_FOLDER}/{file}"));
+    let prefix = file_prefix(database);
     let database = quote_escape(database);
     format!(
         r"SET NOCOUNT ON;
 
 DECLARE @backup NVARCHAR(MAX) = N'{path}'
 DECLARE @database NVARCHAR(MAX) = N'{database}'
+DECLARE @prefix NVARCHAR(MAX) = N'{prefix}'
 DECLARE @quotedBackup NVARCHAR(MAX) = REPLACE(@backup, N'''', N'''''')
 DECLARE @sql NVARCHAR(MAX)
 
@@ -648,7 +695,7 @@ EXEC(@sql)
 
 SET @sql = N'RESTORE DATABASE [' + REPLACE(@database, N']', N']]') + N'] FROM DISK = N''' + @quotedBackup + N''' WITH '
 SELECT @sql = @sql + NCHAR(13) + N' MOVE N''' + REPLACE(LogicalName, N'''', N'''''') + N''' TO N'''
-    + REPLACE(N'{DATA_FOLDER}/' + @database + N'_' + CAST(FileID AS NVARCHAR(20))
+    + REPLACE(N'{DATA_FOLDER}/' + @prefix + N'_' + CAST(FileID AS NVARCHAR(20))
         + CASE WHEN [Type] = 'L' THEN N'.ldf' WHEN FileID = 1 THEN N'.mdf' ELSE N'.ndf' END, N'''', N'''''')
     + N''','
 FROM @fileListTable
@@ -773,7 +820,8 @@ mod tests {
             &format!(
                 "Created context \"mssql\" in \"{config_file}\", configuring user account...\n"
             ),
-            "Disabled \"sa\" account (and rotated \"sa\" password). Creating user \"alice\"\n",
+            "Creating user \"alice\"\n",
+            "Disabled \"sa\" account (and rotated \"sa\" password)\n",
             "(server message)\n",
             "Now ready for client connections on port 1433\n",
             "Run a query:",
@@ -1036,11 +1084,23 @@ mod tests {
             mkdir,
             &format!("exec {CONTAINER_ID} mkdir /var/opt/mssql/backup")
         );
+        // The URL is in the environment, not in the command.
         assert_eq!(
             wget,
-            &format!(
-                "exec {CONTAINER_ID} wget -O /var/opt/mssql/backup/Sales.bak https://example.com/dbs/Sales.bak"
-            )
+            &format!("exec {CONTAINER_ID} sh -c wget -O \"$BACKUP_FILE\" \"$BACKUP_URL\"")
+        );
+        assert_eq!(
+            harness.runtime.exec_envs.borrow().last().unwrap(),
+            &[
+                (
+                    "BACKUP_URL".to_string(),
+                    "https://example.com/dbs/Sales.bak".to_string()
+                ),
+                (
+                    "BACKUP_FILE".to_string(),
+                    "/var/opt/mssql/backup/Sales.bak".to_string()
+                ),
+            ]
         );
         let queries = harness.queries();
         let restore = &queries[queries.len() - 2];
@@ -1154,12 +1214,12 @@ mod tests {
             &["--using", "https://example.com/My%20Sales.bak,sales.bak"],
         )
         .unwrap();
-        let events = harness.runtime.events();
-        assert!(
-            events.iter().any(|event| event.ends_with(
-                "wget -O /var/opt/mssql/backup/My Sales.bak https://example.com/My%20Sales.bak"
-            )),
-            "{events:?}"
+        assert_eq!(
+            harness.runtime.exec_envs.borrow().last().unwrap()[1],
+            (
+                "BACKUP_FILE".to_string(),
+                "/var/opt/mssql/backup/My Sales.bak".to_string()
+            )
         );
         assert_eq!(
             harness.queries().last().unwrap(),
@@ -1208,8 +1268,60 @@ mod tests {
         // The names reach the statements the script builds through variables.
         assert!(script.contains("REPLACE(@backup, N'''', N'''''')"));
         assert!(script.contains("REPLACE(@database, N']', N']]')"));
-        assert!(script.contains("/var/opt/mssql/data/' + @database + N'_' + CAST(FileID"));
+        assert!(script.contains("/var/opt/mssql/data/' + @prefix + N'_' + CAST(FileID"));
         assert!(!script.contains("RIGHT(PhysicalName"));
+    }
+
+    #[test]
+    fn a_database_name_with_separators_does_not_move_the_restored_files() {
+        let script = restore_script("../etc/x", "f.bak");
+        assert!(
+            script.contains("DECLARE @prefix NVARCHAR(MAX) = N'___etc_x'"),
+            "{script}"
+        );
+        assert_eq!(file_prefix(""), "db");
+        assert_eq!(file_prefix("Sales-2_db"), "Sales-2_db");
+    }
+
+    #[test]
+    fn a_failed_download_does_not_repeat_the_url_in_the_error() {
+        let mut harness = accepted();
+        harness.runtime.exec_results.borrow_mut().extend([
+            ExecOutput {
+                exit_code: Some(0),
+                ..ExecOutput::default()
+            },
+            ExecOutput {
+                exit_code: Some(8),
+                stderr: "--2026-- https://example.com/Sales.bak\nHTTP 403\n".into(),
+                ..ExecOutput::default()
+            },
+        ]);
+        let error = run(&mut harness, &["--using", "https://example.com/Sales.bak"]).unwrap_err();
+        assert!(!error.message().contains("example.com"), "{error}");
+        assert!(error.message().contains("<backup URL>"), "{error}");
+    }
+
+    #[test]
+    fn empty_using_and_user_database_are_the_same_as_not_given() {
+        let mut harness = accepted();
+        run(&mut harness, &["--using", "", "--user-database", ""]).unwrap();
+        assert!(
+            !harness
+                .queries()
+                .iter()
+                .any(|query| query.contains("CREATE DATABASE") || query.contains("RESTORE"))
+        );
+    }
+
+    #[test]
+    fn sa_is_reported_disabled_only_once_it_is() {
+        let mut harness = accepted();
+        *harness.sql.fail_on.borrow_mut() = Some("ALTER LOGIN [sa] DISABLE");
+        run(&mut harness, &[]).unwrap_err();
+        let printed = harness.printed();
+        assert!(printed.contains("Creating user \"alice\"\n"), "{printed}");
+        assert!(!printed.contains("Disabled"), "{printed}");
     }
 
     #[test]

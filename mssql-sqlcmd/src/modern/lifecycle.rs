@@ -3,9 +3,12 @@
 
 //! `sqlcmd start`, `stop` and `delete`: the current context's container.
 
+use std::path::Path;
+
 use clap::Args;
 
-use super::config::ConfigFile;
+use super::config::{ConfigFile, SqlConfig};
+use super::create::with_sqlconfig;
 use super::environment::Environment;
 use super::error::{CommandError, HintExample};
 use super::output::Output;
@@ -103,6 +106,21 @@ fn current_container(
     })
 }
 
+/// The container the context called `name` runs in, if it has one.
+fn container_of(config: &SqlConfig, name: &str) -> Result<Option<CurrentContainer>, CommandError> {
+    let Some(endpoint) = config.endpoint_of(name) else {
+        return Ok(None);
+    };
+    let Some(container) = endpoint.container() else {
+        return Ok(None);
+    };
+    Ok(Some(CurrentContainer {
+        context: name.to_string(),
+        image: container.image.clone(),
+        id: ContainerId::new(&container.id)?,
+    }))
+}
+
 impl Delete {
     /// Removes the current context, and its container with it.
     pub fn run(
@@ -118,17 +136,39 @@ impl Delete {
             return Err(CommandError::new(tr("modern.delete.no_endpoints", &[])));
         }
         let name = config.config().current_context.clone();
-        if config.config().current()?.endpoint.container().is_some() {
-            match config.config().context_sharing_endpoint(&name) {
-                Some(other) => out.info(&tr(
-                    "modern.delete.container_shared",
-                    &[("context", &other)],
-                )),
-                None => self.remove_container(env, config, out)?,
+        let config_path = config.path().to_path_buf();
+        config.config().current()?;
+        let planned = container_of(config.config(), &name)?;
+        let shared = config
+            .config()
+            .context_sharing_endpoint(&name)
+            .map(str::to_string);
+        match (&planned, &shared) {
+            (Some(container), None) => self.confirm(env, container, out)?,
+            (Some(_), Some(other)) => {
+                out.info(&tr("modern.delete.container_shared", &[("context", other)]))
             }
+            _ => {}
         }
 
+        // What was confirmed is checked again under the lock, which stays
+        // taken until the context is gone: another command could have replaced
+        // the context while the question waited.
         config.update(|config| {
+            let changed = || CommandError::new(tr("modern.delete.changed", &[("context", &name)]));
+            if config.endpoint_of(&name).is_none() {
+                return Err(changed());
+            }
+            let now = container_of(config, &name)?;
+            let still_shared = config.context_sharing_endpoint(&name).map(str::to_string);
+            if now.as_ref().map(|c| c.id.as_str()) != planned.as_ref().map(|c| c.id.as_str())
+                || still_shared != shared
+            {
+                return Err(changed());
+            }
+            if let (Some(container), None) = (&now, &still_shared) {
+                self.remove_container(env, container, &config_path, out)?;
+            }
             config.remove_context(&name);
             Ok(())
         })?;
@@ -145,25 +185,34 @@ impl Delete {
         Ok(())
     }
 
+    fn confirm(
+        &self,
+        env: &Environment<'_>,
+        container: &CurrentContainer,
+        out: &mut Output,
+    ) -> Result<(), CommandError> {
+        if self.yes {
+            return Ok(());
+        }
+        // The command waits for the answer, so the question is always shown.
+        out.line(&tr(
+            "modern.delete.confirm",
+            &[("context", &container.context)],
+        ));
+        let answer = env.prompt.answer()?;
+        if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+            return Err(CommandError::new(tr("modern.delete.cancelled", &[])));
+        }
+        Ok(())
+    }
+
     fn remove_container(
         &self,
         env: &Environment<'_>,
-        config: &ConfigFile,
+        current: &CurrentContainer,
+        config_path: &Path,
         out: &mut Output,
     ) -> Result<(), CommandError> {
-        let current = current_container(config, "modern.stop.hint_create")?;
-        if !self.yes {
-            // The command waits for the answer, so the question is always shown.
-            out.line(&tr(
-                "modern.delete.confirm",
-                &[("context", &current.context)],
-            ));
-            let answer = env.prompt.answer()?;
-            if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
-                return Err(CommandError::new(tr("modern.delete.cancelled", &[])));
-            }
-        }
-
         // go-sqlcmd looks for the container among the running ones only, so a
         // stopped container is treated as gone and is left behind.
         let running = env
@@ -172,7 +221,7 @@ impl Delete {
             .is_some_and(|state| state.running);
         if running && !self.force {
             out.info(&tr("modern.delete.verifying", &[]));
-            user_database_safety_check(env, &current.id)?;
+            user_database_safety_check(env, &current.id, config_path)?;
         }
 
         out.info(&tr(
@@ -216,6 +265,7 @@ fn no_current_context() -> CommandError {
 fn user_database_safety_check(
     env: &Environment<'_>,
     container: &ContainerId,
+    config_path: &Path,
 ) -> Result<(), CommandError> {
     let found = env
         .runtime
@@ -256,7 +306,13 @@ fn user_database_safety_check(
                 "modern.delete.hint_drop_database",
                 &[(
                     "command",
-                    &"`sqlcmd query \"use master; DROP DATABASE [<database_name>]\"`",
+                    &format!(
+                        "`{}`",
+                        with_sqlconfig(
+                            "sqlcmd query \"use master; DROP DATABASE [<database_name>]\"",
+                            config_path
+                        )
+                    ),
                 )],
             ),
             tr("modern.delete.hint_force", &[("flag", &"--force")]),
@@ -447,6 +503,7 @@ mod tests {
                 password_encryption: PasswordEncryption::None,
             })
             .unwrap();
+        harness.config.save().unwrap();
         let delete_yes = Delete {
             yes: true,
             force: true,
@@ -675,6 +732,58 @@ mod tests {
     }
 
     #[test]
+    fn a_context_replaced_while_the_question_waits_is_not_deleted() {
+        let mut harness = with_context("mssql", 1433);
+        let path = harness.config.path().to_path_buf();
+        // Another command answers the same name with another container
+        // before this one's confirmation comes back.
+        harness.prompt = super::super::testing::FakePrompt("y");
+        let mut other = ConfigFile::open(&path).unwrap();
+        other
+            .update(|config| {
+                config.remove_context("mssql");
+                config.add_container_context(NewContainerContext {
+                    context_name: "mssql",
+                    image: "img",
+                    port: 1500,
+                    container_id: "beef",
+                    username: "bob",
+                    password: "x",
+                    password_encryption: PasswordEncryption::None,
+                })
+            })
+            .unwrap();
+        // This command still holds what the file held before.
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Context \"mssql\" changed while waiting, nothing was deleted"
+        );
+        assert!(harness.runtime.events().is_empty());
+        let saved = ConfigFile::open(&path).unwrap();
+        assert_eq!(saved.config().contexts.len(), 1);
+        assert_eq!(saved.config().users[0].name, "bob@mssql");
+    }
+
+    #[test]
+    fn the_hint_for_a_user_database_names_a_config_that_is_not_the_default() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, "/data/Sales.mdf"]));
+        let error = confirm_delete(&mut harness).unwrap_err();
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions");
+        };
+        assert!(
+            hints[0].contains(&format!("--sqlconfig {}", harness.config.path().display())),
+            "{hints:?}"
+        );
+    }
+
+    #[test]
     fn the_system_databases_are_not_user_databases() {
         let mut harness = with_context("mssql", 1433);
         harness
@@ -730,6 +839,7 @@ mod tests {
     fn delete_without_a_container_removes_just_the_context() {
         let mut harness = with_context("mssql", 1433);
         harness.config.config_mut().endpoints[0].asset = None;
+        harness.config.save().unwrap();
         delete(&mut harness, &Delete::default()).unwrap();
         assert!(harness.runtime.events().is_empty());
         assert!(harness.config.config().contexts.is_empty());

@@ -166,7 +166,19 @@ pub trait ContainerRuntime {
     ) -> Result<LogWait, ContainerError>;
 
     /// Runs `command` in the running container.
-    fn exec(&self, id: &ContainerId, command: &[&str]) -> Result<ExecOutput, ContainerError>;
+    fn exec(&self, id: &ContainerId, command: &[&str]) -> Result<ExecOutput, ContainerError> {
+        self.exec_with_env(id, &[], command)
+    }
+
+    /// Runs `command` in the running container with `env` set. The values go
+    /// to the runtime in its own environment, not on a command line other
+    /// users can read.
+    fn exec_with_env(
+        &self,
+        id: &ContainerId,
+        env: &[EnvVar],
+        command: &[&str],
+    ) -> Result<ExecOutput, ContainerError>;
 
     /// Creates and starts a container. One that fails to start is removed, as
     /// nothing has recorded it yet and nobody could delete it later.
@@ -174,9 +186,12 @@ pub trait ContainerRuntime {
         let id = self.create(spec)?;
         if let Err(error) = self.start(&id) {
             if let Err(cleanup) = self.remove(&id) {
-                tracing::warn!(
-                    "could not remove container {id} after it failed to start: {cleanup}"
-                );
+                return Err(ContainerError::LeftBehind {
+                    program: self.kind().program().to_string(),
+                    id: id.to_string(),
+                    start: error.to_string(),
+                    cleanup: cleanup.to_string(),
+                });
             }
             return Err(error);
         }

@@ -95,21 +95,25 @@ pub fn is_modern_command(argument: &str) -> bool {
 
 /// Runs the command the user asked for.
 pub fn dispatch(cli: &Cli, env: &Environment<'_>, out: &mut Output) -> Result<(), CommandError> {
-    let path = cli
-        .sqlconfig
-        .clone()
-        .unwrap_or_else(ConfigFile::default_path);
-    let mut config = ConfigFile::open(path)?;
+    let open = || {
+        let path = cli
+            .sqlconfig
+            .clone()
+            .unwrap_or_else(ConfigFile::default_path);
+        ConfigFile::open(path)
+    };
+    // Only the commands that use the file open it: listing tags does not need
+    // one, and works when the file is unreadable.
     match &cli.command {
         Command::Create {
             target: CreateTarget::Mssql(mssql),
         } => match mssql.command {
             Some(MssqlCommand::GetTags) => tags::get_tags(out),
-            None => mssql.options.run(env, &mut config, out),
+            None => mssql.options.run(env, &mut open()?, out),
         },
-        Command::Start => lifecycle::start(env, &config, out),
-        Command::Stop => lifecycle::stop(env, &config, out),
-        Command::Delete(delete) => delete.run(env, &mut config, out),
+        Command::Start => lifecycle::start(env, &open()?, out),
+        Command::Stop => lifecycle::stop(env, &open()?, out),
+        Command::Delete(delete) => delete.run(env, &mut open()?, out),
     }
 }
 

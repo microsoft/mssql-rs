@@ -6748,6 +6748,42 @@
           "expr": "command"
         }
       ]
+    },
+    {
+      "id": "modern.create.creating_user",
+      "message": "Creating user \"{user}\"",
+      "translation": "Creating user \"{user}\"",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.sa_disabled_done",
+      "message": "Disabled \"sa\" account (and rotated \"sa\" password)",
+      "translation": "Disabled \"sa\" account (and rotated \"sa\" password)",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.changed",
+      "message": "Context \"{context}\" changed while waiting, nothing was deleted",
+      "translation": "Context \"{context}\" changed while waiting, nothing was deleted",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
     }
   ]
 }

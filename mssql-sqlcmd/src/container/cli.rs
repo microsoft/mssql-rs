@@ -13,8 +13,8 @@ use std::time::Duration;
 use super::error::ContainerError;
 use super::process::{CommandOutput, CommandRunner, Invocation, StreamEnd, SystemRunner};
 use super::runtime::{
-    ContainerId, ContainerRuntime, ContainerState, ExecOutput, LogWait, Platform, PortBinding,
-    RunSpec, RuntimeKind,
+    ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait, Platform,
+    PortBinding, RunSpec, RuntimeKind,
 };
 
 /// A container tool run through `runner`.
@@ -202,12 +202,24 @@ impl<R: CommandRunner> ContainerRuntime for CliRuntime<R> {
         }
     }
 
-    fn exec(&self, id: &ContainerId, command: &[&str]) -> Result<ExecOutput, ContainerError> {
-        let invocation = self.invocation(
-            ["exec", id.as_str()]
-                .into_iter()
-                .chain(command.iter().copied()),
+    fn exec_with_env(
+        &self,
+        id: &ContainerId,
+        env: &[EnvVar],
+        command: &[&str],
+    ) -> Result<ExecOutput, ContainerError> {
+        let mut args = vec!["exec".to_string()];
+        args.extend(
+            env.iter()
+                .flat_map(|var| ["--env".to_string(), var.name.clone()]),
         );
+        args.push(id.as_str().to_string());
+        args.extend(command.iter().map(|part| part.to_string()));
+        let mut invocation = self.invocation(args);
+        invocation.env = env
+            .iter()
+            .map(|var| (var.name.clone(), var.value.clone()))
+            .collect();
         tracing::trace!("running {invocation:?}");
         let output = self
             .runner
@@ -603,6 +615,39 @@ mod tests {
     }
 
     #[test]
+    fn exec_passes_the_environment_to_the_tool_and_not_on_the_command_line() {
+        let runner = FakeRunner::answering(succeeded(""));
+        runtime(&runner)
+            .exec_with_env(
+                &id(),
+                &[EnvVar::new("BACKUP_URL", "https://x/a.bak?sig=secret")],
+                &["sh", "-c", "wget \"$BACKUP_URL\""],
+            )
+            .unwrap();
+        let call = runner.only_call();
+        assert_eq!(
+            call.args,
+            [
+                "exec",
+                "--env",
+                "BACKUP_URL",
+                "0123abcd",
+                "sh",
+                "-c",
+                "wget \"$BACKUP_URL\""
+            ]
+        );
+        assert!(!call.args.join(" ").contains("secret"));
+        assert_eq!(
+            call.env,
+            [(
+                "BACKUP_URL".to_string(),
+                "https://x/a.bak?sig=secret".to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn run_removes_a_container_that_fails_to_start() {
         let runner = FakeRunner::default();
         runner.outputs.borrow_mut().extend([
@@ -616,6 +661,27 @@ mod tests {
         let calls = runner.calls.borrow();
         let verbs: Vec<&str> = calls.iter().map(|call| call.args[0].as_str()).collect();
         assert_eq!(verbs, ["create", "start", "rm"]);
+    }
+
+    #[test]
+    fn a_container_that_cannot_be_removed_either_is_named_in_the_error() {
+        let runner = FakeRunner::default();
+        runner.outputs.borrow_mut().extend([
+            Ok(succeeded("abc123\n")),
+            Ok(failed(1, "port is already allocated")),
+            Ok(failed(1, "daemon is busy")),
+        ]);
+        let error = runtime(&runner).run(&spec()).unwrap_err();
+        let text = error.to_string();
+        assert!(matches!(error, ContainerError::LeftBehind { .. }), "{text}");
+        for expected in [
+            "abc123",
+            "port is already allocated",
+            "daemon is busy",
+            "docker rm --force abc123",
+        ] {
+            assert!(text.contains(expected), "{expected} is not in {text}");
+        }
     }
 
     #[test]

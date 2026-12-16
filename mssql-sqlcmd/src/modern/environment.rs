@@ -53,11 +53,15 @@ impl UrlProbe for HttpProbe {
         };
         match client.head(url).send() {
             Ok(response) => {
-                tracing::trace!("HEAD {url} returned status {}", response.status());
+                tracing::trace!("the backup URL answered with status {}", response.status());
                 response.status() == reqwest::StatusCode::OK
             }
             Err(error) => {
-                tracing::trace!("HEAD {url} failed with {error}");
+                // The URL may carry a signature, which the error repeats.
+                tracing::trace!(
+                    "the backup URL could not be reached: {}",
+                    error.without_url()
+                );
                 false
             }
         }

@@ -15,8 +15,8 @@ use super::environment::{Environment, Prompt, UrlProbe};
 use super::output::{Output, Verbosity, tests::Captured};
 use super::sql::{SqlConnector, SqlError, SqlLogin, SqlSession};
 use crate::container::{
-    ContainerError, ContainerId, ContainerRuntime, ContainerState, ExecOutput, LogWait, Platform,
-    RunSpec, RuntimeKind,
+    ContainerError, ContainerId, ContainerRuntime, ContainerState, EnvVar, ExecOutput, LogWait,
+    Platform, RunSpec, RuntimeKind,
 };
 
 pub(crate) const CONTAINER_ID: &str = "c0ffee";
@@ -44,6 +44,8 @@ pub(crate) struct FakeRuntime {
     pub state: RefCell<Option<ContainerState>>,
     pub exec_results: RefCell<VecDeque<ExecOutput>>,
     pub fail: RefCell<Option<&'static str>>,
+    /// The environment each `exec` was given, in order.
+    pub exec_envs: RefCell<Vec<Vec<(String, String)>>>,
 }
 
 impl Default for FakeRuntime {
@@ -54,6 +56,7 @@ impl Default for FakeRuntime {
             state: RefCell::new(Some(ContainerState { running: true })),
             exec_results: RefCell::default(),
             fail: RefCell::default(),
+            exec_envs: RefCell::default(),
         }
     }
 }
@@ -124,7 +127,17 @@ impl ContainerRuntime for FakeRuntime {
         Ok(LogWait::Found)
     }
 
-    fn exec(&self, id: &ContainerId, command: &[&str]) -> Result<ExecOutput, ContainerError> {
+    fn exec_with_env(
+        &self,
+        id: &ContainerId,
+        env: &[EnvVar],
+        command: &[&str],
+    ) -> Result<ExecOutput, ContainerError> {
+        self.exec_envs.borrow_mut().push(
+            env.iter()
+                .map(|var| (var.name.clone(), var.value.clone()))
+                .collect(),
+        );
         self.record("exec", format!("exec {id} {}", command.join(" ")))?;
         Ok(self
             .exec_results

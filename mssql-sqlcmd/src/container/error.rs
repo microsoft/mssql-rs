@@ -38,6 +38,17 @@ pub enum ContainerError {
     #[error("a container id must not be empty")]
     EmptyId,
 
+    /// A container that failed to start could not be removed either.
+    #[error(
+        "container {id} could not be started ({start}) and could not be removed ({cleanup}); remove it with `{program} rm --force {id}`"
+    )]
+    LeftBehind {
+        program: String,
+        id: String,
+        start: String,
+        cleanup: String,
+    },
+
     /// A command did not finish within the time it was given.
     #[error("`{operation}` did not finish within {after:?}")]
     TimedOut {

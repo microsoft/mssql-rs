@@ -209,6 +209,14 @@ impl SqlConfig {
         }
     }
 
+    /// The endpoint of the context called `name`.
+    pub fn endpoint_of(&self, name: &str) -> Option<&Endpoint> {
+        let context = self.contexts.iter().find(|context| context.name == name)?;
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == context.context.endpoint)
+    }
+
     /// Another context that uses the endpoint the context called `name` does.
     pub fn context_sharing_endpoint(&self, name: &str) -> Option<&str> {
         let endpoint = &self

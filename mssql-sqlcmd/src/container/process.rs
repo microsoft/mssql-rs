@@ -150,6 +150,11 @@ impl CommandRunner for SystemRunner {
 
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let end = loop {
+            // Checked first: a child that writes faster than the handler
+            // reads would otherwise always have a line waiting.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break StreamEnd::TimedOut;
+            }
             let line = match deadline {
                 Some(deadline) => {
                     lines.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -335,6 +340,25 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.end, StreamEnd::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_stops_at_the_time_limit_even_when_lines_keep_coming() {
+        let started = Instant::now();
+        let outcome = SystemRunner
+            .stream(
+                &shell("", "while :; do echo line; done"),
+                Some(Duration::from_millis(300)),
+                &mut |_| {
+                    // Slower than the child writes, so a line is always queued.
+                    thread::sleep(Duration::from_millis(5));
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.end, StreamEnd::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
