@@ -158,6 +158,23 @@ Cancellation settlement and a pool's replacement login can add time; this is not
 an end-to-end pool-checkout deadline. A connection that cannot finish cancellation
 is retired rather than returned with an unsynchronized response stream.
 
+## Idle session recovery diagnostics
+
+When an idle connection breaks before a statement is sent, read all records
+with `SQLGetDiagRec`. The first error is `08S01` (communication link failure).
+If recovery exhausts its retries, the next record is `IMC01`. A later command
+can try recovery again.
+
+If the driver rejects a replacement login, the second record identifies a
+missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),
+a changed server major version (`IMC04`) or a changed encryption level (`IMC07`).
+A MARS mismatch reports only `08S01`. In all five cases, subsequent commands
+that require recovery return `IMC06` alone without another login. Reconnect
+before issuing more commands.
+
+An active transaction, an open batch or server state that prevents recovery
+leaves the communication failure at `08S01` without a recovery detail.
+
 ## Descriptors
 
 Binding and descriptor APIs share the same records. Freeing an explicit

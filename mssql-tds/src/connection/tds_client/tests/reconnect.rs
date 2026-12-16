@@ -182,20 +182,23 @@ async fn check_and_reconnect_skips_when_retry_count_zero() {
 
 #[tokio::test]
 async fn check_and_reconnect_returns_error_when_dead_and_not_recoverable() {
-    let mut client = create_test_client();
-    client.recovery_context.session_recovery_negotiated = true;
-    client.transport.close_transport().await.unwrap();
-    // Make it not recoverable by starting a transaction
-    client.execution_context.set_transaction_descriptor(42);
+    for block in [
+        |c: &mut TdsClient| c.execution_context.set_transaction_descriptor(42),
+        |c: &mut TdsClient| c.execution_context.set_has_open_batch(true),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.update_state(5, 1, false, vec![1]),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.master_recovery_disabled = true,
+    ] {
+        let mut client = create_test_client();
+        client.recovery_context.session_recovery_negotiated = true;
+        client.transport.close_transport().await.unwrap();
+        block(&mut client);
 
-    let result = client.check_and_reconnect(Some(5), None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Connection is dead"),
-        "Expected ConnectionClosed, got: {err}"
-    );
-    assert_eq!(client.requests_admitted(), 0);
+        for _ in 0..2 {
+            let err = client.check_and_reconnect(Some(5), None).await.unwrap_err();
+            assert!(matches!(err, crate::error::Error::ConnectionClosed(_)), "{err:?}");
+        }
+        assert_eq!(client.requests_admitted(), 0);
+    }
 }
 
 #[tokio::test]

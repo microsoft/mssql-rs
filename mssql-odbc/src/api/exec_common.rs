@@ -860,9 +860,9 @@ pub(super) fn fail_with_tds(
 
 /// Releases a statement's pending orphaned prepared handle (from a re-prepare,
 /// rebind, or `SQLExecDirect` supersede) via `sp_unprepare`, using the already
-/// claimed `client`. Best-effort except for cancellation: other failures are logged — a
-/// leaked handle is freed when the connection closes, and must not fail the
-/// caller's execution.
+/// claimed `client`. Best-effort except for cancellation and recovery failures:
+/// retrying in the caller would mask the failed login's diagnostics or spend a
+/// second retry budget.
 ///
 /// A statement the client no longer holds a handle for is skipped inside
 /// `unprepare`: a transparent reconnect already discarded it server-side, so an
@@ -906,13 +906,19 @@ pub(super) fn flush_pending_unprepare(
                 .cancel(cancel),
         ),
     ) {
-        if matches!(e, TdsError::OperationCancelledError(_)) {
+        if matches!(
+            e,
+            TdsError::OperationCancelledError(_)
+                | TdsError::SessionRecoveryFailed { .. }
+                | TdsError::ReconnectionValidationFailed { .. }
+                | TdsError::SessionRecoveryDisabled
+        ) {
             // Unprepare retains an unsent handle, but forgets one whose send
             // was attempted. Retrying this id is safe: absent handles are skipped.
             if let Ok(mut state) = stmt.inner.lock() {
                 state.pending_unprepare = Some(handle);
             } else {
-                error!("{op}: stmt mutex poisoned restoring cancelled orphan cleanup");
+                error!("{op}: stmt mutex poisoned restoring pending orphan cleanup");
             }
             return Err(e);
         }

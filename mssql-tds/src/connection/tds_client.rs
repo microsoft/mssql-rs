@@ -1078,7 +1078,9 @@ impl TdsClient {
                     if let Err(validation_err) =
                         self.recovery_context.validate_reconnection(&new_settings)
                     {
-                        // Close the new transport — it's unusable
+                        // msodbcsql's Recover calls OnFatalError here, but not
+                        // on retry exhaustion. Never try another replacement.
+                        self.recovery_context.validation_failed = true;
                         let mut transport = new_transport;
                         transport.abort_transport();
                         info!("Reconnection validation failed");
@@ -1724,7 +1726,8 @@ impl TdsClient {
     /// # Errors
     /// Returns [`Error::ConnectionClosed`](crate::error::Error::ConnectionClosed)
     /// when the socket is dead but the session state forbids recovery (e.g. an
-    /// open transaction), and propagates any error raised by the underlying
+    /// open transaction), [`Error::SessionRecoveryDisabled`](crate::error::Error::SessionRecoveryDisabled)
+    /// after a prior validation failure, and propagates any error raised by the underlying
     /// `reconnect()` attempt (including a timed-out or cancelled reconnect).
     pub(crate) async fn check_and_reconnect(
         &mut self,
@@ -1811,6 +1814,9 @@ impl TdsClient {
             .recovery_context
             .is_recovery_possible(&self.execution_context)
         {
+            if self.recovery_context.validation_failed {
+                return Err(crate::error::Error::SessionRecoveryDisabled);
+            }
             return Err(crate::error::Error::ConnectionClosed(
                 "Connection is dead and session state does not allow recovery".to_string(),
             ));

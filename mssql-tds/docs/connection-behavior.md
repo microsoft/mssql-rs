@@ -274,6 +274,18 @@ opening. Cancellation and permanent login, TLS or configuration errors propagate
 without further retries or retry-exhaustion wrapping. Successful recovery invalidates
 session-bound prepared handles and restores only protocol-supported state.
 
+Exhausting transient retries returns `Error::SessionRecoveryFailed`. A later
+command can try again. In contrast, if a replacement login does not acknowledge
+recovery or changes the TDS version, server major version, encryption level or
+MARS setting, the client rejects it permanently. `is_session_recovery_enabled()`
+then returns `false`. Subsequent commands that would attempt recovery return
+`Error::SessionRecoveryDisabled` without another login. Open a new connection.
+
+Code matching `Error::ReconnectionValidationFailed(message)` must now match
+`Error::ReconnectionValidationFailed { kind, message }` and handle the new
+`Error::SessionRecoveryDisabled` variant. Use `mssql_tds::error::ReconnectionValidationKind`
+to identify the first failed check without parsing the message.
+
 Pool-owned initialization, reset and return cleanup do not reconnect instead of
 validating the existing session. A dead session or missing reset acknowledgement
 requires discard. Application recovery retains its original pool slot and
