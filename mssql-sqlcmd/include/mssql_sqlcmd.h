@@ -519,6 +519,25 @@ int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_diagnostics_run(
    when no diagnosis is running, and never cancels a later one. 32-bit builds
    return MSSQL_SQLCMD_UNSUPPORTED. */
 int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_diagnostics_cancel(void);
+
+/* Modern commands: create, start, stop and delete, which make and manage SQL
+   Server containers, as go-sqlcmd's do. Native sqlcmd hands them the command
+   line when its first argument names one. 32-bit builds have none. */
+
+/* 1 when argument, the first on sqlcmd's command line, names a modern command
+   (create, install, start, stop, delete, uninstall, drop, remove), else 0. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_modern_is_command(MssqlSqlcmdText argument);
+
+/* Runs the modern command on the count arguments, the program's name first.
+   The command prints what it has to say, and the exit code of the process is
+   stored in exit_code. Returns MSSQL_SQLCMD_OK when the command ran, whatever
+   its exit code; MSSQL_SQLCMD_NULL_ARGUMENT for a null pointer;
+   MSSQL_SQLCMD_INTERNAL_ERROR (exit code 1) when it panicked; and
+   MSSQL_SQLCMD_UNSUPPORTED in a 32-bit build. */
+int32_t MSSQL_SQLCMD_CALL mssql_sqlcmd_modern_run(
+    const MssqlSqlcmdText* arguments,
+    size_t count,
+    int32_t* exit_code);
 #ifdef __cplusplus
 }
 #endif

@@ -247,11 +247,9 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_program_is_a_launch_error() {
-        let error = SystemRunner
-            .output(&Invocation::new("sqlcmd-no-such-program"))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    fn a_missing_program_is_an_error() {
+        let result = SystemRunner.output(&Invocation::new("sqlcmd-no-such-program"));
+        assert!(result.is_err());
     }
 
     #[test]

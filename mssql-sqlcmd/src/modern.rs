@@ -42,6 +42,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    // Usage and errors name the program as go-sqlcmd does, not by the path it
+    // was started from.
+    let arguments = arguments
+        .into_iter()
+        .enumerate()
+        .map(|(index, argument)| match index {
+            0 => OsString::from("sqlcmd"),
+            _ => argument.into(),
+        });
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -72,4 +81,42 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_succeeds() {
+        assert_eq!(run(["sqlcmd.exe", "create", "mssql", "--help"]), 0);
+    }
+
+    #[test]
+    fn a_command_line_that_does_not_parse_exits_with_one() {
+        assert_eq!(run(["sqlcmd", "start", "unexpected"]), 1);
+        assert_eq!(
+            run([
+                "sqlcmd",
+                "create",
+                "mssql",
+                "--password-encryption",
+                "rot13"
+            ]),
+            1
+        );
+    }
+
+    #[test]
+    fn a_command_that_fails_exits_with_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let config = folder.path().join("sqlconfig");
+        let arguments = ["sqlcmd", "start", "--sqlconfig", config.to_str().unwrap()];
+        // No context: the command stops before it reaches a container tool.
+        assert_eq!(run(arguments), 1);
+        assert!(
+            config.exists(),
+            "the config file is made, as go-sqlcmd makes it"
+        );
+    }
 }

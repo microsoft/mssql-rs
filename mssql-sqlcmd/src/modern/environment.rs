@@ -77,11 +77,15 @@ impl Prompt for StdinPrompt {
                 "unexpected end of input",
             ));
         }
-        line.split_whitespace()
-            .next()
-            .map(str::to_string)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unexpected newline"))
+        first_word(&line)
     }
+}
+
+fn first_word(line: &str) -> io::Result<String> {
+    line.split_whitespace()
+        .next()
+        .map(str::to_string)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unexpected newline"))
 }
 
 /// Whether nothing answers on `port` of this computer: a connection that
@@ -108,9 +112,64 @@ pub fn os_user() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::thread;
 
     use super::*;
+
+    /// Answers one request with `response` and returns the request's first line.
+    fn serve_once(response: &'static str) -> (String, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/backup.bak", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 2048];
+            let read = stream.read(&mut buffer).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&buffer[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn a_file_served_with_200_exists() {
+        let (url, server) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(HttpProbe.exists(&url));
+        assert_eq!(server.join().unwrap(), "HEAD /backup.bak HTTP/1.1");
+    }
+
+    #[test]
+    fn any_other_answer_means_the_file_is_not_there() {
+        let (url, server) =
+            serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert!(!HttpProbe.exists(&url));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_has_no_file() {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert!(!HttpProbe.exists(&format!("http://127.0.0.1:{port}/backup.bak")));
+    }
+
+    #[test]
+    fn the_answer_is_the_first_word_typed() {
+        assert_eq!(first_word("  Yes please\n").unwrap(), "Yes");
+        assert_eq!(
+            first_word("\n").unwrap_err().to_string(),
+            "unexpected newline"
+        );
+    }
 
     #[test]
     fn a_port_something_listens_on_is_not_free() {

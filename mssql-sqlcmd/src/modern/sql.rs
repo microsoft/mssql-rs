@@ -145,3 +145,107 @@ async fn run_batch(client: &mut TdsClient, text: &str, out: &mut Output) -> Resu
         result = client.advance().await?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use mssql_mock_tds::MockTdsServer;
+
+    use super::super::output::{Verbosity, tests::output};
+    use super::*;
+
+    /// A mock TDS server on a thread of its own, and how to stop it.
+    struct MockServer {
+        port: u16,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start() -> Self {
+            let (address, received) = std::sync::mpsc::channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let thread = thread::spawn(move || {
+                let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                    address.send(server.local_addr().port()).unwrap();
+                    let _ = server.run_with_shutdown(stopped).await;
+                });
+            });
+            Self {
+                port: received.recv().unwrap(),
+                stop: Some(stop),
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn login(port: u16) -> SqlLogin {
+        SqlLogin {
+            address: "127.0.0.1".to_string(),
+            port,
+            username: "sa".to_string(),
+            password: "not-a-real-password".to_string(),
+            database: "master".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_batch_runs_over_a_sql_login() {
+        let server = MockServer::start();
+        let mut session = TdsConnector.connect(&login(server.port)).unwrap();
+        let (mut out, printed) = output(Verbosity::INFO);
+        session.query("SELECT 1", &mut out).unwrap();
+        session.query("SELECT 2", &mut out).unwrap();
+        assert_eq!(printed.text(), "");
+    }
+
+    #[test]
+    fn a_server_that_is_not_there_is_a_connect_error_naming_it() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let Err(error) = TdsConnector.connect(&login(port)) else {
+            panic!("connected to nothing");
+        };
+        assert!(matches!(error, SqlError::Connect { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("unable to connect to tcp:127.0.0.1,{port}: ")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_login_leaves_the_password_out_of_debug() {
+        assert!(!format!("{:?}", login(1433)).contains("not-a-real-password"));
+    }
+
+    #[test]
+    fn the_connection_logs_in_without_requiring_encryption_and_trusts_the_certificate() {
+        let context = client_context(&login(1433));
+        assert_eq!(
+            context.encryption_options.mode,
+            EncryptionSetting::PreferOff
+        );
+        assert!(context.encryption_options.trust_server_certificate);
+        assert_eq!(context.application_name, "sqlcmd");
+        assert_eq!(context.database, "master");
+    }
+}
