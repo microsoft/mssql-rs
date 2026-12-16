@@ -7,6 +7,14 @@
 trigger: none
 pr: none
 
+# Scheduled triggers defined in the pipeline's UI settings override this block.
+schedules:
+  - cron: '0 12 * * *'
+    displayName: Nightly ODBC perf regression (Linux)
+    branches:
+      include:
+        - main
+
 resources:
   repositories:
     - repository: PerfTemplates
