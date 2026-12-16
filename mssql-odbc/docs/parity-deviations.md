@@ -1895,6 +1895,10 @@ msodbcsql build is measured.
     forced `SQL_ATTR_CONNECTION_DEAD` check is unchanged. Chosen because a
     server response is better evidence of a live connection than a poll and
     the per-request cost is lower; the visible difference is limited to which
-    request fails after a close within 5 ms of a response. Approved by the
+    request fails after a close within 5 ms of a response. The window counts from
+    when the client frames the final packet, not when it arrived, so a close
+    that occurs while a response's tail sits unread in client buffers is missed
+    if the next request follows within 5 ms of reading it; msodbcsql would poll
+    and recover. SqlClient has the same exposure. Approved by the
     project owner on 2026-12-15 for
     [AB#51038](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51038).

@@ -771,6 +771,10 @@ mod tests {
             context.user_agent.driver_version,
             ODBC_DRIVER_VERSION_STRING
         );
+        assert_eq!(
+            context.liveness_check_interval,
+            std::time::Duration::from_millis(5)
+        );
     }
 
     #[test]
