@@ -1,0 +1,291 @@
+# ODBC perf lab: A/B mode (research only, DO NOT MERGE)
+
+This mode lives only on draft PR
+[#1072](https://github.com/microsoft/mssql-rs/pull/1072)
+(`dev/theekshna/odbc-perf-ab`). On `main`, definitions 2325 (Linux) and 2326
+(Windows) stay a fixed-baseline gate for regressions of 5% or more. A measure
+branch that carries this commit turns the same definitions into a paired
+measurement of your mssql-odbc build against Microsoft ODBC (msodbcsql) and
+against mssql-odbc at the `main` commit your branch started from. It reports
+the gap to msodbcsql before and after your change, and the change itself, each
+with a confidence interval and an A/A noise floor.
+
+Last verified against `main` at `1b084a8d` (2026-12-16). It also cherry-picks
+cleanly onto `709d9c28` (bound MAX `lobfetch` scenario). When `main` moves far
+enough to cause conflicts, rebase this branch onto `origin/main` and update this
+line.
+
+## Use
+
+1. **Make a measure branch**: your perf branch plus this commit. Never push the
+   commit onto the perf PR branch itself.
+
+   ```bash
+   git fetch origin main dev/theekshna/odbc-perf-ab
+   git switch -c dev/<you>/perf-measure-<topic> <perf-branch>
+   git cherry-pick origin/main..origin/dev/theekshna/odbc-perf-ab
+   git push -u origin HEAD
+   ```
+
+2. **Check lab capacity.** Run at most 2 runs at once across 2325 and 2326.
+   Queue only if this lists nothing:
+
+   ```bash
+   az pipelines runs list --org https://dev.azure.com/sqlclientdrivers --project mssql-rs \
+     --pipeline-ids 2325 2326 --top 20 \
+     --query "[?status!='completed'].{id:id,def:definition.id,status:status,branch:sourceBranch}" -o table
+   ```
+
+   Avoid the scheduled `main` runs.
+   - **2326:** Mon/Wed/Fri at 05:00 UTC, about 1 h.
+   - **2325:** observed Sundays at 12:00 UTC, about 45 min. Its definition also
+     lists Mon/Wed/Fri 06:00 UTC, but that schedule only runs when `main` has
+     changed.
+
+   A run takes setup (about 15 min on Linux, about 30 min on Windows) plus
+   `budgetMinutes` plus one round.
+
+3. **Queue** one or both definitions on the measure branch. Name the
+   benchmarks your change targets as `primary`, before you see any result.
+
+   ```bash
+   az pipelines run --org https://dev.azure.com/sqlclientdrivers --project mssql-rs \
+     --id 2326 --branch dev/<you>/perf-measure-<topic> \
+     --parameters scenarios=params+orm primary=bind_1_int+django_get
+   ```
+
+4. **Read** `summary.md` on the run's Extensions tab or in the `perf-results`
+   artifact. Top to bottom:
+   - **Verdict:** one line for your `primary` benchmarks.
+   - **Gap to msodbcsql:** bar charts for wall time and CPU, with main's and
+     your branch's gap side by side.
+   - **Your change vs main:** a bar per benchmark and metric, with its noise
+     and verdict.
+   - **Details:** the intervals, p-values and screening tables.
+   - **Run settings.**
+
+   `ab-results.json` holds every per-round difference, and `ab-legs.tsv`
+   records the order, start time and duration of every leg.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `scenarios` | `latency+params+orm` | `+`-separated harness scenarios. `all` must be explicit; see sizing |
+| `filter` | `none` | Runs only benchmarks whose name contains one of these `+`-separated substrings, for example `bind_1_int+django_get`; `none` runs every benchmark in `scenarios`. Use it to spend the budget on the benchmarks you care about |
+| `primary` | `none` | `+`-separated substrings naming the benchmarks under test; see "Reading the result" |
+| `baseline` | `merge-base` | `merge-base` = `git merge-base HEAD origin/main`; `pinned` = `baseline-commit.txt`; or a full SHA |
+| `maxRounds` | 30 | Upper bound on rounds |
+| `repetitions` | 3 | Harness repetitions per leg; the leg's value is their median |
+| `budgetMinutes` | 60 | A round starts only if one more of the last round's length still fits |
+| `aaControl` | true | Add the baseline-vs-baseline arm |
+| `msodbcsql` | true | Add the Microsoft ODBC arm, for the gap table |
+| `timeoutMinutes` | 120 | Perf VM step timeout. Keep it above setup + budget + one round |
+
+Values may contain only `A-Za-z0-9_+./:-`, because `run-remote.sh` splices them
+through `sed` and a remote shell. Filter terms match only the base benchmark name,
+never the `/iterations:1/manual_time` suffix, and empty terms are ignored; this
+keeps a benchmark whose setup was skipped from ever running.
+
+### Sizing
+
+A round runs 2 legs per arm per scenario: 8 legs with the default four arms
+(A, B, A2, M), 6 without msodbcsql, 4 with neither. Expected time of one
+mssql-odbc leg at 3 repetitions:
+
+| Scenario | Linux | Windows |
+|---|---|---|
+| `latency` | 6 s | 6 s |
+| `orm` | 5 s | 5 s |
+| `params` | ~13 s | ~13 s |
+| `getdata` | ~11 s | ~11 s |
+| `lobwrite` | ~7 s | ~7 s |
+| `narrow`, `wide`, `rowset` | ~5 s each | ~5 s each |
+| `cursorfetch`, `varwidth` | ~2.5 s each | ~2.5 s each |
+| `write`, `pywrite` | <2 s each | <2 s each |
+| `connect` | ~2 s | ~53 s |
+
+- The `latency` and `orm` rows were measured in A/B runs 200647 and 200678.
+- `params` is scaled from runs 200734 and 200762, which measured 4 of its 5
+  benchmarks at 10.6 s and 11.0 s per leg.
+- The other rows are estimates: (repetitions + 0.3) × the sum of the scenario's
+  sample times in regression runs 200716 and 200151.
+- msodbcsql legs take their own time, which has not been measured in A/B mode
+  yet. Expect it to be close to the mssql-odbc legs.
+- The default set takes about 24 s per leg, so about 190 s per round with
+  four arms; 60 minutes fits about 18 rounds.
+- `scenarios=all` takes about 9 minutes per round on Linux and 12 on Windows,
+  mostly `connect` there, so only 5–7 rounds fit the default budget.
+- Prefer a focused `scenarios` set plus a `filter`. The MDE falls with √rounds,
+  and `msodbcsql=false` buys about a third more rounds when you only need the
+  change.
+
+## Reading the result
+
+- **The gap table comes first.** For every benchmark and metric it shows
+  baseline vs msodbcsql and candidate vs msodbcsql, each with a 95% interval;
+  positive means mssql-odbc is slower. The last column is the change (candidate
+  vs baseline), which is what the verdicts below are about.
+  - Both gaps come from the same rounds as the change, so they are paired, and
+    drift cancels the same way.
+  - A small change can shift the candidate's gap by less than either gap's
+    interval. Judge the change from its own row, not by comparing the two gap
+    cells.
+- **Primary rows are the verdict.** The family is every primary benchmark ×
+  metric (wall and CPU). Holm–Bonferroni across it keeps the chance of any false
+  "improved"/"regressed" at 5%.
+  - The interval shown is unadjusted 95%. The verdict uses the adjusted p.
+  - A primary without enough rounds stays in the family with p = 1.
+  - A primary term that matches nothing is flagged at the top.
+- **Everything else is screening.** Each row is tested at 95% with no
+  adjustment, so about 0.05 × N of N screening tests come out significant by
+  chance; the summary prints that count. A screening hit is a hypothesis for
+  the next run's `primary`, not a result.
+- **The A/A control gates every verdict.** A significant change is reported
+  as `unreliable (…, A/A biased)` when that row's A/A interval excludes 0, and as
+  `below A/A noise (…)` when it is smaller than the A/A half-width. Only a change
+  that clears both reads **improved** or **regressed**.
+- **Incomplete rounds are skipped.** If one of an arm's two mirrored legs lacks
+  a benchmark or metric, that round is dropped for that comparison. Using one
+  leg alone would let drift through. The summary lists the skipped counts.
+- **Which metric is steadier depends on the platform.** CPU excludes server and
+  network time, so it isolates client-side work. For msodbcsql it covers the
+  whole msodbcsql process the same way.
+
+## Design
+
+- **Arms:** A is the baseline mssql-odbc, B is the candidate, A2 is the
+  baseline again (the A/A control), and M is Microsoft ODBC at the version in
+  `msodbcsql-version.txt`. Each leg is a separate harness process.
+  - All arms use the candidate tree's harness and `parameter_array` write mode.
+  - Every arm uses `PacketSize`, except M on Windows, which takes
+    `Packet Size`, as in the regression runner.
+- **Order:** within a round, each scenario runs a random ordering of the arms
+  forward and then backward, for example `A2 B M A A M B A2`.
+  - Every arm's two legs share the round's midpoint, so linear drift within a
+    round cancels.
+  - The ordering is a seeded shuffle per round; the seed is in the report
+    header. An earlier fixed 8-round cycle let one arm run about 1.5% slow for
+    a whole Windows run (200955), probably because periodic background work kept
+    landing on that arm's slots.
+- **Comparisons:** the baseline is pooled: all A and A2 legs of the round.
+  - The change is B vs the pooled baseline.
+  - The gaps are B vs M and the pooled baseline vs M.
+  - The A/A control is A2 vs A. It shares no error with the change, and a
+    baseline arm that drifts moves the change by only half as much.
+  - Without the A/A arm, the baseline is A alone.
+- **Statistic:**
+  - A leg's value is its median over repetitions.
+  - Per round: the difference between arms in mean log value.
+  - Across rounds: the mean with a 95% Student-t interval, a two-sided t-test
+    p, the MDE at 80% power, and how many rounds were faster.
+- **Metrics:**
+  - Wall time: the harness's manual time.
+  - Whole-process CPU, read at exactly the boundaries each runner uses for its
+    manual time. Setup, TRUNCATE/commit, validation and cleanup are excluded.
+    - It covers every thread, including the driver's runtime threads, which
+      Google Benchmark's `cpu_time` misses.
+    - Linux reports milliseconds (`CLOCK_PROCESS_CPUTIME_ID`).
+    - Windows reports megacycles (`QueryProcessCycleTime`), because
+      `GetProcessTimes` only advances at the ~15.6 ms tick.
+    - A Windows probe walks every thread of the process. It cost about 60 µs
+      on the lab VMs (build 200735, where per-operation probes inflated
+      `params` CPU per call to ~0.95 of wall and its legs by ~60%).
+    - So runners that time operations one at a time (`params`, `orm`,
+      `cursorfetch`, `connect`) read the probe once around the loop. Only
+      clock reads sit between their operations.
+    - `lobwrite` probes per operation, because its TRUNCATE and validation sit
+      between operations, which take milliseconds each.
+
+## Cherry-pick conflicts
+
+The A/B logic lives in new files: `ab.sh`, `ab.ps1`, `src/ab_probe.hpp`,
+`analyze-odbc-ab.py` and this file. Shared files carry only small hooks, placed
+away from the scenario lists, the workload tables and the runner registration
+loops. The commit tracks `main`'s harness. A perf branch far behind `main`
+conflicts on `main`'s own harness changes, not on yours: one 64 commits behind
+conflicted in `odbc_bench.cpp`. Rebase such a branch onto `origin/main` first.
+If a cherry-pick still conflicts, keep both sides and re-apply the hook:
+
+- **`run-benchmarks.sh` / `.ps1`:** three hooks each.
+  - Source `ab.sh` / `ab.ps1` before `cleanup()` / the `SQL_SERVER` check.
+  - Override the baseline after `baseline-commit.txt` is read.
+  - Branch into `ab_main` / `Invoke-AbMeasurement` before the regression legs.
+- **`odbc_bench.cpp`:**
+  - In each runner: `cpu.begin()` just before the timed start,
+    `cpu.end()` just after the timed end, and
+    `metrics.process_cpu = cpu.total()` next to `metrics.total_seconds`. If
+    your change moves a timing boundary, move the probes with it.
+  - In each `preflight()` forwarder: the `ab::name_selected` early return.
+  - A runner without the probes still works; it just reports no CPU rows.
+- **`odbc_bench.hpp`:** the `process_cpu` field.
+- **`benchmark_main.cpp`:** the `process_cpu` counter at the top of
+  `set_counters`.
+- **Pipeline YAMLs:** take this side.
+
+## Invariants for changes to this mode
+
+Check these when editing the A/B code, and when resolving a cherry-pick:
+
+- **A metric's window equals the wall window.** The probes bracket the region
+  that feeds `total_seconds`; a loop may only add the clock reads between
+  operations. Ask of each runner:
+  - Does untimed setup, validation or cleanup fall between `cpu.begin()` and
+    `cpu.end()`?
+  - Does a probe pair sit inside a loop of sub-millisecond operations?
+
+  No unit test can see this. Review each runner, then confirm with an A/A run
+  that CPU per call stays well below wall per call on Windows.
+- **The change never shares its reference with the A/A control.** Compare B
+  against the pooled baseline, never against A alone, when A2 exists. Test
+  shape: a fixture in which every A leg runs slow; the change must move by half
+  and the A/A row must be flagged.
+- **Orders are randomized per round, never a fixed cycle.** Mirroring cancels
+  linear drift; randomization keeps periodic interference from becoming bias.
+- **An arm counts in a round only when all of its mirrored legs carry the
+  value.** Test shape: a fixture in which one leg loses a metric or a benchmark,
+  and the remaining leg alone would show a large effect.
+- **A benchmark that ran always keeps a summary row**, even with one round.
+  Test shape: a one-round fixture that asserts the rendered row and its
+  verdict.
+- **`ab.sh` and `ab.ps1` are twins.** Arguments, defaults, arm orders, driver
+  and keyword selection, manifest columns and when timestamps are taken change
+  in both, in the same commit.
+
+## Noise floor
+
+A/A-only sanity runs: candidate and baseline were the same driver code built
+twice. These ran before the msodbcsql arm, the pooled baseline and the
+randomized order existed, so their A/B intervals are a little wider than the
+current design gives.
+Runs: Linux [200734](https://dev.azure.com/SqlClientDrivers/mssql-rs/_build/results?buildId=200734) (18 rounds, commit `2fb762d2`) and Windows [200762](https://dev.azure.com/SqlClientDrivers/mssql-rs/_build/results?buildId=200762) (17 rounds, commit `4cb81dcc`).
+Settings: `scenarios=latency+params`, `filter=exec_direct+bind_1_int+bind_100_+bind_10_mixed`, 3 repetitions, a 30-minute budget, A/A on.
+Every verdict was "no detectable change", including the 4 Holm-adjusted primaries.
+
+Each cell is the A/A half-width / the MDE at 80% power.
+
+| Benchmark | Linux wall | Linux CPU | Windows wall | Windows CPU |
+|---|---|---|---|---|
+| `latency/exec_direct_select1` | ±1.7% / 2.9% | ±1.5% / 1.8% | ±1.7% / 2.4% | ±2.2% / 5.0% |
+| `latency/exec_direct_16k_text` | ±1.4% / 1.9% | ±2.5% / 3.0% | ±2.0% / 2.5% | ±3.2% / 4.8% |
+| `param/bind_1_int_4b` | ±1.6% / 2.7% | ±1.2% / 2.2% | ±3.6% / 3.7% | ±3.5% / 3.9% |
+| `param/bind_100_int_400b` | ±1.3% / 2.0% | ±0.9% / 1.7% | ±2.5% / 3.6% | ±3.5% / 3.4% |
+| `param/bind_100_nvarchar20_4kb` | ±0.9% / 1.7% | ±1.3% / 1.4% | ±3.4% / 2.9% | ±4.1% / 3.8% |
+| `param/bind_10_mixed_types_100b` | ±1.6% / 2.2% | ±2.6% / 3.3% | ±2.3% / 4.2% | ±2.5% / 4.1% |
+
+- **Linux** matched the earlier `orm+latency` null run 200647 (±1.1–1.5% wall
+  over 23 rounds).
+- **Windows** was 2–4× noisier than null run 200678 on the same `latency`
+  benchmarks (±1.0–1.2% wall and ±0.5–0.6% CPU over 22 rounds). The CPU window
+  for `latency` did not change between the two, and CPU telemetry showed the
+  same frequency and load. The cause is not established. Each run deploys a
+  fresh VM, so expect the Windows floor to vary between runs and read it from
+  your own run's A/A column.
+- Run 200647 also gave the `orm` floor before the CPU-window change:
+  ±1.5% wall on Linux and ±0.6–0.8% on Windows (200678).
+- To detect a 1% effect, aim for an MDE below 1%. That takes roughly
+  (MDE/1%)² times as many rounds, or a tighter `filter` with more
+  `repetitions`.
+
+**Not covered:**
+- Instruction counts: Azure perf VMs do not reliably expose the PMU.
+- Profiling.
+- Linux and Windows are separate runs and are never pooled.
