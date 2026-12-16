@@ -407,7 +407,8 @@ EXPECTED_ERRORS = {
 def _write(root, path, text):
     target = root / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    # LF only: some Bash builds reject CRLF scripts, and Cargo manifests stay byte-stable.
+    target.write_text(text, encoding="utf-8", newline="\n")
 
 
 def _git(root, *args):
@@ -569,3 +570,28 @@ def test_bench_builds_isolate_workspace_and_restore_inputs(tmp_path, runner, cas
         assert (tmp_path / path).read_bytes() == content
     assert (tmp_path / ".mssql-tds-candidate").exists() == (case == "stale-source")
     assert _git(tmp_path, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+@pytest.mark.skipif(BASH is None, reason="Bash is unavailable")
+def test_failed_manifest_restore_keeps_the_backup(tmp_path):
+    source = (ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.sh").read_text(encoding="utf-8")
+    functions = _section(source, "# Byte-exact copies", "isolate_bench_workspace() {")
+    _write(tmp_path, "Cargo.toml", "original workspace\n")
+    _write(tmp_path, "mssql-tds/Cargo.toml", "original tds\n")
+    # Removing mssql-tds/ after the backup makes the second restore copy fail. The EXIT
+    # trap runs the restore under `|| true`, which disables `set -e` inside it.
+    script = f"""set -euo pipefail
+REPO_ROOT="$(pwd)"
+{functions}
+backup_bench_manifests
+rm -rf mssql-tds
+restore_bench_manifests || true
+cat "$MANIFEST_BACKUP/workspace.toml" "$MANIFEST_BACKUP/mssql-tds.toml"
+"""
+    _write(tmp_path, "restore.sh", script)
+    assert b"\r" not in (tmp_path / "restore.sh").read_bytes()
+    result = subprocess.run(
+        [BASH, "restore.sh"], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert "could not restore the perf manifests" in result.stderr
+    assert result.stdout == "original workspace\noriginal tds\n"

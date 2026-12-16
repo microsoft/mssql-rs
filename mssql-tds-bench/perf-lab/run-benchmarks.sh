@@ -391,11 +391,16 @@ backup_bench_manifests() {
     MANIFEST_BACKUP="$dir"
 }
 # Idempotent: runs after the builds and again from the EXIT trap. Must follow
-# restore_candidate so the candidate mssql-tds manifest is the one restored.
+# restore_candidate so the candidate mssql-tds manifest is the one restored. The trap
+# calls this under `|| true`, which disables `set -e`, so a failed copy is checked
+# explicitly and keeps the backup instead of deleting the only originals.
 restore_bench_manifests() {
     [ -n "$MANIFEST_BACKUP" ] || return 0
-    cp "$MANIFEST_BACKUP/workspace.toml" "$REPO_ROOT/Cargo.toml"
-    cp "$MANIFEST_BACKUP/mssql-tds.toml" "$REPO_ROOT/mssql-tds/Cargo.toml"
+    if ! cp "$MANIFEST_BACKUP/workspace.toml" "$REPO_ROOT/Cargo.toml" ||
+        ! cp "$MANIFEST_BACKUP/mssql-tds.toml" "$REPO_ROOT/mssql-tds/Cargo.toml"; then
+        echo "ERROR: could not restore the perf manifests; originals kept in ${MANIFEST_BACKUP}." >&2
+        return 1
+    fi
     rm -rf "$MANIFEST_BACKUP"
     MANIFEST_BACKUP=""
 }
