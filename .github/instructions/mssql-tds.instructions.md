@@ -84,3 +84,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config
   `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` pass before workspace `cargo bclippy`),
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).
+- In a dark-launched (`#[allow(dead_code)]`) protocol module or multi-state machine, unit-test
+  every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
+  sequence/window tracking across multiple ignored frames and accepted control packets during
+  closing states) in the PR that introduces it, falsified by dropping each bookkeeping line and
+  mutating comparison boundaries.

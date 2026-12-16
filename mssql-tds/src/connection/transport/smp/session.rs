@@ -939,6 +939,309 @@ mod tests {
         assert_eq!(s.state, SmpSessionState::Closed);
     }
 
+    /// Multi-frame late `DATA` and `ACK` packets arriving while the session is in
+    /// `FinSent` still advance `seq_num_for_recv` and `high_water_for_send` for
+    /// later packet validation (`MC-SMP 3.1.5.1.1` Note, `3.1.5.1.2`), and the
+    /// peer's closing `FIN` clears any pre-existing queued packets (`3.1.5.1.3`).
+    #[test]
+    fn fin_sent_tracks_ignored_data_and_acks_for_later_validation() {
+        let mut s = SmpSessionCore::fixed(3, INITIAL_SMP_WINDOW);
+        // Queue one packet before closing to pin recv_queue / recv_buffered_bytes cleanup.
+        s.on_recv_data(&SmpHeader::data(3, 6, 1, 4).unwrap(), b"queued")
+            .unwrap();
+        assert_eq!((s.recv_queue.len(), s.recv_buffered_bytes), (1, 6));
+
+        assert!(s.mark_closing());
+        assert!(!s.mark_closing(), "duplicate mark_closing returns false");
+        assert!(!s.can_reserve_send());
+        assert!(!s.try_reserve_send());
+
+        let (fin_hdr, recycle) = s.stamp_fin().expect("emits FIN");
+        assert_eq!(fin_hdr, SmpHeader::fin(3, 0, 4));
+        assert!(!recycle);
+        assert_eq!(s.state, SmpSessionState::FinSent);
+        assert!(!s.mark_closing());
+        assert_eq!(s.stamp_fin(), None, "duplicate stamp_fin in FinSent");
+        assert!(!s.can_reserve_send());
+
+        // Multiple late DATA frames with advancing WNDW are ignored without
+        // queuing, while still updating sequence and peer window tracking.
+        for seq in 2..=4u32 {
+            let hdr = SmpHeader::data(3, 4, seq, 4 + seq).unwrap();
+            let out = s.on_recv_data(&hdr, b"late").expect("ignored in FinSent");
+            assert_eq!(out, RecvOutcome::default());
+        }
+        assert_eq!((s.seq_num_for_recv, s.high_water_for_send), (4, 8));
+        assert_eq!((s.recv_queue.len(), s.recv_buffered_bytes), (1, 6));
+
+        // Out-of-order late DATA and regressed WNDW are still rejected in FinSent.
+        assert!(matches!(
+            s.on_recv_data(&SmpHeader::data(3, 4, 4, 8).unwrap(), b"dup!"),
+            Err(Error::ProtocolError(_))
+        ));
+        assert!(matches!(
+            s.on_recv_data(&SmpHeader::data(3, 4, 5, 7).unwrap(), b"reg!"),
+            Err(Error::ProtocolError(_))
+        ));
+        assert_eq!((s.seq_num_for_recv, s.high_water_for_send), (4, 8));
+
+        // ACK in FinSent must match the updated seq_num_for_recv and not regress WNDW.
+        let ack_out = s
+            .on_recv_ack(&SmpHeader::ack(3, 4, 9))
+            .expect("ACK accepted in FinSent");
+        assert!(ack_out.wake_senders);
+        assert_eq!(s.high_water_for_send, 9);
+        assert!(matches!(
+            s.on_recv_ack(&SmpHeader::ack(3, 3, 9)),
+            Err(Error::ProtocolError(_))
+        ));
+        assert!(matches!(
+            s.on_recv_ack(&SmpHeader::ack(3, 4, 8)),
+            Err(Error::ProtocolError(_))
+        ));
+
+        // FIN with regressed WNDW is rejected without closing.
+        assert!(matches!(
+            s.on_recv_fin(&SmpHeader::fin(3, 4, 8)),
+            Err(Error::ProtocolError(_))
+        ));
+        assert_eq!(s.state, SmpSessionState::FinSent);
+
+        // Valid peer FIN closes the session, recycles the SID, and clears queued payloads.
+        let fin_out = s.on_recv_fin(&SmpHeader::fin(3, 4, 9)).unwrap();
+        assert_eq!(
+            fin_out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: true,
+            }
+        );
+        assert_eq!(s.state, SmpSessionState::Closed);
+        assert!(s.recv_queue.is_empty());
+        assert_eq!(s.recv_buffered_bytes, 0);
+        assert!(!s.mark_closing());
+        assert_eq!(s.stamp_fin(), None);
+        assert!(!s.can_reserve_send());
+    }
+
+    /// `on_recv_fin` rejects regressed `WNDW` in `Established`, `FinReceived`
+    /// blocks send reservations, and `on_recv_data` enforces `recv_budget`
+    /// without mutating session accounting on rejection.
+    #[test]
+    fn fin_received_and_recv_budget_enforce_bounds() {
+        let mut s = SmpSessionCore::fixed(10, INITIAL_SMP_WINDOW);
+        assert!(matches!(
+            s.on_recv_fin(&SmpHeader::fin(10, 0, 3)),
+            Err(Error::ProtocolError(m)) if m.contains("WNDW regressed")
+        ));
+        assert_eq!(s.state, SmpSessionState::Established);
+
+        // Exceeding recv_budget rejects without advancing seq_num_for_recv or WNDW.
+        s.recv_buffered_bytes = s.recv_budget - 3;
+        let hdr = SmpHeader::data(10, 4, 1, 6).unwrap();
+        assert!(matches!(
+            s.on_recv_data(&hdr, b"over"),
+            Err(Error::ProtocolError(m)) if m.contains("budget exceeded")
+        ));
+        assert_eq!(
+            (
+                s.seq_num_for_recv,
+                s.high_water_for_send,
+                s.recv_buffered_bytes
+            ),
+            (0, INITIAL_SMP_WINDOW, s.recv_budget - 3)
+        );
+
+        s.on_recv_fin(&SmpHeader::fin(10, 0, 4)).unwrap();
+        assert_eq!(s.state, SmpSessionState::FinReceived);
+        assert!(!s.can_reserve_send());
+        assert!(!s.try_reserve_send());
+    }
+
+    /// `awaits_peer_credit` distinguishes "peer window exhausted while local
+    /// quota has room" (`true`) from "fresh/credit available" and "local quota
+    /// full" (`false`), including across 32-bit `SEQNUM` wraparound.
+    #[test]
+    fn awaits_peer_credit_separates_peer_window_from_local_quota() {
+        let cases = [
+            // (label, seq_num_for_send, reserved_sends, high_water_for_send, expected_awaits, expected_can_reserve)
+            ("fresh session", 0u32, 0u32, INITIAL_SMP_WINDOW, false, true),
+            (
+                "all 4 local quota slots reserved at default window",
+                0,
+                INITIAL_SMP_WINDOW,
+                INITIAL_SMP_WINDOW,
+                false,
+                false,
+            ),
+            (
+                "all 4 local quota slots reserved with large peer window",
+                0,
+                MAX_LOCAL_INFLIGHT_SENDS_PER_SID,
+                100,
+                false,
+                false,
+            ),
+            (
+                "peer window spent after stamping 4 frames, quota free",
+                INITIAL_SMP_WINDOW,
+                0,
+                INITIAL_SMP_WINDOW,
+                true,
+                false,
+            ),
+            (
+                "peer window spent by stamped + reserved, quota still free",
+                2,
+                2,
+                INITIAL_SMP_WINDOW,
+                true,
+                false,
+            ),
+            (
+                "peer grants 1 credit while 2 reserved",
+                2,
+                2,
+                INITIAL_SMP_WINDOW + 1,
+                false,
+                true,
+            ),
+            (
+                "wraparound: credit available across u32::MAX -> 0",
+                u32::MAX - 1,
+                0,
+                1,
+                false,
+                true,
+            ),
+            (
+                "wraparound: 1 credit left across u32::MAX -> 0",
+                u32::MAX - 1,
+                2,
+                1,
+                false,
+                true,
+            ),
+            (
+                "wraparound: stamped + reserved reaches wrapped high_water",
+                u32::MAX - 1,
+                3,
+                1,
+                true,
+                false,
+            ),
+            (
+                "wraparound: seq caught up to wrapped high_water",
+                1,
+                0,
+                1,
+                true,
+                false,
+            ),
+            (
+                "wraparound: local quota full at wrap boundary",
+                u32::MAX - 3,
+                MAX_LOCAL_INFLIGHT_SENDS_PER_SID,
+                0,
+                false,
+                false,
+            ),
+        ];
+
+        for (label, seq, reserved, high_water, expected_awaits, expected_can_reserve) in cases {
+            let mut s = SmpSessionCore::fixed(11, INITIAL_SMP_WINDOW);
+            s.seq_num_for_send = seq;
+            s.reserved_sends = reserved;
+            s.high_water_for_send = high_water;
+            assert_eq!(s.awaits_peer_credit(), expected_awaits, "{label}");
+            assert_eq!(s.can_reserve_send(), expected_can_reserve, "{label}");
+        }
+    }
+
+    /// `release_reserved_send` restores a local send slot after abort, and
+    /// `stamp_data` rejects an exhausted send window without advancing `SEQNUM`.
+    #[test]
+    fn send_reservation_release_and_window_exhaustion_accounting() {
+        let mut s = SmpSessionCore::fixed(12, INITIAL_SMP_WINDOW);
+        for _ in 0..MAX_LOCAL_INFLIGHT_SENDS_PER_SID {
+            assert!(s.try_reserve_send());
+        }
+        assert!(!s.can_reserve_send());
+        s.release_reserved_send();
+        assert_eq!(s.reserved_sends, MAX_LOCAL_INFLIGHT_SENDS_PER_SID - 1);
+        assert!(s.can_reserve_send());
+        assert!(s.try_reserve_send());
+
+        // Exhaust send window and verify stamp_data refuses to advance past high_water.
+        let mut s = SmpSessionCore::fixed(13, INITIAL_SMP_WINDOW);
+        s.seq_num_for_send = INITIAL_SMP_WINDOW;
+        s.reserved_sends = 1;
+        assert!(matches!(
+            s.stamp_data(4),
+            Err(Error::ProtocolError(m)) if m.contains("send window exhausted")
+        ));
+        assert_eq!(
+            (
+                s.reserved_sends,
+                s.seq_num_for_send,
+                s.last_high_water_for_recv
+            ),
+            (0, INITIAL_SMP_WINDOW, INITIAL_SMP_WINDOW)
+        );
+    }
+
+    /// Pins the remaining `pub(crate)` / `test-util` transition helpers:
+    /// `begin_reader_wait`/`end_reader_wait`, `syn_stamped`, and
+    /// `SmpRecvGrowthPool::grants`.
+    #[test]
+    fn reader_wait_syn_stamped_and_growth_pool_grants_track_transitions() {
+        let pool = Arc::new(SmpRecvGrowthPool::new(20));
+        assert_eq!(pool.grants(), 0);
+
+        let mut s = SmpSessionCore::new(14, SmpRecvWindow { base: 4, max: 64 }, pool.clone());
+        assert!(!s.syn_stamped);
+        assert!(!s.end_reader_wait());
+        assert!(s.begin_reader_wait());
+        assert!(!s.begin_reader_wait(), "already waiting");
+        assert!(s.end_reader_wait());
+        assert!(!s.end_reader_wait(), "already cleared");
+        assert!(s.begin_reader_wait());
+
+        let syn = s.stamp_syn();
+        assert!(s.syn_stamped);
+        assert_eq!(syn, SmpHeader::syn(14, 4));
+        assert_eq!(s.last_high_water_for_recv, 4);
+
+        // Two fast blocks borrow 12 then 8 (exhausting the 20-packet pool).
+        let now = Instant::now();
+        deliver(&mut s, 4, 8000);
+        retrieve(&mut s, 4, now, Duration::ZERO);
+        assert_eq!(
+            (s.granted_growth(), pool.grants(), pool.available()),
+            (12, 1, 8)
+        );
+
+        deliver(&mut s, 16, 8000);
+        retrieve(&mut s, 16, now, Duration::ZERO);
+        assert_eq!(
+            (s.granted_growth(), pool.grants(), pool.available()),
+            (20, 2, 0)
+        );
+
+        // Exhausted pool records no further grant on another fast block.
+        deliver(&mut s, 24, 8000);
+        retrieve(&mut s, 24, now, Duration::ZERO);
+        assert_eq!(
+            (s.granted_growth(), pool.grants(), pool.available()),
+            (20, 2, 0)
+        );
+
+        // Dropping the session returns credit while retaining cumulative grant count.
+        drop(s);
+        assert_eq!((pool.grants(), pool.available()), (2, 20));
+    }
+
     /// A frame reserved before the peer's `FIN` arrived is not stamped after it
     /// (`MC-SMP 3.1.5.1.3`): it gives up its reservation and uses no `SEQNUM`.
     #[test]

@@ -424,12 +424,6 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   from state a normal return can also leave. Ask for a test that drops each call
   continuing a held resource at an `.await` reached while the resource is held, and
   asserts the resource is settled and the next call reports the interruption.
-- **A fallible state transition must not mutate accounting before validation succeeds.** In
-  protocol state machines and header/frame builders, ask whether any fallible check or wire
-  encoding runs after sequence numbers, advertised credit/window watermarks, or rate/block
-  counters have already been modified. Require constructing/validating first and a test that
-  triggers the error at the overflow boundary, asserts every accounting field is unchanged, and
-  verifies the next valid transition emits the expected sequence and credit.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any
@@ -473,6 +467,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
   (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
   one-byte-per-read tests span consecutive frames.
+- **A fallible state transition must not mutate accounting before validation succeeds.** In
+  protocol state machines and header/frame builders, ask whether any fallible check or wire
+  encoding runs after sequence numbers, advertised credit/window watermarks, or rate/block
+  counters have already been modified. Require constructing/validating first and a test that
+  triggers the error at the overflow boundary, asserts every accounting field is unchanged, and
+  verifies the next valid transition emits the expected sequence and credit.
+- **Dark-launched protocol helpers and closing-state bookkeeping need direct mutation-tested coverage.**
+  When a PR lands a `#[allow(dead_code)]` protocol state machine ahead of its callers, ask whether
+  any `pub(crate)` / `test-util` helper has zero test callers and whether closing/half-open states
+  still test multi-frame sequence/window tracking and accepted control packets rather than a single
+  unchanged frame. Require a table test for every decision helper (including wraparound boundaries)
+  and multi-frame closing tests that fail when each bookkeeping assignment or acceptance branch is
+  removed.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

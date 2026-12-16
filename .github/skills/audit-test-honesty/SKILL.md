@@ -57,9 +57,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
    times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
    is double-gated behind both a random draw and a periodic step condition so one arm never runs.
-   *Fix:* schedule periodic transitions outside the random draw and assert non-zero (or exact)
-   execution counts for every arm of the loop (`assert_eq!(row_count, N)`). *Falsify:* re-gate or
-   skip one arm and confirm the execution-count assertion fails.
+   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a seeded stress loop,
+   schedule periodic transitions outside the random draw and assert non-zero (or exact) execution
+   counts for every arm. *Falsify:* re-gate or skip one arm and confirm the execution-count
+   assertion fails.
 6. **Swallowed failure.** An error on the tested path becomes a value the assertion accepts:
    - `unwrap_or(None)`, `unwrap_or_default()` or `unwrap_or_else(|_| …)` on a `Result`, turning
      the error into the "no value" the test then expects;

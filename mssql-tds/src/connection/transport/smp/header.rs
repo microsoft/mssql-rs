@@ -381,4 +381,22 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn data_validates_u32_length_bounds() {
+        let max_payload = (u32::MAX as usize) - SMP_HEADER_SIZE;
+        let hdr = SmpHeader::data(5, max_payload, 1, 4).expect("exact u32::MAX length fits");
+        assert_eq!(hdr.length, u32::MAX);
+        assert_eq!(hdr.payload_len(), max_payload);
+
+        for bad_len in [max_payload + 1, usize::MAX] {
+            assert!(
+                matches!(
+                    SmpHeader::data(5, bad_len, 1, 4),
+                    Err(Error::ProtocolError(_))
+                ),
+                "payload length {bad_len} must overflow u32 LENGTH"
+            );
+        }
+    }
 }
