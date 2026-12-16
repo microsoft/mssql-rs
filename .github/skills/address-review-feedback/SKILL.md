@@ -46,22 +46,22 @@ as an unthreaded finding.
 
 - **Verify the claim** with a failing test, a mock probe, or a code trace. Reviewers, Copilot
   included, are sometimes wrong, so never fix a claim you haven't reproduced.
-  - For an unthreaded **"Needs a closer look"** concern, do not dismiss it as an environment or
-    scope limitation without genuine empirical effort. Before choosing `track` or `decline`, check
-    what can be verified directly — locally installed reference drivers (such as `.NET` /
-    `Microsoft.Data.SqlClient`), live SQL Server, cross-crate decoding tests, or real
-    wire/multi-packet fixtures — and run an empirical probe to either prove the behavior or
-    uncover and fix a real defect.
+  - **Empirical bar for unthreaded "Needs a closer look" concerns:** do not dismiss an unthreaded
+    concern as an environment or scope limitation without genuine empirical effort. Before
+    choosing `track` or `decline`, check what can be verified directly — locally installed
+    reference drivers (such as `.NET` / `Microsoft.Data.SqlClient`), live SQL Server, cross-crate
+    decoding tests, or real wire/multi-packet fixtures — and run an empirical probe that exercises
+    the concern to either prove the behavior or uncover and fix a real defect. Record the probe
+    (command or fixture, and result) and, for each verification route you could not use, the
+    failed invocation or confirmed absence.
 - **Decision:**
   - `fix` (follow steps 2–5 for both inline threads and verified unthreaded summary defects);
   - `dedupe` (the same class or concern as another finding — including a **"Needs a closer look"**
     verdict rationale that restates an open inline thread — so link that thread or review);
   - `track` (out of scope: open an issue with a repro; for an unthreaded **"Needs a closer look"**
-    concern, only after exhausting feasible empirical checks and citing the concrete probe
-    evidence or local checks run);
+    concern, only after meeting the step 1 empirical bar);
   - `decline` (evidence required; for an unthreaded **"Needs a closer look"** concern, only after
-    exhausting feasible empirical checks and citing the concrete probe evidence or local checks
-    run).
+    meeting the step 1 empirical bar).
 - **Severity:**
   - High: wrong results, a hang, a panic, data loss, or security.
   - Medium: incorrect edge behavior or misleading docs.
@@ -162,9 +162,9 @@ when comparing multiple options.
 For `decline`, give only **Decision** and **Evidence** bullets; for `dedupe`, link the owning
 thread or review; for `track`, link the tracking issue and state why it is out of scope — none of
 these use **Alternatives considered**. When recording `track` or `decline` for an unthreaded
-**"Needs a closer look"** concern, cite the concrete empirical probe (command/fixture and result)
-or the feasible local checks exhausted before closing it. Resolve a `fix` thread — or record an
-unthreaded summary `fix` disposition — only after the fix is pushed and its validation is green.
+**"Needs a closer look"** concern, include the evidence required by the step 1 empirical bar.
+Resolve a `fix` thread — or record an unthreaded summary `fix` disposition — only after the fix is
+pushed and its validation is green.
 
 After a round, give the author one summary: per PR, counts by decision and escape class, plus the
 preventions that landed, listed by home (file and section).
@@ -178,8 +178,7 @@ preventions that landed, listed by home (file and section).
 - No inline thread is resolved without a pushed, validated fix or a stated reason, and every
   unthreaded **"Needs a closer look"** finding has its disposition recorded in the PR description
   or a concise PR comment (for `fix`, only after the fix is pushed and its validation is green; for
-  `track` or `decline`, only after exhausting feasible empirical checks and citing the concrete
-  probe evidence or local checks run).
+  `track` or `decline`, only after meeting the step 1 empirical bar and recording its evidence).
 - Each fix has a falsified regression test. Each variant is fixed, tested, or tracked.
 - A prevention landed in the same change for every escaped class.
 - Prevention names a pattern and a guidance home, never a specific test or function.
