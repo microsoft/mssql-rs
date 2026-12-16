@@ -153,11 +153,19 @@ echo "=== Refreshing ${PROFILE_SECRET} ==="
 url="$(az network vnet-gateway vpn-client generate --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
     --authentication-method EAPTLS -o tsv)"
 curl -sS -f -L -o "${work}/profile.zip" "${url}"
-python3 -m zipfile -e "${work}/profile.zip" "${work}/profile"
 profile="${work}/profile.ovpn"
-# Stored as the gateway's raw template minus CRLF; connect.sh fills in the
+# The gateway's zip names entries with backslashes (OpenVPN\vpnconfig.ovpn),
+# which Linux unzip tools extract as flat file names, so read the entry
+# directly. Stored as the raw template minus CRLF; connect.sh fills in the
 # $CLIENTCERTIFICATE / $PRIVATEKEY placeholders on the Mac.
-tr -d '\r' < "${work}/profile/OpenVPN/vpnconfig.ovpn" > "${profile}" 2>/dev/null || true
+python3 - "${work}/profile.zip" > "${profile}" <<'PY' || true
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for name in z.namelist():
+        if name.replace("\\", "/").lower() == "openvpn/vpnconfig.ovpn":
+            sys.stdout.write(z.read(name).decode("utf-8").replace("\r", ""))
+            break
+PY
 if [ ! -s "${profile}" ] || ! grep -q '^remote ' "${profile}"; then
     echo "ERROR: generated package has no usable OpenVPN/vpnconfig.ovpn." >&2
     exit 1
