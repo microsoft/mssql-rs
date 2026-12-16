@@ -458,6 +458,8 @@ def _make_fixture(root, case):
         "user.name=Test",
         "-c",
         "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
         "commit",
         "--quiet",
         "-m",
