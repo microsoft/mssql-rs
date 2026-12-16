@@ -150,10 +150,11 @@ There is no "silently partial" bucket:
   `or`-joined triggers pair each obligation explicitly with its own trigger (verified against an
   existing single-purpose skill or instruction so unrelated clauses are not imposed).
 - In any changed skill or instruction, each boundary or routing responsibility it takes on is
-  explicit: when it bounds edits, it defines its editable path allowlist (including companion-file
-  policy); when it routes ownership, it uses or points to the repository's existing guidance-home
-  table; and when it gates delivery on checks defined in a CI workflow, it points to the
-  authoritative CI workflow(s) rather than leaving them unnamed or duplicating workflow commands.
+  explicit: when it bounds edits, it defines its editable path allowlist (including companion and
+  other read-only guidance files); when it routes ownership, it uses or points to the repository's
+  existing guidance-home table; and when it gates delivery on checks defined in a CI workflow, it
+  points to the authoritative CI workflow(s) rather than leaving them unnamed or duplicating
+  workflow commands.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.

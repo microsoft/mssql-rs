@@ -607,12 +607,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
   When a PR adds or revises a skill or instruction, ask what an unattended run would have to guess
   for each responsibility the file actually takes on: when it restricts editable paths, confirm
-  the editable path allowlist (including companion-file policy) is defined explicitly; when it
-  routes rules to owning docs, confirm ownership uses or points to the repo's existing
-  guidance-home table; when it gates delivery on checks defined in a CI workflow, confirm
+  the editable path allowlist (including companion and other read-only guidance files) is defined
+  explicitly; when it routes rules to owning docs, confirm ownership uses or points to the repo's
+  existing guidance-home table; when it gates delivery on checks defined in a CI workflow, confirm
   verification points to the authoritative CI workflow(s) rather than naming "relevant checks" or
-  copying commands. Verify that any relative links and anchors it introduces resolve against the
-  pinned tree.
+  copying commands.
 
 ## Reviewing Alongside Other Reviewers
 
