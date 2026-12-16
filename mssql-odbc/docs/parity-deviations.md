@@ -1830,7 +1830,8 @@ msodbcsql build is measured.
     All-ignored arrays retain their existing declaration-only update. Pinned by
     `vector_dimensions_follow_request_admission_and_array_declaration`
     (`mssql-odbc/src/api/txn.rs`), specifically `deferred_conversion`,
-    `deferred_put_error`, and `deferred_cancel` for buffered DAE.
+    `deferred_mixed_conversion`, `deferred_put_error`, and `deferred_cancel`
+    for buffered DAE.
     Maintainer sign-off for this deviation
     is pending under
     [AB#52026](https://dev.azure.com/SqlClientDrivers/mssql-rs/_workitems/edit/52026).

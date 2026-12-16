@@ -3525,6 +3525,7 @@ mod tests {
                 "deferred_put_error",
                 "mixed_admission",
                 "streaming_admission",
+                "deferred_mixed_conversion",
                 "admitted_refusal",
             ]
             .map(|failure| (prepared, failure))
@@ -3533,6 +3534,10 @@ mod tests {
                 continue;
             }
             let deferred = failure.starts_with("deferred_") || failure == "mixed_admission";
+            let has_streamed_text = matches!(
+                failure,
+                "mixed_admission" | "streaming_admission" | "deferred_mixed_conversion"
+            );
             let h = TestHandles::with_env_dbc_stmt();
             h.mark_dbc_connected();
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -3605,7 +3610,7 @@ mod tests {
             };
             assert_eq!(rc, SQL_SUCCESS);
             let mut text_indicator = SQL_DATA_AT_EXEC;
-            if matches!(failure, "mixed_admission" | "streaming_admission") {
+            if has_streamed_text {
                 assert_eq!(SQL_SUCCESS, unsafe {
                     crate::api::SQLBindParameter(
                         h.stmt,
@@ -3621,7 +3626,7 @@ mod tests {
                     )
                 });
             }
-            let sql: Vec<u16> = if matches!(failure, "mixed_admission" | "streaming_admission") {
+            let sql: Vec<u16> = if has_streamed_text {
                 "SELECT ?, ?"
             } else {
                 "SELECT ?"
@@ -3654,12 +3659,13 @@ mod tests {
                         SQL_NEED_DATA
                     );
                     assert_eq!(token, headers.as_mut_ptr().cast());
-                    let length = if failure == "deferred_conversion" {
-                        headers[0].dimensions = 3;
-                        buffer_size(3)
-                    } else {
-                        buffer_size(4)
-                    } as SqlLen;
+                    let length =
+                        if matches!(failure, "deferred_conversion" | "deferred_mixed_conversion") {
+                            headers[0].dimensions = 3;
+                            buffer_size(3)
+                        } else {
+                            buffer_size(4)
+                        } as SqlLen;
                     assert_eq!(
                         unsafe {
                             crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
