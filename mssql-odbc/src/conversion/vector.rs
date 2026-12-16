@@ -70,9 +70,10 @@ pub(crate) fn metadata_dimensions(meta: &ColumnMetadata) -> Option<usize> {
 }
 
 /// msodbcsql's checks for reading `meta` into `target_type`, made from the
-/// column's metadata before any value is read, so a NULL row fails them too:
+/// column's metadata before any value is read, including non-variant NULLs:
 /// `IsValidColumnConversion` (`sqlcresl.cpp:401-404`, `:513-521`) and
 /// `VerifyUserVectorBufferSize` (`sqlcdata.cpp:520-528`, `sqlccurs.cpp:1643`).
+/// `sql_variant` defers validation until its value is read (`sqlcresl.cpp:389-391`).
 /// The size check compares against the column's wire size, which for FLOAT16
 /// is smaller than the buffer the value needs; the value path checks that.
 pub(crate) fn column_target_error(
@@ -80,6 +81,9 @@ pub(crate) fn column_target_error(
     target_type: SqlSmallInt,
     buffer_length: SqlLen,
 ) -> Option<DiagMsg> {
+    if meta.data_type == TdsDataType::SsVariant {
+        return None;
+    }
     let is_vector = meta.data_type == TdsDataType::Vector;
     match target_type {
         SQL_C_CHAR | SQL_C_WCHAR if is_vector => Some(ERR_RESTRICTED_DATA_TYPE),
@@ -92,6 +96,33 @@ pub(crate) fn column_target_error(
         }
         _ => None,
     }
+}
+
+/// msodbcsql validates every binding before reading a row (`sqlccurs.cpp:1453`),
+/// so 07006 rejects the whole fetch. It checks a vector buffer's size per row
+/// and stops delivery there (`sqlccurs.cpp:1643-1653`). Both test the bound
+/// C type, so SQL_C_DEFAULT is checked per value instead.
+pub(crate) fn first_undersized_column(
+    columns: &[ColumnMetadata],
+    bindings: &[crate::handles::stmt::ColumnBinding],
+    default_columns: &[u16],
+) -> Result<Option<usize>, DiagMsg> {
+    let mut first = None;
+    for binding in bindings {
+        if default_columns.contains(&binding.column_number) {
+            continue;
+        }
+        let column = usize::from(binding.column_number);
+        let Some(meta) = columns.get(column.saturating_sub(1)) else {
+            continue;
+        };
+        match column_target_error(meta, binding.target_type, binding.buffer_length) {
+            Some(diagnostic) if diagnostic == ERR_RESTRICTED_DATA_TYPE => return Err(diagnostic),
+            Some(_) => first = Some(first.map_or(column, |first: usize| first.min(column))),
+            None => {}
+        }
+    }
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -285,6 +316,50 @@ pub(crate) unsafe fn write(
 mod tests {
     use super::*;
     use crate::api::odbc_types::SQL_C_SS_VECTOR;
+
+    #[test]
+    fn vector_fetch_checks_conversion_before_capacity_and_skips_default_targets() {
+        use crate::api::odbc_types::{SQL_C_DEFAULT, SQL_C_SS_VECTOR};
+        use crate::handles::stmt::ColumnBinding;
+
+        let columns = vec![
+            vector_column(3, VectorBaseType::Float32),
+            vector_column(3, VectorBaseType::Float16),
+        ];
+        let binding = |column_number, target_type, buffer_length| ColumnBinding {
+            column_number,
+            target_type,
+            target_value_ptr: std::ptr::null_mut(),
+            buffer_length,
+            strlen_or_ind_ptr: std::ptr::null_mut(),
+            octet_length_ptr: std::ptr::null_mut(),
+        };
+        let mut bindings = [
+            binding(2, SQL_C_SS_VECTOR, 0),
+            binding(1, SQL_C_SS_VECTOR, 0),
+        ];
+        assert_eq!(
+            first_undersized_column(&columns, &bindings, &[]),
+            Ok(Some(1))
+        );
+        bindings[1].target_type = SQL_C_CHAR;
+        assert_eq!(
+            first_undersized_column(&columns, &bindings, &[]),
+            Err(ERR_RESTRICTED_DATA_TYPE)
+        );
+        assert_eq!(
+            first_undersized_column(&columns, &bindings, &[1]),
+            Ok(Some(2))
+        );
+        bindings[1].target_type = SQL_C_DEFAULT;
+        assert_eq!(
+            first_undersized_column(&columns, &bindings, &[1, 2]),
+            Ok(None)
+        );
+        bindings[0].target_type = SQL_C_SS_VECTOR;
+        bindings[0].buffer_length = buffer_size(3) as SqlLen;
+        assert_eq!(first_undersized_column(&columns, &bindings, &[1]), Ok(None));
+    }
 
     #[test]
     fn vector_input_preserves_source_base_type_and_unaligned_elements() {
