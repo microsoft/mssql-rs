@@ -601,6 +601,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   message or multi-iteration count against a live deadline shared by multiple bounded
   calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
   elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
+- **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
+  When a PR adds or revises a skill or instruction that restricts editable paths, routes rules to
+  owning docs, or gates delivery on repo checks, ask what an unattended run would have to guess:
+  confirm the editable path allowlist (including companion-file policy) is defined explicitly, that
+  ownership points to the repo's existing guidance-home table, and that verification points to the
+  authoritative CI workflow file rather than naming "relevant checks" or copying commands; verify
+  every relative link and anchor resolves against the pinned tree.
 
 ## Reviewing Alongside Other Reviewers
 

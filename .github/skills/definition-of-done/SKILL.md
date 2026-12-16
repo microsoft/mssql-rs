@@ -147,6 +147,10 @@ There is no "silently partial" bucket:
 - Every rule added to a multi-branch skill or instruction is scoped to its applicable branches in
   both the body and `Validate` without contradicting sibling branches, and conditional requirements
   state their trigger rather than using a discretionary label such as `optional`.
+- Every skill or instruction that bounds edits, assigns ownership, or gates delivery defines its
+  editable path allowlist (including companion-file policy) explicitly and points to the
+  repository's existing ownership tables and CI workflows instead of leaving them unnamed or
+  duplicating workflow commands.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.
