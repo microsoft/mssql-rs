@@ -1,0 +1,312 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+import importlib.util
+import json
+import math
+import random
+import tempfile
+import unittest
+from pathlib import Path
+
+SPEC = importlib.util.spec_from_file_location(
+    "analyze_odbc_ab", Path(__file__).with_name("analyze-odbc-ab.py"))
+ab = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ab)
+
+
+def leg(path: Path, values: dict[str, list[tuple[float, float | None]]]) -> None:
+    records = []
+    for name, samples in values.items():
+        for wall_ms, cpu in samples:
+            record = {"run_name": name, "run_type": "iteration", "time_unit": "ms",
+                      "real_time": wall_ms}
+            if cpu is not None:
+                record["process_cpu"] = cpu
+            records.append(record)
+        records.append({"run_name": name, "run_type": "aggregate", "aggregate_name": "mean",
+                        "time_unit": "ms", "real_time": 1e9})
+    path.write_text(json.dumps({"benchmarks": records}), encoding="utf-8")
+
+
+class StudentT(unittest.TestCase):
+    def test_critical_values_match_tables(self):
+        for df, expected in ((1, 12.7062), (4, 2.7764), (9, 2.2622), (29, 2.0452)):
+            self.assertAlmostEqual(ab.t_quantile(0.975, df), expected, places=3)
+
+
+class Holm(unittest.TestCase):
+    def test_step_down_adjustment_matches_hand_computation(self):
+        # Sorted 0.01, 0.03, 0.04 -> 3*0.01, max(0.03, 2*0.03), max(0.06, 1*0.04).
+        self.assertEqual([round(p, 6) for p in ab.holm([0.04, 0.01, 0.03])],
+                         [0.06, 0.03, 0.06])
+        self.assertEqual(ab.holm([0.6, 0.5]), [1.0, 1.0])
+
+
+class Analysis(unittest.TestCase):
+    BENCHES = ("orm/django_get", "orm/select1")
+
+    def run_rounds(self, candidate_factor: float, rounds: int = 8, primary=(),
+                   damage=None, order=("A", "B", "A2", "A2", "B", "A"),
+                   ms_factor: float = 1.0) -> dict:
+        """damage(round, position, arm, samples) may rewrite a leg's samples."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rows = ["round\tscenario\tarm\tposition\tpath"]
+            for r in range(1, rounds + 1):
+                drift = 1.0 + 0.01 * r
+                for position, arm in enumerate(order):
+                    # Linear drift within the round must cancel in the mirrored order;
+                    # seeded per-leg noise stands in for real run-to-run jitter.
+                    noise = math.exp(random.Random(f"{r}-{position}").gauss(0.0, 0.003))
+                    factor = drift * (1.0 + 0.002 * position) * noise
+                    if arm == "B":
+                        factor *= candidate_factor
+                    elif arm == "M":
+                        factor *= ms_factor
+                    samples = {name: [(100 * factor, 50 * factor)] * 3 for name in self.BENCHES}
+                    if damage:
+                        damage(r, position, arm, samples)
+                    rel = f"r{r}-{position}-{arm}.json"
+                    leg(base / rel, samples)
+                    rows.append(f"{r}\torm\t{arm}\t{position}\t{rel}")
+            manifest = base / "ab-legs.tsv"
+            manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            return ab.analyze(ab.load_manifest(manifest), base, min_rounds=4,
+                              primary=tuple(primary))
+
+    @staticmethod
+    def bench(result: dict, name: str) -> dict:
+        return next(b for b in result["benchmarks"] if b["name"] == name)
+
+    def test_two_percent_gain_is_detected_on_both_metrics(self):
+        result = self.run_rounds(0.98)
+        metrics = self.bench(result, "orm/django_get")["metrics"]
+        for metric in ("wall", "cpu"):
+            self.assertEqual(metrics[metric]["verdict"], "improved")
+            self.assertAlmostEqual(metrics[metric]["ab"]["mean_pct"], -2.0, delta=0.2)
+            self.assertLess(metrics[metric]["aa"]["half_width_pct"], 0.5)
+
+    def test_identical_drivers_report_no_change(self):
+        result = self.run_rounds(1.0)
+        self.assertEqual(result["rounds_completed"], 8)
+        self.assertEqual(result["benchmarks"][0]["metrics"]["wall"]["verdict"],
+                         "no detectable change")
+
+    def test_too_few_rounds_is_not_a_verdict(self):
+        result = self.run_rounds(0.9, rounds=3)
+        self.assertEqual(result["benchmarks"][0]["metrics"]["wall"]["verdict"],
+                         "insufficient rounds")
+
+    def test_msodbcsql_arm_reports_the_gap_before_and_after(self):
+        # msodbcsql is 10% faster than the baseline; the candidate closes 2% of it.
+        result = self.run_rounds(0.98, order=("A", "B", "A2", "M", "M", "A2", "B", "A"),
+                                 ms_factor=1 / 1.10)
+        wall = self.bench(result, "orm/django_get")["metrics"]["wall"]
+        self.assertAlmostEqual(wall["am"]["mean_pct"], 10.0, delta=0.2)
+        self.assertAlmostEqual(wall["bm"]["mean_pct"], 7.8, delta=0.2)
+        self.assertAlmostEqual(wall["ab"]["mean_pct"], -2.0, delta=0.2)
+        self.assertEqual(wall["verdict"], "improved")
+        text = ab.render_summary(result, {})
+        self.assertIn("### Gap to msodbcsql: wall time", text)
+        self.assertRegex(text, r"\| `orm/django_get` \| \+(9\.9|10\.0)% \| \+7\.[5-9]% \(1\.08×\) \| 🟥🟥 \|")
+        self.assertRegex(text, r"\| orm/django_get \| wall \| 8 \| \+(9\.9|10\.0)\d%")
+        self.assertRegex(text, r"\| \+7\.[5-9]\d% \[")
+
+    def test_a_drifting_baseline_arm_moves_the_change_by_half_and_flags_aa(self):
+        # Identical drivers, but every A leg runs 2% slow, as one arm did on Windows.
+        def damage(r, position, arm, samples):
+            if arm == "A":
+                for name in samples:
+                    samples[name] = [(w * 1.02, c * 1.02) for w, c in samples[name]]
+
+        wall = self.bench(self.run_rounds(1.0, damage=damage), "orm/django_get")["metrics"]["wall"]
+        self.assertAlmostEqual(wall["aa"]["mean_pct"], -1.96, delta=0.3)
+        self.assertTrue(wall["aa_biased"])
+        self.assertAlmostEqual(wall["ab"]["mean_pct"], -0.99, delta=0.3)
+        self.assertEqual(wall["verdict"], "unreliable (improved, A/A larger than change)")
+
+    def test_a_biased_aa_smaller_than_the_change_warns_without_downgrading(self):
+        # Every A leg runs 1% slow; the candidate is 3% faster than the baseline.
+        def damage(r, position, arm, samples):
+            if arm == "A":
+                for name in samples:
+                    samples[name] = [(w * 1.01, c * 1.01) for w, c in samples[name]]
+
+        result = self.run_rounds(0.97, damage=damage, primary=("django_get",))
+        wall = self.bench(result, "orm/django_get")["metrics"]["wall"]
+        self.assertTrue(wall["aa_biased"])
+        self.assertTrue(wall["aa_warning"])
+        self.assertEqual(wall["verdict"], "improved")
+        self.assertAlmostEqual(wall["b_a"]["mean_pct"], -3.96, delta=0.3)
+        self.assertAlmostEqual(wall["b_a2"]["mean_pct"], -3.0, delta=0.3)
+        text = ab.render_summary(result, {})
+        self.assertIn("| 🟩 faster ⚠️ |", text)
+        self.assertRegex(text, r"⚠️ `orm/django_get` wall time: the two baseline copies differed "
+                               r"\(A2 vs A -(0\.9|1\.\d)% ±0\.\d\)\. Change against each copy: vs A "
+                               r"-(3\.\d|4\.0)% ±0\.\d, vs A2 -(2\.\d|3\.\d)% ±0\.\d\.")
+        self.assertIn("verdict logic v2.1", text)
+        self.assertEqual(result["verdict_logic"], "v2.1")
+
+    def test_a_significant_change_inside_the_aa_noise_is_not_reported(self):
+        # A2 alternates +/-3% by round, so A/A is wide (about +/-2.7%) but unbiased.
+        # The pooled baseline carries half of that, so a 2% gain is significant
+        # yet still inside the A/A half-width.
+        def damage(r, position, arm, samples):
+            if arm == "A2":
+                f = 1.03 if r % 2 else 0.97
+                for name in samples:
+                    samples[name] = [(w * f, c * f) for w, c in samples[name]]
+
+        wall = self.bench(self.run_rounds(0.98, damage=damage), "orm/django_get")["metrics"]["wall"]
+        self.assertFalse(wall["aa_biased"])
+        self.assertGreater(wall["aa"]["half_width_pct"], 1.0)
+        self.assertLess(wall["ab"]["ci_high_pct"], 0)
+        self.assertEqual(wall["verdict"], "below A/A noise (improved)")
+
+    def test_both_msodbcsql_gaps_come_from_the_same_rounds(self):
+        # B and the baseline are identical. msodbcsql is 50% faster only in rounds
+        # 5-8, which are exactly the rounds where B lost its CPU counter.
+        def damage(r, position, arm, samples):
+            for name in samples:
+                if arm == "M" and r > 4:
+                    samples[name] = [(w / 1.5, c / 1.5) for w, c in samples[name]]
+                elif arm == "B" and r > 4:
+                    samples[name] = [(w, None) for w, _ in samples[name]]
+
+        cpu = self.bench(self.run_rounds(1.0, damage=damage,
+                                         order=("A", "B", "A2", "M", "M", "A2", "B", "A")),
+                         "orm/django_get")["metrics"]["cpu"]
+        self.assertEqual(cpu["gap_rounds"], 4)
+        self.assertAlmostEqual(cpu["am"]["mean_pct"], cpu["bm"]["mean_pct"], delta=0.3)
+        self.assertAlmostEqual(cpu["am"]["mean_pct"], 0.0, delta=0.3)
+        self.assertEqual(cpu["skipped"], {"change": 4, "A/A": 4, "msodbcsql gap": 4})
+
+    def test_labels_follow_the_baseline_and_the_arms_that_ran(self):
+        result = self.run_rounds(1.0)
+        text = ab.render_summary(result, {"baseline_source": "pinned (baseline-commit.txt)",
+                                          "msodbcsql_arm": "0"})
+        self.assertIn("# ODBC perf A/B: your change vs the pinned baseline\n", text)
+        self.assertIn("### Your change vs the pinned baseline", text)
+        self.assertIn("Each round ran mssql-odbc from the pinned baseline (baseline) and "
+                      "mssql-odbc from your branch (candidate) back to back", text)
+        self.assertNotIn("Microsoft ODBC", text)
+        self.assertNotIn("from main", text)
+        sha = ab.render_summary(result, {"baseline_source": "explicit",
+                                         "baseline_commit": "0123456789abcdef"})
+        self.assertIn("your change vs baseline 01234567", sha)
+
+    def test_aa_uses_only_the_rounds_the_change_was_measured_on(self):
+        # The candidate is 2% faster but loses its CPU counter in even rounds.
+        # In odd rounds every A2 leg is 6% slow: in the change's own rounds the
+        # baseline copies differ by more than the change (about -4.8%). The even
+        # rounds, where A2 is clean, must not dilute that to +3%.
+        def damage(r, position, arm, samples):
+            for name in samples:
+                if arm == "B" and r % 2 == 0:
+                    samples[name] = [(w, None) for w, _ in samples[name]]
+                elif arm == "A2" and r % 2:
+                    samples[name] = [(w * 1.06, c * 1.06) for w, c in samples[name]]
+
+        cpu = self.bench(self.run_rounds(0.98, rounds=16, damage=damage,
+                                         primary=("django_get",)),
+                         "orm/django_get")["metrics"]["cpu"]
+        self.assertEqual((cpu["rounds"], cpu["aa"]["rounds"]), (8, 8))
+        self.assertAlmostEqual(cpu["ab"]["mean_pct"], -4.8, delta=0.3)
+        self.assertAlmostEqual(cpu["aa"]["mean_pct"], 6.0, delta=0.3)
+        self.assertEqual(cpu["verdict"], "unreliable (improved, A/A larger than change)")
+        self.assertEqual(cpu["skipped"]["A/A"], 8)
+
+    def test_per_copy_diagnostics_use_the_change_rounds(self):
+        # A2 loses its CPU counter in even rounds, where every A leg is 10% slow.
+        def damage(r, position, arm, samples):
+            for name in samples:
+                if r % 2 == 0 and arm == "A2":
+                    samples[name] = [(w, None) for w, _ in samples[name]]
+                elif r % 2 == 0 and arm == "A":
+                    samples[name] = [(w * 1.10, c * 1.10) for w, c in samples[name]]
+
+        cpu = self.bench(self.run_rounds(0.98, rounds=16, damage=damage),
+                         "orm/django_get")["metrics"]["cpu"]
+        self.assertEqual([cpu[k]["rounds"] for k in ("ab", "aa", "b_a", "b_a2")], [8, 8, 8, 8])
+        self.assertAlmostEqual(cpu["b_a"]["mean_pct"], -2.0, delta=0.3)
+        self.assertAlmostEqual(cpu["b_a2"]["mean_pct"], -2.0, delta=0.3)
+
+    def test_one_round_keeps_the_row_with_insufficient_rounds(self):
+        result = self.run_rounds(0.9, rounds=1)
+        wall = self.bench(result, "orm/django_get")["metrics"]["wall"]
+        self.assertIsNone(wall["ab"])
+        self.assertEqual((wall["rounds"], wall["verdict"]), (1, "insufficient rounds"))
+        text = ab.render_summary(result, {})
+        self.assertIn("| orm/django_get | n/a | n/a | n/a | 1/1 | insufficient rounds |", text)
+
+    def test_metric_missing_from_one_mirrored_leg_skips_that_round(self):
+        # Round 2's second B leg (position 4) loses its CPU counter, while its first
+        # B leg (position 1) carries a value that alone would read as 30% faster.
+        def damage(r, position, arm, samples):
+            if r == 2 and arm == "B":
+                if position == 4:
+                    samples["orm/django_get"] = [(w, None) for w, _ in samples["orm/django_get"]]
+                else:
+                    samples["orm/django_get"] = [(w, c * 0.7) for w, c in samples["orm/django_get"]]
+
+        cpu = self.bench(self.run_rounds(1.0, damage=damage), "orm/django_get")["metrics"]["cpu"]
+        self.assertEqual((cpu["rounds"], cpu["incomplete_rounds"]), (7, 1))
+        self.assertTrue(all(abs(d) < 0.01 for d in cpu["round_log_diffs"]))
+        self.assertEqual(cpu["verdict"], "no detectable change")
+
+    def test_benchmark_missing_from_one_leg_skips_that_round_for_both_metrics(self):
+        def damage(r, position, arm, samples):
+            if r == 3 and position == 0:
+                del samples["orm/select1"]
+
+        bench = self.bench(self.run_rounds(1.0, damage=damage), "orm/select1")
+        for metric in ("wall", "cpu"):
+            self.assertEqual(bench["metrics"][metric]["rounds"], 7)
+            self.assertEqual(bench["metrics"][metric]["incomplete_rounds"], 1)
+
+    def test_primary_verdict_is_holm_adjusted_and_the_rest_is_screening(self):
+        result = self.run_rounds(0.98, primary=("django_get",))
+        primary = self.bench(result, "orm/django_get")
+        other = self.bench(result, "orm/select1")
+        self.assertTrue(primary["primary"])
+        self.assertFalse(other["primary"])
+        wall, cpu = primary["metrics"]["wall"], primary["metrics"]["cpu"]
+        self.assertAlmostEqual(min(wall["p_holm"], cpu["p_holm"]),
+                               min(1.0, 2 * min(wall["ab"]["p"], cpu["ab"]["p"])))
+        self.assertEqual(wall["verdict"], "improved")
+        self.assertNotIn("p_holm", other["metrics"]["wall"])
+        text = ab.render_summary(result, {})
+        self.assertIn("### Primary (2 tests, Holm-Bonferroni at 5%)", text)
+        self.assertIn("**Verdict:**", text)
+        self.assertRegex(text, r"- 🟩 faster: `orm/django_get` wall time -(1\.9|2\.0)% ±")
+        self.assertRegex(text, r"\| ◆ `orm/django_get` \| wall time \| 🟩🟩🟩🟩 \| -(1\.9|2\.0)% ±")
+        self.assertRegex(text, r"\| `orm/select1` \| wall time \| 🟩🟩🟩🟩 \| .* \| 🟩 faster \(screening\) \|")
+        self.assertRegex(text, r"\| orm/django_get \| wall \| -(1\.9|2\.0)\d% \[")
+        self.assertIn("### Screening: Wall (manual time)", text)
+        self.assertRegex(text, r"\| orm/select1 \| -(1\.9|2\.0)\d% \[")
+
+    def test_primary_without_enough_rounds_is_not_adjusted_away(self):
+        result = self.run_rounds(0.98, rounds=3, primary=("django_get", "select1"))
+        for name in self.BENCHES:
+            for m in self.bench(result, name)["metrics"].values():
+                self.assertEqual((m["verdict"], m["p_holm"]), ("insufficient rounds", 1.0))
+
+    def test_unmatched_primary_term_is_reported(self):
+        result = self.run_rounds(1.0, primary=("django_gte",))
+        self.assertEqual(result["unmatched_primary_terms"], ["django_gte"])
+        self.assertIn("matched no benchmark:** `django_gte`", ab.render_summary(result, {}))
+
+    def test_summary_renders_signed_percentages(self):
+        result = self.run_rounds(0.98)
+        text = ab.render_summary(result, {"candidate_commit": "abc"})
+        self.assertRegex(text, r"\| orm/django_get \| -(1\.9|2\.0)\d% \[")
+        self.assertIn("| improved |", text)
+        self.assertIn("With 4 screening tests at 95%", text)
+        self.assertNotIn("Gap to msodbcsql", text)
+        self.assertIn("**Verdict: ℹ️ none.**", text)
+        self.assertTrue(math.isfinite(result["benchmarks"][0]["metrics"]["wall"]["ab"]["mde_pct"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
