@@ -860,7 +860,7 @@ pub(super) fn fail_with_tds(
 
 /// Releases a statement's pending orphaned prepared handle (from a re-prepare,
 /// rebind, or `SQLExecDirect` supersede) via `sp_unprepare`, using the already
-/// claimed `client`. Best-effort except for cancellation and recovery failures:
+/// claimed `client`. Best-effort except for cancellation and pre-admission failures:
 /// retrying in the caller would mask the failed login's diagnostics or spend a
 /// second retry budget.
 ///
@@ -870,7 +870,7 @@ pub(super) fn fail_with_tds(
 ///
 /// `timeout_secs` bounds the wait the same way `SQL_ATTR_QUERY_TIMEOUT` bounds
 /// the execute that follows — `0` means unlimited. Being best-effort, a
-/// timeout here is logged like any other failure rather than propagated: the
+/// timeout on the admitted RPC is logged rather than propagated: the
 /// caller's own budget (deducted by its elapsed wall-clock time) still gates
 /// the execute that follows.
 ///
@@ -898,6 +898,7 @@ pub(super) fn flush_pending_unprepare(
     // `unprepare` recovers a dead connection first, then drops the handle only
     // if it still belongs to the (recovered) session — a superseded handle is
     // already gone server-side and is skipped without an RPC.
+    let admitted = client.requests_admitted();
     if let Err(e) = dbc.runtime.block_on(
         client.unprepare(
             handle,
@@ -906,13 +907,11 @@ pub(super) fn flush_pending_unprepare(
                 .cancel(cancel),
         ),
     ) {
-        if matches!(
-            e,
-            TdsError::OperationCancelledError(_)
-                | TdsError::SessionRecoveryFailed { .. }
-                | TdsError::ReconnectionValidationFailed { .. }
-                | TdsError::SessionRecoveryDisabled
-        ) {
+        // Recovery can return a login, TLS or provider error unchanged. Only
+        // failures after the connection check belong to the cleanup RPC.
+        if client.requests_admitted() == admitted
+            || matches!(e, TdsError::OperationCancelledError(_))
+        {
             // Unprepare retains an unsent handle, but forgets one whose send
             // was attempted. Retrying this id is safe: absent handles are skipped.
             if let Ok(mut state) = stmt.inner.lock() {

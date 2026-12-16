@@ -28,6 +28,7 @@ enum RecoveryLogin {
     WithInfo,
     MissingAck,
     ChangedServerMajor,
+    Rejected,
 }
 
 struct Server {
@@ -101,6 +102,20 @@ impl Server {
                             }
                             let (delay, response) = match header[0] {
                                 0x12 => (Duration::ZERO, Some(build_prelogin_response().to_vec())),
+                                0x10 if recovered
+                                    && matches!(recovery, RecoveryLogin::Rejected) =>
+                                {
+                                    logins.fetch_add(1, Ordering::Relaxed);
+                                    let rejection = QueryResponse::error_only(TerminalError::new(
+                                        18456,
+                                        14,
+                                        "Login failed",
+                                    ));
+                                    (
+                                        Duration::ZERO,
+                                        Some(build_query_result(&rejection).to_vec()),
+                                    )
+                                }
                                 0x10 => {
                                     logins.fetch_add(1, Ordering::Relaxed);
                                     let mut login = build_login_ack().to_vec();
@@ -774,6 +789,32 @@ fn assert_statement_states(stmt: SqlHandle, expected: &[&str]) {
             assert_eq!(rc, SQL_NO_DATA, "unexpected record {state:?}");
         }
     }
+}
+
+#[test]
+fn pending_cleanup_preserves_rejected_login_without_retrying_the_command() {
+    let server = Server::start_with_recovery(true, true, true, RecoveryLogin::Rejected);
+    let h = TestHandles::with_env_dbc_stmt();
+    server.connect_with(&h, ";ConnectRetryCount=2");
+    let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+    let stmt = unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+    crate::test_support::arm_pending_unprepare(dbc, stmt);
+    let orphan = stmt.inner.lock().unwrap().pending_unprepare.unwrap();
+    dbc.inner
+        .lock()
+        .unwrap()
+        .wire
+        .client_mut_for_test()
+        .unwrap()
+        .mark_connection_dead();
+
+    assert_eq!(columns(&h, None), SQL_ERROR);
+    assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+    assert!(server.calls().is_empty());
+    assert_statement_states(h.stmt, &["28000"]);
+    let state = stmt.inner.lock().unwrap();
+    assert_eq!(state.diag_records[0].native_error, 18456);
+    assert_eq!(state.pending_unprepare, Some(orphan));
 }
 
 // Windows msodbcsql 18.7.1.1 (18.07.0001), SQL Server 2022 -> 2025:
