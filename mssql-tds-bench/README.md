@@ -120,19 +120,11 @@ Chocolatey by evaluating downloaded scripts or bypassing execution policy.
 
 The harness is always built from the candidate tree (it does not exist at the
 baseline commit); only the `mssql-tds` *source* is swapped, so the harness, Criterion
-version, and toolchain stay constant. Cargo resolves every workspace member, and every
-member's path dev-dependencies, even for `cargo bench -p`. So, for both builds, the
-runners temporarily narrow the workspace to the harness and `mssql-tds`, and drop
-`mssql-tds`'s dev-dependencies, which are used only by its own tests and never reach
-the bench binaries. Otherwise a current sibling crate such as `mssql-odbc` or
-`mssql-mock-tds` can request an `mssql-tds` feature the pinned baseline lacks, and the
-baseline fails to resolve. The runners fail if Cargo reports any other workspace member,
-and restore both manifests byte-for-byte after building or on failure. Workspace
-profiles and lints are preserved.
-
-The runner regression checks need Cargo and Git, but no SQL Server:
-`python -m pytest scripts/test_perf_lab_runner.py -q` (Bash and PowerShell paths
-run when their shells are available).
+version, and toolchain stay constant. For both builds, the runners temporarily limit
+the workspace to the harness and `mssql-tds` and drop `mssql-tds`'s dev-dependencies,
+so newer sibling crates cannot request `mssql-tds` features the baseline lacks. Both
+manifests are restored afterwards. `scripts/test_perf_lab_runner.py` covers this
+without a SQL Server.
 
 `SQL_SERVER` and `SQL_PASSWORD` are injected
 by the lab template. The baseline commit is advanced via a pull request that edits

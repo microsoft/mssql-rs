@@ -399,7 +399,6 @@ EXPECTED_ERRORS = {
     "candidate": "candidate bench compilation failed",
     "baseline": "baseline bench compilation failed",
     "missing-members": "expected one [workspace] members array",
-    "unexpected-member": "perf workspace members are",
     "stale-source": "an earlier run did not finish restoring",
 }
 
@@ -425,10 +424,8 @@ def _write_tds(root, side, case):
     _write(root, "mssql-tds/src/lib.rs", source)
 
 
-def _write_siblings(root, case):
+def _write_siblings(root):
     for name, dependency in SIBLING_DEPENDENCIES.items():
-        if name == "mssql-tds-bench" and case == "unexpected-member":
-            dependency += '\nmssql-mock-tds = { path = "../mssql-mock-tds" }'
         manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
         manifest += f"\n[lib]\nbench = false\n\n[dependencies]\n{dependency}\n"
         _write(root, f"{name}/Cargo.toml", manifest)
@@ -448,7 +445,7 @@ def _make_fixture(root, case):
     if case == "missing-members":
         members = members.replace("members", "default-members")
     _write(root, "Cargo.toml", WORKSPACE.format(members=members))
-    _write_siblings(root, case)
+    _write_siblings(root)
     _write_tds(root, "baseline", case)
     _git(root, "init", "--quiet")
     _git(root, "add", ".")

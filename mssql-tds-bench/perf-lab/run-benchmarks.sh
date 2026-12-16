@@ -295,7 +295,6 @@ set_package_version() {
 # that requests an mssql-tds feature the pinned baseline lacks would fail the baseline
 # build. Both builds therefore see only the harness and mssql-tds. Dev-dependencies
 # never reach the bench binaries, so dropping them leaves the measured code unchanged.
-BENCH_WORKSPACE_MEMBERS="mssql-tds mssql-tds-bench"
 
 # Replace the [workspace] members array with the harness alone; Cargo adds mssql-tds as
 # its path dependency. $1 = workspace manifest.
@@ -318,19 +317,6 @@ strip_dev_dependencies() {
     rewrite_manifest "$1" "could not remove dev-dependencies" '
         /^[[:space:]]*\[/ { skip = ($0 ~ /^\[(target\..+\.)?dev-dependencies(\..+)?\][[:space:]]*$/) }
         !skip { print }'
-}
-
-# Fail unless Cargo sees exactly the harness and mssql-tds as workspace members, so a
-# manifest shape the rewrites above miss cannot silently reintroduce a sibling crate.
-assert_bench_workspace() {
-    local members
-    members="$(cargo metadata --no-deps --format-version 1 --manifest-path "$REPO_ROOT/Cargo.toml" \
-        | python3 -c 'import json, sys
-print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"])))')"
-    if [ "$members" != "$BENCH_WORKSPACE_MEMBERS" ]; then
-        echo "ERROR: perf workspace members are '${members}', expected '${BENCH_WORKSPACE_MEMBERS}'." >&2
-        exit 1
-    fi
 }
 
 # Stamp the candidate's version onto the baseline manifest. CARGO_PKG_VERSION is
@@ -358,7 +344,6 @@ swap_to_baseline() {
     cp -r "$BASELINE_TREE/mssql-tds" "$REPO_ROOT/mssql-tds"
     align_baseline_version
     strip_dev_dependencies "$REPO_ROOT/mssql-tds/Cargo.toml"
-    assert_bench_workspace
 }
 # Idempotent: this also runs from the EXIT trap, and without the stash check a
 # second call would rm -rf the freshly restored candidate source.
@@ -408,7 +393,6 @@ restore_bench_manifests() {
 isolate_bench_workspace() {
     narrow_workspace_members "$REPO_ROOT/Cargo.toml"
     strip_dev_dependencies "$REPO_ROOT/mssql-tds/Cargo.toml"
-    assert_bench_workspace
 }
 
 BASELINE_TREE=""

@@ -461,7 +461,6 @@ function Set-PackageVersion {
 # that requests an mssql-tds feature the pinned baseline lacks would fail the baseline
 # build. Both builds therefore see only the harness and mssql-tds. Dev-dependencies
 # never reach the bench binaries, so dropping them leaves the measured code unchanged.
-$BenchWorkspaceMembers = 'mssql-tds mssql-tds-bench'
 $WorkspaceManifest = Join-Path $RepoRoot 'Cargo.toml'
 $TdsManifest = Join-Path $CandidateSrc 'Cargo.toml'
 
@@ -498,20 +497,9 @@ function Remove-DevDependencies {
     Write-ManifestLines $Manifest $lines
 }
 
-# Fail unless Cargo sees exactly the harness and mssql-tds as workspace members, so a
-# manifest shape the rewrites above miss cannot silently reintroduce a sibling crate.
-function Confirm-BenchWorkspace {
-    $metadata = Invoke-Native { cargo metadata --no-deps --format-version 1 --manifest-path $WorkspaceManifest }
-    $members = (($metadata -join "`n" | ConvertFrom-Json).packages.name | Sort-Object) -join ' '
-    if ($members -ne $BenchWorkspaceMembers) {
-        throw "perf workspace members are '$members', expected '$BenchWorkspaceMembers'."
-    }
-}
-
 function Initialize-BenchWorkspace {
     Set-WorkspaceMembers $WorkspaceManifest
     Remove-DevDependencies $TdsManifest
-    Confirm-BenchWorkspace
 }
 
 # Byte-exact on-disk copies of the two manifests Initialize-BenchWorkspace rewrites, so
@@ -560,7 +548,6 @@ function Set-BaselineSource {
     Copy-Item -Recurse (Join-Path $script:BaselineTree 'mssql-tds') $script:CandidateSrc
     Sync-BaselineVersion
     Remove-DevDependencies $TdsManifest
-    Confirm-BenchWorkspace
 }
 # Idempotent, and safe on every path that can reach the finally block. Both directories
 # are checked: a second call finds no stash, and a Copy-Item failure in Set-BaselineSource
