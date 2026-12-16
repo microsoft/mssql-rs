@@ -353,8 +353,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   performs the switch, starting from the off state in a fresh process.
 - **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
   skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
-  ran before the guard tripped and the second half after. Require a test that holds the first
-  half across the trip, then checks the state the next user of that storage sees.
+  ran before the guard tripped and the second half after. If the guard defers the second half,
+  ask what runs in between: a close or release it still forwards can remove the state the
+  deferred half needs. Require a test that holds the first half across the trip at every
+  position of the teardown order, then checks the state the next user of that storage sees.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure

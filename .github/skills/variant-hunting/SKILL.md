@@ -83,7 +83,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
      handler, and a guard or entered span held in a thread-local across teardown. Follow it with
      a fresh thread: dependency thread-local storage can pass to the next thread that reuses the
-     id.
+     id. Destructors run in reverse registration order, so register the holder at each position
+     between the teardown sentinels or guards and assert that position from inside the holder:
+     each one decides which state is already gone when it drops.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. A rule on what one write may hold is keyed on the transport

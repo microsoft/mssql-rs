@@ -559,14 +559,17 @@ on; these guarantees were verified against msodbcsql's behavior.
   call that first registers them. When the gate drops one half of a paired
   subscriber call, such as a span exit, the other half's per-thread state
   must still be unwound: `thread_local` crate storage passes, uncleared, to
-  the next thread that reuses the id. Audit question: can this run after
-  the thread's TLS is destroyed, and does every thread-local it reaches —
-  ours or a dependency's — tolerate that? Test shape: a child process that
-  really exits and calls the driver from an `atexit` handler with each trace
-  sink; a thread-local destructor that calls the driver during thread
-  teardown; a span held in a thread-local across teardown, followed by a
-  fresh thread; and a panicking sink on the call that enables tracing.
-  Falsify each guard by removing it.
+  the next thread that reuses the id. Forward that half while the state it
+  unwinds is still alive rather than deferring it: a call forwarded in
+  between, such as the span's close, can turn a deferred exit into a no-op.
+  Audit question: can this run after the thread's TLS is destroyed, and does
+  every thread-local it reaches — ours or a dependency's — tolerate that?
+  Test shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink; a thread-local destructor that calls
+  the driver during thread teardown; a span held in a thread-local
+  registered at each position between the sentinels, checked from inside the
+  holder and followed by a fresh thread; and a panicking sink on the call
+  that enables tracing. Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route

@@ -204,7 +204,11 @@ impl<S: Subscriber> Subscriber for ThreadTeardownGate<S> {
     // A span created while the thread could trace may still be entered or
     // exited afterwards, for example when a stored span is dropped during
     // late cleanup; the registry's span stack is one of the destroyed locals.
-    // The registry sentinel exits spans still entered when it is destroyed.
+    // An exit whose enter was tracked is forwarded while the registry sentinel
+    // is alive, since the span stack and filter scope it unwinds outlive that
+    // sentinel. Deferring it would let the span close first, after which the
+    // filter no longer recognizes it and leaves its scope behind. The registry
+    // sentinel exits spans still entered when it is destroyed.
     fn enter(&self, span: &Id) {
         if thread_can_trace() {
             arm_registry_sentinel();
@@ -215,16 +219,22 @@ impl<S: Subscriber> Subscriber for ThreadTeardownGate<S> {
     }
 
     fn exit(&self, span: &Id) {
-        if thread_can_trace() {
+        let can_trace = thread_can_trace();
+        if can_trace {
             arm_registry_sentinel();
-            let _ = REGISTRY_SENTINEL.try_with(|sentinel| {
-                let mut entered = sentinel.0.borrow_mut();
-                if let Some(index) = entered.iter().rposition(|id| id == span) {
-                    entered.remove(index);
-                }
-            });
-            self.0.exit(span);
-        } else if TEARDOWN_STATE.get() & DRAINING != 0 {
+        }
+        let tracked = TEARDOWN_STATE.get() & REGISTRY_ARMED != 0
+            && REGISTRY_SENTINEL
+                .try_with(|sentinel| {
+                    let mut entered = sentinel.0.borrow_mut();
+                    entered
+                        .iter()
+                        .rposition(|id| id == span)
+                        .map(|index| entered.remove(index))
+                        .is_some()
+                })
+                .unwrap_or(false);
+        if can_trace || tracked || TEARDOWN_STATE.get() & DRAINING != 0 {
             self.0.exit(span);
         }
     }
@@ -2257,31 +2267,46 @@ mod tests {
         }
     }
 
-    /// A span entered on a thread and held by a thread-local that outlives the
-    /// subscriber's span stacks must still leave them. The filter's per-thread
-    /// span scope is not freed with the thread but handed to the next thread
-    /// that reuses its id, where a scope left behind would enable events the
-    /// filter excludes.
+    /// A span entered on a thread and held by a thread-local that is destroyed
+    /// during thread teardown must still leave the subscriber's span stacks.
+    /// The filter's per-thread span scope is not freed with the thread but
+    /// handed to the next thread that reuses its id, where a scope left behind
+    /// would enable events the filter excludes. Where the holder registers,
+    /// relative to the sentinels, sets which of them it outlives, so each
+    /// position runs in a child process and checks its place in the order.
     #[test]
     fn a_span_held_past_thread_teardown_leaves_no_span_scope() {
         const CHILD: &str = "MSSQLODBC_HELD_SPAN_CHILD";
         const TEST_NAME: &str =
             "tracing_init::tests::a_span_held_past_thread_teardown_leaves_no_span_scope";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST_NAME])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{:?}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        const REGISTRY_ALIVE: u8 = 1;
+        const SPAN_ALIVE: u8 = 2;
+        const EVENT_ALIVE: u8 = 4;
+        static HOLDER_SAW: AtomicU32 = AtomicU32::new(u32::MAX);
+        let Some(position) = std::env::var_os(CHILD) else {
+            for position in ["first", "after_registry", "after_span"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME])
+                    .env(CHILD, position)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{position}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
             return;
-        }
+        };
+        let position = position.into_string().unwrap();
+        let expected_alive = match position.as_str() {
+            "first" => 0,
+            "after_registry" => REGISTRY_ALIVE,
+            "after_span" => REGISTRY_ALIVE | SPAN_ALIVE,
+            other => panic!("unknown holder position {other}"),
+        };
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&output);
@@ -2289,17 +2314,44 @@ mod tests {
             TestWriter(Arc::clone(&sink))
         })
         .unwrap();
-        std::thread::spawn(|| {
-            LATE_HOOK.with(|_| ());
+        std::thread::spawn(move || {
+            let register_holder = || LATE_HOOK.with(|_| ());
+            match position.as_str() {
+                "first" => register_holder(),
+                "after_registry" => {
+                    arm_registry_sentinel();
+                    register_holder();
+                }
+                _ => {}
+            }
             let entered = tracing::info_span!("stored_span").entered();
+            if position == "after_span" {
+                register_holder();
+            }
             tracing::trace!("inside the stored span");
-            LATE_HOOK.with(|hook| hook.borrow_mut().0 = Some(Box::new(move || drop(entered))));
+            LATE_HOOK.with(|hook| {
+                hook.borrow_mut().0 = Some(Box::new(move || {
+                    fn alive<T>(key: &'static std::thread::LocalKey<T>, bit: u8) -> u8 {
+                        if key.try_with(|_| ()).is_ok() { bit } else { 0 }
+                    }
+                    let saw = alive(&REGISTRY_SENTINEL, REGISTRY_ALIVE)
+                        | alive(&SPAN_SENTINEL, SPAN_ALIVE)
+                        | alive(&EVENT_SENTINEL, EVENT_ALIVE);
+                    HOLDER_SAW.store(u32::from(saw), Ordering::SeqCst);
+                    drop(entered);
+                }))
+            });
         })
         .join()
         .unwrap();
         std::thread::spawn(|| tracing::trace!("outside the stored span"))
             .join()
             .unwrap();
+        assert_eq!(
+            HOLDER_SAW.load(Ordering::SeqCst),
+            u32::from(expected_alive),
+            "sentinels alive when the holder was destroyed"
+        );
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(output.contains("inside the stored span"), "{output}");
         assert!(!output.contains("outside the stored span"), "{output}");
