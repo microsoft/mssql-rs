@@ -45,6 +45,9 @@ constexpr char kDefaultPacketSize[] = "16192";
 // columns go NULL on the same rows. Realistic sparsity without making the payload
 // dominated by NULLs.
 constexpr std::uint64_t kNullPeriod = 7;
+// One row in 25 of each bound MAX column holds a value longer than one 16192-byte
+// lab packet; every other value fits in one.
+constexpr std::uint64_t kBoundLobLongPeriod = 25;
 constexpr std::size_t kParameterArrayRows = 2000;
 constexpr std::size_t kParameterTextCapacity = 16;
 constexpr char kParameterArrayTable[] = "[dbo].[mssql_odbc_bench_param_array]";
@@ -139,17 +142,24 @@ enum class ValueKind {
     // PLP columns, never bound: delivered by repeated 8192-byte SQLGetData calls.
     lob_character,
     lob_wide_character,
+    // PLP columns bound into a slot that holds the longest generated value.
+    bound_lob_wide_character,
+    bound_lob_binary,
     // sql_variant values reached through the probe plus SQLColAttribute.
     variant_integer,
     variant_bigint,
     variant_text,
 };
 
-// True for the shapes that must never be bound. mssql-odbc answers a bound PLP
-// column with SQL_ROW_ERROR (AB#47361) and mssql-python never binds one either,
-// so routing them through SQLGetData is both the supported and the realistic path.
+// True for the MAX shapes read by chunked SQLGetData. Their slot is one
+// continuation chunk rather than a whole value, so they are never bound; the
+// bound_lob kinds are the bound form of a MAX column.
 bool is_lob_kind(ValueKind kind) {
     return kind == ValueKind::lob_character || kind == ValueKind::lob_wide_character;
+}
+
+bool is_bound_lob_kind(ValueKind kind) {
+    return kind == ValueKind::bound_lob_wide_character || kind == ValueKind::bound_lob_binary;
 }
 
 // True for the shapes that need the zero-length SQL_C_BINARY probe first.
@@ -181,6 +191,11 @@ struct ColumnSpec {
     std::size_t length_span = 0;
     // Bytes per delivered character (1 for narrow, sizeof(SQLWCHAR) for wide).
     std::size_t unit_bytes = 1;
+    // When long_period != 0, rows where (row_id + long_phase) % long_period == 0
+    // deliver long_length characters instead of the length_base/length_span rule.
+    std::uint64_t long_period = 0;
+    std::uint64_t long_phase = 0;
+    std::size_t long_length = 0;
     // 0 for NOT NULL; otherwise the row is NULL when (row_id + phase) % 7 == 0.
     std::uint64_t null_phase = 0;
 };
@@ -396,6 +411,9 @@ std::string column_name(std::size_t ordinal) {
 
 // Delivered character count for a generated variable-length value.
 std::size_t generated_length(const ColumnSpec& column, std::uint64_t row_id) {
+    if (column.long_period != 0 && (row_id + column.long_phase) % column.long_period == 0) {
+        return column.long_length;
+    }
     if (column.length_span == 0) {
         return column.length_base;
     }
@@ -422,9 +440,10 @@ std::string apply_null_rule(const ColumnSpec& column, const std::string& express
 // Build the server-side generator for one variable-length text column: take the
 // first N characters of a repeated cycle, where N is a function of the row id.
 std::string text_generator(const ColumnSpec& column, bool wide, bool max_length) {
-    const std::size_t longest = column.length_base + (column.length_span == 0
-                                                          ? 0
-                                                          : column.length_span - 1);
+    const std::size_t longest =
+        std::max(column.long_length, column.length_base + (column.length_span == 0
+                                                               ? 0
+                                                               : column.length_span - 1));
     const std::size_t repeats = (longest + kTextCycle.size() - 1) / kTextCycle.size();
     std::ostringstream source;
     if (wide) {
@@ -443,9 +462,17 @@ std::string text_generator(const ColumnSpec& column, bool wide, bool max_length)
     } else {
         sql << source.str();
     }
-    sql << ", " << repeats << "), " << column.length_base;
+    sql << ", " << repeats << "), ";
+    if (column.long_period != 0) {
+        sql << "CASE WHEN (g.[value] + " << column.long_phase << ") % " << column.long_period
+            << " = 0 THEN " << column.long_length << " ELSE ";
+    }
+    sql << column.length_base;
     if (column.length_span != 0) {
         sql << " + CAST(g.[value] % " << column.length_span << " AS INT)";
+    }
+    if (column.long_period != 0) {
+        sql << " END";
     }
     sql << ')';
     return sql.str();
@@ -572,6 +599,32 @@ ColumnSpec make_lob_text(std::vector<ColumnSpec>& columns, bool wide,
     return column;
 }
 
+// Build one NOT NULL MAX column for binding. The slot holds the longest value
+// (plus the terminator for text), so delivery never truncates. Binary values are
+// the narrow text cycle's bytes, which keeps them checkable by position.
+ColumnSpec make_bound_lob(std::vector<ColumnSpec>& columns, ValueKind kind,
+                          std::size_t length_base, std::size_t length_span,
+                          std::size_t long_length, std::uint64_t long_phase) {
+    const bool wide = kind == ValueKind::bound_lob_wide_character;
+    ColumnSpec column;
+    column.name = column_name(columns.size() + 1);
+    column.kind = kind;
+    column.unit_bytes = wide ? sizeof(SQLWCHAR) : 1;
+    column.c_type = wide ? SQL_C_WCHAR : SQL_C_BINARY;
+    column.length_base = length_base;
+    column.length_span = length_span;
+    column.long_period = kBoundLobLongPeriod;
+    column.long_phase = long_phase;
+    column.long_length = long_length;
+    const std::size_t longest = std::max(long_length, length_base + length_span - 1);
+    column.slot_size = (longest + (wide ? 1 : 0)) * column.unit_bytes;
+    column.sql_type = wide ? "NVARCHAR(MAX)" : "VARBINARY(MAX)";
+    column.sql_expression =
+        wide ? text_generator(column, true, true)
+             : "CAST(" + text_generator(column, false, true) + " AS VARBINARY(MAX))";
+    return column;
+}
+
 // Build one sql_variant column. The exact numerics are no longer excluded for a
 // parity reason: since AB#47702 both drivers answer SQL_C_NUMERIC for
 // decimal/money variants, which `variant_read_c_type` folds onto SQL_C_CHAR on
@@ -611,12 +664,9 @@ ColumnSpec make_variant(std::vector<ColumnSpec>& columns, ValueKind kind,
 // The single source of truth for a table's columns: DDL, generator, binding, and
 // validation are all derived from this one list.
 //
-// VARBINARY is deliberately absent. mssql-odbc implements only the zero-length
-// SQL_C_BINARY length probe; binary *delivery* into a real buffer is still
-// HYC00 (AB#47239, `mssql-odbc/docs/typed-columnar-fetch-plan.md`), and
-// binary-to-character hex rendering is not implemented either. Adding a
-// VARBINARY column would fail the candidate and baseline legs while the
-// Microsoft leg passed, which is a broken comparison rather than a measurement.
+// Only the bound_lob shape has a VARBINARY column. The other shapes predate
+// binary delivery (AB#47239) and keep their original column sets so existing
+// baselines stay comparable.
 std::vector<ColumnSpec> columns_for(const TableSpec& table) {
     std::vector<ColumnSpec> columns;
     switch (table.shape) {
@@ -683,6 +733,25 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             // Nullable so the probe's SQL_NULL_DATA arm is exercised too; that is
             // the branch mssql-python takes before it ever asks for the type.
             columns.push_back(make_variant(columns, ValueKind::variant_bigint, 3));
+            break;
+        }
+        case TableShape::bound_lob: {
+            ColumnSpec identity;
+            identity.name = column_name(1);
+            identity.kind = ValueKind::integer;
+            identity.sql_type = "INT";
+            identity.sql_expression = "CAST(g.[value] AS INT)";
+            identity.c_type = SQL_C_SLONG;
+            identity.slot_size = sizeof(SQLINTEGER);
+            identity.logical_bytes = 4;
+            identity.expected_indicator = sizeof(SQLINTEGER);
+            columns.push_back(std::move(identity));
+            // 1,024-4,094 bytes, or 20,000 on rows 25, 50, ...
+            columns.push_back(make_bound_lob(columns, ValueKind::bound_lob_wide_character,
+                                             512, 1536, 10'000, 0));
+            // 1,024-4,095 bytes, or 20,000 on rows 1, 26, ...
+            columns.push_back(
+                make_bound_lob(columns, ValueKind::bound_lob_binary, 1024, 3072, 20'000, 24));
             break;
         }
     }
@@ -821,6 +890,7 @@ const std::array<TableSpec, kTableCount>& tables() {
         {"mssql_odbc_bench_lobmax_10k_c3", TableShape::lob_max, 10'000, 0},
         {"mssql_odbc_bench_mixedlob_200k_c16", TableShape::mixed_lob, 200'000, 1},
         {"mssql_odbc_bench_variant_20k_c4", TableShape::sql_variant, 20'000, 0},
+        {"mssql_odbc_bench_boundlob_20k_c3", TableShape::bound_lob, 20'000, 0},
     }};
     return catalog;
 }
@@ -874,6 +944,11 @@ const std::array<WorkloadSpec, kWorkloadCount>& workloads() {
          kFetchAllRowset},
         {"fetch/varwidth_100k_c7_nullable/bound_rowset_64", "varwidth",
          &table_by_name("mssql_odbc_bench_varwidth_100k_c7"), AccessMode::bound_drain,
+         kFetchManyCadenceRowset},
+        // Bound NVARCHAR(MAX) and VARBINARY(MAX): the bound PLP delivery path,
+        // which the row-wise getdata/*lob* workloads never reach.
+        {"fetch/lob_20k_c3_max/bound_rowset_64", "lobfetch",
+         &table_by_name("mssql_odbc_bench_boundlob_20k_c3"), AccessMode::bound_drain,
          kFetchManyCadenceRowset},
         // Row-at-a-time SQLGetData over ordinary inline values: the same columns
         // as bound_rowset_1, so the pair separates the call shape from the cadence.
@@ -1025,8 +1100,8 @@ Config Config::from_environment() {
         if (!known) {
             throw std::runtime_error(
                 "ODBC_BENCH_SCENARIO must be one of narrow, wide, rowset, varwidth, "
-                "getdata, write, pywrite, latency, params, lobwrite, cursorfetch, orm, "
-                "connect, or unset");
+                "lobfetch, getdata, write, pywrite, latency, params, lobwrite, cursorfetch, "
+                "orm, connect, or unset");
         }
     }
     const auto calls_override = environment_value("ODBC_BENCH_CALLS");
@@ -1518,13 +1593,17 @@ void validate_decimal(const ColumnBuffer& buffer, std::size_t row,
 
 // Every generated string is a prefix of the repeating cycle, so the expected byte
 // at any position is a pure function of that position.
-bool matches_text_cycle_narrow(const unsigned char* bytes, std::size_t characters) {
-    for (std::size_t index = 0; index < characters; ++index) {
+bool matches_text_cycle_bytes(const unsigned char* bytes, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) {
         if (bytes[index] != static_cast<unsigned char>(kTextCycle[index % kTextCycle.size()])) {
             return false;
         }
     }
-    return bytes[characters] == 0;
+    return true;
+}
+
+bool matches_text_cycle_narrow(const unsigned char* bytes, std::size_t characters) {
+    return matches_text_cycle_bytes(bytes, characters) && bytes[characters] == 0;
 }
 
 // The wide form copies through an aligned buffer first: a bound SQLWCHAR array
@@ -1656,6 +1735,16 @@ void validate_representative_value(const ColumnBuffer& buffer, std::size_t row,
                                                   generated_length(column, row_id)),
                           "NVARCHAR(n)", row_id);
             break;
+        case ValueKind::bound_lob_wide_character:
+            require_value(matches_text_cycle_wide(buffer.row_bytes(row),
+                                                  generated_length(column, row_id)),
+                          "bound NVARCHAR(MAX)", row_id);
+            break;
+        case ValueKind::bound_lob_binary:
+            require_value(matches_text_cycle_bytes(buffer.row_bytes(row),
+                                                   generated_length(column, row_id)),
+                          "bound VARBINARY(MAX)", row_id);
+            break;
         case ValueKind::lob_character:
         case ValueKind::lob_wide_character:
         case ValueKind::variant_integer:
@@ -1719,11 +1808,18 @@ public:
                 continue;
             }
             validate_indicator(buffer, row_index, row_id);
+            // A bound MAX value's position relative to packet boundaries moves
+            // with the data, so every row is checked, not just the representatives.
+            if (is_bound_lob_kind(buffer.column().kind)) {
+                validate_representative_value(buffer, row_index, row_id);
+            }
         }
 
         if (is_representative(row_id)) {
             for (const auto& buffer : buffers) {
-                validate_representative_value(buffer, row_index, row_id);
+                if (!is_bound_lob_kind(buffer.column().kind)) {
+                    validate_representative_value(buffer, row_index, row_id);
+                }
             }
         }
         return row_id;
@@ -1795,12 +1891,13 @@ public:
         std::uint64_t fixed_row_bytes = 0;
         for (const auto& column : columns_) {
             if (!row_wise && (is_lob_kind(column.kind) || is_variant_kind(column.kind))) {
-                // Binding either shape is not merely slower, it is unsupported:
-                // mssql-odbc answers a bound PLP column with SQL_ROW_ERROR
-                // (AB#47361), and a variant needs the probe before its type is
-                // even known. Both belong to a row-at-a-time workload.
+                // A chunked LOB slot holds one SQLGetData continuation, not a
+                // whole value, so binding it would truncate; bound MAX columns
+                // use the bound_lob kinds instead. A variant needs the probe
+                // before its type is even known. Both belong to a row-at-a-time
+                // workload.
                 throw std::logic_error(
-                    "LOB and sql_variant columns cannot be bound; use row-wise access");
+                    "chunked LOB and sql_variant columns cannot be bound; use row-wise access");
             }
             buffers_.emplace_back(column, slots);
             fixed_row_bytes += column.logical_bytes;
