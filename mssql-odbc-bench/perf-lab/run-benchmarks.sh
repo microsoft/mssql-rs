@@ -40,6 +40,11 @@ DRIVER_INI_DIR=""
 ADMIN_EXE=""
 TABLE_CLEANUP_ARMED=0
 
+# A/B research mode (cherry-picked measure branches only; see AB.md).
+# shellcheck source=mssql-odbc-bench/perf-lab/ab.sh
+. "$REPO_ROOT/mssql-odbc-bench/perf-lab/ab.sh"
+ab_parse_args "$@"
+
 cleanup() {
     # Keep failed runs from leaving tables, worktrees, or temporary driver catalogs
     # that could change the next run's result.
@@ -264,6 +269,10 @@ BASELINE_COMMIT="$(
         head -n1 |
         tr -d '[:space:]'
 )"
+if [ "$AB_MODE" -eq 1 ]; then
+    ab_resolve_baseline "$BASELINE_COMMIT"
+    BASELINE_COMMIT="$AB_BASELINE_COMMIT"
+fi
 if ! printf '%s' "$BASELINE_COMMIT" | grep -qE '^[0-9a-fA-F]{40}$'; then
     echo "ERROR: invalid baseline commit in $BASELINE_FILE" >&2
     exit 1
@@ -466,6 +475,11 @@ TABLE_CLEANUP_ARMED=1
 ODBC_BENCH_DRIVER="$CANDIDATE_DRIVER_NAME" \
     ODBC_BENCH_SCENARIO="" \
     "$ADMIN_EXE" setup
+
+if [ "$AB_MODE" -eq 1 ]; then
+    ab_main
+    exit 0
+fi
 
 run_leg() {
     # A leg contains one driver/scenario sample file; ordering is interleaved
