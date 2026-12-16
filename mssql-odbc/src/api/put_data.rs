@@ -891,7 +891,7 @@ unsafe fn put_vector_contribution(
         drop(state);
         return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_ATTEMPT_TO_CONCATENATE_NULL);
     }
-    // SendParamList checks the declared total before the pieces check
+    // PutParamData checks the declared total before the pieces check
     // (sqlccmd.cpp:4539-4553), so overflow is 22026 rather than HY019.
     // A Driver Manager ends the sequence after either error, so the driver
     // ends it too (parity registry entry 54).
