@@ -87,6 +87,10 @@ fn invalid_options() -> PyErr {
 /// The pooled authentication modes that can establish a binding before lookup.
 enum PooledAuth {
     SqlPassword,
+    SystemAssignedIdentity {
+        tenant: String,
+        principal_id: String,
+    },
     /// The built-in selector is immutable configuration; it cannot switch accounts.
     UserAssignedIdentity {
         tenant: String,
@@ -98,15 +102,17 @@ enum PooledAuth {
 pub(crate) fn prepare_sql_connection(
     options: &Bound<'_, PyDict>,
 ) -> PyResult<PreparedSqlConnection> {
-    prepare_connection(options, None)
+    prepare_connection(options, None, None)
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
-/// `managed_identity_tenant` is trusted caller configuration. Server-supplied
-/// FEDAUTHINFO only arrives after lookup and is validated against it.
+/// Managed-identity tenant and system principal are trusted caller
+/// configuration. Server-supplied FEDAUTHINFO only arrives after lookup and is
+/// validated against the tenant.
 pub(crate) fn prepare_connection(
     options: &Bound<'_, PyDict>,
     managed_identity_tenant: Option<&str>,
+    managed_identity_principal_id: Option<&str>,
 ) -> PyResult<PreparedSqlConnection> {
     let options = validate_options(options)?;
     // Adaptation silently drops a managed-identity password; reject it instead.
@@ -121,24 +127,37 @@ pub(crate) fn prepare_connection(
     }
     let mut context =
         PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
-    let auth = match (&context.tds_authentication_method, managed_identity_tenant) {
-        (TdsAuthenticationMethod::Password, None) => PooledAuth::SqlPassword,
+    let auth = match (
+        &context.tds_authentication_method,
+        managed_identity_tenant,
+        managed_identity_principal_id,
+    ) {
+        (TdsAuthenticationMethod::Password, None, None) => PooledAuth::SqlPassword,
         (
             TdsAuthenticationMethod::ActiveDirectoryMSI
             | TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
             Some(tenant),
+            principal_id,
         ) => {
             validate_tenant(tenant).map_err(|_| invalid_options())?;
-            let client_id = uuid::Uuid::try_parse(&context.user_name)
-                .ok()
-                .filter(|client_id| !client_id.is_nil())
-                .ok_or_else(invalid_options)?;
-            context.user_name = client_id.hyphenated().to_string();
+            let auth = if context.user_name.is_empty() {
+                let principal_id = normalize_uuid(principal_id.ok_or_else(invalid_options)?)?;
+                PooledAuth::SystemAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                    principal_id,
+                }
+            } else {
+                if principal_id.is_some() {
+                    return Err(invalid_options());
+                }
+                context.user_name = normalize_uuid(&context.user_name)?;
+                PooledAuth::UserAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                }
+            };
             context.tds_authentication_method =
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
-            PooledAuth::UserAssignedIdentity {
-                tenant: tenant.to_ascii_lowercase(),
-            }
+            auth
         }
         _ => return Err(invalid_options()),
     };
@@ -196,6 +215,14 @@ pub(crate) fn prepare_exact_token_connection(
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
     fingerprint_exact_token(context, token, margin, process_key()?)
+}
+
+fn normalize_uuid(value: &str) -> PyResult<String> {
+    uuid::Uuid::try_parse(value)
+        .ok()
+        .filter(|value| !value.is_nil())
+        .map(|value| value.hyphenated().to_string())
+        .ok_or_else(invalid_options)
 }
 
 fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
@@ -280,17 +307,32 @@ fn fingerprint(
 ) -> PyResult<PreparedSqlConnection> {
     let (auth_mode, tenant) = match &auth {
         PooledAuth::SqlPassword => ("sql-password", None),
+        PooledAuth::SystemAssignedIdentity { tenant, .. } => {
+            ("system-assigned-managed-identity", Some(tenant.as_str()))
+        }
         PooledAuth::UserAssignedIdentity { tenant } => {
             ("user-assigned-managed-identity", Some(tenant.as_str()))
         }
     };
-    let mut auth_descriptor = match tenant {
-        None => serde_json::to_vec(&(
+    let mut auth_descriptor = match &auth {
+        PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
             &context.user_name,
             &context.password,
         )),
-        Some(tenant) => serde_json::to_vec(&(
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "system-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            principal_id,
+        )),
+        PooledAuth::UserAssignedIdentity { tenant } => serde_json::to_vec(&(
             "mssql-python/managed-identity/v1",
             "user-assigned",
             "azure.identity.aio.ManagedIdentityCredential",
@@ -316,8 +358,12 @@ fn fingerprint(
         .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
     let spec = match auth {
         PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => ConnectSpec::managed_identity(context, binding, tenant, Some(principal_id)),
         PooledAuth::UserAssignedIdentity { tenant } => {
-            ConnectSpec::user_assigned_identity(context, binding, tenant)
+            ConnectSpec::managed_identity(context, binding, tenant, None)
         }
     };
     Ok(PreparedSqlConnection { key, spec })

@@ -664,8 +664,10 @@ pub struct TdsClient {
     // pub(crate) batch_result: Option<BatchResult<'static>>,
     pub(crate) current_metadata: Option<Arc<ColMetadataToken>>,
     /// DATACLASSIFICATION read with a result set's COLMETADATA, paired with
-    /// that metadata. It is surfaced only while that metadata is
-    /// `current_metadata`, so it cannot outlive or move to another result set.
+    /// that metadata's allocation and surfaced only while it is
+    /// `current_metadata`. A repeated COLMETADATA can share the previous
+    /// result set's allocation, so `read_result_set_classification` replaces
+    /// this for every COLMETADATA that becomes current.
     /// Boxed to keep the client small.
     current_data_classification: Option<Box<ResultSetClassification>>,
     /// Memoized cell decryptor for `current_metadata`'s CEK table, paired with

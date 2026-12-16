@@ -1120,38 +1120,17 @@ fn fill_rowset(
             post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
             return SQL_ERROR;
         }
-        // msodbcsql validates every binding's conversion before reading a row
-        // (`sqlccurs.cpp:1453`), so even a NULL row cannot get past it. It
-        // checks a vector buffer's size per row before reading the column and
-        // stops delivering that row there (`:1643-1653`). Both test the C type
-        // as bound, so a `SQL_C_DEFAULT` binding skips them: a NULL is
-        // delivered, and an undersized value fails in the row's conversion.
-        let mut first_undersized_vector = None;
-        for binding in bindings.iter() {
-            if default_columns.contains(&binding.column_number) {
-                continue;
+        let first_undersized_vector = match crate::conversion::vector::first_undersized_column(
+            &stmt_state.column_metadata,
+            bindings,
+            default_columns,
+        ) {
+            Ok(column) => column,
+            Err(diagnostic) => {
+                post_diag(&mut stmt_state, diagnostic);
+                return SQL_ERROR;
             }
-            let column = usize::from(binding.column_number);
-            let Some(meta) = stmt_state.column_metadata.get(column.saturating_sub(1)) else {
-                continue;
-            };
-            match crate::conversion::vector::column_target_error(
-                meta,
-                binding.target_type,
-                binding.buffer_length,
-            ) {
-                Some(diagnostic) if diagnostic == ERR_RESTRICTED_DATA_TYPE => {
-                    post_diag(&mut stmt_state, diagnostic);
-                    return SQL_ERROR;
-                }
-                Some(_) => {
-                    first_undersized_vector = Some(
-                        first_undersized_vector.map_or(column, |first: usize| first.min(column)),
-                    );
-                }
-                None => {}
-            }
-        }
+        };
         (
             row_budget(
                 stmt_state.max_rows,
@@ -5029,6 +5008,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn variant_vector_bindings_defer_validation_until_a_value_is_read() {
+        use crate::api::odbc_types::SQL_C_SS_VECTOR;
+        use mssql_tds::datatypes::sqldatatypes::TypeInfo;
+        use mssql_tds::test_client_support::col_metadata;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let mut columns = int_columns(1);
+        columns[0].data_type = TdsDataType::SsVariant;
+        columns[0].type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client =
+            tds_client_from_tokens(vec![col_metadata(columns.clone()), done_select_no_more()]);
+        dbc.runtime
+            .block_on(client.execute("SELECT CAST(NULL AS sql_variant) WHERE 1=0".to_string(), ()))
+            .unwrap();
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.begin_result_set(columns);
+        }
+        let mut output = [0xcc_u8; 16];
+        let mut indicator = -7;
+        assert_eq!(
+            unsafe {
+                sql_bind_col(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    output.as_mut_ptr().cast(),
+                    output.len() as SqlLen,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) },
+            SQL_NO_DATA
+        );
+        assert_eq!(indicator, -7);
+        assert_eq!(output, [0xcc; 16]);
+
+        let ard = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ard()) };
+        let binding = ColumnBinding::from_record(1, &ard.inner.lock().unwrap().records[0]).unwrap();
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Null, TextOutput::UTF8) },
+            RowOutcome::Success
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(
+            unsafe { deliver_bound(&binding, 0, 0, &ColumnValues::Int(42), TextOutput::UTF8) },
+            RowOutcome::Error(RowIssue::Restricted)
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(output, [0xcc; 16]);
     }
 
     #[test]

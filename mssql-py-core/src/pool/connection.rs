@@ -187,8 +187,13 @@ impl AuthMetadata {
 
 enum ConnectAuth {
     SqlPassword,
-    UserAssignedIdentity { tenant: String },
-    ExactToken { expiry: TokenExpiry },
+    ManagedIdentity {
+        tenant: String,
+        principal_id: Option<String>,
+    },
+    ExactToken {
+        expiry: TokenExpiry,
+    },
 }
 
 /// Caller-validated connection options and expected authentication binding.
@@ -209,15 +214,19 @@ impl ConnectSpec {
     }
 
     /// The tenant must come from trusted configuration, not FEDAUTHINFO or token claims.
-    pub(crate) fn user_assigned_identity(
+    pub(crate) fn managed_identity(
         context: ClientContext,
         expected_auth: AuthBinding,
         tenant: String,
+        principal_id: Option<String>,
     ) -> Self {
         Self {
             context,
             expected_auth,
-            auth: ConnectAuth::UserAssignedIdentity { tenant },
+            auth: ConnectAuth::ManagedIdentity {
+                tenant,
+                principal_id,
+            },
         }
     }
 
@@ -235,7 +244,7 @@ impl ConnectSpec {
 
     pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
         match &self.auth {
-            ConnectAuth::UserAssignedIdentity { tenant } => Some(tenant),
+            ConnectAuth::ManagedIdentity { tenant, .. } => Some(tenant),
             ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
         }
     }
@@ -243,7 +252,7 @@ impl ConnectSpec {
     pub(crate) fn exact_token_expiry(&self) -> Option<&TokenExpiry> {
         match &self.auth {
             ConnectAuth::ExactToken { expiry } => Some(expiry),
-            ConnectAuth::SqlPassword | ConnectAuth::UserAssignedIdentity { .. } => None,
+            ConnectAuth::SqlPassword | ConnectAuth::ManagedIdentity { .. } => None,
         }
     }
 
@@ -255,6 +264,13 @@ impl ConnectSpec {
             validity.verify(margin)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn managed_identity_principal_id(&self) -> Option<&str> {
+        match &self.auth {
+            ConnectAuth::ManagedIdentity { principal_id, .. } => principal_id.as_deref(),
+            ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
+        }
     }
 
     pub(crate) fn context(&self) -> &ClientContext {
@@ -272,11 +288,20 @@ impl ConnectSpec {
             }
             (
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
-                ConnectAuth::UserAssignedIdentity { .. },
+                ConnectAuth::ManagedIdentity { principal_id, .. },
             ) => {
                 context.access_token.is_none()
-                    && uuid::Uuid::try_parse(&context.user_name).is_ok()
                     && context.password.is_empty()
+                    && if context.user_name.is_empty() {
+                        principal_id
+                            .as_deref()
+                            .and_then(|value| uuid::Uuid::try_parse(value).ok())
+                            .is_some_and(|value| !value.is_nil())
+                    } else {
+                        principal_id.is_none()
+                            && uuid::Uuid::try_parse(&context.user_name)
+                                .is_ok_and(|client_id| !client_id.is_nil())
+                    }
             }
             (TdsAuthenticationMethod::AccessToken, ConnectAuth::ExactToken { .. }) => {
                 context
@@ -389,7 +414,7 @@ impl OpenedConnection {
         self.auth.verify_binding(spec.expected_auth())?;
         match (&self.auth.expiry, &spec.auth) {
             (TokenExpiry::NonToken, ConnectAuth::SqlPassword) if self.recovery.is_none() => Ok(()),
-            (TokenExpiry::Known(validity), ConnectAuth::UserAssignedIdentity { .. })
+            (TokenExpiry::Known(validity), ConnectAuth::ManagedIdentity { .. })
                 if self.recovery.is_some() =>
             {
                 validity.verify(margin)

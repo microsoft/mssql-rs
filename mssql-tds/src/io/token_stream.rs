@@ -581,14 +581,22 @@ pub(crate) fn log_received_token(token_type: &TokenType, token_type_byte: u8) {
     );
 }
 
+/// Reads the next token's type byte.
+pub(crate) async fn read_token_type<R: TdsPacketReader + Send + Sync>(
+    reader: &mut R,
+) -> TdsResult<TokenType> {
+    let token_type_byte = reader.read_byte().await?;
+    let token_type: TokenType = token_type_byte.try_into()?;
+    log_received_token(&token_type, token_type_byte);
+    Ok(token_type)
+}
+
 pub(crate) async fn receive_token_internal<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     registry: &impl TokenParserRegistry,
     context: &ParserContext,
 ) -> TdsResult<Tokens> {
-    let token_type_byte = reader.read_byte().await?;
-    let token_type: TokenType = token_type_byte.try_into()?;
-    log_received_token(&token_type, token_type_byte);
+    let token_type = read_token_type(reader).await?;
     dispatch_token(reader, registry, token_type, context).await
 }
 

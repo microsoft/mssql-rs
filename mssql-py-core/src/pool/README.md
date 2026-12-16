@@ -3,7 +3,7 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password
-and explicit user-assigned managed identity pooling. It exposes no Deadpool
+and managed identity pooling. It exposes no Deadpool
 objects or caller-supplied keys.
 The same private boundary can resolve an opaque token once and freeze it into a
 key/open specification, but raw token, custom provider and default credential
@@ -44,11 +44,11 @@ management is separate.
 | `AcquireControl` in [control.rs](control.rs) | One caller-owned absolute deadline and cancellation token shared across acquisition stages. It drops interrupted work, but does not supervise detached work or cancel TDS/Python operations for their owners. |
 | `AcquireStage` in [error.rs](error.rs) | Identifies where acquisition timed out; changing stages does not start a new budget. |
 | `PoolKey` in [connection.rs](connection.rs) | Opaque fingerprint that partitions reuse. Exact-token keys also carry a private non-token family fingerprint indexed separately by the manager, so stable-key admission does no rotation scan and exact admission examines only its family. Raw connection strings and tokens never enter this type. |
-| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, explicit user-assigned managed identity and already-resolved exact tokens. It freezes native endpoint policy and pairs a process-private HMAC key/authentication binding with the same immutable `ConnectSpec`. Consumed internally, never exported as a Python key. |
+| `PreparedSqlConnection` in [connection_key.rs](../connection_key.rs) | Private Rust key authority above the scheduler for SQL password, system- or user-assigned managed identity and already-resolved exact tokens. It freezes native endpoint policy and pairs a process-private HMAC key/authentication binding with the same immutable `ConnectSpec`. Consumed internally, never exported as a Python key. |
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates the context/mode pair before reservation and rechecks known exact-token validity immediately before a physical open. Exact-token specs require a frozen token, explicit expiry kind and zero transparent recovery; public admission remains separately gated. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; public exact-token admission remains separately gated. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -250,22 +250,25 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 ## Authentication rollout boundary
 
-Pooled admission supports SQL password and explicitly selected user-assigned
-managed identity in Azure Public. Other Entra, trusted and raw-token modes stay
-gated.
+Pooled admission supports SQL password and system- or user-assigned managed
+identity in Azure Public. Other Entra, trusted and raw-token modes stay gated.
 
 Exact-token resolution is an internal integration seam only. It runs through the
 captured caller loop/context and the original acquisition deadline, then returns
 a frozen specification whose physical-open factory has no resolver.
 
 For managed identity, the caller passes the trusted concrete tenant as
-`managed_identity_tenant` with `ActiveDirectoryMSI` and the client ID in
-`user_name`. Preparation rejects multi-tenant aliases, a missing, nil or invalid
-client UUID, and any password, then binds tenant, selector, provider, authority
-and SQL scope before lookup, including hits. The built-in selector is immutable
-configuration, so it has no account-switch epoch; no identity is taken from JWT
-claims. Tenant comparison is case-insensitive text: a domain alias is not
-resolved to a GUID.
+`managed_identity_tenant` with `ActiveDirectoryMSI`; an empty `user_name`
+selects system-assigned identity, while a client UUID selects user-assigned
+identity. System-assigned identity also requires the trusted current ARM
+`principalId` as `managed_identity_principal_id`. Preparation rejects
+multi-tenant aliases, missing, nil or invalid UUIDs, a system principal supplied
+with user-assigned identity, and any password. It binds tenant, assignment mode,
+principal or selector, provider, authority and SQL scope before lookup,
+including hits. Replacing a system-assigned identity changes its ARM
+`principalId`, so the next connect cannot address the previous principal's pool
+key. No identity is taken from JWT claims. Tenant comparison is case-insensitive
+text: a domain alias is not resolved to a GUID.
 
 Each pooled connect creates `ManagedIdentityCredential` through the existing
 `azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`
@@ -279,6 +282,10 @@ a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
 nested chain or notes. Driver-generated tenant diagnostics remain available and
 `CancelledError` is preserved. A fresh token inside the
 margin fails closed; the pool cannot force the SDK to refresh its cache.
+System-assigned construction disables Azure Identity's workload-identity
+fallback, so environment `AZURE_CLIENT_ID` cannot select an unbound principal
+under the selector-free system-assigned key. Direct async authentication keeps
+its existing SDK selection behavior.
 
 The bridge retains a separate pool attempt through Python task completion and
 owned-credential cleanup, even after the native acquisition is cancelled or
