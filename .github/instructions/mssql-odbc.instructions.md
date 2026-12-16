@@ -544,6 +544,21 @@ on; these guarantees were verified against msodbcsql's behavior.
 - Never call `std::panic::catch_unwind` directly in this crate; always go
   through `ffi_entry!` so the panic-log message, return-code mapping, and
   trailing trace are uniform.
+- **Entry points must work on a thread whose thread-locals are destroyed.**
+  Hosts call the driver from `atexit` handlers and C++ static destructors,
+  and glibc's `exit` destroys the calling thread's thread-locals first.
+  `LocalKey::with` panics there, and a panic while reporting the result
+  escapes `catch_unwind` and aborts the process. Use `LocalKey::try_with`
+  and degrade on `AccessError`. Install trace subscribers only through
+  `install_subscriber`, whose `ThreadTeardownGate` stops dependency
+  thread-locals (fmt buffers, registry span stacks, slab thread IDs) from
+  being touched after teardown. A new layer with its own thread-locals needs
+  a sentinel armed right after the call that first registers them. Audit
+  question: can this run after the thread's TLS is destroyed, and does every
+  thread-local it reaches — ours or a dependency's — tolerate that? Test
+  shape: a child process that really exits and calls the driver from an
+  `atexit` handler with each trace sink, plus a thread-local destructor that
+  calls the driver during thread teardown. Falsify each guard by removing it.
 - Pointer parameters from C must be treated as potentially null, invalid, or
   misaligned — validate before use.
 - **When an entry point answers the same request in more than one place, route

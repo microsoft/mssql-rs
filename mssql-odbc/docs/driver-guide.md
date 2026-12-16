@@ -441,6 +441,12 @@ system temporary directory. Configuration is captured on the first ODBC call: a
 relative directory is resolved to an absolute path at that point, and the
 settings cannot be changed while the driver stays loaded.
 
+Calls made on a thread whose thread-local storage has already been destroyed
+emit no trace events but otherwise behave normally. This includes calls from
+`atexit` handlers and C++ static destructors on glibc-based Linux, where `exit`
+destroys the calling thread's thread-locals first. A trace can therefore end
+before the application's final `SQLFreeHandle` calls.
+
 ### Correlation
 
 Connection-scoped events include `dbc` (process-local connection handle ID) and

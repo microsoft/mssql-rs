@@ -36,8 +36,8 @@ macro_rules! ffi_entry {
             };
             // SAFETY: forwarded from the enclosing ODBC API's handle contract.
             unsafe {
-                $crate::traced_entry($name, $handle, body, |result| {
-                    $crate::ffi_entry!(@finish $name, result)
+                $crate::traced_entry($name, $handle, body, |ret, panicked| {
+                    $crate::ffi_entry!(@report $name, ret, panicked)
                 })
             }
         } else {
@@ -46,23 +46,24 @@ macro_rules! ffi_entry {
                 $entry;
                 $body
             });
-            $crate::ffi_entry!(@finish $name, result)
+            let (ret, panicked) = match result {
+                ::std::result::Result::Ok(rc) => (rc, false),
+                ::std::result::Result::Err(_) => ($crate::api::odbc_types::SQL_ERROR, true),
+            };
+            $crate::ffi_entry!(@report $name, ret, panicked);
+            ret
         }
     }};
-    (@finish $name:literal, $result:expr) => {{
-        let ret = match $result {
-            ::std::result::Result::Ok(rc) => rc,
-            ::std::result::Result::Err(_) => {
-                ::tracing::error!(concat!($name, ": panic caught at FFI boundary"));
-                $crate::api::odbc_types::SQL_ERROR
-            }
-        };
+    (@report $name:literal, $ret:expr, $panicked:expr) => {{
+        let ret = $ret;
+        if $panicked {
+            ::tracing::error!(concat!($name, ": panic caught at FFI boundary"));
+        }
         if $crate::tracing_init::starts_execution($name) {
             ::tracing::debug!(?ret, concat!($name, " returning"));
         } else {
             ::tracing::trace!(?ret, concat!($name, " returning"));
         }
-        ret
     }};
 }
 pub(crate) use ffi_entry;
@@ -80,7 +81,7 @@ unsafe fn traced_entry(
     name: &'static str,
     handle: api::odbc_types::SqlHandle,
     body: impl FnOnce() -> api::odbc_types::SqlReturn,
-    finish: impl FnOnce(std::thread::Result<api::odbc_types::SqlReturn>) -> api::odbc_types::SqlReturn,
+    report: impl FnOnce(api::odbc_types::SqlReturn, bool),
 ) -> api::odbc_types::SqlReturn {
     let mut scope = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -90,7 +91,16 @@ unsafe fn traced_entry(
         }
         body()
     }));
-    let ret = finish(result);
-    drop(scope);
+    let (ret, panicked) = match result {
+        Ok(rc) => (rc, false),
+        Err(_) => (api::odbc_types::SQL_ERROR, true),
+    };
+    // The result is settled before reporting: a panic inside the trace pipeline
+    // must neither unwind into C nor turn a completed call, such as a free that
+    // already released its handle, into a failure (AB#50473).
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        report(ret, panicked);
+        drop(scope);
+    }));
     ret
 }
