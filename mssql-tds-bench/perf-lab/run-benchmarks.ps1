@@ -514,18 +514,29 @@ function Initialize-BenchWorkspace {
     Confirm-BenchWorkspace
 }
 
-# Byte-exact copies of the two manifests Initialize-BenchWorkspace rewrites.
+# Byte-exact on-disk copies of the two manifests Initialize-BenchWorkspace rewrites, so
+# the originals stay recoverable even if restoring them fails or the process dies.
 function Backup-BenchManifests {
-    @{
-        $WorkspaceManifest = [System.IO.File]::ReadAllBytes($WorkspaceManifest)
-        $TdsManifest       = [System.IO.File]::ReadAllBytes($TdsManifest)
-    }
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) "perf-manifests-$([System.Guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    Copy-Item -LiteralPath $WorkspaceManifest -Destination (Join-Path $dir 'workspace.toml')
+    Copy-Item -LiteralPath $TdsManifest -Destination (Join-Path $dir 'mssql-tds.toml')
+    $dir
 }
 
 # Must follow Restore-CandidateSource so the candidate mssql-tds manifest is the one restored.
+# Attempts both manifests; on any failure keeps the backup and reports where it is.
 function Restore-BenchManifests {
-    param([Parameter(Mandatory)][hashtable] $Backup)
-    foreach ($manifest in $Backup.Keys) { [System.IO.File]::WriteAllBytes($manifest, $Backup[$manifest]) }
+    param([Parameter(Mandatory)][string] $Backup)
+    $failed = @()
+    foreach ($pair in @(@('workspace.toml', $WorkspaceManifest), @('mssql-tds.toml', $TdsManifest))) {
+        try { Copy-Item -LiteralPath (Join-Path $Backup $pair[0]) -Destination $pair[1] -Force }
+        catch { $failed += $pair[1] }
+    }
+    if ($failed.Count -gt 0) {
+        throw "could not restore the perf manifests ($($failed -join ', ')); originals kept in $Backup."
+    }
+    Remove-Item -LiteralPath $Backup -Recurse -Force
 }
 
 # Stamp the candidate's version onto the baseline manifest. CARGO_PKG_VERSION is

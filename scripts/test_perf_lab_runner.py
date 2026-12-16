@@ -499,6 +499,8 @@ printf '%s\\n' "$BASE_BINS" > baseline-bins.txt
         return [executable, "runner.sh"]
     native = _section(source, "function Invoke-Native", "# Read an integer")
     block = _section(source, "# --- Build both sides,", "Write-Host '>>> Interleaving")
+    # The catch prints the raw message: PowerShell 7's rendered errors add ANSI colours
+    # and wrap long lines, which would split the phrase the test asserts on.
     script = f"""$ErrorActionPreference = 'Stop'
 {native}
 $RepoRoot = (Get-Location).Path
@@ -507,7 +509,12 @@ function Invoke-WarmupPass {{
     Copy-Item Cargo.toml warmup-Cargo.toml
     Invoke-Native {{ cargo metadata --format-version 1 --offline }} | Set-Content warmup-metadata.json -Encoding utf8
 }}
+try {{
 {block}
+}} catch {{
+    Write-Output "RUNNER ERROR: $($_.Exception.Message)"
+    exit 1
+}}
 foreach ($side in 'candidate', 'baseline') {{
     $bins = if ($side -eq 'candidate') {{ $script:CandBins }} else {{ $script:BaseBins }}
     $bins.GetEnumerator() | ForEach-Object {{ "$($_.Key)`t$($_.Value)" }} |
@@ -595,3 +602,35 @@ cat "$MANIFEST_BACKUP/workspace.toml" "$MANIFEST_BACKUP/mssql-tds.toml"
     assert result.returncode == 0, result.stderr
     assert "could not restore the perf manifests" in result.stderr
     assert result.stdout == "original workspace\noriginal tds\n"
+@pytest.mark.skipif(POWERSHELL is None, reason="PowerShell is unavailable")
+def test_failed_powershell_manifest_restore_keeps_the_backup(tmp_path):
+    functions = powershell_functions(
+        ROOT / "mssql-tds-bench/perf-lab/run-benchmarks.ps1",
+        "Backup-BenchManifests",
+        "Restore-BenchManifests",
+    )
+    _write(tmp_path, "Cargo.toml", "original workspace\n")
+    _write(tmp_path, "mssql-tds/Cargo.toml", "original tds\n")
+    # After the backup, point the workspace manifest into a missing directory so its
+    # restore fails, and edit the mssql-tds manifest so its restore is observable.
+    stdout = run_powershell(
+        f"""
+$ErrorActionPreference = 'Stop'
+$WorkspaceManifest = '{tmp_path / "Cargo.toml"}'
+$TdsManifest = '{tmp_path / "mssql-tds" / "Cargo.toml"}'
+{functions}
+$backup = Backup-BenchManifests
+Set-Content -LiteralPath $TdsManifest -Value 'edited' -NoNewline
+$WorkspaceManifest = '{tmp_path / "missing" / "Cargo.toml"}'
+try {{ Restore-BenchManifests $backup; Write-Output 'RESULT:restored' }}
+catch {{ Write-Output "ERROR:$($_.Exception.Message)" }}
+Write-Output "TDS:$([System.IO.File]::ReadAllText($TdsManifest))"
+Write-Output "BACKUP:$([System.IO.File]::ReadAllText((Join-Path $backup 'workspace.toml')))"
+Remove-Item -LiteralPath $backup -Recurse -Force
+"""
+    )
+    assert any(
+        line.startswith("ERROR:could not restore the perf manifests") for line in stdout
+    ), stdout
+    assert "TDS:original tds" in stdout
+    assert "BACKUP:original workspace" in stdout
