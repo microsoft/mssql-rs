@@ -2168,7 +2168,7 @@ unsafe fn deliver_bound_plp(
         let mut bytes = Vec::new();
         let mut materializing = true;
         loop {
-            let chunk = runtime.block_on(client.read_active_plp_chunk(scratch))?;
+            let chunk = read_plp_chunk(client, runtime, scratch)?;
             if materializing {
                 materializing = typed_plp_chunk_fits(bytes.len(), chunk.read, chunk.known_total)
                     && bytes.try_reserve(chunk.read).is_ok();
@@ -2317,7 +2317,7 @@ unsafe fn deliver_bound_plp(
         } else {
             scratch.len()
         };
-        let chunk = runtime.block_on(client.read_active_plp_chunk(&mut scratch[..read_limit]))?;
+        let chunk = read_plp_chunk(client, runtime, &mut scratch[..read_limit])?;
         wire_total = chunk.known_total;
 
         if truncated {
@@ -2623,7 +2623,7 @@ unsafe fn deliver_bound_client_plp(
         } else {
             scratch.len()
         };
-        let chunk = runtime.block_on(client.read_active_plp_chunk(&mut scratch[..read_limit]))?;
+        let chunk = read_plp_chunk(client, runtime, &mut scratch[..read_limit])?;
         wire_total = chunk.known_total;
         if !truncated && conversion_error.is_none() {
             decoded.clear();
@@ -2729,6 +2729,27 @@ unsafe fn deliver_bound_client_plp(
     Ok(client_text_outcome(truncated, loss))
 }
 
+/// [`TdsClient::read_active_plp_chunk`], served from the read buffer when the
+/// whole chunk is already there, so a buffered chunk does not pay a runtime
+/// entry. `Pending` consumes nothing and both paths fill `out` to the same
+/// boundary, so the application sees identical chunks either way.
+///
+/// [`TdsClient::read_active_plp_chunk`]: mssql_tds::connection::tds_client::TdsClient::read_active_plp_chunk
+fn read_plp_chunk(
+    client: &mut mssql_tds::connection::tds_client::TdsClient,
+    runtime: &tokio::runtime::Runtime,
+    out: &mut [u8],
+) -> Result<mssql_tds::connection::tds_client::PlpChunk, TdsError> {
+    match client.try_read_active_plp_chunk(out)? {
+        CursorPoll::Ready(chunk) => Ok(chunk),
+        CursorPoll::Pending => {
+            #[cfg(test)]
+            tests::PLP_RUNTIME_READS.with(|reads| reads.set(reads.get() + 1));
+            runtime.block_on(client.read_active_plp_chunk(out))
+        }
+    }
+}
+
 /// Consumes whatever is left of the active PLP stream and discards it.
 fn drain_plp_to_end(
     client: &mut mssql_tds::connection::tds_client::TdsClient,
@@ -2736,10 +2757,7 @@ fn drain_plp_to_end(
     scratch: &mut [u8],
 ) -> Result<(), TdsError> {
     loop {
-        if runtime
-            .block_on(client.read_active_plp_chunk(scratch))?
-            .reached_end
-        {
+        if read_plp_chunk(client, runtime, scratch)?.reached_end {
             return Ok(());
         }
     }
@@ -4617,6 +4635,212 @@ mod tests {
             }
         ));
         assert!(!dbc.runtime.block_on(client.next_row_cursor()).unwrap());
+    }
+
+    thread_local! {
+        /// Bound PLP chunks that `read_plp_chunk` had to read through the runtime.
+        pub(super) static PLP_RUNTIME_READS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// `INT 7, NVARCHAR(MAX) text, VARBINARY(MAX) bytes, INT 42`, with each MAX
+    /// value split into wire chunks of at most 4,000 elements.
+    fn bound_plp_response(text: &[u16], bytes: &[u8]) -> mssql_mock_tds::QueryResponse {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        QueryResponse::new(
+            vec![
+                ColumnDefinition::new("id", SqlDataType::Int),
+                ColumnDefinition::new("text", SqlDataType::NVarCharMax),
+                ColumnDefinition::new("bytes", SqlDataType::VarBinaryMax),
+                ColumnDefinition::new("tail", SqlDataType::Int),
+            ],
+            vec![Row::new(vec![
+                ColumnValue::Int(7),
+                ColumnValue::NVarCharMax(text.chunks(4_000).map(<[u16]>::to_vec).collect()),
+                ColumnValue::VarBinaryMax(bytes.chunks(4_000).map(<[u8]>::to_vec).collect()),
+                ColumnValue::Int(42),
+            ])],
+        )
+    }
+
+    /// Executes `SELECT bound_plp` against a mock server started by `connect`,
+    /// lets `bind` install the bindings, and fetches the single row through
+    /// `SQLFetchScroll`.
+    fn fetch_bound_plp_row(
+        connect: fn(
+            &DbcHandle,
+            &str,
+            mssql_mock_tds::QueryResponse,
+        ) -> crate::test_support::MockServer,
+        response: mssql_mock_tds::QueryResponse,
+        status: &mut SqlUSmallInt,
+        bind: impl FnOnce(SqlHandle),
+    ) -> (TestHandles, crate::test_support::MockServer, SqlReturn) {
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let server = connect(dbc, "SELECT bound_plp", response);
+        let sql: Vec<u16> = "SELECT bound_plp\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    h.stmt,
+                    sql.as_ptr(),
+                    crate::api::odbc_types::SQL_NTS as _,
+                )
+            },
+            SQL_SUCCESS
+        );
+        bind(h.stmt);
+        set_row_status_ptr(&h, status);
+        PLP_RUNTIME_READS.with(|reads| reads.set(0));
+        let rc = unsafe { sql_fetch_scroll(h.stmt, SQL_FETCH_NEXT, 0) };
+        (h, server, rc)
+    }
+
+    fn bind_ok(
+        stmt: SqlHandle,
+        column: SqlUSmallInt,
+        target: SqlSmallInt,
+        value: SqlPointer,
+        length: SqlLen,
+        indicator: &mut SqlLen,
+    ) {
+        assert_eq!(
+            unsafe { sql_bind_col(stmt, column, target, value, length, indicator) },
+            SQL_SUCCESS
+        );
+    }
+
+    fn text_cycle(units: usize) -> Vec<u16> {
+        "abcdefghij".encode_utf16().cycle().take(units).collect()
+    }
+
+    #[test]
+    fn bound_plp_reads_buffered_chunks_without_the_runtime() {
+        let text = text_cycle(10);
+        let bytes: Vec<u8> = (0..300_u32).map(|i| (i % 251) as u8).collect();
+        let (mut id, mut tail) = (0_i32, 0_i32);
+        let mut wide = [0xcccc_u16; 16];
+        let mut binary = [0xcc_u8; 512];
+        let mut lengths = [-99 as SqlLen; 4];
+        let mut status = SQL_ROW_NOROW;
+        let [id_len, wide_len, binary_len, tail_len] = &mut lengths;
+        let (_h, _server, rc) = fetch_bound_plp_row(
+            crate::test_support::connect_mock_server,
+            bound_plp_response(&text, &bytes),
+            &mut status,
+            |stmt| {
+                bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                bind_ok(stmt, 2, SQL_C_WCHAR, wide.as_mut_ptr().cast(), 32, wide_len);
+                bind_ok(
+                    stmt,
+                    3,
+                    SQL_C_BINARY,
+                    binary.as_mut_ptr().cast(),
+                    512,
+                    binary_len,
+                );
+                bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+            },
+        );
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(status, SQL_ROW_SUCCESS);
+        assert_eq!(
+            PLP_RUNTIME_READS.with(std::cell::Cell::get),
+            0,
+            "both values were already in the read buffer"
+        );
+        assert_eq!((id, tail), (7, 42));
+        assert_eq!(lengths, [4, 20, 300, 4]);
+        assert_eq!(&wide[..10], text.as_slice());
+        assert_eq!(wide[10], 0);
+        assert_eq!(&binary[..300], bytes.as_slice());
+        assert_eq!(binary[300], 0xcc);
+    }
+
+    #[test]
+    fn bound_plp_finishes_a_chunk_split_across_packets_through_the_runtime() {
+        // The relay sends 4 KiB packets and the read buffer holds two, so an
+        // 8 KiB bound chunk is never complete there and must report Pending.
+        let text = text_cycle(12_000);
+        let bytes: Vec<u8> = (0..20_000_u32).map(|i| (i % 251) as u8).collect();
+        let (mut id, mut tail) = (0_i32, 0_i32);
+        let mut wide = vec![0xcccc_u16; 12_002];
+        let mut binary = vec![0xcc_u8; 20_001];
+        let mut lengths = [-99 as SqlLen; 4];
+        let mut status = SQL_ROW_NOROW;
+        let [id_len, wide_len, binary_len, tail_len] = &mut lengths;
+        let (_h, _server, rc) = fetch_bound_plp_row(
+            crate::test_support::connect_mock_server_in_packets,
+            bound_plp_response(&text, &bytes),
+            &mut status,
+            |stmt| {
+                bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                bind_ok(
+                    stmt,
+                    2,
+                    SQL_C_WCHAR,
+                    wide.as_mut_ptr().cast(),
+                    24_002,
+                    wide_len,
+                );
+                bind_ok(
+                    stmt,
+                    3,
+                    SQL_C_BINARY,
+                    binary.as_mut_ptr().cast(),
+                    20_000,
+                    binary_len,
+                );
+                bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+            },
+        );
+
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(status, SQL_ROW_SUCCESS);
+        assert!(PLP_RUNTIME_READS.with(std::cell::Cell::get) > 0);
+        assert_eq!((id, tail), (7, 42));
+        assert_eq!(lengths, [4, 24_000, 20_000, 4]);
+        assert_eq!(&wide[..12_000], text.as_slice());
+        assert_eq!(wide[12_000..], [0, 0xcccc]);
+        assert_eq!(&binary[..20_000], bytes.as_slice());
+        assert_eq!(binary[20_000], 0xcc);
+    }
+
+    #[test]
+    fn bound_plp_truncation_reports_01004_and_the_full_length_on_both_paths() {
+        for (units, through_runtime) in [(10, false), (12_000, true)] {
+            let text = text_cycle(units);
+            let (mut id, mut tail) = (0_i32, 0_i32);
+            let mut wide = [0xcccc_u16; 5];
+            let mut lengths = [-99 as SqlLen; 3];
+            let mut status = SQL_ROW_NOROW;
+            let [id_len, wide_len, tail_len] = &mut lengths;
+            let (h, _server, rc) = fetch_bound_plp_row(
+                crate::test_support::connect_mock_server_in_packets,
+                bound_plp_response(&text, &[1]),
+                &mut status,
+                |stmt| {
+                    bind_ok(stmt, 1, SQL_C_SLONG, (&raw mut id).cast(), 4, id_len);
+                    // Room for three units and the terminator.
+                    bind_ok(stmt, 2, SQL_C_WCHAR, wide.as_mut_ptr().cast(), 8, wide_len);
+                    bind_ok(stmt, 4, SQL_C_SLONG, (&raw mut tail).cast(), 4, tail_len);
+                },
+            );
+
+            assert_eq!(rc, SQL_SUCCESS_WITH_INFO, "{units} units");
+            assert_eq!(last_state(&h), SQLSTATE_01004);
+            assert_eq!(status, SQL_ROW_SUCCESS_WITH_INFO);
+            assert_eq!(
+                PLP_RUNTIME_READS.with(std::cell::Cell::get) > 0,
+                through_runtime,
+                "{units} units"
+            );
+            assert_eq!((id, tail), (7, 42), "the rest of the value was drained");
+            assert_eq!(lengths, [4, units as SqlLen * 2, 4]);
+            assert_eq!(wide, [0x61, 0x62, 0x63, 0, 0xcccc]);
+        }
     }
 
     /// The `uniqueidentifier` SQL type, the only default-resolved target wide
