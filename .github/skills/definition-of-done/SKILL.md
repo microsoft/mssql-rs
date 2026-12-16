@@ -145,12 +145,15 @@ There is no "silently partial" bucket:
   instructions land with (not ahead of) the feature they describe, and every count or measurement
   names its revision.
 - Every rule added to a multi-branch skill or instruction is scoped to its applicable branches in
-  both the body and `Validate` without contradicting sibling branches, and conditional requirements
-  state their trigger rather than using a discretionary label such as `optional`.
-- Every skill or instruction that bounds edits, assigns ownership, or gates delivery defines its
-  editable path allowlist (including companion-file policy) explicitly and points to the
-  repository's existing ownership tables and CI workflows instead of leaving them unnamed or
-  duplicating workflow commands.
+  both the body and `Validate` without contradicting sibling branches; conditional requirements
+  state their trigger rather than using a discretionary label such as `optional`, and rules with
+  `or`-joined triggers pair each obligation explicitly with its own trigger (verified against an
+  existing single-purpose skill or instruction so unrelated clauses are not imposed).
+- In any changed skill or instruction, each boundary or routing responsibility it takes on is
+  explicit: when it bounds edits, it defines its editable path allowlist (including companion-file
+  policy); when it routes ownership, it uses or points to the repository's existing guidance-home
+  table; and when it gates delivery on checks defined in a CI workflow, it points to the
+  authoritative CI workflow(s) rather than leaving them unnamed or duplicating workflow commands.
 - Every transport and encryption mode the feature runs over has a test leg, or a named gap.
 - All relevant format, clippy (`-D warnings`), and test gates pass, each with its exit code from a
   full log on the final head.
