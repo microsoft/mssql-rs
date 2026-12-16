@@ -1303,7 +1303,7 @@ TEST_F(GetInfoLiveTest, DatabaseNameTracksCurrentCatalogChange) {
 
 // AB#49812: the identifier case follows the login database's collation, so the
 // suite may run against a case-sensitive ODBC_TEST_DATABASE.
-TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
+ODBC_TEST_F(GetInfoLiveTest, IdentifierCaseMatchesTheLoginDatabase) {
     const SQLUSMALLINT expected =
         QueryScalarString(stmt_, kIgnoresCaseQuery) == "1" ? SQL_IC_MIXED : SQL_IC_SENSITIVE;
     ExpectIdentifierCase(dbc_, expected, "login database");
