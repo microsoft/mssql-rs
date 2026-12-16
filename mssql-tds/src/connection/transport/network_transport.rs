@@ -6,6 +6,7 @@ use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
 use crate::connection::transport::buffers::TdsReadBuffer;
+use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
 use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
@@ -30,9 +31,10 @@ use crate::io::packet_writer::PacketWriter;
 use crate::io::reader_writer::{NetworkReader, NetworkReaderWriter, NetworkWriter};
 use crate::io::token_stream::{
     BufferedToken, ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState,
-    RowReadResult, TdsTokenStreamReader, log_received_token, measure_buffered_token,
-    read_active_plp_bytes_internal, receive_row_header_internal, receive_row_into_internal,
-    receive_token_internal, resume_row_into_internal,
+    RowReadResult, TdsTokenStreamReader, dispatch_token, log_received_token,
+    measure_buffered_token, read_active_plp_bytes_internal, read_token_type,
+    receive_row_header_internal, receive_row_into_internal, receive_token_internal,
+    resume_row_into_internal,
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
@@ -1391,6 +1393,41 @@ async fn receive_data_classification_internal(
         .map(Some)
 }
 
+/// [`receive_token_internal`] that answers a COLMETADATA identical to the last
+/// one from the [`ColMetadataCache`] instead of parsing it again.
+async fn receive_token_with_metadata_cache(
+    transport: &mut NetworkTransport,
+    context: &ParserContext,
+) -> TdsResult<Tokens> {
+    let token_type = read_token_type(transport).await?;
+    if token_type != TokenType::ColMetadata {
+        return dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await;
+    }
+    let column_encryption_supported = context.is_column_encryption_supported();
+    if let Some(metadata) = transport
+        .colmetadata_cache
+        .as_deref()
+        .and_then(|cache| cache.take(&mut transport.tds_read_buffer, column_encryption_supported))
+    {
+        return Ok(Tokens::ColMetadata(metadata));
+    }
+    let mark = transport.tds_read_buffer.mark();
+    let token = dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await?;
+    // A token split across packets was parsed from bytes that have since
+    // moved, so only one read whole from the buffer is cached.
+    if let Tokens::ColMetadata(metadata) = &token
+        && let Some(payload) = transport.tds_read_buffer.consumed_since(mark)
+    {
+        ColMetadataCache::store(
+            &mut transport.colmetadata_cache,
+            payload,
+            column_encryption_supported,
+            metadata,
+        );
+    }
+    Ok(token)
+}
+
 /// Mutable row-decoding state used while discarding a cancelled response.
 ///
 /// Metadata can change between queued result sets, and row tokens are not
@@ -1434,6 +1471,8 @@ pub(crate) struct NetworkTransport {
     data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    /// The last COLMETADATA, reused when a re-execute sends it again.
+    colmetadata_cache: Option<Box<ColMetadataCache>>,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -1551,6 +1590,7 @@ impl NetworkTransport {
             column_encryption_supported: false,
             data_classification_version: None,
             attention_settlement: None,
+            colmetadata_cache: None,
         }
     }
 
@@ -2360,7 +2400,7 @@ impl NetworkTransport {
     ) -> bool {
         match token {
             Tokens::ColMetadata(metadata) => {
-                context.metadata = Some(Arc::new(metadata));
+                context.metadata = Some(metadata);
                 false
             }
             Tokens::Row(_) => false,
@@ -3381,7 +3421,7 @@ impl NetworkTransport {
         let attention_stream = self.stream.as_ref().cloned();
         let already_dead = self.known_dead;
         let outcome = {
-            let mut read = std::pin::pin!(receive_token_internal(self, &*PARSER_REGISTRY, context));
+            let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
                 read.as_mut(),
                 remaining_request_timeout,
@@ -7419,6 +7459,109 @@ pub(crate) mod tests {
             packet.append_byte(0);
         }
         packet.append_i32(value).build()
+    }
+
+    async fn read_colmetadata(
+        transport: &mut NetworkTransport,
+        column_encryption_supported: bool,
+    ) -> Arc<ColMetadataToken> {
+        let context = ParserContext::ColumnEncryption(column_encryption_supported);
+        match transport.receive_token(&context, None, None).await.unwrap() {
+            Tokens::ColMetadata(metadata) => metadata,
+            other => panic!("expected COLMETADATA, got {other:?}"),
+        }
+    }
+
+    fn column_name(metadata: &ColMetadataToken) -> &str {
+        &metadata.columns[0].column_name
+    }
+
+    #[tokio::test]
+    async fn repeated_colmetadata_shares_the_cached_metadata() {
+        let mut tokens = Vec::new();
+        for name in ["a", "a", "b", "b"] {
+            tokens.extend(int4_colmetadata_bytes(name));
+        }
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tokens)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+        let changed = read_colmetadata(&mut transport, false).await;
+        let changed_repeat = read_colmetadata(&mut transport, false).await;
+
+        assert!(Arc::ptr_eq(&first, &repeat));
+        assert_eq!(column_name(&changed), "b");
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(Arc::ptr_eq(&changed, &changed_repeat));
+        assert_eq!(transport.tds_read_buffer.get_remaining_byte_count(), 0);
+    }
+
+    /// A token split across packets is parsed from bytes that moved in the
+    /// buffer, so it is not cached; the next whole one is. Nothing follows the
+    /// split token in its packet, so only the buffer's mark, not a byte count,
+    /// can tell that the bytes moved.
+    #[tokio::test]
+    async fn colmetadata_split_across_packets_is_not_cached() {
+        let token = int4_colmetadata_bytes("ab");
+        let (head, tail) = token.split_at(5);
+        let mut stream = Vec::new();
+        for part in [head, tail] {
+            stream.extend(
+                TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(part)
+                    .build(),
+            );
+        }
+        stream.extend(
+            TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+        let mut transport = create_network_transport_with_data(&stream);
+
+        let split = read_colmetadata(&mut transport, false).await;
+        assert!(transport.colmetadata_cache.is_none());
+        let whole = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+
+        assert_eq!(column_name(&split), "ab");
+        assert_eq!(column_name(&whole), "ab");
+        assert!(!Arc::ptr_eq(&split, &whole));
+        assert!(Arc::ptr_eq(&whole, &repeat));
+    }
+
+    #[tokio::test]
+    async fn encrypted_colmetadata_is_not_cached() {
+        let mut token = vec![TokenType::ColMetadata as u8];
+        token.extend_from_slice(&1_u16.to_le_bytes());
+        token.extend_from_slice(&0_u16.to_le_bytes()); // empty CEK table
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.extend_from_slice(&0x0800_u16.to_le_bytes()); // encrypted
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&0_u16.to_le_bytes()); // CEK table ordinal
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&[2, 1, 1]); // algorithm, encryption type, rule version
+        token.push(1);
+        token.extend_from_slice(&encode_utf16_le("e"));
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, true).await;
+        let second = read_colmetadata(&mut transport, true).await;
+
+        assert!(first.columns[0].crypto_metadata.is_some());
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     /// Buffered reads must complete without constructing a Tokio timer.

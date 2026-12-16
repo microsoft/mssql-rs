@@ -409,6 +409,7 @@ add_odbc_test(time_to_timestamp_test tests/time_to_timestamp_test.cpp)
 add_odbc_test(numeric_types_test  tests/numeric_types_test.cpp)
 add_odbc_test(text_money_types_test tests/text_money_types_test.cpp)
 add_odbc_test(fetch_error_semantics_test tests/fetch_error_semantics_test.cpp)
+add_odbc_test(prepared_metadata_refresh_test tests/prepared_metadata_refresh_test.cpp)
 add_odbc_direct_load_test(dll_unload_stress_test tests/dll_unload_stress_test.cpp)
 add_odbc_direct_load_test(trace_rotation_test tests/trace_rotation_test.cpp)
 

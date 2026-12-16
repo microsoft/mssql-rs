@@ -112,14 +112,14 @@ fn info_token(number: u32, severity: u8, message: &str) -> Tokens {
 }
 
 fn empty_col_metadata() -> Tokens {
-    Tokens::ColMetadata(ColMetadataToken::default())
+    Tokens::from(ColMetadataToken::default())
 }
 
 /// A COLMETADATA token for `n` nullable `int` columns, so tests can assert
 /// the client is positioned on a real row set rather than a 0-column one.
 fn int_col_metadata(n: usize) -> Tokens {
     let columns = crate::test_client_support::int_columns(n);
-    Tokens::ColMetadata(ColMetadataToken {
+    Tokens::from(ColMetadataToken {
         column_count: u16::try_from(columns.len()).unwrap_or(u16::MAX),
         columns,
         cek_table: Vec::new(),
