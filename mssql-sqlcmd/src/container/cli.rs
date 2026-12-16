@@ -246,6 +246,9 @@ fn create_args(spec: &RunSpec) -> Vec<String> {
         args.extend(["--hostname".into(), hostname.clone()]);
     }
     args.extend(["--platform".into(), spec.platform.to_string()]);
+    // The image was pulled, or the user said it is there already: creating
+    // must not go to the registry for it.
+    args.extend(["--pull".into(), "never".into()]);
     for var in &spec.env {
         args.extend(["--env".into(), var.name.clone()]);
     }
@@ -407,6 +410,8 @@ mod tests {
                 "host1",
                 "--platform",
                 "linux/amd64",
+                "--pull",
+                "never",
                 "--env",
                 "ACCEPT_EULA",
                 "--env",
@@ -438,6 +443,8 @@ mod tests {
                 "0.0.0.0:1434:1433/tcp",
                 "--platform",
                 "linux/amd64",
+                "--pull",
+                "never",
                 "mcr.microsoft.com/mssql/server:latest",
                 "sleep",
                 "1",

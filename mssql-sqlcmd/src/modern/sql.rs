@@ -115,7 +115,13 @@ struct TdsSession {
 
 impl SqlSession for TdsSession {
     fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError> {
-        tracing::trace!("Running query: {text}");
+        // Only what kind of statement it is: a batch can carry a password.
+        let kind: Vec<&str> = text.split_whitespace().take(2).collect();
+        tracing::trace!(
+            "Running a {} batch of {} characters",
+            kind.join(" "),
+            text.len()
+        );
         self.runtime
             .block_on(Box::pin(run_batch(&mut self.client, text, out)))
             .map_err(SqlError::from)
@@ -150,7 +156,9 @@ async fn run_batch(client: &mut TdsClient, text: &str, out: &mut Output) -> Resu
 mod tests {
     use std::thread;
 
-    use mssql_mock_tds::MockTdsServer;
+    use mssql_mock_tds::{
+        ColumnDefinition, ColumnValue, InfoMessage, MockTdsServer, QueryResponse, Row, SqlDataType,
+    };
 
     use super::super::output::{Verbosity, tests::output};
     use super::*;
@@ -170,6 +178,14 @@ mod tests {
                 let runtime = Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                    server.query_registry().lock().await.register(
+                        "PRINT 'restored'",
+                        QueryResponse::new(
+                            vec![ColumnDefinition::new("id", SqlDataType::Int)],
+                            vec![Row::new(vec![ColumnValue::Int(1)])],
+                        )
+                        .with_info_tokens(vec![InfoMessage::new(0, 0, "restored")]),
+                    );
                     address.send(server.local_addr().port()).unwrap();
                     let _ = server.run_with_shutdown(stopped).await;
                 });
@@ -211,6 +227,15 @@ mod tests {
         session.query("SELECT 1", &mut out).unwrap();
         session.query("SELECT 2", &mut out).unwrap();
         assert_eq!(printed.text(), "");
+    }
+
+    #[test]
+    fn messages_the_server_sends_are_printed_as_they_arrive() {
+        let server = MockServer::start();
+        let mut session = TdsConnector.connect(&login(server.port)).unwrap();
+        let (mut out, printed) = output(Verbosity::INFO);
+        session.query("PRINT 'restored'", &mut out).unwrap();
+        assert_eq!(printed.text(), "restored\n");
     }
 
     #[test]

@@ -78,11 +78,14 @@ pub enum MssqlCommand {
 }
 
 /// Whether `argument`, the first on sqlcmd's command line, names a modern
-/// command.
+/// command, or is `--help`, which lists them. Classic sqlcmd has no `--help`;
+/// its own help is `-?`.
 pub fn is_modern_command(argument: &str) -> bool {
-    Cli::command().get_subcommands().any(|command| {
-        command.get_name() == argument || command.get_all_aliases().any(|alias| alias == argument)
-    })
+    argument == "--help"
+        || Cli::command().get_subcommands().any(|command| {
+            command.get_name() == argument
+                || command.get_all_aliases().any(|alias| alias == argument)
+        })
 }
 
 /// Runs the command the user asked for.

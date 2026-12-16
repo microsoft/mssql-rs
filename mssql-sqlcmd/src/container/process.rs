@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::ControlFlow;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -141,10 +141,11 @@ impl CommandRunner for SystemRunner {
                 }
             }
         });
-        let stderr_reader = thread::spawn(move || {
+        let (stderr_sender, stderr_received) = mpsc::channel();
+        thread::spawn(move || {
             let mut text = Vec::new();
             let _ = BufReader::new(stderr).read_to_end(&mut text);
-            String::from_utf8_lossy(&text).into_owned()
+            let _ = stderr_sender.send(String::from_utf8_lossy(&text).into_owned());
         });
 
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
@@ -162,25 +163,49 @@ impl CommandRunner for SystemRunner {
                 Err(RecvTimeoutError::Disconnected) => break StreamEnd::Exited,
             }
         };
-        if end != StreamEnd::Exited {
+        // A command can close its output and go on running, so the time it
+        // was given also covers its exit.
+        let status = match end {
+            StreamEnd::Exited => wait_until(&mut child, deadline)?,
+            _ => None,
+        };
+        let Some(status) = status else {
             // A process the command started can keep its pipes open after the
             // command is gone, so the readers are left to finish by themselves.
             let _ = child.kill();
             child.wait()?;
             return Ok(StreamOutcome {
-                end,
+                end: if end == StreamEnd::Exited {
+                    StreamEnd::TimedOut
+                } else {
+                    end
+                },
                 code: None,
                 stderr: String::new(),
             });
-        }
-        let status = child.wait()?;
+        };
         let _ = stdout_reader.join();
-        let stderr = stderr_reader.join().unwrap_or_default();
+        let stderr = stderr_received
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_default();
         Ok(StreamOutcome {
             end,
             code: status.code(),
             stderr,
         })
+    }
+}
+
+/// The status of `child` once it exits, or `None` if `deadline` comes first.
+fn wait_until(child: &mut Child, deadline: Option<Instant>) -> io::Result<Option<ExitStatus>> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -292,6 +317,21 @@ mod tests {
             .stream(&slow, Some(Duration::from_millis(300)), &mut |_| {
                 ControlFlow::Continue(())
             })
+            .unwrap();
+        assert_eq!(outcome.end, StreamEnd::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_keeps_the_time_limit_for_a_command_that_closes_its_output_and_runs_on() {
+        let started = Instant::now();
+        let outcome = SystemRunner
+            .stream(
+                &shell("", "exec 1>&-; sleep 30"),
+                Some(Duration::from_millis(300)),
+                &mut |_| ControlFlow::Continue(()),
+            )
             .unwrap();
         assert_eq!(outcome.end, StreamEnd::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(20));

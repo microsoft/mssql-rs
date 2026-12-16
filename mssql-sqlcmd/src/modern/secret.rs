@@ -16,6 +16,9 @@ const LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const DIGITS: &str = "0123456789";
 
+/// The longest password SQL Server accepts.
+pub const MAX_PASSWORD_LENGTH: usize = 128;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SecretError {
     #[error("{name:?} is not a password encryption method ({methods})")]
@@ -32,6 +35,11 @@ pub enum SecretError {
 
     #[error("a special character is required but the special character set is empty")]
     NoSpecialCharacters,
+
+    #[error(
+        "the password policy asks for more than the {MAX_PASSWORD_LENGTH} characters SQL Server allows"
+    )]
+    TooLong,
 
     #[cfg(windows)]
     #[error("Windows could not protect or unprotect the password (error {0})")]
@@ -139,8 +147,16 @@ pub struct PasswordPolicy {
 
 /// A random password with at least the number of special characters, digits
 /// and upper case letters the policy asks for, and `length` characters when
-/// those minimums leave room for them.
+/// those minimums leave room for them. A policy that needs more characters
+/// than SQL Server allows is refused before anything is allocated.
 pub fn generate_password(policy: &PasswordPolicy) -> Result<String, SecretError> {
+    let minimum = [policy.min_special, policy.min_digits, policy.min_upper]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or(SecretError::TooLong)?;
+    if minimum.max(policy.length) > MAX_PASSWORD_LENGTH {
+        return Err(SecretError::TooLong);
+    }
     let special: Vec<char> = policy.special_characters.chars().collect();
     if policy.min_special > 0 && special.is_empty() {
         return Err(SecretError::NoSpecialCharacters);
@@ -160,7 +176,6 @@ pub fn generate_password(policy: &PasswordPolicy) -> Result<String, SecretError>
             .map(|_| set[rng.random_range(0..set.len())])
             .collect()
     };
-    let minimum = policy.min_special + policy.min_digits + policy.min_upper;
     let mut password: Vec<char> = pick(&special, policy.min_special);
     password.extend(pick(&digits, policy.min_digits));
     password.extend(pick(&upper, policy.min_upper));
@@ -305,9 +320,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn dpapi_round_trips_and_does_not_keep_the_password_in_the_clear() {
+    fn dpapi_protects_the_password_and_the_reader_undoes_it() {
         let stored = PasswordEncryption::Dpapi.encode("p@ss w0rd").unwrap();
-        assert!(!stored.contains("p@ss"));
+
+        // The file holds base64 of the base64 of Windows' protected blob, which
+        // Windows alone can open, without going through `decode`.
+        let inner = STANDARD.decode(&stored).unwrap();
+        let blob = STANDARD.decode(inner).unwrap();
+        assert_eq!(dpapi::unprotect(&blob).unwrap(), b"p@ss w0rd");
+        assert!(!blob.windows(4).any(|window| window == b"p@ss"));
+
         assert_eq!(
             PasswordEncryption::Dpapi.decode(&stored).unwrap(),
             "p@ss w0rd"
@@ -329,6 +351,46 @@ mod tests {
         let mut policy = policy();
         policy.length = 5;
         assert_eq!(generate_password(&policy).unwrap().chars().count(), 30);
+    }
+
+    #[test]
+    fn a_policy_needs_no_more_than_sql_server_allows() {
+        let mut policy = policy();
+        policy.length = MAX_PASSWORD_LENGTH;
+        assert_eq!(
+            generate_password(&policy).unwrap().chars().count(),
+            MAX_PASSWORD_LENGTH
+        );
+
+        policy.length = MAX_PASSWORD_LENGTH + 1;
+        assert!(matches!(
+            generate_password(&policy),
+            Err(SecretError::TooLong)
+        ));
+
+        policy.length = 50;
+        policy.min_upper = MAX_PASSWORD_LENGTH;
+        assert!(matches!(
+            generate_password(&policy),
+            Err(SecretError::TooLong)
+        ));
+    }
+
+    #[test]
+    fn minimums_that_overflow_are_refused() {
+        let mut policy = policy();
+        policy.min_special = usize::MAX;
+        policy.min_digits = 1;
+        assert!(matches!(
+            generate_password(&policy),
+            Err(SecretError::TooLong)
+        ));
+        policy.length = usize::MAX;
+        policy.min_special = 0;
+        assert!(matches!(
+            generate_password(&policy),
+            Err(SecretError::TooLong)
+        ));
     }
 
     #[test]
