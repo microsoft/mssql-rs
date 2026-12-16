@@ -176,6 +176,9 @@ TEST(ColAttributeTest, NullHandle) {
     EXPECT_EQ(SQL_INVALID_HANDLE, rc);
 }
 
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report HY007; the unit tests in
+// src/api/col_attribute.rs and src/api/cancel.rs cover that path.
 ODBC_TEST_F_MODES(ColAttributeLiveTest, FreshStatementReturnsSequenceError,
                   odbc_concurrency::kAllModes) {
     SQLLEN value = 0;

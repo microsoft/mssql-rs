@@ -20,7 +20,9 @@ use crate::api::col_attribute::{desc_length, octet_length, precision};
 use crate::api::describe_col::{decimal_digits, odbc_sql_type};
 use crate::api::odbc_types::{SQL_NO_NULLS, SQL_NULLABLE, SqlSmallInt, SqlULen};
 use crate::api::set_desc_field::datetime_interval_code_for;
+use crate::api::sqlstate::{DiagMsg, ERR_FUNCTION_SEQUENCE};
 use crate::handles::desc::{DataClassification, DescRecord};
+use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED, StmtState};
 use crate::handles::{DescHandle, StmtHandle, handle_from_raw};
 
 /// Rewrites `stmt`'s IRD to describe `metadata`, growing or shrinking its
@@ -69,6 +71,23 @@ pub(super) fn populate_ird(
     }
     desc_state.data_classification = data_classification.map(DataClassification::new);
     Ok(())
+}
+
+/// The diagnostic `SQLNumResultCols`, `SQLDescribeCol` and `SQLColAttribute`
+/// post for a statement without an execution context. msodbcsql's IRD readers
+/// report `unprepared` for a statement that is neither prepared nor on a result
+/// (`GetIRDField`, which `SQLNumResultCols` and `SQLColAttributeW` call,
+/// `sqlcdesc.cpp:6074-6084`; `GetIRDRec` and its `SQLDescribeColW` caller,
+/// `sqlcdesc.cpp:7661-7665`, `5526-5531`), including after a close or idle
+/// `SQLCancel` (measured directly on 18.6.2.1). They describe a prepared
+/// statement from the server instead, which this driver does not do yet
+/// (AB#52131), so it and a call still executing keep `HY010`.
+pub(super) fn missing_result_diag(stmt_state: &StmtState, unprepared: DiagMsg) -> DiagMsg {
+    if stmt_state.has_state(STMT_STATE_PREPARED | STMT_STATE_EXEC_STARTED) {
+        ERR_FUNCTION_SEQUENCE
+    } else {
+        unprepared
+    }
 }
 
 /// Drops the IRD's `SQL_CA_SS_DATA_CLASSIFICATION` once its result set is gone:

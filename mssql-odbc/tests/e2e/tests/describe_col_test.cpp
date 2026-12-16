@@ -68,6 +68,9 @@ protected:
     }
 };
 
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report 07005; the unit tests in
+// src/api/describe_col.rs and src/api/cancel.rs cover that path.
 ODBC_TEST_F_MODES(DescribeColLiveTest, FreshStatementReturnsSequenceError,
                   odbc_concurrency::kAllModes) {
     SQLSMALLINT dataType = 0;
