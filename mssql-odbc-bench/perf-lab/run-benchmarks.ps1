@@ -620,6 +620,10 @@ $ImprovementRatio = Get-RatioEnv -Name 'ODBC_BENCH_IMPROVEMENT_VERIFY_RATIO' `
 # set ODBC_BENCH_FAIL_ON_REGRESSION=0 to publish the report without gating.
 $GateEnabled = $env:ODBC_BENCH_FAIL_ON_REGRESSION -ne '0'
 
+# A/B research mode (cherry-picked measure branches only; see AB.md).
+. (Join-Path $RepoRoot 'mssql-odbc-bench\perf-lab\ab.ps1')
+Initialize-AbArguments -Arguments $args
+
 if (-not $env:SQL_SERVER) {
     throw 'SQL_SERVER not set'
 }
@@ -695,6 +699,9 @@ if (-not (Test-Path -LiteralPath $BaselineFile)) {
 $BaselineCommit = (Get-Content -LiteralPath $BaselineFile |
     Where-Object { $_ -notmatch '^\s*(#|$)' } |
     Select-Object -First 1).Trim()
+if ($script:AbMode) {
+    $BaselineCommit = Resolve-AbBaseline -Pinned $BaselineCommit
+}
 if ($BaselineCommit -notmatch '^[0-9a-fA-F]{40}$') {
     throw "Invalid baseline commit in $BaselineFile"
 }
@@ -900,6 +907,14 @@ try {
     } catch {
         $PreviousPowerScheme = $null
         Write-Warning "Could not set the High performance power scheme: $($_.Exception.Message)"
+    }
+
+    if ($script:AbMode) {
+        Invoke-AbMeasurement -KnownScenarios $Scenarios -ResultsDir $ResultsDir `
+            -RepoRoot $RepoRoot -CandidateDriver $CandidateDriverName `
+            -BaselineDriver $script:BaselineDriverName -CandidateCommit $CandidateCommit `
+            -BaselineCommit $BaselineCommit
+        return
     }
 
     $candidateFiles = @{}
