@@ -396,9 +396,11 @@ impl TdsTokenStreamReader for TestTransport {
         _plp_state: &mut PlpPauseState,
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
-        _out: &mut [u8],
+        out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         if let Some(read) = self.plp_read_results.pop_front() {
+            out.initialize_unfilled_to(read).fill(0);
+            out.advance(read);
             return Ok(read);
         }
         Err(crate::error::Error::ConnectionClosed("test".to_string()))

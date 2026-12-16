@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::time::Duration;
+use tokio::io::ReadBuf;
 
 #[cfg(any(test, feature = "test-util", fuzzing))]
 use futures::future::Either;
@@ -326,7 +327,7 @@ impl AnyTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         match self {
             Self::Network(transport) => transport.try_read_buffered_plp(plp_state, out),
@@ -421,7 +422,7 @@ impl AnyTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         match self {
             Self::Network(transport) => {
@@ -862,7 +863,7 @@ mod tests {
         let mut out = [0u8; 4];
 
         assert!(matches!(
-            transport.try_read_buffered_plp(&mut plp_state, &mut out),
+            transport.try_read_buffered_plp(&mut plp_state, &mut ReadBuf::new(&mut out)),
             Ok(None)
         ));
     }

@@ -123,6 +123,8 @@ macro_rules! define_tds_packet_reader {
             /// Fills a possibly-uninitialized byte buffer.
             ///
             /// On `Ok(n)`, the first `n` elements of `buffer` are initialized.
+            /// Never de-initialize existing bytes, including on error or drop:
+            /// the destination may be the unfilled part of a Tokio `ReadBuf`.
             /// Callers rely on this to `set_len` an owned buffer, so an
             /// implementation must not report bytes it did not write.
             fn read_bytes_uninit(
