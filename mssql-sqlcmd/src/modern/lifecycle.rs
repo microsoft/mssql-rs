@@ -1,0 +1,614 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! `sqlcmd start`, `stop` and `delete`: the current context's container.
+
+use clap::Args;
+
+use super::config::ConfigFile;
+use super::environment::Environment;
+use super::error::{CommandError, HintExample};
+use super::output::Output;
+use crate::container::ContainerId;
+use crate::i18n::tr;
+
+/// The databases SQL Server keeps for itself, which `delete` does not mind
+/// losing.
+const SYSTEM_DATABASE_FILES: [&str; 6] = [
+    "/var/opt/mssql/data/msdbdata.mdf",
+    "/var/opt/mssql/data/tempdb.mdf",
+    "/var/opt/mssql/data/model.mdf",
+    "/var/opt/mssql/data/model_msdbdata.mdf",
+    "/var/opt/mssql/data/model_replicatedmaster.mdf",
+    "/var/opt/mssql/data/master.mdf",
+];
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct Delete {
+    /// Quiet mode (do not stop for user input to confirm the operation)
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Complete the operation even if non-system (user) database files are present
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// The container of the current context.
+struct CurrentContainer {
+    context: String,
+    image: String,
+    id: ContainerId,
+}
+
+/// Starts the current context's container.
+pub fn start(
+    env: &Environment<'_>,
+    config: &ConfigFile,
+    out: &mut Output,
+) -> Result<(), CommandError> {
+    let current = current_container(config, "modern.start.hint_create")?;
+    out.info(&tr(
+        "modern.start.starting",
+        &[("image", &current.image), ("context", &current.context)],
+    ));
+    env.runtime.start(&current.id)?;
+    Ok(())
+}
+
+/// Stops the current context's container.
+pub fn stop(
+    env: &Environment<'_>,
+    config: &ConfigFile,
+    out: &mut Output,
+) -> Result<(), CommandError> {
+    let current = current_container(config, "modern.stop.hint_create")?;
+    out.info(&tr(
+        "modern.stop.stopping",
+        &[("image", &current.image), ("context", &current.context)],
+    ));
+    env.runtime.stop(&current.id)?;
+    Ok(())
+}
+
+fn current_container(
+    config: &ConfigFile,
+    create_hint_id: &str,
+) -> Result<CurrentContainer, CommandError> {
+    let config = config.config();
+    if config.current_context.is_empty() {
+        return Err(
+            CommandError::new(tr("modern.common.no_current_context", &[])).with_examples(vec![
+                HintExample::new(
+                    tr("modern.common.hint_view_contexts", &[]),
+                    "sqlcmd config get-contexts",
+                ),
+            ]),
+        );
+    }
+    let current = config.current()?;
+    let Some(container) = current.endpoint.container() else {
+        return Err(
+            CommandError::new(tr("modern.common.no_container", &[])).with_examples(vec![
+                HintExample::new(tr(create_hint_id, &[]), "sqlcmd create mssql"),
+            ]),
+        );
+    };
+    Ok(CurrentContainer {
+        context: current.name.to_string(),
+        image: container.image.clone(),
+        id: config.current_container_id()?,
+    })
+}
+
+impl Delete {
+    /// Removes the current context, and its container with it.
+    pub fn run(
+        &self,
+        env: &Environment<'_>,
+        config: &mut ConfigFile,
+        out: &mut Output,
+    ) -> Result<(), CommandError> {
+        if config.config().current_context.is_empty() {
+            return Err(no_current_context());
+        }
+        if !config.config().has_endpoints() {
+            return Err(CommandError::new(tr("modern.delete.no_endpoints", &[])));
+        }
+        if config.config().current()?.endpoint.container().is_some() {
+            self.remove_container(env, config, out)?;
+        }
+
+        config.config_mut().remove_current_context();
+        config.save()?;
+
+        let new_context = &config.config().current_context;
+        if new_context.is_empty() {
+            out.info(&tr("modern.delete.completed", &[]));
+        } else {
+            out.info(&tr(
+                "modern.delete.current_is_now",
+                &[("context", new_context)],
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_container(
+        &self,
+        env: &Environment<'_>,
+        config: &ConfigFile,
+        out: &mut Output,
+    ) -> Result<(), CommandError> {
+        let current = current_container(config, "modern.stop.hint_create")?;
+        if !self.yes {
+            out.info(&tr(
+                "modern.delete.confirm",
+                &[("context", &current.context)],
+            ));
+            let answer = env.prompt.answer()?;
+            if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+                return Err(CommandError::new(tr("modern.delete.cancelled", &[])));
+            }
+        }
+
+        // go-sqlcmd looks for the container among the running ones only, so a
+        // stopped container is treated as gone and is left behind.
+        let running = env
+            .runtime
+            .inspect(&current.id)?
+            .is_some_and(|state| state.running);
+        if running && !self.force {
+            out.info(&tr("modern.delete.verifying", &[]));
+            user_database_safety_check(env, &current.id)?;
+        }
+
+        out.info(&tr(
+            "modern.delete.removing",
+            &[("context", &current.context)],
+        ));
+        if running {
+            out.info(&tr("modern.delete.stopping", &[("image", &current.image)]));
+            env.runtime.stop(&current.id)?;
+            env.runtime.remove(&current.id)?;
+        } else {
+            out.warn(&tr("modern.delete.already_gone", &[("id", &current.id)]));
+        }
+        Ok(())
+    }
+}
+
+fn no_current_context() -> CommandError {
+    CommandError::new(tr("modern.common.no_current_context", &[])).with_examples(vec![
+        HintExample::new(
+            tr("modern.common.hint_view_contexts_long", &[]),
+            "sqlcmd config get-contexts",
+        ),
+        HintExample::new(
+            tr("modern.delete.hint_create_context", &[]),
+            "sqlcmd create --help",
+        ),
+        HintExample::new(
+            tr("modern.delete.hint_create_mssql", &[]),
+            "sqlcmd create mssql",
+        ),
+        HintExample::new(
+            tr("modern.delete.hint_add_context", &[]),
+            "sqlcmd config add-context",
+        ),
+    ])
+}
+
+/// Refuses to go on when the container holds a database that is not one of
+/// SQL Server's own, which deleting the container would destroy.
+fn user_database_safety_check(
+    env: &Environment<'_>,
+    container: &ContainerId,
+) -> Result<(), CommandError> {
+    let found = env
+        .runtime
+        .exec(container, &["find", "/", "-iname", "*.mdf"])?;
+    let user_database = found
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|file| file.ends_with(".mdf") && !SYSTEM_DATABASE_FILES.contains(file));
+    match user_database {
+        None => Ok(()),
+        Some(file) => Err(CommandError::new(tr(
+            "modern.delete.user_database_present",
+            &[("file", &file)],
+        ))
+        .with_suggestions(vec![
+            tr(
+                "modern.delete.hint_drop_database",
+                &[(
+                    "command",
+                    &"`sqlcmd query \"use master; DROP DATABASE [<database_name>]\"`",
+                )],
+            ),
+            tr("modern.delete.hint_force", &[("flag", &"--force")]),
+        ])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::NewContainerContext;
+    use super::super::error::Hints;
+    use super::super::secret::PasswordEncryption;
+    use super::super::testing::{CONTAINER_ID, Harness};
+    use super::*;
+    use crate::container::{ContainerState, ExecOutput};
+
+    /// A harness whose config holds a context for a container.
+    fn with_context(name: &str, port: u16) -> Harness {
+        let mut harness = Harness::new();
+        harness
+            .config
+            .config_mut()
+            .add_container_context(NewContainerContext {
+                context_name: name,
+                image: "mcr.microsoft.com/mssql/server:latest",
+                port,
+                container_id: CONTAINER_ID,
+                username: "alice",
+                password: "p@ss",
+                password_encryption: PasswordEncryption::None,
+            })
+            .unwrap();
+        harness.config.save().unwrap();
+        harness
+    }
+
+    fn mdf_files(files: &[&str]) -> ExecOutput {
+        ExecOutput {
+            exit_code: Some(0),
+            stdout: files.join("\n") + "\n",
+            stderr: String::new(),
+        }
+    }
+
+    fn delete(harness: &mut Harness, delete: &Delete) -> Result<(), CommandError> {
+        harness.run(|env, config, out| delete.run(env, config, out))
+    }
+
+    fn examples(error: &CommandError) -> Vec<(String, String)> {
+        let Hints::Examples(examples) = error.hints() else {
+            panic!("no examples: {error:?}");
+        };
+        examples
+            .iter()
+            .map(|example| (example.description.clone(), example.command.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn start_and_stop_act_on_the_current_contexts_container() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap();
+        harness
+            .run(|env, config, out| stop(env, config, out))
+            .unwrap();
+        assert_eq!(
+            harness.runtime.events(),
+            [
+                format!("start {CONTAINER_ID}"),
+                format!("stop {CONTAINER_ID}")
+            ]
+        );
+        let printed = harness.printed();
+        assert!(printed.contains(
+            "Starting \"mcr.microsoft.com/mssql/server:latest\" for context \"mssql\"\n"
+        ));
+        assert!(printed.contains(
+            "Stopping \"mcr.microsoft.com/mssql/server:latest\" for context \"mssql\"\n"
+        ));
+    }
+
+    #[test]
+    fn start_and_stop_need_a_current_context() {
+        let mut harness = Harness::new();
+        let error = harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap_err();
+        assert_eq!(error.message(), "No current context");
+        assert_eq!(
+            examples(&error),
+            [(
+                "To view available contexts".to_string(),
+                "sqlcmd config get-contexts".to_string()
+            )]
+        );
+        assert!(
+            harness
+                .run(|env, config, out| stop(env, config, out))
+                .is_err()
+        );
+        assert!(harness.runtime.events().is_empty());
+    }
+
+    #[test]
+    fn start_and_stop_need_a_context_with_a_container() {
+        let mut harness = with_context("mssql", 1433);
+        harness.config.config_mut().endpoints[0].asset = None;
+        let error = harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap_err();
+        assert_eq!(error.message(), "Current context does not have a container");
+        assert_eq!(examples(&error)[0].1, "sqlcmd create mssql");
+        let error = harness
+            .run(|env, config, out| stop(env, config, out))
+            .unwrap_err();
+        assert_eq!(
+            examples(&error)[0].0,
+            "Create a new context with a SQL Server container"
+        );
+    }
+
+    #[test]
+    fn a_runtime_that_fails_to_start_the_container_is_the_error() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.runtime.fail.borrow_mut() = Some("start");
+        let error = harness
+            .run(|env, config, out| start(env, config, out))
+            .unwrap_err();
+        assert!(error.message().contains("start refused"), "{error}");
+    }
+
+    #[test]
+    fn delete_stops_and_removes_the_container_and_the_context() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[
+                "/var/opt/mssql/data/master.mdf",
+                "/var/opt/mssql/data/tempdb.mdf",
+            ]));
+        delete(&mut harness, &Delete::default()).unwrap();
+
+        assert_eq!(
+            harness.runtime.events(),
+            [
+                format!("exec {CONTAINER_ID} find / -iname *.mdf"),
+                format!("stop {CONTAINER_ID}"),
+                format!("rm {CONTAINER_ID}"),
+            ]
+        );
+        let config = harness.config.config();
+        assert!(
+            config.contexts.is_empty() && config.endpoints.is_empty() && config.users.is_empty()
+        );
+        assert_eq!(config.current_context, "");
+        let printed = harness.printed();
+        for expected in [
+            "Current context is \"mssql\". Do you want to continue? (Y/N)\n",
+            "Verifying no user (non-system) database (.mdf) files\n",
+            "Removing context mssql\n",
+            "Stopping mcr.microsoft.com/mssql/server:latest\n",
+            "Operation completed successfully\n",
+        ] {
+            assert!(
+                printed.contains(expected),
+                "{expected:?} is not in:\n{printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_goes_on_to_the_next_context() {
+        let mut harness = with_context("one", 1433);
+        harness
+            .config
+            .config_mut()
+            .add_container_context(NewContainerContext {
+                context_name: "two",
+                image: "img",
+                port: 1434,
+                container_id: "beef",
+                username: "alice",
+                password: "p@ss",
+                password_encryption: PasswordEncryption::None,
+            })
+            .unwrap();
+        let delete_yes = Delete {
+            yes: true,
+            force: true,
+        };
+        delete(&mut harness, &delete_yes).unwrap();
+        assert_eq!(harness.config.config().current_context, "one");
+        assert!(harness.printed().contains("Current context is now one\n"));
+        assert_eq!(
+            ConfigFile::open(harness.config.path())
+                .unwrap()
+                .config()
+                .contexts
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_answer_other_than_yes_cancels() {
+        let mut harness = with_context("mssql", 1433);
+        harness.prompt = super::super::testing::FakePrompt("n");
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(error.message(), "Operation cancelled.");
+        assert!(harness.runtime.events().is_empty());
+        assert_eq!(harness.config.config().current_context, "mssql");
+    }
+
+    #[test]
+    fn yes_does_not_ask() {
+        let mut harness = with_context("mssql", 1433);
+        harness.prompt = super::super::testing::FakePrompt("");
+        let yes = Delete {
+            yes: true,
+            force: false,
+        };
+        delete(&mut harness, &yes).unwrap();
+        assert!(!harness.printed().contains("Do you want to continue"));
+    }
+
+    #[test]
+    fn yes_and_the_word_yes_in_any_case_confirm() {
+        for answer in ["y", "Y", "yes", "YES"] {
+            let mut harness = with_context("mssql", 1433);
+            harness.prompt = super::super::testing::FakePrompt(answer);
+            delete(&mut harness, &Delete::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_answer_stops_delete() {
+        let mut harness = with_context("mssql", 1433);
+        harness.prompt = super::super::testing::FakePrompt("");
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(error.message(), "unexpected newline");
+    }
+
+    #[test]
+    fn a_user_database_stops_delete_unless_forced() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[
+                "/var/opt/mssql/data/master.mdf",
+                "/var/opt/mssql/AdventureWorks.mdf",
+            ]));
+        let error = delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "Unable to continue, a user (non-system) database (/var/opt/mssql/AdventureWorks.mdf) is present"
+        );
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions");
+        };
+        assert!(hints[0].contains("DROP DATABASE [<database_name>]"));
+        assert!(hints[1].contains("--force"));
+        assert!(
+            !harness
+                .runtime
+                .events()
+                .iter()
+                .any(|event| event.starts_with("stop"))
+        );
+        assert_eq!(harness.config.config().current_context, "mssql");
+
+        harness.runtime.events.borrow_mut().clear();
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            harness.runtime.events(),
+            [format!("stop {CONTAINER_ID}"), format!("rm {CONTAINER_ID}")]
+        );
+    }
+
+    #[test]
+    fn the_system_databases_are_not_user_databases() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&SYSTEM_DATABASE_FILES));
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_container_that_is_not_running_is_left_and_only_the_context_goes() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.runtime.state.borrow_mut() = Some(ContainerState { running: false });
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.config.config().contexts.is_empty());
+        assert!(harness.printed().contains(&format!(
+            "Container \"{CONTAINER_ID}\" no longer exists, continuing to remove context...\n"
+        )));
+    }
+
+    #[test]
+    fn a_container_that_is_gone_is_not_an_error() {
+        let mut harness = with_context("mssql", 1433);
+        *harness.runtime.state.borrow_mut() = None;
+        delete(
+            &mut harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(harness.config.config().contexts.is_empty());
+    }
+
+    #[test]
+    fn delete_without_a_container_removes_just_the_context() {
+        let mut harness = with_context("mssql", 1433);
+        harness.config.config_mut().endpoints[0].asset = None;
+        delete(&mut harness, &Delete::default()).unwrap();
+        assert!(harness.runtime.events().is_empty());
+        assert!(harness.config.config().contexts.is_empty());
+    }
+
+    #[test]
+    fn delete_needs_a_current_context_and_says_how_to_make_one() {
+        let mut harness = Harness::new();
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(error.message(), "No current context");
+        let commands: Vec<String> = examples(&error)
+            .into_iter()
+            .map(|(_, command)| command)
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "sqlcmd config get-contexts",
+                "sqlcmd create --help",
+                "sqlcmd create mssql",
+                "sqlcmd config add-context",
+            ]
+        );
+    }
+
+    #[test]
+    fn delete_with_a_current_context_but_no_endpoints_says_so() {
+        let mut harness = with_context("mssql", 1433);
+        harness.config.config_mut().endpoints.clear();
+        let error = delete(&mut harness, &Delete::default()).unwrap_err();
+        assert_eq!(error.message(), "No endpoints to uninstall");
+    }
+}

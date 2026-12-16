@@ -1,0 +1,123 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Everything a command reaches outside the process for, so the commands can
+//! be run against fakes.
+
+use std::io::{self, BufRead};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use super::sql::SqlConnector;
+use crate::container::ContainerRuntime;
+
+/// Whether a file is served at a URL.
+pub trait UrlProbe {
+    fn exists(&self, url: &str) -> bool;
+}
+
+/// Answers a command's question to the user.
+pub trait Prompt {
+    /// The first word of the next line the user types.
+    fn answer(&self) -> io::Result<String>;
+}
+
+pub struct Environment<'a> {
+    pub runtime: &'a dyn ContainerRuntime,
+    pub sql: &'a dyn SqlConnector,
+    pub web: &'a dyn UrlProbe,
+    pub prompt: &'a dyn Prompt,
+    /// Whether nothing answers on a local TCP port.
+    pub is_port_free: &'a dyn Fn(u16) -> bool,
+    /// Whether the environment accepts the SQL Server license.
+    pub eula_accepted: bool,
+    /// The user running sqlcmd, whose name the new SQL Server login gets.
+    pub os_user: &'a str,
+}
+
+/// Checks with a `HEAD` request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HttpProbe;
+
+impl UrlProbe for HttpProbe {
+    fn exists(&self, url: &str) -> bool {
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::trace!("could not make an HTTP client: {error}");
+                return false;
+            }
+        };
+        match client.head(url).send() {
+            Ok(response) => {
+                tracing::trace!("HEAD {url} returned status {}", response.status());
+                response.status() == reqwest::StatusCode::OK
+            }
+            Err(error) => {
+                tracing::trace!("HEAD {url} failed with {error}");
+                false
+            }
+        }
+    }
+}
+
+/// Reads from standard input.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdinPrompt;
+
+impl Prompt for StdinPrompt {
+    fn answer(&self) -> io::Result<String> {
+        let mut line = String::new();
+        if io::stdin().lock().read_line(&mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected end of input",
+            ));
+        }
+        line.split_whitespace()
+            .next()
+            .map(str::to_string)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unexpected newline"))
+    }
+}
+
+/// Whether nothing answers on `port` of this computer: a connection that
+/// fails, within a second, means the port is free to publish a container on.
+pub fn is_local_port_free(port: u16) -> bool {
+    let Ok(addresses) = ("localhost", port).to_socket_addrs() else {
+        return true;
+    };
+    for address in addresses {
+        if TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
+            tracing::trace!("Local port {port} is not available");
+            return false;
+        }
+    }
+    tracing::trace!("Nothing answers on local port {port}, therefore it is available");
+    true
+}
+
+/// The name of the user running sqlcmd, from the environment.
+pub fn os_user() -> String {
+    let variable = if cfg!(windows) { "USERNAME" } else { "USER" };
+    std::env::var(variable).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    #[test]
+    fn a_port_something_listens_on_is_not_free() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!is_local_port_free(port));
+        drop(listener);
+        assert!(is_local_port_free(port));
+    }
+}

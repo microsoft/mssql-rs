@@ -1,0 +1,258 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Fakes of everything a command reaches outside the process for.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io;
+use std::rc::Rc;
+use std::time::Duration;
+
+use super::config::ConfigFile;
+use super::create::CreateMssql;
+use super::environment::{Environment, Prompt, UrlProbe};
+use super::output::{Output, Verbosity, tests::Captured};
+use super::sql::{SqlConnector, SqlError, SqlLogin, SqlSession};
+use crate::container::{
+    ContainerError, ContainerId, ContainerRuntime, ContainerState, ExecOutput, LogWait, Platform,
+    RunSpec, RuntimeKind,
+};
+
+pub(crate) const CONTAINER_ID: &str = "c0ffee";
+
+/// The options of `sqlcmd create mssql` `arguments`.
+pub(crate) fn create_options(arguments: &[&str]) -> CreateMssql {
+    use super::cli::{Cli, Command, CreateTarget};
+    use clap::Parser;
+
+    let command = ["sqlcmd", "create", "mssql"]
+        .into_iter()
+        .chain(arguments.iter().copied());
+    match Cli::try_parse_from(command).unwrap().command {
+        Command::Create {
+            target: CreateTarget::Mssql(mssql),
+        } => mssql.options,
+        other => panic!("not create mssql: {other:?}"),
+    }
+}
+
+/// A container runtime that records what it was asked and answers as set.
+pub(crate) struct FakeRuntime {
+    pub events: RefCell<Vec<String>>,
+    pub created: RefCell<Vec<RunSpec>>,
+    pub state: RefCell<Option<ContainerState>>,
+    pub exec_results: RefCell<VecDeque<ExecOutput>>,
+    pub fail: RefCell<Option<&'static str>>,
+}
+
+impl Default for FakeRuntime {
+    fn default() -> Self {
+        Self {
+            events: RefCell::default(),
+            created: RefCell::default(),
+            state: RefCell::new(Some(ContainerState { running: true })),
+            exec_results: RefCell::default(),
+            fail: RefCell::default(),
+        }
+    }
+}
+
+impl FakeRuntime {
+    fn record(&self, operation: &'static str, event: String) -> Result<(), ContainerError> {
+        self.events.borrow_mut().push(event);
+        if *self.fail.borrow() == Some(operation) {
+            return Err(ContainerError::Failed {
+                program: "docker".into(),
+                operation,
+                code: Some(1),
+                stderr: format!("{operation} refused"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn events(&self) -> Vec<String> {
+        self.events.borrow().clone()
+    }
+}
+
+impl ContainerRuntime for FakeRuntime {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::Docker
+    }
+
+    fn pull(
+        &self,
+        image: &str,
+        platform: &Platform,
+        _on_progress: &mut dyn FnMut(&str),
+    ) -> Result<(), ContainerError> {
+        self.record("pull", format!("pull {image} {platform}"))
+    }
+
+    fn create(&self, spec: &RunSpec) -> Result<ContainerId, ContainerError> {
+        self.created.borrow_mut().push(spec.clone());
+        self.record("create", "create".to_string())?;
+        ContainerId::new(CONTAINER_ID)
+    }
+
+    fn start(&self, id: &ContainerId) -> Result<(), ContainerError> {
+        self.record("start", format!("start {id}"))
+    }
+
+    fn stop(&self, id: &ContainerId) -> Result<(), ContainerError> {
+        self.record("stop", format!("stop {id}"))
+    }
+
+    fn remove(&self, id: &ContainerId) -> Result<(), ContainerError> {
+        self.record("rm", format!("rm {id}"))
+    }
+
+    fn inspect(&self, _id: &ContainerId) -> Result<Option<ContainerState>, ContainerError> {
+        Ok(*self.state.borrow())
+    }
+
+    fn wait_for_log(
+        &self,
+        id: &ContainerId,
+        text: &str,
+        timeout: Option<Duration>,
+    ) -> Result<LogWait, ContainerError> {
+        assert_eq!(timeout, None, "go-sqlcmd waits without a time limit");
+        self.record("logs", format!("wait {id} {text}"))?;
+        Ok(LogWait::Found)
+    }
+
+    fn exec(&self, id: &ContainerId, command: &[&str]) -> Result<ExecOutput, ContainerError> {
+        self.record("exec", format!("exec {id} {}", command.join(" ")))?;
+        Ok(self
+            .exec_results
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(ExecOutput {
+                exit_code: Some(0),
+                ..ExecOutput::default()
+            }))
+    }
+}
+
+/// Records the logins and the batches run over them.
+#[derive(Default)]
+pub(crate) struct FakeSql {
+    pub logins: RefCell<Vec<SqlLogin>>,
+    pub queries: Rc<RefCell<Vec<String>>>,
+    pub fail_on: RefCell<Option<&'static str>>,
+}
+
+struct FakeSession {
+    queries: Rc<RefCell<Vec<String>>>,
+    fail_on: Option<&'static str>,
+}
+
+impl SqlConnector for FakeSql {
+    fn connect(&self, login: &SqlLogin) -> Result<Box<dyn SqlSession>, SqlError> {
+        self.logins.borrow_mut().push(login.clone());
+        Ok(Box::new(FakeSession {
+            queries: Rc::clone(&self.queries),
+            fail_on: *self.fail_on.borrow(),
+        }))
+    }
+}
+
+impl SqlSession for FakeSession {
+    fn query(&mut self, text: &str, out: &mut Output) -> Result<(), SqlError> {
+        self.queries.borrow_mut().push(text.to_string());
+        if self.fail_on.is_some_and(|needle| text.contains(needle)) {
+            return Err(SqlError::Runtime(io::Error::other("the server said no")));
+        }
+        out.line("(server message)");
+        Ok(())
+    }
+}
+
+pub(crate) struct FakeWeb(pub bool);
+
+impl UrlProbe for FakeWeb {
+    fn exists(&self, _url: &str) -> bool {
+        self.0
+    }
+}
+
+pub(crate) struct FakePrompt(pub &'static str);
+
+impl Prompt for FakePrompt {
+    fn answer(&self) -> io::Result<String> {
+        if self.0.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected newline",
+            ));
+        }
+        Ok(self.0.to_string())
+    }
+}
+
+/// Fakes, a config file in a folder that goes away with the test, and the
+/// output a command printed.
+pub(crate) struct Harness {
+    pub runtime: FakeRuntime,
+    pub sql: FakeSql,
+    pub web: FakeWeb,
+    pub prompt: FakePrompt,
+    pub busy_ports: Vec<u16>,
+    pub eula_accepted: bool,
+    pub os_user: String,
+    pub config: ConfigFile,
+    pub out: Output,
+    pub printed: Captured,
+    _folder: tempfile::TempDir,
+}
+
+impl Harness {
+    pub(crate) fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let config = ConfigFile::open(folder.path().join("sqlconfig")).unwrap();
+        let (out, printed) = super::output::tests::output(Verbosity::INFO);
+        Self {
+            runtime: FakeRuntime::default(),
+            sql: FakeSql::default(),
+            web: FakeWeb(true),
+            prompt: FakePrompt("y"),
+            busy_ports: Vec::new(),
+            eula_accepted: false,
+            os_user: "alice".to_string(),
+            config,
+            out,
+            printed,
+            _folder: folder,
+        }
+    }
+
+    /// Runs `command` with this harness's fakes.
+    pub(crate) fn run<T>(
+        &mut self,
+        command: impl FnOnce(&Environment<'_>, &mut ConfigFile, &mut Output) -> T,
+    ) -> T {
+        let busy = self.busy_ports.clone();
+        let is_port_free = move |port: u16| !busy.contains(&port);
+        let environment = Environment {
+            runtime: &self.runtime,
+            sql: &self.sql,
+            web: &self.web,
+            prompt: &self.prompt,
+            is_port_free: &is_port_free,
+            eula_accepted: self.eula_accepted,
+            os_user: &self.os_user,
+        };
+        command(&environment, &mut self.config, &mut self.out)
+    }
+
+    pub(crate) fn printed(&self) -> String {
+        self.printed.text()
+    }
+
+    pub(crate) fn queries(&self) -> Vec<String> {
+        self.sql.queries.borrow().clone()
+    }
+}
