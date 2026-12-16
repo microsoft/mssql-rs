@@ -23,6 +23,7 @@ use pyo3::{
 };
 
 use crate::{
+    async_errors::map_pool_error,
     connection::PyCoreConnection,
     pool::{
         auth::validate_tenant,
@@ -382,10 +383,7 @@ fn fingerprint_exact_token(
     let (token, expires_on) = token.into_parts();
     let (expiry, auth_mode) = match expires_on {
         Some(expires_on) => (
-            TokenExpiry::Known(
-                TokenValidity::new(expires_on, margin)
-                    .map_err(|_| PyValueError::new_err("Resolved access token is expired"))?,
-            ),
+            TokenExpiry::Known(TokenValidity::new(expires_on, margin).map_err(map_pool_error)?),
             "exact-access-token-known-expiry",
         ),
         None => (

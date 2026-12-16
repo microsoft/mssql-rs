@@ -645,21 +645,30 @@ fn exact_token_expiry_knowledge_is_explicit_and_conservative() {
         known.spec.exact_token_expiry(),
         Some(TokenExpiry::Known(validity)) if validity.utc == known_expiry
     ));
+    let expired_token = opaque_token(4);
     let error = prepare_exact_token_connection(
         exact_context(),
         ResolvedAccessToken::new(
-            opaque_token(4),
+            expired_token.clone(),
             Some(chrono::Utc::now() + chrono::Duration::seconds(1)),
         )
         .unwrap(),
         margin,
     )
     .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .ends_with("Resolved access token is expired")
-    );
+    Python::attach(|py| {
+        assert!(error.is_instance_of::<crate::async_errors::OperationalError>(py));
+        assert_eq!(
+            error
+                .value(py)
+                .getattr("pool_reason")
+                .unwrap()
+                .extract::<String>()
+                .unwrap(),
+            "TokenExpired"
+        );
+    });
+    assert!(!error.to_string().contains(&expired_token));
 }
 
 #[test]
