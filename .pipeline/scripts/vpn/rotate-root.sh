@@ -122,8 +122,10 @@ echo "New root version: ${version}"
 
 echo "=== Adding ${root_name} to ${GATEWAY_NAME} ==="
 # root-cert create reads the live list and appends to it.
+# Pass the file path: az treats any value containing '/' as a path, and
+# base64 often does.
 run az network vnet-gateway root-cert create --resource-group "${GATEWAY_RG}" --gateway-name "${GATEWAY_NAME}" \
-    --name "${root_name}" --public-cert-data "$(cat "${work}/root.b64")" -o none
+    --name "${root_name}" --public-cert-data "${work}/root.b64" -o none
 if [ "${DRY_RUN}" != "1" ]; then
     mapfile -t after < <(live_roots)
     for r in "${before[@]}" "${root_name}"; do
@@ -132,6 +134,13 @@ if [ "${DRY_RUN}" != "1" ]; then
             exit 1
         fi
     done
+    stored="$(az network vnet-gateway show --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
+        --query "vpnClientConfiguration.vpnClientRootCertificates[?name=='${root_name}'].publicCertData | [0]" -o tsv \
+        | tr -d '\r\n ')"
+    if [ "${stored}" != "$(cat "${work}/root.b64")" ]; then
+        echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; not activating." >&2
+        exit 1
+    fi
 fi
 
 echo "=== Pointing ${ROOT_ACTIVE_SECRET} at ${version} ==="
