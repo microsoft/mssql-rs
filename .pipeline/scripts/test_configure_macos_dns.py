@@ -493,6 +493,8 @@ class ConfigureMacosDnsTests(unittest.TestCase):
             "FAKE_GETADDRINFO_STUB": "1",
             "MACOS_DNS_RESOLV_CONF": str(self.resolv_file),
             "MACOS_DNS_SETTLE_SECONDS": "0",
+            "RUN_BOUNDED_POLL_SECONDS": "0.05",
+            "RUN_BOUNDED_KILL_GRACE_SECONDS": "0.2",
         }
         if extra_env:
             env.update(extra_env)

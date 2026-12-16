@@ -67,6 +67,7 @@ fn python_parser_builds_compatible_keys() {
                         args.get_item(index)?.cast::<PyDict>()?,
                         None,
                         Some("tenant"),
+                        None,
                     )?
                     .key)
                 };
@@ -558,6 +559,8 @@ fn process_keys_are_private() {
 
 // Hex letters make the uppercase spelling a real normalization case.
 const CLIENT_ID: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const SYSTEM_PRINCIPAL_ID: &str = "abcdefab-1234-4abc-8def-abcdefabcdef";
+const OTHER_SYSTEM_PRINCIPAL_ID: &str = "fedcbafe-4321-4cba-8fed-fedcbafedcba";
 
 fn identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
     [
@@ -571,18 +574,105 @@ fn identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
 }
 
 fn prepared_identity(options: &Bound<'_, PyDict>, tenant: &str) -> PreparedSqlConnection {
-    prepare_connection(options, None, Some(tenant)).unwrap()
+    prepare_connection(options, None, Some(tenant), None).unwrap()
+}
+
+fn prepared_system_identity(
+    options: &Bound<'_, PyDict>,
+    tenant: &str,
+    principal_id: &str,
+) -> PreparedSqlConnection {
+    prepare_connection(options, None, Some(tenant), Some(principal_id)).unwrap()
+}
+
+fn system_identity_options(py: Python<'_>) -> Bound<'_, PyDict> {
+    let options = identity_options(py);
+    options.del_item("user_name").unwrap();
+    options
+}
+
+#[test]
+fn system_assigned_identity_is_tenant_keyed_and_distinct_from_user_assigned() {
+    Python::attach(|py| {
+        let first = prepared_system_identity(
+            &system_identity_options(py),
+            "tenant.example",
+            SYSTEM_PRINCIPAL_ID,
+        );
+        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
+        assert_eq!(
+            first.spec.managed_identity_principal_id(),
+            Some(SYSTEM_PRINCIPAL_ID)
+        );
+        assert!(first.spec.context().user_name.is_empty());
+        assert_eq!(
+            first.spec.context().tds_authentication_method,
+            TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+        );
+        let upper_principal_id = SYSTEM_PRINCIPAL_ID.to_ascii_uppercase();
+        assert_ne!(upper_principal_id, SYSTEM_PRINCIPAL_ID);
+        let preferred = prepare_connection(
+            &system_identity_options(py),
+            Some("TENANT.EXAMPLE"),
+            None,
+            Some(&upper_principal_id),
+        )
+        .unwrap();
+        assert_eq!(first.key, preferred.key);
+        assert_eq!(first.spec.expected_auth(), preferred.spec.expected_auth());
+
+        let equivalent = prepared_system_identity(
+            &system_identity_options(py),
+            "TENANT.EXAMPLE",
+            &SYSTEM_PRINCIPAL_ID.to_ascii_uppercase(),
+        );
+        assert_eq!(first.key, equivalent.key);
+        assert_eq!(first.spec.expected_auth(), equivalent.spec.expected_auth());
+
+        for changed in [
+            prepared_system_identity(
+                &system_identity_options(py),
+                "other.example",
+                SYSTEM_PRINCIPAL_ID,
+            ),
+            prepared_system_identity(
+                &system_identity_options(py),
+                "tenant.example",
+                OTHER_SYSTEM_PRINCIPAL_ID,
+            ),
+            prepared_identity(&identity_options(py), "tenant.example"),
+        ] {
+            assert_ne!(first.key, changed.key);
+            assert_ne!(first.spec.expected_auth(), changed.spec.expected_auth());
+        }
+
+        let secret = system_identity_options(py);
+        secret.set_item("password", "client-secret").unwrap();
+        assert!(
+            prepare_connection(
+                &secret,
+                None,
+                Some("tenant.example"),
+                Some(SYSTEM_PRINCIPAL_ID),
+            )
+            .is_err()
+        );
+    });
 }
 
 #[test]
 fn managed_identity_binding_partitions_tenant_selector_and_mode_before_lookup() {
     Python::attach(|py| {
         let first = prepared_identity(&identity_options(py), "tenant.example");
-        assert_eq!(first.spec.entra_tenant(), Some("tenant.example"));
+        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
         assert_eq!(
             first.spec.context().tds_authentication_method,
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
         );
+        let preferred =
+            prepare_connection(&identity_options(py), Some("TENANT.EXAMPLE"), None, None).unwrap();
+        assert_eq!(first.key, preferred.key);
+        assert_eq!(first.spec.expected_auth(), preferred.spec.expected_auth());
 
         let other_client = identity_options(py);
         other_client
@@ -626,12 +716,11 @@ fn managed_identity_requires_trusted_tenant_explicit_selector_and_no_secret() {
             "tenant?x",
         ] {
             assert!(
-                prepare_connection(&identity_options(py), None, Some(tenant)).is_err(),
+                prepare_connection(&identity_options(py), None, Some(tenant), None).is_err(),
                 "{tenant}"
             );
         }
         for (field, value) in [
-            ("user_name", ""),
             ("user_name", "not-a-uuid"),
             ("user_name", "00000000-0000-0000-0000-000000000000"),
             ("password", "client-secret"),
@@ -640,12 +729,43 @@ fn managed_identity_requires_trusted_tenant_explicit_selector_and_no_secret() {
         ] {
             let input = identity_options(py);
             input.set_item(field, value).unwrap();
-            let error = prepare_connection(&input, None, Some("tenant.example")).unwrap_err();
+            let error = prepare_connection(&input, None, Some("tenant.example"), None).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py), "{field}={value}");
             assert!(!error.to_string().contains(value) || value.is_empty());
         }
         let sql = options(py);
-        assert!(prepare_connection(&sql, None, Some("tenant.example")).is_err());
+        assert!(prepare_connection(&sql, None, Some("tenant.example"), None).is_err());
+
+        let system = system_identity_options(py);
+        for principal_id in [
+            None,
+            Some("not-a-uuid"),
+            Some("00000000-0000-0000-0000-000000000000"),
+        ] {
+            assert!(
+                prepare_connection(&system, None, Some("tenant.example"), principal_id).is_err(),
+                "{principal_id:?}"
+            );
+        }
+        assert!(
+            prepare_connection(
+                &identity_options(py),
+                None,
+                Some("tenant.example"),
+                Some(SYSTEM_PRINCIPAL_ID)
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_connection(
+                &identity_options(py),
+                Some("tenant.example"),
+                Some("tenant.example"),
+                None,
+            )
+            .is_err()
+        );
+        assert!(prepare_connection(&system, None, None, Some(SYSTEM_PRINCIPAL_ID)).is_err());
     });
 }
 
@@ -685,7 +805,7 @@ fn service_principal_options(py: Python<'_>) -> Bound<'_, PyDict> {
 }
 
 fn prepared_service_principal(options: &Bound<'_, PyDict>, tenant: &str) -> PreparedSqlConnection {
-    prepare_connection(options, Some(tenant), None).unwrap()
+    prepare_connection(options, Some(tenant), None, None).unwrap()
 }
 
 #[test]
@@ -726,6 +846,11 @@ fn service_principal_key_and_binding_partition_identity_and_credential() {
             prepared_service_principal(&other_client, "tenant.example"),
             prepared_service_principal(&rotated, "tenant.example"),
             prepared_identity(&identity_options(py), "tenant.example"),
+            prepared_system_identity(
+                &system_identity_options(py),
+                "tenant.example",
+                SYSTEM_PRINCIPAL_ID,
+            ),
         ] {
             assert_ne!(baseline.key, changed.key);
             assert_ne!(baseline.spec.expected_auth(), changed.spec.expected_auth());
@@ -746,7 +871,8 @@ fn service_principal_requires_prepared_client_secret_configuration() {
             "tenant?x",
         ] {
             assert!(
-                prepare_connection(&service_principal_options(py), Some(tenant), None,).is_err(),
+                prepare_connection(&service_principal_options(py), Some(tenant), None, None)
+                    .is_err(),
                 "{tenant}"
             );
         }
@@ -761,19 +887,34 @@ fn service_principal_requires_prepared_client_secret_configuration() {
             let input = service_principal_options(py);
             input.set_item(field, value).unwrap();
             assert!(
-                prepare_connection(&input, Some("tenant.example"), None).is_err(),
+                prepare_connection(&input, Some("tenant.example"), None, None).is_err(),
                 "{field}"
             );
         }
         assert!(
-            prepare_connection(&service_principal_options(py), None, Some("tenant.example"),)
-                .is_err()
+            prepare_connection(
+                &service_principal_options(py),
+                None,
+                Some("tenant.example"),
+                None,
+            )
+            .is_err()
         );
         assert!(
             prepare_connection(
                 &service_principal_options(py),
                 Some("tenant.example"),
                 Some("tenant.example"),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            prepare_connection(
+                &service_principal_options(py),
+                Some("tenant.example"),
+                None,
+                Some(SYSTEM_PRINCIPAL_ID),
             )
             .is_err()
         );
@@ -781,7 +922,7 @@ fn service_principal_requires_prepared_client_secret_configuration() {
         certificate
             .set_item("client_certificate", "credential.pem")
             .unwrap();
-        assert!(prepare_connection(&certificate, Some("tenant.example"), None).is_err());
+        assert!(prepare_connection(&certificate, Some("tenant.example"), None, None).is_err());
     });
 }
 
@@ -801,7 +942,7 @@ fn service_principal_secret_is_redacted_from_diagnostics() {
         input
             .set_item("unknown", "unique-service-credential")
             .unwrap();
-        let error = prepare_connection(&input, Some("tenant.example"), None).unwrap_err();
+        let error = prepare_connection(&input, Some("tenant.example"), None, None).unwrap_err();
         for diagnostic in [error.to_string(), format!("{error:?}")] {
             assert!(!diagnostic.contains("unique-service-credential"));
         }

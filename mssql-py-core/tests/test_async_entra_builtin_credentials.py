@@ -907,13 +907,18 @@ def test_actual_sdk_construction_and_close_without_token_network(
 
     asyncio.run(run())
 
-
-# Pooled user-assigned managed identity through the private async pool. Credentials are
-# synthetic and the mock server uses plaintext loopback TCP, so these cover native ownership
-# and keying, not TLS or a real Entra identity.
+# Pooled managed identity through the private async pool. Credentials are synthetic and the
+# mock server uses plaintext loopback TCP, so these cover native ownership and keying, not TLS
+# or a real Entra identity.
 
 CLIENT_ID = "11111111-2222-3333-4444-555555555555"
 OTHER_CLIENT_ID = "21111111-2222-3333-4444-555555555555"
+SYSTEM_PRINCIPAL_ID = "31111111-2222-3333-4444-555555555555"
+OTHER_SYSTEM_PRINCIPAL_ID = "41111111-2222-3333-4444-555555555555"
+SERVICE_PRINCIPAL_ID = "3aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+OTHER_SERVICE_PRINCIPAL_ID = "4aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+SERVICE_PRINCIPAL_CREDENTIAL = "secret"
+ROTATED_SERVICE_PRINCIPAL_CREDENTIAL = "secret123"
 # The tenant in the mock server's FEDAUTHINFO authority.
 TENANT = "test-tenant"
 
@@ -924,11 +929,34 @@ def identity_pool(**overrides):
     return mssql_py_core._AsyncPool(**settings)
 
 
-def pooled_connect(context, pool, *, tenant=TENANT, **kwargs):
+def pooled_connect(context, pool, *, tenant=TENANT, principal_id=None, **kwargs):
+    if principal_id is not None:
+        kwargs["managed_identity_principal_id"] = principal_id
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", FutureWarning)
         return mssql_py_core.PyAsyncConnection.connect(
             context, autocommit=True, pool=pool, managed_identity_tenant=tenant, **kwargs
+        )
+
+
+def service_principal_context(
+    server, client_id=SERVICE_PRINCIPAL_ID, credential=SERVICE_PRINCIPAL_CREDENTIAL
+):
+    return {
+        "server": server.sql_address,
+        "database": "master",
+        "authentication": "ActiveDirectoryServicePrincipal",
+        "user_name": client_id,
+        "password": credential,
+        "encryption": "Optional",
+    }
+
+
+def pooled_service_principal_connect(context, pool, *, tenant=TENANT, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        return mssql_py_core.PyAsyncConnection.connect(
+            context, autocommit=True, pool=pool, entra_tenant=tenant, **kwargs
         )
 
 
@@ -968,34 +996,9 @@ def valid_token(instance):
     return SimpleNamespace(token=instance.token, expires_on=int(time.time()) + 3600)
 
 
-SERVICE_PRINCIPAL_ID = "31111111-2222-4333-8444-555555555555"
-OTHER_SERVICE_PRINCIPAL_ID = "41111111-2222-4333-8444-555555555555"
-SERVICE_PRINCIPAL_CREDENTIAL = "secret"
-ROTATED_SERVICE_PRINCIPAL_CREDENTIAL = "secret123"
-
-
-def service_principal_context(
-    server, client_id=SERVICE_PRINCIPAL_ID, credential=SERVICE_PRINCIPAL_CREDENTIAL
+def test_service_principal_hit_is_token_free_and_closes_owned_credential(
+    server, builtin_sdk
 ):
-    return {
-        "server": server.sql_address,
-        "database": "master",
-        "authentication": "ActiveDirectoryServicePrincipal",
-        "user_name": client_id,
-        "password": credential,
-        "encryption": "Optional",
-    }
-
-
-def pooled_service_principal_connect(context, pool, *, tenant=TENANT, **kwargs):
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)
-        return mssql_py_core.PyAsyncConnection.connect(
-            context, autocommit=True, pool=pool, entra_tenant=tenant, **kwargs
-        )
-
-
-def test_service_principal_hit_is_token_free_and_closes_owned_credential(server, builtin_sdk):
     async def run():
         caller = contextvars.ContextVar("pool-service-principal-caller")
         observed = []
@@ -1133,6 +1136,109 @@ def test_service_principal_constructor_failure_redacts_the_credential(
         assert credential not in rendered
         assert not builtin_sdk.instances
         assert server.get_last_access_token() is None
+
+    asyncio.run(run())
+
+
+def test_system_assigned_identity_hit_reuses_session_without_client_id(
+    context, server, builtin_sdk
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            for _ in range(2):
+                connection = await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=SYSTEM_PRINCIPAL_ID,
+                )
+                await select_one(connection)
+                await connection.close()
+
+        assert server.connection_count() == 1
+        assert len(builtin_sdk.instances) == 1
+        assert builtin_sdk.instances[0].kwargs == {"_exclude_workload_identity_credential": True}
+        assert builtin_sdk.instances[0].close_calls == 1
+
+    asyncio.run(run())
+
+
+def test_system_assigned_identity_excludes_workload_identity_fallback(
+    context, server, monkeypatch, tmp_path
+):
+    aio = pytest.importorskip("azure.identity.aio")
+    pytest.importorskip("aiohttp")
+    real_credential = aio.ManagedIdentityCredential
+    selected = []
+    token_file = tmp_path / "federated-token"
+    token_file.write_text("synthetic-token")
+    monkeypatch.delenv("IDENTITY_ENDPOINT", raising=False)
+    monkeypatch.delenv("MSI_ENDPOINT", raising=False)
+    monkeypatch.setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com")
+    monkeypatch.setenv("AZURE_CLIENT_ID", CLIENT_ID)
+    monkeypatch.setenv("AZURE_TENANT_ID", TENANT)
+    monkeypatch.setenv("AZURE_FEDERATED_TOKEN_FILE", str(token_file))
+
+    class Credential:
+        def __init__(self, **kwargs):
+            self.actual = real_credential(**kwargs)
+            selected.append(type(self.actual._credential).__name__)
+
+        async def get_token(self, scope):
+            assert scope == "https://database.windows.net/.default"
+            return SimpleNamespace(token="opaque", expires_on=int(time.time()) + 3600)
+
+        async def close(self):
+            await self.actual.close()
+
+    monkeypatch.setattr(aio, "ManagedIdentityCredential", Credential)
+
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+        async with identity_pool() as active:
+            connection = await pooled_connect(
+                system_assigned,
+                active,
+                principal_id=SYSTEM_PRINCIPAL_ID,
+            )
+            await select_one(connection)
+            await connection.close()
+
+    asyncio.run(run())
+    assert selected == ["ImdsCredential"]
+    assert server.connection_count() == 1
+
+
+def test_system_assigned_identity_replacement_cannot_hit_the_old_principal(
+    context, server, builtin_sdk
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+
+        async def token(instance):
+            return valid_token(instance)
+
+        builtin_sdk.get_hook = token
+        async with identity_pool() as active:
+            for principal_id in (SYSTEM_PRINCIPAL_ID, OTHER_SYSTEM_PRINCIPAL_ID):
+                connection = await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=principal_id,
+                )
+                await select_one(connection)
+                await connection.close()
+
+        assert server.connection_count() == 2
+        assert len(builtin_sdk.instances) == 2
 
     asyncio.run(run())
 
@@ -1776,7 +1882,6 @@ def test_driver_validation_cause_survives_credential_close_failure(
     "options, tenant",
     [
         ({"password": "client-secret"}, TENANT),
-        ({"user_name": ""}, TENANT),
         ({"user_name": "not-a-uuid"}, TENANT),
         ({"authentication": "ActiveDirectoryDefault"}, TENANT),
         ({"authentication": "SqlPassword", "password": "pw"}, TENANT),
@@ -1785,8 +1890,8 @@ def test_driver_validation_cause_survives_credential_close_failure(
         ({"unknown": "sensitive-value"}, TENANT),
     ],
     ids=[
-        "password", "missing-selector", "invalid-selector", "default-chain",
-        "sql-with-tenant", "multi-tenant", "empty-tenant", "unknown-option",
+        "password", "invalid-selector", "default-chain", "sql-with-tenant",
+        "multi-tenant", "empty-tenant", "unknown-option",
     ],
 )
 def test_unapproved_identity_configuration_fails_before_credentials_or_io(
@@ -1812,12 +1917,40 @@ def test_managed_identity_without_a_trusted_tenant_is_not_pooled(context, server
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "principal_id",
+    [None, "not-a-uuid", "00000000-0000-0000-0000-000000000000"],
+)
+def test_system_assigned_identity_requires_a_trusted_principal_before_io(
+    context, server, builtin_sdk, principal_id
+):
+    async def run():
+        system_assigned = dict(context)
+        system_assigned.pop("user_name")
+        async with identity_pool() as active:
+            with pytest.raises(mssql_py_core.InterfaceError):
+                await pooled_connect(
+                    system_assigned,
+                    active,
+                    principal_id=principal_id,
+                )
+        assert not builtin_sdk.instances
+        assert server.connection_count() == 0
+
+    asyncio.run(run())
+
+
 def test_tenant_requires_the_private_pool(context, builtin_sdk):
     async def run():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
             with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
                 mssql_py_core.PyAsyncConnection.connect(context, managed_identity_tenant=TENANT)
+            with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
+                mssql_py_core.PyAsyncConnection.connect(
+                    context,
+                    managed_identity_principal_id=SYSTEM_PRINCIPAL_ID,
+                )
         assert not builtin_sdk.instances
 
     asyncio.run(run())

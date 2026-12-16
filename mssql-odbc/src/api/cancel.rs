@@ -69,7 +69,7 @@ fn sql_cancel_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
     if cancellation.interrupted {
         return SQL_SUCCESS;
     }
-    let client = {
+    let (client, vector_dimensions) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLCancel: stmt mutex poisoned");
             return SQL_ERROR;
@@ -95,11 +95,19 @@ fn sql_cancel_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             return SQL_SUCCESS;
         }
         free_errors(&mut stmt_state);
+        let vector_dimensions = stmt_state
+            .dae
+            .as_mut()
+            .map(|dae| std::mem::take(&mut dae.vector_dimensions))
+            .unwrap_or_default();
         let client = stmt_state.take_dae();
         stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
-        client
+        (client, vector_dimensions)
     };
 
+    if let Some(client) = client.as_ref() {
+        vector_dimensions.restore_if_unsent(stmt, client);
+    }
     debug!("SQLCancel: abandoning data-at-execution sequence");
     finish_dae_unwind(
         stmt.parent_dbc(),

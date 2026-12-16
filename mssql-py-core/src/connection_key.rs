@@ -80,6 +80,10 @@ fn invalid_options() -> PyErr {
 /// The pooled authentication modes that can establish a binding before lookup.
 enum PooledAuth {
     SqlPassword,
+    SystemAssignedIdentity {
+        tenant: String,
+        principal_id: String,
+    },
     /// The built-in selector is immutable configuration; it cannot switch accounts.
     UserAssignedIdentity {
         tenant: String,
@@ -94,16 +98,18 @@ enum PooledAuth {
 pub(crate) fn prepare_sql_connection(
     options: &Bound<'_, PyDict>,
 ) -> PyResult<PreparedSqlConnection> {
-    prepare_connection(options, None, None)
+    prepare_connection(options, None, None, None)
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
-/// Tenant inputs are trusted caller configuration. Server-supplied FEDAUTHINFO
-/// only arrives after lookup and is validated against the selected tenant.
+/// Tenant and system-principal inputs are trusted caller configuration.
+/// Server-supplied FEDAUTHINFO only arrives after lookup and is validated
+/// against the selected tenant.
 pub(crate) fn prepare_connection(
     options: &Bound<'_, PyDict>,
     entra_tenant: Option<&str>,
     managed_identity_tenant: Option<&str>,
+    managed_identity_principal_id: Option<&str>,
 ) -> PyResult<PreparedSqlConnection> {
     let options = validate_options(options)?;
     let trusted_tenant = match (entra_tenant, managed_identity_tenant) {
@@ -119,38 +125,47 @@ pub(crate) fn prepare_connection(
         .unwrap_or_default();
     let mut context =
         PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
-    let auth = match (&context.tds_authentication_method, trusted_tenant) {
-        (TdsAuthenticationMethod::Password, None) => PooledAuth::SqlPassword,
+    let auth = match (
+        &context.tds_authentication_method,
+        trusted_tenant,
+        managed_identity_principal_id,
+    ) {
+        (TdsAuthenticationMethod::Password, None, None) => PooledAuth::SqlPassword,
         (
             TdsAuthenticationMethod::ActiveDirectoryMSI
             | TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
             Some((tenant, _)),
+            principal_id,
         ) => {
             if !supplied_password.is_empty() {
                 return Err(invalid_options());
             }
             validate_tenant(tenant).map_err(|_| invalid_options())?;
-            let client_id = uuid::Uuid::try_parse(&context.user_name)
-                .ok()
-                .filter(|client_id| !client_id.is_nil())
-                .ok_or_else(invalid_options)?;
-            context.user_name = client_id.hyphenated().to_string();
+            let auth = if context.user_name.is_empty() {
+                let principal_id = normalize_uuid(principal_id.ok_or_else(invalid_options)?)?;
+                PooledAuth::SystemAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                    principal_id,
+                }
+            } else {
+                if principal_id.is_some() {
+                    return Err(invalid_options());
+                }
+                context.user_name = normalize_uuid(&context.user_name)?;
+                PooledAuth::UserAssignedIdentity {
+                    tenant: tenant.to_ascii_lowercase(),
+                }
+            };
             context.tds_authentication_method =
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
-            PooledAuth::UserAssignedIdentity {
-                tenant: tenant.to_ascii_lowercase(),
-            }
+            auth
         }
-        (TdsAuthenticationMethod::ActiveDirectoryServicePrincipal, Some((tenant, false))) => {
+        (TdsAuthenticationMethod::ActiveDirectoryServicePrincipal, Some((tenant, false)), None) => {
             validate_tenant(tenant).map_err(|_| invalid_options())?;
-            let client_id = uuid::Uuid::try_parse(&context.user_name)
-                .ok()
-                .filter(|client_id| !client_id.is_nil())
-                .ok_or_else(invalid_options)?;
+            context.user_name = normalize_uuid(&context.user_name)?;
             if supplied_password.is_empty() {
                 return Err(invalid_options());
             }
-            context.user_name = client_id.hyphenated().to_string();
             PooledAuth::ServicePrincipal {
                 tenant: tenant.to_ascii_lowercase(),
             }
@@ -170,6 +185,14 @@ pub(crate) fn prepare_connection(
         .as_ref()
         .map_err(|message| PyRuntimeError::new_err(*message))?;
     fingerprint(context, auth, secret)
+}
+
+fn normalize_uuid(value: &str) -> PyResult<String> {
+    uuid::Uuid::try_parse(value)
+        .ok()
+        .filter(|value| !value.is_nil())
+        .map(|value| value.hyphenated().to_string())
+        .ok_or_else(invalid_options)
 }
 
 fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
@@ -275,14 +298,26 @@ fn fingerprint(
         .as_ref()
         .map(|path| path.to_str().ok_or_else(invalid_options))
         .transpose()?;
-    let (auth_mode, tenant) = match &auth {
-        PooledAuth::SqlPassword => ("sql-password", None),
-        PooledAuth::UserAssignedIdentity { tenant } => {
-            ("user-assigned-managed-identity", Some(tenant.as_str()))
-        }
-        PooledAuth::ServicePrincipal { tenant } => {
-            ("client-secret-service-principal", Some(tenant.as_str()))
-        }
+    let (auth_mode, tenant, principal_id) = match &auth {
+        PooledAuth::SqlPassword => ("sql-password", None, None),
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => (
+            "system-assigned-managed-identity",
+            Some(tenant.as_str()),
+            Some(principal_id.as_str()),
+        ),
+        PooledAuth::UserAssignedIdentity { tenant } => (
+            "user-assigned-managed-identity",
+            Some(tenant.as_str()),
+            None,
+        ),
+        PooledAuth::ServicePrincipal { tenant } => (
+            "client-secret-service-principal",
+            Some(tenant.as_str()),
+            None,
+        ),
     };
     let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
         .then(|| std::mem::take(&mut context.password));
@@ -305,6 +340,7 @@ fn fingerprint(
             "login",
             auth_mode,
             tenant,
+            principal_id,
             &context.user_name,
             &context.password,
             &context.database,
@@ -351,34 +387,43 @@ fn fingerprint(
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
-    let mut auth_descriptor = match tenant {
-        None => serde_json::to_vec(&(
+    let mut auth_descriptor = match &auth {
+        PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
             &context.user_name,
             &context.password,
         )),
-        Some(tenant) => match &auth {
-            PooledAuth::UserAssignedIdentity { .. } => serde_json::to_vec(&(
-                "mssql-python/managed-identity/v1",
-                "user-assigned",
-                "azure.identity.aio.ManagedIdentityCredential",
-                "https://login.microsoftonline.com",
-                "https://database.windows.net/.default",
-                tenant,
-                &context.user_name,
-            )),
-            PooledAuth::ServicePrincipal { .. } => serde_json::to_vec(&(
-                "mssql-python/service-principal/v1",
-                "client-secret",
-                "azure.identity.aio.ClientSecretCredential",
-                "https://login.microsoftonline.com",
-                "https://database.windows.net/.default",
-                tenant,
-                &context.user_name,
-                credential_fingerprint.as_ref(),
-            )),
-            PooledAuth::SqlPassword => return Err(invalid_options()),
-        },
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "system-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            principal_id,
+        )),
+        PooledAuth::UserAssignedIdentity { tenant } => serde_json::to_vec(&(
+            "mssql-python/managed-identity/v1",
+            "user-assigned",
+            "azure.identity.aio.ManagedIdentityCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            &context.user_name,
+        )),
+        PooledAuth::ServicePrincipal { tenant } => serde_json::to_vec(&(
+            "mssql-python/service-principal/v1",
+            "client-secret",
+            "azure.identity.aio.ClientSecretCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            &context.user_name,
+            credential_fingerprint.as_ref(),
+        )),
     }
     .map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
@@ -394,10 +439,16 @@ fn fingerprint(
         .map_err(|_| PyRuntimeError::new_err("Invalid authentication fingerprint"))?;
     let spec = match auth {
         PooledAuth::SqlPassword => ConnectSpec::new(context, binding),
-        PooledAuth::UserAssignedIdentity { tenant } => ConnectSpec::entra(context, binding, tenant),
+        PooledAuth::SystemAssignedIdentity {
+            tenant,
+            principal_id,
+        } => ConnectSpec::managed_identity(context, binding, tenant, Some(principal_id)),
+        PooledAuth::UserAssignedIdentity { tenant } => {
+            ConnectSpec::managed_identity(context, binding, tenant, None)
+        }
         PooledAuth::ServicePrincipal { tenant } => {
             context.password = client_secret.take().ok_or_else(invalid_options)?;
-            ConnectSpec::entra(context, binding, tenant)
+            ConnectSpec::service_principal(context, binding, tenant)
         }
     };
     Ok(PreparedSqlConnection { key, spec })

@@ -119,7 +119,7 @@ pub(crate) enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
     #[allow(dead_code)] // Metadata is read once it is attached to result sets.
     DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
@@ -146,7 +146,7 @@ pub enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
     /// Parsed `DATACLASSIFICATION` (0xA3) metadata.
     DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
@@ -174,11 +174,16 @@ impl_from_token!(FeatureExtAckToken, FeatureExtAck);
 impl_from_token!(FedAuthInfoToken, FedAuthInfo);
 impl_from_token!(SspiToken, Sspi);
 impl_from_token!(RowToken, Row);
-impl_from_token!(ColMetadataToken, ColMetadata);
 impl_from_token!(OrderToken, Order);
 impl_from_token!(ReturnStatusToken, ReturnStatus);
 impl_from_token!(ReturnValueToken, ReturnValue);
 impl_from_token!(SessionStateToken, SessionState);
+
+impl From<ColMetadataToken> for Tokens {
+    fn from(token: ColMetadataToken) -> Self {
+        Tokens::ColMetadata(std::sync::Arc::new(token))
+    }
+}
 
 impl Token for Tokens {
     fn token_type(&self) -> TokenType {

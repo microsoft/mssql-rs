@@ -4,6 +4,7 @@
 pub(crate) mod any_transport;
 pub(crate) mod buffers;
 pub(crate) mod certificate_validator;
+pub(crate) mod colmetadata_cache;
 pub(crate) mod extractable_stream;
 #[cfg(windows)]
 pub(crate) mod localdb;
