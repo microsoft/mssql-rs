@@ -83,13 +83,17 @@ pub(crate) struct SmpRecvWindow {
 
 impl SmpRecvWindow {
     /// Clamps `base` to `INITIAL_SMP_WINDOW..=MAX_SMP_RECV_WINDOW` and `max` to
-    /// `base..=MAX_GROWN_SMP_RECV_WINDOW`.
+    /// `base..=MAX_GROWN_SMP_RECV_WINDOW`. When `self.max <= self.base` (a fixed
+    /// window with no growth requested), `max` stays equal to the clamped `base`
+    /// so clamping `base` down never silently enables adaptive growth.
     pub(crate) fn clamped(self) -> Self {
         let base = self.base.clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW);
-        Self {
-            base,
-            max: self.max.clamp(base, MAX_GROWN_SMP_RECV_WINDOW),
-        }
+        let max = if self.max <= self.base {
+            base
+        } else {
+            self.max.clamp(base, MAX_GROWN_SMP_RECV_WINDOW)
+        };
+        Self { base, max }
     }
 
     /// Packets of growth the sessions of one connection share.
@@ -100,12 +104,10 @@ impl SmpRecvWindow {
 }
 
 impl From<u32> for SmpRecvWindow {
-    /// A window that never grows.
+    /// A window that never grows, clamped to `INITIAL_SMP_WINDOW..=MAX_SMP_RECV_WINDOW`.
     fn from(window: u32) -> Self {
-        Self {
-            base: window,
-            max: window,
-        }
+        let base = window.clamp(INITIAL_SMP_WINDOW, MAX_SMP_RECV_WINDOW);
+        Self { base, max: base }
     }
 }
 
@@ -1240,6 +1242,116 @@ mod tests {
         // Dropping the session returns credit while retaining cumulative grant count.
         drop(s);
         assert_eq!((pool.grants(), pool.available()), (2, 20));
+    }
+
+    /// Scalar `From<u32>` and any `SmpRecvWindow` with `max <= base` request a
+    /// fixed window that never grows, even when the requested value exceeds
+    /// `MAX_SMP_RECV_WINDOW` (`64`), while intentional `max > base` growth
+    /// remains preserved.
+    #[test]
+    fn fixed_recv_window_never_gains_growth_when_clamped() {
+        for (input, expected_base) in [
+            (0u32, INITIAL_SMP_WINDOW),
+            (1, INITIAL_SMP_WINDOW),
+            (INITIAL_SMP_WINDOW, INITIAL_SMP_WINDOW),
+            (16, 16),
+            (MAX_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW),
+            (MAX_SMP_RECV_WINDOW + 1, MAX_SMP_RECV_WINDOW),
+            (128, MAX_SMP_RECV_WINDOW),
+            (u32::MAX, MAX_SMP_RECV_WINDOW),
+        ] {
+            let expected = SmpRecvWindow {
+                base: expected_base,
+                max: expected_base,
+            };
+            let from_u32 = SmpRecvWindow::from(input);
+            assert_eq!(from_u32, expected, "From<u32>({input})");
+            assert_eq!(from_u32.clamped(), expected, "From<u32>({input}).clamped()");
+            assert_eq!(
+                from_u32.growth_pool_size(),
+                0,
+                "From<u32>({input}).growth_pool_size()"
+            );
+
+            // Struct literals with max <= base must stay fixed after clamping too.
+            let literal = SmpRecvWindow {
+                base: input,
+                max: input,
+            };
+            assert_eq!(literal.clamped(), expected, "literal {input}.clamped()");
+            assert_eq!(literal.growth_pool_size(), 0, "literal {input} pool size");
+        }
+
+        // Inverted bounds (max < base above 64) also request no growth.
+        let inverted = SmpRecvWindow {
+            base: 128,
+            max: 100,
+        };
+        assert_eq!(
+            inverted.clamped(),
+            SmpRecvWindow {
+                base: MAX_SMP_RECV_WINDOW,
+                max: MAX_SMP_RECV_WINDOW,
+            }
+        );
+        assert_eq!(inverted.growth_pool_size(), 0);
+
+        // Intentional growth (max > base) still clamps base to 4..=64 and max to base..=1024.
+        for (window, expected_base, expected_max) in [
+            (SmpRecvWindow { base: 0, max: 32 }, INITIAL_SMP_WINDOW, 32),
+            (
+                SmpRecvWindow { base: 64, max: 128 },
+                MAX_SMP_RECV_WINDOW,
+                128,
+            ),
+            (
+                SmpRecvWindow {
+                    base: 64,
+                    max: 2048,
+                },
+                MAX_SMP_RECV_WINDOW,
+                MAX_GROWN_SMP_RECV_WINDOW,
+            ),
+            (
+                SmpRecvWindow { base: 65, max: 128 },
+                MAX_SMP_RECV_WINDOW,
+                128,
+            ),
+        ] {
+            assert_eq!(
+                window.clamped(),
+                SmpRecvWindow {
+                    base: expected_base,
+                    max: expected_max,
+                },
+                "{window:?}"
+            );
+            assert_eq!(
+                window.growth_pool_size(),
+                expected_max - expected_base,
+                "{window:?}"
+            );
+        }
+
+        // End-to-end session check with a non-empty pool: From<u32>(128) and
+        // `SmpSessionCore::fixed(_, 128)` must never borrow growth on fast reads.
+        let pool = Arc::new(SmpRecvGrowthPool::new(512));
+        let mut s = SmpSessionCore::new(15, SmpRecvWindow::from(128), pool.clone());
+        assert_eq!(
+            (s.window, s.max_window),
+            (MAX_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW)
+        );
+        deliver(&mut s, MAX_SMP_RECV_WINDOW, 8000);
+        retrieve(&mut s, MAX_SMP_RECV_WINDOW, Instant::now(), Duration::ZERO);
+        assert_eq!(s.window, MAX_SMP_RECV_WINDOW);
+        assert_eq!(s.granted_growth(), 0);
+        assert_eq!((pool.grants(), pool.available()), (0, 512));
+
+        let fixed = SmpSessionCore::fixed(16, 128);
+        assert_eq!(
+            (fixed.window, fixed.max_window),
+            (MAX_SMP_RECV_WINDOW, MAX_SMP_RECV_WINDOW)
+        );
     }
 
     /// A frame reserved before the peer's `FIN` arrived is not stamped after it

@@ -480,6 +480,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   unchanged frame. Require a table test for every decision helper (including wraparound boundaries)
   and multi-frame closing tests that fail when each bookkeeping assignment or acceptance branch is
   removed.
+- **Asymmetric field clamping can silently break fixed-value invariants.** When a config struct
+  clamps coupled fields (`base`, `max`) against different ceilings, ask whether a fixed constructor
+  (`From<u32>` or `max <= base`) passed a value above `base`'s ceiling silently gains adaptive
+  headroom (`base < max`) after normalization. Require tests against literal expectations (not
+  self-referential `.clamped()` calls) at `0`, `min`, `max_base`, `max_base + 1`, and `u32::MAX`
+  paired with a live consumer given a non-empty pool.
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

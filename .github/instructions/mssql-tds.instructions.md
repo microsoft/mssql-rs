@@ -34,6 +34,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   rate-accounting fields so a rejected call leaves the state machine intact. Test each error exit
   of a mutating transition by asserting that accounting state is unchanged and that the next valid
   transition emits the unskipped sequence and owed credit.
+- Preserve relational constructor invariants across asymmetric clamping: when a configuration type
+  holds coupled bounds with different upper limits (such as a fixed `base == max` range where
+  `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
+  into an adaptive range. Preserve the fixed invariant in both the constructor and normalizer, and
+  test constructor + normalizer against hand-computed literals at `below_min`, `min`, `max_base`,
+  `max_base + 1`, and `u32::MAX` (plus an end-to-end consumer with a non-empty budget/pool).
 
 ## Errors, Async & Performance
 
