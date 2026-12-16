@@ -99,7 +99,8 @@ shred_key() { command -v shred >/dev/null && shred -u "$1" || rm -f "$1"; }
 shred_key "${work}/ca.key"
 openssl x509 -in "${work}/ca.crt" -noout -subject -enddate -fingerprint -sha256
 openssl x509 -in "${work}/ca.crt" -noout -ext basicConstraints
-openssl x509 -in "${work}/ca.crt" -outform DER | base64 | tr -d '\n' > "${work}/root.b64"
+openssl x509 -in "${work}/ca.crt" -outform DER -out "${work}/root.der"
+base64 < "${work}/root.der" | tr -d '\n' > "${work}/root.b64"
 
 echo "=== Importing as a new version of ${ROOT_CERT_NAME} ==="
 cat > "${work}/policy.json" <<'EOF'
@@ -122,10 +123,11 @@ echo "New root version: ${version}"
 
 echo "=== Adding ${root_name} to ${GATEWAY_NAME} ==="
 # root-cert create reads the live list and appends to it.
-# Pass the file path: az treats any value containing '/' as a path, and
-# base64 often does.
+# Pass a DER file: az treats a value containing '/' (common in base64) as a
+# path and base64-encodes the file's bytes, so a file of base64 text would be
+# encoded twice.
 run az network vnet-gateway root-cert create --resource-group "${GATEWAY_RG}" --gateway-name "${GATEWAY_NAME}" \
-    --name "${root_name}" --public-cert-data "${work}/root.b64" -o none
+    --name "${root_name}" --public-cert-data "${work}/root.der" -o none
 if [ "${DRY_RUN}" != "1" ]; then
     mapfile -t after < <(live_roots)
     for r in "${before[@]}" "${root_name}"; do
@@ -138,7 +140,9 @@ if [ "${DRY_RUN}" != "1" ]; then
         --query "vpnClientConfiguration.vpnClientRootCertificates[?name=='${root_name}'].publicCertData | [0]" -o tsv \
         | tr -d '\r\n ')"
     if [ "${stored}" != "$(cat "${work}/root.b64")" ]; then
-        echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; not activating." >&2
+        echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; removing it, not activating." >&2
+        az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
+            --gateway-name "${GATEWAY_NAME}" --name "${root_name}" -o none
         exit 1
     fi
 fi
