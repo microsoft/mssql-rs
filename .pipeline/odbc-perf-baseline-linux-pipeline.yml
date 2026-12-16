@@ -1,11 +1,54 @@
-# Fixed-baseline ODBC performance pipeline (dedicated perf lab)
+# Fixed-baseline ODBC performance pipeline (dedicated perf lab), A/B variant
 #
-# Builds the C++ benchmark harness once, builds candidate and pinned-baseline
-# mssql-odbc libraries, installs pinned Microsoft ODBC 18, and runs the same
-# harness through unixODBC against all three drivers on one dedicated host.
+# A/B MODE (research only, not for main). This commit turns the definition into
+# a paired candidate-vs-baseline measurement for small optimizations; see
+# mssql-odbc-bench/perf-lab/AB.md. Cherry-pick it onto a measure branch, never
+# onto the PR branch itself. The values below are queue-time parameters.
 
 trigger: none
 pr: none
+
+parameters:
+  - name: scenarios
+    displayName: "Scenarios, '+'-separated; all must be explicit (see AB.md for cost)"
+    type: string
+    default: latency+params+orm
+  - name: filter
+    displayName: "Benchmark-name substrings, '+'-separated, or none"
+    type: string
+    default: none
+  - name: primary
+    displayName: "Primary benchmarks for the Holm-adjusted verdict, '+'-separated substrings, or none"
+    type: string
+    default: none
+  - name: baseline
+    displayName: 'Baseline: merge-base (with origin/main), pinned, or a 40-char SHA'
+    type: string
+    default: merge-base
+  - name: maxRounds
+    displayName: 'Maximum rounds'
+    type: number
+    default: 30
+  - name: repetitions
+    displayName: 'Repetitions per leg'
+    type: number
+    default: 3
+  - name: budgetMinutes
+    displayName: 'Measurement budget (minutes); no round starts that would overrun it'
+    type: number
+    default: 60
+  - name: aaControl
+    displayName: 'Run the A/A control arm (baseline vs baseline)'
+    type: boolean
+    default: true
+  - name: msodbcsql
+    displayName: 'Run the Microsoft ODBC (msodbcsql) arm for the gap table'
+    type: boolean
+    default: true
+  - name: timeoutMinutes
+    displayName: 'Perf VM step timeout (minutes); keep above setup + budget + one round'
+    type: number
+    default: 120
 
 resources:
   repositories:
@@ -20,24 +63,16 @@ extends:
     platform: linux
     testRootDir: $(Build.SourcesDirectory)/mssql-rs
     testScript: mssql-odbc-bench/perf-lab/run-benchmarks.sh
-    testScriptArgs: none
+    testScriptArgs: >-
+      mode=ab
+      scenarios=${{ parameters.scenarios }}
+      filter=${{ parameters.filter }}
+      primary=${{ parameters.primary }}
+      baseline=${{ parameters.baseline }}
+      rounds=${{ parameters.maxRounds }}
+      reps=${{ parameters.repetitions }}
+      budget=${{ parameters.budgetMinutes }}
+      aa=${{ parameters.aaControl }}
+      ms=${{ parameters.msodbcsql }}
     testResultsSubDir: results
-    testTimeoutMinutes: 180
-    steps:
-      - bash: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          path = Path("$(Build.ArtifactStagingDirectory)/results/comparison.json")
-          data = json.loads(path.read_text(encoding="utf-8"))
-          regressions = [
-              benchmark["name"]
-              for benchmark in data["benchmarks"]
-              if benchmark["regression"]
-          ]
-          if regressions:
-              raise SystemExit(f"confirmed ODBC regressions: {regressions}")
-          PY
-        displayName: Enforce ODBC regression gate
+    testTimeoutMinutes: ${{ parameters.timeoutMinutes }}
