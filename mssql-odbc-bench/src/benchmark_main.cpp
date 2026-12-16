@@ -19,6 +19,9 @@ using mssql::odbc::bench::WorkloadRunner;
 // Publish wall-time-derived throughput alongside phase timings so the report can
 // compare end-to-end cost while retaining enough context to diagnose a shift.
 void set_counters(benchmark::State& state, const RetrievalMetrics& metrics) {
+    if (metrics.process_cpu >= 0.0) {
+        state.counters["process_cpu"] = metrics.process_cpu;
+    }
     state.counters["rows"] = static_cast<double>(metrics.rows);
     state.counters["cells"] = static_cast<double>(metrics.cells);
     state.counters["logical_bytes"] = static_cast<double>(metrics.logical_bytes);
