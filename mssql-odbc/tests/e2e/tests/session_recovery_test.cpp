@@ -11,6 +11,8 @@
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
 
+#include "multithreaded_tests/lifecycle_support.h"
+#include "multithreaded_tests/tcp_pause_proxy.h"
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
 
@@ -234,6 +236,60 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     EXPECT_NE(original_connect_time, recovered_connect_time)
         << "expected a fresh physical login after the aborted streamed write";
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
+}
+
+// Benefits-from-mock-tds: count the recovery attempts independently of the
+// diagnostics. The relay refuses the connection before login.
+TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (!config.HasSqlAuth() || config.HasConnStr() ||
+        config.Server().find('\\') != std::string::npos) {
+        GTEST_SKIP() << "Recovery relay requires a direct TCP ODBC_TEST_SERVER and SQL login";
+    }
+
+    TcpPauseProxy proxy(config.Server());
+    lifecycle::Connection victim(env_);
+    std::string error;
+    const auto connection = lifecycle::ConnStrWith(
+        lifecycle::BaseConnStr(), {{"Server", "127.0.0.1," + std::to_string(proxy.Port())},
+                                   {"ConnectRetryCount", "1"}, {"ConnectRetryInterval", "1"}});
+    ASSERT_TRUE(victim.Open(connection, error)) << error;
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(victim.dbc(), SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, victim.dbc());
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    ASSERT_TRUE(lifecycle::CheckToken(victim.stmt(), 42, error)) << error;
+    // On retail a refused connect can take the full login timeout. Let it
+    // finish before the query timeout, which would report HYT00 instead.
+    ASSERT_SQL_OK(SQLSetConnectAttr(victim.dbc(), SQL_ATTR_LOGIN_TIMEOUT,
+                                    reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_DBC, victim.dbc());
+    const auto stmt = victim.stmt();
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(15), 0),
+                  SQL_HANDLE_STMT, stmt);
+    proxy.BreakIdleConnection();
+
+    // Let the loopback FIN arrive and pass msodbcsql's CheckConnection
+    // interval (TdsParser.h); a send before the probe would test plain IO.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    for (const char* call : {"first execute", "second execute"}) {
+        SCOPED_TRACE(call);
+        ASSERT_EQ(SQL_ERROR, lifecycle::ExecDirect(stmt, "SELECT 1"));
+        SCOPED_TRACE(ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt));
+        SQLTCHAR state[6] = {};
+        SQLINTEGER native = 0;
+        SQLSMALLINT record = 1;
+        for (const char* expected : {"08S01", "IMC01"}) {
+            ASSERT_SQL_OK(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native, nullptr,
+                                        0, nullptr),
+                          SQL_HANDLE_STMT, stmt);
+            EXPECT_EQ(expected, ODBCTestUtils::ToNarrow(SqlTString(state)));
+            EXPECT_EQ(0, native);
+            ++record;
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native,
+                                             nullptr, 0, nullptr));
+    }
 }
 
 // Without session recovery, the first execute after a KILL reads the reset

@@ -27,6 +27,7 @@ class TcpPauseProxy {
     using Socket = SOCKET;
     static constexpr Socket Invalid = INVALID_SOCKET;
     static constexpr int Both = SD_BOTH;
+    static constexpr int Send = SD_SEND;
     struct SocketRuntime {
         SocketRuntime() {
             WSADATA data;
@@ -39,6 +40,7 @@ class TcpPauseProxy {
     using Socket = int;
     static constexpr Socket Invalid = -1;
     static constexpr int Both = SHUT_RDWR;
+    static constexpr int Send = SHUT_WR;
     struct SocketRuntime {};
 #endif
     static void Close(Socket socket) {
@@ -130,7 +132,7 @@ public:
             paused_ = false;
         }
         resumed_.notify_all();
-        shutdown(listener_.value, Both);
+        if (listener_.value != Invalid) shutdown(listener_.value, Both);
         listener_.Reset();
         shutdown(remote_.value, Both);
         const auto client = client_.load();
@@ -141,6 +143,17 @@ public:
 
     unsigned Port() const { return port_; }
     bool Failed() const { return failed_.load(); }
+
+    // After login, refuse reconnects and send FIN to the idle driver. Keep
+    // receiving until it closes: on Windows joining a blocked recv before
+    // the driver releases its socket can hang teardown.
+    void BreakIdleConnection() {
+        const auto client = client_.load();
+        if (client == Invalid) throw std::runtime_error("No proxy client connected");
+        listener_.Reset();
+        if (shutdown(client, Send) != 0)
+            throw std::runtime_error("Cannot shut down proxy response stream");
+    }
 
     void Pause() {
         std::lock_guard<std::mutex> lock(mutex_);
