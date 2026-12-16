@@ -4,6 +4,8 @@
 //! `sqlcmd create mssql`: SQL Server in a container, with a login for the
 //! user, and an optional database restored from a backup on the web.
 
+use std::path::Path;
+
 use clap::Args;
 use reqwest::Url;
 
@@ -21,6 +23,9 @@ const TDS_PORT: u16 = 1433;
 
 /// Where the container's SQL Server keeps the backup it restores from.
 const BACKUP_FOLDER: &str = "/var/opt/mssql/backup";
+
+/// Where the container's SQL Server keeps the files of its databases.
+const DATA_FOLDER: &str = "/var/opt/mssql/data";
 
 #[derive(Args, Clone, Debug)]
 pub struct CreateMssql {
@@ -137,6 +142,7 @@ impl CreateMssql {
         out: &mut Output,
     ) -> Result<(), CommandError> {
         let sa_password = self.generate_password()?;
+        let password = self.generate_password()?;
         let port = match self.port {
             0 => config
                 .config()
@@ -144,9 +150,11 @@ impl CreateMssql {
             port => port,
         };
 
-        if let Some(using) = &self.using {
-            validate_using_url(using, env)?;
-        }
+        let backup = self
+            .using
+            .as_deref()
+            .map(|using| validate_using_url(using, env))
+            .transpose()?;
         if let Some(database) = &self.user_database
             && !is_valid_database_name(database)
         {
@@ -156,6 +164,23 @@ impl CreateMssql {
             )));
         }
 
+        let username = env.os_user;
+        let new_context = |container_id| NewContainerContext {
+            context_name,
+            image,
+            port,
+            container_id,
+            username,
+            password: &password,
+            password_encryption: self.password_encryption,
+        };
+        // Everything the context needs is checked before a container is
+        // started for it.
+        config
+            .config()
+            .clone()
+            .add_container_context(new_context("pending"))?;
+
         if !self.cached {
             out.info(&tr("modern.create.downloading", &[("image", &image)]));
             self.pull_image(image, env)?;
@@ -163,25 +188,18 @@ impl CreateMssql {
 
         out.info(&tr("modern.create.starting", &[("image", &image)]));
         let container_id = env.runtime.run(&self.run_spec(image, &sa_password, port))?;
-        let previous_context = config.config().current_context.clone();
-
-        let username = env.os_user;
-        let password = self.generate_password()?;
 
         // Saved before SQL Server is ready, so `delete` can remove the
         // container even if SQL Server never comes up.
-        let context_name = config
-            .config_mut()
-            .add_container_context(NewContainerContext {
-                context_name,
-                image,
-                port,
-                container_id: container_id.as_str(),
-                username,
-                password: &password,
-                password_encryption: self.password_encryption,
-            })?;
-        config.save()?;
+        let saved = config.update(|config| {
+            let previous_context = config.current_context.clone();
+            let name = config.add_container_context(new_context(container_id.as_str()))?;
+            Ok((name, previous_context))
+        });
+        let (context_name, previous_context) = match saved {
+            Ok(saved) => saved,
+            Err(error) => return Err(discard_container(env, &container_id, error.into())),
+        };
         out.info(&tr(
             "modern.create.context_created",
             &[
@@ -211,30 +229,37 @@ impl CreateMssql {
         })?;
 
         self.create_login(sql.as_mut(), username, &password, out)?;
-        if let Some(using) = &self.using {
-            restore_database(env, sql.as_mut(), &container_id, using, username, out)?;
+        if let Some(backup) = &backup {
+            restore_database(env, sql.as_mut(), &container_id, backup, username, out)?;
         }
 
+        let sqlconfig = |command: &str| with_sqlconfig(command, config.path());
         let mut examples = vec![
             HintExample::new(
                 tr("modern.hint.run_query", &[]),
-                "sqlcmd query \"SELECT @@version\"",
+                sqlconfig("sqlcmd query \"SELECT @@version\""),
             ),
-            HintExample::new(tr("modern.hint.interactive", &[]), "sqlcmd query"),
+            HintExample::new(
+                tr("modern.hint.interactive", &[]),
+                sqlconfig("sqlcmd query"),
+            ),
         ];
         if !previous_context.is_empty() {
             examples.push(HintExample::new(
                 tr("modern.hint.change_context", &[]),
-                format!("sqlcmd config use-context {previous_context}"),
+                sqlconfig(&format!("sqlcmd config use-context {previous_context}")),
             ));
         }
         examples.extend([
-            HintExample::new(tr("modern.hint.view_config", &[]), "sqlcmd config view"),
+            HintExample::new(
+                tr("modern.hint.view_config", &[]),
+                sqlconfig("sqlcmd config view"),
+            ),
             HintExample::new(
                 tr("modern.hint.connection_strings", &[]),
-                "sqlcmd config connection-strings",
+                sqlconfig("sqlcmd config connection-strings"),
             ),
-            HintExample::new(tr("modern.hint.remove", &[]), "sqlcmd delete"),
+            HintExample::new(tr("modern.hint.remove", &[]), sqlconfig("sqlcmd delete")),
         ]);
         out.info_with_examples(&tr("modern.create.ready", &[("port", &port)]), &examples);
         Ok(())
@@ -400,10 +425,20 @@ fn quote_escape(text: &str) -> String {
     text.replace('\'', "''")
 }
 
+/// The backup a `--using` value names.
+struct Backup {
+    /// Where the container downloads it from.
+    url: String,
+    /// The name it is saved under in the container.
+    file: String,
+    /// The name of the database restored from it.
+    database: String,
+}
+
 /// Stops early for a `--using` value that cannot work, before anything is
 /// downloaded or started.
-fn validate_using_url(using: &str, env: &Environment<'_>) -> Result<(), CommandError> {
-    let url_text = extract_url(using);
+fn validate_using_url(using: &str, env: &Environment<'_>) -> Result<Backup, CommandError> {
+    let (url_text, alias) = split_using(using);
     let invalid = |hint: String| {
         CommandError::new(tr(
             "modern.create.using_invalid",
@@ -418,43 +453,106 @@ fn validate_using_url(using: &str, env: &Environment<'_>) -> Result<(), CommandE
     if matches!(url.path(), "" | "/") {
         return Err(invalid(tr("modern.create.using_hint_path", &[])));
     }
-    let file = url.path().rsplit('/').next().unwrap_or_default();
-    if !file.ends_with(".bak") {
+    let encoded_file = url.path().rsplit('/').next().unwrap_or_default();
+    if !encoded_file.ends_with(".bak") {
         return Err(
             CommandError::new(tr("modern.create.using_type_invalid", &[]))
                 .with_suggestions(vec![tr("modern.create.using_hint_type", &[])]),
         );
     }
+    let file = percent_decode(encoded_file)
+        .filter(|file| !file.contains(['/', '\\']) && !file.chars().any(char::is_control))
+        .ok_or_else(|| invalid(tr("modern.create.using_hint_file_name", &[])))?;
     if !env.web.exists(url_text) {
         return Err(
             CommandError::new(tr("modern.create.download_file_failed", &[]))
                 .with_suggestions(vec![tr("modern.create.using_hint_missing", &[])]),
         );
     }
-    Ok(())
+    let database = alias.map_or_else(
+        || file.strip_suffix(".bak").unwrap_or(&file).to_string(),
+        str::to_string,
+    );
+    Ok(Backup {
+        url: url_text.to_string(),
+        file,
+        database,
+    })
 }
 
-/// The URL of a `--using` value, which is the URL of the backup optionally
-/// followed by `,database-name`.
-fn extract_url(using: &str) -> &str {
-    using
-        .rfind(".bak")
-        .map_or(using, |index| &using[..index + ".bak".len()])
+/// A `--using` value as the URL of the backup and the database name that may
+/// follow it after a comma. The URL ends at the first `.bak` that is followed
+/// by the comma or by nothing, so the name can end in `.bak` itself.
+fn split_using(using: &str) -> (&str, Option<&str>) {
+    let end = using
+        .match_indices(".bak")
+        .map(|(index, text)| index + text.len())
+        .find(|end| matches!(using[*end..].chars().next(), None | Some(',')));
+    match end {
+        Some(end) => (
+            &using[..end],
+            using[end..]
+                .strip_prefix(',')
+                .filter(|name| !name.is_empty()),
+        ),
+        None => (using, None),
+    }
 }
 
-/// The name the restored database gets: the one after the comma in `--using`,
-/// else the backup file's name without `.bak`.
-fn database_name(using: &str) -> String {
-    let Ok(url) = Url::parse(using) else {
-        return String::new();
-    };
-    let token = url.path().rsplit('/').next().unwrap_or_default();
-    match token.rfind(".bak") {
-        Some(index) => match token.get(index + ".bak,".len()..) {
-            Some(name) if !name.is_empty() => name.to_string(),
-            _ => token[..index].to_string(),
-        },
-        None => String::new(),
+/// `text` with its `%XX` escapes undone, or `None` when they do not make UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(escape) = text.get(index + 1..index + 3)
+            && let Ok(byte) = u8::from_str_radix(escape, 16)
+        {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// `command` with `--sqlconfig` naming `path`, unless that is where sqlcmd
+/// looks anyway.
+fn with_sqlconfig(command: &str, path: &Path) -> String {
+    if path == ConfigFile::default_path() {
+        return command.to_string();
+    }
+    let text = path.display().to_string();
+    if text.contains(|c: char| c.is_whitespace() || c == '"') {
+        format!("{command} --sqlconfig \"{}\"", text.replace('"', "\\\""))
+    } else {
+        format!("{command} --sqlconfig {text}")
+    }
+}
+
+/// Takes down the container of a context that could not be saved, and says
+/// where it is when that fails.
+fn discard_container(
+    env: &Environment<'_>,
+    container: &ContainerId,
+    error: CommandError,
+) -> CommandError {
+    let _ = env.runtime.stop(container);
+    match env.runtime.remove(container) {
+        Ok(()) => error,
+        Err(_) => error.with_suggestions(vec![tr(
+            "modern.create.hint_remove_container",
+            &[
+                ("id", &container.as_str()),
+                (
+                    "command",
+                    &format!("{} rm --force {container}", env.runtime.kind().program()),
+                ),
+            ],
+        )]),
     }
 }
 
@@ -462,15 +560,17 @@ fn restore_database(
     env: &Environment<'_>,
     sql: &mut dyn SqlSession,
     container: &ContainerId,
-    using: &str,
+    backup: &Backup,
     username: &str,
     out: &mut Output,
 ) -> Result<(), CommandError> {
-    let database = database_name(using);
-    let url = extract_url(using);
-    let file = url.rsplit('/').next().unwrap_or_default();
+    let Backup {
+        url,
+        file,
+        database,
+    } = backup;
 
-    out.info(&tr("modern.create.downloading_file", &[("file", &file)]));
+    out.info(&tr("modern.create.downloading_file", &[("file", file)]));
     // Fails when the folder exists, which is no reason to stop.
     env.runtime.exec(container, &["mkdir", BACKUP_FOLDER])?;
     let destination = format!("{BACKUP_FOLDER}/{file}");
@@ -481,35 +581,39 @@ fn restore_database(
         return Err(CommandError::caused_by(
             tr(
                 "modern.create.download_into_container_failed",
-                &[("file", &file)],
+                &[("file", file)],
             ),
             download.stderr.trim(),
         ));
     }
 
-    out.info(&tr("modern.create.restoring", &[("database", &database)]));
-    query(sql, &restore_script(&database, file), out)?;
+    out.info(&tr("modern.create.restoring", &[("database", database)]));
+    query(sql, &restore_script(database, file), out)?;
     query(
         sql,
         &format!(
             "ALTER LOGIN [{}] WITH DEFAULT_DATABASE = [{}]",
             bracket_escape(username),
-            bracket_escape(&database)
+            bracket_escape(database)
         ),
         out,
     )
 }
 
 /// T-SQL that restores `file` in the backup folder as `database`, moving each
-/// of the backup's files to where the container's SQL Server keeps its own.
+/// of the backup's files to the folder where the container's SQL Server keeps
+/// its own, under names made from the database's, whatever the paths in the
+/// backup were.
 fn restore_script(database: &str, file: &str) -> String {
-    // Also quoted, as it is part of a string the script builds.
-    let database = bracket_escape(&database.replace('\'', "''"));
+    let path = quote_escape(&format!("{BACKUP_FOLDER}/{file}"));
+    let database = quote_escape(database);
     format!(
         r"SET NOCOUNT ON;
 
--- Build a SQL Statement to restore any .bak file to the Linux filesystem
-DECLARE @sql NVARCHAR(max)
+DECLARE @backup NVARCHAR(MAX) = N'{path}'
+DECLARE @database NVARCHAR(MAX) = N'{database}'
+DECLARE @quotedBackup NVARCHAR(MAX) = REPLACE(@backup, N'''', N'''''')
+DECLARE @sql NVARCHAR(MAX)
 
 -- This table definition works since SQL Server 2017, therefore 
 -- works for all SQL Server containers (which started in 2017)
@@ -538,10 +642,15 @@ DECLARE @fileListTable TABLE (
     [SnapshotURL]           NVARCHAR(360)
 )
 
+SET @sql = N'RESTORE FILELISTONLY FROM DISK = N''' + @quotedBackup + N''''
 INSERT INTO @fileListTable
-EXEC('RESTORE FILELISTONLY FROM DISK = ''{BACKUP_FOLDER}/{file}''')
-SET @sql = 'RESTORE DATABASE [{database}] FROM DISK = ''{BACKUP_FOLDER}/{file}'' WITH '
-SELECT @sql = @sql + char(13) + ' MOVE ''' + LogicalName + ''' TO ''/var/opt/mssql/' + LogicalName + '.' + RIGHT(PhysicalName,CHARINDEX('\',PhysicalName)) + ''','
+EXEC(@sql)
+
+SET @sql = N'RESTORE DATABASE [' + REPLACE(@database, N']', N']]') + N'] FROM DISK = N''' + @quotedBackup + N''' WITH '
+SELECT @sql = @sql + NCHAR(13) + N' MOVE N''' + REPLACE(LogicalName, N'''', N'''''') + N''' TO N'''
+    + REPLACE(N'{DATA_FOLDER}/' + @database + N'_' + CAST(FileID AS NVARCHAR(20))
+        + CASE WHEN [Type] = 'L' THEN N'.ldf' WHEN FileID = 1 THEN N'.mdf' ELSE N'.ndf' END, N'''', N'''''')
+    + N''','
 FROM @fileListTable
 WHERE IsPresent = 1
 SET @sql = SUBSTRING(@sql, 1, LEN(@sql)-1)
@@ -684,11 +793,10 @@ mod tests {
         run(&mut harness, &[]).unwrap();
         run(&mut harness, &[]).unwrap();
         assert_eq!(harness.config.config().current_context, "mssql2");
-        assert!(
-            harness
-                .printed()
-                .contains("sqlcmd config use-context mssql\n")
-        );
+        assert!(harness.printed().contains(&format!(
+            "sqlcmd config use-context mssql --sqlconfig {}\n",
+            harness.config.path().display()
+        )));
     }
 
     #[test]
@@ -937,13 +1045,12 @@ mod tests {
         let queries = harness.queries();
         let restore = &queries[queries.len() - 2];
         assert!(
-            restore.contains(
-                "RESTORE DATABASE [sales2] FROM DISK = ''/var/opt/mssql/backup/Sales.bak''"
-            )
+            restore.contains("DECLARE @backup NVARCHAR(MAX) = N'/var/opt/mssql/backup/Sales.bak'"),
+            "{restore}"
         );
         assert!(
-            restore
-                .contains("RESTORE FILELISTONLY FROM DISK = ''/var/opt/mssql/backup/Sales.bak''")
+            restore.contains("DECLARE @database NVARCHAR(MAX) = N'sales2'"),
+            "{restore}"
         );
         assert_eq!(
             queries.last().unwrap(),
@@ -1021,18 +1128,158 @@ mod tests {
 
     #[test]
     fn using_values_are_split_into_a_url_and_a_database_name() {
-        assert_eq!(extract_url("https://x/a.bak,db"), "https://x/a.bak");
-        assert_eq!(extract_url("https://x/a.bak"), "https://x/a.bak");
-        assert_eq!(extract_url("https://x/a"), "https://x/a");
-        assert_eq!(database_name("https://x/a.bak,db"), "db");
-        assert_eq!(database_name("https://x/a.bak"), "a");
-        assert_eq!(database_name("https://x/a.bak,"), "a");
-        assert_eq!(database_name("https://x/"), "");
+        assert_eq!(
+            split_using("https://x/a.bak,db"),
+            ("https://x/a.bak", Some("db"))
+        );
+        assert_eq!(split_using("https://x/a.bak"), ("https://x/a.bak", None));
+        assert_eq!(split_using("https://x/a.bak,"), ("https://x/a.bak", None));
+        assert_eq!(split_using("https://x/a"), ("https://x/a", None));
+        // A name that ends in .bak does not end the URL.
+        assert_eq!(
+            split_using("https://x/a.bak,db.bak"),
+            ("https://x/a.bak", Some("db.bak"))
+        );
+        assert_eq!(
+            split_using("https://x/a.bakery/b.bak"),
+            ("https://x/a.bakery/b.bak", None)
+        );
     }
 
     #[test]
-    fn the_restore_script_escapes_the_database_name_it_embeds() {
-        let script = restore_script("it's]", "f.bak");
-        assert!(script.contains("RESTORE DATABASE [it''s]]]"), "{script}");
+    fn a_name_that_ends_in_bak_and_an_encoded_file_name_are_understood() {
+        let mut harness = accepted();
+        run(
+            &mut harness,
+            &["--using", "https://example.com/My%20Sales.bak,sales.bak"],
+        )
+        .unwrap();
+        let events = harness.runtime.events();
+        assert!(
+            events.iter().any(|event| event.ends_with(
+                "wget -O /var/opt/mssql/backup/My Sales.bak https://example.com/My%20Sales.bak"
+            )),
+            "{events:?}"
+        );
+        assert_eq!(
+            harness.queries().last().unwrap(),
+            "ALTER LOGIN [alice] WITH DEFAULT_DATABASE = [sales.bak]"
+        );
+
+        let mut harness = accepted();
+        run(
+            &mut harness,
+            &["--using", "https://example.com/My%20Sales.bak"],
+        )
+        .unwrap();
+        assert!(
+            harness
+                .queries()
+                .last()
+                .unwrap()
+                .ends_with("DEFAULT_DATABASE = [My Sales]")
+        );
+    }
+
+    #[test]
+    fn a_file_name_that_escapes_the_backup_folder_is_refused() {
+        for using in [
+            "https://example.com/..%2Fetc%2Fx.bak",
+            "https://example.com/a%5Cb.bak",
+            "https://example.com/a%00b.bak",
+        ] {
+            let mut harness = accepted();
+            assert!(run(&mut harness, &["--using", using]).is_err(), "{using}");
+            assert!(harness.runtime.events().is_empty(), "{using}");
+        }
+    }
+
+    #[test]
+    fn the_restore_script_escapes_what_it_embeds() {
+        let script = restore_script("it's]", "O'Brien's.bak");
+        assert!(
+            script.contains("DECLARE @database NVARCHAR(MAX) = N'it''s]'"),
+            "{script}"
+        );
+        assert!(
+            script.contains("N'/var/opt/mssql/backup/O''Brien''s.bak'"),
+            "{script}"
+        );
+        // The names reach the statements the script builds through variables.
+        assert!(script.contains("REPLACE(@backup, N'''', N'''''')"));
+        assert!(script.contains("REPLACE(@database, N']', N']]')"));
+        assert!(script.contains("/var/opt/mssql/data/' + @database + N'_' + CAST(FileID"));
+        assert!(!script.contains("RIGHT(PhysicalName"));
+    }
+
+    #[test]
+    fn a_context_that_cannot_be_saved_takes_its_container_down() {
+        let mut harness = accepted();
+        let path = harness.config.path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert!(error.message().contains("sqlconfig"), "{error}");
+        assert_eq!(*error.hints(), Hints::None);
+        let events = harness.runtime.events();
+        assert_eq!(
+            events[events.len() - 2..],
+            [format!("stop {CONTAINER_ID}"), format!("rm {CONTAINER_ID}")]
+        );
+        assert!(harness.sql.logins.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_container_that_cannot_be_taken_down_is_named() {
+        let mut harness = accepted();
+        let path = harness.config.path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        *harness.runtime.fail.borrow_mut() = Some("rm");
+        let error = run(&mut harness, &[]).unwrap_err();
+        let Hints::Suggestions(hints) = error.hints() else {
+            panic!("no suggestions: {error:?}");
+        };
+        assert!(hints[0].contains(CONTAINER_ID), "{hints:?}");
+        assert!(hints[0].contains("docker rm --force"), "{hints:?}");
+    }
+
+    #[test]
+    fn a_context_that_cannot_work_is_refused_before_a_container_is_started() {
+        let mut harness = accepted();
+        harness.os_user = String::new();
+        let error = run(&mut harness, &[]).unwrap_err();
+        assert!(error.message().contains("user name"), "{error}");
+        assert!(harness.runtime.events().is_empty());
+    }
+
+    #[test]
+    fn the_next_steps_name_the_config_file_when_it_is_not_the_default() {
+        let mut harness = accepted();
+        run(&mut harness, &[]).unwrap();
+        let printed = harness.printed();
+        let path = harness.config.path().display().to_string();
+        for command in [
+            "sqlcmd query \"SELECT @@version\"",
+            "sqlcmd config view",
+            "sqlcmd delete",
+        ] {
+            assert!(
+                printed.contains(&format!("{command} --sqlconfig {path}\n")),
+                "{command} is not in:\n{printed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_config_path_with_spaces_is_quoted_and_the_default_is_left_out() {
+        assert_eq!(
+            with_sqlconfig("sqlcmd delete", Path::new("/a b/config")),
+            "sqlcmd delete --sqlconfig \"/a b/config\""
+        );
+        assert_eq!(
+            with_sqlconfig("sqlcmd delete", &ConfigFile::default_path()),
+            "sqlcmd delete"
+        );
     }
 }

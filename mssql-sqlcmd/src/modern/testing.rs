@@ -130,8 +130,14 @@ impl ContainerRuntime for FakeRuntime {
             .exec_results
             .borrow_mut()
             .pop_front()
-            .unwrap_or(ExecOutput {
+            .unwrap_or_else(|| ExecOutput {
                 exit_code: Some(0),
+                // A container that holds SQL Server's own databases and nothing else.
+                stdout: if command.first() == Some(&"find") {
+                    "/var/opt/mssql/data/master.mdf\n".to_string()
+                } else {
+                    String::new()
+                },
                 ..ExecOutput::default()
             }))
     }

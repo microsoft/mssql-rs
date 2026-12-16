@@ -75,7 +75,8 @@ for the depths, the report, the exit codes and what is shown or labelled.
 `sqlcmd create mssql`, `start`, `stop` and `delete` (also `install`, `uninstall`,
 `drop`, `remove`) make and manage SQL Server containers, as go-sqlcmd's do.
 Native sqlcmd hands them the command line through `mssql_sqlcmd_modern_run`
-when its first argument names one (`mssql_sqlcmd_modern_is_command`); the
+when its first argument names one or is `--help`, which lists them
+(`mssql_sqlcmd_modern_is_command`); the
 classic options never reach this crate. They keep their state in
 `~/.sqlcmd/sqlconfig` in go-sqlcmd's format, so either tool can manage the
 containers the other made. Docker is the container tool today; the others

@@ -16,7 +16,12 @@ use super::output::Output;
 use super::tags;
 
 #[derive(Debug, Parser)]
-#[command(name = "sqlcmd", disable_version_flag = true)]
+#[command(
+    name = "sqlcmd",
+    disable_version_flag = true,
+    about = "Modern sqlcmd commands",
+    after_help = "The classic sqlcmd options (-S, -Q, -i, ...) are listed by: sqlcmd -?"
+)]
 pub struct Cli {
     /// configuration file
     #[arg(long, global = true)]
@@ -127,6 +132,7 @@ mod tests {
             "uninstall",
             "drop",
             "remove",
+            "--help",
         ] {
             assert!(is_modern_command(argument), "{argument}");
         }
@@ -134,8 +140,16 @@ mod tests {
 
     #[test]
     fn classic_options_and_other_words_are_not_modern_commands() {
-        for argument in ["-S", "-Q", "-?", "--help", "mssql", "get-tags", ""] {
+        for argument in ["-S", "-Q", "-?", "-h", "mssql", "get-tags", ""] {
             assert!(!is_modern_command(argument), "{argument:?}");
+        }
+    }
+
+    #[test]
+    fn the_top_level_help_lists_the_commands_and_points_to_the_classic_help() {
+        let help = Cli::command().render_help().to_string();
+        for expected in ["create", "start", "stop", "delete", "sqlcmd -?"] {
+            assert!(help.contains(expected), "{expected} is not in:\n{help}");
         }
     }
 

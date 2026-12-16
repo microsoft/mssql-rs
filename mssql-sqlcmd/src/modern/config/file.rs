@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::error::ConfigError;
 use super::model::SqlConfig;
@@ -52,16 +53,25 @@ impl ConfigFile {
         if !path.exists() {
             write_private(&path, "").map_err(io_error)?;
         }
-        let text = fs::read_to_string(&path).map_err(io_error)?;
-        let config = if text.trim().is_empty() {
-            SqlConfig::default()
-        } else {
-            serde_norway::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: path.clone(),
-                source,
-            })?
-        };
+        let config = read_config(&path)?;
         Ok(Self { path, config })
+    }
+
+    /// Applies `change` to what the file holds now and saves the result. Other
+    /// sqlcmd processes wait their turn, so none of them loses its change to
+    /// another's.
+    pub fn update<T>(
+        &mut self,
+        change: impl FnOnce(&mut SqlConfig) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        let _lock = lock(&self.path).map_err(|source| ConfigError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        self.config = read_config(&self.path)?;
+        let value = change(&mut self.config)?;
+        self.save()?;
+        Ok(value)
     }
 
     pub fn path(&self) -> &Path {
@@ -92,21 +102,135 @@ impl ConfigFile {
     }
 }
 
+fn read_config(path: &Path) -> Result<SqlConfig, ConfigError> {
+    let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if text.trim().is_empty() {
+        return Ok(SqlConfig::default());
+    }
+    serde_norway::from_str(&text).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Takes the lock that goes with the file, which is held until the returned
+/// file is dropped.
+fn lock(path: &Path) -> io::Result<fs::File> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Writes `text` to a private file next to `path` and moves it into place, so
+/// a write that fails leaves what `path` held whole.
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(name);
+
+    let written = (|| {
+        let mut file = create_private(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    let mut file = options.open(path)?;
-    #[cfg(unix)]
+    written
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// A new file only its owner and the system can open, whatever the folder it
+/// is in lets others do.
+#[cfg(windows)]
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL};
+
+    // A protected ACL that gives the owner and the system full access.
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)\0".encode_utf16().collect();
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+
+    let mut descriptor = null_mut();
+    // SAFETY: `sddl` is NUL-terminated, and `descriptor` is freed below.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        return Err(io::Error::last_os_error());
     }
-    file.write_all(text.as_bytes())
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `wide_path` is NUL-terminated and `attributes` outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    let opened = if handle == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        // SAFETY: the handle is valid and nothing else owns it.
+        Ok(unsafe { fs::File::from_raw_handle(handle) })
+    };
+    // SAFETY: `descriptor` came from the conversion above and is not used again.
+    unsafe { LocalFree(descriptor) };
+    opened
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 #[cfg(test)]
@@ -169,6 +293,106 @@ mod tests {
         let error = ConfigFile::open(&path).unwrap_err();
         assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
         assert!(error.to_string().contains("sqlconfig"), "{error}");
+    }
+
+    #[test]
+    fn updates_from_several_writers_all_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        ConfigFile::open(&path).unwrap();
+
+        let writers: Vec<_> = (0..8u16)
+            .map(|number| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    // Each writer holds the file as it was before the others wrote.
+                    let mut file = ConfigFile::open(&path).unwrap();
+                    let name = format!("context{number}");
+                    file.update(|config| {
+                        config.add_container_context(NewContainerContext {
+                            context_name: &name,
+                            port: 1433 + number,
+                            ..context()
+                        })
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let saved = ConfigFile::open(&path).unwrap();
+        assert_eq!(saved.config().contexts.len(), 8);
+        assert_eq!(saved.config().endpoints.len(), 8);
+        assert_eq!(saved.config().users.len(), 8);
+    }
+
+    #[test]
+    fn a_change_that_fails_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        let error = file
+            .update(|config| {
+                config.add_container_context(NewContainerContext {
+                    port: 0,
+                    ..context()
+                })
+            })
+            .unwrap_err();
+        assert!(matches!(error, ConfigError::MissingValue(_)), "{error}");
+        assert_eq!(
+            *ConfigFile::open(&path).unwrap().config(),
+            SqlConfig::default()
+        );
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_no_partial_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let mut file = ConfigFile::open(&path).unwrap();
+        // Nothing can be moved over a folder.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(file.save().is_err());
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saving_leaves_the_file_to_its_owner_and_the_system() {
+        let dir = tempfile::tempdir().unwrap();
+        for existing in [false, true] {
+            let path = dir.path().join(format!("sqlconfig{existing}"));
+            if existing {
+                fs::write(&path, "").unwrap();
+            }
+            let mut file = ConfigFile::open(&path).unwrap();
+            file.save().unwrap();
+
+            let output = std::process::Command::new("icacls")
+                .arg(&path)
+                .output()
+                .unwrap();
+            // Without the path, which is in a folder of `users`.
+            let acl = String::from_utf8_lossy(&output.stdout)
+                .to_lowercase()
+                .replace(&path.display().to_string().to_lowercase(), "");
+            for group in ["everyone", "builtin\\users", "authenticated users"] {
+                assert!(!acl.contains(group), "{group} can open the file:\n{acl}");
+            }
+            assert!(acl.contains("nt authority\\system"), "{acl}");
+            // Inherited access would have added the administrators.
+            assert!(!acl.contains("administrators"), "{acl}");
+        }
     }
 
     #[cfg(unix)]

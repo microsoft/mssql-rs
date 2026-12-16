@@ -57,11 +57,20 @@ commands against fakes.
 - **Statements.** User, database and password values are escaped where they go
   into T-SQL (`]` as `]]`, `'` as `''`); go-sqlcmd does not escape them. The new
   login's database owner is bracketed too.
-- **`sqlconfig`** is written readable by its owner only.
+- **`sqlconfig`** is written readable by its owner only, through a private file
+  that replaces the old one, and changes are made under a lock on the file, so
+  commands run at the same time do not lose each other's contexts.
+- **`delete`** keeps the endpoint and user another context uses, and leaves the
+  container alone while another context uses its endpoint. A search for user
+  databases that fails or does not list SQL Server's own databases stops the
+  deletion until `--force`.
+- **A restored backup** gets its files under `/var/opt/mssql/data`, named after
+  the database and the file id, whatever paths the backup came with.
 - **A download that fails inside the container** (`wget`) is reported as such,
   where go-sqlcmd goes on and fails in the restore.
 - **`sqlcmd create mssql --help` and errors** use `clap`: the wording of usage
-  and parse errors is `clap`'s, and in English.
+  and parse errors is `clap`'s, and in English. `sqlcmd --help` lists the modern
+  commands and points to `sqlcmd -?` for the classic options.
 - **Not here yet:** the `open ads` hint of `create`, and `config`, `query`,
   `open` and `completion`.
 

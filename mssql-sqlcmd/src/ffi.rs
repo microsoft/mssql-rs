@@ -1822,9 +1822,10 @@ pub extern "C" fn mssql_sqlcmd_diagnostics_cancel() -> i32 {
 }
 
 /// Whether `argument`, the first on sqlcmd's command line, names one of the
-/// modern commands (`create`, `start`, `stop`, `delete` and their aliases),
-/// which [`mssql_sqlcmd_modern_run`] runs. Returns 1 when it does and 0 when
-/// it does not; 32-bit builds have no modern commands and return 0.
+/// modern commands (`create`, `start`, `stop`, `delete` and their aliases) or
+/// is `--help`, which lists them; [`mssql_sqlcmd_modern_run`] runs them. Returns
+/// 1 when it does and 0 when it does not; 32-bit builds have no modern commands
+/// and return 0.
 ///
 /// # Safety
 /// `argument` must satisfy [`read_text`]'s pointer and length requirements.
@@ -1913,7 +1914,14 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn modern_commands_are_recognized_by_their_first_argument() {
-        for (argument, expected) in [("create", 1), ("drop", 1), ("-S", 0), ("query", 0), ("", 0)] {
+        for (argument, expected) in [
+            ("create", 1),
+            ("drop", 1),
+            ("--help", 1),
+            ("-S", 0),
+            ("query", 0),
+            ("", 0),
+        ] {
             let units = utf16(argument);
             let text = MssqlSqlcmdText {
                 data: units.as_ptr(),

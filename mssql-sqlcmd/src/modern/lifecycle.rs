@@ -23,6 +23,8 @@ const SYSTEM_DATABASE_FILES: [&str; 6] = [
     "/var/opt/mssql/data/master.mdf",
 ];
 
+const MASTER_DATABASE_FILE: &str = "/var/opt/mssql/data/master.mdf";
+
 #[derive(Args, Clone, Debug, Default)]
 pub struct Delete {
     /// Quiet mode (do not stop for user input to confirm the operation)
@@ -115,12 +117,21 @@ impl Delete {
         if !config.config().has_endpoints() {
             return Err(CommandError::new(tr("modern.delete.no_endpoints", &[])));
         }
+        let name = config.config().current_context.clone();
         if config.config().current()?.endpoint.container().is_some() {
-            self.remove_container(env, config, out)?;
+            match config.config().context_sharing_endpoint(&name) {
+                Some(other) => out.info(&tr(
+                    "modern.delete.container_shared",
+                    &[("context", &other)],
+                )),
+                None => self.remove_container(env, config, out)?,
+            }
         }
 
-        config.config_mut().remove_current_context();
-        config.save()?;
+        config.update(|config| {
+            config.remove_context(&name);
+            Ok(())
+        })?;
 
         let new_context = &config.config().current_context;
         if new_context.is_empty() {
@@ -142,7 +153,8 @@ impl Delete {
     ) -> Result<(), CommandError> {
         let current = current_container(config, "modern.stop.hint_create")?;
         if !self.yes {
-            out.info(&tr(
+            // The command waits for the answer, so the question is always shown.
+            out.line(&tr(
                 "modern.delete.confirm",
                 &[("context", &current.context)],
             ));
@@ -208,11 +220,31 @@ fn user_database_safety_check(
     let found = env
         .runtime
         .exec(container, &["find", "/", "-iname", "*.mdf"])?;
-    let user_database = found
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|file| file.ends_with(".mdf") && !SYSTEM_DATABASE_FILES.contains(file));
+    let files: Vec<&str> = found.stdout.lines().map(str::trim).collect();
+
+    // `find` exits with 1 when it could not read some folder, but a scan that
+    // did not even see SQL Server's own master database proves nothing.
+    let failure = if !matches!(found.exit_code, Some(0 | 1)) {
+        Some(match found.exit_code {
+            Some(code) => tr("modern.delete.scan_exit", &[("code", &code)]),
+            None => tr("modern.delete.scan_killed", &[]),
+        })
+    } else if !files.contains(&MASTER_DATABASE_FILE) {
+        Some(tr("modern.delete.scan_incomplete", &[]))
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        return Err(
+            CommandError::caused_by(tr("modern.delete.scan_failed", &[]), reason).with_suggestions(
+                vec![tr("modern.delete.hint_force", &[("flag", &"--force")])],
+            ),
+        );
+    }
+
+    let user_database = files.iter().find(|file| {
+        file.to_ascii_lowercase().ends_with(".mdf") && !SYSTEM_DATABASE_FILES.contains(file)
+    });
     match user_database {
         None => Ok(()),
         Some(file) => Err(CommandError::new(tr(
@@ -520,6 +552,125 @@ mod tests {
         assert_eq!(
             harness.runtime.events(),
             [format!("stop {CONTAINER_ID}"), format!("rm {CONTAINER_ID}")]
+        );
+    }
+
+    fn confirm_delete(harness: &mut Harness) -> Result<(), CommandError> {
+        delete(
+            harness,
+            &Delete {
+                yes: true,
+                force: false,
+            },
+        )
+    }
+
+    #[test]
+    fn a_scan_that_failed_or_saw_too_little_does_not_clear_the_container() {
+        let cases = [
+            ExecOutput {
+                exit_code: Some(2),
+                stdout: format!("{MASTER_DATABASE_FILE}\n"),
+                stderr: "find: broken".into(),
+            },
+            ExecOutput {
+                exit_code: None,
+                stdout: format!("{MASTER_DATABASE_FILE}\n"),
+                stderr: String::new(),
+            },
+            // A scan cut short: SQL Server's own database is not in it.
+            mdf_files(&[]),
+        ];
+        for case in cases {
+            let mut harness = with_context("mssql", 1433);
+            harness.runtime.exec_results.borrow_mut().push_back(case);
+            let error = confirm_delete(&mut harness).unwrap_err();
+            assert!(
+                error
+                    .message()
+                    .starts_with("Unable to check that no user (non-system) database is present: "),
+                "{error}"
+            );
+            let Hints::Suggestions(hints) = error.hints() else {
+                panic!("no suggestions");
+            };
+            assert!(hints[0].contains("--force"));
+            assert!(
+                !harness
+                    .runtime
+                    .events()
+                    .iter()
+                    .any(|e| e.starts_with("stop"))
+            );
+            assert_eq!(harness.config.config().current_context, "mssql");
+        }
+    }
+
+    #[test]
+    fn a_scan_that_could_not_read_some_folders_still_counts() {
+        let mut harness = with_context("mssql", 1433);
+        let mut output = mdf_files(&[MASTER_DATABASE_FILE]);
+        output.exit_code = Some(1);
+        harness.runtime.exec_results.borrow_mut().push_back(output);
+        confirm_delete(&mut harness).unwrap();
+    }
+
+    #[test]
+    fn a_user_database_is_found_whatever_the_case_of_its_extension() {
+        let mut harness = with_context("mssql", 1433);
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE, "/data/Sales.MDF"]));
+        let error = confirm_delete(&mut harness).unwrap_err();
+        assert!(error.message().contains("/data/Sales.MDF"), "{error}");
+    }
+
+    #[test]
+    fn a_container_another_context_uses_is_left_alone() {
+        let mut harness = with_context("mssql", 1433);
+        let shared = harness.config.config().contexts[0].context.clone();
+        harness
+            .config
+            .config_mut()
+            .contexts
+            .push(super::super::config::model::Context {
+                context: shared,
+                name: "other".into(),
+            });
+        harness.config.save().unwrap();
+        delete(&mut harness, &Delete::default()).unwrap();
+
+        assert!(harness.runtime.events().is_empty());
+        assert!(
+            harness
+                .printed()
+                .contains("Context \"other\" still uses the container, leaving it in place\n")
+        );
+        let config = harness.config.config();
+        assert_eq!(config.contexts.len(), 1);
+        assert_eq!(config.endpoints.len(), 1);
+        assert_eq!(config.users.len(), 1);
+        assert_eq!(config.current_context, "other");
+    }
+
+    #[test]
+    fn the_question_is_shown_even_when_little_is_printed() {
+        let mut harness = with_context("mssql", 1433);
+        let (out, printed) =
+            super::super::output::tests::output(super::super::output::Verbosity(0));
+        harness.out = out;
+        harness.printed = printed;
+        harness
+            .runtime
+            .exec_results
+            .borrow_mut()
+            .push_back(mdf_files(&[MASTER_DATABASE_FILE]));
+        delete(&mut harness, &Delete::default()).unwrap();
+        assert_eq!(
+            harness.printed(),
+            "Current context is \"mssql\". Do you want to continue? (Y/N)\n"
         );
     }
 

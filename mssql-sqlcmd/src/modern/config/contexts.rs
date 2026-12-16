@@ -173,26 +173,54 @@ impl SqlConfig {
         Ok(ContainerId::new(&container.id)?)
     }
 
-    /// Removes the current context with its endpoint and its user, and makes
-    /// the first context left current.
-    pub fn remove_current_context(&mut self) {
+    /// Removes the context called `name`, and the endpoint and user it
+    /// refers to unless another context does too. When it was the current
+    /// context, the first one left becomes current.
+    pub fn remove_context(&mut self, name: &str) {
         if let Some(index) = self
             .contexts
             .iter()
-            .position(|context| context.name == self.current_context)
+            .position(|context| context.name == name)
         {
-            let context = self.contexts.remove(index);
-            self.endpoints
-                .retain(|endpoint| endpoint.name != context.context.endpoint);
-            if let Some(user) = &context.context.user {
+            let removed = self.contexts.remove(index);
+            if !self
+                .contexts
+                .iter()
+                .any(|context| context.context.endpoint == removed.context.endpoint)
+            {
+                self.endpoints
+                    .retain(|endpoint| endpoint.name != removed.context.endpoint);
+            }
+            if let Some(user) = &removed.context.user
+                && !self
+                    .contexts
+                    .iter()
+                    .any(|context| context.context.user.as_ref() == Some(user))
+            {
                 self.users.retain(|candidate| &candidate.name != user);
             }
         }
-        self.current_context = self
+        if self.current_context == name {
+            self.current_context = self
+                .contexts
+                .first()
+                .map(|context| context.name.clone())
+                .unwrap_or_default();
+        }
+    }
+
+    /// Another context that uses the endpoint the context called `name` does.
+    pub fn context_sharing_endpoint(&self, name: &str) -> Option<&str> {
+        let endpoint = &self
             .contexts
-            .first()
-            .map(|context| context.name.clone())
-            .unwrap_or_default();
+            .iter()
+            .find(|context| context.name == name)?
+            .context
+            .endpoint;
+        self.contexts
+            .iter()
+            .find(|context| context.name != name && &context.context.endpoint == endpoint)
+            .map(|context| context.name.as_str())
     }
 
     /// The first port from 1433 no endpoint uses and `is_available` says
@@ -333,16 +361,46 @@ mod tests {
             .unwrap();
         assert_eq!(config.current_context, "two");
 
-        config.remove_current_context();
+        config.remove_context("two");
         assert_eq!(config.current_context, "one");
         assert_eq!(config.contexts.len(), 1);
         assert_eq!(config.endpoints.len(), 1);
         assert_eq!(config.users.len(), 1);
 
-        config.remove_current_context();
+        config.remove_context("one");
         assert_eq!(config.current_context, "");
         assert!(!config.has_endpoints());
         assert!(config.users.is_empty());
+    }
+
+    #[test]
+    fn removing_a_context_keeps_what_another_context_uses() {
+        let mut config = SqlConfig::default();
+        config
+            .add_container_context(container_context("one", 1433))
+            .unwrap();
+        config.contexts.push(Context {
+            context: config.contexts[0].context.clone(),
+            name: "alias".into(),
+        });
+        assert_eq!(config.context_sharing_endpoint("one"), Some("alias"));
+        assert_eq!(config.context_sharing_endpoint("missing"), None);
+
+        config.remove_context("one");
+        assert_eq!(config.endpoints.len(), 1);
+        assert_eq!(config.users.len(), 1);
+        assert_eq!(config.context_sharing_endpoint("alias"), None);
+        // Another context was current, so the current one does not change.
+        config.current_context = "alias".into();
+        config
+            .add_container_context(container_context("three", 1434))
+            .unwrap();
+        config.current_context = "alias".into();
+        config.remove_context("three");
+        assert_eq!(config.current_context, "alias");
+
+        config.remove_context("alias");
+        assert!(config.endpoints.is_empty() && config.users.is_empty());
     }
 
     #[test]

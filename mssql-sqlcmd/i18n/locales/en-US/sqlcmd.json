@@ -6671,6 +6671,83 @@
           "expr": "flag"
         }
       ]
+    },
+    {
+      "id": "modern.delete.container_shared",
+      "message": "Context \"{context}\" still uses the container, leaving it in place",
+      "translation": "Context \"{context}\" still uses the container, leaving it in place",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.scan_failed",
+      "message": "Unable to check that no user (non-system) database is present",
+      "translation": "Unable to check that no user (non-system) database is present",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.scan_exit",
+      "message": "the search exited with code {code}",
+      "translation": "the search exited with code {code}",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.scan_killed",
+      "message": "the search was ended before it finished",
+      "translation": "the search was ended before it finished",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.scan_incomplete",
+      "message": "the search did not list SQL Server's own databases",
+      "translation": "the search did not list SQL Server's own databases",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_hint_file_name",
+      "message": "The backup file name must not contain a path separator or control character",
+      "translation": "The backup file name must not contain a path separator or control character",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.hint_remove_container",
+      "message": "Container \"{id}\" is still there, remove it with {command}",
+      "translation": "Container \"{id}\" is still there, remove it with {command}",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "command",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "command"
+        }
+      ]
     }
   ]
 }
