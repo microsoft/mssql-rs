@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 #include "odbc_bench.hpp"
+#include "ab_probe.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -2307,6 +2308,8 @@ private:
         }
 
         try {
+            ab::ProcessCpuWindow cpu;
+            cpu.begin();
             const auto start = std::chrono::steady_clock::now();
             require_exact_success(SQLExecDirect(stmt(), query_.data(), SQL_NTS),
                                   "SQLExecDirect", SQL_HANDLE_STMT, stmt());
@@ -2338,6 +2341,7 @@ private:
                 throw std::runtime_error(message.str());
             }
             const auto end = std::chrono::steady_clock::now();
+            cpu.end();
 
             RetrievalMetrics metrics;
             metrics.rows = rows;
@@ -2345,6 +2349,7 @@ private:
             metrics.logical_bytes = logical_bytes_;
             metrics.get_data_calls = get_data_calls_;
             metrics.total_seconds = seconds_between(start, end);
+            metrics.process_cpu = cpu.total();
             metrics.execute_seconds = seconds_between(start, after_execute);
             metrics.metadata_bind_seconds = seconds_between(after_execute, after_bind);
             if (spec_.access == AccessMode::bound_bind_cycle) {
@@ -2736,13 +2741,16 @@ private:
             sequential_offset_ = 0;
         }
         double execute_seconds = 0.0;
+        ab::ProcessCpuWindow cpu;
         try {
             if (mode_ == "parameter_array") {
+                cpu.begin();
                 const auto start = std::chrono::steady_clock::now();
                 require_exact_success(SQLExecute(stmt()), "SQLExecute(parameter array)",
                                       SQL_HANDLE_STMT, stmt());
                 execute_seconds +=
                     seconds_between(start, std::chrono::steady_clock::now());
+                cpu.end();
                 execute_calls = 1;
                 require_exact_success(SQLRowCount(stmt(), &affected), "SQLRowCount",
                                       SQL_HANDLE_STMT, stmt());
@@ -2758,11 +2766,13 @@ private:
                 for (std::size_t row = 0; row < kParameterArrayRows; ++row) {
                     sequential_offset_ =
                         static_cast<SQLLEN>(row * sizeof(SequentialRow));
+                    cpu.begin();
                     const auto start = std::chrono::steady_clock::now();
                     require_exact_success(SQLExecute(stmt()), "SQLExecute(sequential)",
                                           SQL_HANDLE_STMT, stmt());
                     execute_seconds +=
                         seconds_between(start, std::chrono::steady_clock::now());
+                    cpu.end();
                     ++execute_calls;
                     require_exact_success(SQLRowCount(stmt(), &affected), "SQLRowCount",
                                           SQL_HANDLE_STMT, stmt());
@@ -2784,6 +2794,7 @@ private:
                 kParameterArrayRows * (sizeof(SQLINTEGER) + 10 * sizeof(SQLWCHAR) +
                                        sizeof(SQLBIGINT));
             metrics.total_seconds = execute_seconds;
+            metrics.process_cpu = cpu.total();
             metrics.execute_seconds = execute_seconds;
             metrics.metadata_bind_seconds = -1.0;
             metrics.fetch_seconds = 0.0;
@@ -2937,7 +2948,9 @@ private:
 
     RetrievalMetrics run(std::size_t calls) {
         double total_seconds = 0.0;
+        ab::ProcessCpuWindow cpu;
         try {
+            cpu.begin();
             const auto start = std::chrono::steady_clock::now();
             for (std::size_t call = 0; call < calls; ++call) {
                 submit();
@@ -2945,6 +2958,7 @@ private:
                 close_cursor();
             }
             total_seconds = seconds_between(start, std::chrono::steady_clock::now());
+            cpu.end();
         } catch (...) {
             SQLFreeStmt(stmt_, SQL_CLOSE);
             throw;
@@ -2954,6 +2968,7 @@ private:
         metrics.cells = calls;
         metrics.logical_bytes = calls * sizeof(SQLINTEGER);
         metrics.total_seconds = total_seconds;
+        metrics.process_cpu = cpu.total();
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = calls;
         return metrics;
@@ -3322,6 +3337,8 @@ private:
         buffer_set_ ^= 1;
 
         try {
+            ab::ProcessCpuWindow cpu;
+            cpu.begin();
             const auto start = std::chrono::steady_clock::now();
             // `_reset_cursor` frees the previous call's statement first; the
             // preflight call guarantees every timed sample has one to free.
@@ -3377,6 +3394,7 @@ private:
             require_exact_success(SQLRowCount(stmt_, &affected_again),
                                   "SQLRowCount(executemany repeat)", SQL_HANDLE_STMT, stmt_);
             const auto end = std::chrono::steady_clock::now();
+            cpu.end();
 
             if (affected != static_cast<SQLLEN>(kExecuteManyRows) ||
                 affected_again != affected || result_columns != 0) {
@@ -3392,6 +3410,7 @@ private:
             metrics.cells = kExecuteManyRows * columns_.size();
             metrics.logical_bytes = logical_bytes_;
             metrics.total_seconds = seconds_between(start, end);
+            metrics.process_cpu = cpu.total();
             metrics.execute_seconds = seconds_between(execute_start, execute_end);
             metrics.metadata_bind_seconds = -1.0;
             metrics.fetch_seconds = 0.0;
@@ -4354,16 +4373,29 @@ private:
 
     RetrievalMetrics run(std::size_t operations) {
         double timed = 0.0;
+        ab::ProcessCpuWindow cpu;
+        // Probe per operation only where untimed work sits between operations;
+        // a Windows probe walks every thread and costs tens of microseconds.
+        const bool cpu_per_operation = is_lob();
         std::uint64_t rows = 0;
         std::uint64_t bytes = 0;
         try {
+            if (!cpu_per_operation) {
+                cpu.begin();
+            }
             for (std::size_t operation = 0; operation < operations; ++operation) {
                 if (is_lob()) {
                     cursor_.execute(truncate_sql_, no_params_);
                 }
+                if (cpu_per_operation) {
+                    cpu.begin();
+                }
                 const auto start = std::chrono::steady_clock::now();
                 rows += run_one(operation);
                 timed += seconds_between(start, std::chrono::steady_clock::now());
+                if (cpu_per_operation) {
+                    cpu.end();
+                }
                 // `query_scalar` widens to an eight-byte buffer past SMALLINT.
                 bytes += spec_.kind == PyCursorWorkload::query_scalar
                              ? params_[0].value[0].size()
@@ -4371,6 +4403,9 @@ private:
                 if (is_lob()) {
                     validate_lob_row();
                 }
+            }
+            if (!cpu_per_operation) {
+                cpu.end();
             }
             cursor_.close();
         } catch (...) {
@@ -4383,6 +4418,7 @@ private:
         metrics.logical_bytes = bytes;
         metrics.get_data_calls = operations * get_data_per_operation_;
         metrics.total_seconds = timed;
+        metrics.process_cpu = cpu.total();
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = operations;
         return metrics;
@@ -4688,13 +4724,18 @@ private:
             session_.set_autocommit(false);
         }
         double timed = 0.0;
+        ab::ProcessCpuWindow cpu;
         std::uint64_t rows = 0;
         try {
+            // Nothing untimed sits between operations, so one probe pair spans
+            // the loop; per-operation probes would cost tens of microseconds each on Windows.
+            cpu.begin();
             for (std::size_t operation = 0; operation < operations; ++operation) {
                 const auto start = std::chrono::steady_clock::now();
                 rows += run_one(operation);
                 timed += seconds_between(start, std::chrono::steady_clock::now());
             }
+            cpu.end();
         } catch (...) {
             if (manual_commit) {
                 try {
@@ -4718,6 +4759,7 @@ private:
         metrics.get_data_calls =
             spec_.kind == OrmWorkload::sqlalchemy_checkout_select1 ? operations : 0;
         metrics.total_seconds = timed;
+        metrics.process_cpu = cpu.total();
         metrics.metadata_bind_seconds = -1.0;
         metrics.calls = operations;
         return metrics;
@@ -4882,6 +4924,9 @@ const WorkloadSpec& WorkloadRunner::spec() const {
 
 // Validate correctness through the same implementation used by timed retrieval.
 void WorkloadRunner::preflight() {
+    if (!ab::name_selected(impl_->spec().benchmark_name)) {
+        return;
+    }
     impl_->preflight();
 }
 
@@ -4901,6 +4946,9 @@ const char* ParameterArrayWriteRunner::name() const {
 }
 
 void ParameterArrayWriteRunner::preflight() {
+    if (!ab::name_selected(impl_->name())) {
+        return;
+    }
     impl_->preflight();
 }
 
@@ -4918,6 +4966,9 @@ const char* ExecuteManyWriteRunner::name() const {
 }
 
 void ExecuteManyWriteRunner::preflight() {
+    if (!ab::name_selected(impl_->name())) {
+        return;
+    }
     impl_->preflight();
 }
 
@@ -4936,6 +4987,9 @@ const char* LatencyRunner::name() const {
 }
 
 void LatencyRunner::preflight() {
+    if (!ab::name_selected(impl_->name())) {
+        return;
+    }
     impl_->preflight();
 }
 
@@ -4954,6 +5008,9 @@ const char* PyCursorRunner::name() const {
 }
 
 void PyCursorRunner::preflight() {
+    if (!ab::name_selected(impl_->name())) {
+        return;
+    }
     impl_->preflight();
 }
 
@@ -4971,6 +5028,9 @@ const char* OrmRunner::name() const {
 }
 
 void OrmRunner::preflight() {
+    if (!ab::name_selected(impl_->name())) {
+        return;
+    }
     impl_->preflight();
 }
 
