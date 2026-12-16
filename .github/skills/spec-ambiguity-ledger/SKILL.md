@@ -44,7 +44,10 @@ debugging loop.
 
 1. **Verify empirically first.** Confirm against live SQL Server (e.g. `dev/dev-launchsql.sh` +
    integration test) and/or reference-driver source (`msodbcsql`, `Microsoft.Data.SqlClient`). Never
-   record guesses.
+   record guesses or cite a reference-driver file, symbol, line number, or server emission from
+   memory: directly inspect every cited source (exact `file:line`) or empirical trace before
+   recording it, and state explicitly when an entry rests on reference-driver code rather than a
+   live SQL Server wire capture.
 2. **Add an entry** to `docs/protocols/spec-ambiguities.md` using its template:
    - *What the spec says / leaves open*
    - *What really happens*
@@ -65,7 +68,9 @@ debugging loop.
 
 ## Validate
 
-- The entry cites an authoritative empirical or reference-driver source — no speculation.
+- The entry cites an authoritative empirical or reference-driver source — no speculation; every
+  cited file, symbol, and line number was directly inspected, and any claim without a live SQL
+  Server capture says so explicitly.
 - At least one test pins the resolution and fails under the wrong (spec-literal) reading.
 - The section number matches the `[MS-TDS]` / `[MC-SMP]` specification (verified via
   `docs/protocols/.local/section-index.md` when present) and the index row matches the entry.

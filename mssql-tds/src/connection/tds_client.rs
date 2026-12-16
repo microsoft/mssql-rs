@@ -669,7 +669,11 @@ impl ResultSetDescription {
     }
 
     pub(crate) fn clear_classification(&mut self) {
-        self.classification = None;
+        let Self {
+            metadata: _,
+            classification,
+        } = self;
+        *classification = None;
     }
 }
 

@@ -255,7 +255,8 @@ static NO_STATE: [Option<SessionStateRecord>; STATE_SLOT_COUNT] =
 impl StateSlots {
     /// Empties every slot, freeing the allocation.
     pub(crate) fn clear(&mut self) {
-        self.0 = None;
+        let Self(slots) = self;
+        *slots = None;
     }
 }
 
@@ -522,9 +523,16 @@ impl SessionStateTable {
     /// (connection reset acknowledgment) — all three reference drivers
     /// (ODBC, JDBC, SqlClient) reset state on this event.
     pub fn reset(&mut self) {
-        self.delta.clear();
-        // master_recovery_disabled is NOT cleared — it persists across resets.
-        // initial_state is NOT cleared — it represents the baseline snapshot.
+        // master_recovery_disabled persists across resets; initial_* fields hold the login baseline.
+        let Self {
+            initial_state: _,
+            delta,
+            initial_database: _,
+            initial_language: _,
+            initial_collation: _,
+            master_recovery_disabled: _,
+        } = self;
+        delta.clear();
     }
 
     /// Create a frozen snapshot for reconnection serialization.

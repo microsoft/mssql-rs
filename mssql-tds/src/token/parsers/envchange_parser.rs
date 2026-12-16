@@ -52,11 +52,18 @@ async fn read_transaction_descriptor_field<T: TdsPacketReader + Send + Sync>(
     reader.read_uint64().await
 }
 
+#[derive(Clone, Copy)]
+enum DescriptorSide {
+    New,
+    Old,
+    Either,
+}
+
 async fn parse_transaction_descriptor_envchange<T: TdsPacketReader + Send + Sync>(
     reader: &mut T,
     token_length: u16,
     sub_type: EnvChangeTokenSubType,
-    descriptor_in_new: bool,
+    side: DescriptorSide,
 ) -> TdsResult<EnvChangeContainer> {
     if token_length != TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN {
         return Err(crate::error::Error::ProtocolError(format!(
@@ -64,11 +71,32 @@ async fn parse_transaction_descriptor_envchange<T: TdsPacketReader + Send + Sync
              (expected {TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN})"
         )));
     }
-    let (expected_new_len, expected_old_len) = if descriptor_in_new { (8, 0) } else { (0, 8) };
-    let new_descriptor =
-        read_transaction_descriptor_field(reader, expected_new_len, "new", sub_type).await?;
-    let old_descriptor =
-        read_transaction_descriptor_field(reader, expected_old_len, "old", sub_type).await?;
+    let (new_descriptor, old_descriptor) = match side {
+        DescriptorSide::New => (
+            read_transaction_descriptor_field(reader, 8, "new", sub_type).await?,
+            read_transaction_descriptor_field(reader, 0, "old", sub_type).await?,
+        ),
+        DescriptorSide::Old => (
+            read_transaction_descriptor_field(reader, 0, "new", sub_type).await?,
+            read_transaction_descriptor_field(reader, 8, "old", sub_type).await?,
+        ),
+        DescriptorSide::Either => match reader.read_byte().await? {
+            0 => (
+                0,
+                read_transaction_descriptor_field(reader, 8, "old", sub_type).await?,
+            ),
+            8 => (
+                reader.read_uint64().await?,
+                read_transaction_descriptor_field(reader, 0, "old", sub_type).await?,
+            ),
+            len => {
+                return Err(crate::error::Error::ProtocolError(format!(
+                    "Invalid new transaction descriptor length {len} in {sub_type:?} \
+                     (expected 0 or 8)"
+                )));
+            }
+        },
+    };
     Ok(EnvChangeContainer::from((old_descriptor, new_descriptor)))
 }
 
@@ -211,13 +239,23 @@ where
             EnvChangeTokenSubType::BeginTransaction
             | EnvChangeTokenSubType::EnlistDtcTransaction
             | EnvChangeTokenSubType::DefectTransaction => {
-                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, true)
-                    .await?
+                parse_transaction_descriptor_envchange(
+                    reader,
+                    token_length,
+                    token_sub_type,
+                    DescriptorSide::New,
+                )
+                .await?
             }
             EnvChangeTokenSubType::CommitTransaction
             | EnvChangeTokenSubType::RollbackTransaction => {
-                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, false)
-                    .await?
+                parse_transaction_descriptor_envchange(
+                    reader,
+                    token_length,
+                    token_sub_type,
+                    DescriptorSide::Old,
+                )
+                .await?
             }
             EnvChangeTokenSubType::DatabaseMirroringPartner => {
                 // MS-TDS 2.2.7.9: the new value carries the mirroring/failover
@@ -239,10 +277,16 @@ where
                 });
             }
             EnvChangeTokenSubType::TransactionEnded => {
-                // MS-TDS 2.2.7.9 table: NEWVALUE = %x00, OLDVALUE = B_VARBYTE (8-byte LE ULONGLONG).
-                // See docs/protocols/spec-ambiguities.md for the MS-TDS 2.2.7.9 table-vs-note conflict.
-                parse_transaction_descriptor_envchange(reader, token_length, token_sub_type, false)
-                    .await?
+                // MS-TDS 2.2.7.9 table puts the 8-byte descriptor in OLDVALUE (msodbcsql),
+                // while the closing note puts it in NEWVALUE (SqlClient accepts either side).
+                // See docs/protocols/spec-ambiguities.md (MS-TDS 2.2.7.9).
+                parse_transaction_descriptor_envchange(
+                    reader,
+                    token_length,
+                    token_sub_type,
+                    DescriptorSide::Either,
+                )
+                .await?
             }
             EnvChangeTokenSubType::ResetConnection => {
                 let new_value = reader.read_u8_varbyte().await?;
@@ -1232,12 +1276,153 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_parse_transaction_ended_rejects_nonempty_new_value() {
-        // Inner-length mismatch with valid outer token_length == 11 (8B NEWVALUE + 0B OLDVALUE)
-        // as well as oversized payload (8B NEWVALUE + 8B OLDVALUE).
+    async fn test_parse_transaction_ended_accepts_descriptor_in_new_value() {
+        // MS-TDS 2.2.7.9 closing note lists type 17 alongside NEWVALUE-carrying subtypes
+        // (SqlClient `TryProcessEnvChange` accepts 0 or 8 bytes on either side):
+        // Length = 11 (1B type + 1B new_len(8) + 8B new descriptor LE + 1B old_len(0))
+        let wire: Vec<u8> = vec![
+            0x0B, 0x00, // length = 11 LE
+            0x11, // sub_type = 17 (TransactionEnded)
+            0x08, // NEWVALUE length = 8
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // 0x0102030405060708 LE
+            0x00, // OLDVALUE length = 0
+        ];
+
+        let mut reader = MockReader::new(wire);
+        let result = EnvChangeTokenParser::default()
+            .parse(&mut reader, &ParserContext::default())
+            .await
+            .unwrap();
+
+        match result {
+            Tokens::EnvChange(token) => {
+                assert_eq!(token.sub_type, EnvChangeTokenSubType::TransactionEnded);
+                match token.change_type {
+                    EnvChangeContainer::UInt64(value_pair) => {
+                        assert_eq!(*value_pair.new_value(), 0x0102_0304_0506_0708);
+                        assert_eq!(*value_pair.old_value(), 0);
+                    }
+                    other => panic!("Expected UInt64 container, got {other:?}"),
+                }
+            }
+            other => panic!("Expected EnvChange token, got {other:?}"),
+        }
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_parse_transaction_ended_rejects_invalid_descriptor_lengths() {
+        let descriptor = [0x01u8; 8];
+        let half = [0x02u8; 4];
+
+        struct Case<'a> {
+            new_len: u8,
+            new_bytes: &'a [u8],
+            old_len: u8,
+            old_bytes: &'a [u8],
+            consumed: usize,
+        }
+
+        // 1. Valid outer Length = 11 paired with invalid (new_len, old_len) combinations
+        //    including (0, 0), (8, 8), (4, 4), (0, 9), (9, 0), (8, 1), and (1, 8),
+        //    verifying rejection before reading invalid payload or trailing sentinel bytes.
+        let fixed_outer_cases = [
+            Case {
+                new_len: 0,
+                new_bytes: &[],
+                old_len: 0,
+                old_bytes: &[],
+                consumed: 5,
+            },
+            Case {
+                new_len: 8,
+                new_bytes: &descriptor,
+                old_len: 8,
+                old_bytes: &descriptor,
+                consumed: 13,
+            },
+            Case {
+                new_len: 8,
+                new_bytes: &descriptor,
+                old_len: 1,
+                old_bytes: &[0xAA],
+                consumed: 13,
+            },
+            Case {
+                new_len: 4,
+                new_bytes: &half,
+                old_len: 4,
+                old_bytes: &half,
+                consumed: 4,
+            },
+            Case {
+                new_len: 0,
+                new_bytes: &[],
+                old_len: 9,
+                old_bytes: &descriptor,
+                consumed: 5,
+            },
+            Case {
+                new_len: 9,
+                new_bytes: &descriptor,
+                old_len: 0,
+                old_bytes: &[],
+                consumed: 4,
+            },
+            Case {
+                new_len: 1,
+                new_bytes: &[0xAA],
+                old_len: 8,
+                old_bytes: &descriptor,
+                consumed: 4,
+            },
+            Case {
+                new_len: 0,
+                new_bytes: &[],
+                old_len: 4,
+                old_bytes: &half,
+                consumed: 5,
+            },
+        ];
+        for Case {
+            new_len,
+            new_bytes,
+            old_len,
+            old_bytes,
+            consumed,
+        } in fixed_outer_cases
+        {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&11u16.to_le_bytes());
+            wire.push(EnvChangeTokenSubType::TransactionEnded.as_u8());
+            wire.push(new_len);
+            wire.extend_from_slice(new_bytes);
+            wire.push(old_len);
+            wire.extend_from_slice(old_bytes);
+            wire.push(0xFD); // trailing next-token sentinel
+            let expected_remaining = wire.len() - consumed;
+
+            let mut reader = MockReader::new(wire);
+            let result = EnvChangeTokenParser::default()
+                .parse(&mut reader, &ParserContext::default())
+                .await;
+            assert!(
+                matches!(result, Err(crate::error::Error::ProtocolError(_))),
+                "new_len={new_len} old_len={old_len}: {result:?}"
+            );
+            assert_eq!(
+                reader.remaining(),
+                expected_remaining,
+                "new_len={new_len} old_len={old_len}: must reject before reading invalid payload or sentinel"
+            );
+        }
+
+        // 2. Non-11 outer lengths (computed from mismatched body sizes).
         for (new_val, old_val) in [
-            (&[0x01u8; 8][..], &[][..]),
-            (&[0x01u8; 8][..], &[0x02u8; 8][..]),
+            (&[][..], &[][..]),
+            (&descriptor[..], &descriptor[..]),
+            (&half[..], &[][..]),
+            (&[][..], &half[..]),
         ] {
             let mut body = encode_u8_varbyte(new_val);
             body.extend_from_slice(&encode_u8_varbyte(old_val));
@@ -1265,7 +1450,7 @@ mod tests {
     async fn test_parse_transaction_envchanges_reject_malformed_descriptors() {
         let descriptor = [0x01u8; 8];
         let half = [0x02u8; 4];
-        let cases: [(EnvChangeTokenSubType, &[u8], &[u8]); 19] = [
+        let cases: [(EnvChangeTokenSubType, &[u8], &[u8]); 18] = [
             // Inner lengths summing to token_length == 11 (reaches inner guards directly).
             (EnvChangeTokenSubType::BeginTransaction, &[], &descriptor),
             (EnvChangeTokenSubType::BeginTransaction, &half, &half),
@@ -1281,7 +1466,6 @@ mod tests {
             (EnvChangeTokenSubType::CommitTransaction, &half, &half),
             (EnvChangeTokenSubType::RollbackTransaction, &descriptor, &[]),
             (EnvChangeTokenSubType::RollbackTransaction, &half, &half),
-            (EnvChangeTokenSubType::TransactionEnded, &descriptor, &[]),
             (EnvChangeTokenSubType::TransactionEnded, &half, &half),
             // Inner lengths producing non-11 outer lengths.
             (EnvChangeTokenSubType::EnlistDtcTransaction, &half, &[]),

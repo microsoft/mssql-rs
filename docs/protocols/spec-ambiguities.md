@@ -26,7 +26,7 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
-| `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | `NEWVALUE` is 0 bytes and `OLDVALUE` is the 8-byte LE ended transaction descriptor (matching the section table, not the contradictory prose note) |
+| `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 
 ## Entry template
 
@@ -50,25 +50,48 @@ Mirror each entry's one-line resolution into the index table above.
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 
 **What the spec says / leaves open.** The `ENVCHANGE` type table in `[MS-TDS] 2.2.7.9` specifies
-type 17 (`Transaction ended`) with `NEWVALUE` = `0` (empty `B_VARBYTE`) and `OLDVALUE` = 8-byte
-little-endian transaction descriptor — identical to types 9 (`CommitTransaction`) and 10
-(`RollbackTransaction`). However, an explanatory note later in the same section lists type 17
-alongside types carrying `NEWVALUE`, contradicting the table.
+type 17 (`Transaction Ended`) with `NEWVALUE = %x00` (empty `B_VARBYTE`) and `OLDVALUE = B_VARBYTE`
+(8-byte little-endian `ULONGLONG`), identical to types 9 (`Commit Transaction`) and 10 (`Rollback
+Transaction`). However, the closing note in the same section ("The payload of NEWVALUE for ENVCHANGE
+types 8, 11, and 17 and the payload of OLDVALUE for ENVCHANGE types 9, 10, and 12 is a ULONGLONG")
+places the descriptor in `NEWVALUE` instead, contradicting the table (the table and note also
+disagree on types 11 and 12).
 
-**What really happens.** SQL Server emits `NEWVALUE` as length `0` and `OLDVALUE` as the 8-byte
-little-endian descriptor of the transaction that ended. Every production reference driver parses
-type 17 identically to `CommitTransaction`/`RollbackTransaction`.
+**What really happens.** Production reference drivers handle type 17 differently and no live SQL
+Server wire capture of type 17 is recorded in this repository yet:
 
-**Resolution (what we do).** Parse `EnvChangeTokenSubType::TransactionEnded` (17) with empty
-`NEWVALUE` (returning `0`) and 8-byte LE `OLDVALUE`, and update the transaction descriptor to `0`.
+- `msodbcsql` (`Sql/Ntdbms/sqlncli/tds/tds.h:452`, `Sql/Ntdbms/sqlncli/tds/Parse.cpp:4129-4146`,
+  `485-491`) strictly requires `cbNewLen == 0` and `cbOldLen == sizeof(ULONGLONG)` for
+  `ENV_XACTEND` (`0x11`) — raising a protocol error otherwise — and clears `m_ulXactID` in
+  `FinishConnXact`.
+- `Microsoft.Data.SqlClient`
+  (`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs:3510-3561`,
+  `2923-2945`) reads all six transaction `ENVCHANGE` subtypes tolerantly in `TryProcessEnvChange`
+  (`0` or `8` bytes on either side) and clears `_currentTransaction` / `_retainedTransactionId` on
+  `ENV_TRANSACTIONENDED` regardless of which side carried the descriptor.
+- `microsoft/go-mssqldb` (`token.go:93,371-379`) defines `envTranEnded = 17` and reads/discards two
+  length-prefixed values without validating which side carries the descriptor; `FreeTDS`
+  (`include/freetds/proto.h:119-128`) defines no type-17 constant and skips unknown `ENVCHANGE`
+  types by length.
 
-**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs` `ProcessEnvChange` case
-`TransactionEnded`), `microsoft/go-mssqldb` (`tds.go` `envTransactionEnded`), and `FreeTDS`
-(`token.c` `TDS_ENV_ENDTRANS`).
+**Resolution (what we do).** In `EnvChangeTokenParser::parse`, require outer `token_length == 11`
+(`TRANSACTION_DESCRIPTOR_ENVCHANGE_LEN`) and accept either `(new_len = 0, old_len = 8)` (table /
+`msodbcsql`) or `(new_len = 8, old_len = 0)` (note / `SqlClient`), validating each 1-byte inner
+length prefix *before* reading the 8-byte LE `u64` descriptor via `read_uint64()` and rejecting all
+other outer or inner lengths with `Error::ProtocolError`. In
+`ExecutionContext::capture_change_property`, always clear `transaction_descriptor` to `0` for
+`EnvChangeTokenSubType::TransactionEnded` whichever side carried the ended descriptor.
+
+**Authoritative source.** `[MS-TDS] 2.2.7.9` (`ENVCHANGE` table vs. closing note); `msodbcsql`
+(`Sql/Ntdbms/sqlncli/tds/tds.h:452`, `Sql/Ntdbms/sqlncli/tds/Parse.cpp:485-491,4129-4146`);
+`Microsoft.Data.SqlClient`
+(`src/Microsoft.Data.SqlClient/src/Microsoft/Data/SqlClient/Parser/TdsParser.cs:2923-2945,3510-3561`).
 
 **Pinned by.** `mssql-tds/src/token/parsers/envchange_parser.rs` +
-`test_parse_transaction_ended_fixed_bytes`, `test_parse_transaction_ended_rejects_nonempty_new_value`,
-`test_parse_transaction_envchanges_reject_malformed_descriptors`,
+`test_parse_transaction_ended_fixed_bytes`,
+`test_parse_transaction_ended_accepts_descriptor_in_new_value`,
+`test_parse_transaction_ended_rejects_invalid_descriptor_lengths`,
 `test_parse_transaction_envchanges_reject_invalid_token_length`,
 `test_parse_transaction_envchanges_reject_oversized_inner_length_before_reading`;
-`mssql-tds/src/connection/execution_context.rs` + `test_transaction_ended_env_change_clears_descriptor`.
+`mssql-tds/src/connection/execution_context.rs` +
+`test_transaction_ended_env_change_clears_descriptor`.

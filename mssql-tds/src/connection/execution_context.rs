@@ -101,10 +101,22 @@ impl ExecutionContext {
             | EnvChangeTokenSubType::CommitTransaction
             | EnvChangeTokenSubType::RollbackTransaction
             | EnvChangeTokenSubType::EnlistDtcTransaction
-            | EnvChangeTokenSubType::DefectTransaction
-            | EnvChangeTokenSubType::TransactionEnded => {
+            | EnvChangeTokenSubType::DefectTransaction => {
                 if let EnvChangeContainer::UInt64(u64_change) = change_type {
                     self.transaction_descriptor = *u64_change.new_value();
+                    Ok(())
+                } else {
+                    Err(crate::error::Error::ProtocolError(format!(
+                        "Expected UInt64 change container, but got: {change_token:?}",
+                    )))
+                }
+            }
+            EnvChangeTokenSubType::TransactionEnded => {
+                // Always clears the descriptor whichever side (OLDVALUE or NEWVALUE)
+                // carried the ended descriptor (see docs/protocols/spec-ambiguities.md,
+                // MS-TDS 2.2.7.9).
+                if let EnvChangeContainer::UInt64(_) = change_type {
+                    self.transaction_descriptor = 0;
                     Ok(())
                 } else {
                     Err(crate::error::Error::ProtocolError(format!(
@@ -635,15 +647,24 @@ mod tests {
 
     #[test]
     fn test_transaction_ended_env_change_clears_descriptor() {
-        let mut ctx = ExecutionContext::new();
-        let mut ns = new_ns();
-        ctx.set_transaction_descriptor(0x1122_3344_5566_7788);
-        let token = EnvChangeToken {
-            sub_type: EnvChangeTokenSubType::TransactionEnded,
-            change_type: EnvChangeContainer::from((0x1122_3344_5566_7788_u64, 0_u64)),
-        };
-        ctx.capture_change_property(&token, &mut ns).unwrap();
-        assert_eq!(ctx.get_transaction_descriptor(), 0);
+        for (old_val, new_val) in [
+            (0x1122_3344_5566_7788_u64, 0_u64),
+            (0_u64, 0x1122_3344_5566_7788_u64),
+        ] {
+            let mut ctx = ExecutionContext::new();
+            let mut ns = new_ns();
+            ctx.set_transaction_descriptor(0x1122_3344_5566_7788);
+            let token = EnvChangeToken {
+                sub_type: EnvChangeTokenSubType::TransactionEnded,
+                change_type: EnvChangeContainer::from((old_val, new_val)),
+            };
+            ctx.capture_change_property(&token, &mut ns).unwrap();
+            assert_eq!(
+                ctx.get_transaction_descriptor(),
+                0,
+                "old={old_val:#x} new={new_val:#x}"
+            );
+        }
     }
 
     // --- Unimplemented feature tests ---

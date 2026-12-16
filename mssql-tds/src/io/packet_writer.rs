@@ -2610,6 +2610,137 @@ pub(crate) mod tests {
         }
     }
 
+    /// On a non-atomic byte stream, returning early before `send` because the
+    /// handle is already cancelled or the deadline has already expired must
+    /// restore `payload_cursor` to `saved_position` and send nothing.
+    #[tokio::test(start_paused = true)]
+    async fn non_atomic_pre_send_cancel_and_expiry_restore_cursor_position() {
+        for final_packet in [false, true] {
+            // 1. Pre-cancelled CancelHandle before send.
+            let cancel = CancelHandle::new();
+            let mut mock = MockNetworkWriter::new(16);
+            let mut writer =
+                PacketWriter::new(PacketType::SqlBatch, &mut mock, None, Some(&cancel));
+            let (result, expected_pos) = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                cancel.cancel();
+                (writer.finalize().await, 4)
+            } else {
+                cancel.cancel();
+                (writer.write_async(&[0xAB; 9]).await, 8)
+            };
+            assert!(
+                matches!(result, Err(OperationCancelledError(_))),
+                "cancel final={final_packet}: {result:?}"
+            );
+            assert_eq!(
+                writer.position(),
+                expected_pos,
+                "cancel final={final_packet}: payload cursor must be restored"
+            );
+            let message = writer.suspend();
+            assert!(mock.data.is_empty(), "cancel final={final_packet}");
+            assert!(message.nothing_sent(), "cancel final={final_packet}");
+
+            // 2. Already-expired deadline before send.
+            let mut mock = MockNetworkWriter::new(16);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, Some(1), None);
+            let (result, expected_pos) = if final_packet {
+                writer.write_async(&[0xCD; 4]).await.unwrap();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                (writer.finalize().await, 4)
+            } else {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                (writer.write_async(&[0xCD; 9]).await, 8)
+            };
+            assert!(
+                matches!(result, Err(TimeoutError(_))),
+                "expired final={final_packet}: {result:?}"
+            );
+            assert_eq!(
+                writer.position(),
+                expected_pos,
+                "expired final={final_packet}: payload cursor must be restored"
+            );
+            let message = writer.suspend();
+            assert!(mock.data.is_empty(), "expired final={final_packet}");
+            assert!(message.nothing_sent(), "expired final={final_packet}");
+        }
+    }
+
+    /// On a non-atomic byte stream, a synchronous send that finishes past the
+    /// deadline must still advance `is_first_packet`, `packet_id`, `eom_pending`,
+    /// and reset dispatch before returning `TimeoutError`, so a subsequent
+    /// `EOM | IGNORE` withdrawal continues the message with packet ID 2 and no
+    /// duplicate reset bit.
+    #[tokio::test]
+    async fn non_atomic_completed_send_past_deadline_advances_packet_accounting() {
+        for final_packet in [false, true] {
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            mock.blocking_send = Some(Duration::from_millis(120));
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.operation_deadline = Some(Instant::now() + Duration::from_millis(50));
+
+            let result = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                writer.finalize().await
+            } else {
+                writer.write_async(&[0xAB; 9]).await
+            };
+            let message = writer.suspend();
+
+            assert!(
+                matches!(result, Err(TimeoutError(_))),
+                "final={final_packet}: {result:?}"
+            );
+            assert!(message.send_attempted(), "final={final_packet}");
+            assert!(!message.send_incomplete(), "final={final_packet}");
+            assert!(!message.nothing_sent(), "final={final_packet}");
+            assert_eq!(
+                message.message_complete(),
+                final_packet,
+                "final={final_packet}"
+            );
+            assert!(
+                !message.is_first_packet,
+                "final={final_packet}: committed packet must clear is_first_packet"
+            );
+            assert_eq!(
+                message.packet_id, 2,
+                "final={final_packet}: committed packet must advance packet_id"
+            );
+            assert_eq!(
+                message.eom_pending, !final_packet,
+                "final={final_packet}: eom_pending must reflect packet finality"
+            );
+            assert!(
+                mock.take_reset_dispatched(),
+                "final={final_packet}: committed first packet must record reset dispatch"
+            );
+
+            if !final_packet {
+                // Resuming the timed-out partial message to withdraw it (as
+                // `withdraw_sent_message` does) must emit EOM | IGNORE as packet 2
+                // without re-sending RESETCONNECTION.
+                mock.blocking_send = None;
+                let mut resumed = PacketWriter::resume(message, &mut mock);
+                resumed.cancel_current_message().await.unwrap();
+                assert_eq!(mock.data.len(), 16 + 8);
+                let ignore_header = &mock.data[16..24];
+                assert_eq!(
+                    ignore_header[1],
+                    PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8,
+                    "withdrawal packet must carry EOM | IGNORE without RESETCONNECTION"
+                );
+                assert_eq!(
+                    ignore_header[6], 2,
+                    "withdrawal packet must continue with packet_id 2"
+                );
+            }
+        }
+    }
+
     /// A send that fails after committing its packet, as every frame an aborted
     /// `[MC-SMP]` driver still holds does, reports that failure. Only this
     /// writer's own expiry or cancellation leaves a committed packet for the

@@ -82,10 +82,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
-- Enforce compile-time field exhaustiveness on every `reset_*` / `clear_*` method of a pooled or
-  reused struct — and recursively on every nested helper it delegates to — using `*self = Self::new()`,
-  a full struct-literal overwrite, or `let Self { ... } = self;` destructuring rather than manual
-  `self.field = ...` lists that silently miss newly added fields.
+- Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
+  method of a pooled or reused struct — and recursively on every nested helper it delegates to —
+  using `*self = Self::new()`, a full struct-literal overwrite, or `let Self { ... } = self;`
+  destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
+  When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
+  method in the diff for exhaustiveness before pushing.
 
 ## Testing & Validation
 
@@ -96,6 +98,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   introduces it: pair a flag-matrix unit test with a counting or recording test implementation of
   the trait, and falsify it by dropping each bit from the classifier mask. Do not let a no-op
   default trait body leave the dispatch path unexercised until a later PR.
+- When a refactor introduces a new transport or mode branch alongside an existing live path (such
+  as atomic packet sends alongside byte-stream sends), pin every live-path mutation in unit tests
+  too — including buffer/cursor restoration on pre-send early returns and committed-state
+  advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config

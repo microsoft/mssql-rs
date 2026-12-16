@@ -64,8 +64,14 @@ impl QueryMetadataCache {
     // Consumed by MARS session-cache reuse in a follow-up PR (#953).
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
-        if self.entries.capacity() > 0 {
-            self.entries = HashMap::new();
+        let Self {
+            entries,
+            max_entries: _,
+            trim_threshold: _,
+            ttl: _,
+        } = self;
+        if entries.capacity() > 0 {
+            *entries = HashMap::new();
         }
     }
 
