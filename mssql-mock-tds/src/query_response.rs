@@ -536,10 +536,10 @@ impl QueryRegistry {
         self.update_counts.remove(&query);
     }
 
-    /// Closes the connection after answering `query`, which must be registered
-    /// or given an update count. Models a session killed between requests: the
-    /// client finds the socket closed on its next command, which is what
-    /// triggers session recovery. Applies to SQL batches only.
+    /// Closes the connection after answering `query` (registered, update-count,
+    /// or unregistered). Models a session killed between requests: the client
+    /// finds the socket closed on its next command, which is what triggers
+    /// session recovery. Applies to SQL batches only.
     pub fn close_connection_after(&mut self, query: impl Into<String>) {
         self.closing_queries.insert(query.into().to_uppercase());
     }
@@ -593,10 +593,44 @@ impl QueryRegistry {
     /// Answers the SQL batch `query` like a DML statement: no result set, only
     /// a final DONE reporting `rows` rows updated (see
     /// [`build_update_count_response`](crate::protocol::build_update_count_response)).
-    /// The delay of a response registered for `query`, and
-    /// [`close_connection_after`](Self::close_connection_after), still apply.
+    /// Only [`QueryResponse::delay`] from a registered empty response
+    /// (`QueryResponse::new(Vec::new(), Vec::new()).with_delay(...)`), plus
+    /// [`close_connection_after`](Self::close_connection_after),
+    /// [`set_database_change`](Self::set_database_change), and
+    /// [`set_language_change`](Self::set_language_change), apply.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `query` already has a registered response carrying columns,
+    /// rows, info tokens, leading/terminal errors, data classification,
+    /// following result sets, or trailing info.
     pub fn set_update_count(&mut self, query: impl Into<String>, rows: u64) {
-        self.update_counts.insert(query.into().to_uppercase(), rows);
+        let query = query.into().to_uppercase();
+        if let Some(response) = self.responses.get(&query) {
+            assert!(
+                response.columns.is_empty()
+                    && response.rows.is_empty()
+                    && response.info_tokens.is_empty()
+                    && response.leading_error.is_none()
+                    && response.terminal_error.is_none(),
+                "set_update_count({query:?}) cannot be combined with a registered response \
+                 carrying columns, rows, info tokens, or errors; register \
+                 QueryResponse::new(Vec::new(), Vec::new()).with_delay(...) for a delay"
+            );
+        }
+        assert!(
+            self.data_classification
+                .get(&query)
+                .is_none_or(Vec::is_empty)
+                && self
+                    .following_result_sets
+                    .get(&query)
+                    .is_none_or(Vec::is_empty)
+                && self.trailing_info.get(&query).is_none_or(Vec::is_empty),
+            "set_update_count({query:?}) cannot be combined with data classification, \
+             following result sets, or trailing info"
+        );
+        self.update_counts.insert(query, rows);
     }
 
     /// The rows the answer to `query` reports as updated, if set.
@@ -961,7 +995,7 @@ mod tests {
     fn register_clears_every_per_query_setting() {
         const QUERY: &str = "UPDATE T SET A = 1";
         let mut registry = QueryRegistry::new();
-        registry.register(QUERY, QueryResponse::select_one());
+        registry.register(QUERY, QueryResponse::new(Vec::new(), Vec::new()));
         registry.close_connection_after(QUERY);
         registry.set_database_change(QUERY, "tempdb");
         registry.set_language_change(QUERY, "Deutsch");
@@ -1179,6 +1213,99 @@ mod tests {
                 })
                 .is_err(),
                 "{case} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn set_update_count_rejects_incompatible_registered_response_without_mutating() {
+        let mut ok_reg = QueryRegistry::new();
+        ok_reg.set_update_count("UPDATE UNREG", 4);
+        assert_eq!(ok_reg.update_count("UPDATE UNREG"), Some(4));
+        ok_reg.register(
+            "UPDATE DELAYED",
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(5)),
+        );
+        ok_reg.set_update_count("UPDATE DELAYED", 9);
+        assert_eq!(ok_reg.update_count("UPDATE DELAYED"), Some(9));
+
+        type Setup = fn(&mut QueryRegistry, &str);
+        let make_cases: [(&str, Setup); 8] = [
+            ("columns", |r, q| {
+                r.register(
+                    q,
+                    QueryResponse::new(
+                        vec![ColumnDefinition::new("a", SqlDataType::Int)],
+                        Vec::new(),
+                    ),
+                );
+            }),
+            ("rows", |r, q| {
+                r.register(
+                    q,
+                    QueryResponse::new(Vec::new(), vec![Row::new(vec![ColumnValue::Int(1)])]),
+                );
+            }),
+            ("info_tokens", |r, q| {
+                r.register(
+                    q,
+                    QueryResponse::new(Vec::new(), Vec::new())
+                        .with_info_tokens(vec![InfoMessage::new(50000, 10, "warn")]),
+                );
+            }),
+            ("leading_error", |r, q| {
+                r.register(
+                    q,
+                    QueryResponse::new(Vec::new(), Vec::new())
+                        .with_leading_error(LeadingError::new(50001, 16, "lead")),
+                );
+            }),
+            ("terminal_error", |r, q| {
+                r.register(
+                    q,
+                    QueryResponse::error_only(TerminalError::new(50002, 16, "term")),
+                );
+            }),
+            ("data_classification", |r, q| {
+                r.register_with_data_classification(
+                    q,
+                    QueryResponse::new(Vec::new(), Vec::new()),
+                    vec![0xA3, 0x00],
+                );
+            }),
+            ("following_result_sets", |r, q| {
+                r.register_result_sets(
+                    q,
+                    vec![
+                        ResultSetResponse::new(
+                            QueryResponse::new(Vec::new(), Vec::new()),
+                            Vec::new(),
+                        ),
+                        ResultSetResponse::new(QueryResponse::select_one(), Vec::new()),
+                    ],
+                );
+            }),
+            ("trailing_info", |r, q| {
+                r.register_with_trailing_info(
+                    q,
+                    QueryResponse::new(Vec::new(), Vec::new()),
+                    vec![InfoMessage::new(8153, 10, "trailing")],
+                );
+            }),
+        ];
+
+        for (case, setup) in make_cases {
+            let mut registry = QueryRegistry::new();
+            let key = "UPDATE BAD";
+            setup(&mut registry, key);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.set_update_count(key, 3);
+            }));
+            assert!(res.is_err(), "set_update_count accepted {case}");
+            assert_eq!(
+                registry.update_count(key),
+                None,
+                "failed set_update_count mutated update_counts ({case})"
             );
         }
     }

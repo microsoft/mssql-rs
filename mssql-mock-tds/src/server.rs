@@ -660,8 +660,9 @@ impl ConnectionProcessor {
                                 });
                                 (registry.update_count(&sql), registered)
                             };
-                            // An update count replaces only the result sets: the
-                            // registered delay and close policy still apply.
+                            // `set_update_count` rejects non-delay response fields, so
+                            // only an empty response's delay, env changes, and close
+                            // policy are consulted here.
                             let answer = match (update_count, registered) {
                                 (Some(rows), registered) => Some((
                                     registered.and_then(|(response, ..)| response.delay),
@@ -715,6 +716,7 @@ impl ConnectionProcessor {
                                 packet.extend_from_slice(&response);
 
                                 let registry = self.query_registry.lock().await;
+                                self.close_after_response = registry.closes_connection_after(&sql);
                                 Some(prepend_env_changes(
                                     packet,
                                     registry.database_change(&sql),
@@ -2314,13 +2316,14 @@ mod tests {
         let mut registry = QueryRegistry::new();
         registry.set_database_change("USE appdb", "appdb");
         registry.set_language_change("USE appdb", "Ab");
+        registry.close_connection_after("USE appdb");
         registry.register("SELECT 1", QueryResponse::select_one());
         registry.set_database_change("SELECT 1", "db");
         registry.set_update_count("UPDATE T SET A = 1", 7);
         registry.close_connection_after("UPDATE T SET A = 1");
         registry.register(
             "UPDATE SLOW",
-            QueryResponse::select_one().with_delay(Duration::from_secs(10)),
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(10)),
         );
         registry.set_update_count("UPDATE SLOW", 2);
         registry.set_database_change("UPDATE SLOW", "db");
@@ -2362,7 +2365,8 @@ mod tests {
                 0, 0, 0, 0, 0, 0, 0, 0,
             ]
         );
-        assert!(!processor.close_requested());
+        assert!(processor.close_requested());
+        processor.close_after_response = false;
 
         // 2. Registered batch with Database ENVCHANGE + RESETCONNECTION (reset ack first).
         processor.buffer_mut().extend_from_slice(&packet(
@@ -2455,7 +2459,7 @@ mod tests {
             let mut reg = processor.query_registry.lock().await;
             reg.register(
                 "UPDATE SHORT",
-                QueryResponse::select_one().with_delay(Duration::from_millis(5)),
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(5)),
             );
             reg.set_update_count("UPDATE SHORT", 2);
             reg.set_database_change("UPDATE SHORT", "db");

@@ -256,8 +256,10 @@ default; call `set_reset_connection_ack(false)` to model a server that omits
 the acknowledgement. `set_database_change` and `set_language_change` prefix a
 SQL batch's answer with a Database or Language `ENVCHANGE` whether or not the
 batch is registered; `set_update_count` answers a SQL batch with a final
-`DONE_COUNT` reporting updated rows while still honoring any registered delay
-and `close_connection_after`. Registering a query clears its per-query settings,
+`DONE_COUNT` reporting updated rows while still honoring any delay on an empty
+registered response, env changes, and `close_connection_after` (rejecting
+registered responses that carry columns, rows, info tokens, errors, or metadata).
+Registering a query clears its per-query settings,
 so call these setters after `register`.
 
 ## Current limitations

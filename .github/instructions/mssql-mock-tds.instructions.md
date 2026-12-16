@@ -90,9 +90,13 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 - When adding or changing a configuration knob (delays, close-after, errors, info tokens, TLS,
   redirection, session recovery, or explicit fault injection), test its combinations with other
-  knobs acting on the same response path. Each row asserts both effects, and unsupported
-  combinations fail loudly instead of silently dropping one effect. A setter that resets other
-  settings documents that behavior, and a test pins it.
+  knobs acting on the same response path — including the unregistered fallback path. Each row
+  asserts both effects, and unsupported combinations fail loudly without mutating state instead of
+  silently dropping one effect. For any response-replacing setter, audit every field already
+  registered on the same key (columns, rows, info tokens, errors, metadata, following sets,
+  trailing info) and test each incompatible field class for rejection. A setter that resets other
+  settings documents that behavior, and a test pins it; whenever a knob's default changes, update
+  sibling binding docstrings (e.g., `mssql-mock-tds-py`) alongside the crate docs.
 - **Wire every public configuration knob end-to-end.** Do not expose a public setter or registry
   control whose stored value is never read by the server's active request handler (including when
   carving a multi-PR change, even when a doc comment scopes it to a future feature not yet landed

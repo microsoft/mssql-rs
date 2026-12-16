@@ -252,7 +252,7 @@ impl PyMockTdsServer {
         });
     }
 
-    /// Acknowledge RESETCONNECTION requests, enabling pooled-session reuse tests.
+    /// Acknowledge RESETCONNECTION requests. On by default; pass `False` to model a server that omits the acknowledgement.
     pub fn set_reset_connection_ack(&self, enabled: bool) {
         self.runtime.block_on(async {
             self.query_registry
