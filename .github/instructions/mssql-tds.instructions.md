@@ -94,4 +94,7 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
   sequence/window tracking across multiple ignored frames and accepted control packets during
   closing states) in the PR that introduces it, falsified by dropping each bookkeeping line and
-  mutating comparison boundaries.
+  mutating comparison boundaries. When an adaptive transition also updates derived limits (such as
+  a byte budget or ACK threshold alongside a grown window), exercise it at maximum frame size
+  across the full new limit — not only small payloads that stay under the base limit — and falsify
+  by dropping each derived-field update.

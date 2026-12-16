@@ -802,6 +802,8 @@ impl Drop for SmpSessionCore {
 mod tests {
     use std::time::Duration;
 
+    use crate::connection::transport::smp::header::SMP_HEADER_SIZE;
+
     use super::*;
 
     #[test]
@@ -1864,6 +1866,85 @@ mod tests {
         // The peer spends the grown credit across the wrap.
         deliver(&mut s, 256, 8000);
         assert_eq!(s.seq_num_for_recv, start.wrapping_add(320));
+    }
+
+    /// Growing the receive window must raise `recv_budget` in step with the new
+    /// `window` so a paused reader can buffer a full grown window of max-size
+    /// frames (`MAX_SMP_FRAME_LENGTH - SMP_HEADER_SIZE`) without tripping
+    /// `budget exceeded`. Also pins `wake_senders == false` on unchanged `WNDW`.
+    #[test]
+    fn a_grown_window_raises_the_receive_budget() {
+        let max_payload = MAX_SMP_FRAME_LENGTH - SMP_HEADER_SIZE;
+        let payload = vec![0x5Au8; max_payload];
+
+        // 1. Full growth (base 4 -> 16): all 16 max-size frames fit the grown budget.
+        let pool = Arc::new(SmpRecvGrowthPool::new(12));
+        let mut s = SmpSessionCore::new(1, SmpRecvWindow { base: 4, max: 16 }, Arc::clone(&pool));
+        let at = Instant::now();
+        deliver(&mut s, 4, 8000);
+        retrieve(&mut s, 4, at, Duration::ZERO);
+        assert_eq!((s.window, s.ack_threshold), (16, 8));
+
+        for _ in 0..16 {
+            let seq = s.seq_num_for_recv.wrapping_add(1);
+            let hdr = SmpHeader::data(1, payload.len(), seq, s.high_water_for_send).unwrap();
+            let out = s
+                .on_recv_data(&hdr, &payload)
+                .expect("DATA within the grown window");
+            assert_eq!(
+                out,
+                RecvOutcome {
+                    wake_senders: false,
+                    wake_readers: true,
+                    recycle_sid: false,
+                }
+            );
+        }
+        assert_eq!(s.recv_buffered_bytes, 16 * max_payload);
+
+        // An ACK that does not advance WNDW must not spuriously wake senders.
+        let noop_ack = s
+            .on_recv_ack(&SmpHeader::ack(
+                1,
+                s.seq_num_for_recv,
+                s.high_water_for_send,
+            ))
+            .unwrap();
+        assert_eq!(noop_ack, RecvOutcome::default());
+
+        // Draining all 16 max-size frames frees recv_buffered_bytes and ACKs every half window (8).
+        let mut acked = Vec::new();
+        for _ in 0..16 {
+            let (buf, should_ack) = s.consume_recv_packet(|| at).unwrap();
+            assert_eq!(buf.len(), max_payload);
+            assert_eq!(buf[0], 0x5A);
+            if should_ack {
+                acked.push(s.stamp_ack_if_needed().expect("ACK stamped").wndw);
+            }
+        }
+        assert_eq!(s.recv_buffered_bytes, 0);
+        assert_eq!(acked, vec![28, 36]);
+
+        // 2. Partial pool grant (base 4, pool 4 -> window 8): budget scales with
+        //    actual grown window, not max_window.
+        let small_pool = Arc::new(SmpRecvGrowthPool::new(4));
+        let mut partial = SmpSessionCore::new(
+            2,
+            SmpRecvWindow { base: 4, max: 64 },
+            Arc::clone(&small_pool),
+        );
+        deliver(&mut partial, 4, 8000);
+        retrieve(&mut partial, 4, at, Duration::ZERO);
+        assert_eq!(partial.window, 8);
+        for _ in 0..8 {
+            let seq = partial.seq_num_for_recv.wrapping_add(1);
+            let hdr = SmpHeader::data(2, payload.len(), seq, partial.high_water_for_send).unwrap();
+            partial
+                .on_recv_data(&hdr, &payload)
+                .expect("DATA within partially grown window");
+        }
+        assert_eq!(partial.recv_buffered_bytes, 8 * max_payload);
+        assert_eq!(partial.recv_budget, 8 * MAX_SMP_FRAME_LENGTH);
     }
 
     fn data(s: &mut SmpSessionCore, payload: &[u8]) {
