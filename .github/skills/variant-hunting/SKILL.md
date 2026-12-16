@@ -76,6 +76,14 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      session's `xml_deadlock_report` names the resource.
    - **Recovery / generation:** recovery triggered by the call itself or by a sibling in between,
      and state captured under the old connection generation reused afterwards.
+   - **Mode switch inside the call:** a call that itself flips a process-wide mode, such as lazy
+     initialization installing a sink, runs its remainder under the branch picked before the
+     switch. Test the call that performs the switch, from the off state in a fresh process, not
+     only calls before and after it.
+   - **Thread and process teardown:** a call from a thread-local destructor or an `atexit`
+     handler, and a guard or entered span held in a thread-local across teardown. Follow it with
+     a fresh thread: dependency thread-local storage can pass to the next thread that reuses the
+     id.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. A rule on what one write may hold is keyed on the transport

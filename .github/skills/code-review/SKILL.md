@@ -347,6 +347,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   safeguard into a shared wrapper, helper or base template, ask which call sites reach the same
   resource without it. Require a repository-wide sweep test that fails on any unprotected call
   site, and falsify it by removing the protection from one caller.
+- **A branch picked before a call's own mode switch keeps the old assumptions.** When a call can
+  flip a process-wide mode itself, such as a first call that installs a sink, ask which code
+  after the switch still runs under the branch chosen before it. Require a test whose call
+  performs the switch, starting from the off state in a fresh process.
+- **A gate that suppresses one half of a paired call leaves state unbalanced.** When a guard
+  skips enter or exit, push or pop, or acquire or release, ask what happens when the first half
+  ran before the guard tripped and the second half after. Require a test that holds the first
+  half across the trip, then checks the state the next user of that storage sees.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure

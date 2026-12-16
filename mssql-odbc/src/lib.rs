@@ -50,7 +50,12 @@ macro_rules! ffi_entry {
                 ::std::result::Result::Ok(rc) => (rc, false),
                 ::std::result::Result::Err(_) => ($crate::api::odbc_types::SQL_ERROR, true),
             };
-            $crate::ffi_entry!(@report $name, ret, panicked);
+            // The first call's `init_tracing` can install the sink inside the body.
+            if ::mssql_tds::trace_context::enabled() {
+                $crate::report_guarded(|| $crate::ffi_entry!(@report $name, ret, panicked));
+            } else {
+                $crate::ffi_entry!(@report $name, ret, panicked);
+            }
             ret
         }
     }};
@@ -95,12 +100,19 @@ unsafe fn traced_entry(
         Ok(rc) => (rc, false),
         Err(_) => (api::odbc_types::SQL_ERROR, true),
     };
-    // The result is settled before reporting: a panic inside the trace pipeline
-    // must neither unwind into C nor turn a completed call, such as a free that
-    // already released its handle, into a failure (AB#50473).
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    report_guarded(move || {
         report(ret, panicked);
         drop(scope);
-    }));
+    });
     ret
+}
+
+/// Runs trace work that must not unwind: a call's reporting once its result is
+/// settled, where a panic inside the trace pipeline must neither unwind into C
+/// nor turn a completed call, such as a free that already released its handle,
+/// into a failure (AB#50473), and trace work in a thread-local destructor,
+/// where a panic aborts the process.
+#[cold]
+fn report_guarded(report: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(report));
 }

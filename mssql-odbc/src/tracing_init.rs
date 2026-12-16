@@ -15,7 +15,7 @@
 
 use chrono::Utc;
 use std::any::TypeId;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{OpenOptions, create_dir_all, remove_file};
@@ -49,12 +49,14 @@ const REGISTRY_ARMED: u8 = 1;
 const SPAN_ARMED: u8 = 2;
 const EVENT_ARMED: u8 = 4;
 const TORN_DOWN: u8 = 8;
+const DRAINING: u8 = 16;
 
 thread_local! {
     // No destructor, so it stays readable after the thread's other
     // thread-locals have been destroyed.
     static TEARDOWN_STATE: Cell<u8> = const { Cell::new(0) };
-    static REGISTRY_SENTINEL: TeardownSentinel = const { TeardownSentinel };
+    static REGISTRY_SENTINEL: RegistrySentinel =
+        const { RegistrySentinel(RefCell::new(Vec::new())) };
     static SPAN_SENTINEL: TeardownSentinel = const { TeardownSentinel };
     static EVENT_SENTINEL: TeardownSentinel = const { TeardownSentinel };
 }
@@ -78,6 +80,32 @@ impl Drop for TeardownSentinel {
     }
 }
 
+/// Also records the spans entered on the thread, innermost last. A span can
+/// stay entered past the sentinels, held by a thread-local destroyed after
+/// them, and its exit is then dropped. The span stack and the filter's span
+/// scope are `thread_local` storage that passes, uncleared, to the next thread
+/// reusing the id, where a scope left behind enables events the filter
+/// excludes. So the destructor exits those spans while that storage is alive.
+struct RegistrySentinel(RefCell<Vec<Id>>);
+
+impl Drop for RegistrySentinel {
+    fn drop(&mut self) {
+        let entered = std::mem::take(self.0.get_mut());
+        if !entered.is_empty() {
+            TEARDOWN_STATE.set(TEARDOWN_STATE.get() | DRAINING);
+            // The gate is only installed as the global default.
+            crate::report_guarded(|| {
+                tracing::dispatcher::get_default(|dispatch| {
+                    for id in entered.iter().rev() {
+                        dispatch.exit(id);
+                    }
+                });
+            });
+        }
+        TEARDOWN_STATE.set((TEARDOWN_STATE.get() & !DRAINING) | TORN_DOWN);
+    }
+}
+
 /// Whether tracing may touch this thread's thread-locals. A host can call the
 /// driver after they are destroyed — glibc's `exit` destroys them before the
 /// `atexit` handlers and static destructors that free a host's ENV — and the
@@ -88,9 +116,9 @@ pub(crate) fn thread_can_trace() -> bool {
 
 /// Registers `sentinel` once per thread, after `register_first` has registered
 /// the thread-locals it covers.
-fn arm_sentinel(
+fn arm_sentinel<T: 'static>(
     armed: u8,
-    sentinel: &'static std::thread::LocalKey<TeardownSentinel>,
+    sentinel: &'static std::thread::LocalKey<T>,
     register_first: impl FnOnce(),
 ) {
     if TEARDOWN_STATE.get() & (armed | TORN_DOWN) == 0 {
@@ -176,9 +204,12 @@ impl<S: Subscriber> Subscriber for ThreadTeardownGate<S> {
     // A span created while the thread could trace may still be entered or
     // exited afterwards, for example when a stored span is dropped during
     // late cleanup; the registry's span stack is one of the destroyed locals.
+    // The registry sentinel exits spans still entered when it is destroyed.
     fn enter(&self, span: &Id) {
         if thread_can_trace() {
             arm_registry_sentinel();
+            let _ =
+                REGISTRY_SENTINEL.try_with(|sentinel| sentinel.0.borrow_mut().push(span.clone()));
             self.0.enter(span);
         }
     }
@@ -186,6 +217,14 @@ impl<S: Subscriber> Subscriber for ThreadTeardownGate<S> {
     fn exit(&self, span: &Id) {
         if thread_can_trace() {
             arm_registry_sentinel();
+            let _ = REGISTRY_SENTINEL.try_with(|sentinel| {
+                let mut entered = sentinel.0.borrow_mut();
+                if let Some(index) = entered.iter().rposition(|id| id == span) {
+                    entered.remove(index);
+                }
+            });
+            self.0.exit(span);
+        } else if TEARDOWN_STATE.get() & DRAINING != 0 {
             self.0.exit(span);
         }
     }
@@ -1964,16 +2003,53 @@ mod tests {
         }
     }
 
+    /// A sink that panics while logging a call's return must not change the
+    /// call's result, on the call whose `init_tracing` enables tracing as well
+    /// as on later traced calls. The first leg needs tracing disabled at entry,
+    /// so each body kind runs in a fresh child process.
     #[test]
     fn a_panicking_trace_sink_keeps_the_entry_point_result() {
         use crate::api::odbc_types::{SQL_ERROR, SQL_SUCCESS};
         use crate::test_support::TestHandles;
 
+        const CHILD: &str = "MSSQLODBC_SINK_PANIC_BODY";
+        const TEST_NAME: &str =
+            "tracing_init::tests::a_panicking_trace_sink_keeps_the_entry_point_result";
+        let Some(body) = std::env::var_os(CHILD) else {
+            for body in ["success", "panic"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST_NAME])
+                    .env(CHILD, body)
+                    .env_remove(ENV_TRACE)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{body}: {:?}\n{}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let panics = body == "panic";
+        let expected = if panics { SQL_ERROR } else { SQL_SUCCESS };
+
         struct ReturnPanicWriter;
 
+        // The fmt layer keeps a failed event in its buffer, so only the
+        // newest line identifies the event being written.
         impl Write for ReturnPanicWriter {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                assert!(!String::from_utf8_lossy(buf).contains("returning"));
+                let text = String::from_utf8_lossy(buf);
+                assert!(
+                    !text
+                        .lines()
+                        .next_back()
+                        .unwrap_or_default()
+                        .contains("returning")
+                );
                 Ok(buf.len())
             }
 
@@ -1989,26 +2065,23 @@ mod tests {
                 .with_writer(|| ReturnPanicWriter)
                 .event_format(LogFormatter),
         );
-        mssql_tds::trace_context::enable();
         tracing::subscriber::with_default(subscriber, || {
-            assert_eq!(
-                crate::ffi_entry!(
-                    "SinkPanic",
-                    h.dbc,
-                    tracing::debug!("sink entry"),
-                    SQL_SUCCESS
-                ),
+            assert!(!mssql_tds::trace_context::enabled());
+            let first = crate::ffi_entry!("SinkPanic", h.dbc, tracing::debug!("sink entry"), {
+                mssql_tds::trace_context::enable();
+                if panics {
+                    panic!("body failed");
+                }
                 SQL_SUCCESS
-            );
-            assert_eq!(
-                crate::ffi_entry!(
-                    "SinkPanic",
-                    h.dbc,
-                    tracing::debug!("sink entry"),
-                    panic!("body failed")
-                ),
-                SQL_ERROR
-            );
+            });
+            assert_eq!(first, expected);
+            let traced = crate::ffi_entry!("SinkPanic", h.dbc, tracing::debug!("sink entry"), {
+                if panics {
+                    panic!("body failed");
+                }
+                SQL_SUCCESS
+            });
+            assert_eq!(traced, expected);
             assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
         });
     }
@@ -2182,6 +2255,69 @@ mod tests {
         for late in ["late entry", "late body", "LatePanic: panic caught"] {
             assert_eq!(count(late), 1, "{late}: {output}");
         }
+    }
+
+    /// A span entered on a thread and held by a thread-local that outlives the
+    /// subscriber's span stacks must still leave them. The filter's per-thread
+    /// span scope is not freed with the thread but handed to the next thread
+    /// that reuses its id, where a scope left behind would enable events the
+    /// filter excludes.
+    #[test]
+    fn a_span_held_past_thread_teardown_leaves_no_span_scope() {
+        const CHILD: &str = "MSSQLODBC_HELD_SPAN_CHILD";
+        const TEST_NAME: &str =
+            "tracing_init::tests::a_span_held_past_thread_teardown_leaves_no_span_scope";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        install_subscriber(EnvFilter::new("warn,[stored_span]=trace"), move || {
+            TestWriter(Arc::clone(&sink))
+        })
+        .unwrap();
+        std::thread::spawn(|| {
+            LATE_HOOK.with(|_| ());
+            let entered = tracing::info_span!("stored_span").entered();
+            tracing::trace!("inside the stored span");
+            LATE_HOOK.with(|hook| hook.borrow_mut().0 = Some(Box::new(move || drop(entered))));
+        })
+        .join()
+        .unwrap();
+        std::thread::spawn(|| tracing::trace!("outside the stored span"))
+            .join()
+            .unwrap();
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("inside the stored span"), "{output}");
+        assert!(!output.contains("outside the stored span"), "{output}");
+    }
+
+    #[test]
+    fn the_registry_sentinel_records_only_spans_still_entered() {
+        let recorded = || REGISTRY_SENTINEL.with(|sentinel| sentinel.0.borrow().len());
+        let gate = ThreadTeardownGate(tracing_subscriber::registry());
+        tracing::subscriber::with_default(gate, || {
+            let outer = tracing::info_span!("outer");
+            for _ in 0..3 {
+                let _outer = outer.enter();
+                let _inner = tracing::info_span!("inner").entered();
+                assert_eq!(recorded(), 2);
+            }
+            assert_eq!(recorded(), 0);
+        });
     }
 
     #[cfg(unix)]
