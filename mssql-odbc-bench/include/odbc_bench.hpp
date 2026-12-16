@@ -317,6 +317,8 @@ struct RetrievalMetrics {
     /// Zero for the bound modes, where the driver moves whole rowsets instead.
     std::uint64_t get_data_calls = 0;
     double total_seconds = 0.0;
+    /// A/B mode: process CPU over the same regions as `total_seconds`; negative if unavailable.
+    double process_cpu = -1.0;
     double execute_seconds = 0.0;
     /// Time between execute and the start of fetching. Negative when the workload
     /// has no one-time metadata phase (`bind_cycle_*` re-describes and re-binds
