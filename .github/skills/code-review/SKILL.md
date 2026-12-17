@@ -448,6 +448,7 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   request ends at the one deadline; a double-charge mutant must fail.
   Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
   exact diagnostics before, between and during attempts with a fully exhausted control.
+  Would the test fail if the same timeout came back after an over-budget retry delay?
 - **A test server must be a strict oracle by default in both directions.** A mock that
   silently accepts a peer's protocol violation without recording it, or accidentally sends
   what a real server never would — such as a packet longer than the negotiated size or an

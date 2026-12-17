@@ -1133,11 +1133,11 @@ async fn recovery_without_time_for_the_next_retry_reports_timeout() {
         let (mut socket, _) = listener.accept().await.unwrap();
         assert_eq!(socket.read_u8().await.unwrap(), 0x12);
     };
-    let (served, result) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(5), server),
-        client.check_and_reconnect(Some(2), None),
-    );
-    served.expect("the first attempt must send PRELOGIN");
+    let ((), result) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(server, client.check_and_reconnect(Some(2), None))
+    })
+    .await
+    .expect("recovery must not sleep through a 10s retry interval on a 2s budget");
     let err = result.unwrap_err();
     assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
     assert_eq!(client.requests_admitted(), 0);
