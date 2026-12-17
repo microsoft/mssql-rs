@@ -14,6 +14,7 @@ pub(crate) mod named_pipes;
 pub mod network_transport;
 /// Parallel TCP connect for MultiSubnetFailover.
 pub mod parallel_connect;
+pub(crate) mod read_ahead;
 /// SSL/TLS stream handling.
 pub mod ssl_handler;
 /// High-level TDS transport abstraction.

@@ -1616,6 +1616,8 @@ impl NetworkTransport {
             .take()
             .expect("Stream already taken")
             .into_inner()?;
+        let base_stream: Box<dyn Stream> =
+            Box::new(crate::connection::transport::read_ahead::ReadAheadStream::new(base_stream));
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
         // This is required because TLS packets must be framed within TDS packets during the handshake

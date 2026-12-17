@@ -354,7 +354,7 @@ impl TdsClient {
             let remaining = Self::deduct_timeout(opts.timeout, started.elapsed()).into_timeout()?;
             timeout_sec = remaining.seconds();
             self.remaining_request_timeout = remaining.duration();
-            self.cancel_handle = opts.cancel.map(CancelHandle::child_handle);
+            self.cancel_handle = opts.cancel.map(CancelHandle::observer);
         }
 
         let live_handle = statement
@@ -579,7 +579,7 @@ impl TdsClient {
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 
@@ -618,7 +618,7 @@ impl TdsClient {
             // The describe round-trip closes its own batch and clears the
             // per-operation timeout/cancel state; restore it for the real RPC.
             self.remaining_request_timeout = request_timeout;
-            self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+            self.cancel_handle = cancel_handle.map(CancelHandle::observer);
             self.transport.reset_reader();
         }
 
@@ -783,7 +783,7 @@ impl TdsClient {
         let timeout_sec = resolved.seconds();
         let request_timeout = resolved.duration();
         self.remaining_request_timeout = request_timeout;
-        self.cancel_handle = cancel_handle.map(|handle| handle.child_handle());
+        self.cancel_handle = cancel_handle.map(CancelHandle::observer);
 
         self.transport.reset_reader();
 
