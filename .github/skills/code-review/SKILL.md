@@ -327,6 +327,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **An audit command can report changes the PR did not make.** Does it compare against the
   merge base and distinguish configuration keys from shell text? Try it on a diff containing
   actual settings and shell references to the same names.
+- **A script can shadow a stub by prepending to `PATH`.** Would the test still reach its stub
+  if that directory contained a competing executable?
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.

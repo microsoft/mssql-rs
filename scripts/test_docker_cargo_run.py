@@ -256,8 +256,11 @@ def test_containerized_python_test_verifies_the_full_suite_report_only_when_requ
             pytest.skip("Bash execution is enforced by the Linux pipeline job")
         pytest.fail("Bash is required for the containerized Python test regression tests")
     script = (_ROOT / ".pipeline" / "scripts" / "containerized-python-test.sh").read_text(encoding="utf-8")
+    path_prepend = 'export PATH="/usr/local/bin:$PATH"'
     assert script.count("/workspace") == 2
-    (tmp_path / "run.sh").write_text(script.replace("/workspace", "."), encoding="utf-8", newline="\n")
+    assert script.count(path_prepend) == 1
+    script = script.replace("/workspace", ".").replace(path_prepend, 'export PATH="$PWD/bin:$PATH"')
+    (tmp_path / "run.sh").write_text(script, encoding="utf-8", newline="\n")
     stubs = {
         "bin/update-ca-certificates": "",
         "bin/python3": f'printf "%s\\0" "$@" > verifier-args\nexit {verifier_exit}',
