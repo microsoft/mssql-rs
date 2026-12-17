@@ -11,7 +11,6 @@ a real Entra identity.
 import asyncio
 import contextvars
 import gc
-import logging
 import socket
 import time
 import traceback
@@ -353,14 +352,12 @@ def _raise_private_failure():
 def test_provider_failure_redacts_the_complete_chain_and_logs(context, server, disabled, failure):
     records = []
 
-    class Capture(logging.Handler):
-        def emit(self, record):
-            records.append(self.format(record))
+    class Capture:
+        # The py-core logger bridge calls py_core_log for each native event.
+        def py_core_log(self, level, message, module, line):
+            records.append(f"{level} {module}:{line} {message}")
 
-    logger = logging.getLogger(f"pooled-provider-redaction-{failure}-{disabled}")
-    logger.setLevel(logging.DEBUG)
-    logger.propagate = False
-    logger.addHandler(Capture())
+    logger = Capture()
 
     async def token(instance):
         if failure == "raise":
@@ -393,6 +390,7 @@ def test_provider_failure_redacts_the_complete_chain_and_logs(context, server, d
             assert isinstance(caught.value.__cause__, RuntimeError)
             assert str(caught.value.__cause__) == "Async Entra credential provider failed"
             assert caught.value.__cause__.__cause__ is None
+            assert records
             assert server.connection_count() == 0
 
             # Capacity is restored and no other identity was attempted.
