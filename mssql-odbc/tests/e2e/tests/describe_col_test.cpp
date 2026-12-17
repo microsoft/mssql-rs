@@ -3,7 +3,7 @@
 //
 // Verifies:
 //   1.  NullHandle                          - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2.  FreshStatementReturnsSequenceError  - no active stmt → HY010
+//   2.  FreshStatementReturnsSequenceError  - no active stmt → DM HY010
 //   3.  BasicMetadata                       - INT/VARCHAR/NVARCHAR cols → name + type + size
 //   4.  NameTruncationReturnsInfo           - short name buf → SUCCESS_WITH_INFO + 01004 + full length
 //   5.  InvalidColumnOrdinal                - column 0 (bookmark) and past-end → 07009
@@ -13,6 +13,7 @@
 //   9.  NVarCharColumnSizeIsCharCount       - NVARCHAR(100) → colSize=100 (chars, not bytes)
 //  10.  ClrUdtColumnsReportSqlSsUdt          - CLR UDT type, size, scale, and nullability
 //  11.  UnicodeNamesAndSurrogateTruncation  - BMP/supplementary names and UTF-16 truncation
+//  12.  NoColumnResultIsNotCursorSpecification - result without columns, ordinals 1 and 2 → 07005
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"

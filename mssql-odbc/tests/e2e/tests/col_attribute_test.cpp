@@ -6,7 +6,7 @@
 //
 // Verifies:
 //   1.  NullHandle                        - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2.  FreshStatementReturnsSequenceError- no active stmt → HY010
+//   2.  FreshStatementReturnsSequenceError- no active stmt → DM HY010
 //   3.  InvalidColumnOrdinal              - column 0 and past-end → 07009
 //   4.  UnknownFieldIdentifier            - unreported field id → HY091
 //   5.  DescCountIgnoresColumnNumber      - SQL_DESC_COUNT describes the result set
@@ -44,6 +44,7 @@
 //   37. TypeCreatedAfterTheReadIsNamedAfterADatabaseChange - re-read on a database change
 //   38. LookupOnTheSessionBeginsNoImplicitTransaction - the application's setting is kept
 //   39. UnicodeNamesAndByteLengths - Unicode metadata fields and byte-counted lengths
+//   40. NoColumnResultIsNotCursorSpecification - result without columns: count 0, fields → 07005
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
