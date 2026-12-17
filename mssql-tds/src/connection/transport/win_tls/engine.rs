@@ -160,6 +160,10 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         SchannelTlsStream::channel_binding_token(self)
     }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.get_mut().enter_blocking_io()
+    }
 }
 
 #[cfg(test)]

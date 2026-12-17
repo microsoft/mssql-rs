@@ -321,6 +321,10 @@ pub struct ClientContext {
     pub auth_method_map: HashMap<TdsAuthenticationMethod, Box<dyn CloneableEntraIdTokenFactory>>,
     /// Enable Multiple Active Result Sets.
     pub mars_enabled: bool,
+    /// EXPERIMENT (A0, benchmark-only): after login, move a TCP socket to
+    /// blocking I/O on the calling thread instead of Tokio's reactor. While a
+    /// read is blocked, cancellation and request timeouts cannot interrupt it.
+    pub blocking_io: bool,
     /// Explicit MSF override. `None` inherits the frozen startup default (on).
     /// `Some(false)` always selects sequential TCP connection attempts.
     pub multi_subnet_failover: Option<bool>,
@@ -597,6 +601,7 @@ impl ClientContext {
             driver_version: DriverVersion::from_cargo_version(),
             auth_method_map: HashMap::new(),
             mars_enabled: false,
+            blocking_io: false,
             multi_subnet_failover: None,
             resolved_multi_subnet_failover: None,
             ssrp_timeout_ms: crate::ssrp::DEFAULT_SSRP_TIMEOUT_MS,
@@ -665,6 +670,7 @@ impl ClientContext {
             driver_version: DriverVersion::from_cargo_version(),
             auth_method_map: HashMap::new(),
             mars_enabled: false,
+            blocking_io: false,
             multi_subnet_failover: None,
             resolved_multi_subnet_failover: None,
             ssrp_timeout_ms: crate::ssrp::DEFAULT_SSRP_TIMEOUT_MS,
@@ -993,6 +999,7 @@ impl Clone for ClientContext {
             driver_version: self.driver_version,
             auth_method_map: self.clone_auth_method_map(),
             mars_enabled: self.mars_enabled,
+            blocking_io: self.blocking_io,
             multi_subnet_failover: self.multi_subnet_failover,
             resolved_multi_subnet_failover: self.resolved_multi_subnet_failover,
             ssrp_timeout_ms: self.ssrp_timeout_ms,

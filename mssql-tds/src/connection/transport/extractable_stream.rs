@@ -167,6 +167,17 @@ impl Stream for ExtractableStream {
             .and_then(|guard| guard.as_ref().map(|stream| stream.is_connection_dead()))
             .unwrap_or(true)
     }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("Extractable stream mutex poisoned"))?;
+        match &mut *guard {
+            Some(stream) => stream.enter_blocking_io(),
+            None => Ok(false),
+        }
+    }
 }
 
 #[cfg(test)]
