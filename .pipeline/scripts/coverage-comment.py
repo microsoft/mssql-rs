@@ -259,7 +259,7 @@ def next_link(link: str) -> str | None:
 
 
 def post_comment(
-    repo: str, pr: str, body: str, build_id: int, app_id: str, key_pem: bytes
+    repo: str, pr: str, body: str, build_id: int, head_sha: str, app_id: str, key_pem: bytes
 ) -> None:
     jwt = app_jwt(app_id, key_pem)
     app, _ = github("GET", "/app", jwt, "Bearer")
@@ -283,6 +283,15 @@ def post_comment(
             if c["user"]["login"] == bot_login and MARKER in (c.get("body") or "")
         ]
         url = next_link(link)
+
+    # A build of a superseded revision must not publish, even when no newer
+    # build has written yet. Checked right before writing so a build that
+    # finishes after a push (or a retry of an old build) stays quiet.
+    pull, _ = github("GET", f"/repos/{repo}/pulls/{pr}", token, "token")
+    current = pull["head"]["sha"]
+    if current.lower() != head_sha.lower():
+        print(f"Skipping: this build covers {head_sha}, but the PR head is now {current}")
+        return
 
     if not matches:
         created, _ = github(
@@ -345,7 +354,9 @@ def post_command(args: argparse.Namespace) -> int:
         return 0
     try:
         body = args.body.read_text(encoding="utf-8")
-        post_comment(args.repo, args.pr, body, args.build_id, app_id, load_private_key(key))
+        post_comment(
+            args.repo, args.pr, body, args.build_id, args.head_sha, app_id, load_private_key(key)
+        )
     except Exception as error:  # noqa: BLE001 - the comment must never fail validation
         warn(f"Coverage comment not posted: {error}")
     return 0
@@ -369,6 +380,7 @@ def main() -> int:
     post_parser.add_argument("--repo", required=True)
     post_parser.add_argument("--pr", required=True)
     post_parser.add_argument("--build-id", type=int, required=True)
+    post_parser.add_argument("--head-sha", required=True)
     post_parser.set_defaults(handler=post_command)
     args = parser.parse_args()
     return args.handler(args)

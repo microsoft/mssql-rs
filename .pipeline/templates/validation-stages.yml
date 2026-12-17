@@ -1620,7 +1620,8 @@ stages:
               --body "$tools/body.md" \
               --repo "$(Build.Repository.Name)" \
               --pr "$(System.PullRequest.PullRequestNumber)" \
-              --build-id "$(Build.BuildId)"
+              --build-id "$(Build.BuildId)" \
+              --head-sha "$(System.PullRequest.SourceCommitId)"
           displayName: Post coverage comment
           condition: not(canceled())
           target:
