@@ -1893,3 +1893,18 @@ msodbcsql build is measured.
     (`mssql-odbc/tests/e2e/tests/vector_test.cpp`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
+55. **Idle recovery preserves permanent login errors.** msodbcsql discards
+    server errors during recovery (`odbc/sqlctokn.cpp:3724-3731`) and retries
+    failed opens other than cancellation (`ConnectionRecoveryManager::Recover`
+    in `odbc/connectionrecoverymanager.cpp:1013-1067`). With `ConnectRetryCount=2`,
+    removing the test login after disconnecting an idle SQL Server 2022 session
+    produced two recovery connections and `08S01` then `IMC01` through the Windows
+    Driver Manager (retail 18.7.1.1, `SQL_DRIVER_VER=18.07.0001`).
+    This driver (`18.6.2.1`) made one recovery connection and returned `28000`
+    with native error 18456. Recovery uses the same transient-error policy as
+    initial login: retrying a permanent rejection delays the actionable server
+    error and can hide it behind a generic failure. This applies even when
+    pending statement cleanup triggers recovery. Pinned by
+    `pending_cleanup_preserves_rejected_login_without_retrying_the_command`
+    in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
+    [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).

@@ -82,14 +82,9 @@ async fn reconnect_fails_with_zero_timeout() {
     let mut client = create_test_client();
     client.recovery_context.session_recovery_negotiated = true;
 
-    // Zero-duration timeout → deadline immediately exceeded
-    let result = client.reconnect(Duration::ZERO, None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Session recovery failed"),
-        "Expected SessionRecoveryFailed, got: {err}"
-    );
+    let err = client.reconnect(Duration::ZERO, None).await.unwrap_err();
+    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert!(client.is_session_recovery_enabled());
 }
 
 /// Covers the elapsed branch of `attempt_within` directly, since nothing

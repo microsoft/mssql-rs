@@ -161,12 +161,17 @@ is retired rather than returned with an unsynchronized response stream.
 ## Idle session recovery diagnostics
 
 When an idle connection breaks before a statement is sent, read all records
-with `SQLGetDiagRec`. The first error is `08S01` (communication link failure).
-If recovery exhausts its retries, the next record is `IMC01`. A later command
-can try recovery again.
+with `SQLGetDiagRec`. Exhausting transient retries reports `08S01`
+(communication link failure) followed by `IMC01`. If the recovery deadline
+expires or leaves too little time for the next retry interval, the driver
+reports `HYT00` alone. A later command can try recovery again.
 
-If the driver rejects a replacement login, the second record identifies a
-missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),
+The driver does not retry permanent login errors. For example, SQL Server
+error 18456 returns `28000` rather than `IMC01` (see
+[parity deviations](parity-deviations.md), entry 55).
+
+If a replacement login fails validation, the record after `08S01` identifies
+a missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),
 a changed server major version (`IMC04`) or a changed encryption level (`IMC07`).
 A MARS mismatch reports only `08S01`. In all five cases, subsequent commands
 that require recovery return `IMC06` alone without another login. Reconnect

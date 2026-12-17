@@ -263,7 +263,9 @@ recovery and one permits one attempt. `connect_retry_interval` applies between
 attempts, not before the first. Recovery is a pre-send check on an eligible idle
 session; it never replays an interrupted statement, result fetch or commit.
 Recovery and the subsequent request share the command timeout. Without one,
-recovery uses the connection timeout.
+recovery uses the connection timeout. If that budget expires before or during
+an attempt, or the next retry interval cannot fit, recovery returns
+`Error::TimeoutError` rather than `Error::SessionRecoveryFailed`.
 
 The dead local transport is synchronously aborted before opening a replacement.
 Failed recovery logins also abort their replacement transport without awaiting

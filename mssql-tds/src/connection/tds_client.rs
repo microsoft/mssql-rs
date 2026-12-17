@@ -1001,9 +1001,6 @@ impl TdsClient {
             Duration::from_secs(client_context.connect_retry_interval as u64);
         let transport_context = client_context.transport_context.clone();
 
-        let mut last_error: Option<Error> = None;
-        let mut attempts = 0;
-
         for attempt in 0..connect_retry_count {
             // Wait before retry (not before first attempt)
             if attempt > 0 {
@@ -1047,7 +1044,6 @@ impl TdsClient {
                 .min(remaining.as_secs().max(1) as u32);
 
             info!(attempt, "Attempting reconnection");
-            attempts += 1;
             // `connect_timeout` above only bounds the TCP-connect step inside
             // `connect_with_transport_context`; DNS resolution ahead of it is
             // otherwise unbounded here. Wrap the whole attempt (DNS through
@@ -1113,16 +1109,24 @@ impl TdsClient {
                         return Err(e);
                     }
                     info!(attempt, "Reconnection attempt failed");
-                    last_error = Some(e);
+                    // msodbcsql ConnectionRecoveryManager::Wait distinguishes a
+                    // statement deadline from exhaustion, even on the last attempt.
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if attempt + 1 == connect_retry_count {
+                        return Err(Error::SessionRecoveryFailed {
+                            attempts: connect_retry_count,
+                            message: e.to_string(),
+                        });
+                    }
                 }
             }
         }
 
-        // All attempts exhausted
-        let message = last_error
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "Deadline exceeded".to_string());
-        Err(Error::SessionRecoveryFailed { attempts, message })
+        Err(Error::TimeoutError(crate::error::TimeoutErrorType::String(
+            "Insufficient time to complete session recovery".into(),
+        )))
     }
 
     /// Adopts a freshly recovered session: swaps in the new transport, settings,

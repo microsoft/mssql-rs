@@ -337,10 +337,11 @@ To select just this test executable:
 ### Session recovery diagnostics
 
 `session_recovery_test` uses a loopback relay to break an idle connection and
-refuse reconnects. The comparison checks `08S01` followed by `IMC01` on two
-successive calls. Set `ODBC_TEST_SERVER` to a direct TCP endpoint and supply
+refuse reconnects. Two successive calls must each report `08S01` followed by
+`IMC01` on exhaustion, or only `HYT00` when the query deadline prevents the
+next retry. Set `ODBC_TEST_SERVER` to a direct TCP endpoint and supply
 `ODBC_TEST_UID` and `ODBC_TEST_PWD`; a full connection-string override, named
-instance or integrated login skips this case.
+instance or integrated login skips these cases.
 
 ### Windows (requires Administrator)
 

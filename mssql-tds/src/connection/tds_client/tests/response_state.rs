@@ -1055,7 +1055,7 @@ async fn reconnect_aborts_old_transport_without_waiting_for_graceful_shutdown() 
     let result = client.reconnect(Duration::ZERO, None).await;
     assert!(matches!(
         result,
-        Err(crate::error::Error::SessionRecoveryFailed { attempts: 0, .. })
+        Err(crate::error::Error::TimeoutError(_))
     ));
     assert!(client.is_connection_dead());
     assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -1113,6 +1113,38 @@ async fn reconnect_count_is_the_total_number_of_attempts_not_additional_retries(
 }
 
 #[tokio::test]
+async fn recovery_without_time_for_the_next_retry_reports_timeout() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = create_test_client();
+    client.transport.mark_known_dead();
+    client.recovery_context.session_recovery_negotiated = true;
+    let context = client.recovery_context.client_context.as_mut().unwrap();
+    context
+        .prepare_datasource(&format!("tcp:{},{}", address.ip(), address.port()))
+        .unwrap();
+    context.connect_retry_count = 2;
+    context.connect_retry_interval = 10;
+    context.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
+    let server = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 0x12);
+    };
+    let (served, result) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), server),
+        client.check_and_reconnect(Some(2), None),
+    );
+    served.expect("the first attempt must send PRELOGIN");
+    let err = result.unwrap_err();
+    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert_eq!(client.requests_admitted(), 0);
+    assert!(client.is_session_recovery_enabled());
+}
+
+#[tokio::test]
 async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1140,10 +1172,8 @@ async fn bulk_load_recovery_uses_remaining_lookahead_budget() {
     })
     .await
     .expect("recovery must finish within the remaining subsecond budget");
-    assert!(matches!(
-        result,
-        Err(crate::error::Error::SessionRecoveryFailed { attempts: 1, .. })
-    ));
+    assert!(matches!(result, Err(crate::error::Error::TimeoutError(_))));
+    assert_eq!(client.requests_admitted(), 0);
     assert!(Instant::now() >= deadline);
 
     assert!(matches!(

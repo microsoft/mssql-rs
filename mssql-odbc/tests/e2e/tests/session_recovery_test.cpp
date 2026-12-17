@@ -17,6 +17,7 @@
 #include "odbc_concurrent_test.h"
 
 #include <chrono>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -238,9 +239,8 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
 }
 
-// Benefits-from-mock-tds: count the recovery attempts independently of the
-// diagnostics. The relay refuses the connection before login.
-TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
+static void CheckRecoveryDiagnostics(SQLHENV env, const char* retries, const char* interval,
+                                     SQLULEN timeout, std::initializer_list<const char*> states) {
     const auto& config = ODBCTestConfig::Instance();
     if (!config.HasSqlAuth() || config.HasConnStr() ||
         config.Server().find('\\') != std::string::npos) {
@@ -248,24 +248,23 @@ TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
     }
 
     TcpPauseProxy proxy(config.Server());
-    lifecycle::Connection victim(env_);
+    lifecycle::Connection victim(env);
     std::string error;
     const auto connection = lifecycle::ConnStrWith(
         lifecycle::BaseConnStr(), {{"Server", "127.0.0.1," + std::to_string(proxy.Port())},
-                                   {"ConnectRetryCount", "1"}, {"ConnectRetryInterval", "1"}});
+                                   {"ConnectRetryCount", retries}, {"ConnectRetryInterval", interval}});
     ASSERT_TRUE(victim.Open(connection, error)) << error;
     SQLCHAR version[32] = {};
     ASSERT_SQL_OK(SQLGetInfoA(victim.dbc(), SQL_DRIVER_VER, version, sizeof(version), nullptr),
                   SQL_HANDLE_DBC, victim.dbc());
-    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    testing::Test::RecordProperty("driver_version", reinterpret_cast<const char*>(version));
     ASSERT_TRUE(lifecycle::CheckToken(victim.stmt(), 42, error)) << error;
-    // On retail a refused connect can take the full login timeout. Let it
-    // finish before the query timeout, which would report HYT00 instead.
+    // A refused connect can take the full login timeout on retail.
     ASSERT_SQL_OK(SQLSetConnectAttr(victim.dbc(), SQL_ATTR_LOGIN_TIMEOUT,
                                     reinterpret_cast<SQLPOINTER>(3), 0),
                   SQL_HANDLE_DBC, victim.dbc());
     const auto stmt = victim.stmt();
-    ASSERT_SQL_OK(SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(15), 0),
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(timeout), 0),
                   SQL_HANDLE_STMT, stmt);
     proxy.BreakIdleConnection();
 
@@ -279,7 +278,7 @@ TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
         SQLTCHAR state[6] = {};
         SQLINTEGER native = 0;
         SQLSMALLINT record = 1;
-        for (const char* expected : {"08S01", "IMC01"}) {
+        for (const char* expected : states) {
             ASSERT_SQL_OK(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native, nullptr,
                                         0, nullptr),
                           SQL_HANDLE_STMT, stmt);
@@ -290,6 +289,17 @@ TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
         EXPECT_EQ(SQL_NO_DATA, SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native,
                                              nullptr, 0, nullptr));
     }
+}
+
+// Benefits-from-mock-tds: count the recovery attempts independently of the
+// diagnostics. The relay refuses the connection before login.
+TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
+    CheckRecoveryDiagnostics(env_, "1", "1", 15, {"08S01", "IMC01"});
+}
+
+// Benefits-from-mock-tds: verify that the second login never starts.
+TEST_F(ODBCTest, RecoveryQueryDeadlineReportsOnlyHYT00) {
+    CheckRecoveryDiagnostics(env_, "2", "10", 5, {"HYT00"});
 }
 
 // Without session recovery, the first execute after a KILL reads the reset

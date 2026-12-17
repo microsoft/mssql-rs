@@ -74,7 +74,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      parallel, so a test that reads shared server state, such as a catalog or tempdb's temporary
      objects, can block or deadlock (Msg 1205) with another test's DDL. The `system_health`
      session's `xml_deadlock_report` names the resource.
-   - **Recovery / generation:** cross best-effort cleanup with failure before admission
+   - **Recovery / generation:** cross the attempt limit with a deadline that prevents the
+     first attempt, rules out the next interval or interrupts the final attempt. Compare
+     the full diagnostic sequence with actual retry exhaustion. Cross best-effort cleanup
+     with failure before admission
      (including unwrapped login errors) and after dispatch. Count logins and commands
      and check which diagnostic and handle survive. Check recovery triggered by the call itself or by a sibling in between,
      and state captured under the old connection generation reused afterwards.
