@@ -6,17 +6,18 @@
 //!
 //! Server, instance and host names, IP addresses, named pipe paths and
 //! Kerberos SPNs identify the endpoint and are shown as they are; every report
-//! begins with a warning that it may hold them. Database and user names are
-//! pseudonymized by default: they become opaque labels such as `database-1`.
-//! A label stands for one value throughout one run, so equal values stay
-//! visibly equal, but labels mean nothing across runs. Free text (error
-//! messages) gets the same labels wherever a known database or user name
-//! appears as a whole word; anything else in it is flagged for review rather
-//! than trusted. With local detail requested, database and user names are
-//! shown as they are too.
+//! begins with a warning that it may hold them. Database and user names, and
+//! file paths (a Kerberos credentials cache's), are pseudonymized by default:
+//! they become opaque labels such as `database-1`. A label stands for one
+//! value throughout one run, so equal values stay visibly equal, but labels
+//! mean nothing across runs. Free text (error messages) gets the same labels
+//! wherever a known database or user name or path appears as a whole word;
+//! anything else in it is flagged for review rather than trusted. With local
+//! detail requested, they are shown as they are too.
 //!
-//! Certificate subject or SAN names and file paths are pseudonymized the same
-//! way (`file-1`). (`-F`, the host name the server certificate must carry,
+//! Certificate subject or SAN names and connection-option file paths are
+//! pseudonymized the same way (`certificate-1`, `file-1`). (`-F`, the host
+//! name the server certificate must carry,
 //! names the endpoint and is shown as it is.)
 
 use std::collections::HashMap;
@@ -41,6 +42,8 @@ pub enum Category {
     /// A name read from the server's certificate (its subject or alternative
     /// names): shown only with local detail.
     CertificateName,
+    /// A file path.
+    Path,
 }
 
 impl Category {
@@ -57,6 +60,7 @@ impl Category {
             Category::User => Some("user"),
             Category::File => Some("file"),
             Category::CertificateName => Some("certificate"),
+            Category::Path => Some("path"),
         }
     }
 }
@@ -70,7 +74,8 @@ pub struct Redactor {
     /// (category, case-folded value) to label.
     labels: HashMap<(Category, String), String>,
     counts: HashMap<Category, usize>,
-    /// Every value seen, with its label, for redacting free text.
+    /// Every value seen that free text can name, with its label, for
+    /// redacting free text.
     known: Vec<(String, String)>,
 }
 
@@ -117,7 +122,9 @@ impl Redactor {
         *count += 1;
         let label = format!("{prefix}-{count}");
         self.labels.insert(key, label.clone());
-        self.known.push((value.to_string(), label.clone()));
+        if named_in_text(category, value) {
+            self.known.push((value.to_string(), label.clone()));
+        }
         label
     }
 
@@ -130,14 +137,7 @@ impl Redactor {
         if self.reveal {
             return text.to_string();
         }
-        // A value with no letter or digit (`-S .`) names nothing in free
-        // text and would match every `.`; its structured fields still get
-        // their label.
-        let mut known: Vec<&(String, String)> = self
-            .known
-            .iter()
-            .filter(|(value, _)| value.chars().any(char::is_alphanumeric))
-            .collect();
+        let mut known: Vec<&(String, String)> = self.known.iter().collect();
         known.sort_by_key(|(value, _)| std::cmp::Reverse(fold(value).chars().count()));
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
@@ -162,6 +162,22 @@ impl Redactor {
     }
 }
 
+/// Whether free text can name `value`, so that [`Redactor::text`] replaces it;
+/// its structured fields get their label either way. A name needs a letter or
+/// digit: `-S .` would match every period. So does a path, or else a separator
+/// and a character other than a dot or separator: the Kerberos library's words
+/// quote a file such as `/---` as it is, but `.`, `..`, `-` or `/` alone
+/// (`KRB5CCNAME=FILE:.`) could be any message's own punctuation, and none of
+/// them identifies anything.
+fn named_in_text(category: Category, value: &str) -> bool {
+    value.chars().any(char::is_alphanumeric)
+        || (category == Category::Path
+            && value.chars().any(std::path::is_separator)
+            && value
+                .chars()
+                .any(|c| c != '.' && !std::path::is_separator(c)))
+}
+
 /// A word boundary is any character that is not alphanumeric or `_`, so `sa`
 /// is a word in `user 'sa'` but not in `usage`, and `10.0.0.1` is not one in
 /// `10.0.0.12`.
@@ -182,7 +198,12 @@ fn fold(value: &str) -> String {
 
 /// The length in bytes of the start of `text` that is `value`,
 /// case-insensitively, when a word boundary follows it. It is measured in
-/// `text`, as a case form of `value` may differ from it in length.
+/// `text`, as a case form of `value` may differ from it in length. A value
+/// ending with a path separator, as a directory given with one does
+/// (`DIR:/home/alice/cache/`), is matched before a name in it too, as the
+/// Kerberos library quotes a file there (`/home/alice/cache/primary`): the
+/// length is then the directory's alone, so that its label is followed by
+/// the separator and the name.
 fn word_at_start(text: &str, value: &str) -> Option<usize> {
     let target: Vec<char> = value.chars().flat_map(folded).collect();
     if target.is_empty() {
@@ -198,11 +219,11 @@ fn word_at_start(text: &str, value: &str) -> Option<usize> {
         }
         if matched == target.len() {
             let end = at + c.len_utf8();
-            return text[end..]
-                .chars()
-                .next()
-                .is_none_or(|n| !is_word(n))
-                .then_some(end);
+            if text[end..].chars().next().is_none_or(|n| !is_word(n)) {
+                return Some(end);
+            }
+            let directory = text[..end].trim_end_matches(std::path::is_separator);
+            return (directory.len() < end && !directory.is_empty()).then_some(directory.len());
         }
     }
     None
@@ -271,6 +292,25 @@ mod tests {
         );
     }
 
+    /// A Kerberos library names a cache file in its own words, after a type
+    /// prefix or a space; both get the path's label.
+    #[test]
+    fn paths_get_their_label_wherever_a_message_quotes_them() {
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "/tmp/krb5cc_1000"), "path-1");
+        assert_eq!(
+            r.text(
+                "No credentials (default cache: FILE:/tmp/krb5cc_1000) (filename: /tmp/krb5cc_1000)"
+            ),
+            "No credentials (default cache: FILE:path-1) (filename: path-1)"
+        );
+        assert_eq!(
+            r.text("/tmp/krb5cc_10000"),
+            "/tmp/krb5cc_10000",
+            "another file"
+        );
+    }
+
     #[test]
     fn redacting_preserves_unrelated_unicode() {
         let mut r = Redactor::new(false);
@@ -325,5 +365,67 @@ mod tests {
             r.text("Login failed (error 18456). dba refused . (os error 10061)."),
             "Login failed (error 18456). user-1 refused . (os error 10061)."
         );
+    }
+
+    /// A path with no letter or digit is still replaced wherever a message
+    /// quotes it, as the Kerberos library's words quote a cache's file.
+    #[test]
+    fn a_path_without_letters_or_digits_is_matched_in_text() {
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "/---"), "path-1");
+        assert_eq!(
+            r.text("Credentials cache permissions incorrect (filename: /---)"),
+            "Credentials cache permissions incorrect (filename: path-1)"
+        );
+    }
+
+    /// A directory given with a trailing separator (`DIR:/home/alice/cache/`)
+    /// is quoted with a file name right after it, as MIT krb5 quotes a
+    /// collection's primary file: the directory gets its label, and the
+    /// separator and the name follow it. The directory's name alone, without
+    /// its separator, is a word of the message's own and stays.
+    #[test]
+    fn a_directory_with_a_trailing_separator_is_matched_before_a_file_in_it() {
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "/home/alice/cache/"), "path-1");
+        assert_eq!(
+            r.text("/home/alice/cache/primary contains invalid filename"),
+            "path-1/primary contains invalid filename"
+        );
+        assert_eq!(
+            r.text("Credential cache directory /home/alice/cache/ does not exist"),
+            "Credential cache directory path-1 does not exist"
+        );
+        assert_eq!(
+            r.text("/home/alice/cachet/primary"),
+            "/home/alice/cachet/primary"
+        );
+
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::Path, "cache/"), "path-1");
+        assert_eq!(
+            r.text("No credentials cache found (filename: cache/primary)"),
+            "No credentials cache found (filename: path-1/primary)"
+        );
+    }
+
+    /// A path of punctuation that could be a message's own (`FILE:.`) gets its
+    /// label in fields, but the message's punctuation stays as it is; a name
+    /// without a letter or digit names nothing in text, separator or not.
+    #[test]
+    fn a_path_that_could_be_punctuation_is_not_matched_in_text() {
+        for path in [".", "..", "-", "/"] {
+            let mut r = Redactor::new(false);
+            assert_eq!(r.name(Category::Path, path), "path-1");
+            for text in [
+                "The client's Kerberos credential cache could not be read (KRB5_CC_IO).",
+                "Login failed for user ''. Retry - or see https://aka.ms/sqlcmd ...",
+            ] {
+                assert_eq!(r.text(text), text, "{path:?}");
+            }
+        }
+        let mut r = Redactor::new(false);
+        assert_eq!(r.name(Category::User, "/---"), "user-1");
+        assert_eq!(r.text("user /---"), "user /---");
     }
 }

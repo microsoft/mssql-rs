@@ -116,6 +116,28 @@ fn reuses_prepared_requires_a_live_handle_on_a_live_connection() {
     assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
 }
 
+/// Inside the liveness check interval the pre-send check neither polls nor
+/// recovers a closed socket, so the prediction keeps the live handle too; once
+/// the interval ends, both recover.
+#[tokio::test]
+async fn reuses_prepared_follows_the_liveness_check_interval() {
+    let mut client = create_throttled_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    let statement = PreparedStatement::materialized_for_test("SELECT 1", sid(5));
+    client.transport.close_transport().await.unwrap();
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
+
+    assert!(client.reuses_prepared(&statement));
+    assert_eq!(client.check_and_reconnect(Some(1), None).await.unwrap(), Duration::ZERO);
+    assert!(client.reuses_prepared(&statement));
+
+    client.expire_liveness_check_for_test();
+    assert!(!client.reuses_prepared(&statement));
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+}
+
 #[test]
 fn reuses_prepared_does_not_poll_a_busy_connection() {
     let mut client = create_test_client();

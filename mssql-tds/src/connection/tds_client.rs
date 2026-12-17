@@ -62,6 +62,7 @@ mod bulk_load;
 mod diagnostics;
 mod execute;
 mod lifecycle;
+mod liveness;
 mod prepared;
 mod prepared_batch;
 mod response;
@@ -1039,7 +1040,7 @@ impl TdsClient {
             &login_session_state_tokens,
         );
 
-        Self {
+        let mut client = Self {
             transport,
             negotiated_settings,
             execution_context,
@@ -1092,7 +1093,10 @@ impl TdsClient {
             streamed_write_state: StreamedWriteState::Idle,
             #[cfg(feature = "test-util")]
             reset_ack_filter: None,
-        }
+        };
+        // Login just read a complete response.
+        client.start_response_clock();
+        client
     }
 
     /// Attempt to reconnect a dead connection by replaying session state, under
@@ -1171,6 +1175,7 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
@@ -1725,7 +1730,9 @@ impl TdsClient {
     /// returns `Duration::ZERO`:
     /// - session recovery was negotiated at login, and the server offered a
     ///   retry count (`connect_retry_count > 0`); and
-    /// - the underlying socket is actually dead (a non-blocking poll).
+    /// - the connection is found dead: known dead, or dead by a non-blocking
+    ///   poll that [`ClientContext::liveness_check_interval`] can skip right
+    ///   after a response (see `connection_found_dead`).
     ///
     /// `timeout_sec` is the overall budget for recovery **and** the subsequent
     /// execution, matching ODBC's `CheckOrRecoverConnection` (which deducts
@@ -1833,10 +1840,7 @@ impl TdsClient {
             return Ok(self.admit(Duration::ZERO));
         }
 
-        // Non-blocking poll — returns immediately. Skipped once the verdict is
-        // already in: a session retired by a fatal ERROR token or a failed drain
-        // stays unusable however healthy its socket still looks.
-        if !known_dead && !self.transport.is_connection_dead() {
+        if !self.connection_found_dead() {
             return Ok(self.admit(Duration::ZERO));
         }
 

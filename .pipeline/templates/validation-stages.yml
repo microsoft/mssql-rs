@@ -648,10 +648,8 @@ stages:
                 SQL_PASSWORD: $(SQL_PASSWORD)
       - script: |
           set -euo pipefail
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          brew install unixodbc
+          bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
+          bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
         displayName: 'Install ODBC C++ e2e dependencies (macOS)'
         condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
       - script: |

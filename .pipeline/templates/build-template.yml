@@ -410,10 +410,8 @@ steps:
       displayName: Expose CMake for JS source dependencies
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - bash: |
-        set -e
-        if ! command -v cmake >/dev/null 2>&1; then
-          brew install cmake
-        fi
+        set -euo pipefail
+        bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
       displayName: Install CMake for JS source dependencies
   - bash: |
       set -e

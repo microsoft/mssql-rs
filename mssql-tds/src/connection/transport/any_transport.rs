@@ -548,6 +548,22 @@ impl AnyTransport {
             Self::Dynamic(transport) => transport.mark_known_dead(),
         }
     }
+
+    pub(crate) fn last_response_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Network(transport) => TdsTransport::last_response_at(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.last_response_at(),
+        }
+    }
+
+    pub(crate) fn restart_response_clock(&mut self, at: std::time::Instant) {
+        match self {
+            Self::Network(transport) => TdsTransport::restart_response_clock(transport, at),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.restart_response_clock(at),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-util", fuzzing))]

@@ -120,7 +120,13 @@ Chocolatey by evaluating downloaded scripts or bypassing execution policy.
 
 The harness is always built from the candidate tree (it does not exist at the
 baseline commit); only the `mssql-tds` *source* is swapped, so the harness, Criterion
-version, and toolchain stay constant. `SQL_SERVER` and `SQL_PASSWORD` are injected
+version, and toolchain stay constant. For both builds, the runners temporarily limit
+the workspace to the harness and `mssql-tds` and drop `mssql-tds`'s dev-dependencies,
+so newer sibling crates cannot request `mssql-tds` features the baseline lacks. Both
+manifests are restored afterwards. `scripts/test_perf_lab_runner.py` covers this
+without a SQL Server.
+
+`SQL_SERVER` and `SQL_PASSWORD` are injected
 by the lab template. The baseline commit is advanced via a pull request that edits
 `perf-lab/baseline-commit.txt`; see [`perf-lab/MONITORING.md`](perf-lab/MONITORING.md)
 for how the weekly runs are triaged and when the baseline may be advanced.
