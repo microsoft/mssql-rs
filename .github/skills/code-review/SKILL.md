@@ -597,6 +597,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
+- **Mock parsers, encoders, split responses, and knobs must be checked at every caller and exit.**
+  When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or exposes a
+  carved knob, audit each connection loop, delayed exit, packet-type arm, and handler against
+  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

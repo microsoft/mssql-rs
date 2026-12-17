@@ -20,6 +20,55 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
+- **Propagate framing and header parse errors on every connection path, and never silently ignore
+  accepted packet types.** Whenever a packet-header or frame parser rejects malformed peer input,
+  every connection loop, pre-handshake reader, and mid-delay attention reader must propagate the
+  error to close the connection rather than returning `Ok(None)` or continuing with unconsumed
+  bytes pinned at the head of the buffer. Similarly, never accept a request packet type in the
+  header parser without a live response or disconnect path, and reject unexpected packet types in
+  the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls clients. Pin
+  each path and unexpected packet type with a socket-level test asserting immediate EOF.
+- **Continue in-flight packet numbering and route every cancellation exit through response
+  finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
+  that finishes that response — normal completion and an interrupting `Attention` acknowledgment
+  alike — must continue from `next_id` rather than restarting packet numbering at `1`. Likewise,
+  delayed `Attention` exits must flow through the same post-dispatch finalization (such as
+  prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and asserting packet bounds) instead of
+  early-returning past it, without duplicating an acknowledgment already flushed in an earlier
+  partial write. Test delayed partial responses interrupted by `Attention` through a
+  packet-sequence oracle (single- and multi-packet prefixes), and cross `RESETCONNECTION` with
+  delays and `Attention` across every request kind.
+- **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
+  spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
+  `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a
+  leading byte. Ask whether an oversized or truncated declared length can be accepted as valid,
+  and test lengths `0`, `N - 1`, `N`, and `N + 1` (both in-bounds and extending past the buffer).
+- **Never truncate length prefixes with `as u8` or `as u16`, and enforce declared spec/metadata
+  maxima.** Every serialized string, column count, row-value length, and token-body length
+  (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`, `USHORTCHARBINLEN`) must convert via `try_from` /
+  checked arithmetic and enforce the spec's or declared `COLMETADATA`'s maximum width (such as
+  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding) rather
+  than only the integer field's max (`u16::MAX`). Public setters whose values flow into narrow
+  wire fields must validate those limits before mutating state. Ask whether a value between the
+  declared metadata limit and the integer type's max, or a supplementary-character string whose
+  `chars().count()` fits, can still overflow its UTF-16 code-unit or byte bound, and test `max`
+  BMP, `max + 1` BMP, and supplementary characters crossing `max`.
+- **Bound every sequential or nested length-prefixed sub-block by its own declared length.**
+  Never skip a sub-block's length field with a fixed offset addition and decode from the enclosing
+  slice; read the length field and slice the sub-block to `[header..header + declared_len]` with
+  checked arithmetic before reading inner fields. Test declared length `0` followed by valid
+  trailing bytes, a length shorter than the inner field, and a length extending past the outer
+  buffer.
+- **Thread the completion-token family and failure status through every statement and procedure
+  branch.** When a response builder is parameterized by completion token (`DONE` for batches vs
+  `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch that closes a statement —
+  leading errors, terminal errors, and row sets alike — must emit that parameter rather than
+  calling a hard-coded `DONE` helper or early-returning a batch builder unless a recorded SQL
+  Server trace in `docs/protocols/spec-ambiguities.md` proves that divergence, and an enclosing
+  `DONEPROC` must carry `DONE_ERROR` when the procedure ended in a terminal error (while staying
+  `0x0000` when a succeeding result set followed a non-terminal error). Test each error and
+  result-set combination (including first-set terminal errors) under both batch and procedure
+  contexts.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the
@@ -41,9 +90,21 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 - When adding or changing a configuration knob (delays, close-after, errors, info tokens, TLS,
   redirection, session recovery, or explicit fault injection), test its combinations with other
-  knobs acting on the same response path. Each row asserts both effects, and unsupported
-  combinations fail loudly instead of silently dropping one effect. A setter that resets other
-  settings documents that behavior, and a test pins it.
+  knobs acting on the same response path — including the unregistered fallback path. Each row
+  asserts both effects, and unsupported combinations fail loudly without mutating state instead of
+  silently dropping one effect. For any response-replacing setter, audit every field already
+  registered on the same key (columns, rows, info tokens, errors, metadata, following sets,
+  trailing info) and test each incompatible field class for rejection. A setter that resets other
+  settings documents that behavior, and a test pins it; whenever a knob's default changes, update
+  sibling binding docstrings (e.g., `mssql-mock-tds-py`) alongside the crate docs.
+- **Wire every public configuration knob end-to-end.** Do not expose a public setter or registry
+  control whose stored value is never read by the server's active request handler (including when
+  carving a multi-PR change, even when a doc comment scopes it to a future feature not yet landed
+  — defer the setter and ahead-of-code doc comments to the PR that implements its handler). Ask
+  which active request handler reads each new setter, whether its doc comments match the code at
+  this commit, and whether it works on both registered and unregistered requests, and test the
+  observable wire response through the server processor alongside sibling knobs (delays,
+  close-after, reset ack) rather than only on the registry or token builders in isolation.
 - Keep package-facing inventory tables and limitations in
   [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
   supported behavior, using absolute links.

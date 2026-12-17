@@ -36,6 +36,15 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      pre-existing but empty, so existence is recorded separately from content), missing vs
      present values, each stored value type (including forms a convenience reader rewrites,
      such as expandable strings), and sibling entries that cleanup must preserve.
+     For fixed-width options, headers, or TLV fields of spec length `N`, cross lengths `0`,
+     `N - 1`, `N`, and `N + 1` (both fitting inside the buffer and overrunning its end) rather
+     than holding the declared length at `N`. For sequential or nested length-prefixed sub-blocks,
+     cross declared length `0` with trailing valid bytes, a length shorter than the inner field,
+     and a length overrunning the outer buffer. For length-prefixed UTF-16 wire strings and token
+     bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
+     whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`. For
+     parameterized token emitters (such as batch `DONE` vs procedure `DONEINPROC`), cross every
+     error branch (leading and terminal) with every completion-token context.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's
