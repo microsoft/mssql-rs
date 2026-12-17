@@ -108,6 +108,77 @@ stages:
       name: GenerateSqlCredential
       displayName: Generate SQL credential generation ID
       condition: and(succeeded(), ne(variables['SetDuplicateState.skipDuplicate'], 'true'))
+  # TEMP probe (revert before merge): can the Azure Pipelines checkout token
+  # post, edit and delete a PR comment? Never prints the token.
+  - job: TEMP_Checkout_Token_Probe
+    displayName: TEMP checkout token probe
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    continueOnError: true
+    pool:
+      name: ${{ parameters.utilPoolName }}
+      demands:
+        - imageOverride -equals ${{ parameters.linuxImage }}
+    steps:
+    - checkout: self
+      fetchDepth: 1
+      persistCredentials: true
+    - bash: |
+        set -uo pipefail
+        echo "extraheader keys:"; git config --name-only --get-regexp 'http\..*extraheader' || true
+        python3 -I - <<'PY'
+        import base64, json, re, subprocess, urllib.error, urllib.request
+        raw = subprocess.run(["git", "config", "--get-all", "http.https://github.com/.extraheader"],
+                             capture_output=True, text=True).stdout.strip().splitlines()
+        print("header count", len(raw))
+        token = None
+        for line in raw:
+            m = re.match(r"AUTHORIZATION:\s*(\w+)\s+(\S+)", line, re.I)
+            if not m:
+                print("unparsed header, scheme unknown"); continue
+            print("scheme", m.group(1).lower())
+            if m.group(1).lower() == "basic":
+                user, _, pw = base64.b64decode(m.group(2)).decode().partition(":")
+                print("basic user", user); token = pw
+            else:
+                token = m.group(2)
+        if not token:
+            raise SystemExit("no token found")
+        prefix = token.split("_", 1)[0] + "_" if "_" in token[:5] else "(no prefix)"
+        print("token length", len(token), "prefix", prefix)
+        def call(method, path, body=None):
+            req = urllib.request.Request("https://api.github.com" + path, method=method,
+                data=None if body is None else json.dumps(body).encode(),
+                headers={"Authorization": f"token {token}", "Accept": "application/vnd.github+json",
+                         "User-Agent": "mssql-rs-token-probe", "X-GitHub-Api-Version": "2022-11-28"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    h = r.headers; data = r.read()
+                    print(method, path, r.status, "| expires:", h.get("github-authentication-token-expiration"),
+                          "| scopes:", h.get("x-oauth-scopes"), "| accepted:", h.get("x-accepted-github-permissions"))
+                    return json.loads(data or b"null")
+            except urllib.error.HTTPError as e:
+                print(method, path, e.code, "| accepted:", e.headers.get("x-accepted-github-permissions"),
+                      "| body:", e.read(300).decode("utf-8", "replace").replace("##", "# #"))
+            except Exception as e:
+                print(method, path, "error", type(e).__name__)
+            return None
+        pr = "/repos/microsoft/mssql-rs/issues/1083"
+        comments = call("GET", pr + "/comments?per_page=100")
+        if comments is not None:
+            print("comment count", len(comments))
+        created = call("POST", pr + "/comments",
+                       {"body": "<!-- ado-coverage-report -->\nprobe, will be deleted"})
+        if created:
+            print("created id", created["id"], "author", created["user"]["login"], created["user"]["type"])
+            cid = created["id"]
+            edited = call("PATCH", f"/repos/microsoft/mssql-rs/issues/comments/{cid}",
+                          {"body": "<!-- ado-coverage-report -->\nprobe, edited, will be deleted"})
+            if edited:
+                print("edited author", edited["user"]["login"], "updated", edited["updated_at"])
+            call("DELETE", f"/repos/microsoft/mssql-rs/issues/comments/{cid}")
+        call("GET", "/repos/microsoft/mssql-rs/pulls/1083")
+        PY
+      displayName: TEMP probe checkout token against GitHub comments API
 - stage: Build
   displayName: Build Stage
   variables:
