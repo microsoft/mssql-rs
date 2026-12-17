@@ -171,45 +171,7 @@ stages:
           enableOdbcE2E: true
           runSqlPoolKeyTests: true
           runRecoveryAuthTests: true
-      - pwsh: |
-          $ErrorActionPreference = 'Stop'
-          $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
-          python -m venv $venv
-          if ($LASTEXITCODE -ne 0) { throw "Python virtualenv creation failed (exit $LASTEXITCODE)" }
-          $python = Join-Path $venv 'Scripts\python.exe'
-          $scripts = Join-Path $venv 'Scripts'
-          $env:VIRTUAL_ENV = $venv
-          $env:PATH = "$scripts;$env:PATH"
-          & $python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
-          if ($LASTEXITCODE -ne 0) { throw "Python test dependencies failed to install (exit $LASTEXITCODE)" }
-          Push-Location mssql-py-core
-          try {
-            maturin develop
-            if ($LASTEXITCODE -ne 0) { throw "mssql-py-core build failed (exit $LASTEXITCODE)" }
-            & $python tests/run_platform_lifecycle_tests.py
-            if ($LASTEXITCODE -ne 0) { throw "Cross-platform Python lifecycle tests failed (exit $LASTEXITCODE)" }
-          }
-          finally {
-            Pop-Location
-          }
-        displayName: Run Python lifecycle tests (Windows)
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        timeoutInMinutes: 20
-        env:
-          SQL_SERVER: localhost,1433
-          SQL_DATABASE: master
-          DB_USERNAME: sa
-          SQL_PASSWORD: $(SQL_PASSWORD)
-          TRUST_SERVER_CERTIFICATE: 'true'
-      - task: PublishTestResults@2
-        displayName: Publish Python lifecycle test results (Windows)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
-          testRunTitle: $(System.PhaseName)-PythonLifecycle
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: false
+          includePythonLifecycleTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src

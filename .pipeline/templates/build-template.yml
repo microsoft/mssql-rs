@@ -502,7 +502,7 @@ steps:
 
   - ${{ if eq(parameters.includePythonLifecycleTests, true) }}:
     - task: PublishTestResults@2
-      displayName: Publish Python lifecycle test results (macOS)
+      displayName: Publish Python lifecycle test results
       condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       inputs:
         testResultsFormat: JUnit

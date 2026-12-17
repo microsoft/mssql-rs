@@ -9,6 +9,7 @@ import shutil
 import sys
 import tomllib
 from types import SimpleNamespace
+import xml.etree.ElementTree as ET
 
 import pytest
 import yaml
@@ -27,6 +28,13 @@ RECOVERY_AUTH_SPEC = importlib.util.spec_from_file_location(
 assert RECOVERY_AUTH_SPEC and RECOVERY_AUTH_SPEC.loader
 recovery_auth_runner = importlib.util.module_from_spec(RECOVERY_AUTH_SPEC)
 RECOVERY_AUTH_SPEC.loader.exec_module(recovery_auth_runner)
+
+_RECOVERY_MODULES = (
+    "test_async_entra_id_token_factory",
+    "test_async_entra_id_connect",
+    "test_async_entra_builtin_credentials",
+    "test_async_entra_recovery",
+)
 
 
 @pytest.fixture
@@ -281,33 +289,6 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
     assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
 
-    recovery = ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py"
-    recovery_script = recovery.read_text(encoding="utf-8")
-    assert "sys.version_info[:2] != (3, 13)" in recovery_script
-    assert "maturin" in recovery_script
-    assert "mssql-mock-tds-py/Cargo.toml" in recovery_script
-    assert "test_async_entra_recovery.py" in recovery_script
-    assert 'suite.get("skipped", "0")' in recovery_script
-
-    template = (ROOT / ".pipeline" / "templates" / "build-template.yml").read_text(
-        encoding="utf-8"
-    )
-    assert "runRecoveryAuthTests" in template
-    assert "UsePythonVersion@0" in template
-    assert "run_recovery_auth_tests.py" in template
-
-    container_template = (
-        ROOT / ".pipeline" / "templates" / "build-template-container.yml"
-    ).read_text(encoding="utf-8")
-    assert "runRecoveryAuthTests" in container_template
-    assert "run_recovery_auth_tests.sh" in container_template
-
-    validation = (
-        ROOT / ".pipeline" / "templates" / "validation-stages.yml"
-    ).read_text(encoding="utf-8")
-    assert validation.count("runRecoveryAuthTests: true") == 3
-
-
 def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
     stages = yaml.safe_load(
         (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
@@ -382,54 +363,67 @@ def test_runner_suite_is_selected_by_ci():
 
 
 def test_recovery_auth_contracts_run_in_existing_platform_jobs():
-    validation = (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(
-        encoding="utf-8"
+    validation = yaml.safe_load(
+        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
     )
-    assert validation.count("runRecoveryAuthTests: true") == 3
+    build = next(stage for stage in validation["stages"] if stage["stage"] == "Build")
+    assert {
+        job["job"]
+        for job in build["jobs"]
+        for step in job.get("steps", [])
+        if step.get("parameters", {}).get("runRecoveryAuthTests")
+    } == {"Build_Linux", "Build_Windows", "Test_MacOS"}
 
-    for name in ("build-template.yml", "build-template-container.yml"):
+    for name, publish_condition in (
+        ("build-template.yml", "succeededOrFailed()"),
+        ("build-template-container.yml", "and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))"),
+    ):
         steps = _template_steps(name)
-        python_version_tasks = [
-            step
-            for step in steps
-            if step.get("task") == "UsePythonVersion@0"
-        ]
-        if name == "build-template-container.yml":
-            assert not python_version_tasks
-        else:
-            assert any(
-                step["inputs"]["versionSpec"] == "3.13" and step["inputs"]["addToPath"] is True
-                for step in python_version_tasks
-            )
-        assert any("run_recovery_auth_tests" in str(step) for step in steps)
+        assert any("run_recovery_auth_tests.py" in str(step) for step in steps)
         publication = next(
             step
             for step in steps
             if step.get("task") == "PublishTestResults@2"
             and "recovery-auth-junit.xml" in step["inputs"]["testResultsFiles"]
         )
-        assert publication["condition"] == "succeededOrFailed()"
+        assert publication["condition"] == publish_condition
         assert publication["inputs"]["failTaskOnFailedTests"] is True
         assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
 
 
+def _write_recovery_report(path, modules=_RECOVERY_MODULES, skipped="test_async_entra_live"):
+    suite = ET.Element("testsuite")
+    for module in (*modules, "test_async_entra_live"):
+        ET.SubElement(suite, "testcase", classname=f"tests.{module}", name="test_pass")
+    case = ET.SubElement(suite, "testcase", classname=f"tests.{skipped}", name="test_skip")
+    ET.SubElement(case, "skipped")
+    ET.ElementTree(suite).write(path, encoding="utf-8")
+
+
 @pytest.mark.parametrize(
-    ("report", "succeeds"),
+    ("modules", "skipped", "error"),
     [
-        ('<testsuites><testsuite tests="204" skipped="0"/></testsuites>', True),
-        ('<testsuites><testsuite tests="204" skipped="1"/></testsuites>', False),
-        ('<testsuites><testsuite tests="0" skipped="0"/></testsuites>', False),
-        ('<testsuites/>', False),
+        (_RECOVERY_MODULES, "test_async_entra_live", None),
+        (_RECOVERY_MODULES, "test_async_entra_recovery", "skipped=['test_async_entra_recovery']"),
+        (_RECOVERY_MODULES[:-1], "test_async_entra_live", "missing=['test_async_entra_recovery']"),
+        ((), "test_async_entra_live", "missing=['test_async_entra_builtin_credentials'"),
     ],
 )
-def test_auth_contract_ci_rejects_skipped_or_empty_execution(tmp_path, report, succeeds):
+def test_auth_contract_ci_checks_each_recovery_module_in_a_mixed_report(tmp_path, modules, skipped, error):
     junit = tmp_path / "auth.xml"
-    junit.write_text(report, encoding="utf-8")
-    if succeeds:
-        recovery_auth_runner.validate_junit(junit)
+    _write_recovery_report(junit, modules, skipped)
+    result = subprocess.run(
+        [
+            sys.executable, str(ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py"),
+            "--verify-report", str(junit),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if error is None:
+        assert result.returncode == 0, result.stderr
     else:
-        with pytest.raises(RuntimeError):
-            recovery_auth_runner.validate_junit(junit)
+        assert result.returncode != 0
+        assert error in result.stderr
 
 
 @pytest.mark.parametrize("with_lifecycle", [False, True])
@@ -439,7 +433,6 @@ def test_recovery_runner_reuses_its_installed_wheel_for_lifecycle(
     recovery = recovery_auth_runner
     marker = str(tmp_path)
     monkeypatch.setattr(recovery, "ROOT", tmp_path)
-    monkeypatch.setattr(recovery.sys, "version_info", (3, 13))
     monkeypatch.setenv("OPENSSL_DIR", marker)
     monkeypatch.setattr(recovery.subprocess, "check_output", lambda *args, **kwargs: marker)
     monkeypatch.delenv("SQL_PASSWORD", raising=False)
@@ -465,7 +458,7 @@ def test_recovery_runner_reuses_its_installed_wheel_for_lifecycle(
         if command[1:3] == ["-m", "pytest"]:
             assert "SQL_PASSWORD" not in env
             report = next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml="))
-            Path(report).write_text('<testsuite tests="1" skipped="0"/>', encoding="utf-8")
+            _write_recovery_report(Path(report))
 
     monkeypatch.setattr(recovery.venv.EnvBuilder, "create", create_venv)
     monkeypatch.setattr(recovery.subprocess, "run", run)
@@ -486,7 +479,6 @@ def test_recovery_runner_reuses_its_installed_wheel_for_lifecycle(
 
 
 def test_recovery_runner_does_not_skip_live_lifecycle_when_password_is_missing(monkeypatch):
-    monkeypatch.setattr(recovery_auth_runner.sys, "version_info", (3, 13))
     monkeypatch.setenv("RUN_PLATFORM_LIFECYCLE_TESTS", "true")
     monkeypatch.delenv("LIFECYCLE_SQL_PASSWORD", raising=False)
 
