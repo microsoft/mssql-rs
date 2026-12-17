@@ -3116,7 +3116,9 @@ impl TdsPacketReader for NetworkTransport {
 
 impl NetworkTransport {
     /// Parses the token `offset` bytes past the read position when it is a
-    /// DONE-family, RETURNSTATUS or INFO token held whole in the current packet.
+    /// DONE-family, RETURNSTATUS, INFO or unencrypted RETURNVALUE token (of a
+    /// type `buffered_return_value_token` supports) held whole in the current
+    /// packet.
     /// Consumes nothing, so a caller can check a run of tokens before committing.
     pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
         crate::io::token_stream::buffered_tail_token(

@@ -1584,6 +1584,159 @@ async fn sync_rpc_tail_leaves_a_cancelled_request_to_async() {
     assert!(client.has_open_batch());
 }
 
+/// A RETURNVALUE token ([MS-TDS] 2.2.7.19) for an unencrypted output parameter.
+/// `rest` is TYPE_INFO's variable part followed by the value.
+fn tail_return_value_bytes(ordinal: u16, name: &str, data_type: TdsDataType, rest: &[u8]) -> Vec<u8> {
+    let name = crate::test_packet_support::encode_utf16_le(name);
+    let mut bytes = vec![TokenType::ReturnValue as u8];
+    bytes.extend_from_slice(&ordinal.to_le_bytes());
+    bytes.push(u8::try_from(name.len() / 2).unwrap());
+    bytes.extend_from_slice(&name);
+    bytes.push(0x01);
+    bytes.extend_from_slice(&0_u32.to_le_bytes());
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.push(data_type as u8);
+    bytes.extend_from_slice(rest);
+    bytes
+}
+
+fn tail_int_return_value_bytes(ordinal: u16, name: &str, value: i32) -> Vec<u8> {
+    let rest = [[4, 4].as_slice(), &value.to_le_bytes()].concat();
+    tail_return_value_bytes(ordinal, name, TdsDataType::IntN, &rest)
+}
+
+/// `sp_prepexec`'s tail after its row set: RETURNVALUE `@handle` = 9, two more
+/// output parameters (one sent unnamed, one NULL), RETURNSTATUS 5 and the
+/// final DONEPROC.
+fn prepexec_tail() -> Vec<u8> {
+    let mut tail = tail_int_return_value_bytes(0, "@handle", 9);
+    tail.extend(tail_int_return_value_bytes(1, "", 42));
+    tail.extend(tail_return_value_bytes(2, "@flag", TdsDataType::BitN, &[1, 0]));
+    tail.push(TokenType::ReturnStatus as u8);
+    tail.extend_from_slice(&5_i32.to_le_bytes());
+    tail.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+    tail
+}
+
+async fn client_before_rpc_tail(
+    packets: &[Vec<u8>],
+    pending_capture: Option<StatementId>,
+) -> TdsClient {
+    let mut client = client_after_last_row(packets).await;
+    client.current_result_set_has_been_read_till_end = true;
+    client.current_result_ended_with_done_in_proc = true;
+    client.pending_capture = pending_capture;
+    client.output_names_by_ordinal = vec![(1, "@named".to_owned())];
+    client
+}
+
+/// What the RPC tail leaves behind for the caller.
+fn rpc_tail_outcome(client: &TdsClient) -> String {
+    format!(
+        "handle={:?} capture={:?} values={:?} status={:?} open={}",
+        client.prepared_handle_for_test(sid(1)),
+        client.pending_capture,
+        client.get_return_values(),
+        client.get_return_status(),
+        client.has_open_batch(),
+    )
+}
+
+/// The buffered tail captures the `sp_prepexec` handle and surfaces every other
+/// output parameter exactly as the async look-ahead does, with and without a
+/// capture armed.
+#[tokio::test]
+async fn sync_rpc_tail_reads_buffered_return_values_like_async() {
+    let payload = [[0xff].as_slice(), &prepexec_tail()].concat();
+    for capture in [Some(sid(1)), None] {
+        let mut sync_client = client_before_rpc_tail(&[tail_packet(&payload, true)], capture).await;
+        assert_eq!(
+            sync_client.try_complete_current_result().unwrap(),
+            CursorPoll::Ready(true),
+            "capture {capture:?}"
+        );
+
+        let mut async_client =
+            client_before_rpc_tail(&[tail_packet(&payload, true)], capture).await;
+        assert!(async_client.complete_current_result().await.unwrap());
+
+        assert_eq!(rpc_tail_outcome(&sync_client), rpc_tail_outcome(&async_client));
+        let values = sync_client.get_return_values();
+        if capture.is_some() {
+            assert_eq!(sync_client.prepared_handle_for_test(sid(1)), Some(9));
+            assert_eq!(values.len(), 2);
+        } else {
+            assert_eq!(sync_client.prepared_handle_for_test(sid(1)), None);
+            assert_eq!(values.len(), 3);
+            assert!(matches!(values[0].value, ColumnValues::Int(9)));
+        }
+        let named = &values[values.len() - 2];
+        assert_eq!((named.param_ordinal, named.param_name.as_str()), (1, "@named"));
+        assert!(matches!(named.value, ColumnValues::Int(42)));
+        assert!(matches!(values[values.len() - 1].value, ColumnValues::Null));
+        assert!(sync_client.pending_capture.is_none());
+        assert_eq!(sync_client.get_return_status(), Some(5));
+        assert!(!sync_client.has_open_batch());
+    }
+}
+
+/// A RETURNVALUE split across packets cannot be read from the buffer: the sync
+/// attempt consumes nothing, and the async path reads the whole tail.
+#[tokio::test]
+async fn sync_rpc_tail_with_a_split_return_value_falls_back_to_async() {
+    let stream = [[0xff].as_slice(), &prepexec_tail()].concat();
+    let second_value = 1 + tail_int_return_value_bytes(0, "@handle", 9).len();
+    for split in [1 + 10, second_value + 3] {
+        let packets = [
+            tail_packet(&stream[..split], false),
+            tail_packet(&stream[split..], true),
+        ];
+        let mut client = client_before_rpc_tail(&packets, Some(sid(1))).await;
+
+        assert_eq!(
+            client.try_complete_current_result().unwrap(),
+            CursorPoll::Pending,
+            "split at {split}"
+        );
+        assert_eq!(client.prepared_handle_for_test(sid(1)), None);
+        assert!(client.get_return_values().is_empty());
+        assert_eq!(client.get_return_status(), None);
+        assert!(client.has_open_batch());
+
+        assert!(client.complete_current_result().await.unwrap());
+        assert_eq!(client.prepared_handle_for_test(sid(1)), Some(9));
+        assert_eq!(client.get_return_values().len(), 2);
+        assert_eq!(client.get_return_status(), Some(5));
+    }
+}
+
+/// An output parameter of a type the buffered parser leaves to the async one
+/// keeps the whole tail on the async path, including the values before it.
+#[tokio::test]
+async fn sync_rpc_tail_leaves_an_unbuffered_return_value_type_to_async() {
+    let mut nvarchar = vec![0x40, 0x1f, 0x09, 0x04, 0xd0, 0x00, 0x34];
+    nvarchar.extend_from_slice(&2_u16.to_le_bytes());
+    nvarchar.extend_from_slice(&[b'x', 0]);
+    let mut payload = vec![0xff];
+    payload.extend(tail_int_return_value_bytes(0, "@handle", 9));
+    payload.extend(tail_return_value_bytes(1, "@text", TdsDataType::NVarChar, &nvarchar));
+    payload.extend(tail_done_bytes(TokenType::DoneProc, DoneStatus::FINAL));
+    let mut client = client_before_rpc_tail(&[tail_packet(&payload, true)], Some(sid(1))).await;
+
+    assert_eq!(
+        client.try_complete_current_result().unwrap(),
+        CursorPoll::Pending
+    );
+    assert_eq!(client.prepared_handle_for_test(sid(1)), None);
+    assert!(client.has_open_batch());
+
+    assert!(client.complete_current_result().await.unwrap());
+    assert_eq!(client.prepared_handle_for_test(sid(1)), Some(9));
+    let values = client.get_return_values();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].param_name, "@text");
+}
+
 #[tokio::test]
 async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
     for synchronous in [false, true] {
