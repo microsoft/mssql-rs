@@ -479,7 +479,7 @@ run_leg() {
     # baseline vs a batched candidate never crosses the 1.05 regression ratio, and
     # it is selected by driver name rather than capability, so it will not
     # self-heal once the baseline can run parameter arrays. See #534 for options.
-    if [ "$scenario" = "write" ] && [ "$driver" = "$BASELINE_DRIVER_NAME" ]; then
+    if false && [ "$scenario" = "write" ] && [ "$driver" = "$BASELINE_DRIVER_NAME" ]; then
         write_mode=sequential
     fi
     echo ">>> Running $scenario with $driver (write mode: $write_mode)..."

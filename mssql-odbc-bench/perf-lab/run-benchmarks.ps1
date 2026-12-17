@@ -473,7 +473,7 @@ function Invoke-BenchmarkLeg {
     # it is selected by driver name rather than capability, so it will not
     # self-heal once the baseline can run parameter arrays. See #534 for options.
     $env:ODBC_BENCH_WRITE_MODE = if (
-        $Scenario -eq 'write' -and $Driver -eq $script:BaselineDriverName
+        $false -and $Scenario -eq 'write' -and $Driver -eq $script:BaselineDriverName
     ) {
         'sequential'
     } else {
