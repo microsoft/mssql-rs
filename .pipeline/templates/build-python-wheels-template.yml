@@ -29,6 +29,12 @@ parameters:
   type: string
   default: ''
   displayName: 'PEP 440 version to stamp into [project].version (empty = do not stamp)'
+# ACES macOS agents have no tool cache for UsePythonVersion@0; there
+# prepare-macos-aces.sh puts a Homebrew Python venv on PATH instead. The wheel
+# is abi3-py310, so the interpreter version does not change its tag.
+- name: usePythonVersionTask
+  type: boolean
+  default: true
 
 steps:
 # Stamp the run's resolved version into [project].version before building so the
@@ -92,7 +98,18 @@ steps:
 
 # Native builds for MacOS (no Windows support)
 # Native builds for MacOS (universal2 = x86_64 + ARM64 in single binary)
-- ${{ if eq(parameters.osType, 'MacOS') }}:
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, false)) }}:
+  # ACES: prepare-macos-aces.sh put a venv first on PATH, where pip --user
+  # (and so pipx) is refused.
+  - script: |
+      set -euo pipefail
+      python3 -m pip install --quiet maturin
+      maturin --version
+      rustup target add x86_64-apple-darwin
+      rustup target add aarch64-apple-darwin
+    displayName: Install maturin and Rust targets
+
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, true)) }}:
   - script: |
       echo "Installing maturin via pipx..."
       python3 -m pip install --user pipx
@@ -111,6 +128,7 @@ steps:
       versionSpec: '${{ parameters.pythonVersions[0] }}'
       addToPath: true
 
+- ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
       echo "Building universal2 abi3 wheel..."
       export PATH="$HOME/.local/bin:$PATH"

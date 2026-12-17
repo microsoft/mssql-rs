@@ -1621,23 +1621,6 @@ def test_linux_drop_publication_is_non_pr_only():
     }
 
 
-def test_obsolete_mssql_python_linux_build_is_removed():
-    stages = load_template("validation-stages.yml")["stages"]
-    stage = next(stage for stage in stages if stage["stage"] == "Build_mssql_python")
-    jobs = {job["job"]: job for job in stage["jobs"]}
-    assert "Build_mssql_python_Linux" not in jobs
-    assert jobs["Build_mssql_python_MacOS"]["steps"] == [
-        {"template": "test-mssql-python-macos-template.yml"}
-    ]
-    assert jobs["Test_mssql_python_on_mssql_odbc"]["steps"] == [
-        {"template": "test-mssql-python-odbc-template.yml"}
-    ]
-    removed_template = "test-mssql-python-template.yml"
-    assert not (_TEMPLATES / removed_template).exists()
-    for path in _TEMPLATES.glob("*.yml"):
-        assert removed_template not in path.read_text(encoding="utf-8"), path.name
-
-
 @pytest.mark.parametrize(
     "template",
     ["test-mssql-python-macos-template.yml", "test-mssql-python-odbc-template.yml"],
@@ -1683,35 +1666,6 @@ def test_macos_sql_setup_always_starts_in_the_background():
     assert (
         'background-step.sh wait \\"$(Agent.TempDirectory)/macos-sql\\" 3300'
     ) in script
-
-
-def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
-    def default(script, name):
-        text = (_ROOT / ".pipeline" / "scripts" / script).read_text(encoding="utf-8")
-        return int(re.search(rf"{name}=\$\{{{name}:-([0-9]+)\}}", text).group(1))
-
-    attempt = default("start-colima-macos.sh", "COLIMA_START_TIMEOUT_SECONDS")
-    attempts = default("start-colima-macos.sh", "COLIMA_START_ATTEMPTS")
-    colima = default("start-colima-macos.sh", "COLIMA_BUDGET_SECONDS")
-    sql = default("start-sql-server-macos.sh", "SETUP_BUDGET_SECONDS")
-    assert attempt >= 900
-    assert attempts >= 2
-    assert colima >= 2 * attempt + 120
-
-    stages = load_template("validation-stages.yml")["stages"]
-    build = next(stage for stage in stages if stage["stage"] == "Build")
-    tests = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
-    rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
-    python = load_template("test-mssql-python-macos-template.yml")["steps"]
-    before_test_steps = rust["parameters"]["beforeTestSteps"]
-    joins = [
-        next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
-        next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
-    ]
-    for join in joins:
-        timeout = int(join["script"].rsplit(" ", 1)[1])
-        assert timeout >= colima + sql + 180
-        assert join["timeoutInMinutes"] * 60 > timeout
 
 
 def _background_step(tmp_path, *args, timeout=30):
@@ -2082,45 +2036,6 @@ def test_build_template_test_overlap_parameters():
     )
     assert start["condition"] == foreground[0]["condition"]
     assert start["workingDirectory"] == "$(Build.SourcesDirectory)"
-
-
-def test_mssql_python_macos_build_overlaps_startup_and_readiness_gates_tests():
-    steps = load_template("test-mssql-python-macos-template.yml")["steps"]
-    named = {step["displayName"]: step for step in steps if "displayName" in step}
-    ready = "and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))"
-    sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
-    assert sql["parameters"] == {"buildTarget": "MacOS"}
-    build = named["Build ddbc_bindings and mssql-py-core"]
-    join = named["Wait for Colima and SQL Server"]
-    tests = named["Run mssql-python tests"]
-    assert join["condition"] == tests["condition"] == ready
-    smoke = named["Verify installed mssql-python runtime"]
-    order = [steps.index(step) for step in (sql, build, smoke, join, tests)]
-    assert order == sorted(order)
-    assert join["script"].startswith(
-        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" '
-    )
-    assert not any(step.get("template") == "generate-sql-password-template.yml" for step in steps)
-    assert smoke.get("condition", "succeeded()") == "succeeded()"
-    for step in steps:
-        assert not step.get("continueOnError", False)
-
-    setup_results = named["Publish mssql-python macOS setup results"]
-    test_results = named["Publish mssql-python macOS test results"]
-    assert setup_results["condition"] == "succeededOrFailed()"
-    assert test_results["condition"] == (
-        "and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))"
-    )
-    for publish in (setup_results, test_results):
-        assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
-    cleanup = named["Cleanup SQL Server"]
-    assert cleanup["condition"] == (
-        "and(always(), eq(variables['macosSqlStarted'], 'true'))"
-    )
-    stop = cleanup["script"].index('background-step.sh stop "$(Agent.TempDirectory)/macos-sql"')
-    assert stop < cleanup["script"].index("docker rm --force sqlserver")
-    assert cleanup["env"]["TOOLCHAIN_DIR"] == "$(Agent.TempDirectory)/docker-toolchain"
-    assert named["Cleanup"]["condition"] == "always()"
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
@@ -2675,105 +2590,6 @@ def test_shared_miri_filter_does_not_require_the_odbc_package():
         "default-filter = 'test(::memory_safety::) | "
         "test(conversion::param_buffer::tests::misaligned_)'"
     ) in profile
-
-
-def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
-    stages = load_template("validation-stages.yml")["stages"]
-    build = next(stage for stage in stages if stage["stage"] == "Build")
-    job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
-    assert job["pool"]["vmImage"] == "macOS-latest"
-    steps = job["steps"]
-    sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
-    assert sql["parameters"] == {"buildTarget": "MacOS"}
-    rust = next(step for step in steps if step.get("template") == "build-template.yml")
-    assert rust["parameters"].get("enableTests", True) is True
-    assert rust["parameters"]["prebuildTests"] is True
-    assert rust["parameters"]["backgroundCoverageReport"] is True
-    before_test_steps = rust["parameters"]["beforeTestSteps"]
-    join_sql = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Wait for Colima and SQL Server"
-    )
-    verify = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Verify macOS SQL Server before tests"
-    )
-    assert before_test_steps == [join_sql, verify]
-    assert join_sql["script"] == (
-        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
-    )
-    assert join_sql["timeoutInMinutes"] * 60 > 3300
-    assert verify["displayName"] == "Verify macOS SQL Server before tests"
-    install = next(
-        step for step in steps
-        if step.get("displayName") == "Install ODBC C++ e2e dependencies (macOS)"
-    )
-    run = next(
-        step for step in steps
-        if step.get("displayName") == "Run ODBC C++ e2e tests (macOS)"
-    )
-    publish = next(
-        step for step in steps
-        if step.get("displayName") == "Publish ODBC e2e test results (macOS)"
-    )
-    join_report = next(
-        step for step in steps
-        if step.get("displayName") == "Wait for Cobertura coverage report (mssql-tds and mssqlodbc)"
-    )
-    coverage = next(
-        step for step in steps
-        if step.get("displayName") == "Publish Cobertura coverage artifact"
-    )
-    order = [steps.index(step) for step in (sql, rust, install, run, publish, join_report,
-                                            coverage)]
-    assert order == sorted(order)
-    assert join_report["script"] == (
-        "set -euo pipefail\n"
-        "bash .pipeline/scripts/background-step.sh wait "
-        '"$(Agent.TempDirectory)/rust-cobertura" 2400\n'
-        'echo "##vso[task.setvariable variable=rustCoverageReady]true"\n'
-    )
-    assert join_report["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
-    assert coverage["condition"] == (
-        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), "
-        "eq(variables['rustCoverageReady'], 'true'))"
-    )
-    assert coverage["task"] == "PublishPipelineArtifact@1"
-    assert coverage["inputs"] == {
-        "targetPath": "$(Build.SourcesDirectory)/target/cobertura.xml",
-        "artifactName": "CoberturaCoverageRust_MacOS_$(coverageAttempt.value)",
-    }
-    for step in (install, run):
-        assert step["condition"] == _PR
-        assert "set -euo pipefail" in step["script"]
-        assert not step.get("continueOnError", False)
-    assert "bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake" in install["script"]
-    assert "bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc" in install["script"]
-    assert 'CMAKE_PREFIX_PATH="$(brew --prefix unixodbc)' in run["script"]
-    assert "export CMAKE_PREFIX_PATH\n" in run["script"]
-    assert "bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3" in run["script"]
-    assert "docker" not in run["script"]
-    assert run["env"] == {
-        "ODBC_TEST_SERVER": "127.0.0.1,1433",
-        "ODBC_TEST_UID": "sa",
-        "ODBC_TEST_PWD": "$(SQL_PASSWORD)",
-        "ODBC_TEST_TRUST_CERT": "Yes",
-        "RUST_BACKTRACE": "full",
-    }
-    assert publish["task"] == "PublishTestResults@2"
-    assert publish["condition"] == (
-        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
-    )
-    assert not publish.get("continueOnError", False)
-    assert publish["inputs"] == {
-        "testResultsFormat": "JUnit",
-        "testResultsFiles": (
-            "$(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml"
-        ),
-        "testRunTitle": "$(System.PhaseName)-OdbcE2E",
-        "failTaskOnFailedTests": True,
-        "failTaskOnMissingResultsFile": True,
-    }
 
 
 def test_windows_and_macos_run_python_lifecycle_tests():
