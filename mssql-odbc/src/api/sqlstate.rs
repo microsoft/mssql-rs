@@ -8,7 +8,7 @@ use crate::error::diag::post_prefixed;
 use crate::error::{DiagRecord, HasDiagnostics, post_sql_error};
 use crate::handles::wire::ClaimError;
 use mssql_tds::error::Error as TdsError;
-use mssql_tds::error::{SqlErrorInfo, SqlInfoMessage};
+use mssql_tds::error::{ReconnectionValidationKind, SqlErrorInfo, SqlInfoMessage};
 
 pub(crate) const SQLSTATE_01000: [u8; 5] = *b"01000";
 pub(crate) const SQLSTATE_01004: [u8; 5] = *b"01004";
@@ -78,6 +78,12 @@ pub(crate) const SQLSTATE_HY113: [u8; 5] = *b"HY113";
 /// application can tell "my deadline passed" from "something else broke".
 pub(crate) const SQLSTATE_HYT00: [u8; 5] = *b"HYT00";
 pub(crate) const SQLSTATE_HY008: [u8; 5] = *b"HY008";
+pub(crate) const SQLSTATE_IMC01: [u8; 5] = *b"IMC01";
+pub(crate) const SQLSTATE_IMC02: [u8; 5] = *b"IMC02";
+pub(crate) const SQLSTATE_IMC03: [u8; 5] = *b"IMC03";
+pub(crate) const SQLSTATE_IMC04: [u8; 5] = *b"IMC04";
+pub(crate) const SQLSTATE_IMC06: [u8; 5] = *b"IMC06";
+pub(crate) const SQLSTATE_IMC07: [u8; 5] = *b"IMC07";
 
 // Driver-raised diagnostics: a fixed SQLSTATE paired with its canonical
 // message text. Bundling the two means a call site posts one value and can't
@@ -139,6 +145,7 @@ diag_msgs! {
     ERR_INVALID_CURSOR_STATE = (SQLSTATE_24000, "Invalid cursor state");
     ERR_OPERATION_CANCELED = (SQLSTATE_HY008, "Operation canceled");
     ERR_CONNECTION_DOES_NOT_EXIST = (SQLSTATE_08003, "Connection does not exist");
+    ERR_COMMUNICATION_LINK_FAILURE = (SQLSTATE_08S01, "Communication link failure");
     ERR_NO_ACTIVE_TDS_CLIENT = (SQLSTATE_HY000, "No active TDS client");
     ERR_CONNECTION_BUSY = (SQLSTATE_HY000, "Connection is busy with results for another command");
     ERR_STATEMENT_UNUSABLE = (
@@ -726,18 +733,15 @@ fn sqlstate_for_severity(class: i32) -> [u8; 5] {
     }
 }
 
-/// msodbcsql posts `08S01` for every network failure that is not a timeout
-/// (`tds/Parse.cpp:1449`, `tds/TdsSend.cpp:1246`), and puts `08S01` first
-/// after a failed or impossible recovery (`connectionrecoverymanager.cpp:619-626`).
-fn is_dead_connection(err: &TdsError) -> bool {
-    matches!(
-        err,
-        TdsError::Io(_)
-            | TdsError::ConnectionClosed(_)
-            | TdsError::SessionRecoveryFailed { .. }
-            | TdsError::SessionNotRecoverable(_)
-            | TdsError::ReconnectionValidationFailed(_)
-    )
+/// msodbcsql ConnectionRecoveryManager::Recover (connectionrecoverymanager.cpp:1033-1120).
+fn validation_sqlstate(kind: ReconnectionValidationKind) -> [u8; 5] {
+    match kind {
+        ReconnectionValidationKind::NotAcknowledged => SQLSTATE_IMC02,
+        ReconnectionValidationKind::TdsVersion => SQLSTATE_IMC03,
+        ReconnectionValidationKind::ServerMajorVersion => SQLSTATE_IMC04,
+        ReconnectionValidationKind::Encryption => SQLSTATE_IMC07,
+        ReconnectionValidationKind::Mars => SQLSTATE_08S01,
+    }
 }
 
 /// Post one ODBC diagnostic record per server error in `err`.
@@ -751,10 +755,9 @@ fn is_dead_connection(err: &TdsError) -> bool {
 /// merged with errors by their TDS arrival ordinal before lazy ODBC-priority
 /// sorting, preserving chronology for equal-priority records.
 ///
-/// For any non-`SqlServerError` variant (transport, TLS, redirect, protocol,
-/// timeout, …), pushes a single record with `default`, native error 0, and
-/// the error's `Display` text. A lost connection takes `08S01` unless
-/// `default` is already an `08xxx` state.
+/// A lost connection takes `08S01` unless `default` is already an `08xxx`
+/// state. Failed recovery can add a detail record. Commands after a fatal
+/// validation failure report `IMC06` alone without attempting recovery.
 ///
 /// `default` therefore describes the caller's context for failures the engine
 /// did *not* raise — typically `08001` for connect-time failures and `HY000`
@@ -822,7 +825,27 @@ pub(crate) fn post_tds_error_with_info(
         TdsError::TimeoutError(_) => SQLSTATE_HYT00,
         TdsError::EncodedValueTooLong { .. } => SQLSTATE_22001,
         TdsError::OperationCancelledError(_) => SQLSTATE_HY008,
-        cause if is_dead_connection(cause) && !default.starts_with(b"08") => SQLSTATE_08S01,
+        _ if default.starts_with(b"08") => default,
+        // CheckOrRecoverConnection bypasses recovery for non-idle or server-blocked
+        // sessions. Windows msodbcsql 18.7.1.1 (18.07.0001) returned only 08S01
+        // with an open transaction or temporary table.
+        TdsError::Io(_) | TdsError::ConnectionClosed(_) | TdsError::SessionNotRecoverable(_) => {
+            SQLSTATE_08S01
+        }
+        // CheckOrRecoverConnection posts its direct refusal without going through Wait.
+        TdsError::SessionRecoveryDisabled => SQLSTATE_IMC06,
+        TdsError::SessionRecoveryFailed { .. } | TdsError::ReconnectionValidationFailed { .. } => {
+            let detail = match cause {
+                TdsError::ReconnectionValidationFailed { kind, .. } => validation_sqlstate(*kind),
+                _ => SQLSTATE_IMC01,
+            };
+            // ConnectionRecoveryManager::Wait adds the compatibility record
+            // unless the failure is itself 08S01. SQLGetDiagRec reads it first.
+            if detail != SQLSTATE_08S01 {
+                post_diag(state, ERR_COMMUNICATION_LINK_FAILURE);
+            }
+            detail
+        }
         _ => default,
     };
     post_sql_error(state, sqlstate, 0, err.to_string());
@@ -1315,42 +1338,69 @@ mod tests {
         assert_eq!(s.records[0].sql_state, SQLSTATE_HY008);
     }
 
-    fn dead_connection_errors() -> [TdsError; 5] {
+    fn connection_errors() -> [(TdsError, &'static [&'static str]); 10] {
+        use ReconnectionValidationKind::*;
+        let mismatch = |kind| TdsError::ReconnectionValidationFailed {
+            kind,
+            message: "replacement login mismatch".into(),
+        };
         [
-            TdsError::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "An existing connection was forcibly closed by the remote host. (os error 10054)",
-            )),
-            TdsError::ConnectionClosed(
-                "Connection is dead and session state does not allow recovery".into(),
+            (
+                TdsError::Io(std::io::ErrorKind::ConnectionReset.into()),
+                &["08S01"],
             ),
-            TdsError::SessionRecoveryFailed {
-                attempts: 1,
-                message: "refused".into(),
-            },
-            TdsError::SessionNotRecoverable("Session state does not allow recovery".into()),
-            TdsError::ReconnectionValidationFailed("TDS version changed".into()),
+            (
+                TdsError::ConnectionClosed("Connection is dead".into()),
+                &["08S01"],
+            ),
+            (
+                TdsError::SessionNotRecoverable("Session state does not allow recovery".into()),
+                &["08S01"],
+            ),
+            (
+                TdsError::SessionRecoveryFailed {
+                    attempts: 1,
+                    message: "refused".into(),
+                },
+                &["08S01", "IMC01"],
+            ),
+            (mismatch(NotAcknowledged), &["08S01", "IMC02"]),
+            (mismatch(TdsVersion), &["08S01", "IMC03"]),
+            (mismatch(ServerMajorVersion), &["08S01", "IMC04"]),
+            (mismatch(Encryption), &["08S01", "IMC07"]),
+            (mismatch(Mars), &["08S01"]),
+            (TdsError::SessionRecoveryDisabled, &["IMC06"]),
         ]
     }
 
     #[test]
-    fn dead_connection_maps_to_08s01_over_a_generic_default() {
-        for err in dead_connection_errors() {
+    fn connection_errors_report_the_ordered_recovery_diagnostics() {
+        for (err, expected) in connection_errors() {
             let mut s = FakeState::default();
             post_tds_error(&mut s, &err, SQLSTATE_HY000);
-            assert_eq!(s.records.len(), 1, "{err:?}");
-            assert_eq!(s.records[0].sql_state, SQLSTATE_08S01, "{err:?}");
-            assert_eq!(s.records[0].native_error, 0, "{err:?}");
-            assert!(s.records[0].message.ends_with(&err.to_string()), "{err:?}");
+            assert_eq!(s.records.len(), expected.len(), "{err:?}");
+            for (record, state) in s.records.iter().zip(expected) {
+                assert_eq!(record.sql_state, state.as_bytes(), "{err:?}");
+                assert_eq!(record.native_error, 0, "{err:?}");
+            }
+            assert!(
+                s.records
+                    .last()
+                    .unwrap()
+                    .message
+                    .ends_with(&err.to_string()),
+                "{err:?}"
+            );
         }
     }
 
     #[test]
     fn dead_connection_keeps_a_connection_exception_default() {
         for default in [SQLSTATE_08001, SQLSTATE_08007] {
-            for err in dead_connection_errors() {
+            for (err, _) in connection_errors() {
                 let mut s = FakeState::default();
                 post_tds_error(&mut s, &err, default);
+                assert_eq!(s.records.len(), 1, "{err:?}");
                 assert_eq!(s.records[0].sql_state, default, "{err:?}");
             }
         }
