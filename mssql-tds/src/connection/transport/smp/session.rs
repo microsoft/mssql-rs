@@ -404,9 +404,11 @@ impl SmpSessionCore {
     }
 
     /// No send can be reserved until the peer grants credit (`MC-SMP 3.1.5.2.1`):
-    /// its window is spent while the local quota still has room.
+    /// the session is open, its peer window is spent, and local quota has room.
     pub(crate) fn awaits_peer_credit(&self) -> bool {
-        self.reserved_sends < MAX_LOCAL_INFLIGHT_SENDS_PER_SID
+        !self.closing
+            && self.state == SmpSessionState::Established
+            && self.reserved_sends < MAX_LOCAL_INFLIGHT_SENDS_PER_SID
             && !seq_lt(
                 self.seq_num_for_send.wrapping_add(self.reserved_sends),
                 self.high_water_for_send,
@@ -1301,9 +1303,11 @@ mod tests {
         assert_eq!(fin_sent.state(), SmpSessionState::Closed);
     }
 
-    /// `awaits_peer_credit` distinguishes "peer window exhausted while local
-    /// quota has room" (`true`) from "fresh/credit available" and "local quota
-    /// full" (`false`), including across 32-bit `SEQNUM` wraparound.
+    /// `awaits_peer_credit` distinguishes "open session with peer window
+    /// exhausted while local quota has room" (`true`) from "fresh/credit
+    /// available", "local quota full", and non-open states (`closing`,
+    /// `FinSent`, `FinReceived`, `Closed`) (`false`), including across 32-bit
+    /// `SEQNUM` wraparound.
     #[test]
     fn awaits_peer_credit_separates_peer_window_from_local_quota() {
         let cases = [
@@ -1399,6 +1403,52 @@ mod tests {
             assert_eq!(s.awaits_peer_credit(), expected_awaits, "{label}");
             assert_eq!(s.can_reserve_send(), expected_can_reserve, "{label}");
         }
+
+        let spent_session = |sid: u16| {
+            let mut s = SmpSessionCore::fixed(sid, INITIAL_SMP_WINDOW);
+            for _ in 0..INITIAL_SMP_WINDOW {
+                assert!(s.try_reserve_send());
+                s.stamp_data(1).unwrap();
+            }
+            assert!(s.awaits_peer_credit(), "baseline spent open session");
+            assert!(!s.can_reserve_send());
+            s
+        };
+
+        // Client-first close: `closing` (still Established) -> FinSent -> Closed.
+        let mut client_close = spent_session(12);
+        assert!(client_close.mark_closing());
+        assert_eq!(client_close.state(), SmpSessionState::Established);
+        assert!(!client_close.awaits_peer_credit(), "Established + closing");
+        assert!(!client_close.can_reserve_send(), "Established + closing");
+
+        assert!(client_close.stamp_fin().is_some());
+        assert_eq!(client_close.state(), SmpSessionState::FinSent);
+        assert!(!client_close.awaits_peer_credit(), "FinSent");
+        assert!(!client_close.can_reserve_send(), "FinSent");
+
+        client_close
+            .on_recv_fin(&SmpHeader::fin(12, 0, INITIAL_SMP_WINDOW))
+            .unwrap();
+        assert_eq!(client_close.state(), SmpSessionState::Closed);
+        assert!(!client_close.awaits_peer_credit(), "Closed (client-first)");
+        assert!(!client_close.can_reserve_send(), "Closed (client-first)");
+
+        // Server-first close: FinReceived (closing == false) -> Closed.
+        let mut server_close = spent_session(13);
+        server_close
+            .on_recv_fin(&SmpHeader::fin(13, 0, INITIAL_SMP_WINDOW))
+            .unwrap();
+        assert_eq!(server_close.state(), SmpSessionState::FinReceived);
+        assert!(!server_close.is_closing());
+        assert!(!server_close.awaits_peer_credit(), "FinReceived");
+        assert!(!server_close.can_reserve_send(), "FinReceived");
+
+        assert!(server_close.mark_closing());
+        assert!(server_close.stamp_fin().is_some());
+        assert_eq!(server_close.state(), SmpSessionState::Closed);
+        assert!(!server_close.awaits_peer_credit(), "Closed (server-first)");
+        assert!(!server_close.can_reserve_send(), "Closed (server-first)");
     }
 
     /// `release_reserved_send` restores a local send slot after abort, and
