@@ -683,44 +683,86 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
         self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
         self.assertFalse(key_dir.exists())
 
-    def test_disconnect_uses_privileged_pid_read_and_reports_invalid_pid(self) -> None:
+    def test_disconnect_checks_that_openvpn_stopped_before_reporting_success(self) -> None:
         script = self.workspace / "disconnect.sh"
         shutil.copyfile(HERE / "vpn" / "disconnect.sh", script)
         key_dir = self.agent_temp / "vpn-client"
         _write_exec(self.fake_bin / "cat", "#!/bin/bash\nexit 1\n")
-        _write_exec(self.fake_bin / "seq", "#!/bin/bash\nprintf '1\\n'\n")
+        (self.fake_bin / "python3").symlink_to(sys.executable)
+        _write_exec(
+            self.fake_bin / "sleep",
+            '#!/bin/bash\nprintf "sleep %s\\n" "$*" >> "${FAKE_CALL_LOG:?}"\n',
+        )
+        _write_exec(
+            self.fake_bin / "ps",
+            '#!/bin/bash\n[[ "$*" == "-p 4321 -o stat=" ]] || exit 2\n'
+            'case "${DAEMON:?}" in\n'
+            '  gone) exit 1 ;;\n'
+            '  zombie) printf "Z\\n"; exit 0 ;;\n'
+            '  probe-error) echo "cannot inspect processes" >&2; exit 1 ;;\n'
+            '  probe-error-zero) echo "Failure calling sysctl" >&2; exit 0 ;;\n'
+            '  probe-hung) exec /bin/sleep 30 ;;\n'
+            'esac\n'
+            'last=""\n'
+            'if [[ -f "${FAKE_CALL_LOG}" ]]; then\n'
+            '  while IFS= read -r line; do\n'
+            '    case "$line" in kill*|sleep*) last="$line" ;; esac\n'
+            '    case "$line" in "kill -KILL 4321") forced=1 ;; esac\n'
+            '  done < "${FAKE_CALL_LOG}"\n'
+            'fi\n'
+            '[[ "$DAEMON" == term && "$last" == "kill -TERM 4321" ]] && exit 1\n'
+            '[[ "$DAEMON" == delayed-kill && "${forced:-}" == 1 && "$last" == "sleep 1" ]] && exit 1\n'
+            'printf "S\\n"\n',
+        )
         _write_exec(
             self.fake_bin / "sudo",
-            '#!/bin/bash\ncase "$1" in\n'
+            '#!/bin/bash\n[[ "$1" != -n ]] || shift\ncase "$1" in\n'
             '  cat) [[ "${DENY_PID_READ:-}" != 1 ]] && exec /bin/cat "$2" ;;\n'
             '  kill) printf "%s\\n" "$*" >> "${FAKE_CALL_LOG:?}"\n'
-            '        [[ "$2" != "-0" ]] ;;\n'
+            '        [[ "${DAEMON:?}" != denied ]] ;;\n'
             '  find) exit 0 ;;\n'
             '  rm) exec /bin/rm "${@:2}" ;;\n'
             '  *) exit 2 ;;\nesac\n',
         )
-        for contents, deny_read, expected_kills in (
-            ("4321\n", "0", ["kill 4321", "kill -0 4321", "kill -9 4321"]),
-            ("4321\n", "1", []),
-            ("", "0", []),
-            ("0\n", "0", []),
+        term = "kill -TERM 4321"
+        force = "kill -KILL 4321"
+        term_wait = ["sleep 1"] * 10
+        kill_wait = ["sleep 1"] * 5
+        still_running = "OpenVPN is still running"
+        for contents, deny_read, daemon, diagnostic, expected_calls in (
+            ("4321\n", "0", "gone", "", []),
+            ("4321\n", "0", "zombie", "", []),
+            ("4321\n", "0", "term", "", [term]),
+            ("4321\n", "0", "delayed-kill", "", [term, *term_wait, force, "sleep 1"]),
+            ("4321\n", "0", "survives", still_running, [term, *term_wait, force, *kill_wait]),
+            ("4321\n", "0", "denied", still_running, [term, *term_wait, force, *kill_wait]),
+            ("4321\n", "0", "probe-error", "Could not check the OpenVPN process", []),
+            ("4321\n", "0", "probe-error-zero", "Failure calling sysctl", []),
+            ("4321\n", "0", "probe-hung", "ps timed out", []),
+            ("4321\n", "1", "term", "OpenVPN may still be running", []),
+            ("", "0", "term", "OpenVPN may still be running", []),
+            ("0\n", "0", "term", "OpenVPN may still be running", []),
         ):
-            with self.subTest(contents=contents, deny_read=deny_read):
+            with self.subTest(contents=contents, deny_read=deny_read, daemon=daemon):
                 self.call_log.unlink(missing_ok=True)
                 key_dir.mkdir()
                 (key_dir / "openvpn.pid").write_text(contents, encoding="utf-8")
                 result = self._run_bash(
                     "bash disconnect.sh",
-                    extra_env={"VPN_KEY_DIR": key_dir.as_posix(), "DENY_PID_READ": deny_read},
+                    extra_env={
+                        "VPN_KEY_DIR": key_dir.as_posix(),
+                        "DENY_PID_READ": deny_read,
+                        "DAEMON": daemon,
+                    },
                 )
-                self.assertEqual(self._read_call_log(), expected_kills)
                 self.assertFalse(key_dir.exists())
-                self.assertEqual(result.returncode, 0 if expected_kills else 1)
-                if expected_kills:
-                    self.assertIn("key material removed", result.stdout)
-                else:
-                    self.assertIn("OpenVPN may still be running", result.stderr)
+                self.assertEqual(result.returncode, 1 if diagnostic else 0, result.stdout + result.stderr)
+                self.assertEqual(self._read_call_log(), expected_calls)
+                if diagnostic:
+                    self.assertIn(diagnostic, result.stderr)
                     self.assertNotIn("key material removed", result.stdout)
+                else:
+                    self.assertIn("key material removed", result.stdout)
 
 
 class EnsureMacosBrewPkgTests(_IsolatedBashTestCase):
