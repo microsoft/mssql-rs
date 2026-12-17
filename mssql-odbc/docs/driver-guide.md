@@ -442,10 +442,10 @@ relative directory is resolved to an absolute path at that point, and the
 settings cannot be changed while the driver stays loaded.
 
 Calls made on a thread whose thread-local storage has already been destroyed
-emit no trace events but otherwise behave normally. This includes calls from
-`atexit` handlers and C++ static destructors on glibc-based Linux, where `exit`
-destroys the calling thread's thread-locals first. A trace can therefore end
-before the application's final `SQLFreeHandle` calls.
+behave normally but may emit no trace events. This includes calls from
+`atexit` handlers and C++ static destructors on glibc-based Linux and macOS,
+where `exit` destroys the calling thread's thread-locals first. A trace can
+therefore end before the application's final `SQLFreeHandle` calls.
 
 ### Correlation
 
@@ -459,7 +459,8 @@ For example:
 ```
 
 Filter by `cid` to find the connection directly, or by `dbc`, `stmt`, and `exec`
-to isolate an execution. Local IDs are scoped to one driver load/process; retain
+to isolate an execution. The field after the timestamp numbers the calling
+thread within the process. Local IDs are scoped to one driver load/process; retain
 the process-identifying filenames when combining captures. A reconnect changes
 `cid` but retains `dbc`. Pool reset without reconnect retains `cid`. Startup,
 environment-wide calls, invalid handles, and connection attempts before PRELOGIN

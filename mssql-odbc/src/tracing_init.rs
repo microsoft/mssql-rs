@@ -21,6 +21,7 @@ use std::fmt;
 use std::fs::{OpenOptions, create_dir_all, remove_file};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
@@ -55,10 +56,28 @@ thread_local! {
     // No destructor, so it stays readable after the thread's other
     // thread-locals have been destroyed.
     static TEARDOWN_STATE: Cell<u8> = const { Cell::new(0) };
+    static TRACE_THREAD_ID: Cell<u64> = const { Cell::new(0) };
     static REGISTRY_SENTINEL: RegistrySentinel =
         const { RegistrySentinel(RefCell::new(Vec::new())) };
     static SPAN_SENTINEL: TeardownSentinel = const { TeardownSentinel };
     static EVENT_SENTINEL: TeardownSentinel = const { TeardownSentinel };
+}
+
+static NEXT_TRACE_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Numbers the thread in trace lines. std's `thread::current` panics once the
+/// thread's handle is destroyed, and a thread's first trace can come after
+/// that with no sentinel fired: from an `atexit` handler on macOS, whose
+/// `exit` destroys the thread's thread-locals first, or from a pthread-key
+/// destructor that runs after std's cleanup key (AB#50473).
+fn trace_thread_id() -> u64 {
+    let id = TRACE_THREAD_ID.get();
+    if id != 0 {
+        return id;
+    }
+    let id = NEXT_TRACE_THREAD_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    TRACE_THREAD_ID.set(id);
+    id
 }
 
 /// Allocating an id here registers the `thread_local` crate's per-thread id
@@ -107,9 +126,9 @@ impl Drop for RegistrySentinel {
 }
 
 /// Whether tracing may touch this thread's thread-locals. A host can call the
-/// driver after they are destroyed — glibc's `exit` destroys them before the
-/// `atexit` handlers and static destructors that free a host's ENV — and the
-/// subscriber's own thread-locals then panic on access (AB#50473).
+/// driver after they are destroyed — `exit` on glibc and macOS destroys them
+/// before the `atexit` handlers and static destructors that free a host's ENV
+/// — and the subscriber's own thread-locals then panic on access (AB#50473).
 pub(crate) fn thread_can_trace() -> bool {
     TEARDOWN_STATE.get() & TORN_DOWN == 0
 }
@@ -141,8 +160,7 @@ fn arm_span_sentinel() {
     arm_sentinel(SPAN_ARMED, &SPAN_SENTINEL, || ());
 }
 
-/// Covers the fmt layer's buffer (the formatter runs inside it) and std's
-/// thread handle (read by the formatter first).
+/// Covers the fmt layer's buffer, which the formatter runs inside.
 fn arm_event_sentinel() {
     arm_sentinel(EVENT_ARMED, &EVENT_SENTINEL, || ());
 }
@@ -278,17 +296,13 @@ where
         event: &Event<'_>,
     ) -> fmt::Result {
         let timestamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let thread_id = format!("{:?}", std::thread::current().id());
         arm_event_sentinel();
-        let thread_id = thread_id
-            .strip_prefix("ThreadId(")
-            .and_then(|value| value.strip_suffix(')'))
-            .unwrap_or("unknown");
         let metadata = event.metadata();
 
         write!(
             writer,
-            "{timestamp}, {thread_id}, {}, {}, ",
+            "{timestamp}, {}, {}, {}, ",
+            trace_thread_id(),
             metadata.level(),
             metadata.target()
         )?;
@@ -1349,6 +1363,17 @@ mod tests {
         assert!(!output.contains("SECRET_SQL_LITERAL"));
     }
 
+    #[test]
+    fn each_thread_keeps_its_own_trace_thread_number() {
+        let id = trace_thread_id();
+        assert_eq!(trace_thread_id(), id);
+        let other = std::thread::spawn(|| (trace_thread_id(), trace_thread_id()))
+            .join()
+            .unwrap();
+        assert_eq!(other.0, other.1);
+        assert_ne!(other.0, id);
+    }
+
     fn capture_correlation(work: impl FnOnce()) -> String {
         let output = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&output);
@@ -2373,6 +2398,103 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static KEY_CALL_OUTCOME: Mutex<Option<(bool, crate::api::odbc_types::SqlReturn)>> =
+        Mutex::new(None);
+
+    #[cfg(unix)]
+    static KEY_CALL_KEY: std::sync::OnceLock<libc::pthread_key_t> = std::sync::OnceLock::new();
+
+    #[cfg(unix)]
+    static KEY_CALL_DEFERRED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(unix)]
+    extern "C" fn call_driver_from_key_destructor(dbc: *mut std::ffi::c_void) {
+        let handle_destroyed = std::panic::catch_unwind(|| {
+            let _ = std::thread::current();
+        })
+        .is_err();
+        // Key destructors run in key order, and std's cleanup key can have the
+        // higher index; setting the value again defers to the next round.
+        if !handle_destroyed && !KEY_CALL_DEFERRED.swap(true, Ordering::SeqCst) {
+            unsafe { libc::pthread_setspecific(*KEY_CALL_KEY.get().unwrap(), dbc) };
+            return;
+        }
+        let rc = crate::ffi_entry!("KeyCall", dbc, tracing::debug!("key entry"), {
+            tracing::error!("key body");
+            crate::api::odbc_types::SQL_SUCCESS
+        });
+        *KEY_CALL_OUTCOME.lock().unwrap() = Some((handle_destroyed, rc));
+    }
+
+    /// AB#50473: a host callback can run after std has destroyed the thread's
+    /// handle: a pthread-key destructor that runs after std's thread-cleanup
+    /// key, or an `atexit` handler on macOS, whose `exit` destroys the thread's
+    /// thread-locals first. On a thread that never traced no sentinel has fired,
+    /// so the call is traced, and formatting it must not need that handle. Only
+    /// the global dispatcher survives thread teardown, so this runs in a child
+    /// process.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_call_after_the_thread_handle_is_destroyed_keeps_its_result() {
+        use crate::api::odbc_types::SQL_SUCCESS;
+        use crate::test_support::TestHandles;
+
+        const CHILD: &str = "MSSQLODBC_KEY_DESTRUCTOR_CHILD";
+        const TEST_NAME: &str = "tracing_init::tests::a_driver_call_after_the_thread_handle_is_destroyed_keeps_its_result";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        install_subscriber(EnvFilter::new("debug"), move || {
+            TestWriter(Arc::clone(&sink))
+        })
+        .unwrap();
+        mssql_tds::trace_context::enable();
+        let h = TestHandles::with_env_dbc();
+        let dbc = h.dbc as usize;
+        let mut key = 0;
+        assert_eq!(
+            unsafe { libc::pthread_key_create(&mut key, Some(call_driver_from_key_destructor)) },
+            0
+        );
+        KEY_CALL_KEY.set(key).unwrap();
+        std::thread::spawn(move || {
+            let _ = std::thread::current();
+            assert_eq!(
+                unsafe { libc::pthread_setspecific(key, dbc as *const std::ffi::c_void) },
+                0
+            );
+        })
+        .join()
+        .unwrap();
+        let (handle_destroyed, rc) = KEY_CALL_OUTCOME.lock().unwrap().take().unwrap();
+        drop(h);
+        if cfg!(target_os = "linux") {
+            assert!(handle_destroyed, "std's thread handle was still alive");
+        }
+        assert_eq!(rc, SQL_SUCCESS);
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        for event in ["key entry", "key body"] {
+            assert!(output.contains(event), "{event}: {output}");
+        }
+    }
+
+    #[cfg(unix)]
     static EXIT_ENV: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
         std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
@@ -2385,9 +2507,10 @@ mod tests {
         static EXIT_PROBE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// Runs where a host's C++ static destructor runs: glibc's `exit` destroys
-    /// the exiting thread's thread-locals first (`__call_tls_dtors`), then calls
-    /// the `atexit` / `__cxa_atexit` handlers (glibc 2.35 `stdlib/exit.c`).
+    /// Runs where a host's C++ static destructor runs: `exit` destroys the
+    /// exiting thread's thread-locals first, then calls the `atexit` /
+    /// `__cxa_atexit` handlers (glibc 2.35 `stdlib/exit.c`, `__call_tls_dtors`;
+    /// Apple Libc `stdlib/FreeBSD/exit.c`, `_tlv_exit`).
     #[cfg(unix)]
     extern "C" fn free_env_at_exit() {
         use crate::api::odbc_types::{SQL_HANDLE_DBC, SQL_HANDLE_ENV};
@@ -2406,11 +2529,30 @@ mod tests {
     }
 
     /// Connects and queries, then really exits with the ENV still allocated, as
-    /// mssql-python does on Linux. With `close_first` unset the connection and
-    /// its open cursor are left for the exit handler, as a host that never
-    /// closes them would.
+    /// mssql-python does on Linux. In `open` mode the connection and its open
+    /// cursor are left for the exit handler, as a host that never closes them
+    /// would. In `worker` mode another thread does all of that work, so the late
+    /// free is the exiting thread's first driver call; std's thread handle on
+    /// the exiting thread, which other code has used, is destroyed by then.
     #[cfg(unix)]
-    fn exit_with_env_freed_by_atexit_handler(close_first: bool) -> ! {
+    fn exit_with_env_freed_by_atexit_handler(mode: &str) -> ! {
+        if mode == "worker" {
+            std::thread::spawn(|| connect_and_query(true))
+                .join()
+                .unwrap();
+            let _ = std::thread::current();
+        } else {
+            connect_and_query(mode == "closed");
+        }
+        EXIT_PROBE.with(|_| ());
+        assert_eq!(unsafe { libc::atexit(free_env_at_exit) }, 0);
+        std::process::exit(0)
+    }
+
+    /// Leaves the ENV, and with `close_first` unset the DBC, for the exit
+    /// handler.
+    #[cfg(unix)]
+    fn connect_and_query(close_first: bool) {
         use crate::api::odbc_types::{
             SQL_ATTR_ODBC_VERSION, SQL_C_SLONG, SQL_DRIVER_NOPROMPT, SQL_HANDLE_DBC,
             SQL_HANDLE_ENV, SQL_HANDLE_STMT, SQL_NTS, SQL_NULL_HANDLE, SQL_OV_ODBC3_80,
@@ -2495,10 +2637,7 @@ mod tests {
             }
         }
         assert_eq!(value, 1);
-        EXIT_PROBE.with(|_| ());
         EXIT_ENV.store(env, Ordering::SeqCst);
-        assert_eq!(unsafe { libc::atexit(free_env_at_exit) }, 0);
-        std::process::exit(0)
     }
 
     /// AB#50473: returning from a test never reaches the exit order above, so
@@ -2510,10 +2649,10 @@ mod tests {
         const TEST_NAME: &str =
             "tracing_init::tests::freeing_the_env_during_process_exit_after_tracing_succeeds";
         if let Some(mode) = std::env::var_os(CHILD) {
-            exit_with_env_freed_by_atexit_handler(mode == "closed");
+            exit_with_env_freed_by_atexit_handler(mode.to_str().unwrap());
         }
 
-        for mode in ["closed", "open"] {
+        for mode in ["closed", "open", "worker"] {
             let dir = test_directory(&format!("exit-free-{mode}"));
             for sink in ["off", "stderr", "file"] {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2540,9 +2679,13 @@ mod tests {
                     output.status
                 );
                 assert!(!stderr.contains("panicked"), "{leg}: {stderr}");
-                // glibc destroys the exiting thread's thread-locals before the
-                // handler; other C runtimes may not, so only glibc pins the order.
-                let destroyed = if cfg!(all(target_os = "linux", target_env = "gnu")) {
+                // glibc and macOS destroy the exiting thread's thread-locals
+                // before the handler; other C runtimes may not, so only they pin
+                // the order.
+                let destroyed = if cfg!(any(
+                    all(target_os = "linux", target_env = "gnu"),
+                    target_os = "macos"
+                )) {
                     "true"
                 } else {
                     ""

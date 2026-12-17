@@ -357,6 +357,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   ask what runs in between: a close or release it still forwards can remove the state the
   deferred half needs. Require a test that holds the first half across the trip at every
   position of the teardown order, then checks the state the next user of that storage sees.
+- **A teardown guard covers only state its own path registered.** When a guard arms after the
+  first use of a thread-local, ask what else on the thread could have registered that state
+  first, such as std's thread handle read by any `std::thread::current` caller. That state is
+  destroyed with no guard armed, so the thread's first guarded use after teardown still reaches
+  it. Require a test whose first guarded call comes after teardown on a thread where other
+  code used that state, and keep the guarded path off state it does not register itself.
 - **A test helper can capture the diagnostic it then hides.** A subprocess helper using
   `capture_output=True` with `check=True` raises an error that omits the captured stderr, so a
   failing assertion inside the child process reports only an exit code. Ask whether a failure

@@ -85,7 +85,11 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      a fresh thread: dependency thread-local storage can pass to the next thread that reuses the
      id. Destructors run in reverse registration order, so register the holder at each position
      between the teardown sentinels or guards and assert that position from inside the holder:
-     each one decides which state is already gone when it drops.
+     each one decides which state is already gone when it drops. Also cover a thread whose first
+     use comes after teardown, with state other code registered there before it (std's thread
+     handle), and host callbacks that run after the runtime's own cleanup: pthread-key
+     destructors on Linux, and `atexit` handlers on macOS, whose `exit` destroys thread-locals
+     first.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
      says nothing about the others. A rule on what one write may hold is keyed on the transport
