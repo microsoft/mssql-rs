@@ -66,32 +66,84 @@ function Save-SqlDiagnostic($dir, $name, [scriptblock]$collect) {
     }
 }
 
+# Reads CERT_KEY_PROV_INFO_PROP_ID from the certificate itself, so the provider and
+# container name are known even when the key cannot be opened.
+function Get-CertKeyProvInfo($cert) {
+    if (-not ('SqlDiag.Crypt32' -as [type])) {
+        Add-Type -Namespace SqlDiag -Name Crypt32 -MemberDefinition @'
+[DllImport("crypt32.dll", SetLastError = true)]
+public static extern bool CertGetCertificateContextProperty(IntPtr pCertContext, uint dwPropId, IntPtr pvData, ref uint pcbData);
+'@
+    }
+    $size = [uint32]0
+    if (-not [SqlDiag.Crypt32]::CertGetCertificateContextProperty($cert.Handle, 2, [IntPtr]::Zero, [ref]$size)) { return $null }
+    $buf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([int]$size)
+    try {
+        if (-not [SqlDiag.Crypt32]::CertGetCertificateContextProperty($cert.Handle, 2, $buf, [ref]$size)) { return $null }
+        $ptr = [IntPtr]::Size
+        [pscustomobject]@{
+            Container = [System.Runtime.InteropServices.Marshal]::PtrToStringUni([System.Runtime.InteropServices.Marshal]::ReadIntPtr($buf, 0))
+            Provider  = [System.Runtime.InteropServices.Marshal]::PtrToStringUni([System.Runtime.InteropServices.Marshal]::ReadIntPtr($buf, $ptr))
+            ProvType  = [System.Runtime.InteropServices.Marshal]::ReadInt32($buf, 2 * $ptr)
+        }
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+    }
+}
+
+# Machine key files are named <MD5 of the lower-cased container name plus a NUL,
+# printed as four little-endian DWORDs>_<MachineGuid>. CAPI hashes the ASCII name,
+# CNG the UTF-16 name. Checked against RSACng.Key.UniqueName and
+# CspKeyContainerInfo.UniqueKeyContainerName on Windows 11.
+function Get-KeyFileNames($container) {
+    $guid = (Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Cryptography -ErrorAction SilentlyContinue).MachineGuid
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    $name = $container.ToLowerInvariant() + [char]0
+    foreach ($enc in [System.Text.Encoding]::ASCII, [System.Text.Encoding]::Unicode) {
+        $hash = $md5.ComputeHash($enc.GetBytes($name))
+        ((0..3 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_ * 4).ToString('x8') }) -join '') + "_$guid"
+    }
+}
+
 function Write-SqlKeyDiagnostics($cert, $label) {
     "[$label] Thumbprint: $($cert.Thumbprint)"
     "[$label] Subject: $($cert.Subject)  DnsNames: $(($cert.DnsNameList | ForEach-Object { $_.Unicode }) -join ', ')"
     "[$label] NotBefore: $($cert.NotBefore.ToString('o'))  NotAfter: $($cert.NotAfter.ToString('o'))  HasPrivateKey: $($cert.HasPrivateKey)"
+
+    $info = Get-CertKeyProvInfo $cert
+    if ($info) {
+        "[$label] Key provider: $($info.Provider)  ($(if ($info.ProvType -eq 0) { 'CNG' } else { "CAPI type $($info.ProvType)" }))  Container: $($info.Container)"
+    } else {
+        "[$label] Certificate has no key provider property"
+    }
+
+    $uniqueName = $null
     try {
         $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
+        if ($rsa -is [System.Security.Cryptography.RSACng]) {
+            $uniqueName = $rsa.Key.UniqueName
+        } elseif ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
+            $uniqueName = $rsa.CspKeyContainerInfo.UniqueKeyContainerName
+        }
+        "[$label] Private key opens: $(if ($rsa) { $rsa.GetType().Name } else { '<none>' })  UniqueName: $uniqueName"
     } catch {
-        "[$label] Opening the private key failed: $($_.Exception.InnerException.Message)"
-        return
+        $err = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        "[$label] Opening the private key failed: $($err.Trim())"
     }
-    $keyFiles = @()
-    if ($rsa -is [System.Security.Cryptography.RSACng]) {
-        "[$label] Key provider (CNG): $($rsa.Key.Provider.Provider)  UniqueName: $($rsa.Key.UniqueName)"
-        $keyFiles += "$env:ALLUSERSPROFILE\Microsoft\Crypto\RSA\MachineKeys\$($rsa.Key.UniqueName)"
-        $keyFiles += "$env:ALLUSERSPROFILE\Microsoft\Crypto\Keys\$($rsa.Key.UniqueName)"
-    } elseif ($rsa -is [System.Security.Cryptography.RSACryptoServiceProvider]) {
-        $info = $rsa.CspKeyContainerInfo
-        "[$label] Key provider (CAPI): $($info.ProviderName)  UniqueName: $($info.UniqueKeyContainerName)"
-        $keyFiles += "$env:ALLUSERSPROFILE\Microsoft\Crypto\RSA\MachineKeys\$($info.UniqueKeyContainerName)"
-    } else {
-        "[$label] Private key type: $(if ($rsa) { $rsa.GetType().FullName } else { '<none>' })"
-    }
+
+    $names = @($uniqueName)
+    if ($info -and $info.Container) { $names += $info.Container; $names += Get-KeyFileNames $info.Container }
+    $names = @($names | Where-Object { $_ } | Select-Object -Unique)
+    $dirs = "$env:ALLUSERSPROFILE\Microsoft\Crypto\RSA\MachineKeys", "$env:ALLUSERSPROFILE\Microsoft\Crypto\Keys"
+    $keyFiles = @(foreach ($d in $dirs) { foreach ($n in $names) { Join-Path $d $n } }) |
+        Where-Object { Test-Path -LiteralPath $_ }
+    if (-not $keyFiles) { "[$label] No key file found in $($dirs -join ', ') for: $($names -join ', ')" }
     foreach ($f in $keyFiles) {
-        if (Test-Path -LiteralPath $f) {
-            "[$label] Key file ACL: $f"
+        "[$label] Key file ACL: $f"
+        try {
             (Get-Acl -LiteralPath $f).Access | Format-Table IdentityReference, FileSystemRights, AccessControlType -AutoSize | Out-String -Width 400
+        } catch {
+            "[$label] Reading the ACL failed: $($_.Exception.Message)"
         }
     }
 }
