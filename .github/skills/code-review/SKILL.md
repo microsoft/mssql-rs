@@ -406,7 +406,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   each result shape (with columns, without columns, error), each way the statement got
   there, and a call from a second thread while the statement executes. Driver Managers
   serialize same-handle calls, so that last arm needs the driver loaded directly. Treat
-  an unmeasured expectation in an existing test as unverified, not as the reference.
+  an unmeasured expectation in an existing test as unverified, not as the reference, and
+  ask for a run under each Driver Manager an e2e expectation branches on.
 - **Scaffolding meant for this PR only must not merge.** Read every changed file
   under `.pipeline/` and other CI config, not only the code. Flag as blocking any
   addition that names this PR or its branch — "temporary", "for #N", "remove before

@@ -62,7 +62,11 @@ on the `master` branch.
   statement as its own arm. Driver Managers serialize same-handle calls (the
   Windows DM, and unixODBC at `Threading` 1-3), so measure that arm with the
   driver DLL loaded directly. A unit test that sets a state flag proves this
-  driver's branch, not the reference's behavior.
+  driver's branch, not the reference's behavior. Likewise, an e2e expectation
+  for what a Driver Manager answers itself needs a run under that DM, not a
+  source reading: default unixODBC builds leave NR_PROBE off, so every
+  successfully executed statement is in S5 and its metadata calls reach the
+  driver.
 - CI compares against the version pinned by `msodbcsqlVersion` in
   `.pipeline/validation-pipeline.yml`. Use the e2e runner's
   `--compare-with-msodbcsql` mode for observable parity checks.
