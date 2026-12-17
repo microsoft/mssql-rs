@@ -361,6 +361,15 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
 
+When SQL Server is found already crashed before the step (a Stopped auto-start
+instance with a non-zero exit code), or fails to restart, the script prints a
+diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
+Control Manager events, the bound certificate and its key provider and key-file
+ACL, which are read even when the private key cannot be opened) and publishes the
+full set, including all ERRORLOG files, as the
+`sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
+collect nothing.
+
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
 
