@@ -117,6 +117,8 @@ const NCHAR: u8 = 0xEF;
 const XML: u8 = 0xF1;
 /// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
 const JSON: u8 = 0xF4;
+/// `fDefaultValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
+const DEFAULT_VALUE_FLAG: u8 = 0x02;
 /// `fEncrypted` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
 const ENCRYPTED_FLAG: u8 = 0x08;
 /// `MS-TDS 2.2.6.6`: `ProcName` length MUST be at most 1,046 bytes (523 UTF-16 code units).
@@ -346,7 +348,18 @@ fn read_ushort_bytes(max_len: u16, data: &[u8]) -> Result<(Option<&[u8]>, &[u8])
     Ok((Some(bytes), &rest[len..]))
 }
 
-fn read_ushort_utf16(max_len: u16, data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+fn validate_utf16le_alignment(byte_len: usize) -> Result<(), ProtocolError> {
+    if !byte_len.is_multiple_of(2) {
+        return Err(rpc_error(format!("Odd UTF-16LE byte length: {byte_len}")));
+    }
+    Ok(())
+}
+
+fn read_ushort_utf16(
+    max_len: u16,
+    data: &[u8],
+    decode_text: bool,
+) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
     // MS-TDS 2.2.5.4.2: bounded NCHAR/NVARCHAR max_len is at most 8,000 bytes
     // (4,000 UTF-16 code units, so always even).
     if max_len > MAX_BOUNDED_STRING_BYTES || !max_len.is_multiple_of(2) {
@@ -357,11 +370,24 @@ fn read_ushort_utf16(max_len: u16, data: &[u8]) -> Result<(RpcParamValue, &[u8])
     let (bytes, rest) = read_ushort_bytes(max_len, data)?;
     match bytes {
         None => Ok((RpcParamValue::Other, rest)),
-        Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(bytes)?), rest)),
+        Some(bytes) => {
+            validate_utf16le_alignment(bytes.len())?;
+            let value = if decode_text {
+                RpcParamValue::Text(decode_utf16le(bytes)?)
+            } else {
+                RpcParamValue::Other
+            };
+            Ok((value, rest))
+        }
     }
 }
 
-fn read_plp_bytes(data: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), ProtocolError> {
+struct PlpPayload {
+    byte_len: usize,
+    bytes: Vec<u8>,
+}
+
+fn read_plp(data: &[u8], collect: bool) -> Result<(Option<PlpPayload>, &[u8]), ProtocolError> {
     let total_len_bytes: [u8; 8] = data
         .get(..8)
         .ok_or_else(|| rpc_error("Truncated PLP total length"))?
@@ -373,6 +399,7 @@ fn read_plp_bytes(data: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), ProtocolError
         return Ok((None, rest));
     }
     let mut bytes = Vec::new();
+    let mut seen_bytes = 0usize;
     loop {
         let chunk_len_bytes: [u8; 4] = rest
             .get(..4)
@@ -388,23 +415,46 @@ fn read_plp_bytes(data: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), ProtocolError
         let chunk = rest
             .get(..chunk_len)
             .ok_or_else(|| rpc_error("Truncated PLP chunk payload"))?;
-        bytes.extend_from_slice(chunk);
+        seen_bytes = seen_bytes
+            .checked_add(chunk_len)
+            .ok_or_else(|| rpc_error("PLP payload length overflows usize"))?;
+        if collect {
+            bytes.extend_from_slice(chunk);
+        }
         rest = &rest[chunk_len..];
     }
-    if total_len != PLP_UNKNOWN_LEN && total_len != bytes.len() as u64 {
+    if total_len != PLP_UNKNOWN_LEN && total_len != seen_bytes as u64 {
         return Err(rpc_error(format!(
-            "PLP total length {total_len} does not match payload bytes {}",
-            bytes.len()
+            "PLP total length {total_len} does not match payload bytes {seen_bytes}"
         )));
     }
-    Ok((Some(bytes), rest))
+    Ok((
+        Some(PlpPayload {
+            byte_len: seen_bytes,
+            bytes,
+        }),
+        rest,
+    ))
 }
 
-fn read_plp_utf16(data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
-    let (bytes, rest) = read_plp_bytes(data)?;
-    match bytes {
+fn skip_plp_bytes(data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let (_, rest) = read_plp(data, false)?;
+    Ok(rest)
+}
+
+fn read_plp_utf16(data: &[u8], decode_text: bool) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+    let (payload, rest) = read_plp(data, decode_text)?;
+    match payload {
         None => Ok((RpcParamValue::Other, rest)),
-        Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(&bytes)?), rest)),
+        Some(PlpPayload { byte_len, bytes }) => {
+            validate_utf16le_alignment(byte_len)?;
+            let value = if decode_text {
+                RpcParamValue::Text(decode_utf16le(&bytes)?)
+            } else {
+                RpcParamValue::Other
+            };
+            Ok((value, rest))
+        }
     }
 }
 
@@ -413,11 +463,8 @@ fn read_b_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .split_first()
         .ok_or_else(|| rpc_error("Truncated B_VARCHAR length"))?;
     let byte_len = usize::from(char_len) * 2;
-    let slice = rest
-        .get(..byte_len)
-        .ok_or_else(|| rpc_error("Truncated B_VARCHAR payload"))?;
-    decode_utf16le(slice)?;
-    Ok(&rest[byte_len..])
+    rest.get(byte_len..)
+        .ok_or_else(|| rpc_error("Truncated B_VARCHAR payload"))
 }
 
 fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
@@ -427,12 +474,9 @@ fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
         .try_into()
         .unwrap();
     let byte_len = usize::from(u16::from_le_bytes(len_bytes)) * 2;
-    let rest = &data[2..];
-    let slice = rest
-        .get(..byte_len)
-        .ok_or_else(|| rpc_error("Truncated US_VARCHAR payload"))?;
-    decode_utf16le(slice)?;
-    Ok(&rest[byte_len..])
+    data[2..]
+        .get(byte_len..)
+        .ok_or_else(|| rpc_error("Truncated US_VARCHAR payload"))
 }
 
 fn read_long_lob(
@@ -497,7 +541,18 @@ fn read_scaled_temporal(after_type: &[u8], base_len: u8) -> Result<&[u8], Protoc
 }
 
 /// Reads and validates one `ParameterData` entry (MS-TDS 2.2.6.6, 2.2.5.4).
-fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+///
+/// Only decodes UTF-16LE into a `String` when `decode_text` is true (lookup
+/// inputs); unused Unicode parameters still have their length and 2-byte
+/// code-unit alignment checked so unpaired UTF-16 code units preserved by SQL
+/// Server are not falsely rejected. When `StatusFlags.fDefaultValue` (`0x02`)
+/// is set, the wire parameter is still validated and skipped, but its encoded
+/// payload is discarded (`RpcParamValue::Other`) so dispatch honors the default
+/// rather than acting on the payload.
+fn read_rpc_param(
+    params: &[u8],
+    decode_text: bool,
+) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
     let after_name = read_b_varchar(params)?;
     let &[status, type_id, ref after_type @ ..] = after_name else {
         return Err(rpc_error("Truncated RPC parameter status or type"));
@@ -507,43 +562,45 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             "Encrypted RPC parameters require negotiated column encryption",
         ));
     }
-    match type_id {
-        NULLTYPE => Ok((RpcParamValue::Other, after_type)),
-        INT1 | BIT => Ok((
+    let is_default = status & DEFAULT_VALUE_FLAG != 0;
+    let need_text = decode_text && !is_default;
+    let (value, next) = match type_id {
+        NULLTYPE => (RpcParamValue::Other, after_type),
+        INT1 | BIT => (
             RpcParamValue::Other,
             after_type
                 .get(1..)
                 .ok_or_else(|| rpc_error("Truncated 1-byte fixed parameter"))?,
-        )),
-        INT2 => Ok((
+        ),
+        INT2 => (
             RpcParamValue::Other,
             after_type
                 .get(2..)
                 .ok_or_else(|| rpc_error("Truncated 2-byte fixed parameter"))?,
-        )),
+        ),
         INT4 => {
             let bytes: [u8; 4] = after_type
                 .get(..4)
                 .ok_or_else(|| rpc_error("Truncated INT4 parameter value"))?
                 .try_into()
                 .unwrap();
-            Ok((
+            (
                 RpcParamValue::Int32(i32::from_le_bytes(bytes)),
                 &after_type[4..],
-            ))
+            )
         }
-        DATETIM4 | FLT4 | MONEY4 => Ok((
+        DATETIM4 | FLT4 | MONEY4 => (
             RpcParamValue::Other,
             after_type
                 .get(4..)
                 .ok_or_else(|| rpc_error("Truncated 4-byte fixed parameter"))?,
-        )),
-        MONEY | DATETIME | FLT8 | INT8 => Ok((
+        ),
+        MONEY | DATETIME | FLT8 | INT8 => (
             RpcParamValue::Other,
             after_type
                 .get(8..)
                 .ok_or_else(|| rpc_error("Truncated 8-byte fixed parameter"))?,
-        )),
+        ),
         INTN => {
             let &[max_len, len, ref value @ ..] = after_type else {
                 return Err(rpc_error("Truncated INTN parameter header"));
@@ -557,7 +614,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             } else {
                 RpcParamValue::Other
             };
-            Ok((parsed, &value[usize::from(len)..]))
+            (parsed, &value[usize::from(len)..])
         }
         BITN => {
             let &[max_len, len, ref value @ ..] = after_type else {
@@ -571,7 +628,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let next = value
                 .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated BITN parameter value"))?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, next)
         }
         FLTN | MONEYN | DATETIMN => {
             let &[max_len, len, ref value @ ..] = after_type else {
@@ -585,7 +642,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let next = value
                 .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated nullable 4/8-byte parameter value"))?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, next)
         }
         GUID => {
             let &[max_len, len, ref value @ ..] = after_type else {
@@ -599,7 +656,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let next = value
                 .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated GUID parameter value"))?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, next)
         }
         DATEN => {
             let &[len, ref value @ ..] = after_type else {
@@ -611,11 +668,11 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let next = value
                 .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated DATEN parameter value"))?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, next)
         }
-        TIMEN => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 0)?)),
-        DATETIME2N => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 3)?)),
-        DATETIMEOFFSETN => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 5)?)),
+        TIMEN => (RpcParamValue::Other, read_scaled_temporal(after_type, 0)?),
+        DATETIME2N => (RpcParamValue::Other, read_scaled_temporal(after_type, 3)?),
+        DATETIMEOFFSETN => (RpcParamValue::Other, read_scaled_temporal(after_type, 5)?),
         DECIMALN | NUMERICN => {
             let &[max_len, precision, scale, len, ref value @ ..] = after_type else {
                 return Err(rpc_error("Truncated DECIMALN/NUMERICN parameter header"));
@@ -636,7 +693,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let next = value
                 .get(usize::from(len)..)
                 .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN parameter value"))?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, next)
         }
         NVARCHAR => {
             let max_len_bytes: [u8; 2] = after_type
@@ -650,9 +707,9 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated NVARCHAR collation"))?;
             if max_len == u16::MAX {
-                read_plp_utf16(data)
+                read_plp_utf16(data, need_text)?
             } else {
-                read_ushort_utf16(max_len, data)
+                read_ushort_utf16(max_len, data, need_text)?
             }
         }
         NCHAR => {
@@ -665,7 +722,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let data = after_type
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated NCHAR collation"))?;
-            read_ushort_utf16(max_len, data)
+            read_ushort_utf16(max_len, data, need_text)?
         }
         BIGVARCHAR => {
             let max_len_bytes: [u8; 2] = after_type
@@ -678,11 +735,10 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated BIGVARCHAR collation"))?;
             if max_len == u16::MAX {
-                let (_, rest) = read_plp_bytes(data)?;
-                Ok((RpcParamValue::Other, rest))
+                (RpcParamValue::Other, skip_plp_bytes(data)?)
             } else {
                 let (_, rest) = read_ushort_bytes(max_len, data)?;
-                Ok((RpcParamValue::Other, rest))
+                (RpcParamValue::Other, rest)
             }
         }
         BIGCHAR => {
@@ -696,7 +752,7 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated BIGCHAR collation"))?;
             let (_, rest) = read_ushort_bytes(max_len, data)?;
-            Ok((RpcParamValue::Other, rest))
+            (RpcParamValue::Other, rest)
         }
         BIGVARBINARY => {
             let max_len_bytes: [u8; 2] = after_type
@@ -707,11 +763,10 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
             let max_len = u16::from_le_bytes(max_len_bytes);
             let data = &after_type[2..];
             if max_len == u16::MAX {
-                let (_, rest) = read_plp_bytes(data)?;
-                Ok((RpcParamValue::Other, rest))
+                (RpcParamValue::Other, skip_plp_bytes(data)?)
             } else {
                 let (_, rest) = read_ushort_bytes(max_len, data)?;
-                Ok((RpcParamValue::Other, rest))
+                (RpcParamValue::Other, rest)
             }
         }
         BIGBINARY => {
@@ -722,23 +777,31 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
                 .unwrap();
             let max_len = u16::from_le_bytes(max_len_bytes);
             let (_, rest) = read_ushort_bytes(max_len, &after_type[2..])?;
-            Ok((RpcParamValue::Other, rest))
+            (RpcParamValue::Other, rest)
         }
         NTEXT => {
             // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
             let (bytes, rest) = read_long_lob(after_type, 5)?;
             match bytes {
-                None => Ok((RpcParamValue::Other, rest)),
-                Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(bytes)?), rest)),
+                None => (RpcParamValue::Other, rest),
+                Some(bytes) => {
+                    validate_utf16le_alignment(bytes.len())?;
+                    let value = if need_text {
+                        RpcParamValue::Text(decode_utf16le(bytes)?)
+                    } else {
+                        RpcParamValue::Other
+                    };
+                    (value, rest)
+                }
             }
         }
         TEXT => {
             let (_, rest) = read_long_lob(after_type, 5)?;
-            Ok((RpcParamValue::Other, rest))
+            (RpcParamValue::Other, rest)
         }
         IMAGE => {
             let (_, rest) = read_long_lob(after_type, 0)?;
-            Ok((RpcParamValue::Other, rest))
+            (RpcParamValue::Other, rest)
         }
         XML => {
             let (&schema_present, mut rest) = after_type
@@ -757,17 +820,23 @@ fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError
                     )));
                 }
             }
-            let (_, next) = read_plp_bytes(rest)?;
-            Ok((RpcParamValue::Other, next))
+            (RpcParamValue::Other, skip_plp_bytes(rest)?)
         }
-        JSON => {
-            let (_, rest) = read_plp_bytes(after_type)?;
-            Ok((RpcParamValue::Other, rest))
+        JSON => (RpcParamValue::Other, skip_plp_bytes(after_type)?),
+        other => {
+            return Err(rpc_error(format!(
+                "Unsupported or invalid RPC parameter type: 0x{other:02x}"
+            )));
         }
-        other => Err(rpc_error(format!(
-            "Unsupported or invalid RPC parameter type: 0x{other:02x}"
-        ))),
-    }
+    };
+    Ok((
+        if is_default {
+            RpcParamValue::Other
+        } else {
+            value
+        },
+        next,
+    ))
 }
 
 /// Validates the complete `ParameterData` stream and optional trailing
@@ -805,7 +874,7 @@ fn parse_rpc_parameters(
                 ));
             }
             _ => {
-                let (value, next) = read_rpc_param(rest)?;
+                let (value, next) = read_rpc_param(rest, statement_index == Some(index))?;
                 if index == 0
                     && let RpcParamValue::Int32(handle) = value
                 {
@@ -928,6 +997,13 @@ impl PreparedPlans {
         let held = call
             .and_then(|call| call.first_int)
             .filter(|handle| self.queries.contains_key(handle));
+        if proc_id == Some(SP_PREPEXEC)
+            && let Some(old_handle) = held
+        {
+            // sp_prepexec's @handle is in/out: passing a prior live handle
+            // releases that plan before preparing its replacement.
+            self.queries.remove(&old_handle);
+        }
         let query = match target {
             RpcTarget::ProcId {
                 proc_id: SP_UNPREPARE,
@@ -1904,11 +1980,6 @@ mod tests {
             p.extend_from_slice(&0xD800u16.to_le_bytes());
             p
         };
-        let unpaired_param_name = {
-            let mut p = vec![1, 0x00, 0xD8, 0, INTN, 4, 0];
-            p.extend_from_slice(&nvarchar_param("", Some("SELECT 1")));
-            p
-        };
 
         let malformed_stmt_cases: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -1959,7 +2030,6 @@ mod tests {
             ("PLP missing terminator", unterminated_plp),
             ("odd UTF-16 byte length", odd_utf16),
             ("unpaired UTF-16 surrogate", unpaired_surrogate),
-            ("unpaired UTF-16 param name", unpaired_param_name),
             ("unknown parameter type_id", vec![0, 0, 0x99, 0]),
             (
                 "INTN max_len = 3, len = 3 in @stmt",
@@ -2819,5 +2889,312 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// `MS-TDS 2.2.6.6`: `StatusFlags.fDefaultValue` (`0x02`) discards the
+    /// encoded payload after wire validation so default-valued `@handle` or
+    /// `@stmt` parameters neither execute/unprepare a live handle nor match a
+    /// registered statement, while malformed wire bytes still return `Err`.
+    #[test]
+    fn default_value_flag_discards_handle_and_statement_payloads() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 2", rows("b", 2));
+        let one = registry.get("SELECT 1").unwrap();
+        let two = registry.get("SELECT 2").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        // Prepare live handle 1 for SELECT 1.
+        assert_eq!(
+            plans
+                .answer(&prepexec_body("SELECT 1"), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+
+        let default_handle_1 = [0u8, DEFAULT_VALUE_FLAG, INTN, 4, 4, 1, 0, 0, 0];
+        assert_eq!(
+            parse_rpc_proc_call(&rpc_body(SP_UNPREPARE, &default_handle_1)).unwrap(),
+            Some(RpcProcCall {
+                proc_id: SP_UNPREPARE,
+                first_int: None,
+            })
+        );
+
+        // Default-valued @handle on sp_unprepare must NOT free handle 1.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_UNPREPARE, &default_handle_1), &registry)
+                .unwrap()
+                .response,
+            build_done_response()
+        );
+        // Default-valued @handle on sp_execute must NOT run handle 1.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &default_handle_1), &registry)
+                .unwrap()
+                .response,
+            build_done_response()
+        );
+        // Handle 1 is still live.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
+
+        // Default-valued @stmt on sp_prepexec and sp_executesql must NOT match
+        // SELECT 1 or allocate a handle.
+        let mut default_stmt = nvarchar_max_param("", Some("SELECT 1"));
+        default_stmt[1] = DEFAULT_VALUE_FLAG;
+        let mut prep_default_stmt = null_int_param("", 0x01);
+        prep_default_stmt.extend_from_slice(&nvarchar_max_param("", Some("")));
+        prep_default_stmt.extend_from_slice(&default_stmt);
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &prep_default_stmt), &registry)
+                .unwrap()
+                .response,
+            build_done_response()
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTESQL, &default_stmt), &registry)
+                .unwrap()
+                .response,
+            build_done_response()
+        );
+
+        // Default-valued @handle carrying live handle 1 on sp_prepexec prepares
+        // SELECT 2 under handle 2 without releasing handle 1.
+        let mut prep_default_handle = default_handle_1.to_vec();
+        prep_default_handle.extend_from_slice(&nvarchar_max_param("", Some("")));
+        prep_default_handle.extend_from_slice(&nvarchar_max_param("", Some("SELECT 2")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &prep_default_handle), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], Some(2))
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None),
+            "default-valued @handle on sp_prepexec must not release handle 1"
+        );
+
+        // Malformed wire bytes with fDefaultValue still return Err.
+        let bad_default = [0u8, DEFAULT_VALUE_FLAG, INTN, 4, 3, 1, 2, 3];
+        assert!(matches!(
+            plans.answer(&rpc_body(SP_UNPREPARE, &bad_default), &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+    }
+
+    /// Unused Unicode parameters (`@params` and trailing user parameters in
+    /// bounded `NVARCHAR`, `NCHAR`, `NVARCHAR(MAX)` PLP, and `NTEXT`) validate
+    /// lengths and 2-byte UTF-16 alignment without decoding to a Rust `String`,
+    /// accepting unpaired UTF-16 surrogates preserved by SQL Server while still
+    /// rejecting odd byte lengths and rejecting unpaired surrogates in `@stmt`.
+    #[test]
+    fn unused_unicode_parameters_allow_unpaired_surrogates_but_reject_odd_byte_lengths() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let one = registry.get("SELECT 1").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        let raw_ushort = |type_id: u8, bytes: &[u8]| {
+            let mut p = param_prefix("@u", 0);
+            p.push(type_id);
+            p.extend_from_slice(&8000u16.to_le_bytes());
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&u16::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(bytes);
+            p
+        };
+        let raw_plp = |bytes: &[u8]| {
+            let mut p = param_prefix("@p", 0);
+            p.extend_from_slice(&[NVARCHAR, 0xFF, 0xFF]);
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            p.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(bytes);
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p
+        };
+        let raw_ntext = |bytes: &[u8]| {
+            let mut p = param_prefix("@t", 0);
+            p.push(NTEXT);
+            let len = u32::try_from(bytes.len()).unwrap();
+            p.extend_from_slice(&len.to_le_bytes());
+            p.extend_from_slice(&COLLATION);
+            p.extend_from_slice(&len.to_le_bytes());
+            p.extend_from_slice(bytes);
+            p
+        };
+
+        // Unpaired UTF-16 surrogate 0xD800 + 'A' (4 bytes, valid 2-byte alignment).
+        let unpaired = [0x00u8, 0xD8, b'A', 0x00];
+        let mut body = prepexec_body("SELECT 1");
+        body.extend_from_slice(&raw_ushort(NVARCHAR, &unpaired));
+        body.extend_from_slice(&raw_ushort(NCHAR, &unpaired));
+        body.extend_from_slice(&raw_plp(&unpaired));
+        body.extend_from_slice(&raw_ntext(&unpaired));
+        assert_eq!(
+            plans.answer(&body, &registry).unwrap().response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+
+        // Also allowed in @params (non-lookup slot) and on sp_execute.
+        let mut prep_with_unpaired_params_decl = null_int_param("", 0x01);
+        prep_with_unpaired_params_decl.extend_from_slice(&raw_ushort(NVARCHAR, &unpaired));
+        prep_with_unpaired_params_decl.extend_from_slice(&nvarchar_max_param("", Some("SELECT 1")));
+        assert_eq!(
+            plans
+                .answer(
+                    &rpc_body(SP_PREPEXEC, &prep_with_unpaired_params_decl),
+                    &registry
+                )
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], Some(2))
+        );
+
+        // Odd byte lengths remain rejected across every unused Unicode form.
+        let odd = [b'A', 0x00, b'B'];
+        for (case, bad) in [
+            ("bounded NVARCHAR odd bytes", raw_ushort(NVARCHAR, &odd)),
+            ("bounded NCHAR odd bytes", raw_ushort(NCHAR, &odd)),
+            ("NVARCHAR(MAX) PLP odd bytes", raw_plp(&odd)),
+            ("NTEXT odd bytes", raw_ntext(&odd)),
+        ] {
+            let mut bad_body = prepexec_body("SELECT 1");
+            bad_body.extend_from_slice(&bad);
+            assert!(
+                matches!(
+                    plans.answer(&bad_body, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{case}"
+            );
+        }
+    }
+
+    /// `sp_prepexec` treats `@handle` as in/out: passing a prior live handle
+    /// releases that old plan (after validation and `NoExecFlag` checks) before
+    /// preparing its replacement, so the old handle can no longer execute while
+    /// the new handle runs the new query.
+    #[test]
+    fn prepexec_releases_piggybacked_input_handle() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("SELECT 2", rows("b", 2));
+        let mut failing = rows("x", 0);
+        failing.terminal_error = Some(TerminalError::new(208, 16, "Invalid object name 'x'."));
+        registry.register("SELECT * FROM X", failing);
+        let one = registry.get("SELECT 1").unwrap();
+        let two = registry.get("SELECT 2").unwrap();
+        let fail_reg = registry.get("SELECT * FROM X").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        // Prepare SELECT 1 -> handle 1.
+        assert_eq!(
+            plans
+                .answer(&prepexec_body("SELECT 1"), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+
+        // Re-prepare SELECT 2 with piggybacked input handle 1 -> releases
+        // handle 1 and allocates handle 2.
+        let mut piggyback = int_param(1);
+        piggyback[1] = 0x01; // fByRefValue
+        piggyback.extend_from_slice(&nvarchar_max_param("", Some("")));
+        piggyback.extend_from_slice(&nvarchar_max_param("", Some("SELECT 2")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &piggyback), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], Some(2))
+        );
+        // Old handle 1 no longer executes; new handle 2 runs SELECT 2.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "old handle 1 must be released by piggybacked sp_prepexec"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(two, &[], &[], &[], None)
+        );
+
+        // Piggybacked input handle 2 (via fixed INT4) on a failing prepare
+        // still releases handle 2 while issuing no new handle.
+        let mut piggyback_fail = vec![0, 0x01, INT4, 2, 0, 0, 0];
+        piggyback_fail.extend_from_slice(&nvarchar_max_param("", Some("")));
+        piggyback_fail.extend_from_slice(&nvarchar_max_param("", Some("SELECT * FROM X")));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_PREPEXEC, &piggyback_fail), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(fail_reg, &[], &[], &[], None)
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(2)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "old handle 2 must be released even when replacement prepare fails"
+        );
+
+        // Prepare handle 3, then verify malformed tail and NoExecFlag do NOT
+        // release handle 3.
+        assert_eq!(
+            plans
+                .answer(&prepexec_body("SELECT 1"), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], Some(3))
+        );
+        let mut piggyback_no_exec = int_param(3);
+        piggyback_no_exec[1] = 0x01;
+        piggyback_no_exec.extend_from_slice(&nvarchar_max_param("", Some("")));
+        piggyback_no_exec.extend_from_slice(&nvarchar_max_param("", Some("SELECT 2")));
+        let mut piggyback_bad = rpc_body(SP_PREPEXEC, &piggyback_no_exec);
+        piggyback_bad.extend_from_slice(&[0, 0, INTN, 4, 3, 1, 2, 3]);
+        assert!(matches!(
+            plans.answer(&piggyback_bad, &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+        let mut piggyback_suppressed = rpc_body(SP_PREPEXEC, &piggyback_no_exec);
+        piggyback_suppressed.push(RPC_NO_EXEC_FLAG);
+        let suppressed = plans.answer(&piggyback_suppressed, &registry).unwrap();
+        assert_eq!(payload(&suppressed.response)[0], 0xAA);
+
+        // Handle 3 survived both malformed and NoExecFlag piggybacks.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(3)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
     }
 }

@@ -71,10 +71,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3) rather than checking only
   `len <= max_len`, and parse through the entire parameter stream and any trailing batch/no-exec
   delimiter (`BatchFlag` `0xFF`, `NoExecFlag` `0xFE`) before executing or mutating connection
-  state. Ask whether an invalid ID, overlong identifier, invalid declared width, malformed trailing
-  parameter, or trailing `NoExecFlag` can bypass validation or mutate state, and test valid
-  boundaries alongside out-of-range metadata (with both NULL and short valid payloads), malformed
-  tails after valid leading parameters, and `BatchFlag`/`NoExecFlag` terminators.
+  state. Honor or explicitly reject parameter `StatusFlags` (such as `fDefaultValue` `0x02` and
+  unnegotiated `fEncrypted` `0x08`) instead of acting on raw wire payloads, validate unused Unicode
+  parameters' byte lengths and 2-byte alignment without UTF-16 `String` decoding (SQL Server
+  preserves unpaired UTF-16 surrogates in user data), and model in/out lifecycle side effects (such
+  as releasing a piggybacked input handle before preparing its replacement) only after validation
+  and `NoExecFlag` checks. Ask whether an invalid ID, overlong identifier, invalid declared width,
+  `fDefaultValue`, unpaired surrogate in an unused Unicode parameter, malformed trailing parameter,
+  or trailing `NoExecFlag` can bypass validation or corrupt handle state, and test valid boundaries
+  alongside out-of-range metadata (with both NULL and short valid payloads), malformed tails after
+  valid leading parameters, `fDefaultValue`, unpaired surrogates in unused Unicode parameters,
+  in/out handle replacement, and `BatchFlag`/`NoExecFlag` terminators.
 - **Thread the completion-token family and failure status through every statement, procedure
   branch, and dispatcher arm.** When a response builder is parameterized by completion token
   (`DONE` for batches vs `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch and
