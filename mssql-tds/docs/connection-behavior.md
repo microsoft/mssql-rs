@@ -265,6 +265,19 @@ session; it never replays an interrupted statement, result fetch or commit.
 Recovery and the subsequent request share the command timeout. Without one,
 recovery uses the connection timeout.
 
+By default the pre-send check polls the socket before every request. A nonzero
+`ClientContext::liveness_check_interval` skips the poll while the last complete
+server response (or login, or recovery) is newer than the interval, as SqlClient
+does; mssql-odbc sets 1 s. A response's age counts from when the client
+finished reading it, not from when its bytes arrived. Back-to-back requests
+therefore never poll, and a connection idle for longer than the interval always
+does. Inside that window an unobserved
+server close is not detected first: the request fails with a connection error
+instead of reconnecting, and the connection is marked dead. The next request on
+it recovers if the session is still recoverable, so set an interval only when
+the caller keeps using a connection after such a failure instead of discarding
+it. A session already known to be dead is always recovered or rejected.
+
 The dead local transport is synchronously aborted before opening a replacement.
 Failed recovery logins also abort their replacement transport without awaiting
 graceful shutdown, so cleanup cannot consume the budget and replace a terminal

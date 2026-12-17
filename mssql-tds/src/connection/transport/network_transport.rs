@@ -1462,6 +1462,8 @@ pub(crate) struct NetworkTransport {
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
     known_dead: bool,
+    /// See [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at); `None` while not recording.
+    last_response_at: Option<std::time::Instant>,
     /// Reusable NBCROW null-bitmap allocation. Refilled in place for every
     /// NBCROW row of a result set instead of reallocating per row; see
     /// `read_nbc_bitmap`.
@@ -1586,6 +1588,7 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             known_dead: false,
+            last_response_at: None,
             nbc_bitmap_scratch: None,
             column_encryption_supported: false,
             data_classification_version: None,
@@ -2126,7 +2129,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.tds_read_buffer.end_of_message = is_end_of_message;
+        self.set_end_of_message(is_end_of_message);
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -2150,6 +2153,16 @@ impl NetworkTransport {
                 .hex_dump()
         );
         Ok(Some(packet_size))
+    }
+
+    /// Records whether the packet just framed ends its message. Ending one is a
+    /// complete server response, so it also restarts the response clock when
+    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at)).
+    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+        self.tds_read_buffer.end_of_message = is_end_of_message;
+        if is_end_of_message && let Some(at) = &mut self.last_response_at {
+            *at = std::time::Instant::now();
+        }
     }
 
     /// Records an in-progress, not-yet-complete packet's read position so the next call to
@@ -3989,6 +4002,14 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
     fn mark_known_dead(&mut self) {
         self.known_dead = true;
     }
+
+    fn last_response_at(&self) -> Option<std::time::Instant> {
+        self.last_response_at
+    }
+
+    fn restart_response_clock(&mut self, at: std::time::Instant) {
+        self.last_response_at = Some(at);
+    }
 }
 
 #[cfg(test)]
@@ -5362,6 +5383,53 @@ pub(crate) mod tests {
         transport.tds_read_buffer.consume_bytes(9).unwrap();
         TdsTransport::reset_reader(&mut transport);
         assert!(!TdsTransport::response_fully_received(&transport));
+    }
+
+    /// Only a response's end-of-message packet restarts the response clock,
+    /// whichever read path frames it, and nothing is recorded until it starts.
+    #[tokio::test]
+    async fn only_a_final_packet_restarts_the_response_clock() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        server
+            .write_all(&tabular_packet(b"untracked", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), None);
+        TdsTransport::reset_reader(&mut transport);
+
+        let started = std::time::Instant::now() - Duration::from_secs(60);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        server
+            .write_all(&tabular_packet(b"first", false))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), Some(started));
+
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"last", true))
+            .await
+            .unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
+
+        TdsTransport::reset_reader(&mut transport);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"next", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
     }
 
     /// Waiting for a token reads none of the response, and ending the wait
