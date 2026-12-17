@@ -100,7 +100,9 @@ The token has no length prefix, so it is parsed field by field
 
 The client reads `0xA3` only immediately after COLMETADATA, and only when the
 connection negotiated the feature. The classification is paired with that
-COLMETADATA (`Arc::ptr_eq`), so it cannot surface on another result set. It is
+COLMETADATA's allocation (`Arc::ptr_eq`). A repeated, byte-identical COLMETADATA
+can share the previous allocation, so every COLMETADATA that becomes current
+also replaces the classification, with none when no `0xA3` follows. It is
 cleared when the client advances, starts a new request, closes or cancels the
 response, or adopts a recovered session. A `0xA3` anywhere else belongs to no
 result set and is skipped.

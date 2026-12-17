@@ -328,6 +328,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total
   tests crossed with per-call discarded bytes, checking payload and diagnostics.
+- **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
+  rejected connection check from a failed cleanup RPC by admission rather than error type?
+  Contrast both phases and verify the original diagnostic, retry count and handle ownership.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
@@ -447,6 +450,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   source crossed with each path that carries it, such as each kind of session a request
   runs on, and with each clock start (before the wait, after it, none), asserting the
   request ends at the one deadline; a double-charge mutant must fail.
+  Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
+  exact diagnostics before, between and during attempts with a fully exhausted control.
+  Would the test fail if the same timeout came back after an over-budget retry delay?
 - **A test server must be a strict oracle by default in both directions.** A mock that
   silently accepts a peer's protocol violation without recording it, or accidentally sends
   what a real server never would — such as a packet longer than the negotiated size or an
@@ -586,7 +592,36 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
   contradictions. Also verify conditional requirements state their trigger rather than calling
-  the field `optional`, which reads as discretionary.
+  the field `optional`, which reads as discretionary. When a rule lists multiple triggers joined
+  by `or`, check that each obligation binds only to its matching trigger rather than forcing
+  single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
+  an existing single-purpose skill or instruction.
+- **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
+  CLI calls bypass scripted teardown.** When a pipeline change moves a pull or setup step
+  ahead of intervening wrapper steps (such as container runners that prune unused images
+  under disk pressure), ask whether the resource stays referenced until the consumer step
+  and is released on both success and early failure. In CI startup helpers, check that
+  preflight, launch, readiness, diagnostics, and cleanup are all bounded and share one
+  absolute deadline capped inside the outer step timeout, tested with a real pruning
+  trigger and delayed/stalled CLI calls whose injected delays alone exceed the budget
+  without relying on incidental polling overhead. Also audit the wall-clock cost of new
+  serial CI helper tests: mocked tests hitting production poll/kill-grace sleeps
+  (`sleep 2` / `sleep 5`) can add minutes to the job's critical path instead of using
+  validated fast overrides and minimal budget-exceeding delays. When testing timeouts on
+  whole-second clocks (`date +%s`), check that no `1s` budget can truncate to `0` before
+  the tested command starts or expire a nominally-succeeding call that shares a per-call
+  timeout with a hanging call (use `>= 2–3s`), that tests never assert a single branch
+  message or multi-iteration count against a live deadline shared by multiple bounded
+  calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
+  elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
+- **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
+  When a PR adds or revises a skill or instruction, ask what an unattended run would have to guess
+  for each responsibility the file actually takes on: when it restricts editable paths, confirm
+  the editable path allowlist is defined explicitly, along with which companion or other guidance
+  files stay read-only; when it routes rules to owning docs, confirm ownership uses or points to
+  the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
+  step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
+  the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
 
 ## Reviewing Alongside Other Reviewers
 

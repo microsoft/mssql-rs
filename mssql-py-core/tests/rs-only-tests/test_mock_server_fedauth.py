@@ -281,16 +281,16 @@ class TestMockServerFedAuth:
             connections = server.get_connections()
             assert len(connections) >= 1, "Should have at least one connection" 
             
-            # User Agent Format: 1|DriverName|DriverVersion|Arch|OS|OSDetails|Runtime
             user_agent = connections[0].user_agent
             assert user_agent is not None, "A user agent must be presented to the SQL Server"
             
-            # The library_name statically defined in connection.rs must be the second field
             parts = user_agent.split("|")
-            assert len(parts) == 7, "User agent must match strict Microsoft format"
-            print(f"\n\n---> CAPTURED USER-AGENT STRING:\n{user_agent}\n")
+            assert len(parts) == 9
+            assert parts[0] == "2"
             assert parts[1] == "MS-PYTHON", f"Expected MS-PYTHON but got {parts[1]}"
             assert parts[6].startswith("Python "), f"Expected Python globally cached runtime details, but got {parts[6]}"
+            assert parts[7] == "0"
+            assert parts[8] == "0"
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

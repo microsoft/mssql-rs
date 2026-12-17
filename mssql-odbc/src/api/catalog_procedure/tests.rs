@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,10 +22,20 @@ use crate::test_support::TestHandles;
 
 type QueuedResponse = (Duration, Option<Vec<u8>>);
 
+#[derive(Clone, Copy)]
+enum RecoveryLogin {
+    Normal,
+    WithInfo,
+    MissingAck,
+    ChangedServerMajor,
+    Rejected,
+}
+
 struct Server {
     runtime: tokio::runtime::Runtime,
     task: tokio::task::JoinHandle<()>,
     address: std::net::SocketAddr,
+    logins: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<String>>>,
     responses: Arc<Mutex<VecDeque<QueuedResponse>>>,
 }
@@ -42,21 +53,23 @@ impl Server {
     }
 
     fn start_recoverable(vector: bool, json: bool, recovered_vector: bool) -> Self {
-        Self::start_with_recovery_info(vector, json, recovered_vector, false)
+        Self::start_with_recovery(vector, json, recovered_vector, RecoveryLogin::Normal)
     }
 
-    fn start_with_recovery_info(
+    fn start_with_recovery(
         vector: bool,
         json: bool,
         recovered_vector: bool,
-        recovery_info: bool,
+        recovery: RecoveryLogin,
     ) -> Self {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let logins = Arc::new(AtomicUsize::new(0));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let responses = Arc::new(Mutex::new(VecDeque::new()));
         let (address, task) = runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
+            let logins = Arc::clone(&logins);
             let requests = Arc::clone(&requests);
             let responses = Arc::clone(&responses);
             let task = tokio::spawn(async move {
@@ -70,6 +83,7 @@ impl Server {
                         recovered_vector
                     };
                     connection += 1;
+                    let logins = Arc::clone(&logins);
                     let requests = Arc::clone(&requests);
                     let responses = Arc::clone(&responses);
                     tokio::spawn(async move {
@@ -88,9 +102,39 @@ impl Server {
                             }
                             let (delay, response) = match header[0] {
                                 0x12 => (Duration::ZERO, Some(build_prelogin_response().to_vec())),
+                                0x10 if recovered
+                                    && matches!(recovery, RecoveryLogin::Rejected) =>
+                                {
+                                    logins.fetch_add(1, Ordering::Relaxed);
+                                    let rejection = QueryResponse::error_only(TerminalError::new(
+                                        18456,
+                                        14,
+                                        "Login failed",
+                                    ));
+                                    (
+                                        Duration::ZERO,
+                                        Some(build_query_result(&rejection).to_vec()),
+                                    )
+                                }
                                 0x10 => {
+                                    logins.fetch_add(1, Ordering::Relaxed);
                                     let mut login = build_login_ack().to_vec();
-                                    let mut features = vec![(0x01, Vec::new())];
+                                    if recovered
+                                        && matches!(recovery, RecoveryLogin::ChangedServerMajor)
+                                    {
+                                        // [MS-TDS] LOGINACK: ProgVersion ends the token, MajorVer first.
+                                        // https://learn.microsoft.com/openspecs/windows_protocols/ms-tds/490e563d-cc6e-4c86-bb95-ef0186b98032
+                                        let end = 3 + usize::from(u16::from_le_bytes([
+                                            login[1], login[2],
+                                        ]));
+                                        assert_eq!(login[end - 4], 16);
+                                        login[end - 4] = 17;
+                                    }
+                                    let mut features = Vec::new();
+                                    if !recovered || !matches!(recovery, RecoveryLogin::MissingAck)
+                                    {
+                                        features.push((0x01, Vec::new()));
+                                    }
                                     if vector {
                                         features.push((0x0E, vec![1]));
                                     }
@@ -98,7 +142,7 @@ impl Server {
                                         features.push((0x0D, vec![1]));
                                     }
                                     login.extend_from_slice(&build_feature_ext_ack(&features));
-                                    if recovered && recovery_info {
+                                    if recovered && matches!(recovery, RecoveryLogin::WithInfo) {
                                         login.extend_from_slice(
                                             &mssql_mock_tds::protocol::build_info_token(
                                                 &mssql_mock_tds::InfoMessage::new(
@@ -173,6 +217,7 @@ impl Server {
             runtime,
             task,
             address,
+            logins,
             requests,
             responses,
         }
@@ -706,7 +751,7 @@ fn escaped_and_literal_catalog_names_share_the_effective_database_cache() {
 #[test]
 fn recovery_login_info_survives_reselection_and_missing_procedure_fallback() {
     for missing in [false, true] {
-        let server = Server::start_with_recovery_info(true, true, true, true);
+        let server = Server::start_with_recovery(true, true, true, RecoveryLogin::WithInfo);
         let h = TestHandles::with_env_dbc_stmt();
         server.connect(&h);
         let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
@@ -731,6 +776,112 @@ fn recovery_login_info_survives_reselection_and_missing_procedure_fallback() {
         assert_eq!(state.diag_records[0].native_error, 5701);
     }
 }
+
+fn assert_statement_states(stmt: SqlHandle, expected: &[&str]) {
+    for (index, expected) in expected.iter().copied().map(Some).chain([None]).enumerate() {
+        let mut state = [0u16; 6];
+        let mut message = [0u16; 512];
+        let rc = unsafe {
+            crate::api::SQLGetDiagRecW(
+                SQL_HANDLE_STMT,
+                stmt,
+                SqlSmallInt::try_from(index + 1).unwrap(),
+                state.as_mut_ptr(),
+                std::ptr::null_mut(),
+                message.as_mut_ptr(),
+                SqlSmallInt::try_from(message.len()).unwrap(),
+                std::ptr::null_mut(),
+            )
+        };
+        if let Some(expected) = expected {
+            assert_eq!(
+                rc,
+                SQL_SUCCESS,
+                "expected {expected} at record {}",
+                index + 1
+            );
+            assert_eq!(String::from_utf16(&state[..5]).unwrap(), expected);
+        } else {
+            assert_eq!(rc, SQL_NO_DATA, "unexpected record {state:?}");
+        }
+    }
+}
+
+#[test]
+fn pending_cleanup_preserves_rejected_login_without_retrying_the_command() {
+    let server = Server::start_with_recovery(true, true, true, RecoveryLogin::Rejected);
+    let h = TestHandles::with_env_dbc_stmt();
+    server.connect_with(&h, ";ConnectRetryCount=2");
+    let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+    let stmt = unsafe { crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+    crate::test_support::arm_pending_unprepare(dbc, stmt);
+    let orphan = stmt.inner.lock().unwrap().pending_unprepare.unwrap();
+    dbc.inner
+        .lock()
+        .unwrap()
+        .wire
+        .client_mut_for_test()
+        .unwrap()
+        .mark_connection_dead();
+
+    assert_eq!(columns(&h, None), SQL_ERROR);
+    assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+    assert!(server.calls().is_empty());
+    assert_statement_states(h.stmt, &["28000"]);
+    let state = stmt.inner.lock().unwrap();
+    assert_eq!(state.diag_records[0].native_error, 18456);
+    assert_eq!(state.pending_unprepare, Some(orphan));
+}
+
+// Windows msodbcsql 18.7.1.1 (18.07.0001), SQL Server 2022 -> 2025:
+// the validating call reports 08S01 + IMC04, later calls only IMC06.
+#[test]
+fn failed_recovery_validation_is_terminal_across_statements() {
+    for (recovery, detail) in [
+        (RecoveryLogin::ChangedServerMajor, "IMC04"),
+        (RecoveryLogin::MissingAck, "IMC02"),
+    ] {
+        for pending in [false, true] {
+            let server = Server::start_with_recovery(true, true, true, recovery);
+            let mut h = TestHandles::with_env_dbc_stmt();
+            server.connect_with(&h, ";VectorTypeSupport=v1;ConnectRetryCount=2");
+            let sibling = h.alloc_extra_stmt();
+            let dbc = unsafe { crate::handles::handle_from_raw::<DbcHandle>(h.dbc) };
+            if pending {
+                let stmt = unsafe {
+                    crate::handles::handle_from_raw::<crate::handles::StmtHandle>(h.stmt)
+                };
+                crate::test_support::arm_pending_unprepare(dbc, stmt);
+            }
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .client_mut_for_test()
+                .unwrap()
+                .mark_connection_dead();
+            let sql: Vec<_> = "SELECT 1\0".encode_utf16().collect();
+            let execute = |stmt| unsafe {
+                crate::api::SQLExecDirectW(stmt, sql.as_ptr(), SqlInteger::from(SQL_NTS))
+            };
+            assert_eq!(execute(h.stmt), SQL_ERROR);
+            assert_statement_states(h.stmt, &["08S01", detail]);
+            assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+
+            assert_eq!(execute(h.stmt), SQL_ERROR);
+            assert_statement_states(h.stmt, &["IMC06"]);
+            assert_eq!(unsafe { SQLGetTypeInfoW(sibling, SQL_SS_JSON) }, SQL_ERROR);
+            assert_statement_states(sibling, &["IMC06"]);
+            assert_eq!(server.logins.load(Ordering::Relaxed), 2);
+            assert!(server.calls().is_empty());
+            let mut state = dbc.inner.lock().unwrap();
+            let client = state.wire.client_mut_for_test().unwrap();
+            assert!(client.is_connection_dead());
+            assert!(!client.is_session_recovery_enabled());
+        }
+    }
+}
+
 #[test]
 fn delayed_catalog_timeout_drains_attention_before_sql_on_the_same_connection() {
     for type_info in [false, true] {

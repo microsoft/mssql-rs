@@ -240,7 +240,7 @@ impl TdsClient {
                     // row-decoding path; the trailing DONE tells us whether the
                     // batch continues.
                     let batch_ended = self
-                        .drain_result_set_rows(Arc::new(colmetadata), &mut collected_errors)
+                        .drain_result_set_rows(colmetadata, &mut collected_errors)
                         .await?;
                     if batch_ended {
                         break;
@@ -568,7 +568,6 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(md) => {
                     info!(?md);
-                    let md = Arc::new(md);
                     self.read_result_set_classification(&md).await?;
                     self.current_result_set_has_been_read_till_end = false;
                     self.current_result_ended_with_done_in_proc = false;

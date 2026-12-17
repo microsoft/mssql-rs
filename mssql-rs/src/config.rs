@@ -725,7 +725,8 @@ impl Config {
     ///
     /// - **Library name** (Login7 `ibCltIntName`): `MS-MSSQL-RS`
     /// - **UserAgent feature extension** (TDS 0x10):
-    ///   `1|MS-MSSQL-RS|{version}|{arch}|{os}|{os_details}|...`
+    ///   `2|MS-MSSQL-RS|{version}|{arch}|{os}|{os_details}|{runtime}|{application_id}|{driver_properties}`
+    ///   The application ID and driver properties both default to `0`.
     /// - **Driver version** (`client_prog_ver`): crate major.minor.build
     pub fn to_client_context(&self) -> ClientContext {
         let mut ctx = ClientContext::default();

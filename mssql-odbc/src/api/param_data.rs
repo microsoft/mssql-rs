@@ -940,6 +940,7 @@ fn open_deferred_rpc(
             post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
             return Some(SQL_ERROR);
         };
+        let vector_dimensions = std::mem::take(&mut dae.vector_dimensions);
 
         let (params, fractional_truncated) = match rebuild_deferred_params(
             &mut stmt_state,
@@ -967,6 +968,7 @@ fn open_deferred_rpc(
                 stmt_state.pending_unprepare = orphaned;
                 stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
                 drop(stmt_state);
+                vector_dimensions.restore_if_unsent(stmt, &client);
                 return_client_idle(dbc, statement_handle, client);
                 return Some(rc);
             }
@@ -979,11 +981,20 @@ fn open_deferred_rpc(
             sql,
             timeout_secs,
             fractional_truncated,
+            vector_dimensions,
         )
     };
 
-    let (mut client, params, mut prepared, mut orphaned, sql, timeout_secs, fractional_truncated) =
-        taken;
+    let (
+        mut client,
+        params,
+        mut prepared,
+        mut orphaned,
+        sql,
+        timeout_secs,
+        fractional_truncated,
+        vector_dimensions,
+    ) = taken;
     let collation = client.get_collation();
     let options = ExecuteOptions::new()
         .timeout_secs(timeout_secs)
@@ -1001,6 +1012,7 @@ fn open_deferred_rpc(
             .block_on(client.begin_sp_executesql(sql, params, options)),
         (None, None) => {
             error!("SQLParamData: deferred sequence has neither a plan nor SQL text");
+            vector_dimensions.restore_if_unsent(stmt, &client);
             return_client_idle(dbc, statement_handle, client);
             clear_exec_started(stmt);
             return Some(SQL_ERROR);
@@ -1075,6 +1087,7 @@ fn open_deferred_rpc(
                 stmt_state.pending_unprepare = orphaned;
                 stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
             }
+            vector_dimensions.restore_if_unsent(stmt, &client);
             Some(fail_with_tds(dbc, stmt, statement_handle, client, &e))
         }
     }
@@ -1116,6 +1129,7 @@ fn run_deferred_execute(
         let prebuilt = std::mem::take(&mut dae.prebuilt);
         let sql = dae.sql.take();
         let timeout_secs = dae.timeout_secs;
+        let vector_dimensions = std::mem::take(&mut dae.vector_dimensions);
         let prepared = dae.take_prepared();
         let mut orphaned = dae.take_orphaned();
 
@@ -1139,6 +1153,7 @@ fn run_deferred_execute(
                 stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
                 drop(stmt_state);
                 if let Some(client) = client {
+                    vector_dimensions.restore_if_unsent(stmt, &client);
                     return_client_idle(dbc, statement_handle, client);
                 }
                 return rc;
@@ -1160,11 +1175,20 @@ fn run_deferred_execute(
             sql,
             timeout_secs,
             fractional_truncated,
+            vector_dimensions,
         )
     };
 
-    let (client, params, mut prepared, mut orphaned, sql, timeout_secs, fractional_truncated) =
-        taken;
+    let (
+        client,
+        params,
+        mut prepared,
+        mut orphaned,
+        sql,
+        timeout_secs,
+        fractional_truncated,
+        vector_dimensions,
+    ) = taken;
     let Some(mut client) = client else {
         error!("SQLParamData: deferred sequence has no client to execute on");
         clear_exec_started(stmt);
@@ -1186,6 +1210,7 @@ fn run_deferred_execute(
             .map(|_| ()),
         (None, None) => {
             error!("SQLParamData: deferred sequence has neither a plan nor SQL text");
+            vector_dimensions.restore_if_unsent(stmt, &client);
             return_client_idle(dbc, statement_handle, client);
             clear_exec_started(stmt);
             return SQL_ERROR;
@@ -1202,6 +1227,7 @@ fn run_deferred_execute(
     if let Err(e) = exec_result {
         error!(%e, "SQLParamData: deferred execute failed");
         pending.restore_if_unsent(stmt, &client);
+        vector_dimensions.restore_if_unsent(stmt, &client);
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 

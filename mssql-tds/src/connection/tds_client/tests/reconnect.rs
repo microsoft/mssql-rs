@@ -82,14 +82,9 @@ async fn reconnect_fails_with_zero_timeout() {
     let mut client = create_test_client();
     client.recovery_context.session_recovery_negotiated = true;
 
-    // Zero-duration timeout → deadline immediately exceeded
-    let result = client.reconnect(Duration::ZERO, None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Session recovery failed"),
-        "Expected SessionRecoveryFailed, got: {err}"
-    );
+    let err = client.reconnect(Duration::ZERO, None).await.unwrap_err();
+    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert!(client.is_session_recovery_enabled());
 }
 
 /// Covers the elapsed branch of `attempt_within` directly, since nothing
@@ -182,20 +177,23 @@ async fn check_and_reconnect_skips_when_retry_count_zero() {
 
 #[tokio::test]
 async fn check_and_reconnect_returns_error_when_dead_and_not_recoverable() {
-    let mut client = create_test_client();
-    client.recovery_context.session_recovery_negotiated = true;
-    client.transport.close_transport().await.unwrap();
-    // Make it not recoverable by starting a transaction
-    client.execution_context.set_transaction_descriptor(42);
+    for block in [
+        |c: &mut TdsClient| c.execution_context.set_transaction_descriptor(42),
+        |c: &mut TdsClient| c.execution_context.set_has_open_batch(true),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.update_state(5, 1, false, vec![1]),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.master_recovery_disabled = true,
+    ] {
+        let mut client = create_test_client();
+        client.recovery_context.session_recovery_negotiated = true;
+        client.transport.close_transport().await.unwrap();
+        block(&mut client);
 
-    let result = client.check_and_reconnect(Some(5), None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Connection is dead"),
-        "Expected ConnectionClosed, got: {err}"
-    );
-    assert_eq!(client.requests_admitted(), 0);
+        for _ in 0..2 {
+            let err = client.check_and_reconnect(Some(5), None).await.unwrap_err();
+            assert!(matches!(err, crate::error::Error::ConnectionClosed(_)), "{err:?}");
+        }
+        assert_eq!(client.requests_admitted(), 0);
+    }
 }
 
 #[tokio::test]
@@ -247,6 +245,99 @@ async fn check_and_reconnect_skips_when_no_client_context() {
     assert_eq!(elapsed, Duration::ZERO);
 }
 
+#[test]
+fn a_response_is_recent_only_within_the_interval() {
+    use super::liveness::response_is_recent;
+    let at = Instant::now();
+    let interval = TEST_LIVENESS_INTERVAL;
+    assert!(!response_is_recent(None, at, interval));
+    assert!(response_is_recent(Some(at), at, interval));
+    assert!(response_is_recent(Some(at), at + interval, interval));
+    assert!(!response_is_recent(Some(at), at + interval + Duration::from_nanos(1), interval));
+    assert!(response_is_recent(Some(at + interval), at, interval));
+}
+
+#[tokio::test]
+async fn zero_liveness_interval_polls_every_request() {
+    let mut client = create_test_client();
+    assert_eq!(client.transport.last_response_at(), None, "no clock is read");
+    client.recovery_context.session_recovery_negotiated = true;
+    client.transport.close_transport().await.unwrap();
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
+
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+}
+
+#[tokio::test]
+async fn liveness_poll_is_skipped_within_the_interval() {
+    let mut client = create_throttled_test_client();
+    client.transport.close_transport().await.unwrap();
+    // Hold the window open regardless of scheduling delays.
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
+
+    let elapsed = client.check_and_reconnect(Some(1), None).await.unwrap();
+    assert_eq!(elapsed, Duration::ZERO);
+    assert_eq!(client.requests_admitted(), 1);
+
+    client.expire_liveness_check_for_test();
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+    assert_eq!(client.requests_admitted(), 1);
+}
+
+/// A poll that finds the socket dead does not reopen the window, so a request
+/// refused recovery is followed by one that polls and is refused again, never
+/// by one sent on the dead socket.
+#[tokio::test]
+async fn a_dead_poll_does_not_reopen_the_window() {
+    let mut client = create_throttled_test_client();
+    client.transport.close_transport().await.unwrap();
+    client.execution_context.set_transaction_descriptor(42);
+    client.expire_liveness_check_for_test();
+    for attempt in 0..2 {
+        assert!(
+            matches!(
+                client.check_and_reconnect(Some(1), None).await,
+                Err(crate::error::Error::ConnectionClosed(_))
+            ),
+            "attempt {attempt}"
+        );
+    }
+    assert_eq!(client.requests_admitted(), 0);
+}
+
+#[tokio::test]
+async fn response_clock_restarts_at_login_and_recovery_but_not_at_a_poll() {
+    let before = Instant::now();
+    let mut client = create_throttled_test_client();
+    assert!(
+        client.transport.last_response_at().is_some_and(|at| at >= before),
+        "login"
+    );
+
+    client.expire_liveness_check_for_test();
+    let expired = client.transport.last_response_at();
+    client.check_and_reconnect(Some(1), None).await.unwrap();
+    assert_eq!(client.transport.last_response_at(), expired, "poll");
+
+    let before = Instant::now();
+    client
+        .adopt_recovered_session(
+            AnyTransport::dynamic(TestTransport::new()),
+            crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+            ExecutionContext::new(),
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+    assert!(
+        client.transport.last_response_at().is_some_and(|at| at >= before),
+        "recovery"
+    );
+}
 // ── deduct_timeout tests ──
 
 #[test]

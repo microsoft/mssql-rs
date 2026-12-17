@@ -184,7 +184,6 @@ impl TdsClient {
             let token = self.next_response_token(&parser_context).await?;
             match token {
                 Tokens::ColMetadata(metadata) => {
-                    let metadata = Arc::new(metadata);
                     self.read_result_set_classification(&metadata).await?;
                     if let Some(batch) = self.prepared_batch.as_mut()
                         && let Some(row) = batch.current.as_mut()
@@ -227,10 +226,7 @@ impl TdsClient {
             match token {
                 Tokens::ColMetadata(metadata) => {
                     has_result_set = true;
-                    if self
-                        .drain_result_set_rows(Arc::new(metadata), &mut errors)
-                        .await?
-                    {
+                    if self.drain_result_set_rows(metadata, &mut errors).await? {
                         self.file_under_parameter_set(&mut errors, info_count, current_index);
                         results.push(PreparedBatchRowResult {
                             row_index: current_index,

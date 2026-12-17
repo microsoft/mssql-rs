@@ -36,7 +36,14 @@ type CompleteBufferedPlp = Option<Option<(usize, Option<u64>, usize)>>;
 /// Production clients always use the network arm. The dynamic arm preserves the
 /// custom transports used by unit tests, downstream test helpers, and fuzzing
 /// without putting production row decoding behind a trait object.
+// The size difference exists only in builds that have the dynamic arm.
+// Boxing the network arm to satisfy the lint would add an indirection to every
+// production read.
 #[derive(Debug)]
+#[cfg_attr(
+    any(test, feature = "test-util", fuzzing),
+    allow(clippy::large_enum_variant)
+)]
 pub(crate) enum AnyTransport {
     Network(NetworkTransport),
     #[cfg(any(test, feature = "test-util", fuzzing))]
@@ -539,6 +546,22 @@ impl AnyTransport {
             Self::Network(transport) => TdsTransport::mark_known_dead(transport),
             #[cfg(any(test, feature = "test-util", fuzzing))]
             Self::Dynamic(transport) => transport.mark_known_dead(),
+        }
+    }
+
+    pub(crate) fn last_response_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Network(transport) => TdsTransport::last_response_at(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.last_response_at(),
+        }
+    }
+
+    pub(crate) fn restart_response_clock(&mut self, at: std::time::Instant) {
+        match self {
+            Self::Network(transport) => TdsTransport::restart_response_clock(transport, at),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.restart_response_clock(at),
         }
     }
 }

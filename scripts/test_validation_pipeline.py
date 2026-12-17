@@ -2748,9 +2748,8 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         assert step["condition"] == _PR
         assert "set -euo pipefail" in step["script"]
         assert not step.get("continueOnError", False)
-    assert "command -v cmake" in install["script"]
-    assert "brew install cmake" in install["script"]
-    assert "brew install unixodbc" in install["script"]
+    assert "bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake" in install["script"]
+    assert "bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc" in install["script"]
     assert 'CMAKE_PREFIX_PATH="$(brew --prefix unixodbc)' in run["script"]
     assert "export CMAKE_PREFIX_PATH\n" in run["script"]
     assert "bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3" in run["script"]

@@ -268,10 +268,28 @@ pub(crate) unsafe fn bound_param_to_rpc_encoded(
     long_as_max: bool,
     encoding: ClientEncoding,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
-    let ((value, type_metadata), outcome) = match unsafe { vector_struct_shape(param) }? {
-        Some(value) => ((value, None), ConvOk::Exact),
-        None => unsafe { bound_param_to_value_encoded(param, udt_names, encoding) }?,
-    };
+    unsafe { bound_param_to_rpc_inner(name, param, udt_names, long_as_max, encoding, true) }
+}
+
+/// # Safety
+/// Same buffer contract as [`bound_param_to_rpc_encoded`].
+unsafe fn bound_param_to_rpc_inner(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+    encoding: ClientEncoding,
+    ordinary_input: bool,
+) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
+    let ((value, type_metadata), outcome) =
+        if ordinary_input && unsafe { is_untyped_vector_null(param) } {
+            ((SqlType::VarcharMax(None), None), ConvOk::Exact)
+        } else {
+            match unsafe { vector_struct_shape(param) }? {
+                Some(value) => ((value, None), ConvOk::Exact),
+                None => unsafe { bound_param_to_value_encoded(param, udt_names, encoding) }?,
+            }
+        };
     // BY_REF_VALUE is what makes the server send a RETURNVALUE token back for
     // this parameter; without it an OUTPUT binding would be sent as a plain
     // input and silently produce nothing.
@@ -336,17 +354,29 @@ pub(crate) unsafe fn buffered_dae_template(
     // The value pointer is an application token here, not a vector struct.
     template.parameter_value_ptr = std::ptr::null_mut();
     let (parameter, _) = unsafe {
-        bound_param_to_rpc_encoded(
+        bound_param_to_rpc_inner(
             name,
             &template,
             udt_names,
             long_as_max,
             ClientEncoding::UTF8,
+            false,
         )
     }?;
     parameter
         .into_deferred_data_at_exec()
         .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
+/// # Safety
+/// Each non-null indicator or octet-length pointer must address a readable `SqlLen`.
+pub(crate) unsafe fn is_untyped_vector_null(param: &BoundParam) -> bool {
+    param.sql_type == SQL_SS_VECTOR
+        && !is_output_only(param.input_output_type)
+        && param.parameter_value_ptr.is_null()
+        && !param.strlen_or_ind_ptr.is_null()
+        && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA
+        && unsafe { data_at_exec_indicator(param) }.is_none()
 }
 
 /// msodbcsql checks an input vector's bound struct against `BufferLength`
@@ -359,8 +389,8 @@ pub(crate) unsafe fn buffered_dae_template(
 /// `sqlcdesc.cpp:11834`).
 ///
 /// Returns the NULL's declaration, or `None` to convert the value. Bindings
-/// without a struct are not checked: a NULL value pointer keeps the
-/// `ColumnSize` shape, data-at-execution takes it from `ColumnSize` as
+/// without a struct are not checked: ordinary NULL pointers are handled by
+/// the RPC caller; data-at-execution takes its shape from `ColumnSize` as
 /// msodbcsql does (`:7698`), and TVP cells are fixed by their column
 /// definitions.
 ///
@@ -975,7 +1005,7 @@ pub(crate) fn buffered_dae_to_rpc_encoded(
         synthetic.parameter_value_ptr = (&raw mut *header).cast();
     }
     let (parameter, outcome) =
-        unsafe { bound_param_to_rpc_encoded(name, &synthetic, udt_names, true, encoding) }?;
+        unsafe { bound_param_to_rpc_inner(name, &synthetic, udt_names, true, encoding, false) }?;
     let declaration = match binding.sql_type {
         SQL_LONGVARCHAR | SQL_WLONGVARCHAR | SQL_LONGVARBINARY => {
             dae_streamed_declaration(binding.sql_type, binding.column_size, long_as_max)?
@@ -9109,6 +9139,33 @@ mod tests {
                 SqlType::Vector(None, 3, actual_base) if actual_base == base
             ));
             assert_eq!(indicator, SQL_NULL_DATA);
+        }
+    }
+
+    #[test]
+    fn null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed() {
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        let mut indicator = SQL_NULL_DATA;
+        let mut binding = default_param(SQL_SS_VECTOR, &mut indicator);
+        binding.c_type = SQL_C_SS_VECTOR;
+        binding.parameter_value_ptr = std::ptr::null_mut();
+        for (size, subtype) in [(0, 0), (buffer_size(3), 0), (buffer_size(3), 7)] {
+            binding.column_size = size;
+            binding.decimal_digits = subtype;
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc("@P1".to_string(), &binding, None, false) }.unwrap();
+            assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), "varchar(max)");
+        }
+        binding.column_size = buffer_size(3);
+        for (subtype, declaration) in [(0, "vector(3)"), (1, "vector(3, float16)")] {
+            binding.decimal_digits = subtype;
+            let (rpc, _) =
+                buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
+            assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
+            let template =
+                unsafe { buffered_dae_template("@P1".to_string(), &binding, None, false) }.unwrap();
+            assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
         }
     }
 
