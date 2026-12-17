@@ -8265,14 +8265,14 @@ fn spn_endpoint(target: &Target, group: &Transport) -> Option<(String, u16)> {
 }
 
 /// An SPN in the form the platform's security package takes: GSSAPI's
-/// host-based `service@host` off Windows, as the client converts the SPNs
-/// it makes.
+/// host-based `service@host[:port]` off Windows, as the client converts
+/// unqualified SPNs; explicit realm-qualified principals stay unchanged.
 fn platform_spn(spn: &str) -> String {
     if cfg!(unix)
+        && !spn.contains('@')
         && let Some((service, rest)) = spn.split_once('/')
     {
-        let host = rest.rfind(':').map_or(rest, |at| &rest[..at]);
-        return format!("{service}@{host}");
+        return format!("{service}@{rest}");
     }
     spn.to_string()
 }
@@ -11216,11 +11216,28 @@ pub(crate) mod tests {
             Some(("localhost".to_string(), 1433))
         );
         let expected = if cfg!(unix) {
-            "MSSQLSvc@fe80::1"
+            "MSSQLSvc@fe80::1:1433"
         } else {
             "MSSQLSvc/fe80::1:1433"
         };
         assert_eq!(platform_spn("MSSQLSvc/fe80::1:1433"), expected);
+    }
+
+    #[test]
+    fn platform_spns_preserve_suffixes_and_explicit_realms() {
+        for (spn, unix) in [
+            ("MSSQLSvc/sql:1433", "MSSQLSvc@sql:1433"),
+            ("MSSQLSvc/sql:1500", "MSSQLSvc@sql:1500"),
+            ("MSSQLSvc/sql:INSTANCE", "MSSQLSvc@sql:INSTANCE"),
+            ("MSSQLSvc/::1:1433", "MSSQLSvc@::1:1433"),
+            (
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+            ),
+            ("MSSQLSvc@sql:1433", "MSSQLSvc@sql:1433"),
+        ] {
+            assert_eq!(platform_spn(spn), if cfg!(unix) { unix } else { spn });
+        }
     }
 
     #[test]

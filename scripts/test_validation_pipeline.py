@@ -739,6 +739,24 @@ case "$cmd" in
     done
     shift
     case "$*" in
+      "kvno MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL")
+        if [ "$FAKE_KVNO_MODE" = missing-registered ]; then
+          echo "kvno: Server not found in Kerberos database" >&2
+          exit 1
+        fi
+        echo "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL: kvno = 1" ;;
+      "kvno MSSQLSvc/sql.example.local@EXAMPLE.LOCAL"|"kvno MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL")
+        case "$FAKE_KVNO_MODE:$*" in
+          "portless-resolves:kvno MSSQLSvc/sql.example.local@EXAMPLE.LOCAL"|"wrong-port-resolves:kvno MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL")
+            echo "$2: kvno = 1" ;;
+          "kdc-unreachable:"*)
+            echo "kvno: Cannot contact any KDC for requested realm" >&2
+            exit 1 ;;
+          *)
+            echo "kvno: Server not found in Kerberos database" >&2
+            exit 1 ;;
+        esac ;;
+      kvno*) echo "unexpected principal: $*" >&2; exit 2 ;;
       "mkdir -p /workspace") mkdir -p "$root/workspace" ;;
       "tar -xf - -C /workspace") tar -xf - -C "$root/workspace" ;;
       "bash -c cat > /workspace/Cargo.toml") cat > "$root/workspace/Cargo.toml" ;;
@@ -764,11 +782,17 @@ esac
 """
 
 
-def _kerberos_runner(tmp_path, *, lockfile=False, archive=True, config=True):
+def _kerberos_runner(
+    tmp_path, *, lockfile=False, archive=True, config=True, kvno_mode="valid"
+):
     repo = tmp_path / "repo"
     runner = repo / "kerberos-test" / "run-kerberos-tests.sh"
     runner.parent.mkdir(parents=True)
     shutil.copyfile(_ROOT / "kerberos-test" / "run-kerberos-tests.sh", runner)
+    shutil.copyfile(
+        _ROOT / "kerberos-test" / "test-port-mismatch.sh",
+        runner.parent / "test-port-mismatch.sh",
+    )
     (runner.parent / ".env").write_text("KERBEROS_TEST_USER_PASSWORD=pw\n", newline="\n")
     (repo / "Cargo.toml").write_text("# full workspace manifest\n")
     for crate in ("mssql-tds", "mssql-tds-cli", "mssql-mock-tds", "mssql-rs"):
@@ -792,6 +816,7 @@ def _kerberos_runner(tmp_path, *, lockfile=False, archive=True, config=True):
         PATH=f"{stub}{os.pathsep}{os.environ['PATH']}",
         FAKE_CONTAINER_ROOT=(tmp_path / "container").as_posix(),
         FAKE_DOCKER_LOG=(tmp_path / "docker.log").as_posix(),
+        FAKE_KVNO_MODE=kvno_mode,
     )
 
     def run(*args):
@@ -814,6 +839,7 @@ def test_kerberos_runner_stages_workspace_before_tests(tmp_path, args, runs, loc
     result, test_runs = run(*args)
 
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Verified: the registered TCP port resolves" in result.stdout
     assert test_runs == runs
     manifest = (workspace / "Cargo.toml").read_text()
     assert '"mssql-tds",' in manifest and '"mssql-rs",' in manifest
@@ -849,6 +875,27 @@ def test_kerberos_runner_fails_when_workspace_copy_fails(tmp_path, args):
     assert result.returncode != 0
     assert ".config" in result.stderr
     assert test_runs == 0
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("args", [("--ci", "--archive"), ("--ci",)])
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        ("missing-registered", "Server not found in Kerberos database"),
+        ("portless-resolves", "Unregistered principal unexpectedly resolved"),
+        ("wrong-port-resolves", "Unregistered principal unexpectedly resolved"),
+        ("kdc-unreachable", "Expected an unknown principal"),
+    ],
+)
+def test_kerberos_runner_rejects_an_invalid_principal_fixture(tmp_path, args, mode, error):
+    run, workspace, _ = _kerberos_runner(tmp_path, kvno_mode=mode)
+    result, test_runs = run(*args)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert error in result.stdout + result.stderr
+    assert test_runs == 0
+    assert not (workspace / "Cargo.toml").exists()
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
