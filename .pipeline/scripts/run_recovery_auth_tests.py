@@ -2,8 +2,9 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Build fresh Python extensions and run recovery-authentication and optional lifecycle tests."""
+"""Run recovery-authentication tests or verify their results in a full Python run."""
 
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -26,22 +27,22 @@ def run(command, *, env=None, cwd=None):
 
 
 def validate_junit(results):
-    suites = ET.parse(results).getroot().iter("testsuite")
-    tests = 0
-    skipped = 0
-    for suite in suites:
-        tests += int(suite.get("tests", "0"))
-        skipped += int(suite.get("skipped", "0"))
-    if tests < 1 or skipped:
+    modules = {Path(test).stem for test in TESTS}
+    seen = set()
+    skipped = set()
+    for case in ET.parse(results).iter("testcase"):
+        matches = modules.intersection(case.get("classname", "").split("."))
+        seen.update(matches)
+        if case.find("skipped") is not None:
+            skipped.update(matches)
+    if seen != modules or skipped:
         raise RuntimeError(
-            f"Recovery-authentication tests must run without skips (tests={tests}, skipped={skipped})"
+            "Recovery-authentication tests must run without skips "
+            f"(missing={sorted(modules - seen)}, skipped={sorted(skipped)})"
         )
 
 
 def main():
-    if sys.version_info[:2] != (3, 13):
-        raise RuntimeError(f"Recovery-authentication tests require Python 3.13, got {sys.version}")
-
     run_lifecycle = os.environ.get("RUN_PLATFORM_LIFECYCLE_TESTS") == "true"
     # Keep the SQL password out of the venv bootstrap, builds, and mock suite.
     sql_password = os.environ.pop("LIFECYCLE_SQL_PASSWORD", "")
@@ -136,4 +137,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-report", type=Path, help="Check an existing pytest JUnit report")
+    args = parser.parse_args()
+    if args.verify_report is None:
+        main()
+    else:
+        validate_junit(args.verify_report)

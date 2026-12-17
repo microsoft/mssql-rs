@@ -145,6 +145,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- For best-effort cleanup before another command, did the connection check admit
+  the cleanup? Propagate pre-admission failures by phase, not by an error list.
+  Reject a recovery login and assert one attempt, the original diagnostic, a
+  retained handle and no command. Contrast an admitted cleanup RPC failure.
 - All fallible internal functions should return `Result<T, E>` — never panic on
   failure.
 - Map errors early: convert `Result` from external crates into the crate's own

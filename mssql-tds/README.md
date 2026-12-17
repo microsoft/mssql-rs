@@ -67,9 +67,10 @@ results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 a write; finish its parameters or cancel it before issuing another command.
 
 Idle session recovery uses `connect_retry_count` as the total attempt limit
-(`0` disables it); interrupted commands are never replayed. See
+(`0` disables it); interrupted commands are never replayed. A replacement
+login that fails validation permanently disables recovery on that client. See
 [recovery behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#idle-session-recovery)
-for eligibility, timeouts and pool maintenance.
+for eligibility, error handling, timeouts and pool maintenance.
 
 Low-level pool implementers use `TdsClient::initialize_session` for the fixed
 isolation SET and complete response drain without reconnecting. It does not

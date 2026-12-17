@@ -6154,33 +6154,80 @@ mod tests {
 
     /// msodbcsql checks the conversion and the vector buffer size from the
     /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
-    /// so a NULL row fails exactly as a value would.
+    /// so a non-variant NULL row fails exactly as a value would. Variants defer
+    /// validation until the value is known (`sqlcresl.cpp:389-391`).
     #[test]
     fn vector_get_data_checks_a_null_row_from_column_metadata() {
         use crate::api::sqlstate::SQLSTATE_07006;
         use crate::conversion::vector::{buffer_size, vector_column};
-        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
-        let cases: [(_, SqlUSmallInt, SqlSmallInt, usize, Option<[u8; 5]>); 6] = [
-            ("vector as char", 1, SQL_C_CHAR, 64, Some(SQLSTATE_07006)),
-            ("undersized vector", 1, SQL_C_SS_VECTOR, 4, Some(*b"22027")),
-            ("binary probe", 1, SQL_C_BINARY, 0, Some(*b"22027")),
+        use mssql_tds::datatypes::sqldatatypes::{TdsDataType, TypeInfo, VectorBaseType};
+        let cases = [
+            (
+                "vector as char",
+                1,
+                SQL_C_CHAR,
+                64,
+                ColumnValues::Null,
+                Some(SQLSTATE_07006),
+            ),
+            (
+                "undersized vector",
+                1,
+                SQL_C_SS_VECTOR,
+                4,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
+            (
+                "binary probe",
+                1,
+                SQL_C_BINARY,
+                0,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
             (
                 "int as vector",
                 2,
                 SQL_C_SS_VECTOR,
                 64,
+                ColumnValues::Null,
                 Some(SQLSTATE_07006),
             ),
-            ("vector", 1, SQL_C_SS_VECTOR, buffer_size(3), None),
+            (
+                "vector",
+                1,
+                SQL_C_SS_VECTOR,
+                buffer_size(3),
+                ColumnValues::Null,
+                None,
+            ),
             (
                 "float16 sized by its wire length",
                 1,
                 SQL_C_SS_VECTOR,
                 22,
+                ColumnValues::Null,
                 None,
             ),
+            (
+                "NULL variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Null,
+                None,
+            ),
+            (
+                "int variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Int(42),
+                Some(SQLSTATE_07006),
+            ),
         ];
-        for (name, column, target, length, expected) in cases {
+        for (name, column, target, length, value, expected) in cases {
             let h = TestHandles::with_env_dbc_stmt();
             let base = if length == 22 {
                 VectorBaseType::Float16
@@ -6189,10 +6236,14 @@ mod tests {
             };
             let mut columns = vec![vector_column(3, base)];
             columns.extend(int_columns(1));
-            stmt_with_captured_columns(&h, columns, ColumnValues::Null);
+            let mut variant = int_columns(1).remove(0);
+            variant.data_type = TdsDataType::SsVariant;
+            variant.type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+            columns.push(variant);
+            stmt_with_captured_columns(&h, columns, value.clone());
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            stmt.inner.lock().unwrap().last_captured = Some((column.into(), ColumnValues::Null));
-            let mut buffer = [0u8; 64];
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), value));
+            let mut buffer = [0xccu8; 64];
             let mut indicator: SqlLen = -7;
             let rc = unsafe {
                 crate::api::exports::SQLGetData(
@@ -6219,6 +6270,7 @@ mod tests {
                     assert_eq!(indicator, SQL_NULL_DATA, "{name}");
                 }
             }
+            assert_eq!(buffer, [0xcc; 64], "{name}: nothing is written");
         }
     }
 

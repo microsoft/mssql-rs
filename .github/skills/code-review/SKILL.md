@@ -328,6 +328,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   depend on the removed alias or capability? Check ignored end-to-end tests selected by CI
   as well as new isolated tests; require positive cases using the retained fixture and
   negative cases rejecting the removed alternative.
+- **An audit command can report changes the PR did not make.** Does it compare against the
+  merge base and distinguish configuration keys from shell text? Try it on a diff containing
+  actual settings and shell references to the same names.
+- **A script can shadow a stub by prepending to `PATH`.** Would the test still reach its stub
+  if that directory contained a competing executable?
+- **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
+  rejected connection check from a failed cleanup RPC by admission rather than error type?
+  Contrast both phases and verify the original diagnostic, retry count and handle ownership.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
@@ -447,6 +455,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   source crossed with each path that carries it, such as each kind of session a request
   runs on, and with each clock start (before the wait, after it, none), asserting the
   request ends at the one deadline; a double-charge mutant must fail.
+  Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
+  exact diagnostics before, between and during attempts with a fully exhausted control.
+  Would the test fail if the same timeout came back after an over-budget retry delay?
 - **A test server must be a strict oracle by default in both directions.** A mock that
   silently accepts a peer's protocol violation without recording it, or accidentally sends
   what a real server never would — such as a packet longer than the negotiated size or an
@@ -586,7 +597,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
   contradictions. Also verify conditional requirements state their trigger rather than calling
-  the field `optional`, which reads as discretionary.
+  the field `optional`, which reads as discretionary. When a rule lists multiple triggers joined
+  by `or`, check that each obligation binds only to its matching trigger rather than forcing
+  single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
+  an existing single-purpose skill or instruction.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
   CLI calls bypass scripted teardown.** When a pipeline change moves a pull or setup step
   ahead of intervening wrapper steps (such as container runners that prune unused images
@@ -605,6 +619,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   message or multi-iteration count against a live deadline shared by multiple bounded
   calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
   elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
+- **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
+  When a PR adds or revises a skill or instruction, ask what an unattended run would have to guess
+  for each responsibility the file actually takes on: when it restricts editable paths, confirm
+  the editable path allowlist is defined explicitly, along with which companion or other guidance
+  files stay read-only; when it routes rules to owning docs, confirm ownership uses or points to
+  the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
+  step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
+  the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
 
 ## Reviewing Alongside Other Reviewers
 

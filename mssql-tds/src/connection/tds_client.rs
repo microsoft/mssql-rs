@@ -61,6 +61,7 @@ mod bulk_load;
 mod diagnostics;
 mod execute;
 mod lifecycle;
+mod liveness;
 mod prepared;
 mod prepared_batch;
 mod response;
@@ -894,7 +895,7 @@ impl TdsClient {
             &login_session_state_tokens,
         );
 
-        Self {
+        let mut client = Self {
             transport,
             negotiated_settings,
             execution_context,
@@ -947,7 +948,10 @@ impl TdsClient {
             streamed_write_state: StreamedWriteState::Idle,
             #[cfg(feature = "test-util")]
             reset_ack_filter: None,
-        }
+        };
+        // Login just read a complete response.
+        client.start_response_clock();
+        client
     }
 
     /// Attempt to reconnect a dead connection by replaying session state.
@@ -1001,9 +1005,6 @@ impl TdsClient {
             Duration::from_secs(client_context.connect_retry_interval as u64);
         let transport_context = client_context.transport_context.clone();
 
-        let mut last_error: Option<Error> = None;
-        let mut attempts = 0;
-
         for attempt in 0..connect_retry_count {
             // Wait before retry (not before first attempt)
             if attempt > 0 {
@@ -1047,7 +1048,6 @@ impl TdsClient {
                 .min(remaining.as_secs().max(1) as u32);
 
             info!(attempt, "Attempting reconnection");
-            attempts += 1;
             // `connect_timeout` above only bounds the TCP-connect step inside
             // `connect_with_transport_context`; DNS resolution ahead of it is
             // otherwise unbounded here. Wrap the whole attempt (DNS through
@@ -1078,7 +1078,9 @@ impl TdsClient {
                     if let Err(validation_err) =
                         self.recovery_context.validate_reconnection(&new_settings)
                     {
-                        // Close the new transport — it's unusable
+                        // msodbcsql's Recover calls OnFatalError here, but not
+                        // on retry exhaustion. Never try another replacement.
+                        self.recovery_context.validation_failed = true;
                         let mut transport = new_transport;
                         transport.abort_transport();
                         info!("Reconnection validation failed");
@@ -1111,16 +1113,24 @@ impl TdsClient {
                         return Err(e);
                     }
                     info!(attempt, "Reconnection attempt failed");
-                    last_error = Some(e);
+                    // msodbcsql ConnectionRecoveryManager::Wait distinguishes a
+                    // statement deadline from exhaustion, even on the last attempt.
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if attempt + 1 == connect_retry_count {
+                        return Err(Error::SessionRecoveryFailed {
+                            attempts: connect_retry_count,
+                            message: e.to_string(),
+                        });
+                    }
                 }
             }
         }
 
-        // All attempts exhausted
-        let message = last_error
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "Deadline exceeded".to_string());
-        Err(Error::SessionRecoveryFailed { attempts, message })
+        Err(Error::TimeoutError(crate::error::TimeoutErrorType::String(
+            "Insufficient time to complete session recovery".into(),
+        )))
     }
 
     /// Adopts a freshly recovered session: swaps in the new transport, settings,
@@ -1137,6 +1147,7 @@ impl TdsClient {
         session_state_tokens: &[crate::token::tokens::SessionStateToken],
     ) -> TdsResult<()> {
         self.transport = transport;
+        self.start_response_clock();
         let database_changes = self.negotiated_settings.database_change_count;
         self.negotiated_settings = settings;
         // A recovered session is a *different* session — new login, so the
@@ -1691,7 +1702,9 @@ impl TdsClient {
     /// returns `Duration::ZERO`:
     /// - session recovery was negotiated at login, and the server offered a
     ///   retry count (`connect_retry_count > 0`); and
-    /// - the underlying socket is actually dead (a non-blocking poll).
+    /// - the connection is found dead: known dead, or dead by a non-blocking
+    ///   poll that [`ClientContext::liveness_check_interval`] can skip right
+    ///   after a response (see `connection_found_dead`).
     ///
     /// `timeout_sec` is the overall budget for recovery **and** the subsequent
     /// execution, matching ODBC's `CheckOrRecoverConnection` (which deducts
@@ -1724,7 +1737,8 @@ impl TdsClient {
     /// # Errors
     /// Returns [`Error::ConnectionClosed`](crate::error::Error::ConnectionClosed)
     /// when the socket is dead but the session state forbids recovery (e.g. an
-    /// open transaction), and propagates any error raised by the underlying
+    /// open transaction), [`Error::SessionRecoveryDisabled`](crate::error::Error::SessionRecoveryDisabled)
+    /// after a prior validation failure, and propagates any error raised by the underlying
     /// `reconnect()` attempt (including a timed-out or cancelled reconnect).
     pub(crate) async fn check_and_reconnect(
         &mut self,
@@ -1799,10 +1813,7 @@ impl TdsClient {
             return Ok(self.admit(Duration::ZERO));
         }
 
-        // Non-blocking poll — returns immediately. Skipped once the verdict is
-        // already in: a session retired by a fatal ERROR token or a failed drain
-        // stays unusable however healthy its socket still looks.
-        if !known_dead && !self.transport.is_connection_dead() {
+        if !self.connection_found_dead() {
             return Ok(self.admit(Duration::ZERO));
         }
 
@@ -1811,6 +1822,9 @@ impl TdsClient {
             .recovery_context
             .is_recovery_possible(&self.execution_context)
         {
+            if self.recovery_context.validation_failed {
+                return Err(crate::error::Error::SessionRecoveryDisabled);
+            }
             return Err(crate::error::Error::ConnectionClosed(
                 "Connection is dead and session state does not allow recovery".to_string(),
             ));

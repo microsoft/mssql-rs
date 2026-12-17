@@ -403,18 +403,7 @@ fn sql_exec_direct_w_operation(
         fractional_truncated,
     } = named_params;
 
-    let client = match claim_connection(dbc, stmt, statement_handle, "SQLExecDirectW") {
-        Ok(client) => client,
-        Err(rc) => return rc,
-    };
-    // Recorded once the wire is ours: a busy connection rejects the execute unsent.
-    let mut client = match super::exec_common::record_sent_vector_dimensions(
-        dbc,
-        stmt,
-        statement_handle,
-        client,
-        &sent_dimensions,
-    ) {
+    let mut client = match claim_connection(dbc, stmt, statement_handle, "SQLExecDirectW") {
         Ok(client) => client,
         Err(rc) => return rc,
     };
@@ -471,6 +460,20 @@ fn sql_exec_direct_w_operation(
         }
     };
 
+    let vector_dimensions = match super::exec_common::record_sent_vector_dimensions(
+        dbc,
+        stmt,
+        statement_handle,
+        client,
+        &sent_dimensions,
+    ) {
+        Ok((claimed, pending)) => {
+            client = claimed;
+            pending
+        }
+        Err(rc) => return rc,
+    };
+
     // Data-at-execution parameters park the half-written RPC on the statement
     // and hand control to SQLParamData / SQLPutData. There is no prepared plan
     // to restore afterwards, so `None` is passed for it.
@@ -492,6 +495,7 @@ fn sql_exec_direct_w_operation(
                 Some(rewritten_sql),
                 query_timeout,
                 fractional_truncated,
+                vector_dimensions,
                 "SQLExecDirectW",
             );
         }
@@ -533,6 +537,7 @@ fn sql_exec_direct_w_operation(
             ),
             Err(e) => {
                 error!(%e, "SQLExecDirectW: begin_sp_executesql failed");
+                vector_dimensions.restore_if_unsent(stmt, &client);
                 fail_with_tds(dbc, stmt, statement_handle, client, &e)
             }
         };
@@ -594,6 +599,7 @@ fn sql_exec_direct_w_operation(
     if let Err(e) = exec_result {
         error!(%e, "SQLExecDirectW: execution failed");
         pending.restore_if_unsent(stmt, &client);
+        vector_dimensions.restore_if_unsent(stmt, &client);
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
