@@ -1972,6 +1972,22 @@ mod tests {
     }
 
     #[test]
+    fn user_agent_on_initial_and_recovery_logins() {
+        let mut context = ClientContext::default();
+        context.user_agent.set_library_name("TestDriver".into());
+
+        // MS-TDS 2.2.6.4 LOGIN7 FeatureExt; SqlClient UserAgent.BuildPayload V2.
+        let initial = login7_feature_blocks(&context, None);
+        let (id, data) = &initial[0];
+        assert_eq!(*id, USER_AGENT_ID);
+        assert!(data.starts_with(b"2\0|\0T\0e\0s\0t\0D\0r\0i\0v\0e\0r\0|\0"));
+
+        let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
+        let recovered = login7_feature_blocks(&context.clone(), Some(recovery.as_ref()));
+        assert_eq!(recovered[0], initial[0]);
+    }
+
+    #[test]
     fn json_login7_request_is_version_one_on_initial_and_recovery_logins() {
         let recovery = SessionStateTable::new().snapshot(Some("other_db"), None, None);
         for recovery_data in [None, Some(recovery.as_ref())] {
@@ -2367,6 +2383,22 @@ mod tests {
         acknowledged: Vec<(FeatureExtension, Vec<u8>)>,
     ) -> TdsResult<LoginResponseModel> {
         login_replaying(host, vec![login_ack(), feature_ext_ack(acknowledged)]).await
+    }
+
+    #[tokio::test]
+    async fn user_agent_ack_preserves_utf8_negotiation() {
+        use FeatureExtension::{UserAgent, Utf8Support};
+
+        // MS-TDS 2.2.7.11: the USERAGENT acknowledgment flag must be 1.
+        let login = login_with_feature_ext_ack(
+            "user-agent.login.example",
+            vec![(UserAgent, vec![0x01]), (Utf8Support, vec![0x01])],
+        )
+        .await
+        .unwrap();
+
+        assert!(login.success_token.is_some());
+        assert!(login.features.is_acknowledged(Utf8Support).is_some());
     }
 
     /// The resolution a connect to `host` falls back to when DNS fails.

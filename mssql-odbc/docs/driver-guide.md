@@ -160,15 +160,17 @@ is retired rather than returned with an unsynchronized response stream.
 
 ## Idle session recovery diagnostics
 
-When an idle connection breaks before a statement is sent, read all records
-with `SQLGetDiagRec`. Exhausting transient retries reports `08S01`
+When the driver detects a broken connection before sending a statement, read
+all records with `SQLGetDiagRec`. Within one second of a server response the
+driver skips the idle probe, so a new disconnect can surface as `08S01` before
+the next command attempts recovery. Exhausting transient retries reports `08S01`
 (communication link failure) followed by `IMC01`. If the recovery deadline
 expires or leaves too little time for the next retry interval, the driver
 reports `HYT00` alone. A later command can try recovery again.
 
 The driver does not retry permanent login errors. For example, SQL Server
 error 18456 returns `28000` rather than `IMC01` (see
-[parity deviations](parity-deviations.md), entry 55).
+[parity deviations](parity-deviations.md), entry 56).
 
 If a replacement login fails validation, the record after `08S01` identifies
 a missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),

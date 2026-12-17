@@ -268,9 +268,9 @@ static void CheckRecoveryDiagnostics(SQLHENV env, const char* retries, const cha
                   SQL_HANDLE_STMT, stmt);
     proxy.BreakIdleConnection();
 
-    // Let the loopback FIN arrive and pass msodbcsql's CheckConnection
-    // interval (TdsParser.h); a send before the probe would test plain IO.
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // Pass both idle probe windows (parity entry 55): 1 s after the last
+    // response here and 5 ms on msodbcsql. An earlier send tests plain I/O.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
     for (const char* call : {"first execute", "second execute"}) {
         SCOPED_TRACE(call);
         ASSERT_EQ(SQL_ERROR, lifecycle::ExecDirect(stmt, "SELECT 1"));

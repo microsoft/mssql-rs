@@ -587,7 +587,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
   contradictions. Also verify conditional requirements state their trigger rather than calling
-  the field `optional`, which reads as discretionary.
+  the field `optional`, which reads as discretionary. When a rule lists multiple triggers joined
+  by `or`, check that each obligation binds only to its matching trigger rather than forcing
+  single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
+  an existing single-purpose skill or instruction.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
   CLI calls bypass scripted teardown.** When a pipeline change moves a pull or setup step
   ahead of intervening wrapper steps (such as container runners that prune unused images
@@ -606,6 +609,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   message or multi-iteration count against a live deadline shared by multiple bounded
   calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
   elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
+- **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
+  When a PR adds or revises a skill or instruction, ask what an unattended run would have to guess
+  for each responsibility the file actually takes on: when it restricts editable paths, confirm
+  the editable path allowlist is defined explicitly, along with which companion or other guidance
+  files stay read-only; when it routes rules to owning docs, confirm ownership uses or points to
+  the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
+  step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
+  the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
 
 ## Reviewing Alongside Other Reviewers
 

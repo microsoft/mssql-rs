@@ -1893,7 +1893,42 @@ msodbcsql build is measured.
     (`mssql-odbc/tests/e2e/tests/vector_test.cpp`). Decided by the change author for
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
-55. **Idle recovery preserves permanent login errors.** msodbcsql discards
+
+55. **The pre-request liveness probe is skipped for 1 s after the last server
+    response, where msodbcsql polls at most every 5 ms.** With session
+    recovery negotiated and `ConnectRetryCount > 0`, both drivers poll the
+    socket before a request to reconnect a connection the server closed while
+    idle. msodbcsql's `CheckConnection(false)` polls only when
+    `GetTickCount() - last > CHECK_CONNECTION_INTERVAL` (5 ms), where `last`
+    is set after every poll, at login and at recovery, never by ordinary I/O
+    (`tds/TdsParser.h:1263-1282,1456`; `odbc/connectionrecoverymanager.cpp:747`;
+    `tds/netconn.cpp:1405`; `tds/Parse.cpp:715`). This driver skips the poll
+    while the last complete server response, login or recovery is at most
+    1 s old. SqlClient also counts from the last successful I/O, with a 5 ms
+    window (`CheckConnectionWindow`,
+    `TdsParserStateObject.ValidateSNIConnection`); JDBC uses 15 s. Both
+    drivers miss a close that arrives inside their window, and that request
+    fails instead of reconnecting first; the next request recovers. Here a
+    server-side close (KILL, failover, restart) within 1 s of a response
+    fails the next request, where msodbcsql usually polls and recovers
+    transparently. Back-to-back requests here never poll, where msodbcsql
+    polls about once every 5 ms. Connection-dead attributes are unaffected:
+    `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict in both drivers, and
+    msodbcsql's forced probe, `SQL_COPT_SS_CONNECTION_DEAD`
+    (`CheckConnection(true)`, `odbc/sqlcmisc.cpp:3127-3151`), is not
+    implemented here. The window counts from when the client frames the final
+    packet, not when it arrived, so a close that occurs while a response's
+    tail sits unread in client buffers is also missed if the next request
+    follows within 1 s of reading it; SqlClient has the same exposure. Chosen
+    because a server response is better evidence of a live connection than a
+    poll, and idle-timeout disconnects never come within 1 s; maintainers
+    preferred fewer polls over transparent recovery from a close that soon
+    after a response. Approved by the project owner on 2026-12-15 (window
+    counted from the last response) and 2026-12-17 (1 s interval, requested in
+    PR #947 review) for
+    [AB#51038](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51038).
+
+56. **Idle recovery preserves permanent login errors.** msodbcsql discards
     server errors during recovery (`odbc/sqlctokn.cpp:3724-3731`) and retries
     failed opens other than cancellation (`ConnectionRecoveryManager::Recover`
     in `odbc/connectionrecoverymanager.cpp:1013-1067`). With `ConnectRetryCount=2`,
