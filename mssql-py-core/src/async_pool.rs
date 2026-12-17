@@ -27,8 +27,8 @@ use crate::connection_key::PreparedSqlConnection;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
 use crate::pool::connection::{
-    ConnectSpec, ConnectionFactory, ExactTokenConnectionFactory, PoolKey, SqlConnectionFactory,
-    TokenValidity,
+    ConnectSpec, ConnectionFactory, ExactTokenConnectionFactory, PoolKey, ResolvedAccessToken,
+    SqlConnectionFactory, TokenValidity,
 };
 use crate::pool::control::AcquireControl;
 use crate::pool::error::{AcquireStage, OpenError};
@@ -470,7 +470,23 @@ pub(crate) fn connect<'py>(
         }
         crate::async_connection::validate_custom_token_context(options)?;
     }
+    // A raw token is an exact token that is already resolved; it never reaches a provider.
+    let raw_token = match token_provider {
+        Some(_) => None,
+        None => crate::async_connection::validate_access_token_context(options)?,
+    };
+    if raw_token.is_some()
+        && (managed_identity_tenant.is_some() || managed_identity_principal_id.is_some())
+    {
+        return Err(InterfaceError::new_err(
+            "access_token cannot be combined with managed identity binding options",
+        ));
+    }
     let options = options.copy()?;
+    // Keyed below by its fingerprint, never as a physical option.
+    if options.contains("access_token")? {
+        options.del_item("access_token")?;
+    }
     if let Some(value) = options.get_item("connect_retry_count")? {
         if value.is_instance_of::<PyBool>() || value.extract::<u32>().ok() != Some(0) {
             return Err(InterfaceError::new_err(
@@ -496,8 +512,25 @@ pub(crate) fn connect<'py>(
     };
     options.set_item("packet_size", packet_size)?;
     let mut auth_cancellation_callback = None;
-    let pending = match token_provider {
-        Some(provider) => {
+    let pending = match (token_provider, raw_token) {
+        (None, Some(token)) => {
+            let context = crate::connection_key::prepare_exact_token_context(&options)
+                .map_err(|error| preparation_error(py, error))?;
+            // Caller-supplied tokens carry no expiry: unknown, keyed apart from known
+            // expiry, and never refreshed.
+            let token = ResolvedAccessToken::new(token, None)
+                .map_err(|_| InterfaceError::new_err("access_token must be a non-empty string"))?;
+            let (key, spec) = crate::connection_key::prepare_exact_token_connection(
+                context,
+                token,
+                pool.inner.config.token_refresh_margin(),
+            )
+            .map_err(|error| preparation_error(py, error))?
+            .into_parts();
+            let factory: Box<dyn ConnectionFactory> = Box::new(ExactTokenConnectionFactory);
+            PendingConnection::Prepared { key, spec, factory }
+        }
+        (Some(provider), _) => {
             // Fully validated before the provider is awaited or any socket opens.
             let context = crate::connection_key::prepare_exact_token_context(&options)
                 .map_err(|error| preparation_error(py, error))?;
@@ -508,7 +541,7 @@ pub(crate) fn connect<'py>(
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
             PendingConnection::ExactToken { context, adapter }
         }
-        None => {
+        (None, None) => {
             let prepared = crate::connection_key::prepare_connection(
                 &options,
                 managed_identity_tenant,

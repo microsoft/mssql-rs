@@ -3,11 +3,12 @@
 Start here when reading the private Rust/Tokio pool manager and SQL checkout
 implementation. The internal Python adapter in
 [async_pool.rs](../async_pool.rs) connects them to AQE for opt-in SQL-password,
-managed identity and caller-owned `token_provider` pooling. It exposes no
-Deadpool objects or caller-supplied keys.
+managed identity, caller-owned `token_provider` and caller-supplied raw access
+token pooling. It exposes no Deadpool objects or caller-supplied keys.
 For a `token_provider`, the same private boundary resolves one opaque token per
-logical connect and freezes it into a key/open specification. Raw token and
-default credential pooling remain gated.
+logical connect and freezes it into a key/open specification; a raw access token
+is already resolved and is frozen the same way. Default credential pooling
+remains gated.
 Explicit awaited release implements return-to-pool cleanup. The A1
 Deadpool experiment in [fit.rs](fit.rs) is test-only, not a production pool or
 evidence of live SQL reuse.
@@ -48,7 +49,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unavailable exact-token expiry. Known validity keeps independent minimum UTC and monotonic bounds when metadata is merged; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` is the only admitted exact-token source. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options, authentication mode and expected binding. Native checkout validates SQL password, a trusted system- or user-assigned managed-identity selector, or a frozen exact token before reservation. It rechecks known exact-token validity immediately before physical open; a caller-owned `token_provider` and a caller-supplied raw access token are the admitted exact-token sources. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `ExactTokenConnectionFactory` in [connection.rs](connection.rs) | Opens only from the token already frozen into the current call's specification and reports its known-or-unknown expiry metadata. It has no provider callback or transparent recovery path. |
@@ -100,9 +101,10 @@ result delivery.
 
 The private entry point accepts only the 21 canonical context fields currently
 produced by Python's connection-string adaptation and login-timeout argument.
-It rejects unknown fields, raw token/factory/attribute hooks, trusted authentication,
+It rejects unknown fields, token factory/attribute hooks, trusted authentication,
 invalid types and unsigned/range violations. A `token_provider` is never an
-option field; it arrives as a separate connect argument. It reuses native authentication,
+option field; it arrives as a separate connect argument. A plain-string
+`access_token` is removed from the options and keyed only by its fingerprint. It reuses native authentication,
 enum and context validation rather than adding a connection-string parser.
 
 | Classification | Effective settings |
@@ -111,7 +113,7 @@ enum and context validation rather than adding a connection-string parser.
 | Equivalent | Canonical adapted inputs independent of dictionary order, accepted enum casing/defaults, implicit/explicit SQL password and Trusted_Connection=No, inherited MSF matching an explicit effective value |
 | Rust ODBC behavior | PacketSize=0/omission uses TDS default 8000; nonzero sizes clamp to 512-32768. Unknown IP preference resolves to IPv4First. Keep-alive inputs have already been converted to milliseconds by the existing Python adapter |
 | Fixed native defaults | Workstation, language, library/version and User-Agent are taken from the prepared native context, not guessed by Python |
-| Rejected | Unsupported fields and authentication modes; no arbitrary key, raw token or attrs_before seam |
+| Rejected | Unsupported fields and authentication modes; no arbitrary key or attrs_before seam (mssql-python decodes `attrs_before[1256]` to the plain `access_token` string before py-core) |
 
 Structured serialization is versioned and preserves empty strings, Unicode and
 field boundaries. The whole descriptor and the separate principal/credential
@@ -150,6 +152,13 @@ raw token, token factory or managed identity binding arguments), recovery count
 must be zero, and the context must already pass native preparation. Only after
 that does the adapter resolve the token and call
 `prepare_exact_token_connection`, which repeats the same checks.
+
+A raw `access_token` follows the same rules through
+`validate_access_token_context`: it must be a non-empty string and the only
+authentication source (no Authentication, UID, PWD, trusted connection,
+`token_provider`, token factory or managed identity binding arguments), and
+every error omits the token. It is then prepared synchronously, before
+admission, as `ResolvedAccessToken::new(token, None)` with no provider call.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -260,9 +269,25 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 ## Authentication rollout boundary
 
 Pooled admission supports SQL password, system- or user-assigned managed
-identity in Azure Public and a caller-owned async `token_provider` keyed by its
-exact token. Raw access tokens, ActiveDirectoryDefault, other Entra and trusted
-modes stay gated.
+identity in Azure Public, a caller-owned async `token_provider` and a
+caller-supplied raw access token, both keyed by the exact token.
+ActiveDirectoryDefault, other Entra and trusted modes stay gated.
+
+A raw access token arrives as the plain `access_token` context string; the
+ODBC `SQL_COPT_SS_ACCESS_TOKEN` structure is decoded once by mssql-python and
+never reaches py-core. The token is an already-resolved exact token with
+explicit `UnknownRawToken` expiry: it is keyed apart from a known-expiry token,
+reused under the same key without any refresh promise and opened on a miss only
+through `ExactTokenConnectionFactory`, including a disabled-at-admission direct
+open. A different token never reuses another token's session. Raw and provider
+tokens with the same physical options share one exact-token family, so the
+rotation rule above applies: admitting a different token retires the settled
+idle generation of the earlier token. Same-token reuse therefore holds only
+until another token of that family is admitted, and callers alternating several
+principals' tokens on identical options open a new login at each switch; busy
+sessions are never interrupted. The same rules
+reject other authentication sources on the direct path, which reports
+`InterfaceError` before any socket opens.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
 exactly once per logical connect, before lookup and including on hits, through
