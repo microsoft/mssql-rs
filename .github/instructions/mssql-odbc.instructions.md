@@ -592,6 +592,10 @@ on; these guarantees were verified against msodbcsql's behavior.
 - End-to-end tests that exercise the loadable `.so`/`.dll` through a real
   Driver Manager live in `tests/e2e/` as a CMake-built C++ suite (run via
   `tests/e2e/run_e2e.sh` / `.ps1`).
+- An e2e file's header comment lists the tests it verifies and the outcome each
+  expects. Add a new test to that list, and when a change alters an outcome that
+  sibling files repeat (such as the fresh-statement row each metadata API's file
+  carries), grep the siblings and update every copy in the same change.
 - Tag any live e2e test that can only assert the observable *outcome* (a value
   round-trips, the connection stays healthy) and cannot see the underlying TDS
   RPC sequence with a `Benefits-from-mock-tds:` comment above the `TEST_F`,
