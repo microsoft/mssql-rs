@@ -1,5 +1,6 @@
 # Rotates the root certificate behind the P2S VPN that the macOS CI jobs use to
-# reach their SQL host (see templates/macos-vpn-template.yml). Monthly, plus
+# reach their SQL host; the CI signer job issues 24h client certificates from
+# the active root. Monthly, plus
 # manual runs; the first manual run bootstraps root v1 and the OpenVPN profile.
 #
 # The work is in scripts/vpn/rotate-root.sh. It adds the new root to the

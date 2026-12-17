@@ -13,8 +13,8 @@
 # The root is a real CA (basicConstraints CA:TRUE, pathlen:0). Key Vault
 # certificate policies cannot set basicConstraints, so the root is generated
 # with openssl in a private temp dir, imported as a new version of
-# ROOT_CERT_NAME (PEM, exportable key, read back by sign-csr.sh), and the local
-# key is wiped.
+# ROOT_CERT_NAME (PEM, exportable key, read back by the CI signer job), and
+# the local key is wiped.
 #
 # The gateway's root list is changed only by read-modify-write of the live list
 # (az network vnet-gateway root-cert create/delete). Redeploying the gateway
@@ -34,9 +34,9 @@
 #                        root active within this window is never removed
 #   DRY_RUN              set to 1 to print the plan without changing anything
 #
-# A real run also needs SYSTEM_ACCESSTOKEN plus the predefined
-# SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECTID, SYSTEM_DEFINITIONID and
-# BUILD_BUILDID to check that no other rotation is running.
+# Both modes need SYSTEM_ACCESSTOKEN plus the predefined SYSTEM_COLLECTIONURI,
+# SYSTEM_TEAMPROJECTID, SYSTEM_DEFINITIONID and BUILD_BUILDID to check that no
+# other rotation is running; a dry run reports what a real run would do.
 
 set -euo pipefail
 
@@ -95,24 +95,27 @@ trap wipe EXIT
 # root-cert create replaces a same-named root, so one run could swap out the
 # other's root before it is activated. Refuse while any other non-dry-run of
 # this pipeline is queued or running: whichever run checks second sees the
-# first, and two runs that check together both refuse.
-if [ "${DRY_RUN}" != "1" ]; then
-    : "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required for a real rotation}"
-    : "${SYSTEM_COLLECTIONURI:?}" "${SYSTEM_TEAMPROJECTID:?}" "${SYSTEM_DEFINITIONID:?}" "${BUILD_BUILDID:?}"
-    builds="$(curl -sS -f --connect-timeout 10 --max-time 60 \
-        -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
-        "${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECTID}/_apis/build/builds?definitions=${SYSTEM_DEFINITIONID}&statusFilter=inProgress,notStarted,cancelling&api-version=7.1")"
-    others="$(BUILD_BUILDID="${BUILD_BUILDID}" python3 -c '
+# first, and two runs that check together both refuse. A dry run runs the
+# same read-only query and only reports.
+: "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required to check for concurrent rotations}"
+: "${SYSTEM_COLLECTIONURI:?}" "${SYSTEM_TEAMPROJECTID:?}" "${SYSTEM_DEFINITIONID:?}" "${BUILD_BUILDID:?}"
+builds="$(curl -sS -f --connect-timeout 10 --max-time 60 \
+    -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+    "${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECTID}/_apis/build/builds?definitions=${SYSTEM_DEFINITIONID}&statusFilter=inProgress,notStarted,cancelling&api-version=7.1")"
+others="$(BUILD_BUILDID="${BUILD_BUILDID}" python3 -c '
 import json, os, sys
 me = int(os.environ["BUILD_BUILDID"])
 for b in json.load(sys.stdin)["value"]:
     if b["id"] != me and str((b.get("templateParameters") or {}).get("dryRun", "false")).lower() != "true":
         print(b["id"])
 ' <<<"${builds}")"
-    if [ -n "${others}" ]; then
-        echo "ERROR: another rotation run is active ($(echo ${others} | tr ' ' ',')); refusing to rotate concurrently." >&2
-        exit 1
-    fi
+if [ -z "${others}" ]; then
+    echo "No other active rotation runs."
+elif [ "${DRY_RUN}" = "1" ]; then
+    echo "DRY_RUN: a real run would refuse; other active rotation run(s): $(echo ${others} | tr ' ' ',')"
+else
+    echo "ERROR: another rotation run is active ($(echo ${others} | tr ' ' ',')); refusing to rotate concurrently." >&2
+    exit 1
 fi
 
 root_name="${GATEWAY_ROOT_PREFIX}$(date -u +%Y%m%d)"
@@ -281,8 +284,8 @@ curl -sS -f -L -o "${work}/profile.zip" "${url}"
 profile="${work}/profile.ovpn"
 # The gateway's zip names entries with backslashes (OpenVPN\vpnconfig.ovpn),
 # which Linux unzip tools extract as flat file names, so read the entry
-# directly. Stored as the raw template minus CRLF; connect.sh fills in the
-# $CLIENTCERTIFICATE / $PRIVATEKEY placeholders on the Mac.
+# directly. Stored as the raw template minus CRLF; the macOS CI job fills in
+# the $CLIENTCERTIFICATE / $PRIVATEKEY placeholders on the Mac.
 python3 - "${work}/profile.zip" > "${profile}" <<'PY' || true
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
