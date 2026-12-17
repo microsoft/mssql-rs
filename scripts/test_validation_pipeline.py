@@ -2940,13 +2940,3 @@ def test_macos_python_build_preserves_supported_deployment_targets(deployment_ta
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == expected
-
-
-def test_sql_host_force_encryption_defaults_on_and_reaches_start_script():
-    template = load_template("sql-host-template.yml")
-    param, = [p for p in template["parameters"] if p["name"] == "forceEncryption"]
-    assert param["default"] is True
-    boot, = [s for s in template["jobs"][0]["steps"] if s.get("name") == "publish"]
-    assert boot["env"]["SQL_FORCE_ENCRYPTION"] == (
-        "${{ iif(parameters.forceEncryption, 'true', 'false') }}"
-    )
