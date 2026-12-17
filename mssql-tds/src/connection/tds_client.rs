@@ -1136,7 +1136,13 @@ impl TdsClient {
         // graceful TLS shutdown on a socket already known to be broken.
         self.transport.abort_transport();
         let (new_transport, new_settings, new_exec_ctx, info_messages, session_state_tokens) =
-            reconnect_with_policy(client_context, &snapshot, timeout, cancel_handle).await?;
+            Box::pin(reconnect_with_policy(
+                client_context,
+                &snapshot,
+                timeout,
+                cancel_handle,
+            ))
+            .await?;
 
         // Validate reconnection properties match original
         if let Err(validation_err) = self.recovery_context.validate_reconnection(&new_settings) {
