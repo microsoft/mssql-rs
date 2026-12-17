@@ -119,7 +119,7 @@ pub(crate) enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
     #[allow(dead_code)] // Metadata is read once it is attached to result sets.
     DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
@@ -146,7 +146,7 @@ pub enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
     /// Parsed `DATACLASSIFICATION` (0xA3) metadata.
     DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
@@ -174,11 +174,16 @@ impl_from_token!(FeatureExtAckToken, FeatureExtAck);
 impl_from_token!(FedAuthInfoToken, FedAuthInfo);
 impl_from_token!(SspiToken, Sspi);
 impl_from_token!(RowToken, Row);
-impl_from_token!(ColMetadataToken, ColMetadata);
 impl_from_token!(OrderToken, Order);
 impl_from_token!(ReturnStatusToken, ReturnStatus);
 impl_from_token!(ReturnValueToken, ReturnValue);
 impl_from_token!(SessionStateToken, SessionState);
+
+impl From<ColMetadataToken> for Tokens {
+    fn from(token: ColMetadataToken) -> Self {
+        Tokens::ColMetadata(std::sync::Arc::new(token))
+    }
+}
 
 impl Token for Tokens {
     fn token_type(&self) -> TokenType {
@@ -975,6 +980,15 @@ impl DoneToken {
     pub fn has_count(&self) -> bool {
         self.status.contains(DoneStatus::COUNT)
     }
+
+    /// As the status of a DONE or DONEPROC, ends the response: neither MORE nor
+    /// `DONE_RPCINBATCH`, which marks an RPC that is not its batch's last
+    /// (MS-TDS 2.2.7.8), is set.
+    pub(crate) fn ends_response(&self) -> bool {
+        !self
+            .status
+            .intersects(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH)
+    }
 }
 
 /// RETURNSTATUS Token - Return value from a stored procedure
@@ -1561,6 +1575,32 @@ mod coverage_tests {
         };
         assert!(!token2.has_more());
         assert!(!token2.has_error());
+    }
+
+    #[test]
+    fn done_token_ends_response_classifies_status_flags() {
+        let cases = [
+            (DoneStatus::FINAL, true),
+            (DoneStatus::COUNT, true),
+            (DoneStatus::ERROR, true),
+            (DoneStatus::ATTN, true),
+            (DoneStatus::SERVER_ERROR, true),
+            (DoneStatus::MORE, false),
+            (DoneStatus::MORE | DoneStatus::ATTN, false),
+            (DoneStatus::MORE | DoneStatus::COUNT, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::COUNT, false),
+            (DoneStatus::MORE | DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::ATTN, false),
+        ];
+        for (status, expected) in cases {
+            let token = DoneToken {
+                status,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            };
+            assert_eq!(token.ends_response(), expected, "status={status:?}");
+        }
     }
 
     // ── CurrentCommand::try_from ──

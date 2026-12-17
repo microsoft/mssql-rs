@@ -6,6 +6,7 @@ use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
 use crate::connection::transport::buffers::TdsReadBuffer;
+use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
 use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
@@ -30,9 +31,10 @@ use crate::io::packet_writer::PacketWriter;
 use crate::io::reader_writer::{NetworkReader, NetworkReaderWriter, NetworkWriter};
 use crate::io::token_stream::{
     BufferedToken, ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState,
-    RowReadResult, TdsTokenStreamReader, log_received_token, measure_buffered_token,
-    read_active_plp_bytes_internal, receive_row_header_internal, receive_row_into_internal,
-    receive_token_internal, resume_row_into_internal,
+    RowReadResult, TdsTokenStreamReader, dispatch_token, log_received_token,
+    measure_buffered_token, read_active_plp_bytes_internal, read_token_type,
+    receive_row_header_internal, receive_row_into_internal, receive_token_internal,
+    resume_row_into_internal,
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
@@ -1115,6 +1117,18 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so an SMP driver never merges frames into one write on
+    /// such a stream (`[MC-SMP] 2.1`).
+    ///
+    /// No default: a stream wrapping another must forward to it, since a
+    /// default of `false` would misreport `TlsOverTdsStream` as non-delimiting
+    /// after a login-only TLS handshake leaves it wrapping a message-type named
+    /// pipe.
+    fn delimits_writes(&self) -> bool;
 }
 
 impl Stream for TcpStream {
@@ -1143,6 +1157,10 @@ impl Stream for TcpStream {
             Ok(_) => false,
         }
     }
+
+    fn delimits_writes(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for Box<dyn Stream> {
@@ -1164,6 +1182,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -1268,6 +1290,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
@@ -1391,6 +1417,41 @@ async fn receive_data_classification_internal(
         .map(Some)
 }
 
+/// [`receive_token_internal`] that answers a COLMETADATA identical to the last
+/// one from the [`ColMetadataCache`] instead of parsing it again.
+async fn receive_token_with_metadata_cache(
+    transport: &mut NetworkTransport,
+    context: &ParserContext,
+) -> TdsResult<Tokens> {
+    let token_type = read_token_type(transport).await?;
+    if token_type != TokenType::ColMetadata {
+        return dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await;
+    }
+    let column_encryption_supported = context.is_column_encryption_supported();
+    if let Some(metadata) = transport
+        .colmetadata_cache
+        .as_deref()
+        .and_then(|cache| cache.take(&mut transport.tds_read_buffer, column_encryption_supported))
+    {
+        return Ok(Tokens::ColMetadata(metadata));
+    }
+    let mark = transport.tds_read_buffer.mark();
+    let token = dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await?;
+    // A token split across packets was parsed from bytes that have since
+    // moved, so only one read whole from the buffer is cached.
+    if let Tokens::ColMetadata(metadata) = &token
+        && let Some(payload) = transport.tds_read_buffer.consumed_since(mark)
+    {
+        ColMetadataCache::store(
+            &mut transport.colmetadata_cache,
+            payload,
+            column_encryption_supported,
+            metadata,
+        );
+    }
+    Ok(token)
+}
+
 /// Mutable row-decoding state used while discarding a cancelled response.
 ///
 /// Metadata can change between queued result sets, and row tokens are not
@@ -1425,6 +1486,8 @@ pub(crate) struct NetworkTransport {
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
     known_dead: bool,
+    /// See [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at); `None` while not recording.
+    last_response_at: Option<std::time::Instant>,
     /// Reusable NBCROW null-bitmap allocation. Refilled in place for every
     /// NBCROW row of a result set instead of reallocating per row; see
     /// `read_nbc_bitmap`.
@@ -1434,6 +1497,8 @@ pub(crate) struct NetworkTransport {
     data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    /// The last COLMETADATA, reused when a re-execute sends it again.
+    colmetadata_cache: Option<Box<ColMetadataCache>>,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -1547,10 +1612,12 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             known_dead: false,
+            last_response_at: None,
             nbc_bitmap_scratch: None,
             column_encryption_supported: false,
             data_classification_version: None,
             attention_settlement: None,
+            colmetadata_cache: None,
         }
     }
 
@@ -2086,7 +2153,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.tds_read_buffer.end_of_message = is_end_of_message;
+        self.set_end_of_message(is_end_of_message);
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -2110,6 +2177,16 @@ impl NetworkTransport {
                 .hex_dump()
         );
         Ok(Some(packet_size))
+    }
+
+    /// Records whether the packet just framed ends its message. Ending one is a
+    /// complete server response, so it also restarts the response clock when
+    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at)).
+    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+        self.tds_read_buffer.end_of_message = is_end_of_message;
+        if is_end_of_message && let Some(at) = &mut self.last_response_at {
+            *at = std::time::Instant::now();
+        }
     }
 
     /// Records an in-progress, not-yet-complete packet's read position so the next call to
@@ -2360,7 +2437,7 @@ impl NetworkTransport {
     ) -> bool {
         match token {
             Tokens::ColMetadata(metadata) => {
-                context.metadata = Some(Arc::new(metadata));
+                context.metadata = Some(metadata);
                 false
             }
             Tokens::Row(_) => false,
@@ -3381,7 +3458,7 @@ impl NetworkTransport {
         let attention_stream = self.stream.as_ref().cloned();
         let already_dead = self.known_dead;
         let outcome = {
-            let mut read = std::pin::pin!(receive_token_internal(self, &*PARSER_REGISTRY, context));
+            let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
                 read.as_mut(),
                 remaining_request_timeout,
@@ -3948,6 +4025,14 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
 
     fn mark_known_dead(&mut self) {
         self.known_dead = true;
+    }
+
+    fn last_response_at(&self) -> Option<std::time::Instant> {
+        self.last_response_at
+    }
+
+    fn restart_response_clock(&mut self, at: std::time::Instant) {
+        self.last_response_at = Some(at);
     }
 }
 
@@ -4549,6 +4634,10 @@ pub(crate) mod tests {
         fn tls_handshake_completed(&mut self) {
             // No-op for duplex streams
         }
+
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) fn create_readable_network_transport(
@@ -4611,6 +4700,9 @@ pub(crate) mod tests {
     impl Stream for ErroringStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     struct HookTrackingStream {
@@ -4704,6 +4796,10 @@ pub(crate) mod tests {
         fn channel_binding_token(&self) -> Option<Vec<u8>> {
             Some(vec![1, 2, 3])
         }
+
+        fn delimits_writes(&self) -> bool {
+            self.inner.delimits_writes()
+        }
     }
 
     #[tokio::test]
@@ -4743,6 +4839,80 @@ pub(crate) mod tests {
                 if message.contains("still holds it")
         ));
         drop(outstanding.into_inner().unwrap());
+    }
+
+    /// A stream that only answers whether its writes are delimited.
+    struct Delimiting(bool);
+
+    impl AsyncRead for Delimiting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Delimiting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Delimiting {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Whether SQL Server reads each write on its own belongs to the physical
+    /// stream, so each wrapper the transport can hold reports its inner stream's
+    /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
+    /// around a named pipe (`[MC-SMP] 2.1`).
+    #[test]
+    fn every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes() {
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
+
+        for delimits in [true, false] {
+            let leaf = || -> Box<dyn Stream> { Box::new(Delimiting(delimits)) };
+            let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
+            let wrappers: [(&str, Box<dyn Stream>); 4] = [
+                ("Box<dyn Stream>", leaf()),
+                ("SharedStream", Box::new(SharedStream::new(leaf()))),
+                ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
+                ("ExtractableStream", Box::new(extractable)),
+            ];
+            for (wrapper, stream) in &wrappers {
+                assert_eq!(
+                    stream.delimits_writes(),
+                    delimits,
+                    "{wrapper} over a stream whose writes are delimited: {delimits}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_does_not_delimit_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        assert!(!client.unwrap().delimits_writes());
     }
 
     #[tokio::test]
@@ -5322,6 +5492,53 @@ pub(crate) mod tests {
         transport.tds_read_buffer.consume_bytes(9).unwrap();
         TdsTransport::reset_reader(&mut transport);
         assert!(!TdsTransport::response_fully_received(&transport));
+    }
+
+    /// Only a response's end-of-message packet restarts the response clock,
+    /// whichever read path frames it, and nothing is recorded until it starts.
+    #[tokio::test]
+    async fn only_a_final_packet_restarts_the_response_clock() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        server
+            .write_all(&tabular_packet(b"untracked", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), None);
+        TdsTransport::reset_reader(&mut transport);
+
+        let started = std::time::Instant::now() - Duration::from_secs(60);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        server
+            .write_all(&tabular_packet(b"first", false))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), Some(started));
+
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"last", true))
+            .await
+            .unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
+
+        TdsTransport::reset_reader(&mut transport);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"next", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
     }
 
     /// Waiting for a token reads none of the response, and ending the wait
@@ -7419,6 +7636,109 @@ pub(crate) mod tests {
             packet.append_byte(0);
         }
         packet.append_i32(value).build()
+    }
+
+    async fn read_colmetadata(
+        transport: &mut NetworkTransport,
+        column_encryption_supported: bool,
+    ) -> Arc<ColMetadataToken> {
+        let context = ParserContext::ColumnEncryption(column_encryption_supported);
+        match transport.receive_token(&context, None, None).await.unwrap() {
+            Tokens::ColMetadata(metadata) => metadata,
+            other => panic!("expected COLMETADATA, got {other:?}"),
+        }
+    }
+
+    fn column_name(metadata: &ColMetadataToken) -> &str {
+        &metadata.columns[0].column_name
+    }
+
+    #[tokio::test]
+    async fn repeated_colmetadata_shares_the_cached_metadata() {
+        let mut tokens = Vec::new();
+        for name in ["a", "a", "b", "b"] {
+            tokens.extend(int4_colmetadata_bytes(name));
+        }
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tokens)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+        let changed = read_colmetadata(&mut transport, false).await;
+        let changed_repeat = read_colmetadata(&mut transport, false).await;
+
+        assert!(Arc::ptr_eq(&first, &repeat));
+        assert_eq!(column_name(&changed), "b");
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(Arc::ptr_eq(&changed, &changed_repeat));
+        assert_eq!(transport.tds_read_buffer.get_remaining_byte_count(), 0);
+    }
+
+    /// A token split across packets is parsed from bytes that moved in the
+    /// buffer, so it is not cached; the next whole one is. Nothing follows the
+    /// split token in its packet, so only the buffer's mark, not a byte count,
+    /// can tell that the bytes moved.
+    #[tokio::test]
+    async fn colmetadata_split_across_packets_is_not_cached() {
+        let token = int4_colmetadata_bytes("ab");
+        let (head, tail) = token.split_at(5);
+        let mut stream = Vec::new();
+        for part in [head, tail] {
+            stream.extend(
+                TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(part)
+                    .build(),
+            );
+        }
+        stream.extend(
+            TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+        let mut transport = create_network_transport_with_data(&stream);
+
+        let split = read_colmetadata(&mut transport, false).await;
+        assert!(transport.colmetadata_cache.is_none());
+        let whole = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+
+        assert_eq!(column_name(&split), "ab");
+        assert_eq!(column_name(&whole), "ab");
+        assert!(!Arc::ptr_eq(&split, &whole));
+        assert!(Arc::ptr_eq(&whole, &repeat));
+    }
+
+    #[tokio::test]
+    async fn encrypted_colmetadata_is_not_cached() {
+        let mut token = vec![TokenType::ColMetadata as u8];
+        token.extend_from_slice(&1_u16.to_le_bytes());
+        token.extend_from_slice(&0_u16.to_le_bytes()); // empty CEK table
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.extend_from_slice(&0x0800_u16.to_le_bytes()); // encrypted
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&0_u16.to_le_bytes()); // CEK table ordinal
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&[2, 1, 1]); // algorithm, encryption type, rule version
+        token.push(1);
+        token.extend_from_slice(&encode_utf16_le("e"));
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, true).await;
+        let second = read_colmetadata(&mut transport, true).await;
+
+        assert!(first.columns[0].crypto_metadata.is_some());
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     /// Buffered reads must complete without constructing a Tokio timer.

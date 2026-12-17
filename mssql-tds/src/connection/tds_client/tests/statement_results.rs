@@ -179,6 +179,45 @@ async fn classification_is_hidden_once_its_metadata_is_not_current() {
     assert_eq!(classification_rank(&client), None);
 }
 
+/// The transport answers a repeated COLMETADATA with the previous result
+/// set's own metadata allocation, and classification is keyed on that
+/// allocation. `next_rowset` (cursor fetch, DTC address, parameter
+/// encryption) does not clear classification first, so reading each
+/// COLMETADATA must replace it, or a repeat without DATACLASSIFICATION would
+/// report the previous set's labels.
+#[tokio::test]
+async fn classification_does_not_carry_over_to_shared_metadata() {
+    use crate::token::data_classification::SensitivityRank;
+
+    let shared = int_column_metadata(1);
+    let mut client = create_test_client_with_tokens(vec![
+        Tokens::ColMetadata(Arc::clone(&shared)),
+        ranked_classification(SensitivityRank::High),
+        done_count(CurrentCommand::Select, 0, true),
+        Tokens::ColMetadata(Arc::clone(&shared)),
+        done_count(CurrentCommand::Select, 0, true),
+        Tokens::ColMetadata(Arc::clone(&shared)),
+        ranked_classification(SensitivityRank::Low),
+        done_count(CurrentCommand::Select, 0, false),
+    ]);
+
+    assert_eq!(
+        client.execute("q".to_string(), ()).await.unwrap(),
+        StatementResult::Rows
+    );
+    assert_eq!(classification_rank(&client), Some(SensitivityRank::High));
+    assert!(client.next_row().await.unwrap().is_none());
+
+    let repeat = client.next_rowset().await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&repeat, &shared));
+    client.current_metadata = Some(repeat);
+    assert_eq!(classification_rank(&client), None);
+    assert!(client.next_row().await.unwrap().is_none());
+
+    client.current_metadata = client.next_rowset().await.unwrap();
+    assert_eq!(classification_rank(&client), Some(SensitivityRank::Low));
+}
+
 /// Closing a classified result set before reading it drains the stream;
 /// the drain must pass over the DATACLASSIFICATION tokens too, and leave
 /// no classification behind.

@@ -1705,6 +1705,71 @@ ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundLobIsDrainedAcrossARowset,
     SQLCloseCursor(stmt_);
 }
 
+// Whole bound MAX values in one block fetch, short ones beside ones that span
+// several packets, compared byte for byte (msodbcsql's
+// TCDAEBlobs::ValidateColumnData binds and checks the same way).
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BoundMaxValuesSpanningPacketsArriveWhole,
+                  odbc_concurrency::kAllModes) {
+    // Characters and bytes per row: 100/4,000, 20,000/30,000, 300/50.
+    ExecDirect(
+        "SELECT n, REPLICATE(CAST(N'abcdefghij' AS NVARCHAR(MAX)), w) AS text, "
+        "CAST(REPLICATE(CAST('abcdefghij' AS VARCHAR(MAX)), b) AS VARBINARY(MAX)) AS bytes "
+        "FROM (VALUES (1, 10, 400), (2, 2000, 3000), (3, 30, 5)) AS t(n, w, b) ORDER BY n");
+    constexpr size_t kRows = 3;
+    constexpr size_t kTextSlot = 20'001;
+    constexpr size_t kBytesSlot = 30'000;
+    const size_t textLengths[kRows] = {100, 20'000, 300};
+    const size_t byteLengths[kRows] = {4'000, 30'000, 50};
+
+    SQLINTEGER ns[kRows] = {};
+    SQLLEN nInd[kRows] = {};
+    std::vector<SQLWCHAR> text(kRows * kTextSlot, 0xCCCC);
+    SQLLEN textInd[kRows] = {};
+    std::vector<unsigned char> bytes(kRows * kBytesSlot, 0xCC);
+    SQLLEN bytesInd[kRows] = {};
+    SQLULEN rowsFetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(kRows), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &rowsFetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, ns, sizeof(SQLINTEGER), nInd),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_WCHAR, text.data(),
+                             static_cast<SQLLEN>(kTextSlot * sizeof(SQLWCHAR)), textInd),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 3, SQL_C_BINARY, bytes.data(),
+                             static_cast<SQLLEN>(kBytesSlot), bytesInd),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_SUCCESS, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    ASSERT_EQ(kRows, rowsFetched);
+    for (size_t row = 0; row < kRows; ++row) {
+        SCOPED_TRACE(row);
+        EXPECT_EQ(static_cast<SQLINTEGER>(row + 1), ns[row]);
+        EXPECT_EQ(static_cast<SQLLEN>(textLengths[row] * sizeof(SQLWCHAR)), textInd[row]);
+        EXPECT_EQ(static_cast<SQLLEN>(byteLengths[row]), bytesInd[row]);
+        const SQLWCHAR* textSlot = text.data() + row * kTextSlot;
+        size_t textMismatches = 0;
+        for (size_t i = 0; i < textLengths[row]; ++i) {
+            textMismatches += textSlot[i] != static_cast<SQLWCHAR>('a' + i % 10);
+        }
+        EXPECT_EQ(0u, textMismatches);
+        EXPECT_EQ(0, textSlot[textLengths[row]]);
+        const unsigned char* bytesSlot = bytes.data() + row * kBytesSlot;
+        size_t byteMismatches = 0;
+        for (size_t i = 0; i < byteLengths[row]; ++i) {
+            byteMismatches += bytesSlot[i] != static_cast<unsigned char>('a' + i % 10);
+        }
+        EXPECT_EQ(0u, byteMismatches);
+        if (byteLengths[row] < kBytesSlot) {
+            EXPECT_EQ(0xCC, bytesSlot[byteLengths[row]]);
+        }
+    }
+    EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    SQLCloseCursor(stmt_);
+}
+
 // Mixed access after a *block* fetch. ODBC expects SQLSetPos to nominate a row
 // first, which is not implemented, so the cursor is deliberately left
 // unpositioned. The contract that matters is that SQLGetData then fails

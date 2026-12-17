@@ -90,7 +90,7 @@ fn unwind_dae_inner(
     diag: Option<DiagMsg>,
     process_is_shutting_down: bool,
 ) {
-    let client = {
+    let (client, vector_dimensions) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("stmt mutex poisoned unwinding DAE sequence");
             return;
@@ -98,11 +98,19 @@ fn unwind_dae_inner(
         if let Some(diag) = diag {
             post_diag(&mut stmt_state, diag);
         }
+        let vector_dimensions = stmt_state
+            .dae
+            .as_mut()
+            .map(|dae| std::mem::take(&mut dae.vector_dimensions))
+            .unwrap_or_default();
         let client = stmt_state.take_dae();
         stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
-        client
+        (client, vector_dimensions)
     };
 
+    if let Some(client) = client.as_ref() {
+        vector_dimensions.restore_if_unsent(stmt, client);
+    }
     finish_dae_unwind(dbc, statement_handle, client, process_is_shutting_down);
 }
 
@@ -298,9 +306,11 @@ pub(super) fn park_deferred_dae(
     sql: Option<String>,
     timeout_secs: u32,
     fractional_truncated: bool,
+    vector_dimensions: crate::handles::stmt::PendingVectorDimensions,
     op: &str,
 ) -> SqlReturn {
     if !stmt.parent_dbc().publish_parked_lease(&client) {
+        vector_dimensions.restore_if_unsent(stmt, &client);
         return SQL_ERROR;
     }
     set_dae_transcodes(&mut dae_params, client.get_collation(), false);
@@ -308,11 +318,11 @@ pub(super) fn park_deferred_dae(
         error!("{op}: stmt mutex poisoned while parking deferred DAE state");
         return SQL_ERROR;
     };
-    stmt_state.dae = Some(
-        DaeState::new(client, prepared, orphaned, dae_params)
-            .with_tvp_row_counts(tvp_row_counts)
-            .deferred(prebuilt, sql, timeout_secs),
-    );
+    let mut dae = DaeState::new(client, prepared, orphaned, dae_params)
+        .with_tvp_row_counts(tvp_row_counts)
+        .deferred(prebuilt, sql, timeout_secs);
+    dae.vector_dimensions = vector_dimensions;
+    stmt_state.dae = Some(dae);
     if fractional_truncated {
         post_diag(&mut stmt_state, WARN_FRACTIONAL_TRUNCATION);
     }
@@ -850,9 +860,9 @@ pub(super) fn fail_with_tds(
 
 /// Releases a statement's pending orphaned prepared handle (from a re-prepare,
 /// rebind, or `SQLExecDirect` supersede) via `sp_unprepare`, using the already
-/// claimed `client`. Best-effort except for cancellation: other failures are logged — a
-/// leaked handle is freed when the connection closes, and must not fail the
-/// caller's execution.
+/// claimed `client`. Best-effort except for cancellation and pre-admission failures:
+/// retrying in the caller would mask the failed login's diagnostics or spend a
+/// second retry budget.
 ///
 /// A statement the client no longer holds a handle for is skipped inside
 /// `unprepare`: a transparent reconnect already discarded it server-side, so an
@@ -860,7 +870,7 @@ pub(super) fn fail_with_tds(
 ///
 /// `timeout_secs` bounds the wait the same way `SQL_ATTR_QUERY_TIMEOUT` bounds
 /// the execute that follows — `0` means unlimited. Being best-effort, a
-/// timeout here is logged like any other failure rather than propagated: the
+/// timeout on the admitted RPC is logged rather than propagated: the
 /// caller's own budget (deducted by its elapsed wall-clock time) still gates
 /// the execute that follows.
 ///
@@ -888,6 +898,7 @@ pub(super) fn flush_pending_unprepare(
     // `unprepare` recovers a dead connection first, then drops the handle only
     // if it still belongs to the (recovered) session — a superseded handle is
     // already gone server-side and is skipped without an RPC.
+    let admitted = client.requests_admitted();
     if let Err(e) = dbc.runtime.block_on(
         client.unprepare(
             handle,
@@ -896,13 +907,17 @@ pub(super) fn flush_pending_unprepare(
                 .cancel(cancel),
         ),
     ) {
-        if matches!(e, TdsError::OperationCancelledError(_)) {
+        // Recovery can return a login, TLS or provider error unchanged. Only
+        // failures after the connection check belong to the cleanup RPC.
+        if client.requests_admitted() == admitted
+            || matches!(e, TdsError::OperationCancelledError(_))
+        {
             // Unprepare retains an unsent handle, but forgets one whose send
             // was attempted. Retrying this id is safe: absent handles are skipped.
             if let Ok(mut state) = stmt.inner.lock() {
                 state.pending_unprepare = Some(handle);
             } else {
-                error!("{op}: stmt mutex poisoned restoring cancelled orphan cleanup");
+                error!("{op}: stmt mutex poisoned restoring pending orphan cleanup");
             }
             return Err(e);
         }
@@ -1122,39 +1137,53 @@ pub(super) fn snapshot_bound_params(stmt: &StmtHandle) -> Result<BoundParamSet, 
 /// Vector dimensions an execution declares, keyed by IPD record index.
 pub(super) type SentVectorDimensions = Vec<(usize, u16)>;
 
-/// Writes `dimensions` to the IPD. Call only once an execution holds the wire:
-/// msodbcsql records them while building the request, so an execute refused
-/// for a busy connection, or another snapshot reader such as `SQLMoreResults`,
-/// leaves the IPD unchanged. A later refusal while the request is built
-/// (`22031` for FLOAT16 on a v1 session) keeps them, as msodbcsql's
-/// `SendParamList` does (`sqlccmd.cpp:7755`, `:7779`). A failure after the
-/// claim but before the request is admitted (statement options, a dead
-/// connection without recovery) still keeps them here; msodbcsql does not
-/// (AB#52024).
-///
-/// A poisoned IPD fails the execute before anything is sent: `client` goes
-/// back idle, the claim is cleared, and `HY000` is posted.
+impl crate::handles::stmt::PendingVectorDimensions {
+    pub(super) fn restore_if_unsent(self, stmt: &StmtHandle, client: &WireLease) {
+        if client.requests_admitted() == self.requests_admitted
+            && write_vector_dimensions(stmt, &self.previous).is_err()
+            && let Ok(mut state) = stmt.inner.lock()
+        {
+            post_sql_error(
+                &mut state,
+                SQLSTATE_HY000,
+                0,
+                "Internal error restoring parameter descriptors",
+            );
+        }
+    }
+}
+
+/// Call after statement options and timeout setup, immediately before sending.
+/// An admitted refusal such as FLOAT16 on a v1 session keeps the dimensions
+/// (sqlccmd.cpp:7755, :7779); an unsent failure restores the previous values.
 pub(super) fn record_sent_vector_dimensions(
     dbc: &DbcHandle,
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
     client: WireLease,
     dimensions: &[(usize, u16)],
-) -> Result<WireLease, SqlReturn> {
-    if write_vector_dimensions(stmt, dimensions).is_err() {
-        return_client_idle(dbc, statement_handle, client);
-        if let Ok(mut stmt_state) = stmt.inner.lock() {
-            post_sql_error(
-                &mut stmt_state,
-                SQLSTATE_HY000,
-                0,
-                "Internal error recording parameter descriptors",
-            );
+) -> Result<(WireLease, crate::handles::stmt::PendingVectorDimensions), SqlReturn> {
+    let previous = match replace_vector_dimensions(stmt, dimensions) {
+        Ok(previous) => previous,
+        Err(()) => {
+            return_client_idle(dbc, statement_handle, client);
+            if let Ok(mut stmt_state) = stmt.inner.lock() {
+                post_sql_error(
+                    &mut stmt_state,
+                    SQLSTATE_HY000,
+                    0,
+                    "Internal error recording parameter descriptors",
+                );
+            }
+            clear_exec_started(stmt);
+            return Err(SQL_ERROR);
         }
-        clear_exec_started(stmt);
-        return Err(SQL_ERROR);
-    }
-    Ok(client)
+    };
+    let pending = crate::handles::stmt::PendingVectorDimensions {
+        previous,
+        requests_admitted: client.requests_admitted(),
+    };
+    Ok((client, pending))
 }
 
 /// Writes without a wire claim. Only an all-ignored parameter array calls it
@@ -1164,20 +1193,29 @@ pub(super) fn write_vector_dimensions(
     stmt: &StmtHandle,
     dimensions: &[(usize, u16)],
 ) -> Result<(), ()> {
+    replace_vector_dimensions(stmt, dimensions).map(|_| ())
+}
+
+fn replace_vector_dimensions(
+    stmt: &StmtHandle,
+    dimensions: &[(usize, u16)],
+) -> Result<SentVectorDimensions, ()> {
     if dimensions.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let ipd = unsafe { handle_from_raw::<DescHandle>(stmt.ipd) };
     let Ok(mut ipd_state) = ipd.inner.lock() else {
         error!("recording vector dimensions: ipd mutex poisoned");
         return Err(());
     };
+    let mut previous = Vec::with_capacity(dimensions.len());
     for &(index, dimension) in dimensions {
         if let Some(record) = ipd_state.records.get_mut(index) {
+            previous.push((index, record.vector_dimension));
             record.vector_dimension = dimension;
         }
     }
-    Ok(())
+    Ok(previous)
 }
 
 /// The dimensions msodbcsql declares for each vector parameter
@@ -5867,6 +5905,7 @@ mod tests {
                     None,
                     0,
                     false,
+                    Default::default(),
                     "test",
                 )
             } else {
@@ -5947,6 +5986,7 @@ mod tests {
                     None,
                     0,
                     false,
+                    Default::default(),
                     "test",
                 )
             } else {

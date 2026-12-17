@@ -212,16 +212,87 @@ def wrapper_steps(value):
             yield from wrapper_steps(child)
 
 
-def test_recovery_container_does_not_mount_host_python(run_wrapper):
-    steps = wrapper_steps(load_template("build-template-container.yml"))
-    recovery = next(step for step in steps if "run_recovery_auth_tests.sh" in step["script"])
-    result, args, _ = run_wrapper({"BUILD_REASON": "PullRequest"}, recovery["script"])
+def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(run_wrapper):
+    gate = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
+    steps = load_template("build-template-container.yml")["steps"]
+    recovery, publish = next(step[gate] for step in steps if gate in step)
+    full = next(step for step in steps if step.get("displayName") == "Test Python bindings (mssql-py-core)")
+    assert recovery["condition"] == "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))"
+    assert publish["condition"] == "and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))"
+    assert full["condition"] == "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
+    assert full["env"][gate] == {"REQUIRE_PYTHON_RECOVERY_AUTH": "true"}
+
+    result, args, _ = run_wrapper({"BUILD_REASON": "IndividualCI"}, recovery["script"])
     assert result.returncode == 0, result.stderr
     mounts = [args[index + 1] for index, arg in enumerate(args) if arg == "-v"]
     assert [mount.rsplit(":", 1)[-1] for mount in mounts] == [
         "/workspace", "/root/.cargo/registry", "/root/.cargo/git"
     ]
-    assert args[-2:] == ["bash", "/workspace/.pipeline/scripts/run_recovery_auth_tests.sh"]
+    assert args[-3:] == [
+        "bash", "-c",
+        "source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py",
+    ]
+
+    result, args, _ = run_wrapper(
+        {"BUILD_REASON": "PullRequest"},
+        full["script"].replace("${{ parameters.additionalPythonTestArgs }}", "--coverage"),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "REQUIRE_PYTHON_RECOVERY_AUTH" in [
+        args[index + 1] for index, arg in enumerate(args) if arg == "-e"
+    ]
+    assert args[-2:] == ["/workspace/.pipeline/scripts/containerized-python-test.sh", "--coverage"]
+
+
+@pytest.mark.parametrize(
+    ("require", "verifier_exit", "expected_exit", "verified"),
+    [("true", 0, 0, True), ("true", 7, 7, True), (None, 0, 0, False)],
+)
+def test_containerized_python_test_verifies_the_full_suite_report_only_when_required(
+    tmp_path, require, verifier_exit, expected_exit, verified
+):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the containerized Python test regression tests")
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-python-test.sh").read_text(encoding="utf-8")
+    path_prepend = 'export PATH="/usr/local/bin:$PATH"'
+    assert script.count("/workspace") == 2
+    assert script.count(path_prepend) == 1
+    script = script.replace("/workspace", ".").replace(path_prepend, 'export PATH="$PWD/bin:$PATH"')
+    (tmp_path / "run.sh").write_text(script, encoding="utf-8", newline="\n")
+    stubs = {
+        "bin/update-ca-certificates": "",
+        "bin/python3": f'printf "%s\\0" "$@" > verifier-args\nexit {verifier_exit}',
+        "home/.cargo/env": "",
+        ".pipeline/scripts/ensure-rust-toolchain.sh": "",
+        "dev/test-python.sh": 'printf "%s\\0" "$@" > suite-args\n[[ ! -e verifier-args ]]',
+    }
+    for name, body in stubs.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+    setup = "unset REQUIRE_PYTHON_RECOVERY_AUTH; "
+    if require is not None:
+        setup += f"export REQUIRE_PYTHON_RECOVERY_AUTH={require}; "
+    (tmp_path / "invoke.sh").write_text(
+        setup + 'chmod +x bin/* dev/test-python.sh; export HOME="$PWD/home" PATH="$PWD/bin:$PATH"; '
+        "bash ./run.sh --coverage\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    assert (tmp_path / "suite-args").read_bytes().split(b"\0")[:-1] == [b"--coverage"]
+    verifier = tmp_path / "verifier-args"
+    assert verifier.exists() == verified
+    if verified:
+        assert verifier.read_bytes().split(b"\0")[:-1] == [
+            b".pipeline/scripts/run_recovery_auth_tests.py",
+            b"--verify-report",
+            b"mssql-py-core/pytest-results.xml",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -232,9 +303,11 @@ def test_recovery_container_does_not_mount_host_python(run_wrapper):
             {
                 "Build in Container",
                 "Build JavaScript bindings",
-                "Build extensions and verify Python recovery authentication",
             },
-            {"Run SQL-auth pool-key contracts (mssql-py-core)"},
+            {
+                "Build extensions and verify Python recovery authentication",
+                "Run SQL-auth pool-key contracts (mssql-py-core)",
+            },
         ),
         ("build-template-alpine.yml", 1, {"Rust Alpine container build"}, set()),
         ("test-mssql-python-odbc-template.yml", 1, {"Build mssql-odbc driver"}, set()),
