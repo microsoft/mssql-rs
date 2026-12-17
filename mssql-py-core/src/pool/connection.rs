@@ -191,6 +191,9 @@ enum ConnectAuth {
         tenant: String,
         principal_id: Option<String>,
     },
+    ServicePrincipal {
+        tenant: String,
+    },
     ExactToken {
         expiry: TokenExpiry,
     },
@@ -242,9 +245,23 @@ impl ConnectSpec {
         }
     }
 
-    pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
+    pub(crate) fn service_principal(
+        context: ClientContext,
+        expected_auth: AuthBinding,
+        tenant: String,
+    ) -> Self {
+        Self {
+            context,
+            expected_auth,
+            auth: ConnectAuth::ServicePrincipal { tenant },
+        }
+    }
+
+    /// Trusted tenant for driver-owned built-in Entra credentials.
+    pub(crate) fn entra_tenant(&self) -> Option<&str> {
         match &self.auth {
-            ConnectAuth::ManagedIdentity { tenant, .. } => Some(tenant),
+            ConnectAuth::ManagedIdentity { tenant, .. }
+            | ConnectAuth::ServicePrincipal { tenant } => Some(tenant),
             ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
         }
     }
@@ -252,7 +269,9 @@ impl ConnectSpec {
     pub(crate) fn exact_token_expiry(&self) -> Option<&TokenExpiry> {
         match &self.auth {
             ConnectAuth::ExactToken { expiry } => Some(expiry),
-            ConnectAuth::SqlPassword | ConnectAuth::ManagedIdentity { .. } => None,
+            ConnectAuth::SqlPassword
+            | ConnectAuth::ManagedIdentity { .. }
+            | ConnectAuth::ServicePrincipal { .. } => None,
         }
     }
 
@@ -269,7 +288,9 @@ impl ConnectSpec {
     pub(crate) fn managed_identity_principal_id(&self) -> Option<&str> {
         match &self.auth {
             ConnectAuth::ManagedIdentity { principal_id, .. } => principal_id.as_deref(),
-            ConnectAuth::SqlPassword | ConnectAuth::ExactToken { .. } => None,
+            ConnectAuth::SqlPassword
+            | ConnectAuth::ServicePrincipal { .. }
+            | ConnectAuth::ExactToken { .. } => None,
         }
     }
 
@@ -311,6 +332,15 @@ impl ConnectSpec {
                     && context.user_name.is_empty()
                     && context.password.is_empty()
                     && context.connect_retry_count == 0
+            }
+            (
+                TdsAuthenticationMethod::ActiveDirectoryServicePrincipal,
+                ConnectAuth::ServicePrincipal { .. },
+            ) => {
+                context.access_token.is_none()
+                    && uuid::Uuid::try_parse(&context.user_name)
+                        .is_ok_and(|client_id| !client_id.is_nil())
+                    && !context.password.is_empty()
             }
             _ => false,
         };
@@ -414,11 +444,10 @@ impl OpenedConnection {
         self.auth.verify_binding(spec.expected_auth())?;
         match (&self.auth.expiry, &spec.auth) {
             (TokenExpiry::NonToken, ConnectAuth::SqlPassword) if self.recovery.is_none() => Ok(()),
-            (TokenExpiry::Known(validity), ConnectAuth::ManagedIdentity { .. })
-                if self.recovery.is_some() =>
-            {
-                validity.verify(margin)
-            }
+            (
+                TokenExpiry::Known(validity),
+                ConnectAuth::ManagedIdentity { .. } | ConnectAuth::ServicePrincipal { .. },
+            ) if self.recovery.is_some() => validity.verify(margin),
             (
                 TokenExpiry::Known(validity),
                 ConnectAuth::ExactToken {

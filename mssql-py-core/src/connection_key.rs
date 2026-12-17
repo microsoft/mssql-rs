@@ -96,6 +96,9 @@ enum PooledAuth {
     UserAssignedIdentity {
         tenant: String,
     },
+    ServicePrincipal {
+        tenant: String,
+    },
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
@@ -103,43 +106,48 @@ enum PooledAuth {
 pub(crate) fn prepare_sql_connection(
     options: &Bound<'_, PyDict>,
 ) -> PyResult<PreparedSqlConnection> {
-    prepare_connection(options, None, None)
+    prepare_connection(options, None, None, None)
 }
 
 /// Consumes Python-adapted options, never customer-supplied pool fingerprints.
-/// Managed-identity tenant and system principal are trusted caller
-/// configuration. Server-supplied FEDAUTHINFO only arrives after lookup and is
-/// validated against the tenant.
+/// Tenant and system-principal inputs are trusted caller configuration.
+/// Server-supplied FEDAUTHINFO only arrives after lookup and is validated
+/// against the selected tenant.
 pub(crate) fn prepare_connection(
     options: &Bound<'_, PyDict>,
+    entra_tenant: Option<&str>,
     managed_identity_tenant: Option<&str>,
     managed_identity_principal_id: Option<&str>,
 ) -> PyResult<PreparedSqlConnection> {
     let options = validate_options(options)?;
-    // Adaptation silently drops a managed-identity password; reject it instead.
-    if managed_identity_tenant.is_some()
-        && options
-            .get_item("password")?
-            .map(|value| value.extract::<String>())
-            .transpose()?
-            .is_some_and(|password| !password.is_empty())
-    {
-        return Err(invalid_options());
-    }
+    let trusted_tenant = match (entra_tenant, managed_identity_tenant) {
+        (Some(_), Some(_)) => return Err(invalid_options()),
+        (Some(tenant), None) => Some((tenant, false)),
+        (None, Some(tenant)) => Some((tenant, true)),
+        (None, None) => None,
+    };
+    let has_supplied_password = options
+        .get_item("password")?
+        .map(|value| value.extract::<String>())
+        .transpose()?
+        .is_some_and(|password| !password.is_empty());
     let mut context =
         PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
     let auth = match (
         &context.tds_authentication_method,
-        managed_identity_tenant,
+        trusted_tenant,
         managed_identity_principal_id,
     ) {
         (TdsAuthenticationMethod::Password, None, None) => PooledAuth::SqlPassword,
         (
             TdsAuthenticationMethod::ActiveDirectoryMSI
             | TdsAuthenticationMethod::ActiveDirectoryManagedIdentity,
-            Some(tenant),
+            Some((tenant, _)),
             principal_id,
         ) => {
+            if has_supplied_password {
+                return Err(invalid_options());
+            }
             validate_tenant(tenant).map_err(|_| invalid_options())?;
             let auth = if context.user_name.is_empty() {
                 let principal_id = normalize_uuid(principal_id.ok_or_else(invalid_options)?)?;
@@ -159,6 +167,13 @@ pub(crate) fn prepare_connection(
             context.tds_authentication_method =
                 TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
             auth
+        }
+        (TdsAuthenticationMethod::ActiveDirectoryServicePrincipal, Some((tenant, false)), None) => {
+            validate_tenant(tenant).map_err(|_| invalid_options())?;
+            context.user_name = normalize_uuid(&context.user_name)?;
+            PooledAuth::ServicePrincipal {
+                tenant: tenant.to_ascii_lowercase(),
+            }
         }
         _ => return Err(invalid_options()),
     };
@@ -324,7 +339,7 @@ fn validate_options<'py>(options: &Bound<'py, PyDict>) -> PyResult<Bound<'py, Py
 }
 
 fn fingerprint(
-    context: ClientContext,
+    mut context: ClientContext,
     auth: PooledAuth,
     secret: &[u8; 32],
 ) -> PyResult<PreparedSqlConnection> {
@@ -336,8 +351,20 @@ fn fingerprint(
         PooledAuth::UserAssignedIdentity { tenant } => {
             ("user-assigned-managed-identity", Some(tenant.as_str()))
         }
+        PooledAuth::ServicePrincipal { tenant } => {
+            ("client-secret-service-principal", Some(tenant.as_str()))
+        }
     };
-    let mut auth_descriptor = match &auth {
+    // The secret is fingerprinted only through the process key; the binding,
+    // and therefore the key, follows secret rotation.
+    let mut client_secret = matches!(&auth, PooledAuth::ServicePrincipal { .. })
+        .then(|| std::mem::take(&mut context.password));
+    let mut credential_fingerprint = client_secret
+        .as_ref()
+        .map(|value| hmac_sha256(secret, value.as_bytes()))
+        .transpose()
+        .map_err(|_| PyRuntimeError::new_err("Credential fingerprint failed"))?;
+    let auth_descriptor = match &auth {
         PooledAuth::SqlPassword => serde_json::to_vec(&(
             "mssql-python/sql-auth/v1",
             &context.user_name,
@@ -364,8 +391,21 @@ fn fingerprint(
             tenant,
             &context.user_name,
         )),
+        PooledAuth::ServicePrincipal { tenant } => serde_json::to_vec(&(
+            "mssql-python/service-principal/v1",
+            "client-secret",
+            "azure.identity.aio.ClientSecretCredential",
+            "https://login.microsoftonline.com",
+            "https://database.windows.net/.default",
+            tenant,
+            &context.user_name,
+            credential_fingerprint.as_ref(),
+        )),
+    };
+    if let Some(value) = &mut credential_fingerprint {
+        value.fill(0);
     }
-    .map_err(|_| invalid_options())?;
+    let mut auth_descriptor = auth_descriptor.map_err(|_| invalid_options())?;
     let binding = hmac_sha256(secret, &auth_descriptor);
     auth_descriptor.fill(0);
     let binding =
@@ -387,6 +427,10 @@ fn fingerprint(
         } => ConnectSpec::managed_identity(context, binding, tenant, Some(principal_id)),
         PooledAuth::UserAssignedIdentity { tenant } => {
             ConnectSpec::managed_identity(context, binding, tenant, None)
+        }
+        PooledAuth::ServicePrincipal { tenant } => {
+            context.password = client_secret.take().ok_or_else(invalid_options)?;
+            ConnectSpec::service_principal(context, binding, tenant)
         }
     };
     Ok(PreparedSqlConnection { key, spec })
@@ -467,7 +511,7 @@ fn connection_descriptor(
         .map(|path| path.to_str().ok_or_else(invalid_options))
         .transpose()?;
     serde_json::to_vec(&(
-        "mssql-python/async-pool/v2",
+        "mssql-python/async-pool/v3",
         (
             "endpoint",
             &context.data_source,

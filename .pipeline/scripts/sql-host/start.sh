@@ -19,6 +19,10 @@
 # Optional env:
 #   SQL_HOST_PORT                  Host port to publish (default 1433).
 #   READINESS_TIMEOUT_SECONDS      Default 180.
+#   SQL_FORCE_ENCRYPTION           Default true. false mounts mssql.conf with
+#                                  forceencryption = 0 so clients that ask for
+#                                  login-only TLS get it, like the hosted macOS
+#                                  container (start-sql-server-macos.sh).
 #
 # Side effects:
 #   * Writes ${BUILD_ARTIFACTSTAGINGDIRECTORY}/sql-endpoint-${INSTANCE_ID}/endpoint.txt
@@ -94,6 +98,25 @@ echo "Advertising SQL host endpoint ${SQL_HOST_IP}:${SQL_HOST_PORT}"
 EXTRA_IP_SAN="${SQL_HOST_IP}" scripts/generate_cert.sh
 sudo chown 10001:0 mssql.* || true
 
+MSSQL_CONF="${PWD}/conf/mssql.conf"
+case "${SQL_FORCE_ENCRYPTION:-true}" in
+    true) ;;
+    false)
+        MSSQL_CONF="${PWD}/conf/mssql-${INSTANCE_ID}.conf"
+        sed -E 's/^([[:space:]]*forceencryption[[:space:]]*=[[:space:]]*)1[[:space:]]*$/\10/' \
+            conf/mssql.conf > "${MSSQL_CONF}"
+        if ! grep -Eq '^[[:space:]]*forceencryption[[:space:]]*=[[:space:]]*0[[:space:]]*$' "${MSSQL_CONF}"; then
+            echo "ERROR: could not turn off forceencryption in ${MSSQL_CONF}." >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "ERROR: SQL_FORCE_ENCRYPTION must be true or false, got '${SQL_FORCE_ENCRYPTION}'." >&2
+        exit 1
+        ;;
+esac
+echo "  MSSQL_CONF   = ${MSSQL_CONF} (forceencryption=${SQL_FORCE_ENCRYPTION:-true})"
+
 # 4. Create an isolated user-defined network for this instance.
 docker network create "${NETWORK_NAME}" >/dev/null
 
@@ -105,7 +128,7 @@ docker run -d \
     -e ACCEPT_EULA=Y \
     -e "MSSQL_SA_PASSWORD=${SQL_PASSWORD}" \
     -p "${SQL_HOST_PORT}:1433" \
-    -v "${PWD}/conf/mssql.conf:/var/opt/mssql/mssql.conf" \
+    -v "${MSSQL_CONF}:/var/opt/mssql/mssql.conf" \
     -v "${PWD}/mssql.pem:/etc/ssl/certs/mssql.pem" \
     -v "${PWD}/mssql.key:/etc/ssl/private/mssql.key" \
     -u 0:0 \

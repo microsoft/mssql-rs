@@ -260,8 +260,9 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 ## Authentication rollout boundary
 
 Pooled admission supports SQL password, system- or user-assigned managed
-identity in Azure Public and a caller-owned async `token_provider` keyed by its
-exact token. Raw access tokens, ActiveDirectoryDefault, other Entra and trusted
+identity and client-secret service principal authentication in Azure Public,
+and a caller-owned async `token_provider` keyed by its exact token. Raw access
+tokens, certificate credentials, ActiveDirectoryDefault, other Entra and trusted
 modes stay gated.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
@@ -296,34 +297,45 @@ discarded before keying, so it never reaches the server or the pool. The bridge
 holds a separate pool attempt until that task settles, so `aclose()` joins it.
 
 For managed identity, the caller passes the trusted concrete tenant as
-`managed_identity_tenant` with `ActiveDirectoryMSI`; an empty `user_name`
-selects system-assigned identity, while a client UUID selects user-assigned
-identity. System-assigned identity also requires the trusted current ARM
-`principalId` as `managed_identity_principal_id`. Preparation rejects
-multi-tenant aliases, missing, nil or invalid UUIDs, a system principal supplied
-with user-assigned identity, and any password. It binds tenant, assignment mode,
-principal or selector, provider, authority and SQL scope before lookup,
-including hits. Replacing a system-assigned identity changes its ARM
+`entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a
+managed-identity-only compatibility alias, and supplying both is rejected. An
+empty `user_name` selects system-assigned identity, while a client UUID selects
+user-assigned identity. System-assigned identity also requires the trusted
+current ARM `principalId` as `managed_identity_principal_id`. Preparation
+rejects multi-tenant aliases, missing, nil or invalid UUIDs, a system principal
+supplied with user-assigned identity, and any password. It binds tenant,
+assignment mode, principal or selector, provider, authority and SQL scope before
+lookup, including hits. Replacing a system-assigned identity changes its ARM
 `principalId`, so the next connect cannot address the previous principal's pool
 key. No identity is taken from JWT claims. Tenant comparison is case-insensitive
 text: a domain alias is not resolved to a GUID.
 
-Each pooled connect creates `ManagedIdentityCredential` through the existing
-`azure.identity.aio` bridge on its own loop, activates a fresh `OperationAuth`
-and uses it for the physical open (pooled or disabled-at-admission). The scope
-ends once login completes; idle clients keep only the weak callback. Healthy
-hits acquire no token. Checkout and final locked publication check the configured
-margin against the login's UTC and monotonic validity; an ineligible cached client
-is destroyed and replaced through the current call's factory, never refreshed in
-place. Owned credentials close after their task settles. Provider failures chain
-a new sanitized `RuntimeError`, never the SDK exception's message, traceback,
-nested chain or notes. Driver-generated tenant diagnostics remain available and
-`CancelledError` is preserved. A fresh token inside the
-margin fails closed; the pool cannot force the SDK to refresh its cache.
-System-assigned construction disables Azure Identity's workload-identity
-fallback, so environment `AZURE_CLIENT_ID` cannot select an unbound principal
-under the selector-free system-assigned key. Direct async authentication keeps
-its existing SDK selection behavior.
+For service principal authentication, the caller supplies `entra_tenant`,
+`ActiveDirectoryServicePrincipal`, a client UUID in `user_name` and a non-empty
+client secret in `password`. The canonical key and authentication binding include
+the mode, normalized tenant and client ID, and a process-keyed fingerprint of
+the secret. The raw secret is not serialized into either descriptor or exposed
+through diagnostics. Rotating it selects a different physical session.
+
+Each pooled connect creates a loop-bound operation adapter. A managed-identity
+physical open constructs `ManagedIdentityCredential` through the existing
+`azure.identity.aio` bridge; a service-principal physical open constructs
+`ClientSecretCredential` through the same bridge. Each call activates a fresh
+`OperationAuth` and uses it for the physical open (pooled or
+disabled-at-admission). FEDAUTHINFO Azure Public authority and tenant validation
+precedes credential construction. The scope ends once login completes; idle
+clients keep only the weak callback. Healthy hits acquire no token. Checkout and
+final locked publication check the configured margin against the login's UTC and
+monotonic validity; an ineligible cached client is destroyed and replaced through
+the current call's factory, never refreshed in place. Owned credentials close
+after their task settles. Provider failures chain a new sanitized `RuntimeError`,
+never the SDK exception's message, traceback, nested chain or notes.
+Driver-generated tenant diagnostics remain available and `CancelledError` is
+preserved. A fresh token inside the margin fails closed; the pool cannot force
+the SDK to refresh its cache. System-assigned construction disables Azure
+Identity's workload-identity fallback, so environment `AZURE_CLIENT_ID` cannot
+select an unbound principal under the selector-free system-assigned key. Direct
+async authentication keeps its existing SDK selection behavior.
 
 The bridge retains a separate pool attempt through Python task completion and
 owned-credential cleanup, even after the native acquisition is cancelled or
