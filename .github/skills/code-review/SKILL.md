@@ -328,6 +328,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
   output and warning text, and require no command prefix in either payload.
+- **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
+  rejected connection check from a failed cleanup RPC by admission rather than error type?
+  Contrast both phases and verify the original diagnostic, retry count and handle ownership.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
@@ -447,6 +450,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   source crossed with each path that carries it, such as each kind of session a request
   runs on, and with each clock start (before the wait, after it, none), asserting the
   request ends at the one deadline; a double-charge mutant must fail.
+  Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
+  exact diagnostics before, between and during attempts with a fully exhausted control.
+  Would the test fail if the same timeout came back after an over-budget retry delay?
 - **A test server must be a strict oracle by default in both directions.** A mock that
   silently accepts a peer's protocol violation without recording it, or accidentally sends
   what a real server never would — such as a packet longer than the negotiated size or an

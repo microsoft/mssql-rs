@@ -18,7 +18,7 @@ impl TdsClient {
     }
 
     /// Returns whether session recovery (idle connection resiliency) was
-    /// negotiated with the server during login.
+    /// negotiated at login and has not been permanently disabled by the client.
     ///
     /// When `true`, the driver will transparently attempt to reconnect and
     /// restore session state if a dead connection is detected before executing
@@ -26,6 +26,7 @@ impl TdsClient {
     /// transactions, etc.).
     pub fn is_session_recovery_enabled(&self) -> bool {
         self.recovery_context.session_recovery_negotiated
+            && !self.recovery_context.validation_failed
     }
 
     /// Test only.

@@ -371,7 +371,7 @@ async fn streamed_write_chunk_send_failure_aborts_stream() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&retry, Error::SessionRecoveryFailed { .. }),
+        matches!(&retry, Error::TimeoutError(_)),
         "a transport failure must remain recoverable: {retry:?}"
     );
     assert!(client.is_session_recovery_enabled());
