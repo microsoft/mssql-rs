@@ -18,3 +18,6 @@ coverage:
 comment:
   layout: "condensed_header, diff, files"
   require_changes: false
+  # Post even when the base commit has no report, e.g. a base that predates the
+  # first main CI upload or a main build whose coverage stage failed.
+  require_base: false

@@ -1547,8 +1547,9 @@ stages:
       # Mirrors dotnet/SqlClient ci-code-coverage-job.yml. CODECOV_TOKEN is a secret
       # defined on the ADO pipeline. ADO leaves an undefined $(CODECOV_TOKEN)
       # unexpanded and hides secrets from fork PR builds, so a missing token skips
-      # the upload. Codecov outages must not fail PR validation, so a failed upload
-      # only marks the job as partially succeeded.
+      # the upload. Codecov outages must not fail validation, so a failed or
+      # timed-out upload only marks the job as partially succeeded;
+      # continueOnError cannot help a step that runs into the job timeout.
       - ${{ if eq(parameters.uploadCodecov, true) }}:
         - bash: |
             set -euo pipefail
@@ -1560,8 +1561,9 @@ stages:
             fi
             cli_dir="$(Agent.TempDirectory)/codecov-cli"
             mkdir -p "$cli_dir"
-            curl --fail --silent --show-error --location --retry 3 -o "$cli_dir/codecov" https://cli.codecov.io/latest/linux/codecov
-            curl --fail --silent --show-error --location --retry 3 -o "$cli_dir/codecov.SHA256SUM" https://cli.codecov.io/latest/linux/codecov.SHA256SUM
+            curl_opts=(--fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 60 --retry-max-time 180)
+            curl "${curl_opts[@]}" -o "$cli_dir/codecov" https://cli.codecov.io/latest/linux/codecov
+            curl "${curl_opts[@]}" -o "$cli_dir/codecov.SHA256SUM" https://cli.codecov.io/latest/linux/codecov.SHA256SUM
             (cd "$cli_dir" && sha256sum --check --strict codecov.SHA256SUM)
             chmod +x "$cli_dir/codecov"
             # Build.SourceBranch is refs/pull/<n>/merge for GitHub PRs; Codecov
@@ -1573,6 +1575,7 @@ stages:
               -f "$(Build.SourcesDirectory)/target/cobertura.xml"
           condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
           continueOnError: true
+          timeoutInMinutes: 10
           displayName: Upload merged coverage to Codecov
           env:
             CODECOV_TOKEN: $(CODECOV_TOKEN)
