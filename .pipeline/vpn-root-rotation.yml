@@ -87,6 +87,8 @@ jobs:
       scriptLocation: scriptPath
       scriptPath: .pipeline/scripts/vpn/rotate-root.sh
     env:
+      # Read-only builds query so a real run refuses while another is active.
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       KEY_VAULT: ${{ parameters.keyVault }}
       ROOT_CERT_NAME: ${{ parameters.rootCertName }}
       ROOT_ACTIVE_SECRET: ${{ parameters.rootActiveSecret }}

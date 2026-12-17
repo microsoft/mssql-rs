@@ -33,6 +33,10 @@
 #   PRUNE_GRACE_HOURS    default 25 (client cert lifetime 24h + 1h margin); a
 #                        root active within this window is never removed
 #   DRY_RUN              set to 1 to print the plan without changing anything
+#
+# A real run also needs SYSTEM_ACCESSTOKEN plus the predefined
+# SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECTID, SYSTEM_DEFINITIONID and
+# BUILD_BUILDID to check that no other rotation is running.
 
 set -euo pipefail
 
@@ -86,6 +90,30 @@ wipe() {
     fi
 }
 trap wipe EXIT
+
+# Two overlapping real runs can both pass the same-day check below, and
+# root-cert create replaces a same-named root, so one run could swap out the
+# other's root before it is activated. Refuse while any other non-dry-run of
+# this pipeline is queued or running: whichever run checks second sees the
+# first, and two runs that check together both refuse.
+if [ "${DRY_RUN}" != "1" ]; then
+    : "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required for a real rotation}"
+    : "${SYSTEM_COLLECTIONURI:?}" "${SYSTEM_TEAMPROJECTID:?}" "${SYSTEM_DEFINITIONID:?}" "${BUILD_BUILDID:?}"
+    builds="$(curl -sS -f --connect-timeout 10 --max-time 60 \
+        -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+        "${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECTID}/_apis/build/builds?definitions=${SYSTEM_DEFINITIONID}&statusFilter=inProgress,notStarted,cancelling&api-version=7.1")"
+    others="$(BUILD_BUILDID="${BUILD_BUILDID}" python3 -c '
+import json, os, sys
+me = int(os.environ["BUILD_BUILDID"])
+for b in json.load(sys.stdin)["value"]:
+    if b["id"] != me and str((b.get("templateParameters") or {}).get("dryRun", "false")).lower() != "true":
+        print(b["id"])
+' <<<"${builds}")"
+    if [ -n "${others}" ]; then
+        echo "ERROR: another rotation run is active ($(echo ${others} | tr ' ' ',')); refusing to rotate concurrently." >&2
+        exit 1
+    fi
+fi
 
 root_name="${GATEWAY_ROOT_PREFIX}$(date -u +%Y%m%d)"
 read_roots before
@@ -200,6 +228,11 @@ for i in "${!secret_ids[@]}"; do
     echo "Protecting root version ${cert_version} (active within the last ${PRUNE_GRACE_HOURS}h)"
 done
 read_roots live
+if [ "${DRY_RUN}" = "1" ]; then
+    # A real run would have added and activated the planned root by now.
+    live+=("${root_name}")
+    protected_data+=("$(cat "${work}/root.b64")")
+fi
 roots=()
 for r in "${live[@]}"; do
     case "${r}" in "${GATEWAY_ROOT_PREFIX}"*) roots+=("${r}") ;; esac
@@ -210,7 +243,11 @@ fi
 keep=()
 unmatched=("${protected_data[@]}")
 for i in "${!roots[@]}"; do
-    data="$(root_data "${roots[$i]}")"
+    if [ "${DRY_RUN}" = "1" ] && [ "${roots[$i]}" = "${root_name}" ]; then
+        data="$(cat "${work}/root.b64")"
+    else
+        data="$(root_data "${roots[$i]}")"
+    fi
     is_protected=0
     for j in "${!unmatched[@]}"; do
         if [ "${unmatched[$j]}" = "${data}" ]; then
