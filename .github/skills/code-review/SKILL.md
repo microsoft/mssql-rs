@@ -324,6 +324,11 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **An audit command can report changes the PR did not make.** Does it compare against the
+  merge base and distinguish configuration keys from shell text? Try it on a diff containing
+  actual settings and shell references to the same names.
+- **A script can shadow a stub by prepending to `PATH`.** Would the test still reach its stub
+  if that directory contained a competing executable?
 - **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
   rejected connection check from a failed cleanup RPC by admission rather than error type?
   Contrast both phases and verify the original diagnostic, retry count and handle ownership.
