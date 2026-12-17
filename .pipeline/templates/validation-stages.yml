@@ -1550,12 +1550,14 @@ stages:
         demands:
           - imageOverride -equals ${{ parameters.linuxImage }}
       steps:
-        # coverage-comment-requirements.txt pins CPython 3.12 x64 wheel hashes.
+        # coverage-comment-requirements.txt pins CPython 3.13 x64 wheel hashes.
+        # The version must be in the util image's tool cache (3.13–3.15 on
+        # RUST-AZL3); otherwise `python` is missing and every step skips.
         - task: UsePythonVersion@0
-          displayName: Use Python 3.12
+          displayName: Use Python 3.13
           continueOnError: true
           inputs:
-            versionSpec: '3.12'
+            versionSpec: '3.13'
             addToPath: true
         # HEAD is the PR merge commit, so its first parent is the target branch
         # tip that diff-cover compares against.
