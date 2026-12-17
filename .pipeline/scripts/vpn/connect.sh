@@ -90,7 +90,7 @@ if command -v brew >/dev/null 2>&1 && bash "${brew_pkg}" openvpn >/dev/null; the
 fi
 if [ -z "${openvpn_bin}" ] || [ ! -x "${openvpn_bin}" ]; then
     echo "Homebrew openvpn unavailable; falling back to Tunnelblick's bundled binary."
-    curl -sS -f -L -o "${VPN_KEY_DIR}/Tunnelblick.dmg" "${TUNNELBLICK_URL}"
+    curl -sS -f -L --connect-timeout 10 --max-time 600 -o "${VPN_KEY_DIR}/Tunnelblick.dmg" "${TUNNELBLICK_URL}"
     hdiutil attach "${VPN_KEY_DIR}/Tunnelblick.dmg" -mountpoint "${VPN_KEY_DIR}/tunnelblick" -nobrowse -quiet
     openvpn_bin="${VPN_KEY_DIR}/tunnelblick/Tunnelblick.app/Contents/Resources/openvpn/default"
 fi
