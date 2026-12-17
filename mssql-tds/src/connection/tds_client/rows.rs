@@ -305,6 +305,14 @@ impl TdsClient {
     /// set's ending tokens are incomplete.
     pub fn try_next_row_cursor(&mut self) -> TdsResult<CursorPoll<bool>> {
         let result = self.try_next_row_cursor_inner();
+        crate::diag_counters::add(
+            match &result {
+                Ok(CursorPoll::Ready(true)) => &crate::diag_counters::ROW_TRY_READY,
+                Ok(CursorPoll::Ready(false)) => &crate::diag_counters::ROW_TRY_END,
+                _ => &crate::diag_counters::ROW_TRY_PENDING,
+            },
+            1,
+        );
         self.end_walk_on_try_read_error(result)
     }
 
@@ -563,6 +571,7 @@ impl TdsClient {
     /// [`Self::try_next_row_cursor`] returns [`CursorPoll::Pending`].
     #[instrument(skip(self), level = "info")]
     pub async fn next_row_cursor(&mut self) -> TdsResult<bool> {
+        crate::diag_counters::add(&crate::diag_counters::ROW_ASYNC, 1);
         // A previous `peek_past_current_row` already read this row's header
         // off the wire and parked it in `active_row_read_state` — hand it
         // over as-is instead of draining it (see `drain_active_row_if_needed`,
@@ -1041,6 +1050,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        crate::diag_counters::add(&crate::diag_counters::ROW_FINISH, 1);
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
             ActiveRowReadState::RowPaused(pause_state) => pause_state,
@@ -1107,6 +1117,7 @@ impl TdsClient {
     where
         W: RowWriter + Send + ?Sized,
     {
+        crate::diag_counters::add(&crate::diag_counters::ROW_FINISH_PREFIX, 1);
         let state = std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle);
         let pause_state = match state {
             ActiveRowReadState::RowPaused(pause_state) => pause_state,
@@ -1203,6 +1214,7 @@ impl TdsClient {
     /// out-of-range and returns `UsageError`.
     // Avoid a span for every SQLGetData column; row and token events retain observability.
     pub async fn read_row_column(&mut self, target: usize) -> TdsResult<CursorColumn> {
+        crate::diag_counters::add(&crate::diag_counters::ROW_READ_COL, 1);
         match std::mem::replace(&mut self.active_row_read_state, ActiveRowReadState::Idle) {
             ActiveRowReadState::Idle => Ok(CursorColumn::RowEnded),
             ActiveRowReadState::RowPaused(pause_state) => {
