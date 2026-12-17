@@ -245,6 +245,54 @@ def test_linux_python_recovery_uses_the_full_pr_run_or_the_focused_non_pr_run(ru
 
 
 @pytest.mark.parametrize(
+    ("require", "verifier_exit", "expected_exit", "verified"),
+    [("true", 0, 0, True), ("true", 7, 7, True), (None, 0, 0, False)],
+)
+def test_containerized_python_test_verifies_the_full_suite_report_only_when_required(
+    tmp_path, require, verifier_exit, expected_exit, verified
+):
+    if _BASH is None:
+        if os.name == "nt":
+            pytest.skip("Bash execution is enforced by the Linux pipeline job")
+        pytest.fail("Bash is required for the containerized Python test regression tests")
+    script = (_ROOT / ".pipeline" / "scripts" / "containerized-python-test.sh").read_text(encoding="utf-8")
+    assert script.count("/workspace") == 2
+    (tmp_path / "run.sh").write_text(script.replace("/workspace", "."), encoding="utf-8", newline="\n")
+    stubs = {
+        "bin/update-ca-certificates": "",
+        "bin/python3": f'printf "%s\\0" "$@" > verifier-args\nexit {verifier_exit}',
+        "home/.cargo/env": "",
+        ".pipeline/scripts/ensure-rust-toolchain.sh": "",
+        "dev/test-python.sh": 'printf "%s\\0" "$@" > suite-args\n[[ ! -e verifier-args ]]',
+    }
+    for name, body in stubs.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8", newline="\n")
+    setup = "unset REQUIRE_PYTHON_RECOVERY_AUTH; "
+    if require is not None:
+        setup += f"export REQUIRE_PYTHON_RECOVERY_AUTH={require}; "
+    (tmp_path / "invoke.sh").write_text(
+        setup + 'chmod +x bin/* dev/test-python.sh; export HOME="$PWD/home" PATH="$PWD/bin:$PATH"; '
+        "bash ./run.sh --coverage\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    result = subprocess.run(
+        [_BASH, "-c", "bash ./invoke.sh"], cwd=tmp_path, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    assert (tmp_path / "suite-args").read_bytes().split(b"\0")[:-1] == [b"--coverage"]
+    verifier = tmp_path / "verifier-args"
+    assert verifier.exists() == verified
+    if verified:
+        assert verifier.read_bytes().split(b"\0")[:-1] == [
+            b".pipeline/scripts/run_recovery_auth_tests.py",
+            b"--verify-report",
+            b"mssql-py-core/pytest-results.xml",
+        ]
+
+
+@pytest.mark.parametrize(
     ("template", "count", "shared", "non_pr"),
     [
         (
