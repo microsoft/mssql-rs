@@ -35,7 +35,7 @@ Each new job pays for its own agent, checkout, toolchain setup and Rust build, w
 
 If a check must also run on non-PR builds, give its step a non-PR condition. Do not add a separate job for this. Give each extra nextest run its own profile so its JUnit file does not overwrite another run's results.
 
-When folding one step into another, carry over every setting the removed step had, such as `timeoutInMinutes`, `condition`, and `env`, scoped to the cases it covered. Check with `git diff origin/main -- .pipeline | Select-String '^-.*(timeoutInMinutes|condition|env):'` that each removed line has a replacement, and pin each carried-over setting in a test.
+When folding one step into another, carry over every setting the removed step had, such as `timeoutInMinutes`, `condition`, and `env`, scoped to the cases it covered. Use the PR's merge-base diff and match setting names at the start of removed lines, so unrelated base changes and shell references such as `$env:` do not show up as removed settings. For a PR targeting `main`, use `git diff origin/main...HEAD -- .pipeline | Select-String -CaseSensitive '^-\s*(timeoutInMinutes|condition|env):'`. Check that each removed setting has a replacement, and pin each carried-over setting in a test.
 
 Add a new job only for a different OS or architecture, isolation the existing jobs cannot provide, or work that would push a job past its timeout. Explain why in a YAML comment.
 
