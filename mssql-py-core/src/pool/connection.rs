@@ -251,6 +251,10 @@ impl OpenedConnection {
         (self.client, self.auth)
     }
 
+    pub(crate) fn client(&self) -> &TdsClient {
+        &self.client
+    }
+
     pub(crate) fn client_mut(&mut self) -> &mut TdsClient {
         &mut self.client
     }

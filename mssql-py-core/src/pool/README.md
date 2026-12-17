@@ -45,7 +45,7 @@ management is separate.
 | `AuthBinding` in [connection.rs](connection.rs) | Separate opaque identity/credential-version fingerprint expected for a physical open. Equality is not proof of a real login principal. |
 | `RecoveryAuth` / `OperationAuth` in [auth.rs](auth.rs) | Per-physical-context weak TDS callback and caller-owned strong operation scope. The scope owns the trusted binding reader and checks it at activation, before/after token acquisition, on each tracked-work poll and at completion. The current-loop adapter validates Azure Public authority/tenant/resource and captures expiry per login attempt. Completion checks UTC/monotonic margin. No Python references survive in the inactive callback. |
 | `TokenExpiry`, `TokenValidity` and `AuthMetadata` in [connection.rs](connection.rs) | Distinguish non-token authentication, known validity and unknown raw-token expiry. Known validity keeps the successful login's UTC expiry and original monotonic deadline through idle storage; it does not refresh credentials. |
-| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. SQL-password recovery uses the effective retry settings. |
+| `ConnectSpec` in [connection.rs](connection.rs) | Immutable per-call effective options and expected authentication binding. Native checkout calls `validate_pool()` before reservation; it admits SQL password, or managed identity only when preparation recorded a trusted tenant and a valid system- or user-assigned selector. Other authentication and Always Encrypted are rejected. Recovery uses the effective retry settings. |
 | `ConnectionFactory` in [connection.rs](connection.rs) | Object-safe physical-open interface receiving the current call's specification and TDS cancellation handle explicitly. |
 | `SqlConnectionFactory` in [connection.rs](connection.rs) | Opens a SQL-password connection through `TdsConnectionProvider::create_client` using the current call's specification. After successful login, returns the expected binding and non-token authentication metadata. |
 | `OpenedConnection` in [connection.rs](connection.rs) | Owns one `TdsClient` and its authentication metadata by value. `into_parts()` moves both to the next owner; no shared raw-client owner escapes this handoff. |
@@ -53,7 +53,8 @@ management is separate.
 | `AsyncPoolManager::acquire` in [session.rs](session.rs) | Validates pooled options, reserves a Deadpool slot, initializes a fresh connection or resets a cached candidate, and publishes only after authentication checks and fully drained, quiescent initialization. |
 | `PoolLease` in [session.rs](session.rs) | Uniquely owns the client and capacity guard. Client access is borrowed from the lease; Drop discards rather than returning a reusable session. |
 | `PoolLease::run` in [session.rs](session.rs) | Supplies TDS execution options carrying cancellation and the remaining command budget, rounded up to whole seconds under the original absolute timer. Retains the same slot through recovery and execution. Untimed commands use connection timeout only for recovery. Successful work and TDS-synchronized SQL-server errors may retain a live client; all other execution errors irreversibly mark discard, even without a cached dead flag or open-batch marker. |
-| `PoolLease::activate_auth` / `run_authenticated` in [session.rs](session.rs) | Activate the leased physical context's callback with the current-loop adapter and trusted binding reader, then own that scope through tracked work. Reject a scope from another physical context. Check binding before resuming work and before publication, and record successful recovery expiry. A command deadline is optional; cancellation and runtime checks are not. |
+| `PoolLease::activate_auth` / `run_authenticated` in [session.rs](session.rs) | Activate the leased physical context's callback with the current-loop adapter and trusted binding reader, then own that scope through tracked work. Reject a scope from another physical context. Check binding before resuming work and before publication, and record successful recovery expiry. A command deadline is optional; cancellation and runtime checks are not. `complete_auth` is the shared completion step: AQE calls it when an operation releases its access, `run_authenticated` after its work. |
+| `OperationAccess` in [async_handle.rs](../async_handle.rs) | AQE's exclusive client access for one claimed operation. For a pooled lease it activates the operation's credential scope, completes it on release and retires the logical connection when the client is known dead or recovery failed or was refused. |
 | `PoolLease::release` / `release_with_deadline` in [session.rs](session.rs) | Drain before residual rollback under one capped cleanup deadline, then atomically return only a quiescent client to its accepting generation. AQE separates `prepare_release` from synchronous `finish_release` so logical cancellation, final return and close publication share one lock. Cancellation or failure discards before slot return. |
 | `PoolResult`, `PoolError` and `OpenError` in [error.rs](error.rs) | Typed outcomes, including preserved TDS/provider causes. Routine `Display`/`Debug` excludes source messages; the native adapter maps DB-API errors and pool reasons. |
 
@@ -117,10 +118,11 @@ Routine diagnostics redact both prepared objects and opaque fingerprints.
 
 No lease settings are accepted by this physical-spec seam. Native checkout
 applies requested isolation and creates fresh logical settings. Recovery values
-remain in the fingerprint; the pool foundation permits SQL-password recovery,
-but the native AQE adapter rejects nonzero recovery counts before admission
-until tracked recovery is integrated. The adapter supplies zero when omitted.
-Managed identity uses the same physical-option classification with the identity
+remain in the fingerprint, so pooled sessions are reused only with the same
+effective count and interval. The native AQE adapter validates them like the key
+preparation (count 0-255, interval 1-60 seconds) and keeps the direct defaults
+(count 1, interval 10) when they are omitted; zero disables recovery. See
+[pooled session recovery](#pooled-session-recovery). Managed identity uses the same physical-option classification with the identity
 binding in place of the SQL principal; see
 [authentication rollout](#authentication-rollout-boundary). Public API rollout
 and other authentication modes remain separate work.
@@ -193,15 +195,15 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
   cleanup error and discards before rollback or capacity return.
 - Rust's key authority constructs canonical keys and expected authentication
   bindings for native checkout.
-  Native checkout owns pooled-context validation; the AQE adapter adds its
-  zero-recovery restriction. Checkout checks returned metadata for binding equality and
+  Native checkout owns pooled-context validation; the AQE adapter validates the
+  recovery settings' ranges. Checkout checks returned metadata for binding equality and
   non-token authentication before using a client.
 - Pool initialization/reset uses TDS `initialize_session`, whose private
   per-operation path never reconnects or changes application recovery policy.
   Return drains and rolls back through operations that already never reconnect.
   Recovery is application pre-send work, never a substitute for reset acknowledgement
-  or a reason to reconnect during return. AQE must use tracked lease operations;
-  a raw client borrow alone does not enforce operation deadlines or discard on abandonment.
+  or a reason to reconnect during return. AQE borrows through `OperationAccess`, never
+  a raw client: a borrow alone does not enforce operation deadlines or discard on abandonment.
 - Detached assigned-slot retirement rechecks acceptance and its original
   generation before return. Closure discards cached clients off-lock while
   retaining their capacity and shutdown-settlement accounting.
@@ -272,10 +274,37 @@ times out. `aclose()` joins that work within its original shutdown budget;
 timeout reports incomplete shutdown and a later `aclose()` can join again.
 This tracking also covers disabled-at-admission direct opens.
 
-Pooled AQE connections require `connect_retry_count=0`, so no token is acquired
-after login. `run_authenticated` keeps the binding and expiry checks for tracked
-recovery work; an inactive callback always fails rather than invoking an old
-loop. No cross-platform, TLS or live Entra claim follows from loopback tests.
+With a nonzero recovery count, AQE builds a new driver-owned credential bridge on
+the caller's loop for each request-sending operation (execute, executemany and
+cursor close) and activates the lease's retained callback only for that operation;
+see [pooled session recovery](#pooled-session-recovery). The bridge registers a
+pool attempt only when recovery actually requests a token, so `aclose()` joins that
+credential's cleanup without waiting on idle operations; after shutdown the
+registration fails and recovery fails closed. A token is acquired only by a
+recovery login. With `connect_retry_count=0` no token is acquired after login.
+An inactive callback always fails rather than invoking an old loop. No
+cross-platform, TLS or live Entra claim follows from loopback tests.
+
+## Pooled session recovery
+
+AQE pooled connections reuse the TDS recovery engine; there is no pool reconnect
+loop. Only application requests recover, before they are sent, when recovery was
+negotiated and no transaction, unread batch or unrecoverable server state exists.
+Checkout initialization/reset, return-time drain and rollback, commit and rollback
+never reconnect, and reset acknowledgement stays mandatory. A recovered session
+keeps the same lease and capacity slot; TDS aborts the old transport first, and
+the server session (and SPID) may change. Recovery clears session-bound prepared
+handles, so a later prepared execute prepares again.
+
+| Rule | Implementation |
+|---|---|
+| One operation deadline | For a pooled lease, execute and each executemany row take one absolute deadline from the query timeout. An implicit BEGIN, recovery and the statement each get the remaining time rounded up to whole seconds. At the deadline the operation's cancel handle stops recovery or sends ATTENTION, and the error is reported as a timeout. Without a timeout, TDS bounds recovery by the connection timeout. Direct connections keep their per-step timeouts. |
+| No replay | A request that may have reached the server is never resent. Its failure surfaces, and the known-dead client retires the logical connection. |
+| Failed, refused or interrupted recovery | `OperationAccess` marks the client dead and the logical connection broken: later operations raise `InterfaceError`, and close discards the lease and releases its slot. Cancellation still surfaces as `CancelledError`. |
+| Entra credentials | `lock_operation_with_auth` activates the lease's retained callback under a scope built for this operation and refuses a changed binding. Releasing the access completes the scope: a recovery login's expiry is recorded, a token inside the refresh margin forbids reuse without failing completed work, and a binding or metadata failure retires the connection. Without an active scope (fetch, transaction completion, finalizers or a disabled-at-admission direct open) recovery fails closed. The managed-identity binding is immutable configuration, so it is checked at activation and completion rather than on every poll. |
+
+Native Rust and Python mock tests cover these rules; live SQL Server tests use
+`KILL` from a second session.
 
 ## Internal test and maintenance APIs
 

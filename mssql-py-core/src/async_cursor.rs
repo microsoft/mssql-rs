@@ -73,6 +73,8 @@ struct CursorCleanup {
     fetch_state: Arc<FetchState>,
     description_state: Arc<DescriptionState>,
     buffered_results: Arc<BufferedResults>,
+    // Releasing prepared statements can recover a pooled managed-identity session.
+    auth: Option<crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory>,
 }
 
 impl CursorCleanup {
@@ -85,11 +87,16 @@ impl CursorCleanup {
     }
 
     /// Borrow through the close claim; a revoked parent needs only local cursor cleanup.
-    async fn run(self, claim: CursorCloseClaim) -> PyResult<()> {
+    async fn run(mut self, claim: CursorCloseClaim) -> PyResult<()> {
         let mut cleanup_guard =
             SessionOperationGuard::new(self.session_state.clone(), claim.operation_id);
+        let auth = self.auth.take();
         let (result, has_open_batch, info_messages) = {
-            let mut client = match self.client.lock_operation(claim.operation_id).await {
+            let mut client = match self
+                .client
+                .lock_operation_with_auth(claim.operation_id, auth)
+                .await
+            {
                 Ok(client) => client,
                 Err(ClaimError::Closing | ClaimError::Closed) => {
                     cleanup_guard.settle(false);
@@ -111,6 +118,9 @@ impl CursorCleanup {
                 Ok::<(), Error>(())
             }
             .await;
+            if let Err(error) = &result {
+                client.observe_error(error);
+            }
             let has_open_batch = client.has_open_batch();
             let info_messages = if result.is_err() {
                 client.take_info_messages()
@@ -267,6 +277,7 @@ impl PyAsyncCursor {
             fetch_state: self.fetch_state.clone(),
             description_state: self.description_state.clone(),
             buffered_results: self.buffered_results.clone(),
+            auth: None,
         })
     }
 
@@ -968,8 +979,10 @@ impl PyAsyncCursor {
                     Python::attach(|py| Ok(py.None()))
                 });
             }
+            let mut cleanup = cursor.cleanup()?;
+            cleanup.auth = cleanup.client.operation_auth(py);
             (
-                cursor.cleanup()?,
+                cleanup,
                 cursor.cleanup_started.clone(),
                 cursor.tracing_dispatch.clone(),
             )

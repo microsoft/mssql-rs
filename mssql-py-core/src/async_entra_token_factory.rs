@@ -104,10 +104,15 @@ pub(crate) struct AsyncPythonEntraIdTokenFactory {
     dispatch: tracing::Dispatch,
     connect_cancellation: Arc<ConnectCancellationState>,
     cleanup_guard: Option<CleanupGuard>,
+    cleanup_registrar: Option<CleanupRegistrar>,
 }
 
 /// Held until a token attempt's Python work, including owned-credential close, settles.
 pub(crate) type CleanupGuard = Arc<dyn Send + Sync>;
+
+/// Registers one token attempt with its owner only when a token is actually requested.
+/// A registration failure, such as a closed owner, fails that token request.
+pub(crate) type CleanupRegistrar = Arc<dyn Fn() -> PyResult<CleanupGuard> + Send + Sync>;
 
 impl AsyncPythonEntraIdTokenFactory {
     pub(crate) fn new(py: Python<'_>, provider: Py<PyAny>) -> PyResult<Self> {
@@ -125,6 +130,7 @@ impl AsyncPythonEntraIdTokenFactory {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             connect_cancellation: Arc::default(),
             cleanup_guard: None,
+            cleanup_registrar: None,
         })
     }
 
@@ -136,12 +142,20 @@ impl AsyncPythonEntraIdTokenFactory {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             connect_cancellation: Arc::default(),
             cleanup_guard: None,
+            cleanup_registrar: None,
         })
     }
 
     /// Lets an owner such as a pool wait for cleanup that outlives a cancelled connect.
     pub(crate) fn with_cleanup_guard(mut self, guard: CleanupGuard) -> Self {
         self.cleanup_guard = Some(guard);
+        self
+    }
+
+    /// Like `with_cleanup_guard`, but registers per token attempt instead of for
+    /// this factory's whole lifetime, so an idle operation scope blocks no owner.
+    pub(crate) fn with_cleanup_registrar(mut self, registrar: CleanupRegistrar) -> Self {
+        self.cleanup_registrar = Some(registrar);
         self
     }
 
@@ -177,6 +191,11 @@ impl AsyncPythonEntraIdTokenFactory {
 
     async fn acquire_token(&self, spn: &str, sts_url: &str, require_expiry: bool) -> TokenResult {
         let scope = token_scope(spn)?;
+        let cleanup_guard = match (&self.cleanup_guard, &self.cleanup_registrar) {
+            (Some(guard), _) => Some(guard.clone()),
+            (None, Some(register)) => Some(register()?),
+            (None, None) => None,
+        };
         let (sender, receiver) = oneshot::channel();
         let mut cancellation = Python::attach(|py| {
             let completion = Py::new(
@@ -188,7 +207,7 @@ impl AsyncPythonEntraIdTokenFactory {
                     dispatch: self.dispatch.clone(),
                     connect_cancellation: self.connect_cancellation.clone(),
                     require_expiry,
-                    cleanup_guard: self.cleanup_guard.clone(),
+                    cleanup_guard,
                 },
             )?;
             let request = Py::new(

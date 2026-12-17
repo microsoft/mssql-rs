@@ -869,6 +869,17 @@ and AB#50757 (AQE/Python integration). Authentication includes operation-scoped 
 identity/expiry validation and successful-login metadata. SQL-only implementation does not prove
 authentication parity, and neither native slice proves user-visible AQE parity.
 
+AB#50757 enables this for pooled AQE connections with SQL password and system- or user-assigned
+managed identity. The native adapter accepts the effective count (0-255) and interval (1-60
+seconds), keeping the direct defaults when omitted. AQE borrows through an operation access that
+activates the lease's credential scope for execute, executemany and cursor close, and completes it
+when the operation releases the client. A pooled execute shares one absolute deadline across an
+implicit BEGIN, recovery and the statement; at that deadline it cancels through the operation's
+TDS cancel handle, which stops recovery or settles the request with ATTENTION. A client left known
+dead, or whose recovery failed or was refused, retires the logical connection, which close then
+discards. Operations without an active scope, such as fetch, transaction completion, finalizers
+and disabled-at-admission direct opens, never acquire a token: their recovery fails closed.
+
 Reset invalidates prepared handles and per-handle Always Encrypted metadata, but the current
 `clear_session_bound_caches` does not clear every query metadata cache. Do not claim otherwise.
 No cursor-local prepared handle/result metadata survives the end of a logical connection's

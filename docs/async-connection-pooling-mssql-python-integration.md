@@ -669,7 +669,9 @@ No recovery path may switch principal or silently acquire a new token under an
 old exact-token key.
 
 AB#50759 provides the private operation bridge, expiry capture and tracked-lease
-seam. Native pooled admission permits SQL password and explicit user-assigned
+seam; AB#50757 activates it for each request-sending AQE operation on a pooled
+managed-identity lease, so recovery acquires its token on the current caller's
+loop under the same binding. Native pooled admission permits SQL password and explicit user-assigned
 managed identity with a trusted tenant supplied through the private
 `managed_identity_tenant` seam (section 8.4). Trusted, raw-token, default-chain,
 service-principal and system-assigned identity pooling stay gated until their
@@ -850,7 +852,12 @@ acquisition cancellation or timeout. This includes disabled-at-admission opens.
 `aclose()` waits for that attempt under its original shutdown budget; an
 unsuccessful wait leaves cleanup tracked for a subsequent `aclose()`.
 
-Omitted pooled recovery count is zero; explicit nonzero values are rejected. The adapter resolves omitted
+Pooled connections accept the effective recovery settings (AB#50757): count
+0-255 and interval 1-60 seconds, defaulting to the direct values (1 and 10) when
+omitted; zero disables recovery. Both partition the key. Recovery follows Doc 1
+section 6.5 and is described for contributors in the pool README's pooled
+session recovery section. The private `_ASYNC_POOL_RECOVERY_VERSION` module
+attribute (1) identifies native runtimes with this support. The adapter resolves omitted
 or zero packet size to the existing async default, 4096, before key preparation.
 Other packet sizes must be in 512–32768; unlike direct legacy adaptation,
 out-of-range values are rejected rather than silently defaulted.
