@@ -250,7 +250,7 @@ class SimulatedRetryBuild:
         return name
 
     def merged_sources(self, name):
-        """Source files in a merged artifact, which is the report Codecov receives."""
+        """Source files in a merged artifact, which is the report the PR comment shows."""
         archive = self.store.archive(name, self.tmp_path / f"{name}.zip")
         with zipfile.ZipFile(archive) as merged:
             return report_sources(merged.read(f"{name}/cobertura.xml").decode("utf-8"))

@@ -304,7 +304,7 @@ steps:
   # artifact; the Coverage stage merges the Windows/Linux/macOS Rust reports
   # with the mssql-py-core Python report and publishes the single combined
   # report to the ADO coverage tab, because ADO does not merge coverage across
-  # stages/jobs. The merged report is what Codecov receives.
+  # stages/jobs. The merged report is what the PR coverage comment reports.
   # `test_client_support.rs` is test-only scaffolding (gated behind the
   # `test-util` feature) used to drive a `TdsClient` from scripted tokens in
   # unit tests; it is not product code, so it is excluded from coverage.

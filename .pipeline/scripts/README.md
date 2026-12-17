@@ -74,12 +74,21 @@ each producer's recorded attempt, so retrying macOS does not discard successful
 Windows or Linux coverage or reuse the failed macOS attempt.
 
 The merged artifact is also attempt-scoped (`CoberturaCoverage_<stage>_<job>`).
-The merge job uploads the file it just merged to Codecov, so a retry always
-reports its own attempt's coverage. Existing builds keep their original pipeline
+The comment job downloads the attempt that the merge job reports through its
+`coverageAttempt.value` output, so a retry always reports its own attempt's coverage. Existing builds keep their original pipeline
 definition, so this applies to newly queued builds, not retries of old builds.
 Test failures and optional-coverage policies are unchanged. The merge job cleans
 its workspace before downloading so a missing optional artifact cannot leave a
 previous attempt's XML in the merge.
+
+`coverage-comment.py` posts the merged report as one sticky PR comment from the
+`Coverage_Comment` job: diff coverage from diff-cover against the merge commit's
+first parent, overall coverage and the lowest-covered files. It authenticates as a
+GitHub App (Pull requests: write) through the `GITHUB_APP_ID` and secret
+`GITHUB_APP_PRIVATE_KEY` pipeline variables (a PEM, or the PEM base64-encoded
+because ADO secrets are single-line), and skips with a warning when they are
+missing. It edits its own earlier comment, found by a hidden marker, and never
+replaces a comment written by a newer build.
 
 ### Windows Python certificate bootstrap
 

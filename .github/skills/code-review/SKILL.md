@@ -90,7 +90,7 @@ happen to be reviewing. Skill maintenance is not that author's problem.
    One search for a name like `mark_known_dead` surfaces the thread that already
    settled it, far cheaper than re-reading the whole history.
 
-   *If* a **Codecov** coverage comment is present, read it before
+   *If* the **Code Coverage Report** comment is present, read it before
    writing any coverage finding; its absence is usually expected rather than a CI
    failure. Both under "Verify Before You Claim".
 4. Verify claims against the actual code — do not assume. Read surrounding code when
@@ -255,16 +255,16 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
   redaction test whose secret rendered as `[171, 171, 171, 171]` and was never
   asserted against. Also check whether it passes on `$BASE` — a cursor the fix was
   meant to sweep had already been swept by the setup.
-- **Coverage**: when the Codecov comment is present, read it rather than computing
-  your own. A local `cargo llvm-cov --lib` badly understates the CI number for
+- **Coverage**: when the Code Coverage Report comment is present, read it rather
+  than computing your own. A local `cargo llvm-cov --lib` badly understates the CI number for
   `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite into it — one
-  PR measured 83.9% locally and 97% in CI. Codecov reports only the patch status,
-  and it is informational (`codecov.yml`): coverage is *reported, not enforced*.
-  - **Its absence is usually expected, not a CI failure.** Codecov only receives the
-    report the ADO PR validation build uploads, so a PR touching only `.github/**`,
+  PR measured 83.9% locally and 97% in CI. The comment shows diff and overall
+  coverage against an 85% diff target that is *reported, not enforced*.
+  - **Its absence is usually expected, not a CI failure.** The ADO PR validation build
+    posts it through a GitHub App, so a PR touching only `.github/**`,
     `docs/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
     `LICENSE` or `es-metadata.yml` (which ADO skips) never gets one, and fork PR
-    builds can't upload because ADO hides the `CODECOV_TOKEN` secret from them.
+    builds can't post because ADO hides the app's secrets from them.
 - **Coverage gaps**: don't assert one, prove it. Introduce the bug the missing test
   would catch, run the affected crate's suite, show it still passes, then restore.
   One incremental build and a suite run converts a concern into a fact.

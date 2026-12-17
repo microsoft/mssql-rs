@@ -70,11 +70,11 @@ parameters:
   type: string
   default: RUST-UTIL-WUS3
 
-# Upload the merged PR coverage to Codecov. validation-pipeline.yml sets this when
-# it builds the GitHub repo: Codecov tracks microsoft/mssql-rs commits, which the
-# ADO mirror does not build.
-- name: uploadCodecov
-  displayName: Upload merged coverage to Codecov
+# Post the merged PR coverage as a sticky comment on the GitHub PR.
+# validation-pipeline.yml sets this only when it builds the GitHub repo; the ADO
+# mirror has no GitHub PR to comment on.
+- name: postCoverageComment
+  displayName: Post a coverage comment on the GitHub PR
   type: boolean
   default: false
 
@@ -1392,8 +1392,8 @@ stages:
 # Python tests (Build_Linux) into one Cobertura report. ADO does not merge
 # coverage across stages/jobs, so it is combined here, published as the
 # CoberturaCoverage_<stage attempt>_<job attempt> artifact and to the ADO
-# coverage tab and, when uploadCodecov is set, uploaded to Codecov. Runs on PR
-# builds only.
+# coverage tab. When postCoverageComment is set, Coverage_Comment then posts it
+# to the GitHub PR. Runs on PR builds only.
 - stage: Coverage
   displayName: Merge Coverage
   dependsOn:
@@ -1531,41 +1531,68 @@ stages:
         inputs:
           summaryFileLocation: '$(Build.SourcesDirectory)/target/cobertura.xml'
           pathToSources: '$(Build.SourcesDirectory)'
-      # Mirrors dotnet/SqlClient ci-code-coverage-job.yml. CODECOV_TOKEN is a secret
-      # defined on the ADO pipeline. ADO leaves an undefined $(CODECOV_TOKEN)
-      # unexpanded and hides secrets from fork PR builds, so a missing token skips
-      # the upload. Codecov outages must not fail validation, so a failed or
-      # timed-out upload only marks the job as partially succeeded;
-      # continueOnError cannot help a step that runs into the job timeout.
-      - ${{ if eq(parameters.uploadCodecov, true) }}:
+
+  # Kept apart from Merge_Coverage so only this job receives the GitHub App
+  # secrets. It builds and tests nothing: it runs only coverage-comment.py and
+  # diff-cover against the checkout. ADO hides secrets from fork PR builds, and
+  # the script skips with a warning when they are missing. Every step continues on error: a coverage
+  # comment must never fail PR validation.
+  - ${{ if eq(parameters.postCoverageComment, true) }}:
+    - job: Coverage_Comment
+      displayName: Post coverage comment on the PR
+      dependsOn: Merge_Coverage
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne(variables['System.PullRequest.IsFork'], 'True'))
+      continueOnError: true
+      timeoutInMinutes: 20
+      workspace:
+        clean: all
+      variables:
+        mergedCoverageAttempt: $[ dependencies.Merge_Coverage.outputs['coverageAttempt.value'] ]
+      pool:
+        name: ${{ parameters.utilPoolName }}
+        demands:
+          - imageOverride -equals ${{ parameters.linuxImage }}
+      steps:
+        # HEAD is the PR merge commit, so its first parent is the target branch
+        # tip that diff-cover compares against.
+        - checkout: self
+          fetchDepth: 2
+          fetchTags: false
+        - task: DownloadPipelineArtifact@2
+          displayName: Download merged Cobertura coverage
+          continueOnError: true
+          inputs:
+            buildType: 'current'
+            artifactName: 'CoberturaCoverage_$(mergedCoverageAttempt)'
+            targetPath: '$(Pipeline.Workspace)/coverage'
+        # coverage-comment-requirements.txt pins CPython 3.12 x64 wheel hashes.
+        - task: UsePythonVersion@0
+          displayName: Use Python 3.12
+          continueOnError: true
+          inputs:
+            versionSpec: '3.12'
+            addToPath: true
         - bash: |
             set -euo pipefail
-            # Matches an undefined, unexpanded macro without writing the macro
-            # syntax here, which ADO would otherwise expand to the secret itself.
-            if [[ -z "${CODECOV_TOKEN:-}" || "$CODECOV_TOKEN" == \$\(CODECOV_TOKEN\) ]]; then
-              echo "##vso[task.logissue type=warning]CODECOV_TOKEN is not available to this build; skipping Codecov upload"
-              exit 0
-            fi
-            cli_dir="$(Agent.TempDirectory)/codecov-cli"
-            mkdir -p "$cli_dir"
-            curl_opts=(--fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 60 --retry-max-time 180)
-            curl "${curl_opts[@]}" -o "$cli_dir/codecov" https://cli.codecov.io/latest/linux/codecov
-            curl "${curl_opts[@]}" -o "$cli_dir/codecov.SHA256SUM" https://cli.codecov.io/latest/linux/codecov.SHA256SUM
-            (cd "$cli_dir" && sha256sum --check --strict codecov.SHA256SUM)
-            chmod +x "$cli_dir/codecov"
-            # Build.SourceBranch is refs/pull/<n>/merge for GitHub PRs; Codecov
-            # tracks the PR source branch instead.
-            branch="${SYSTEM_PULLREQUEST_SOURCEBRANCH:-$(Build.SourceBranch)}"
-            branch="${branch#refs/heads/}"
-            "$cli_dir/codecov" --verbose upload-process --fail-on-error --disable-search \
-              --git-service github -t "$CODECOV_TOKEN" -B "$branch" \
-              -f "$(Build.SourcesDirectory)/target/cobertura.xml"
-          condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
+            venv="$(Agent.TempDirectory)/coverage-comment"
+            python -m venv "$venv"
+            "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+              --timeout 30 --retries 3 --require-hashes --only-binary :all: \
+              -r .pipeline/scripts/coverage-comment-requirements.txt
+            "$venv/bin/python" .pipeline/scripts/coverage-comment.py \
+              --coverage "$(Pipeline.Workspace)/coverage/cobertura.xml" \
+              --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)" \
+              --body-out "$(Agent.TempDirectory)/coverage-comment.md" \
+              --repo "$(Build.Repository.Name)" \
+              --pr "$(System.PullRequest.PullRequestNumber)" \
+              --build-id "$(Build.BuildId)" \
+              --head-sha "$(System.PullRequest.SourceCommitId)"
+          displayName: Post coverage comment
           continueOnError: true
           timeoutInMinutes: 10
-          displayName: Upload merged coverage to Codecov
           env:
-            CODECOV_TOKEN: $(CODECOV_TOKEN)
+            GITHUB_APP_ID: $(GITHUB_APP_ID)
+            GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
 
 - ${{ if eq(parameters.includeInfraStages, true) }}:
   # Long-haul BCP test stage (30 minutes)
