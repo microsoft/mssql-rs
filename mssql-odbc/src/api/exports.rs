@@ -570,7 +570,18 @@ pub unsafe extern "C" fn SQLExecDirectW(
     statement_text: *const SqlWChar,
     text_length: SqlInteger,
 ) -> SqlReturn {
+    positive_control_spin();
     unsafe { super::exec_direct::sql_exec_direct_w(statement_handle, statement_text, text_length) }
+}
+
+// PERF-LAB POSITIVE CONTROL ONLY (scratch branch, never merge): a known 4 us
+// busy-spin per execute call, so the A/B mode must report the matching slowdown
+// in both wall time and CPU.
+fn positive_control_spin() {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_micros(4) {
+        std::hint::spin_loop();
+    }
 }
 
 /// Returns information about the data types supported by the data source as an
@@ -598,6 +609,7 @@ pub unsafe extern "C" fn SQLGetTypeInfoW(
 ///   offset pointer itself must remain readable for one `SqlLen`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn SQLExecute(statement_handle: SqlHandle) -> SqlReturn {
+    positive_control_spin();
     unsafe { super::execute::sql_execute(statement_handle) }
 }
 
