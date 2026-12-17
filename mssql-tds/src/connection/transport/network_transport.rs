@@ -1124,9 +1124,10 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     /// header in total, so an SMP driver never merges frames into one write on
     /// such a stream (`[MC-SMP] 2.1`).
     ///
-    /// No default: a stream that holds another reports that stream's answer,
-    /// and a default `false` let the `TlsOverTdsStream` left around a named
-    /// pipe by login-only TLS pass for a byte stream.
+    /// No default: a stream wrapping another must forward to it, since a
+    /// default of `false` would misreport `TlsOverTdsStream` as non-delimiting
+    /// after a login-only TLS handshake leaves it wrapping a message-type named
+    /// pipe.
     fn delimits_writes(&self) -> bool;
 }
 
