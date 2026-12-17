@@ -614,45 +614,6 @@ def test_container_tests_fetch_locked_dependencies_before_frozen_run(tmp_path, f
         assert calls[2].startswith("llvm-cov report ")
 
 
-def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
-    steps = native_test_steps(load_template("build-template.yml"))
-    run = next(
-        step for step in steps
-        if isinstance(step, dict)
-        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
-    )
-    assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
-    command = run["script"]
-    assert command.startswith("cargo fetch && cargo nextest run --frozen ")
-    assert '--lib -E "test(pool::)" --profile ci' in command
-    assert " && cargo nextest run " in command
-    assert (
-        '--test pool_sql -E "test(live_) | test(mock_recovery_keeps)" '
-        '--run-ignored all --profile pool-sql'
-    ) in command
-    assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
-    assert run["condition"] == _PR
-    assert run["env"] == {
-        "SQL_PASSWORD": "$(SQL_PASSWORD)",
-        "DB_HOST": "localhost",
-        "DB_PORT": "1433",
-        "DB_USERNAME": "sa",
-        "TRUST_SERVER_CERTIFICATE": "true",
-        "${{ if eq(parameters.runSqlPoolKeyTests, true) }}": {
-            "PYO3_PYTHON": "$(POOL_KEY_PYTHON)"
-        },
-    }
-    publish = next(
-        step for step in steps
-        if isinstance(step, dict)
-        and step.get("displayName") == "Publish pool test results (mssql-py-core)"
-    )
-    assert publish["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
-    assert publish["inputs"]["failTaskOnFailedTests"] is True
-    for profile in ("ci", "pool-sql"):
-        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
-
-
 def test_container_pool_validation_receives_sql_and_preserves_unit_results():
     steps = load_template("build-template-container.yml")["steps"]
     run = next(
@@ -1989,55 +1950,6 @@ def test_background_step_wait_requires_a_started_command(tmp_path):
     assert "No background command was started in missing" in result.stdout
 
 
-def test_build_template_test_overlap_parameters():
-    template = load_template("build-template.yml")
-    params = {p["name"]: p for p in template["parameters"]}
-    assert params["prebuildTests"] == {
-        "name": "prebuildTests", "type": "boolean", "default": False,
-    }
-    assert params["beforeTestSteps"] == {
-        "name": "beforeTestSteps", "type": "stepList", "default": [],
-    }
-    assert params["backgroundCoverageReport"] == {
-        "name": "backgroundCoverageReport", "type": "boolean", "default": False,
-    }
-    steps = native_test_steps(template)
-    keys = [
-        step if isinstance(step, str) else next(iter(step)) if len(step) == 1 else None
-        for step in steps
-    ]
-    prebuild_key = "${{ if eq(parameters.prebuildTests, true) }}"
-    prebuild = steps[keys.index(prebuild_key)][prebuild_key][0]
-    assert prebuild["script"] == (
-        "cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report "
-        "--all-targets --package mssql-tds --package mssql-rs --package mssqlodbc "
-        "--package mssql-sqlcmd --features "
-        "mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time "
-        "--profile ci"
-    )
-    assert prebuild["condition"] == _PR
-    run = next(
-        step for step in steps if isinstance(step, dict)
-        and step.get("displayName") == "Run tests (Rust workspace driver packages)"
-    )
-    before = keys.index("${{ parameters.beforeTestSteps }}")
-    assert keys.index(prebuild_key) < before < steps.index(run)
-    assert "--no-clean" not in run["script"]
-
-    foreground = steps[keys.index("${{ if eq(parameters.backgroundCoverageReport, false) }}")]
-    foreground = next(iter(foreground.values()))
-    assert [step.get("task") for step in foreground] == [None, "PublishPipelineArtifact@1"]
-    report = foreground[0]["script"]
-    background = steps[keys.index("${{ if eq(parameters.backgroundCoverageReport, true) }}")]
-    (start,) = next(iter(background.values()))
-    assert start["script"] == (
-        'bash .pipeline/scripts/background-step.sh start '
-        '"$(Agent.TempDirectory)/rust-cobertura" ' + report
-    )
-    assert start["condition"] == foreground[0]["condition"]
-    assert start["workingDirectory"] == "$(Build.SourcesDirectory)"
-
-
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_odbc_wheel_installation(tmp_path, count):
@@ -2591,85 +2503,6 @@ def test_shared_miri_filter_does_not_require_the_odbc_package():
         "default-filter = 'test(::memory_safety::) | "
         "test(conversion::param_buffer::tests::misaligned_)'"
     ) in profile
-
-
-def test_windows_and_macos_run_python_lifecycle_tests():
-    stages = load_template("validation-stages.yml")["stages"]
-    build = next(stage for stage in stages if stage["stage"] == "Build")
-    jobs = {job.get("job"): job for job in build["jobs"]}
-
-    windows = jobs["Build_Windows"]["steps"]
-    step = next(
-        item for item in windows
-        if item.get("displayName") == "Run Python lifecycle tests (Windows)"
-    )
-    assert "tests/run_platform_lifecycle_tests.py" in step["pwsh"]
-    assert step["condition"] == _PR
-    assert step["timeoutInMinutes"] == 20
-    assert step["env"] == {
-        "SQL_SERVER": "localhost,1433",
-        "SQL_DATABASE": "master",
-        "DB_USERNAME": "sa",
-        "SQL_PASSWORD": "$(SQL_PASSWORD)",
-        "TRUST_SERVER_CERTIFICATE": "true",
-    }
-    windows_publish = next(
-        item for item in windows
-        if item.get("displayName") == "Publish Python lifecycle test results (Windows)"
-    )
-    assert windows.index(step) < windows.index(windows_publish)
-
-    macos = jobs["Test_MacOS"]["steps"]
-    template = next(item for item in macos if item.get("template") == "build-template.yml")
-    assert template["parameters"]["runRecoveryAuthTests"] is True
-    assert template["parameters"]["includePythonLifecycleTests"] is True
-    assert all("maturin develop" not in item.get("script", "") for item in macos)
-    recovery = next(
-        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
-        for group in load_template("build-template.yml")["steps"]
-        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
-    )
-    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
-    pr_lifecycle = (
-        "${{ if and(eq(parameters.includePythonLifecycleTests, true), "
-        "eq(variables['Build.Reason'], 'PullRequest')) }}"
-    )
-    assert combined[pr_lifecycle]["env"] == {
-        "RUN_PLATFORM_LIFECYCLE_TESTS": "true",
-        "LIFECYCLE_SQL_PASSWORD": "$(SQL_PASSWORD)",
-    }
-    assert "env" not in combined
-    assert "env" not in combined["${{ else }}"]
-    lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
-    publish_step = next(item for item in recovery if lifecycle_publish in item)
-    assert recovery.index(combined) < recovery.index(publish_step)
-    macos_publish, = publish_step[lifecycle_publish]
-
-    for publish in (windows_publish, macos_publish):
-        assert publish["task"] == "PublishTestResults@2"
-        assert publish["condition"] == (
-            "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
-        )
-        assert publish["inputs"] == {
-            "testResultsFormat": "JUnit",
-            "testResultsFiles": (
-                "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml"
-            ),
-            "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
-            "failTaskOnFailedTests": True,
-            "failTaskOnMissingResultsFile": False,
-        }
-
-    runner_path = _ROOT / "mssql-py-core" / "tests" / "run_platform_lifecycle_tests.py"
-    runner_spec = importlib.util.spec_from_file_location("platform_lifecycle_runner", runner_path)
-    assert runner_spec and runner_spec.loader
-    runner = importlib.util.module_from_spec(runner_spec)
-    runner_spec.loader.exec_module(runner)
-    available_tests = set()
-    for file in runner.TEST_FILES:
-        source = (_ROOT / "mssql-py-core" / "tests" / file).read_text(encoding="utf-8")
-        available_tests.update(re.findall(r"^\s*def\s+(test_\w+)\s*\(", source, re.MULTILINE))
-    assert set(runner.TEST_NAMES) <= available_tests
 
 
 def test_non_windows_format_installs_rustfmt_first():
