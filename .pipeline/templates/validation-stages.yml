@@ -127,12 +127,12 @@ stages:
         echo "extraheader keys:"; git config --name-only --get-regexp 'http\..*extraheader' || true
         python3 -I - <<'PY'
         import base64, json, re, subprocess, urllib.error, urllib.request
-        raw = subprocess.run(["git", "config", "--get-all", "http.https://github.com/.extraheader"],
+        raw = subprocess.run(["git", "config", "--get-regexp", r"^http\..*extraheader$"],
                              capture_output=True, text=True).stdout.strip().splitlines()
         print("header count", len(raw))
         token = None
         for line in raw:
-            m = re.match(r"AUTHORIZATION:\s*(\w+)\s+(\S+)", line, re.I)
+            m = re.search(r"AUTHORIZATION:\s*(\w+)\s+(\S+)", line, re.I)
             if not m:
                 print("unparsed header, scheme unknown"); continue
             print("scheme", m.group(1).lower())
