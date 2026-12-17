@@ -258,8 +258,8 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 - **Coverage**: when the Codecov comment is present, read it rather than computing
   your own. A local `cargo llvm-cov --lib` badly understates the CI number for
   `mssql-odbc`, because CI merges the cross-repo `mssql-python` suite into it — one
-  PR measured 83.9% locally and 97% in CI. Codecov's project and patch statuses are
-  informational (`codecov.yml`): coverage is *reported, not enforced*.
+  PR measured 83.9% locally and 97% in CI. Codecov reports only the patch status,
+  and it is informational (`codecov.yml`): coverage is *reported, not enforced*.
   - **Its absence is usually expected, not a CI failure.** Codecov only receives the
     report the ADO PR validation build uploads, so a PR touching only `.github/**`,
     `docs/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
