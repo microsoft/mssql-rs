@@ -5,10 +5,9 @@
 # Cobertura report whose file paths are already repo-root relative.
 coverage:
   status:
-    # Reporting-only, like the ADO coverage tab.
-    project:
-      default:
-        informational: true
+    # Only patch (diff) coverage is reported: main CI uploads no coverage, so
+    # there is no base for a project status to compare against.
+    project: off
     patch:
       default:
         target: 85%
@@ -17,6 +16,5 @@ coverage:
 comment:
   layout: "condensed_header, diff, files"
   require_changes: false
-  # Post even when the base commit has no report, e.g. a base that predates the
-  # first main CI upload or a main build whose coverage stage failed.
+  # Post even though the base commit on main has no report.
   require_base: false

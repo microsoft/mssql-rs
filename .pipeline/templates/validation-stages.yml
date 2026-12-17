@@ -70,8 +70,9 @@ parameters:
   type: string
   default: RUST-UTIL-WUS3
 
-# Upload the merged PR coverage to Codecov. Only the GitHub PR pipeline sets this:
-# Codecov tracks microsoft/mssql-rs commits, which the ADO mirror does not build.
+# Upload the merged PR coverage to Codecov. validation-pipeline.yml sets this when
+# it builds the GitHub repo: Codecov tracks microsoft/mssql-rs commits, which the
+# ADO mirror does not build.
 - name: uploadCodecov
   displayName: Upload merged coverage to Codecov
   type: boolean
