@@ -604,7 +604,7 @@ pub(crate) fn connect_mock_server_with_trailing_info(
     response: mssql_mock_tds::QueryResponse,
     trailing_info: Vec<mssql_mock_tds::InfoMessage>,
 ) -> MockServer {
-    connect_mock_server_configured(dbc, query, response, trailing_info, None)
+    connect_mock_server_configured(dbc, query, response, trailing_info, None, false)
 }
 
 pub(crate) fn connect_mock_server_with_json_ack(
@@ -613,19 +613,57 @@ pub(crate) fn connect_mock_server_with_json_ack(
     response: mssql_mock_tds::QueryResponse,
     json_ack: Option<Vec<u8>>,
 ) -> MockServer {
-    connect_mock_server_configured(dbc, query, response, Vec::new(), json_ack)
+    connect_mock_server_configured(dbc, query, response, Vec::new(), json_ack, false)
 }
 
 /// [`connect_mock_server`] through a relay that splits every server packet into
 /// packets of the size the mock negotiates. The mock writes a whole response as
-/// one packet, so without the relay no value can span a packet boundary. The
-/// response must stay below the 64 KiB a single mock packet can describe.
+/// one packet, so without the relay no value can span a packet boundary.
 pub(crate) fn connect_mock_server_in_packets(
     dbc: &crate::handles::dbc::DbcHandle,
     query: &str,
     response: mssql_mock_tds::QueryResponse,
 ) -> MockServer {
-    connect_mock_server_via(dbc, query, response, Vec::new(), None, true)
+    // The mock's u16 packet length wraps past 64 KiB, which the relay would
+    // read as a shorter packet and desynchronize on.
+    let packet_len = mssql_mock_tds::protocol::build_query_result(&response).len();
+    assert!(
+        packet_len <= usize::from(u16::MAX),
+        "a {packet_len}-byte mock response cannot be framed as one TDS packet"
+    );
+    connect_mock_server_configured(dbc, query, response, Vec::new(), None, true)
+}
+
+/// Listens for clients and connects each to `server_addr` through
+/// [`relay_in_packets`]; returns the address to connect to.
+fn start_packet_relay(
+    runtime: &tokio::runtime::Runtime,
+    server_addr: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to start the packet relay");
+        let relay_addr = listener.local_addr().expect("relay address");
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(server_addr)
+                    .await
+                    .expect("relay failed to reach the mock server");
+                let (mut client_read, client_write) = client.into_split();
+                let (server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                });
+                tokio::spawn(relay_in_packets(
+                    server_read,
+                    client_write,
+                    mssql_mock_tds::protocol::MAX_PACKET_SIZE,
+                ));
+            }
+        });
+        relay_addr
+    })
 }
 
 /// Copies server-to-client TDS packets, re-framing any body longer than
@@ -669,16 +707,6 @@ fn connect_mock_server_configured(
     response: mssql_mock_tds::QueryResponse,
     trailing_info: Vec<mssql_mock_tds::InfoMessage>,
     json_ack: Option<Vec<u8>>,
-) -> MockServer {
-    connect_mock_server_via(dbc, query, response, trailing_info, json_ack, false)
-}
-
-fn connect_mock_server_via(
-    dbc: &crate::handles::dbc::DbcHandle,
-    query: &str,
-    response: mssql_mock_tds::QueryResponse,
-    trailing_info: Vec<mssql_mock_tds::InfoMessage>,
-    json_ack: Option<Vec<u8>>,
     relay: bool,
 ) -> MockServer {
     use crate::handles::dbc::ConnectionState;
@@ -712,30 +740,7 @@ fn connect_mock_server_via(
         });
 
     let client_addr = if relay {
-        server_runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("failed to start the packet relay");
-            let relay_addr = listener.local_addr().expect("relay address");
-            tokio::spawn(async move {
-                while let Ok((client, _)) = listener.accept().await {
-                    let server = tokio::net::TcpStream::connect(server_addr)
-                        .await
-                        .expect("relay failed to reach the mock server");
-                    let (mut client_read, client_write) = client.into_split();
-                    let (server_read, mut server_write) = server.into_split();
-                    tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
-                    });
-                    tokio::spawn(relay_in_packets(
-                        server_read,
-                        client_write,
-                        mssql_mock_tds::protocol::MAX_PACKET_SIZE,
-                    ));
-                }
-            });
-            relay_addr
-        })
+        start_packet_relay(&server_runtime, server_addr)
     } else {
         server_addr
     };
