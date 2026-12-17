@@ -45,6 +45,8 @@ A template parameter that selects an input (producer job, output step, artifact 
 
 When moving existing steps behind a compile-time branch, keep the tests for the original path and add wiring checks for any new path omitted by PR validation. Ask which branch each test reads and whether its shell fixture still provides the job environment and helper calls. Shared agent state changed during prep needs an `always()` cleanup on the same branch; test restoration after partial setup failure, with and without pre-existing state. When teardown removes credentials, deny that removal in a test and check that the step fails rather than reporting success.
 
+When setup runs a process as a different user, ask whether teardown can read its control files with the job's permissions. Simulate a file readable only by the process owner, and check that an unreadable or malformed file fails teardown without skipping unrelated cleanup.
+
 When a template opts a step into a check through an environment variable that a script reads, testing the YAML that sets the variable and the checker it eventually runs proves nothing about the script in between. Ask: if the script's branch that calls the checker were deleted, would any test fail? Run the real script with its tools stubbed, once with the variable set and once unset. Assert the exact checker arguments (including the report path), that a failing checker fails the step, and that nothing runs when the variable is unset.
 
 In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.

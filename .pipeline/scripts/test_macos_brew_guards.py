@@ -683,6 +683,45 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
         self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
         self.assertFalse(key_dir.exists())
 
+    def test_disconnect_uses_privileged_pid_read_and_reports_invalid_pid(self) -> None:
+        script = self.workspace / "disconnect.sh"
+        shutil.copyfile(HERE / "vpn" / "disconnect.sh", script)
+        key_dir = self.agent_temp / "vpn-client"
+        _write_exec(self.fake_bin / "cat", "#!/bin/bash\nexit 1\n")
+        _write_exec(self.fake_bin / "seq", "#!/bin/bash\nprintf '1\\n'\n")
+        _write_exec(
+            self.fake_bin / "sudo",
+            '#!/bin/bash\ncase "$1" in\n'
+            '  cat) [[ "${DENY_PID_READ:-}" != 1 ]] && exec /bin/cat "$2" ;;\n'
+            '  kill) printf "%s\\n" "$*" >> "${FAKE_CALL_LOG:?}"\n'
+            '        [[ "$2" != "-0" ]] ;;\n'
+            '  find) exit 0 ;;\n'
+            '  rm) exec /bin/rm "${@:2}" ;;\n'
+            '  *) exit 2 ;;\nesac\n',
+        )
+        for contents, deny_read, expected_kills in (
+            ("4321\n", "0", ["kill 4321", "kill -0 4321", "kill -9 4321"]),
+            ("4321\n", "1", []),
+            ("", "0", []),
+            ("0\n", "0", []),
+        ):
+            with self.subTest(contents=contents, deny_read=deny_read):
+                self.call_log.unlink(missing_ok=True)
+                key_dir.mkdir()
+                (key_dir / "openvpn.pid").write_text(contents, encoding="utf-8")
+                result = self._run_bash(
+                    "bash disconnect.sh",
+                    extra_env={"VPN_KEY_DIR": key_dir.as_posix(), "DENY_PID_READ": deny_read},
+                )
+                self.assertEqual(self._read_call_log(), expected_kills)
+                self.assertFalse(key_dir.exists())
+                self.assertEqual(result.returncode, 0 if expected_kills else 1)
+                if expected_kills:
+                    self.assertIn("key material removed", result.stdout)
+                else:
+                    self.assertIn("OpenVPN may still be running", result.stderr)
+                    self.assertNotIn("key material removed", result.stdout)
+
 
 class EnsureMacosBrewPkgTests(_IsolatedBashTestCase):
     def test_formula_mode_hit_miss_and_failure(self) -> None:

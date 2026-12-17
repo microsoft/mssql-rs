@@ -12,16 +12,19 @@ set -uo pipefail
 
 : "${VPN_KEY_DIR:?VPN_KEY_DIR is required}"
 
+status=0
 pidfile="${VPN_KEY_DIR}/openvpn.pid"
 if [ -f "${pidfile}" ]; then
-    pid="$(cat "${pidfile}")"
-    if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+    if pid="$(sudo cat "${pidfile}")" && [[ "${pid}" =~ ^[1-9][0-9]*$ ]]; then
         sudo kill "${pid}" 2>/dev/null || true
         for _ in $(seq 1 10); do
             sudo kill -0 "${pid}" 2>/dev/null || break
             sleep 1
         done
         sudo kill -9 "${pid}" 2>/dev/null || true
+    else
+        echo "##vso[task.logissue type=error]Could not read a valid OpenVPN PID; OpenVPN may still be running." >&2
+        status=1
     fi
 fi
 
@@ -42,5 +45,6 @@ if [ -d "${VPN_KEY_DIR}" ]; then
         exit 1
     fi
 fi
+[ "${status}" -eq 0 ] || exit "${status}"
 echo "VPN torn down; key material removed."
 exit 0

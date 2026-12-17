@@ -1689,6 +1689,27 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
     assert [step["condition"] for step in (disconnect, stage, publish)] == ["always()"] * 3
 
 
+def test_aces_vpn_is_not_selected_for_pr_or_public_validation():
+    parameters = load_template("validation-stages.yml")["parameters"]
+    remote = next(parameter for parameter in parameters if parameter["name"] == "macOSRemoteSql")
+    assert remote["default"] is False
+
+    def stage_parameters(entrypoint):
+        pipeline = yaml.safe_load((_ROOT / ".pipeline" / entrypoint).read_text(encoding="utf-8"))
+        return next(
+            stage["parameters"] for stage in pipeline["stages"]
+            if stage.get("template") == "templates/validation-stages.yml"
+        )
+
+    validation = stage_parameters("validation-pipeline.yml")
+    assert "macOSRemoteSql" not in validation
+    assert "macOSRemoteSql" not in validation["${{ if eq(variables['System.TeamProject'], 'public') }}"]
+    internal = validation[_ELSE]
+    assert "macOSRemoteSql" not in internal
+    assert internal["${{ if ne(variables['Build.Reason'], 'PullRequest') }}"]["macOSRemoteSql"] is True
+    assert stage_parameters("validation-pipeline-ci.yml")["macOSRemoteSql"] is True
+
+
 def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_link():
     stages = load_template("validation-stages.yml")["stages"]
     jobs = {
