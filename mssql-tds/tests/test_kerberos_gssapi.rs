@@ -438,9 +438,7 @@ mod e2e {
         println!("✓ Multiple queries on Kerberos connection succeeded!");
     }
 
-    /// Test connection with explicit SPN.
-    /// Note: On Linux/GSSAPI, the SPN must be in GSSAPI format (service@host)
-    /// rather than Windows format (service/host:port).
+    /// Test connection with an explicit port-qualified host-based SPN.
     #[tokio::test]
     #[ignore = "Requires Kerberos environment - set KERBEROS_TEST=1 to run"]
     async fn test_kerberos_with_explicit_spn() {
@@ -453,9 +451,7 @@ mod e2e {
         }
 
         let mut context = create_kerberos_context();
-        // Set explicit SPN in GSSAPI format (service@host, not service/host:port)
-        // This is required because user-provided SPNs are passed directly to GSSAPI
-        context.server_spn = Some("MSSQLSvc@sql.example.local".to_string());
+        context.server_spn = Some("MSSQLSvc@sql.example.local:1433".to_string());
 
         let provider = TdsConnectionProvider {};
 
