@@ -160,16 +160,23 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let temporary = path.with_file_name(name);
+    write_via(&temporary, path, text)
+}
 
+/// Writes `text` to the new file `temporary` and moves it over `path`.
+fn write_via(temporary: &Path, path: &Path, text: &str) -> io::Result<()> {
+    // A name that is taken is not ours to remove: only what this call made is
+    // cleaned up.
+    let mut file = create_private(temporary)?;
     let written = (|| {
-        let mut file = create_private(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
+        Ok::<(), io::Error>(())
     })();
+    drop(file);
+    let written = written.and_then(|()| fs::rename(temporary, path));
     if written.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
     written
 }
@@ -397,6 +404,19 @@ mod tests {
                 .is_symlink()
         );
         assert!(fs::read_to_string(&target).unwrap().contains("mssql"));
+    }
+
+    #[test]
+    fn a_temporary_name_that_is_taken_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sqlconfig");
+        let temporary = dir.path().join("sqlconfig.tmp");
+        fs::write(&path, "kept").unwrap();
+        fs::write(&temporary, "not ours").unwrap();
+
+        assert!(write_via(&temporary, &path, "new").is_err());
+        assert_eq!(fs::read_to_string(&temporary).unwrap(), "not ours");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
     }
 
     #[test]

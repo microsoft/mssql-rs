@@ -12,6 +12,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How many lines of a child's output wait for the handler at most.
+const STREAM_QUEUE_LINES: usize = 1024;
+
 /// One command to run.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -133,7 +136,9 @@ impl CommandRunner for SystemRunner {
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
 
-        let (sender, lines) = mpsc::channel();
+        // Bounded, so a child that writes faster than the handler reads is
+        // slowed by the pipe instead of filling memory.
+        let (sender, lines) = mpsc::sync_channel(STREAM_QUEUE_LINES);
         let stdout_reader = thread::spawn(move || {
             for line in read_lines(stdout) {
                 if sender.send(line).is_err() {

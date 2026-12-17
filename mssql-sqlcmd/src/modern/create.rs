@@ -537,11 +537,36 @@ pub(super) fn with_sqlconfig(command: &str, path: &Path) -> String {
     if path == ConfigFile::default_path() {
         return command.to_string();
     }
-    let text = path.display().to_string();
-    if text.contains(|c: char| c.is_whitespace() || c == '"') {
-        format!("{command} --sqlconfig \"{}\"", text.replace('"', "\\\""))
-    } else {
-        format!("{command} --sqlconfig {text}")
+    format!(
+        "{command} --sqlconfig {}",
+        shell_quote(&path.display().to_string())
+    )
+}
+
+/// `text` as one word of the command line the user will paste it into: left
+/// as it is when nothing in it means anything to the shell, else quoted so the
+/// shell passes it on as written.
+fn shell_quote(text: &str) -> String {
+    #[cfg(windows)]
+    const SAFE: &str = "_@+=:,./\\~-";
+    #[cfg(not(windows))]
+    const SAFE: &str = "_@%+=:,./-";
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || SAFE.contains(c))
+    {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        // cmd and PowerShell both take a double-quoted path as one argument.
+        format!("\"{text}\"")
+    }
+    #[cfg(not(windows))]
+    {
+        // Inside single quotes nothing is special, but the quote itself.
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 
@@ -694,13 +719,15 @@ INSERT INTO @fileListTable
 EXEC(@sql)
 
 SET @sql = N'RESTORE DATABASE [' + REPLACE(@database, N']', N']]') + N'] FROM DISK = N''' + @quotedBackup + N''' WITH '
-SELECT @sql = @sql + NCHAR(13) + N' MOVE N''' + REPLACE(LogicalName, N'''', N'''''') + N''' TO N'''
+-- One aggregate, not a running concatenation over the rows, which SQL Server
+-- does not promise to build from every row.
+SELECT @sql = @sql + STRING_AGG(CAST(
+    N' MOVE N''' + REPLACE(LogicalName, N'''', N'''''') + N''' TO N'''
     + REPLACE(N'{DATA_FOLDER}/' + @prefix + N'_' + CAST(FileID AS NVARCHAR(20))
         + CASE WHEN [Type] = 'L' THEN N'.ldf' WHEN FileID = 1 THEN N'.mdf' ELSE N'.ndf' END, N'''', N'''''')
-    + N''','
+    + N'''' AS NVARCHAR(MAX)), N',') WITHIN GROUP (ORDER BY FileID)
 FROM @fileListTable
 WHERE IsPresent = 1
-SET @sql = SUBSTRING(@sql, 1, LEN(@sql)-1)
 EXEC(@sql)"
     )
 }
@@ -1385,13 +1412,34 @@ mod tests {
 
     #[test]
     fn a_config_path_with_spaces_is_quoted_and_the_default_is_left_out() {
+        #[cfg(not(windows))]
         assert_eq!(
             with_sqlconfig("sqlcmd delete", Path::new("/a b/config")),
-            "sqlcmd delete --sqlconfig \"/a b/config\""
+            "sqlcmd delete --sqlconfig '/a b/config'"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            with_sqlconfig("sqlcmd delete", Path::new("C:\\a b\\config")),
+            "sqlcmd delete --sqlconfig \"C:\\a b\\config\""
         );
         assert_eq!(
             with_sqlconfig("sqlcmd delete", &ConfigFile::default_path()),
             "sqlcmd delete"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_config_path_the_shell_would_expand_is_passed_on_literally() {
+        assert_eq!(
+            shell_quote("/tmp/work space/config-$USER.yaml"),
+            "'/tmp/work space/config-$USER.yaml'"
+        );
+        assert_eq!(
+            shell_quote("/tmp/it's `x`.yaml"),
+            "'/tmp/it'\\''s `x`.yaml'"
+        );
+        assert_eq!(shell_quote("/tmp/plain-1_2.yaml"), "/tmp/plain-1_2.yaml");
+        assert_eq!(shell_quote(""), "''");
     }
 }
