@@ -73,3 +73,7 @@ stages:
     utilPoolName: RUST-UTIL-WUS3
     # Runs with internal resource access, so keep the infra stages.
     includeInfraStages: true
+    # Main CI runs the instrumented PR test pass too, so Codecov has a main
+    # report to compare PRs against.
+    collectCoverage: true
+    uploadCodecov: true
