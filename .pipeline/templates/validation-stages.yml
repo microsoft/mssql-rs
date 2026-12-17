@@ -1402,9 +1402,9 @@ stages:
 # (Build_Windows, Build_Linux, Test_MacOS), the ODBC C++ e2e coverage
 # (Build_Linux x64 and Build_Windows), and the mssql-py-core coverage from the
 # Python tests (Build_Linux) into one Cobertura report. ADO does not merge
-# coverage across stages/jobs, so it is combined here and published as
-# CoberturaCoverage_<stage attempt>_<job attempt> for GitHub diff-cover, to
-# the ADO coverage tab and, when uploadCodecov is set, to Codecov. Runs on PR
+# coverage across stages/jobs, so it is combined here, published as the
+# CoberturaCoverage_<stage attempt>_<job attempt> artifact and to the ADO
+# coverage tab and, when uploadCodecov is set, uploaded to Codecov. Runs on PR
 # builds and on non-PR builds that set collectCoverage.
 - stage: Coverage
   displayName: Merge Coverage
@@ -1515,8 +1515,8 @@ stages:
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
       # An agent that ends the merge step early still reports it as succeeded, which
-      # skips every publish step and leaves the GitHub coverage report waiting for an
-      # artifact that never arrives. Fail here instead.
+      # skips every publish and upload step and leaves the build green with no
+      # coverage report. Fail here instead.
       - bash: |
           echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
           exit 1

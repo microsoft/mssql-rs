@@ -6,7 +6,7 @@
 # repo-root relative.
 coverage:
   status:
-    # Reporting-only, like the existing diff-cover and ADO coverage checks.
+    # Reporting-only, like the ADO coverage tab.
     project:
       default:
         informational: true
