@@ -146,10 +146,20 @@ manager removes the empty key afterward only when no waiter claimed it.
 With a `token_provider`, `prepare_exact_token_context` validates the adapted
 options before the provider is awaited or any socket opens: the provider must be
 the only authentication source (no Authentication, UID, PWD, trusted connection,
-raw token, token factory or managed identity binding arguments), recovery count
+raw token, token factory or Entra binding arguments), recovery count
 must be zero, and the context must already pass native preparation. Only after
 that does the adapter resolve the token and call
 `prepare_exact_token_connection`, which repeats the same checks.
+
+Pooled `ActiveDirectoryDefault` uses the same exact-token preparation through
+`prepare_default_credential_context`. It requires the trusted concrete tenant in
+`entra_tenant` and rejects multi-tenant aliases, UID, PWD, raw tokens, a
+`token_provider` and managed identity binding arguments before any credential is
+constructed. `DefaultAzureCredential` can resolve to a different identity over
+time and no verified stable binding contract exists, so the key is the exact
+token fingerprint, never a principal. The source and normalized tenant are added
+to the descriptor and the rotation family only to separate Default sessions from
+caller-provider sessions; they never merge two tokens.
 
 The native async adapter resolves omitted/zero packet size to 4096 before this
 private Rust-ODBC-aligned preparation. It rejects out-of-range values rather than
@@ -261,9 +271,10 @@ including on otherwise unrelated Rust PRs. There is no older-version fallback.
 
 Pooled admission supports SQL password, system- or user-assigned managed
 identity and client-secret service principal authentication in Azure Public,
-and a caller-owned async `token_provider` keyed by its exact token. Raw access
-tokens, certificate credentials, ActiveDirectoryDefault, other Entra and trusted
-modes stay gated.
+and two exact-token sources keyed by the token they resolve: a caller-owned
+async `token_provider` and a driver-owned `DefaultAzureCredential` for
+`ActiveDirectoryDefault` with a trusted `entra_tenant`. Raw access tokens,
+certificate credentials, other Entra and trusted modes stay gated.
 
 For a `token_provider`, `resolve_exact_token_connection` awaits the provider
 exactly once per logical connect, before lookup and including on hits, through
@@ -295,6 +306,31 @@ admission. Driver-generated token validation causes remain available and
 cancels the provider task on its loop; a token it returns afterwards is
 discarded before keying, so it never reaches the server or the pool. The bridge
 holds a separate pool attempt until that task settles, so `aclose()` joins it.
+
+For pooled `ActiveDirectoryDefault`, the same resolver runs exactly once per
+logical connect, before lookup and including on hits, under the original
+deadline. Lookup precedes login, so the server's FEDAUTHINFO cannot choose the
+tenant: the adapter passes `https://login.microsoftonline.com/<entra_tenant>/`
+as the STS URL, the built-in bridge validates it as an Azure Public authority and
+requests that tenant (`get_token(scope, tenant_id=...)`) from a
+`DefaultAzureCredential(authority="login.microsoftonline.com")`. The credential
+is driver-owned and scoped to one token attempt on the caller's loop: it is
+constructed when the attempt starts and closed exactly once after the token
+task settles, including after failure, cancellation and timeout, and the token
+is published only after that close completes. A separate pool attempt is held
+until close settles, so `aclose()` waits for it within its shutdown budget and a
+later `aclose()` can rejoin it. The adapter is dropped after resolution, so idle
+clients keep no credential, loop or contextvars reference. Unlike a custom
+provider, a driver-owned credential must report an integer `expires_on`; a
+missing or invalid value fails with the driver's controlled cause, and a token
+inside the refresh margin fails closed with `TokenExpired`. Default can switch
+identities, so the key is the exact token: an equal token reuses its session,
+another token opens a new one and never reuses another token's session. Failure
+semantics match the custom provider: sanitized `OperationalError` causes,
+preserved `CancelledError`, `AcquireTimeout` at `ResolveToken`, late tokens
+discarded, capacity restored, and no fallback to another identity or an unpooled
+connect after admission. Without `pool`, direct Default keeps requesting the
+server's validated FEDAUTHINFO tenant.
 
 For managed identity, the caller passes the trusted concrete tenant as
 `entra_tenant` with `ActiveDirectoryMSI`; `managed_identity_tenant` remains a

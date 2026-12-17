@@ -181,8 +181,12 @@ For SDK authors integrating the native runtime:
   (`managed_identity_principal_id`) so an identity replacement cannot reuse the
   previous principal's session. The service-principal key and binding include a
   process-keyed secret fingerprint, so credential rotation opens a different
-  physical session. Provider failures raise `OperationalError` with a sanitized
-  cause; SDK exception messages, tracebacks and notes are not exposed.
+  physical session. `ActiveDirectoryDefault` is pooled with a trusted
+  `entra_tenant` and keyed by the exact token its driver-owned
+  `DefaultAzureCredential` resolves once per connect, because Default can
+  resolve to a different identity over time; the credential is closed after
+  each token attempt settles. Provider failures raise `OperationalError` with a
+  sanitized cause; SDK exception messages, tracebacks and notes are not exposed.
   Cancellation and driver-generated tenant diagnostics remain distinct.
   It does not enable a public pooling API or change
   the sync pool. Certificate credentials, trusted and other Entra pooling, MARS

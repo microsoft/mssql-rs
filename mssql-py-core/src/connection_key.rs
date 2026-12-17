@@ -241,18 +241,110 @@ fn validate_exact_token_context(context: &ClientContext) -> PyResult<()> {
     Ok(())
 }
 
+/// A validated context still waiting for its one exact token.
+///
+/// The source partitions key families only. Identity always comes from the
+/// resolved token, never from the source, because a driver-owned
+/// `DefaultAzureCredential` can resolve to a different identity on each call.
+pub(crate) struct ExactTokenContext {
+    context: ClientContext,
+    default_credential_tenant: Option<String>,
+}
+
+impl From<ClientContext> for ExactTokenContext {
+    /// A caller-owned provider keeps its own authority and tenant policy.
+    fn from(context: ClientContext) -> Self {
+        Self {
+            context,
+            default_credential_tenant: None,
+        }
+    }
+}
+
+impl ExactTokenContext {
+    /// The trusted tenant a driver-owned `DefaultAzureCredential` must request.
+    pub(crate) fn default_credential_tenant(&self) -> Option<&str> {
+        self.default_credential_tenant.as_deref()
+    }
+}
+
+impl fmt::Debug for ExactTokenContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ExactTokenContext([REDACTED])")
+    }
+}
+
+/// Validates pooled `ActiveDirectoryDefault` before any credential exists.
+///
+/// Returns `None` when the adapted options select another authentication mode.
+/// Default needs the trusted concrete Azure Public tenant in `entra_tenant`
+/// because lookup precedes login, so the server's FEDAUTHINFO cannot choose
+/// it. UID, PWD and managed identity binding arguments are rejected rather than
+/// silently dropped by adaptation.
+pub(crate) fn prepare_default_credential_context(
+    options: &Bound<'_, PyDict>,
+    entra_tenant: Option<&str>,
+    managed_identity_tenant: Option<&str>,
+    managed_identity_principal_id: Option<&str>,
+) -> PyResult<Option<ExactTokenContext>> {
+    let options = validate_options(options)?;
+    let context =
+        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
+    if context.tds_authentication_method != TdsAuthenticationMethod::ActiveDirectoryDefault {
+        return Ok(None);
+    }
+    let supplied = |field| -> PyResult<bool> {
+        Ok(options
+            .get_item(field)?
+            .map(|value| value.extract::<String>())
+            .transpose()?
+            .is_some_and(|value| !value.is_empty()))
+    };
+    if managed_identity_tenant.is_some()
+        || managed_identity_principal_id.is_some()
+        || supplied("user_name")?
+        || supplied("password")?
+    {
+        return Err(invalid_options());
+    }
+    let tenant = entra_tenant.ok_or_else(invalid_options)?;
+    validate_tenant(tenant).map_err(|_| invalid_options())?;
+    validate_exact_token_context(&context)?;
+    context
+        .clone()
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    Ok(Some(ExactTokenContext {
+        context,
+        default_credential_tenant: Some(tenant.to_ascii_lowercase()),
+    }))
+}
+
 /// Finalizes one pre-resolved token into the only spec a physical miss may use.
 pub(crate) fn prepare_exact_token_connection(
-    mut context: ClientContext,
+    context: impl Into<ExactTokenContext>,
     token: ResolvedAccessToken,
     margin: Duration,
 ) -> PyResult<PreparedSqlConnection> {
+    let ExactTokenContext {
+        mut context,
+        default_credential_tenant,
+    } = context.into();
     validate_exact_token_context(&context)?;
+    if let Some(tenant) = &default_credential_tenant {
+        validate_tenant(tenant).map_err(|_| invalid_options())?;
+    }
     context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
     context
         .prepare_for_connect()
         .map_err(|_| invalid_options())?;
-    fingerprint_exact_token(context, token, margin, process_key()?)
+    fingerprint_exact_token(
+        context,
+        default_credential_tenant.as_deref(),
+        token,
+        margin,
+        process_key()?,
+    )
 }
 
 fn normalize_uuid(value: &str) -> PyResult<String> {
@@ -438,20 +530,32 @@ fn fingerprint(
 
 fn fingerprint_exact_token(
     mut context: ClientContext,
+    default_credential_tenant: Option<&str>,
     token: ResolvedAccessToken,
     margin: Duration,
     secret: &[u8; 32],
 ) -> PyResult<PreparedSqlConnection> {
     let (token, expires_on) = token.into_parts();
+    // The source and tenant only separate families; the token binding below is
+    // the sole identity partition for every exact-token source.
+    let (family_mode, known_mode, unknown_mode) = match default_credential_tenant {
+        None => (
+            "exact-access-token",
+            "exact-access-token-known-expiry",
+            "exact-access-token-unknown-expiry",
+        ),
+        Some(_) => (
+            "default-credential-exact-token",
+            "default-credential-exact-token-known-expiry",
+            "default-credential-exact-token-unknown-expiry",
+        ),
+    };
     let (expiry, auth_mode) = match expires_on {
         Some(expires_on) => (
             TokenExpiry::Known(TokenValidity::new(expires_on, margin).map_err(map_pool_error)?),
-            "exact-access-token-known-expiry",
+            known_mode,
         ),
-        None => (
-            TokenExpiry::UnknownRawToken,
-            "exact-access-token-unknown-expiry",
-        ),
+        None => (TokenExpiry::UnknownRawToken, unknown_mode),
     };
     let mut binding_key = hmac_sha256(secret, b"mssql-python/exact-token-binding-key/v1")
         .map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
@@ -460,12 +564,18 @@ fn fingerprint_exact_token(
     let binding =
         binding.map_err(|_| PyRuntimeError::new_err("Authentication fingerprint failed"))?;
 
-    let mut descriptor = connection_descriptor(&context, auth_mode, None, Some(&binding))?;
+    let mut descriptor = connection_descriptor(
+        &context,
+        auth_mode,
+        default_credential_tenant,
+        Some(&binding),
+    )?;
     let key = hmac_sha256(secret, &descriptor);
     descriptor.fill(0);
     let key = key.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;
 
-    let mut family_descriptor = connection_descriptor(&context, "exact-access-token", None, None)?;
+    let mut family_descriptor =
+        connection_descriptor(&context, family_mode, default_credential_tenant, None)?;
     let family = hmac_sha256(secret, &family_descriptor);
     family_descriptor.fill(0);
     let family = family.map_err(|_| PyRuntimeError::new_err("Connection fingerprint failed"))?;

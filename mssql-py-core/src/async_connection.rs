@@ -230,6 +230,11 @@ impl PyAsyncConnection {
     /// lookup and is reused for any physical miss; no other identity is tried.
     /// An integer `expires_on` is checked against the pool's refresh margin; a
     /// missing or `None` value means unknown expiry with no refresh promise.
+    /// With `pool`, `ActiveDirectoryDefault` requires the trusted tenant in
+    /// `entra_tenant` and no UID, PWD or other authentication source. A
+    /// driver-owned `DefaultAzureCredential` requests that tenant once per
+    /// logical connect before lookup and is closed once its work settles; the
+    /// exact token keys the lookup because Default can switch identities.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]
