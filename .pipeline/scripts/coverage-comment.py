@@ -31,10 +31,9 @@ TIMEOUT_SECONDS = 30
 
 
 def safe(text: object) -> str:
-    # The agent runs any output line containing ##vso[ as a logging command
-    # (task.prependpath would put PR files ahead of python and openssl in the
-    # post step), and the Cobertura file and diff come from the PR.
-    return str(text).replace("##", "# #")
+    # Split every adjacent pair, including overlapping pairs in longer runs:
+    # the agent scans output for logging commands, even mid-line.
+    return re.sub(r"(?<=#)#", " #", str(text))
 
 
 def warn(message: object) -> None:
