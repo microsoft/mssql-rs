@@ -53,6 +53,16 @@ on the `master` branch.
   the Driver Manager prevents the claim from being measured through a normal
   application path, a source citation alone is admissible if the entry states
   its evidence level and names the measurement that would close it.
+- Measure every arm of the claim, not only the single-threaded case of a
+  populated result. A state selector's expected SQLSTATE is a parity claim for
+  each state it distinguishes, and an existing unit test's expectation is no
+  evidence on its own. Cross the result's shape (with columns, without columns,
+  an error result) with how the statement got there (fresh, prepared, executed,
+  closed or cancelled). Treat a call made while another thread is inside the
+  statement as its own arm. Driver Managers serialize same-handle calls (the
+  Windows DM, and unixODBC at `Threading` 1-3), so measure that arm with the
+  driver DLL loaded directly. A unit test that sets a state flag proves this
+  driver's branch, not the reference's behavior.
 - CI compares against the version pinned by `msodbcsqlVersion` in
   `.pipeline/validation-pipeline.yml`. Use the e2e runner's
   `--compare-with-msodbcsql` mode for observable parity checks.
