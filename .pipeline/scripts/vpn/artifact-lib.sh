@@ -6,14 +6,10 @@
 # signer job. Same artifact REST pattern as sql-host/poll-for-endpoint.sh: the
 # jobs run concurrently with no dependsOn, so they exchange pipeline artifacts.
 #
-# Required env: BUILD_BUILDID, SYSTEM_COLLECTIONURI, SYSTEM_TEAMPROJECT,
-# SYSTEM_ACCESSTOKEN, AGENT_TEMPDIRECTORY.
-
-: "${BUILD_BUILDID:?BUILD_BUILDID is required}"
-: "${SYSTEM_COLLECTIONURI:?SYSTEM_COLLECTIONURI is required}"
-: "${SYSTEM_TEAMPROJECT:?SYSTEM_TEAMPROJECT is required}"
-: "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required (expose via env: in YAML step)}"
-: "${AGENT_TEMPDIRECTORY:?AGENT_TEMPDIRECTORY is required}"
+# The artifact helpers need BUILD_BUILDID, SYSTEM_COLLECTIONURI,
+# SYSTEM_TEAMPROJECT and SYSTEM_ACCESSTOKEN. They check for them when called
+# rather than on source, so a step that only uses vpn_check_name (the signing
+# step, which holds the CA key) does not need the build token.
 
 VPN_POLL_INTERVAL_SECONDS="${VPN_POLL_INTERVAL_SECONDS:-10}"
 VPN_REQUEST_TIMEOUT_SECONDS="${VPN_REQUEST_TIMEOUT_SECONDS:-60}"
@@ -28,6 +24,16 @@ _vpn_budget() {
     printf '%s' "${left}"
 }
 
+_vpn_require_ado_env() {
+    local var
+    for var in BUILD_BUILDID SYSTEM_COLLECTIONURI SYSTEM_TEAMPROJECT SYSTEM_ACCESSTOKEN; do
+        if [ -z "${!var:-}" ]; then
+            echo "ERROR: ${var} is required (expose via env: in the YAML step)." >&2
+            return 1
+        fi
+    done
+}
+
 _vpn_artifacts_url() {
     local collection="${SYSTEM_COLLECTIONURI%/}/"
     local project_enc
@@ -39,6 +45,7 @@ _vpn_artifacts_url() {
 # Prints the download URL of the artifact, or nothing if it is not published yet.
 vpn_artifact_url() {
     local body max_time="${2:-${VPN_REQUEST_TIMEOUT_SECONDS}}"
+    _vpn_require_ado_env || return 1
     body="$(curl -sS -f --connect-timeout 10 --max-time "${max_time}" \
         -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
         -H "Accept: application/json" "$(_vpn_artifacts_url)")" || return 1
@@ -61,6 +68,9 @@ for a in json.load(sys.stdin).get("value", []):
 vpn_wait_and_download() {
     local name="$1" dest="$2" max_wait="$3" abort_name="${4:-}"
     local deadline download_url="" attempt budget
+    # Checked here, outside the polling loop's stderr-silenced calls, so a
+    # missing variable fails at once instead of polling until the deadline.
+    _vpn_require_ado_env || return 1
     deadline=$(( $(date +%s) + max_wait ))
     while :; do
         budget="$(_vpn_budget "${deadline}")"

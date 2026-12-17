@@ -20,8 +20,10 @@
 # does not admit ACES agents), and the root key is wiped before this returns.
 #
 # Required env:
-#   CSR_ARTIFACT_NAME, EXPECTED_CN (Exact CN the CSR must carry), and the
-#   artifact-lib.sh env.
+#   CSR_ARTIFACT_NAME, EXPECTED_CN (Exact CN the CSR must carry),
+#   AGENT_TEMPDIRECTORY.
+#   wait also: the artifact-lib.sh env (build id, collection, project and
+#   System.AccessToken). sign does not take the build token.
 #   sign also: CERT_ARTIFACT_NAME, KEY_VAULT (vault holding the root and the
 #   profile), ROOT_CERT_NAME (Key Vault certificate with exportable key, the
 #   CA), ROOT_ACTIVE_SECRET (secret whose value is the root version to sign
@@ -42,7 +44,7 @@ case "${phase}" in
     *) echo "usage: sign-csr.sh wait|sign" >&2; exit 2 ;;
 esac
 
-: "${CSR_ARTIFACT_NAME:?}" "${EXPECTED_CN:?}"
+: "${CSR_ARTIFACT_NAME:?}" "${EXPECTED_CN:?}" "${AGENT_TEMPDIRECTORY:?}"
 
 # shellcheck source=.pipeline/scripts/vpn/artifact-lib.sh
 . "$(dirname "$0")/artifact-lib.sh"
@@ -82,10 +84,13 @@ if [ "${subject}" != "CN=${EXPECTED_CN}" ]; then
     echo "##vso[task.logissue type=error]CSR subject '${subject}' does not match expected 'CN=${EXPECTED_CN}'; refusing to sign."
     exit 1
 fi
-csr_text="$(openssl req -in "${csr}" -noout -text)"
-bits="$(printf '%s\n' "${csr_text}" | sed -n 's/.*Public-Key: (\([0-9]*\) bit).*/\1/p' | head -n 1)"
-if ! printf '%s\n' "${csr_text}" | grep -q 'Public Key Algorithm: rsaEncryption' \
-        || [ -z "${bits}" ] || [ "${bits}" -lt 2048 ]; then
+# Parse the extracted public key, not the CSR's -text output: attributes and
+# extensions print there too, so a non-RSA CSR could carry matching text.
+# `openssl rsa` refuses any key that is not RSA.
+bits="$(openssl req -in "${csr}" -noout -pubkey \
+    | openssl rsa -pubin -noout -text 2>/dev/null \
+    | sed -n 's/^\(RSA \)\{0,1\}Public-Key: (\([0-9]*\) bit)$/\2/p' || true)"
+if [ -z "${bits}" ] || [ "${bits}" -lt 2048 ]; then
     echo "ERROR: CSR key must be RSA of at least 2048 bits (got '${bits:-unknown}')." >&2
     exit 1
 fi

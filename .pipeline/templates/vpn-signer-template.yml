@@ -90,8 +90,4 @@ jobs:
           ROOT_CERT_NAME: ${{ parameters.rootCertName }}
           ROOT_ACTIVE_SECRET: ${{ parameters.rootActiveSecret }}
           PROFILE_SECRET: ${{ parameters.profileSecret }}
-          BUILD_BUILDID: $(Build.BuildId)
-          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
-          SYSTEM_TEAMPROJECT: $(System.TeamProject)
-          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
