@@ -511,6 +511,12 @@ printf 'install-rustup\\n' >> "${FAKE_CALL_LOG:?}"
 exit 0
 """
 
+FAKE_ENSURE_RUST_TOOLCHAIN = """\
+#!/bin/bash
+printf 'ensure-rust-toolchain\\n' >> "${FAKE_CALL_LOG:?}"
+exit 0
+"""
+
 
 class _IsolatedBashTestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -544,6 +550,10 @@ class _IsolatedBashTestCase(unittest.TestCase):
             self.workspace / ".pipeline" / "scripts" / "install-rustup.sh",
             FAKE_INSTALL_RUSTUP,
         )
+        _write_exec(
+            self.workspace / ".pipeline" / "scripts" / "ensure-rust-toolchain.sh",
+            FAKE_ENSURE_RUST_TOOLCHAIN,
+        )
 
     def _mark_installed(self, pkg: str) -> None:
         (self.installed_dir / pkg).write_text("preinstalled\n", encoding="utf-8")
@@ -575,6 +585,7 @@ class _IsolatedBashTestCase(unittest.TestCase):
             "FAKE_PYTHON_STAGING": str(self.staging),
             "FAKE_MISSING_PREFIX": self.missing_prefix.as_posix(),
             "AGENT_TEMPDIRECTORY": self.agent_temp.as_posix(),
+            "HOME": self.root.as_posix(),
         }
         if os.name == "nt":
             for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
@@ -724,7 +735,11 @@ class InstallDependenciesMacosFallbackTests(_IsolatedBashTestCase):
         self.assertEqual(len(parts), 2, path_lines[0])
         self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
         self.assertTrue(parts[1].endswith(f"/{self.fake_bin.name}"), path_lines[0])
-        self.assertIn("install-rustup", self._read_call_log())
+        calls = self._read_call_log()
+        self.assertIn("install-rustup", calls)
+        # A reused ACES VM can hold the pinned toolchain without cargo (build 200892).
+        self.assertIn("ensure-rust-toolchain", calls)
+        self.assertLess(calls.index("install-rustup"), calls.index("ensure-rust-toolchain"))
 
     def test_preserves_existing_python_home(self) -> None:
         _write_exec(self.fake_bin / "python", FAKE_SYSTEM_PYTHON)
