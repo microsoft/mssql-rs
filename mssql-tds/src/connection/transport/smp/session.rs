@@ -866,13 +866,28 @@ mod tests {
 
         let ack = SmpHeader::ack(1, u32::MAX - 1, 6);
         let out = s.on_recv_ack(&ack).expect("valid wrapped ACK");
-        assert!(out.wake_senders);
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: false,
+                recycle_sid: false,
+            }
+        );
         assert_eq!(s.high_water_for_send, 6);
         assert!(s.try_reserve_send());
 
         for incoming_seq in [u32::MAX, 0, 1, 2] {
             let hdr = SmpHeader::data(1, 3, incoming_seq, 6).unwrap();
-            s.on_recv_data(&hdr, b"abc").expect("valid wrapped DATA");
+            let out = s.on_recv_data(&hdr, b"abc").expect("valid wrapped DATA");
+            assert_eq!(
+                out,
+                RecvOutcome {
+                    wake_senders: false,
+                    wake_readers: true,
+                    recycle_sid: false,
+                }
+            );
         }
         assert_eq!(s.seq_num_for_recv, 2);
 
@@ -938,12 +953,19 @@ mod tests {
         let out = s
             .on_recv_data(&late_data, b"late")
             .expect("DATA ignored in FinSent");
-        assert!(!out.wake_readers);
+        assert_eq!(out, RecvOutcome::default());
         assert!(s.recv_queue.is_empty());
 
         let peer_fin = SmpHeader::fin(3, 1, 4);
         let out = s.on_recv_fin(&peer_fin).expect("FIN closes session");
-        assert!(out.recycle_sid);
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: true,
+            }
+        );
         assert_eq!(s.state, SmpSessionState::Closed);
     }
 
@@ -951,7 +973,14 @@ mod tests {
     fn fin_received_rejects_data_ack_fin() {
         let mut s = SmpSessionCore::fixed(4, INITIAL_SMP_WINDOW);
         let out = s.on_recv_fin(&SmpHeader::fin(4, 0, 4)).unwrap();
-        assert!(!out.recycle_sid);
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: false,
+            }
+        );
         assert_eq!(s.state, SmpSessionState::FinReceived);
 
         assert!(matches!(
@@ -968,8 +997,7 @@ mod tests {
         ));
 
         assert!(s.mark_closing());
-        let (_, recycle) = s.stamp_fin().expect("reply FIN");
-        assert!(recycle);
+        assert_eq!(s.stamp_fin(), Some((SmpHeader::fin(4, 0, 4), true)));
         assert_eq!(s.state, SmpSessionState::Closed);
     }
 
@@ -1023,8 +1051,19 @@ mod tests {
         let ack_out = s
             .on_recv_ack(&SmpHeader::ack(3, 4, 9))
             .expect("ACK accepted in FinSent");
-        assert!(ack_out.wake_senders);
+        assert_eq!(
+            ack_out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: false,
+                recycle_sid: false,
+            }
+        );
         assert_eq!(s.high_water_for_send, 9);
+        let noop_ack = s
+            .on_recv_ack(&SmpHeader::ack(3, 4, 9))
+            .expect("unchanged-WNDW ACK accepted in FinSent");
+        assert_eq!(noop_ack, RecvOutcome::default());
         assert!(matches!(
             s.on_recv_ack(&SmpHeader::ack(3, 3, 9)),
             Err(Error::ProtocolError(_))
@@ -1087,10 +1126,179 @@ mod tests {
             (0, INITIAL_SMP_WINDOW, s.recv_budget - 3)
         );
 
-        s.on_recv_fin(&SmpHeader::fin(10, 0, 4)).unwrap();
+        let fin_out = s.on_recv_fin(&SmpHeader::fin(10, 0, 4)).unwrap();
+        assert_eq!(
+            fin_out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: false,
+            }
+        );
         assert_eq!(s.state, SmpSessionState::FinReceived);
         assert!(!s.can_reserve_send());
         assert!(!s.try_reserve_send());
+    }
+
+    /// Pins every boolean field of `RecvOutcome` (`wake_senders`, `wake_readers`,
+    /// `recycle_sid`) across every inbound handler (`on_recv_data`,
+    /// `on_recv_taken_data`, `on_recv_ack`, `on_recv_fin`), state (`Established`,
+    /// `Established` + `closing`, `FinSent`), and `WNDW` transition (unchanged,
+    /// advancing, and wrapping past `u32::MAX`).
+    #[test]
+    fn recv_outcome_flags_match_every_state_and_window_transition() {
+        let wake_readers_only = RecvOutcome {
+            wake_senders: false,
+            wake_readers: true,
+            recycle_sid: false,
+        };
+        let wake_both = RecvOutcome {
+            wake_senders: true,
+            wake_readers: true,
+            recycle_sid: false,
+        };
+        let wake_senders_only = RecvOutcome {
+            wake_senders: true,
+            wake_readers: false,
+            recycle_sid: false,
+        };
+        let close_and_recycle = RecvOutcome {
+            wake_senders: true,
+            wake_readers: true,
+            recycle_sid: true,
+        };
+
+        // 1. Established: DATA and taken DATA with unchanged vs advancing WNDW
+        //    (including across u32::MAX wraparound), plus ACK unchanged vs advancing.
+        let mut s = SmpSessionCore::fixed(2, 8);
+        assert_eq!(
+            s.on_recv_data(&SmpHeader::data(2, 1, 1, 4).unwrap(), b"a")
+                .unwrap(),
+            wake_readers_only
+        );
+        assert_eq!(
+            s.on_recv_data(&SmpHeader::data(2, 1, 2, 6).unwrap(), b"b")
+                .unwrap(),
+            wake_both
+        );
+        assert_eq!(s.high_water_for_send, 6);
+        assert_eq!(
+            s.on_recv_taken_data(
+                &SmpHeader::data(2, 1, 3, 6).unwrap(),
+                Bytes::from_static(b"c"),
+            )
+            .unwrap(),
+            wake_readers_only
+        );
+        assert_eq!(
+            s.on_recv_taken_data(
+                &SmpHeader::data(2, 1, 4, 8).unwrap(),
+                Bytes::from_static(b"d"),
+            )
+            .unwrap(),
+            wake_both
+        );
+        assert_eq!(s.high_water_for_send, 8);
+        assert_eq!(
+            s.on_recv_ack(&SmpHeader::ack(2, 4, 8)).unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            s.on_recv_ack(&SmpHeader::ack(2, 4, 10)).unwrap(),
+            wake_senders_only
+        );
+
+        // DATA advancing WNDW across u32::MAX wraparound must wake senders.
+        let mut wrapped = SmpSessionCore::fixed(3, INITIAL_SMP_WINDOW);
+        wrapped.high_water_for_send = u32::MAX;
+        assert_eq!(
+            wrapped
+                .on_recv_data(&SmpHeader::data(3, 1, 1, 1).unwrap(), b"w")
+                .unwrap(),
+            wake_both
+        );
+        assert_eq!(wrapped.high_water_for_send, 1);
+
+        // 2. Established + closing (after mark_closing(), before stamp_fin()):
+        //    inbound DATA/ACK still wake readers/senders and peer FIN transitions
+        //    to FinReceived with both wakes and recycle_sid == false.
+        let mut closing = SmpSessionCore::fixed(4, INITIAL_SMP_WINDOW);
+        assert!(closing.mark_closing());
+        assert_eq!(
+            closing
+                .on_recv_data(&SmpHeader::data(4, 1, 1, 4).unwrap(), b"a")
+                .unwrap(),
+            wake_readers_only
+        );
+        assert_eq!(
+            closing
+                .on_recv_data(&SmpHeader::data(4, 1, 2, 6).unwrap(), b"b")
+                .unwrap(),
+            wake_both
+        );
+        assert_eq!(
+            closing.on_recv_ack(&SmpHeader::ack(4, 2, 6)).unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            closing.on_recv_ack(&SmpHeader::ack(4, 2, 8)).unwrap(),
+            wake_senders_only
+        );
+        assert_eq!(
+            closing.on_recv_fin(&SmpHeader::fin(4, 2, 8)).unwrap(),
+            wake_both
+        );
+        assert_eq!(closing.state(), SmpSessionState::FinReceived);
+
+        // 3. FinSent: DATA and taken DATA (unchanged or advancing WNDW) return
+        //    RecvOutcome::default(); ACK reflects WNDW delta without waking readers;
+        //    peer FIN returns wake_senders, wake_readers, and recycle_sid all true.
+        let mut fin_sent = SmpSessionCore::fixed(5, 8);
+        assert!(fin_sent.mark_closing());
+        assert_eq!(fin_sent.stamp_fin(), Some((SmpHeader::fin(5, 0, 8), false)));
+        assert_eq!(
+            fin_sent
+                .on_recv_data(&SmpHeader::data(5, 1, 1, 4).unwrap(), b"a")
+                .unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            fin_sent
+                .on_recv_data(&SmpHeader::data(5, 1, 2, 6).unwrap(), b"b")
+                .unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            fin_sent
+                .on_recv_taken_data(
+                    &SmpHeader::data(5, 1, 3, 6).unwrap(),
+                    Bytes::from_static(b"c"),
+                )
+                .unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            fin_sent
+                .on_recv_taken_data(
+                    &SmpHeader::data(5, 1, 4, 8).unwrap(),
+                    Bytes::from_static(b"d"),
+                )
+                .unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            fin_sent.on_recv_ack(&SmpHeader::ack(5, 4, 8)).unwrap(),
+            RecvOutcome::default()
+        );
+        assert_eq!(
+            fin_sent.on_recv_ack(&SmpHeader::ack(5, 4, 10)).unwrap(),
+            wake_senders_only
+        );
+        assert_eq!(
+            fin_sent.on_recv_fin(&SmpHeader::fin(5, 4, 10)).unwrap(),
+            close_and_recycle
+        );
+        assert_eq!(fin_sent.state(), SmpSessionState::Closed);
     }
 
     /// `awaits_peer_credit` distinguishes "peer window exhausted while local
@@ -1319,8 +1527,17 @@ mod tests {
         assert!(s.mark_closing());
         assert!(s.is_closing());
         assert_eq!(s.state(), SmpSessionState::Established);
-        s.on_recv_data(&SmpHeader::data(17, 2, 3, 4).unwrap(), b"hi")
+        let closing_data_out = s
+            .on_recv_data(&SmpHeader::data(17, 2, 3, 4).unwrap(), b"hi")
             .unwrap();
+        assert_eq!(
+            closing_data_out,
+            RecvOutcome {
+                wake_senders: false,
+                wake_readers: true,
+                recycle_sid: false,
+            }
+        );
         let (second, should_ack) = s.consume_recv_packet(Instant::now).unwrap();
         assert_eq!(second.as_ref(), b"abc");
         assert!(!should_ack, "closing suppresses new ACKs");
@@ -1332,7 +1549,14 @@ mod tests {
         assert_eq!(s.state(), SmpSessionState::FinSent);
         assert!(s.has_recv_data());
         let out = s.on_recv_fin(&SmpHeader::fin(17, 3, 4)).unwrap();
-        assert!(out.recycle_sid);
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: true,
+            }
+        );
         assert_eq!(s.state(), SmpSessionState::Closed);
         assert!(!s.has_recv_data());
         assert!(!s.front_recv_is_empty());
@@ -2071,7 +2295,15 @@ mod tests {
         let at = taken.as_ptr();
         let seq = s.seq_num_for_recv.wrapping_add(1);
         let header = SmpHeader::data(s.sid, taken.len(), seq, INITIAL_SMP_WINDOW).unwrap();
-        s.on_recv_taken_data(&header, taken).unwrap();
+        let out = s.on_recv_taken_data(&header, taken).unwrap();
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: false,
+                wake_readers: true,
+                recycle_sid: false,
+            }
+        );
         assert_eq!((s.recv_arenas_allocated, s.recv_arena_capacity()), (0, 0));
         let queued = consume(&mut s);
         assert_eq!((queued.as_ptr(), queued.len()), (at, 2000));
@@ -2354,12 +2586,27 @@ mod tests {
                     assert!(!recycle);
                     let peer_fin = SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
                     let out = h.core.on_recv_fin(&peer_fin).unwrap();
-                    assert!(out.recycle_sid);
+                    assert_eq!(
+                        out,
+                        RecvOutcome {
+                            wake_senders: true,
+                            wake_readers: true,
+                            recycle_sid: true,
+                        }
+                    );
                     assert_eq!(h.core.state, SmpSessionState::Closed);
                     client_first_closes += 1;
                 } else {
                     let peer_fin = SmpHeader::fin(sid, h.peer_sent_seq, h.peer_high_water);
-                    h.core.on_recv_fin(&peer_fin).unwrap();
+                    let out = h.core.on_recv_fin(&peer_fin).unwrap();
+                    assert_eq!(
+                        out,
+                        RecvOutcome {
+                            wake_senders: true,
+                            wake_readers: true,
+                            recycle_sid: false,
+                        }
+                    );
                     while h.core.consume_recv_packet(|| h.now).is_some() {}
                     assert!(h.core.mark_closing());
                     let (fin, recycle) = h.core.stamp_fin().unwrap();
@@ -2479,7 +2726,15 @@ mod tests {
                             h.peer_high_water = h.peer_high_water.wrapping_add(2);
                             let ack =
                                 SmpHeader::ack(h.core.sid, h.peer_sent_seq, h.peer_high_water);
-                            h.core.on_recv_ack(&ack).unwrap();
+                            let out = h.core.on_recv_ack(&ack).unwrap();
+                            assert_eq!(
+                                out,
+                                RecvOutcome {
+                                    wake_senders: true,
+                                    wake_readers: false,
+                                    recycle_sid: false,
+                                }
+                            );
                             peer_acks += 1;
                         }
                     }

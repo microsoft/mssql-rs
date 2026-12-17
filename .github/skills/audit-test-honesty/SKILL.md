@@ -51,7 +51,11 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
-   accept an invalid input and confirm the test fails for that mutation.
+   accept an invalid input and confirm the test fails for that mutation. Likewise, asserting only
+   one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
+   leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
+   full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
+   field independently.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
