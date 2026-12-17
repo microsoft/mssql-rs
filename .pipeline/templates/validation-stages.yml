@@ -595,6 +595,8 @@ stages:
             architecture: x64
             ${{ if eq(parameters.macOSRemoteSql, true) }}:
               usePythonVersionTask: false
+      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        - template: macos-aces-cleanup-template.yml
 
   - job: Test_MacOS
     displayName: Test MacOS
@@ -729,6 +731,9 @@ stages:
             exit 0
           displayName: 'Diagnose macOS SQL Server failure'
           condition: or(failed(), canceled())
+
+      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+        - template: macos-aces-cleanup-template.yml
 
 # Kerberos tests for PRs (fast - 2 distros: ubuntu22 + alpine318)
 - stage: Kerberos_Test_PR

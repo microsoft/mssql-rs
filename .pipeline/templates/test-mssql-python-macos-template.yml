@@ -205,3 +205,6 @@ steps:
 - script: rm -rf $(Build.SourcesDirectory)/../mssql-python || true
   displayName: Cleanup
   condition: always()
+
+- ${{ if eq(parameters.remoteSql, true) }}:
+  - template: macos-aces-cleanup-template.yml

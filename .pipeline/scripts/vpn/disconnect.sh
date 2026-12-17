@@ -37,7 +37,10 @@ fi
 if [ -d "${VPN_KEY_DIR}" ]; then
     sudo find "${VPN_KEY_DIR}" -type f \( -name '*.key' -o -name '*.crt' -o -name '*.ovpn' -o -name '*.template' \) \
         -exec rm -P {} \; 2>/dev/null || true
-    sudo rm -rf "${VPN_KEY_DIR}"
+    if ! sudo rm -rf "${VPN_KEY_DIR}"; then
+        echo "##vso[task.logissue type=error]Could not remove the VPN client directory." >&2
+        exit 1
+    fi
 fi
 echo "VPN torn down; key material removed."
 exit 0

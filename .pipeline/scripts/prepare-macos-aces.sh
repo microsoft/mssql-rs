@@ -11,13 +11,32 @@
 # sql-host/poll-for-endpoint.sh uses), plus unixODBC, which hosted images ship and the
 # mssql-python ddbc_bindings build needs for sql.h.
 #
-# Optional env: ACES_PYTHON_VERSION (default 3.13), ACES_REQUIRE_PWSH (true to
-# fail when the image lacks PowerShell), AGENT_TEMPDIRECTORY.
+# Requires AGENT_TEMPDIRECTORY. Optional: ACES_PYTHON_VERSION (default 3.13),
+# ACES_REQUIRE_PWSH (true to fail when the image lacks PowerShell).
 
 set -euo pipefail
 
+ssl_state="${AGENT_TEMPDIRECTORY:?}/aces-openssl-link"
+if [ "${1:-}" = "--restore-openssl" ]; then
+    [ -f "${ssl_state}" ] || exit 0
+    {
+        IFS= read -r ssl_alias
+        IFS= read -r ssl3
+        IFS= read -r original
+    } < "${ssl_state}"
+    if [ "$(readlink "${ssl_alias}" || true)" != "${ssl3}" ]; then
+        echo "##vso[task.logissue type=warning]${ssl_alias} changed since ACES prep; leaving it alone."
+    elif [ -n "${original}" ]; then
+        ln -sfn -- "${original}" "${ssl_alias}"
+    else
+        rm -- "${ssl_alias}"
+    fi
+    rm -- "${ssl_state}"
+    exit 0
+fi
+
 py_ver="${ACES_PYTHON_VERSION:-3.13}"
-venv="${AGENT_TEMPDIRECTORY:-/tmp}/aces-python-${py_ver}"
+venv="${AGENT_TEMPDIRECTORY}/aces-python-${py_ver}"
 
 sw_vers || true
 uname -m
@@ -46,7 +65,15 @@ fi
 ssl3="$(brew --prefix openssl@3)"
 ssl_alias="$(dirname "${ssl3}")/openssl"
 if [ "$(cd "${ssl_alias}" 2>/dev/null && pwd -P)" != "$(cd "${ssl3}" && pwd -P)" ]; then
-    echo "${ssl_alias} -> $(readlink "${ssl_alias}" || echo missing); repointing it at openssl@3."
+    original=""
+    if [ -L "${ssl_alias}" ]; then
+        original="$(readlink "${ssl_alias}")"
+    elif [ -e "${ssl_alias}" ]; then
+        echo "##vso[task.logissue type=error]${ssl_alias} exists and is not a symlink."
+        exit 1
+    fi
+    printf '%s\n' "${ssl_alias}" "${ssl3}" "${original}" > "${ssl_state}"
+    echo "${ssl_alias} -> ${original:-missing}; temporarily repointing it at openssl@3."
     ln -sfn "${ssl3}" "${ssl_alias}"
 fi
 ls -l "${ssl_alias}" "${ssl_alias}/lib/libssl.dylib"

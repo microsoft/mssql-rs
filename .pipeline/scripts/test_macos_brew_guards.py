@@ -544,6 +544,10 @@ class _IsolatedBashTestCase(unittest.TestCase):
             self.workspace / ".pipeline" / "scripts" / "install-rustup.sh",
             FAKE_INSTALL_RUSTUP,
         )
+        _write_exec(
+            self.workspace / ".pipeline" / "scripts" / "ensure-rust-toolchain.sh",
+            '#!/bin/bash\nprintf "ensure-rust-toolchain\\n" >> "${FAKE_CALL_LOG:?}"\n',
+        )
 
     def _mark_installed(self, pkg: str) -> None:
         (self.installed_dir / pkg).write_text("preinstalled\n", encoding="utf-8")
@@ -564,6 +568,7 @@ class _IsolatedBashTestCase(unittest.TestCase):
         bash = _require_bash(self)
         env = {
             "PATH": str(self.fake_bin),
+            "HOME": self.root.as_posix(),
             "FAKE_BIN": self.fake_bin.as_posix(),
             "FAKE_HOST_PYTHON": Path(sys.executable).as_posix(),
             "FAKE_BREW_LOG": self.brew_log.as_posix(),
@@ -603,6 +608,80 @@ class _IsolatedBashTestCase(unittest.TestCase):
             text=True,
             timeout=20,
         )
+
+
+@unittest.skipIf(os.name == "nt", "requires POSIX symlinks")
+class AcesJobCleanupTests(_IsolatedBashTestCase):
+    def test_restores_only_the_job_openssl_change_after_failed_prep(self) -> None:
+        scripts = self.workspace / ".pipeline" / "scripts"
+        shutil.copyfile(HERE / "prepare-macos-aces.sh", scripts / "prepare-macos-aces.sh")
+        for tool in ("dirname", "ls", "ln", "readlink", "rm", "uname"):
+            (self.fake_bin / tool).symlink_to(shutil.which(tool))
+        for tool in ("sw_vers", "xcode-select"):
+            _write_exec(self.fake_bin / tool, "#!/bin/bash\nexit 0\n")
+        _write_exec(
+            self.fake_bin / "brew",
+            '#!/bin/bash\nif [[ "$*" == "--prefix openssl@3" ]]; then\n'
+            '  printf "%s\\n" "$FAKE_SSL3"\n'
+            'elif [[ "$*" != "list --versions "* ]]; then\n'
+            '  exit 1\n'
+            'fi\n',
+        )
+        opt = self.root / "opt"
+        opt.mkdir()
+        ssl3 = opt / "openssl@3"
+        (ssl3 / "lib").mkdir(parents=True)
+        (ssl3 / "lib" / "libssl.dylib").touch()
+        alias = opt / "openssl"
+        (opt / "openssl@4").mkdir()
+        command = "bash .pipeline/scripts/prepare-macos-aces.sh"
+        restore = f"{command} --restore-openssl"
+        for original, intervening, expected in (
+            ("openssl@4", None, "openssl@4"),
+            (None, None, None),
+            ("openssl@3", None, "openssl@3"),
+            ("openssl@4", "other", "other"),
+        ):
+            with self.subTest(original=original, intervening=intervening):
+                alias.unlink(missing_ok=True)
+                if original is not None:
+                    alias.symlink_to(original)
+                prep = self._run_bash(command, extra_env={"FAKE_SSL3": ssl3.as_posix()})
+                self.assertEqual(prep.returncode, 127, prep.stdout + prep.stderr)
+                self.assertIn("python3.13", prep.stderr)
+                self.assertEqual(alias.resolve(), ssl3)
+                if intervening:
+                    alias.unlink()
+                    alias.symlink_to(intervening)
+                for _ in range(2):
+                    cleanup = self._run_bash(restore)
+                    self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+                    self.assertEqual(os.readlink(alias) if alias.is_symlink() else None, expected)
+                    self.assertFalse((self.agent_temp / "aces-openssl-link").exists())
+
+    def test_disconnect_reports_failed_client_directory_removal(self) -> None:
+        script = self.workspace / "disconnect.sh"
+        shutil.copyfile(HERE / "vpn" / "disconnect.sh", script)
+        key_dir = self.agent_temp / "vpn-client"
+        _write_exec(
+            self.fake_bin / "sudo",
+            '#!/bin/bash\ncase "$1" in\n'
+            '  find) exit 0 ;;\n'
+            '  rm) [[ "${DENY_REMOVE:-}" != 1 ]] && exec /bin/rm "${@:2}" ;;\n'
+            '  *) exit 2 ;;\nesac\n',
+        )
+        env = {"VPN_KEY_DIR": key_dir.as_posix()}
+        no_state = self._run_bash("bash disconnect.sh", extra_env=env)
+        self.assertEqual(no_state.returncode, 0, no_state.stdout + no_state.stderr)
+        key_dir.mkdir()
+        denied = self._run_bash("bash disconnect.sh", extra_env={**env, "DENY_REMOVE": "1"})
+        self.assertEqual(denied.returncode, 1, denied.stdout + denied.stderr)
+        self.assertIn("Could not remove the VPN client directory", denied.stderr)
+        self.assertNotIn("key material removed", denied.stdout)
+        self.assertTrue(key_dir.is_dir())
+        cleanup = self._run_bash("bash disconnect.sh", extra_env=env)
+        self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+        self.assertFalse(key_dir.exists())
 
 
 class EnsureMacosBrewPkgTests(_IsolatedBashTestCase):
@@ -691,6 +770,139 @@ class InstallDependenciesMacosFallbackTests(_IsolatedBashTestCase):
                 _write_exec(self.python_prefix / subdir / py_name, FAKE_BREW_PYTHON)
                 _write_exec(self.python_prefix / subdir / pip_name, FAKE_BREW_PIP_PEP668)
             self._mark_installed("python")
+
+    def test_reuses_preinstalled_python_and_krb5_without_brew_install(self) -> None:
+        _write_exec(self.fake_bin / "python", FAKE_SYSTEM_PYTHON)
+        _write_exec(self.fake_bin / "pip", FAKE_SYSTEM_PIP)
+        self._mark_installed("krb5")
+
+        res = self._run_bash(_extract_install_macos_deps_script())
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self._read_brew_log(),
+            ["brew|||list --versions krb5", "brew|||--prefix krb5"],
+        )
+        out_lines = res.stdout.splitlines()
+        self.assertIn("/fake/system/python/prefix", out_lines)
+        ldflags = [l for l in out_lines if l.startswith("##vso[task.setvariable variable=LDFLAGS]")]
+        cppflags = [l for l in out_lines if l.startswith("##vso[task.setvariable variable=CPPFLAGS]")]
+        pkgconfig = [
+            l for l in out_lines if l.startswith("##vso[task.setvariable variable=PKG_CONFIG_PATH]")
+        ]
+        path_lines = [l for l in out_lines if l.startswith("##vso[task.setvariable variable=PATH]")]
+        self.assertEqual(len(ldflags), 1)
+        self.assertEqual(len(cppflags), 1)
+        self.assertEqual(len(pkgconfig), 1)
+        self.assertEqual(len(path_lines), 1)
+        self.assertTrue(ldflags[0].endswith(f"/{self.krb5_prefix.name}/lib"), ldflags[0])
+        self.assertTrue(cppflags[0].endswith(f"/{self.krb5_prefix.name}/include"), cppflags[0])
+        self.assertTrue(
+            pkgconfig[0].endswith(f"/{self.krb5_prefix.name}/lib/pkgconfig"), pkgconfig[0]
+        )
+        parts = path_lines[0].split("]", 1)[1].split(":")
+        self.assertEqual(len(parts), 2, path_lines[0])
+        self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+        self.assertTrue(parts[1].endswith(f"/{self.fake_bin.name}"), path_lines[0])
+        calls = self._read_call_log()
+        self.assertLess(calls.index("install-rustup"), calls.index("ensure-rust-toolchain"))
+
+    def test_preserves_existing_python_home(self) -> None:
+        _write_exec(self.fake_bin / "python", FAKE_SYSTEM_PYTHON)
+        _write_exec(self.fake_bin / "pip", FAKE_SYSTEM_PIP)
+        self._mark_installed("krb5")
+
+        res = self._run_bash(
+            _extract_install_macos_deps_script(),
+            extra_env={"PYTHON_HOME": "/preset/python/home"},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("/preset/python/home", res.stdout.splitlines())
+        self.assertNotIn("/fake/system/python/prefix", res.stdout.splitlines())
+
+    def test_missing_python_uses_pep668_safe_venv_and_exports_path(self) -> None:
+        self._stage_brew_python(preinstalled=False)
+        self._mark_installed("krb5")
+        ready_flag = self.root / "python-ready"
+
+        res = self._run_bash(
+            _extract_install_macos_deps_script(),
+            extra_env={
+                "FAKE_PYTHON_STAGING": self.staging.as_posix(),
+                "FAKE_PYTHON_READY_FLAG": ready_flag.as_posix(),
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.fake_bin / "python").exists())
+        self.assertFalse((self.fake_bin / "pip").exists())
+        self.assertEqual(
+            self._read_brew_log(),
+            [
+                "brew|||list --versions python",
+                "brew|1|1|install python",
+                "brew|||--prefix python",
+                "brew|||list --versions krb5",
+                "brew|||--prefix krb5",
+            ],
+        )
+        calls = self._read_call_log()
+        self.assertIn("venv-pip|install pipenv", calls)
+        self.assertFalse(any(c.startswith("brew-pip|") for c in calls), calls)
+
+        path_lines = [
+            l for l in res.stdout.splitlines() if l.startswith("##vso[task.setvariable variable=PATH]")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        parts = path_lines[0].split("]", 1)[1].split(":")
+        self.assertEqual(len(parts), 3, path_lines[0])
+        self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+        self.assertTrue(parts[1].endswith("/macos-python-venv/bin"), path_lines[0])
+        self.assertTrue(parts[2].endswith(f"/{self.fake_bin.name}"), path_lines[0])
+
+    def test_on_path_externally_managed_python_isolates_in_venv_and_exports_path(
+        self,
+    ) -> None:
+        # Homebrew's PEP 668 Python is already on PATH before the step runs.
+        self._stage_brew_python(preinstalled=False)
+        _write_exec(self.fake_bin / "python", FAKE_BREW_PYTHON)
+        _write_exec(self.fake_bin / "pip", FAKE_BREW_PIP_PEP668)
+        self._mark_installed("krb5")
+
+        res = self._run_bash(_extract_install_macos_deps_script())
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self._read_brew_log(),
+            ["brew|||list --versions krb5", "brew|||--prefix krb5"],
+        )
+        calls = self._read_call_log()
+        self.assertIn("venv-pip|install pipenv", calls)
+        self.assertFalse(any(c.startswith("brew-pip|") for c in calls), calls)
+
+        path_lines = [
+            l for l in res.stdout.splitlines() if l.startswith("##vso[task.setvariable variable=PATH]")
+        ]
+        self.assertEqual(len(path_lines), 1)
+        parts = path_lines[0].split("]", 1)[1].split(":")
+        self.assertEqual(len(parts), 3, path_lines[0])
+        self.assertTrue(parts[0].endswith(f"/{self.krb5_prefix.name}/bin"), path_lines[0])
+        self.assertTrue(parts[1].endswith("/macos-python-venv/bin"), path_lines[0])
+        self.assertTrue(parts[2].endswith(f"/{self.fake_bin.name}"), path_lines[0])
+
+    def test_preinstalled_brew_python_off_path_uses_venv_without_reinstalling(self) -> None:
+        self._stage_brew_python(preinstalled=True)
+        self._mark_installed("krb5")
+
+        res = self._run_bash(_extract_install_macos_deps_script())
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            self._read_brew_log(),
+            [
+                "brew|||list --versions python",
+                "brew|||--prefix python",
+                "brew|||list --versions krb5",
+                "brew|||--prefix krb5",
+            ],
+        )
+        self.assertIn("venv-pip|install pipenv", self._read_call_log())
 
     def test_fails_closed_on_python_or_krb5_prefix_and_install_errors(self) -> None:
         script = _extract_install_macos_deps_script()
