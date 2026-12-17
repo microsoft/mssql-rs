@@ -2806,6 +2806,8 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     }
     assert "env" not in combined
     assert "env" not in combined["${{ else }}"]
+    assert combined["${{ if eq(parameters.osType, 'Windows') }}"] == {"timeoutInMinutes": 20}
+    assert "timeoutInMinutes" not in combined
     lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
     publish_step = next(item for item in recovery if lifecycle_publish in item)
     assert recovery.index(combined) < recovery.index(publish_step)

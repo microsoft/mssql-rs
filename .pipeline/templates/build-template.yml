@@ -482,6 +482,8 @@ steps:
       $ErrorActionPreference = 'Stop'
       python .pipeline/scripts/run_recovery_auth_tests.py
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ${{ if eq(parameters.osType, 'Windows') }}:
+      timeoutInMinutes: 20
     ${{ if and(eq(parameters.includePythonLifecycleTests, true), eq(variables['Build.Reason'], 'PullRequest')) }}:
       displayName: Build extensions and run Python recovery and lifecycle tests
       env:
