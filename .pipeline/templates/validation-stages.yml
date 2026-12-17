@@ -980,6 +980,7 @@ stages:
       parameters:
         clientId: py_macos
         consumerSentinel: py_macos
+        consumerJob: Build_mssql_python_MacOS.__default
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
         serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
