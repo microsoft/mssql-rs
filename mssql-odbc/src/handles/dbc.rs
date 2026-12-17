@@ -317,7 +317,8 @@ pub(crate) struct DbcState {
     /// (`sqlctokn.cpp:3296-3298`). Cleared on disconnect.
     pub(crate) server_version: Option<mssql_tds::core::Version>,
     /// Whether this connection has reported a case-sensitive database
-    /// collation, recorded from each lease as it returns or parks so
+    /// collation. Seeded from the login collation when the client is installed
+    /// at connect, then OR-ed from each lease as it returns or parks, so
     /// `SQL_IDENTIFIER_CASE` can answer while a statement holds the client.
     /// Sticky like msodbcsql's `SERVCAP_ANSICASESENSITIVE`
     /// (`sqlctokn.cpp:2994-2998`): a reset or a recovered session leaves it

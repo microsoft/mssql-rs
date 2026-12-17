@@ -9,8 +9,8 @@ use tracing::{debug, error};
 use std::time::Instant;
 
 use mssql_tds::connection::tds_client::{
-    ExecuteOptions, PreparedBatchResult, PreparedBatchRowResult, PreparedStatement, ResultSet,
-    StatementId, StreamedParamStatus,
+    ExecuteOptions, PreparedBatchResult, PreparedBatchRowResult, PreparedStatement, StatementId,
+    StreamedParamStatus,
 };
 use mssql_tds::core::CancelHandle;
 use mssql_tds::error::Error as TdsError;
@@ -776,7 +776,7 @@ fn finish_parameter_array(
     mut result: PreparedBatchResult,
     mut batch: BatchClientResults,
 ) -> SqlReturn {
-    let metadata = client.get_metadata().clone();
+    let metadata = super::col_attribute::result_metadata(&client);
     let data_classification = super::data_classification::capture(&client);
     // Like a scalar execute, wait for the first row or the end of an empty
     // first set. msodbcsql's SQLExecute reads an empty set through its DONE

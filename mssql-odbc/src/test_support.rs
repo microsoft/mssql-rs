@@ -441,6 +441,19 @@ impl MockServer {
         });
     }
 
+    pub(crate) fn register_result_sets(
+        &self,
+        query: &str,
+        result_sets: Vec<mssql_mock_tds::ResultSetResponse>,
+    ) {
+        self.server_runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .register_result_sets(query, result_sets);
+        });
+    }
+
     /// Registers a delay for the server's answer to the TDS Transaction
     /// Manager `Begin` request — the implicit transaction begin an
     /// autocommit-off connection issues before its first statement. Lets a

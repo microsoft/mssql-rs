@@ -236,8 +236,7 @@ SQL Server 16.0.1230.4, whose server collation is
 | A result set still open after `USE` in the same batch | `SQL_IC_SENSITIVE` |
 | Driver Manager pooled reuse of a connection that used a case-sensitive database | Still `SQL_IC_SENSITIVE` |
 
-This driver was measured the same way and matches every row except the pooled
-one, which the local setup could not exercise (see below). The author chose
+This driver was measured the same way and matches every row. The author chose
 exact parity over following the current database on 2026-12-14:
 `SQL_IC_SENSITIVE` is also the safe answer, because an application that
 preserves identifier case works in both kinds of database.
@@ -255,9 +254,32 @@ before the call ended.
 
 The Driver Manager did not pool this driver in the local measurement, because
 the DSN named the DLL by path rather than a registered driver: the second
-checkout was a new physical connection. Pooled reuse is pinned by unit tests
-instead. `SQL_ATTR_RESET_CONNECTION` keeps the flag on the DBC, and
+checkout was a new physical connection. The e2e suite instead issues the reset
+the Driver Manager sends on pooled reuse (`SQL_COPT_SS_RESET_CONNECTION` on
+Windows, `SQL_ATTR_RESET_CONNECTION` elsewhere) and checks both drivers still
+answer `SQL_IC_SENSITIVE`. Unit tests pin the two halves:
+`SQL_ATTR_RESET_CONNECTION` keeps the flag on the DBC, and
 `NegotiatedSettings::restore_login_defaults` keeps it on the client.
+
+### Column case sensitivity
+
+The same flag drives `SQL_DESC_CASE_SENSITIVE` for `char`, `varchar` and
+`varchar(max)` result columns. msodbcsql overwrites the server's per-column
+case bit for `SQLBIGCHAR` and `SQLBIGVARCHAR` with `SERVCAP_ANSICASESENSITIVE`
+when it reads COLMETADATA (`sqlctokn.cpp:1019-1040`). `nchar`, `nvarchar`,
+`text`, the legacy `SQLCHARACTER`/`SQLVARCHAR` tokens and every other type keep
+the server's bit (`sqlctokn.cpp:768`). Measured with msodbcsql18 18.7.1.1:
+
+| Connection | `varchar` `_CS_` | `nvarchar` `_CS_` | `varchar` `_CI_` | `nvarchar` `_CI_` |
+|---|---:|---:|---:|---:|
+| Case-insensitive login | 0 | 1 | 0 | 0 |
+| After `USE` of a case-sensitive database and back | 1 | 1 | 1 | 0 |
+
+Before AB#49812 this driver reported the column's own bit for every type, so
+it differed in the `varchar` columns of both rows. The driver now applies the
+connection flag when it captures each result's metadata: after execute, after
+a parameter array and on `SQLMoreResults`. The same metadata answers
+`SQLColAttribute` and the IRD.
 
 ## Capability ledger
 
@@ -358,9 +380,10 @@ on both drivers. The last-bound-column and block cases skip the msodbcsql run
 until AB#51614 aligns their results.
 
 Identifier case is pinned at each layer. In `mssql-tds`, the
-`execution_context` tests cover the flag for `_CI_`, `_CS_`, `_BIN2` and SQL
-`_CS_` collations and its stickiness, and further tests cover login seeding,
-connection reset and session recovery. In the driver,
+`execution_context` tests cover the flag for `_CI_AS`, `_CI_AI`,
+`_CI_AS_KS_WS`, `_CS_AS`, `_CS_AI`, `_BIN2` and SQL `_CS_` collations and its
+stickiness, so only `fIgnoreCase` decides it, and further tests cover login
+seeding, connection reset and session recovery. In the driver,
 `identifier_case_follows_the_session_across_leases_and_disconnect` drives
 connect, lease return, a later case-insensitive database and disconnect, and
 `identifier_case_is_sensitive_while_a_case_sensitive_logins_first_lease_is_out`
@@ -370,7 +393,18 @@ logs in to a case-sensitive mock database and asks while the first lease is out.
 `reset_connection_keeps_the_case_sensitive_collation_flag` pin the remaining
 paths. E2E `IdentifierCaseMatchesTheLoginDatabase` derives the expected value
 from the login database's collation, so the suite also passes with a
-case-sensitive `ODBC_TEST_DATABASE`. `IdentifierCaseFollowsACaseSensitiveDatabase` and
-`IdentifierCaseIsSensitiveOnLoginToABinaryDatabase` create private databases
+case-sensitive `ODBC_TEST_DATABASE`. `IdentifierCaseFollowsACaseSensitiveDatabase`,
+`IdentifierCaseIsSensitiveOnLoginToABinaryDatabase`,
+`IdentifierCaseCountsAUseAheadOfAnOpenResult`,
+`IdentifierCaseSurvivesAPooledConnectionReset` and
+`VarcharColumnCaseSensitivityFollowsTheConnection` create private databases
 and assert the same values on both drivers. They skip only when `CREATE
 DATABASE` is denied (error 262); any other failure fails the test.
+
+Column case sensitivity is pinned by
+`only_char_and_varchar_columns_take_the_connections_case_sensitivity` for the
+type rule, by
+`varchar_columns_report_the_connections_case_sensitivity_after_execute_and_more_results`
+against the mock server, and by
+`a_parameter_arrays_varchar_column_reports_the_connections_case_sensitivity`
+for the parameter-array path.

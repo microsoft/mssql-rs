@@ -157,9 +157,7 @@ impl ExecutionContext {
                 if let EnvChangeContainer::SqlCollation(collation_change) = change_type {
                     info!("Collation change detected: {:?}", collation_change);
                     if let Some(collation) = *collation_change.new_value() {
-                        negotiated_settings.database_collation = collation;
-                        negotiated_settings.case_sensitive_collation_seen |=
-                            !collation.ignore_case();
+                        negotiated_settings.apply_database_collation(collation);
                     }
                     Ok(())
                 } else {
@@ -484,7 +482,10 @@ mod tests {
     }
 
     const CI_AS: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34]; // SQL_Latin1_General_CP1_CI_AS
+    const CI_AI: [u8; 5] = [0x09, 0x04, 0xF0, 0x00, 0x00]; // Latin1_General_CI_AI
+    const CI_AS_KS_WS: [u8; 5] = [0x09, 0x04, 0x10, 0x00, 0x00]; // Latin1_General_CI_AS_KS_WS
     const CS_AS: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x00]; // Latin1_General_CS_AS
+    const CS_AI: [u8; 5] = [0x09, 0x04, 0xE0, 0x00, 0x00]; // Latin1_General_CS_AI
     const BIN2: [u8; 5] = [0x09, 0x04, 0x00, 0x02, 0x00]; // Latin1_General_BIN2
     const SQL_CS_AS: [u8; 5] = [0x09, 0x04, 0xC0, 0x00, 0x33]; // SQL_Latin1_General_CP1_CS_AS
 
@@ -506,17 +507,20 @@ mod tests {
         ns
     }
 
+    /// Only `fIgnoreCase` matters; the accent, kana and width bits do not.
     #[test]
-    fn a_case_insensitive_collation_change_leaves_the_flag_clear() {
-        let mut ctx = ExecutionContext::new();
-        let mut ns = ns_with_case_insensitive_collation();
-        capture_collation(&mut ctx, &mut ns, CI_AS);
-        assert!(!ns.case_sensitive_collation_seen);
+    fn each_case_insensitive_collation_leaves_the_flag_clear() {
+        for bytes in [CI_AS, CI_AI, CI_AS_KS_WS] {
+            let mut ctx = ExecutionContext::new();
+            let mut ns = ns_with_case_insensitive_collation();
+            capture_collation(&mut ctx, &mut ns, bytes);
+            assert!(!ns.case_sensitive_collation_seen, "{bytes:02x?}");
+        }
     }
 
     #[test]
     fn each_case_sensitive_collation_sets_the_flag() {
-        for bytes in [CS_AS, BIN2, SQL_CS_AS] {
+        for bytes in [CS_AS, CS_AI, BIN2, SQL_CS_AS] {
             let mut ctx = ExecutionContext::new();
             let mut ns = ns_with_case_insensitive_collation();
             capture_collation(&mut ctx, &mut ns, bytes);

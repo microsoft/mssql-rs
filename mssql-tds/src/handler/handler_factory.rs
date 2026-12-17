@@ -195,6 +195,12 @@ impl NegotiatedSettings {
         }
     }
 
+    /// Records a database collation the server reported in an `ENVCHANGE`.
+    pub(crate) fn apply_database_collation(&mut self, collation: SqlCollation) {
+        self.database_collation = collation;
+        self.case_sensitive_collation_seen |= !collation.ignore_case();
+    }
+
     /// Restores the current database / language / collation to the values
     /// negotiated at login. Called when the server acknowledges a connection
     /// reset (RESETCONNECTION / RESETCONNECTIONSKIPTRAN), which returns the
@@ -1089,8 +1095,19 @@ mod tests {
                 None,
             )
         };
-        assert!(!settings([0x09, 0x04, 0xD0, 0x00, 0x34]).case_sensitive_collation_seen);
-        assert!(settings([0x09, 0x04, 0xC0, 0x00, 0x00]).case_sensitive_collation_seen);
+        for ci in [
+            [0x09, 0x04, 0xD0, 0x00, 0x34], // SQL_Latin1_General_CP1_CI_AS
+            [0x09, 0x04, 0xF0, 0x00, 0x00], // Latin1_General_CI_AI
+            [0x09, 0x04, 0x10, 0x00, 0x00], // Latin1_General_CI_AS_KS_WS
+        ] {
+            assert!(!settings(ci).case_sensitive_collation_seen, "{ci:02x?}");
+        }
+        for cs in [
+            [0x09, 0x04, 0xC0, 0x00, 0x00], // Latin1_General_CS_AS
+            [0x09, 0x04, 0xE0, 0x00, 0x00], // Latin1_General_CS_AI
+        ] {
+            assert!(settings(cs).case_sensitive_collation_seen, "{cs:02x?}");
+        }
     }
 
     #[test]
