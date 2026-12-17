@@ -268,7 +268,7 @@ recovery uses the connection timeout.
 By default the pre-send check polls the socket before every request. A nonzero
 `ClientContext::liveness_check_interval` skips the poll while the last complete
 server response (or login, or recovery) is newer than the interval, as SqlClient
-does; mssql-odbc sets 5 ms. A response's age counts from when the client
+does; mssql-odbc sets 1 s. A response's age counts from when the client
 finished reading it, not from when its bytes arrived. Back-to-back requests
 therefore never poll, and a connection idle for longer than the interval always
 does. Inside that window an unobserved

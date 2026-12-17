@@ -367,7 +367,7 @@ mod tests {
         );
     }
 
-    /// The driver skips the pre-send socket poll within 5 ms of a response, so
+    /// The driver skips the pre-send socket poll within 1 s of a response, so
     /// a test that closes the socket and expects the next execute to see it
     /// must end that window first.
     fn expire_liveness_check(dbc: SqlHandle) {

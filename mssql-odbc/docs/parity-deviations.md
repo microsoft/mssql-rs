@@ -1877,28 +1877,33 @@ msodbcsql build is measured.
     [AB#50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911);
     maintainer sign-off is pending review.
 
-55. **The pre-request liveness probe counts its 5 ms window from the last
-    server response, not from the last probe.** With session recovery
-    negotiated and `ConnectRetryCount > 0`, both drivers poll the socket before
-    a request to reconnect a connection the server closed while idle.
-    msodbcsql's `CheckConnection(false)` polls only when
+55. **The pre-request liveness probe is skipped for 1 s after the last server
+    response, where msodbcsql polls at most every 5 ms.** With session
+    recovery negotiated and `ConnectRetryCount > 0`, both drivers poll the
+    socket before a request to reconnect a connection the server closed while
+    idle. msodbcsql's `CheckConnection(false)` polls only when
     `GetTickCount() - last > CHECK_CONNECTION_INTERVAL` (5 ms), where `last`
     is set after every poll, at login and at recovery, never by ordinary I/O
     (`tds/TdsParser.h:1263-1282,1456`; `odbc/connectionrecoverymanager.cpp:747`;
     `tds/netconn.cpp:1405`; `tds/Parse.cpp:715`). This driver skips the poll
     while the last complete server response, login or recovery is at most
-    5 ms old, as SqlClient does (`CheckConnectionWindow`,
-    `TdsParserStateObject.ValidateSNIConnection`). Both miss a close that
-    arrives inside the window, and that request fails instead of reconnecting
-    first; the difference is which requests fall inside it. Back-to-back
-    requests here never poll, where msodbcsql polls about once every 5 ms. The
-    forced `SQL_ATTR_CONNECTION_DEAD` check is unchanged. Chosen because a
-    server response is better evidence of a live connection than a poll and
-    the per-request cost is lower; the visible difference is limited to which
-    request fails after a close within 5 ms of a response. The window counts from
-    when the client frames the final packet, not when it arrived, so a close
-    that occurs while a response's tail sits unread in client buffers is missed
-    if the next request follows within 5 ms of reading it; msodbcsql would poll
-    and recover. SqlClient has the same exposure. Approved by the
-    project owner on 2026-12-15 for
+    1 s old. SqlClient also counts from the last successful I/O, with a 5 ms
+    window (`CheckConnectionWindow`,
+    `TdsParserStateObject.ValidateSNIConnection`); JDBC uses 15 s. Both
+    drivers miss a close that arrives inside their window, and that request
+    fails instead of reconnecting first; the next request recovers. Here a
+    server-side close (KILL, failover, restart) within 1 s of a response
+    fails the next request, where msodbcsql usually polls and recovers
+    transparently. Back-to-back requests here never poll, where msodbcsql
+    polls about once every 5 ms. The forced `SQL_ATTR_CONNECTION_DEAD` check
+    is unchanged. The window counts from when the client frames the final
+    packet, not when it arrived, so a close that occurs while a response's
+    tail sits unread in client buffers is also missed if the next request
+    follows within 1 s of reading it; SqlClient has the same exposure. Chosen
+    because a server response is better evidence of a live connection than a
+    poll, and idle-timeout disconnects never come within 1 s; maintainers
+    preferred fewer polls over transparent recovery from a close that soon
+    after a response. Approved by the project owner on 2026-12-15 (window
+    counted from the last response) and 2026-12-17 (1 s interval, requested in
+    PR #947 review) for
     [AB#51038](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/51038).

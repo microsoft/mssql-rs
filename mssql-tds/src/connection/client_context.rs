@@ -280,8 +280,8 @@ pub struct ClientContext {
     /// clock. Inside the interval an unobserved server close is not detected
     /// first: that request fails with a connection error, the connection is
     /// marked dead, and recovery happens only if the caller sends another
-    /// request on it instead of discarding it. mssql-odbc sets 5 ms, the
-    /// window SqlClient uses (`CheckConnectionWindow`).
+    /// request on it instead of discarding it. mssql-odbc sets 1 s; SqlClient
+    /// uses 5 ms (`CheckConnectionWindow`).
     pub liveness_check_interval: std::time::Duration,
     /// Connection timeout in seconds.
     ///
