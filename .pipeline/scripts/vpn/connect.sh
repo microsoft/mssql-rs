@@ -129,7 +129,7 @@ done
 # PRELOGIN smoke test ([MS-TDS] 2.2.6.5): proves a TDS server answers, not just
 # that something accepts TCP on the port.
 DB_HOST="${DB_HOST}" DB_PORT="${DB_PORT}" python3 - <<'PY'
-import os, socket, struct
+import os, socket, struct, time
 
 payload = bytes([
     0x00, 0x00, 0x0B, 0x00, 0x06,   # VERSION at 11, length 6
@@ -139,9 +139,23 @@ payload = bytes([
     0x00,                           # ENCRYPT_OFF
 ])
 packet = struct.pack(">BBHHBB", 0x12, 0x01, 8 + len(payload), 0, 1, 0) + payload
+# recv may return a partial header; read until 8 bytes, EOF or the deadline.
+deadline = time.monotonic() + 15
+header = b""
 with socket.create_connection((os.environ["DB_HOST"], int(os.environ["DB_PORT"])), timeout=15) as s:
     s.sendall(packet)
-    header = s.recv(8)
+    while len(header) < 8:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        s.settimeout(left)
+        try:
+            chunk = s.recv(8 - len(header))
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        header += chunk
 if len(header) < 8 or header[0] != 0x04:
     raise SystemExit(f"unexpected PRELOGIN response header: {header.hex()}")
 print(f"PRELOGIN response received ({struct.unpack('>H', header[2:4])[0]} bytes).")
