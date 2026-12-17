@@ -214,7 +214,8 @@ function Invoke-SqlStartupDiagnostics($reason) {
 
 function Publish-SqlStartupDiagnostics {
     if (-not $script:SqlDiagnosticsDir -or -not $env:TF_BUILD) { return }
-    $job = if ($env:SYSTEM_JOBNAME) { $env:SYSTEM_JOBNAME } else { 'job' }
+    # SYSTEM_JOBNAME is "__default" for unnamed template jobs, so use the display name.
+    $job = if ($env:SYSTEM_JOBDISPLAYNAME) { $env:SYSTEM_JOBDISPLAYNAME } else { 'job' }
     $attempt = if ($env:SYSTEM_JOBATTEMPT) { $env:SYSTEM_JOBATTEMPT } else { '1' }
     $artifact = ("sql-startup-diagnostics-$job-attempt$attempt" -replace '[^A-Za-z0-9_.-]', '_')
     Write-Host "Publishing SQL Server diagnostics as artifact '$artifact'"
