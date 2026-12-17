@@ -102,3 +102,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   a byte budget or ACK threshold alongside a grown window), exercise it at maximum frame size
   across the full new limit — not only small payloads that stay under the base limit — and falsify
   by dropping each derived-field update.
+- Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
+  lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
+  wait/park predicate that omits those guards lets a caller wake once on close or peer
+  termination and park indefinitely. *Audit question:* does every readiness or wait predicate
+  return `false` in every closing and terminal state where its paired action can never succeed?
+  *Required test shape:* drive a baseline eligible/spent session through real local-first and
+  peer-first close transitions, assert both predicates return `false` in every non-open state,
+  and falsify by dropping each lifecycle guard independently.

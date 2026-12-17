@@ -471,9 +471,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
   behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
   validation succeeds, whether transition/accounting/queue fields are writable outside the state
-  machine, whether asymmetric field clamping can break fixed-value constructors, and whether every
-  helper, closing-state bookkeeping update, and adaptive derived-limit update has mutation-tested
-  coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
+  machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
+  predicates share the closing and terminal lifecycle guards of their paired actions, and whether
+  every helper, closing-state bookkeeping update, and adaptive derived-limit update has
+  mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
