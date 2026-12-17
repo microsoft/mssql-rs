@@ -1582,7 +1582,7 @@ stages:
             tools="$(Agent.TempDirectory)/coverage-comment"
             mkdir -p "$tools"
             for file in coverage-comment.py coverage-comment-requirements.txt; do
-              if ! git show "HEAD^1:.pipeline/scripts/$file" > "$tools/$file"; then
+              if ! git show "HEAD:.pipeline/scripts/$file" > "$tools/$file"; then
                 echo "##vso[task.logissue type=warning]The target branch has no .pipeline/scripts/$file; skipping the coverage comment"
                 exit 0
               fi
