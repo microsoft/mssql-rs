@@ -432,6 +432,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   from state a normal return can also leave. Ask for a test that drops each call
   continuing a held resource at an `.await` reached while the resource is held, and
   asserts the resource is settled and the next call reports the interruption.
+  Similarly, when post-`.await` code reconciles a side effect an underlying callee may have
+  committed before yielding `Pending`, ask whether an external future drop (outer `select!` or
+  `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
+  stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
+  and after commit across every framing variant, including direct drop without detaching.
+- **A length-prefixed token parser must validate outer and inner `Length` prefixes before reading payloads.**
+  When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`) or inner
+  length-prefixed fields (`B_VARBYTE`/`US_VARBYTE`), ask whether any branch discards the outer
+  length or calls an unbounded `read_*_varbyte` helper before checking the inner length prefix,
+  which lets a malformed outer or inner length consume the next token's bytes, leave trailing bytes
+  to be misinterpreted, or stall awaiting network I/O. Require validating both the outer length and
+  each fixed-size inner length prefix before consuming payload bytes, with tests that vary the
+  outer length independently of a valid inner body (plus a trailing sentinel byte), tests with
+  malformed inner lengths whose sum still equals the valid outer length, and tests with a valid
+  outer length plus an oversized inner length (`expected + 1` with trailing sentinel and `u8::MAX`
+  with no extra bytes) asserting the payload and sentinel remain unread.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any

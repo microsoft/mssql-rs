@@ -208,6 +208,33 @@ impl RecoveryContext {
         }
         Ok(())
     }
+
+    /// Adopts a validated recovery login's session state, for the plain and
+    /// MARS recovery paths alike, and counts the recovery.
+    ///
+    /// Mirrors msodbcsql's recovery-login handling (`ReadUpdatedSessionState`,
+    /// sequence 0): the FEATUREEXTACK payload replaces the current (delta)
+    /// table, then the login's SESSIONSTATE tokens apply on top. The initial
+    /// baseline is untouched; both blocks serialize on the next reconnect.
+    ///
+    /// The delta is replaced even when the acknowledgement carries no state:
+    /// the recovered session numbers its changes from 0 again, so a record kept
+    /// from the dead session would hide them. SqlClient likewise starts a
+    /// recovered session's delta empty (`SessionData(SessionData recoveryData)`
+    /// in `Connection/SessionData.cs`, used by `SqlConnectionInternal`).
+    pub(crate) fn adopt_reconnection(
+        &mut self,
+        settings: &crate::handler::handler_factory::NegotiatedSettings,
+        session_state_tokens: &[SessionStateToken],
+    ) -> TdsResult<()> {
+        self.session_state_table
+            .apply_feature_ack_to_delta(settings.session_recovery_initial_state().unwrap_or(&[]));
+        for token in session_state_tokens {
+            self.process_session_state(token)?;
+        }
+        self.recovery_count = self.recovery_count.saturating_add(1);
+        Ok(())
+    }
 }
 
 /// A single session state entry tracked by the server.
@@ -219,26 +246,63 @@ pub(crate) struct SessionStateRecord {
     pub data: Vec<u8>,
 }
 
-/// One slot per session state id.
+/// One slot per session state id, allocated by the first write: most sessions
+/// never receive a `SESSIONSTATE` token.
 ///
-/// Heap-allocated because a by-value array of 256 records is ~8 KB, and
-/// building one (`std::array::from_fn`, `Box::new([..])`, `.clone()`) places it
-/// on the stack first. The table is created inside the connect call, which can
+/// Built directly on the heap because a by-value array of 256 records is ~8 KB,
+/// and building one (`std::array::from_fn`, `Box::new([..])`, `.clone()`) places
+/// it on the stack first. Tables are created inside the connect call, which can
 /// run on a 128 KiB thread (musl's default) and overflowed when it did.
-pub(crate) type StateSlots = Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]>;
+#[derive(Debug, Default)]
+pub(crate) struct StateSlots(Option<Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]>>);
 
 pub(crate) const STATE_SLOT_COUNT: usize = 256;
 
-/// All-`None` slots, allocated directly on the heap.
+static NO_STATE: [Option<SessionStateRecord>; STATE_SLOT_COUNT] =
+    [const { None }; STATE_SLOT_COUNT];
+
+impl StateSlots {
+    /// Empties every slot, freeing the allocation.
+    pub(crate) fn clear(&mut self) {
+        let Self(slots) = self;
+        *slots = None;
+    }
+}
+
+impl std::ops::Deref for StateSlots {
+    type Target = [Option<SessionStateRecord>; STATE_SLOT_COUNT];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().unwrap_or(&NO_STATE)
+    }
+}
+
+impl std::ops::DerefMut for StateSlots {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .get_or_insert_with(|| collect_state_slots(std::iter::repeat_with(|| None)))
+    }
+}
+
+// Not derived: `Box::clone` may build the array on the stack before writing it.
+impl Clone for StateSlots {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map(|slots| collect_state_slots(slots.iter().cloned())),
+        )
+    }
+}
+
+/// All-`None` slots, with nothing allocated until one is written.
 pub(crate) fn empty_state_slots() -> StateSlots {
-    collect_state_slots(std::iter::repeat_with(|| None))
+    StateSlots::default()
 }
 
-fn clone_state_slots(slots: &StateSlots) -> StateSlots {
-    collect_state_slots(slots.iter().cloned())
-}
-
-fn collect_state_slots(slots: impl Iterator<Item = Option<SessionStateRecord>>) -> StateSlots {
+fn collect_state_slots(
+    slots: impl Iterator<Item = Option<SessionStateRecord>>,
+) -> Box<[Option<SessionStateRecord>; STATE_SLOT_COUNT]> {
     slots
         .take(STATE_SLOT_COUNT)
         .collect::<Box<[_]>>()
@@ -295,11 +359,22 @@ impl SessionStateTable {
         Self::default()
     }
 
-    /// Update a session state entry from a SESSIONSTATE token.
+    /// Update a session state entry from a SESSIONSTATE token (`MS-TDS 2.2.7.21`).
     ///
-    /// Recoverability is evaluated on demand by [`is_session_recoverable`], so
-    /// this only stores the latest record for the state id.
+    /// Uses unsigned monotonic comparison per `state_id` so delayed tokens arriving
+    /// out of order across concurrent MARS sessions never overwrite newer state.
+    /// `SESSIONSTATE` sequence numbers increase monotonically toward the `u32::MAX`
+    /// permanent-disable sentinel and do not wrap.
     pub fn update_state(&mut self, state_id: u8, sequence: u32, recoverable: bool, data: Vec<u8>) {
+        if let Some(existing) = &self.delta[state_id as usize] {
+            if sequence < existing.sequence {
+                return;
+            }
+            // Equal sequence: keep non-recoverable if either report marked it non-recoverable.
+            if sequence == existing.sequence && !existing.recoverable && recoverable {
+                return;
+            }
+        }
         self.delta[state_id as usize] = Some(SessionStateRecord {
             recoverable,
             sequence,
@@ -413,7 +488,7 @@ impl SessionStateTable {
     /// reset and repopulated from the payload rather than merged. The login
     /// baseline is untouched; both blocks serialize on the next reconnect.
     pub(crate) fn apply_feature_ack_to_delta(&mut self, data: &[u8]) {
-        self.delta.fill(None);
+        self.delta.clear();
         match Self::parse_feature_ack(data) {
             Ok(entries) => {
                 for (state_id, value) in entries {
@@ -457,9 +532,16 @@ impl SessionStateTable {
     /// (connection reset acknowledgment) — all three reference drivers
     /// (ODBC, JDBC, SqlClient) reset state on this event.
     pub fn reset(&mut self) {
-        self.delta.fill(None);
-        // master_recovery_disabled is NOT cleared — it persists across resets.
-        // initial_state is NOT cleared — it represents the baseline snapshot.
+        // master_recovery_disabled persists across resets; initial_* fields hold the login baseline.
+        let Self {
+            initial_state: _,
+            delta,
+            initial_database: _,
+            initial_language: _,
+            initial_collation: _,
+            master_recovery_disabled: _,
+        } = self;
+        delta.clear();
     }
 
     /// Create a frozen snapshot for reconnection serialization.
@@ -474,8 +556,8 @@ impl SessionStateTable {
         current_collation: Option<SqlCollation>,
     ) -> Box<SessionRecoveryData> {
         Box::new(SessionRecoveryData {
-            initial_state: clone_state_slots(&self.initial_state),
-            delta: clone_state_slots(&self.delta),
+            initial_state: self.initial_state.clone(),
+            delta: self.delta.clone(),
             initial_database: self.initial_database.clone(),
             initial_language: self.initial_language.clone(),
             initial_collation: self.initial_collation,
@@ -495,7 +577,7 @@ impl SessionStateTable {
 /// Created via [`SessionStateTable::snapshot()`] before initiating reconnection.
 /// Contains cloned copies so the original table can be safely dropped or mutated
 /// during the reconnect attempt.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SessionRecoveryData {
     pub initial_state: StateSlots,
     pub delta: StateSlots,
@@ -508,22 +590,6 @@ pub(crate) struct SessionRecoveryData {
     pub language: String,
     /// Current collation (may differ from initial).
     pub collation: SqlCollation,
-}
-
-// Not derived: `Box::clone` may build the array on the stack before writing it.
-impl Clone for SessionRecoveryData {
-    fn clone(&self) -> Self {
-        Self {
-            initial_state: clone_state_slots(&self.initial_state),
-            delta: clone_state_slots(&self.delta),
-            initial_database: self.initial_database.clone(),
-            initial_language: self.initial_language.clone(),
-            initial_collation: self.initial_collation,
-            database: self.database.clone(),
-            language: self.language.clone(),
-            collation: self.collation,
-        }
-    }
 }
 
 impl SessionRecoveryData {
@@ -1063,6 +1129,51 @@ mod tests {
         assert_eq!(record.data, vec![0xFF]);
     }
 
+    #[test]
+    fn process_session_state_ignores_out_of_order_and_uses_unsigned_monotonic_order() {
+        let mut ctx = RecoveryContext::new();
+
+        // Advance state_id 0 to seq 10, then deliver stale seq 5 (MARS out-of-order).
+        let token10 = make_session_state_token(10, vec![make_entry(0, true, vec![0x0A])]);
+        ctx.process_session_state(&token10).unwrap();
+
+        let stale5 = make_session_state_token(5, vec![make_entry(0, true, vec![0x05])]);
+        ctx.process_session_state(&stale5).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, 10);
+        assert_eq!(record.data, vec![0x0A]);
+
+        // Equal sequence: non-recoverable sticks even if a recoverable report arrives for the same sequence.
+        let non_rec = make_session_state_token(10, vec![make_entry(0, false, vec![0x0B])]);
+        ctx.process_session_state(&non_rec).unwrap();
+        let rec_same_seq = make_session_state_token(10, vec![make_entry(0, true, vec![0x0C])]);
+        ctx.process_session_state(&rec_same_seq).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert!(!record.recoverable);
+        assert_eq!(record.data, vec![0x0B]);
+
+        // Gap >= 2^31 (seq 10 -> u32::MAX - 1): unsigned monotonic accepts it rather
+        // than rejecting it as wrapped negative (u32::MAX itself is the master-disable sentinel).
+        let high_seq = u32::MAX - 1;
+        let high_token = make_session_state_token(high_seq, vec![make_entry(0, true, vec![0xEE])]);
+        ctx.process_session_state(&high_token).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, high_seq);
+        assert_eq!(record.data, vec![0xEE]);
+
+        // Subsequent small sequence must NOT overwrite high_seq (no 32-bit wrap).
+        let wrapped = make_session_state_token(1, vec![make_entry(0, true, vec![0x01])]);
+        ctx.process_session_state(&wrapped).unwrap();
+        let record = ctx.session_state_table.delta[0].as_ref().unwrap();
+        assert_eq!(record.sequence, high_seq);
+        assert_eq!(record.data, vec![0xEE]);
+
+        // u32::MAX globally disables recovery per MS-TDS 2.2.7.21.
+        let disable = make_session_state_token(u32::MAX, vec![]);
+        ctx.process_session_state(&disable).unwrap();
+        assert!(ctx.session_state_table.master_recovery_disabled);
+    }
+
     // ── Recovery eligibility tests ──
 
     fn make_initialized_context() -> RecoveryContext {
@@ -1221,6 +1332,30 @@ mod tests {
         assert!(ctx.validate_reconnection(&settings).is_ok());
     }
 
+    /// A recovered session numbers its state changes from 0 again, so a
+    /// recovery whose acknowledgement carries no state still drops the dead
+    /// session's records; otherwise their higher sequence numbers would hide
+    /// the new session's changes.
+    #[test]
+    fn adopt_reconnection_drops_old_state_when_the_acknowledgement_is_empty() {
+        let mut ctx = make_initialized_context();
+        let state = |sequence, data| {
+            make_session_state_token(sequence, vec![make_entry(3, true, vec![data])])
+        };
+        ctx.process_session_state(&state(5, 0xAA)).unwrap();
+        let settings = make_matching_negotiated_settings();
+        assert!(settings.session_recovery_initial_state().is_none());
+
+        ctx.adopt_reconnection(&settings, &[]).unwrap();
+        assert!(ctx.session_state_table.delta[3].is_none());
+        ctx.process_session_state(&state(0, 0xBB)).unwrap();
+        assert_eq!(
+            ctx.session_state_table.delta[3].as_ref().unwrap().data,
+            [0xBB]
+        );
+        assert_eq!(ctx.recovery_count, 1);
+    }
+
     fn assert_validation_error(err: Error, expected: ReconnectionValidationKind, text: &str) {
         let Error::ReconnectionValidationFailed { kind, message } = err else {
             panic!("expected a validation failure, got {err:?}");
@@ -1361,5 +1496,25 @@ mod tests {
             ReconnectionValidationKind::Encryption,
             "Encryption level mismatch",
         );
+    }
+
+    #[test]
+    fn state_slots_are_allocated_by_the_first_write_and_freed_by_reset() {
+        let mut table = SessionStateTable::new();
+        assert!(table.initial_state.0.is_none() && table.delta.0.is_none());
+        assert!(table.is_session_recoverable());
+        assert!(table.delta.iter().all(Option::is_none));
+        let snapshot = table.snapshot(None, None, None);
+        assert!(snapshot.initial_state.0.is_none() && snapshot.delta.0.is_none());
+
+        table.update_state(3, 1, true, vec![7]);
+        assert!(table.delta.0.is_some());
+        assert_eq!(table.delta[3].as_ref().unwrap().data, vec![7]);
+        let snapshot = table.snapshot(None, None, None);
+        assert_eq!(snapshot.delta[3].as_ref().unwrap().data, vec![7]);
+
+        table.reset();
+        assert!(table.delta.0.is_none());
+        assert!(table.delta[3].is_none());
     }
 }
