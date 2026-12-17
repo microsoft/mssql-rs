@@ -82,14 +82,9 @@ async fn reconnect_fails_with_zero_timeout() {
     let mut client = create_test_client();
     client.recovery_context.session_recovery_negotiated = true;
 
-    // Zero-duration timeout → deadline immediately exceeded
-    let result = client.reconnect(Duration::ZERO, None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Session recovery failed"),
-        "Expected SessionRecoveryFailed, got: {err}"
-    );
+    let err = client.reconnect(Duration::ZERO, None).await.unwrap_err();
+    assert!(matches!(err, crate::error::Error::TimeoutError(_)), "{err:?}");
+    assert!(client.is_session_recovery_enabled());
 }
 
 /// Covers the elapsed branch of `attempt_within` directly, since nothing
@@ -182,20 +177,23 @@ async fn check_and_reconnect_skips_when_retry_count_zero() {
 
 #[tokio::test]
 async fn check_and_reconnect_returns_error_when_dead_and_not_recoverable() {
-    let mut client = create_test_client();
-    client.recovery_context.session_recovery_negotiated = true;
-    client.transport.close_transport().await.unwrap();
-    // Make it not recoverable by starting a transaction
-    client.execution_context.set_transaction_descriptor(42);
+    for block in [
+        |c: &mut TdsClient| c.execution_context.set_transaction_descriptor(42),
+        |c: &mut TdsClient| c.execution_context.set_has_open_batch(true),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.update_state(5, 1, false, vec![1]),
+        |c: &mut TdsClient| c.recovery_context.session_state_table.master_recovery_disabled = true,
+    ] {
+        let mut client = create_test_client();
+        client.recovery_context.session_recovery_negotiated = true;
+        client.transport.close_transport().await.unwrap();
+        block(&mut client);
 
-    let result = client.check_and_reconnect(Some(5), None).await;
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("Connection is dead"),
-        "Expected ConnectionClosed, got: {err}"
-    );
-    assert_eq!(client.requests_admitted(), 0);
+        for _ in 0..2 {
+            let err = client.check_and_reconnect(Some(5), None).await.unwrap_err();
+            assert!(matches!(err, crate::error::Error::ConnectionClosed(_)), "{err:?}");
+        }
+        assert_eq!(client.requests_admitted(), 0);
+    }
 }
 
 #[tokio::test]
@@ -894,27 +892,20 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
 
     let snapshot = SessionStateTable::new().snapshot(None, None, None);
 
-    // Zero retry count exhausts immediately with 0 attempts.
-    let zero_retries = ClientContext {
-        connect_retry_count: 0,
-        ..Default::default()
-    };
-    let err = reconnect_with_policy(&zero_retries, &snapshot, Duration::from_secs(5), None)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            crate::error::Error::SessionRecoveryFailed { attempts: 0, .. }
-        ),
-        "expected 0-attempt SessionRecoveryFailed, got: {err:?}"
-    );
-
-    // Already-cancelled handle aborts immediately before connecting.
+    // Zero budget before the first attempt reports TimeoutError immediately.
     let one_retry = ClientContext {
         connect_retry_count: 1,
         ..Default::default()
     };
+    let err = reconnect_with_policy(&one_retry, &snapshot, Duration::ZERO, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::TimeoutError(_)),
+        "expected TimeoutError for zero budget, got: {err:?}"
+    );
+
+    // Already-cancelled handle aborts immediately before connecting.
     let cancel = CancelHandle::new();
     cancel.cancel();
     let err = reconnect_with_policy(
@@ -930,15 +921,14 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
         "expected cancellation error, got: {err:?}"
     );
 
-    // A transient connect failure (server immediately drops the socket) with a
-    // retry interval longer than the remaining budget stops after attempt 1
-    // instead of sleeping past the deadline.
+    // Local TCP listener that accepts and immediately drops 3 connections to
+    // trigger transient failures for exhaustion, interval-budget, and sleep-cancel cases.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(Notify::new());
     let accepted_server = Arc::clone(&accepted);
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
@@ -947,13 +937,14 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
         }
     });
 
-    let mut transient_ctx = ClientContext::with_data_source(&format!("tcp:127.0.0.1,{port}"));
-    transient_ctx.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
-    transient_ctx.connect_retry_count = 3;
-    transient_ctx.connect_retry_interval = 60;
-    transient_ctx.connect_timeout = 2;
-    transient_ctx.prepare_for_connect().unwrap();
-    let err = reconnect_with_policy(&transient_ctx, &snapshot, Duration::from_secs(3), None)
+    // Exhausting connect_retry_count within the budget reports SessionRecoveryFailed.
+    let mut exhausted_ctx = ClientContext::with_data_source(&format!("tcp:127.0.0.1,{port}"));
+    exhausted_ctx.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
+    exhausted_ctx.connect_retry_count = 1;
+    exhausted_ctx.connect_retry_interval = 1;
+    exhausted_ctx.connect_timeout = 2;
+    exhausted_ctx.prepare_for_connect().unwrap();
+    let err = reconnect_with_policy(&exhausted_ctx, &snapshot, Duration::from_secs(5), None)
         .await
         .unwrap_err();
     assert!(
@@ -961,7 +952,28 @@ async fn reconnect_with_policy_honors_cancellation_retry_count_and_interval_budg
             err,
             crate::error::Error::SessionRecoveryFailed { attempts: 1, .. }
         ),
-        "expected 1-attempt SessionRecoveryFailed when retry interval exceeds remaining budget, got: {err:?}"
+        "expected 1-attempt SessionRecoveryFailed on retry exhaustion, got: {err:?}"
+    );
+    accepted.notified().await;
+
+    // A transient connect failure with a retry interval longer than the remaining
+    // budget stops after attempt 1 without sleeping 60s and reports TimeoutError.
+    let mut transient_ctx = ClientContext::with_data_source(&format!("tcp:127.0.0.1,{port}"));
+    transient_ctx.encryption_options.mode = crate::core::EncryptionSetting::PreferOff;
+    transient_ctx.connect_retry_count = 3;
+    transient_ctx.connect_retry_interval = 60;
+    transient_ctx.connect_timeout = 2;
+    transient_ctx.prepare_for_connect().unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        reconnect_with_policy(&transient_ctx, &snapshot, Duration::from_secs(3), None),
+    )
+    .await
+    .expect("must not sleep through a 60s retry interval on a 3s budget")
+    .unwrap_err();
+    assert!(
+        matches!(err, crate::error::Error::TimeoutError(_)),
+        "expected TimeoutError when retry interval exceeds remaining budget, got: {err:?}"
     );
     accepted.notified().await;
 

@@ -158,6 +158,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Fix:* size injected delays so their sum exceeds the budget independently of polling latency,
     and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
     deadline to a fresh per-phase budget and confirm the test catches it.
+    A timeout error can arrive too late. Does the watchdog bound the operation itself
+    or only its mock peer? Bound the operation above its budget but below a deliberately
+    oversized retry delay. Bypassing the delay guard must trip the watchdog even if the
+    operation eventually returns the expected error.
     Two related timing-test traps appear when shrinking budgets to speed up tests:
     - **Live-clock assertions across shared-deadline loops:** a `1s` budget on an
       integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts

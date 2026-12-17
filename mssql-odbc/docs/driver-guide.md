@@ -158,6 +158,30 @@ Cancellation settlement and a pool's replacement login can add time; this is not
 an end-to-end pool-checkout deadline. A connection that cannot finish cancellation
 is retired rather than returned with an unsynchronized response stream.
 
+## Idle session recovery diagnostics
+
+When the driver detects a broken connection before sending a statement, read
+all records with `SQLGetDiagRec`. Within one second of a server response the
+driver skips the idle probe, so a new disconnect can surface as `08S01` before
+the next command attempts recovery. Exhausting transient retries reports `08S01`
+(communication link failure) followed by `IMC01`. If the recovery deadline
+expires or leaves too little time for the next retry interval, the driver
+reports `HYT00` alone. A later command can try recovery again.
+
+The driver does not retry permanent login errors. For example, SQL Server
+error 18456 returns `28000` rather than `IMC01` (see
+[parity deviations](parity-deviations.md), entry 56).
+
+If a replacement login fails validation, the record after `08S01` identifies
+a missing recovery acknowledgement (`IMC02`), a changed TDS version (`IMC03`),
+a changed server major version (`IMC04`) or a changed encryption level (`IMC07`).
+A MARS mismatch reports only `08S01`. In all five cases, subsequent commands
+that require recovery return `IMC06` alone without another login. Reconnect
+before issuing more commands.
+
+An active transaction, an open batch or server state that prevents recovery
+leaves the communication failure at `08S01` without a recovery detail.
+
 ## Descriptors
 
 Binding and descriptor APIs share the same records. Freeing an explicit

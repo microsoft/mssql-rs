@@ -917,9 +917,12 @@ async fn attempt_within<T>(
 /// `connect_timeout` is capped to the same remaining budget so it can't ask for
 /// more than is left. Up to `connect_retry_count` attempts are made, with a
 /// cancellable `connect_retry_interval` sleep between them that is skipped,
-/// ending the recovery, when it would not fit. Cancellation and errors other
-/// than transient connect errors end the recovery at once; running out of
-/// attempts or time is [`SessionRecoveryFailed`](crate::error::Error::SessionRecoveryFailed).
+/// ending the recovery with [`TimeoutError`](crate::error::Error::TimeoutError),
+/// when it would not fit. Cancellation and errors other than transient connect
+/// errors end the recovery at once; exhausting `connect_retry_count` within the
+/// budget returns [`SessionRecoveryFailed`](crate::error::Error::SessionRecoveryFailed),
+/// while running out of time before the first attempt, between attempts, or
+/// during the last attempt returns [`TimeoutError`](crate::error::Error::TimeoutError).
 pub(crate) async fn reconnect_with_policy(
     client_context: &ClientContext,
     snapshot: &SessionRecoveryData,
@@ -933,9 +936,6 @@ pub(crate) async fn reconnect_with_policy(
     let connect_retry_count = client_context.connect_retry_count;
     let connect_retry_interval = Duration::from_secs(client_context.connect_retry_interval as u64);
     let transport_context = &client_context.transport_context;
-
-    let mut last_error: Option<Error> = None;
-    let mut attempts = 0;
 
     for attempt in 0..connect_retry_count {
         // Wait before retry (not before first attempt)
@@ -980,7 +980,6 @@ pub(crate) async fn reconnect_with_policy(
             .min(remaining.as_secs().max(1) as u32);
 
         info!(attempt, "Attempting reconnection");
-        attempts += 1;
         // `connect_timeout` above only bounds the TCP-connect step inside
         // `connect_with_transport_context`; DNS resolution ahead of it is
         // otherwise unbounded here. Wrap the whole attempt (DNS through
@@ -1010,16 +1009,24 @@ pub(crate) async fn reconnect_with_policy(
                     return Err(e);
                 }
                 info!(attempt, "Reconnection attempt failed");
-                last_error = Some(e);
+                // msodbcsql ConnectionRecoveryManager::Wait distinguishes a
+                // statement deadline from exhaustion, even on the last attempt.
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if attempt + 1 == connect_retry_count {
+                    return Err(Error::SessionRecoveryFailed {
+                        attempts: connect_retry_count,
+                        message: e.to_string(),
+                    });
+                }
             }
         }
     }
 
-    // All attempts exhausted
-    let message = last_error
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| "Deadline exceeded".to_string());
-    Err(Error::SessionRecoveryFailed { attempts, message })
+    Err(Error::TimeoutError(crate::error::TimeoutErrorType::String(
+        "Insufficient time to complete session recovery".into(),
+    )))
 }
 
 impl TdsClient {
@@ -1146,7 +1153,9 @@ impl TdsClient {
 
         // Validate reconnection properties match original
         if let Err(validation_err) = self.recovery_context.validate_reconnection(&new_settings) {
-            // Close the new transport — it's unusable
+            // msodbcsql's Recover calls OnFatalError here, but not
+            // on retry exhaustion. Never try another replacement.
+            self.recovery_context.validation_failed = true;
             let mut transport = new_transport;
             transport.abort_transport();
             info!("Reconnection validation failed");
@@ -1771,7 +1780,8 @@ impl TdsClient {
     /// # Errors
     /// Returns [`Error::ConnectionClosed`](crate::error::Error::ConnectionClosed)
     /// when the socket is dead but the session state forbids recovery (e.g. an
-    /// open transaction), and propagates any error raised by the underlying
+    /// open transaction), [`Error::SessionRecoveryDisabled`](crate::error::Error::SessionRecoveryDisabled)
+    /// after a prior validation failure, and propagates any error raised by the underlying
     /// `reconnect()` attempt (including a timed-out or cancelled reconnect).
     pub(crate) async fn check_and_reconnect(
         &mut self,
@@ -1855,6 +1865,9 @@ impl TdsClient {
             .recovery_context
             .is_recovery_possible(&self.execution_context)
         {
+            if self.recovery_context.validation_failed {
+                return Err(crate::error::Error::SessionRecoveryDisabled);
+            }
             return Err(crate::error::Error::ConnectionClosed(
                 "Connection is dead and session state does not allow recovery".to_string(),
             ));

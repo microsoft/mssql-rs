@@ -1,6 +1,7 @@
 use crate::connection::client_context::ClientContext;
 use crate::connection::execution_context::ExecutionContext;
 use crate::core::{NegotiatedEncryptionSetting, TdsResult, Version};
+use crate::error::{Error, ReconnectionValidationKind};
 use crate::message::login_options::TdsVersion;
 use crate::token::tokens::{SessionStateToken, SqlCollation};
 
@@ -12,6 +13,8 @@ use crate::token::tokens::{SessionStateToken, SqlCollation};
 pub(crate) struct RecoveryContext {
     /// Whether the server acknowledged session recovery in FEATUREEXTACK.
     pub session_recovery_negotiated: bool,
+    /// A rejected replacement is fatal to this client, independent of server session state.
+    pub validation_failed: bool,
     /// Accumulated session state for reconnection.
     pub session_state_table: Box<SessionStateTable>,
     /// Clone of the original connection configuration, needed for reconnection.
@@ -36,6 +39,7 @@ impl std::fmt::Debug for RecoveryContext {
                 "session_recovery_negotiated",
                 &self.session_recovery_negotiated,
             )
+            .field("validation_failed", &self.validation_failed)
             .field("session_state_table", &self.session_state_table)
             .field(
                 "client_context",
@@ -54,6 +58,7 @@ impl RecoveryContext {
     pub fn new() -> Self {
         Self {
             session_recovery_negotiated: false,
+            validation_failed: false,
             session_state_table: Box::new(SessionStateTable::new()),
             client_context: None,
             original_tds_version: None,
@@ -97,12 +102,14 @@ impl RecoveryContext {
     ///
     /// Returns `true` only if all preconditions are met:
     /// - Session recovery was negotiated with the server
+    /// - No prior replacement login failed validation
     /// - Server has not globally disabled recovery
     /// - No session state entries are marked as non-recoverable
     /// - No batch is currently in progress (results pending consumption)
     /// - No transaction is currently active
     pub fn is_recovery_possible(&self, execution_context: &ExecutionContext) -> bool {
         self.session_recovery_negotiated
+            && !self.validation_failed
             && self.session_state_table.is_session_recoverable()
             && !execution_context.has_open_batch()
             && !execution_context.has_active_transaction()
@@ -122,58 +129,60 @@ impl RecoveryContext {
         &self,
         new_settings: &crate::handler::handler_factory::NegotiatedSettings,
     ) -> TdsResult<()> {
-        use crate::error::Error;
-
-        // Check session recovery was acknowledged
+        // Match the first failure in msodbcsql ConnectionRecoveryManager::Recover.
         if !new_settings.is_session_recovery_acknowledged() {
-            return Err(Error::ReconnectionValidationFailed(
-                "Server did not acknowledge session recovery on reconnection".to_string(),
-            ));
+            return Err(Error::ReconnectionValidationFailed {
+                kind: ReconnectionValidationKind::NotAcknowledged,
+                message: "Server did not acknowledge session recovery on reconnection".to_string(),
+            });
         }
 
         // Check TDS version matches. Option equality naturally handles the
         // uninitialized case: None != Some(_) is a mismatch.
         if self.original_tds_version != new_settings.login_ack_tds_version {
-            return Err(Error::ReconnectionValidationFailed(format!(
-                "TDS version mismatch: original {:?}, reconnected {:?}",
-                self.original_tds_version, new_settings.login_ack_tds_version
-            )));
+            return Err(Error::ReconnectionValidationFailed {
+                kind: ReconnectionValidationKind::TdsVersion,
+                message: format!(
+                    "TDS version mismatch: original {:?}, reconnected {:?}",
+                    self.original_tds_version, new_settings.login_ack_tds_version
+                ),
+            });
         }
 
-        // Check server major version matches
-        let major_versions_match = match (
-            self.original_server_version,
-            new_settings.login_ack_server_version,
-        ) {
-            (Some(orig), Some(new_ver)) => orig.major == new_ver.major,
-            (None, None) => true,
-            _ => false,
-        };
-        if !major_versions_match {
-            return Err(Error::ReconnectionValidationFailed(format!(
-                "Server major version mismatch: original {:?}, reconnected {:?}",
-                self.original_server_version.map(|v| v.major),
-                new_settings.login_ack_server_version.map(|v| v.major)
-            )));
+        let original = self.original_server_version.map(|v| v.major);
+        let reconnected = new_settings.login_ack_server_version.map(|v| v.major);
+        if original != reconnected {
+            return Err(Error::ReconnectionValidationFailed {
+                kind: ReconnectionValidationKind::ServerMajorVersion,
+                message: format!(
+                    "Server major version mismatch: original {original:?}, reconnected {reconnected:?}"
+                ),
+            });
         }
 
         // Check encryption level matches
         if self.original_encryption_level
             != Some(new_settings.session_settings.negotiated_encryption_settings)
         {
-            return Err(Error::ReconnectionValidationFailed(format!(
-                "Encryption level mismatch: original {:?}, reconnected {:?}",
-                self.original_encryption_level,
-                new_settings.session_settings.negotiated_encryption_settings
-            )));
+            return Err(Error::ReconnectionValidationFailed {
+                kind: ReconnectionValidationKind::Encryption,
+                message: format!(
+                    "Encryption level mismatch: original {:?}, reconnected {:?}",
+                    self.original_encryption_level,
+                    new_settings.session_settings.negotiated_encryption_settings
+                ),
+            });
         }
 
         // Check MARS setting matches
         if self.original_mars_enabled != new_settings.session_settings.mars_enabled {
-            return Err(Error::ReconnectionValidationFailed(format!(
-                "MARS setting mismatch: original {}, reconnected {}",
-                self.original_mars_enabled, new_settings.session_settings.mars_enabled
-            )));
+            return Err(Error::ReconnectionValidationFailed {
+                kind: ReconnectionValidationKind::Mars,
+                message: format!(
+                    "MARS setting mismatch: original {}, reconnected {}",
+                    self.original_mars_enabled, new_settings.session_settings.mars_enabled
+                ),
+            });
         }
 
         Ok(())
@@ -1347,6 +1356,14 @@ mod tests {
         assert_eq!(ctx.recovery_count, 1);
     }
 
+    fn assert_validation_error(err: Error, expected: ReconnectionValidationKind, text: &str) {
+        let Error::ReconnectionValidationFailed { kind, message } = err else {
+            panic!("expected a validation failure, got {err:?}");
+        };
+        assert_eq!(kind, expected);
+        assert!(message.contains(text), "{message}");
+    }
+
     #[test]
     fn validate_reconnection_fails_when_session_recovery_not_acknowledged() {
         let ctx = make_initialized_context();
@@ -1354,8 +1371,11 @@ mod tests {
         // Remove the session recovery feature
         settings.session_settings.supported_features.clear();
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("did not acknowledge session recovery"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::NotAcknowledged,
+            "did not acknowledge session recovery",
+        );
     }
 
     #[test]
@@ -1370,8 +1390,11 @@ mod tests {
             .supported_features
             .push(Box::new(feature));
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("did not acknowledge session recovery"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::NotAcknowledged,
+            "did not acknowledge session recovery",
+        );
     }
 
     #[test]
@@ -1380,8 +1403,11 @@ mod tests {
         let mut settings = make_matching_negotiated_settings();
         settings.login_ack_tds_version = Some(TdsVersion::V8_0);
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("TDS version mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::TdsVersion,
+            "TDS version mismatch",
+        );
     }
 
     #[test]
@@ -1390,8 +1416,11 @@ mod tests {
         let mut settings = make_matching_negotiated_settings();
         settings.login_ack_server_version = Some(Version::new(15, 0, 2000, 0));
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("Server major version mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::ServerMajorVersion,
+            "Server major version mismatch",
+        );
     }
 
     #[test]
@@ -1410,8 +1439,11 @@ mod tests {
         settings.session_settings.negotiated_encryption_settings =
             NegotiatedEncryptionSetting::NoEncryption;
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("Encryption level mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::Encryption,
+            "Encryption level mismatch",
+        );
     }
 
     #[test]
@@ -1420,8 +1452,11 @@ mod tests {
         let mut settings = make_matching_negotiated_settings();
         settings.session_settings.mars_enabled = true;
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("MARS setting mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::Mars,
+            "MARS setting mismatch",
+        );
     }
 
     #[test]
@@ -1430,8 +1465,11 @@ mod tests {
         ctx.original_tds_version = None;
         let settings = make_matching_negotiated_settings();
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("TDS version mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::TdsVersion,
+            "TDS version mismatch",
+        );
     }
 
     #[test]
@@ -1440,8 +1478,11 @@ mod tests {
         ctx.original_server_version = None;
         let settings = make_matching_negotiated_settings();
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("Server major version mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::ServerMajorVersion,
+            "Server major version mismatch",
+        );
     }
 
     #[test]
@@ -1450,8 +1491,11 @@ mod tests {
         ctx.original_encryption_level = None;
         let settings = make_matching_negotiated_settings();
         let err = ctx.validate_reconnection(&settings).unwrap_err();
-        let msg = format!("{}", err);
-        assert!(msg.contains("Encryption level mismatch"));
+        assert_validation_error(
+            err,
+            ReconnectionValidationKind::Encryption,
+            "Encryption level mismatch",
+        );
     }
 
     #[test]

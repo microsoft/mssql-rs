@@ -72,6 +72,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   charged by every consumer and never reset per call. Test with a delay injected at each wait
   before the response, waits inside helpers included: the total stays within the budget plus a
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
+  For retries, distinguish hitting the attempt limit from running out of time before the
+  first attempt, between attempts or during the last one. Assert the error and admission count.
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle or session captured before it. Install
