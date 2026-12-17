@@ -1572,24 +1572,49 @@ stages:
           inputs:
             versionSpec: '3.12'
             addToPath: true
+        # The comment script and its requirements come from the target branch
+        # (HEAD^1), not the PR, so a PR cannot change the code that later receives
+        # the app key. Python runs isolated (-I) so modules in the checkout are
+        # never importable. Rendering runs diff-cover over the PR checkout and
+        # gets no secrets.
         - bash: |
             set -euo pipefail
-            venv="$(Agent.TempDirectory)/coverage-comment"
-            python -m venv "$venv"
-            "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+            tools="$(Agent.TempDirectory)/coverage-comment"
+            mkdir -p "$tools"
+            for file in coverage-comment.py coverage-comment-requirements.txt; do
+              if ! git show "HEAD^1:.pipeline/scripts/$file" > "$tools/$file"; then
+                echo "##vso[task.logissue type=warning]The target branch has no .pipeline/scripts/$file; skipping the coverage comment"
+                exit 0
+              fi
+            done
+            python -I -m venv "$tools/venv"
+            "$tools/venv/bin/python" -I -m pip install --quiet --disable-pip-version-check \
               --timeout 30 --retries 3 --require-hashes --only-binary :all: \
-              -r .pipeline/scripts/coverage-comment-requirements.txt
-            "$venv/bin/python" .pipeline/scripts/coverage-comment.py \
+              -r "$tools/coverage-comment-requirements.txt"
+            "$tools/venv/bin/python" -I "$tools/coverage-comment.py" render \
               --coverage "$(Pipeline.Workspace)/coverage/cobertura.xml" \
               --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)" \
-              --body-out "$(Agent.TempDirectory)/coverage-comment.md" \
-              --repo "$(Build.Repository.Name)" \
-              --pr "$(System.PullRequest.PullRequestNumber)" \
               --build-id "$(Build.BuildId)" \
-              --head-sha "$(System.PullRequest.SourceCommitId)"
-          displayName: Post coverage comment
+              --head-sha "$(System.PullRequest.SourceCommitId)" \
+              --body-out "$tools/body.md"
+            echo "##vso[task.setvariable variable=coverageCommentRendered]true"
+          displayName: Render coverage comment
           continueOnError: true
           timeoutInMinutes: 10
+        # Only this step receives the GitHub App secrets. It runs the target
+        # branch's script with the standard library alone.
+        - bash: |
+            set -euo pipefail
+            tools="$(Agent.TempDirectory)/coverage-comment"
+            python -I "$tools/coverage-comment.py" post \
+              --body "$tools/body.md" \
+              --repo "$(Build.Repository.Name)" \
+              --pr "$(System.PullRequest.PullRequestNumber)" \
+              --build-id "$(Build.BuildId)"
+          displayName: Post coverage comment
+          condition: and(not(canceled()), eq(variables['coverageCommentRendered'], 'true'))
+          continueOnError: true
+          timeoutInMinutes: 5
           env:
             GITHUB_APP_ID: $(GITHUB_APP_ID)
             GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)

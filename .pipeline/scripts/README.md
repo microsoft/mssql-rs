@@ -83,12 +83,15 @@ previous attempt's XML in the merge.
 
 `coverage-comment.py` posts the merged report as one sticky PR comment from the
 `Coverage_Comment` job: diff coverage from diff-cover against the merge commit's
-first parent, overall coverage and the lowest-covered files. It authenticates as a
-GitHub App (Pull requests: write) through the `GITHUB_APP_ID` and secret
-`GITHUB_APP_PRIVATE_KEY` pipeline variables (a PEM, or the PEM base64-encoded
-because ADO secrets are single-line), and skips with a warning when they are
-missing. It edits its own earlier comment, found by a hidden marker, and never
-replaces a comment written by a newer build.
+first parent, overall coverage and the lowest-covered files. The job loads the
+script from the target branch (`git show HEAD^1:...`), not the PR, and runs Python
+isolated (`-I`). Its `render` step runs diff-cover with no secrets; only the
+`post` step receives the GitHub App (Pull requests: write) credentials, the
+`GITHUB_APP_ID` and secret `GITHUB_APP_PRIVATE_KEY` pipeline variables. Store the
+key base64-encoded, because ADO secrets are single-line; a pasted PEM or one with
+`\n` escapes also works. Missing credentials skip with a warning. It edits its own
+earlier comment, found by a hidden marker, and never replaces a comment written
+by a newer build.
 
 ### Windows Python certificate bootstrap
 

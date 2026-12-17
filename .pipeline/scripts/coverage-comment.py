@@ -6,8 +6,8 @@
 The comment is sticky: a hidden marker identifies it, and later builds of the
 same PR edit it in place. Posting authenticates as a GitHub App whose
 installation token is limited to one repository and to pull_requests: write.
-Only the standard library and the openssl CLI are used, so the job that holds
-the app key installs nothing beyond diff-cover.
+`render` runs diff-cover and gets no secrets; `post` holds the app key and uses
+only the standard library and the openssl CLI.
 """
 
 import argparse
@@ -176,12 +176,17 @@ def b64url(data: bytes) -> str:
 
 
 def load_private_key(value: str) -> bytes:
-    # ADO secret variables are single-line, so a base64-encoded PEM is accepted
-    # as well as a PEM pasted directly.
-    if "-----BEGIN" in value:
-        return value.replace("\\n", "\n").encode("ascii")
-    return base64.b64decode(value, validate=True)
-
+    # ADO secret fields are single-line, so the PEM may arrive as pasted (with its
+    # line breaks turned into spaces), with literal \n escapes, or base64-encoded.
+    value = value.replace("\\n", "\n").strip()
+    if "-----BEGIN" not in value:
+        value = base64.b64decode(value, validate=True).decode("ascii")
+    pem = re.fullmatch(r"\s*-----BEGIN ([A-Z ]+)-----(.+?)-----END \1-----\s*", value, re.DOTALL)
+    if not pem:
+        raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key")
+    label, body = pem.group(1), re.sub(r"\s", "", pem.group(2))
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "\n".join([f"-----BEGIN {label}-----", *lines, f"-----END {label}-----", ""]).encode()
 
 def app_jwt(app_id: str, key_pem: bytes) -> str:
     now = int(time.time())
@@ -284,19 +289,7 @@ def unset(value: str | None) -> bool:
     return not value or value.startswith("$(")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coverage", type=Path, required=True)
-    parser.add_argument("--repo-root", type=Path, default=Path("."))
-    parser.add_argument("--compare-branch", default="HEAD^1")
-    parser.add_argument("--build-url", required=True)
-    parser.add_argument("--body-out", type=Path, required=True)
-    parser.add_argument("--repo", help="owner/name; with --pr, post the comment")
-    parser.add_argument("--pr")
-    parser.add_argument("--build-id", type=int, required=True)
-    parser.add_argument("--head-sha", required=True)
-    args = parser.parse_args()
-
+def render_command(args: argparse.Namespace) -> int:
     root = ET.parse(args.coverage).getroot()
     if root.tag != "coverage":
         raise ValueError("Expected a Cobertura coverage root")
@@ -312,9 +305,10 @@ def main() -> int:
     )
     args.body_out.write_text(body, encoding="utf-8", newline="\n")
     print(f"Diff coverage {diff_pct}, overall {percent(covered, total)} ({covered}/{total})")
+    return 0
 
-    if not (args.repo and args.pr):
-        return 0
+
+def post_command(args: argparse.Namespace) -> int:
     app_id = os.environ.get("GITHUB_APP_ID")
     key = os.environ.get("GITHUB_APP_PRIVATE_KEY")
     if unset(app_id) or unset(key):
@@ -322,12 +316,35 @@ def main() -> int:
               "to this build; skipping the coverage comment")
         return 0
     try:
+        body = args.body.read_text(encoding="utf-8")
         post_comment(args.repo, args.pr, body, args.build_id, app_id, load_private_key(key))
     except Exception as error:  # noqa: BLE001 - the comment must never fail validation
         message = " ".join(str(error).split())
         print(f"##vso[task.logissue type=warning]Coverage comment not posted: {message}")
     return 0
 
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    # Rendering runs diff-cover over the PR checkout, so it gets no secrets.
+    render_parser = commands.add_parser("render", help="write the comment body")
+    render_parser.add_argument("--coverage", type=Path, required=True)
+    render_parser.add_argument("--repo-root", type=Path, default=Path("."))
+    render_parser.add_argument("--compare-branch", default="HEAD^1")
+    render_parser.add_argument("--build-url", required=True)
+    render_parser.add_argument("--build-id", type=int, required=True)
+    render_parser.add_argument("--head-sha", required=True)
+    render_parser.add_argument("--body-out", type=Path, required=True)
+    render_parser.set_defaults(handler=render_command)
+    post_parser = commands.add_parser("post", help="post or update the sticky comment")
+    post_parser.add_argument("--body", type=Path, required=True)
+    post_parser.add_argument("--repo", required=True)
+    post_parser.add_argument("--pr", required=True)
+    post_parser.add_argument("--build-id", type=int, required=True)
+    post_parser.set_defaults(handler=post_command)
+    args = parser.parse_args()
+    return args.handler(args)
 
 if __name__ == "__main__":
     sys.exit(main())
