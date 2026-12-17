@@ -20,7 +20,8 @@ applyTo: "docs/protocols/**"
     **Resolution** claim, **Pinned by** file/test path, and companion design-doc bullet against
     the PR's diff so no unlanded behavior or absent file is described as current.
   - When justifying a tuned protocol policy in the ledger or a companion design doc, include the
-    measurements for the exact parameter points the policy actually reaches, state transparently
+    measurements for the exact parameter points the policy actually reaches, verify every reported
+    percentage, ratio, and repetition spread directly against the raw numbers, state transparently
     which thresholds are analytically derived rather than swept, and record intentional wire
     divergences from reference drivers (`msodbcsql`, `Microsoft.Data.SqlClient`) explicitly.
 

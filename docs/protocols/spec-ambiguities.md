@@ -49,10 +49,11 @@ Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. Wit
 credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
 bursts start about 150 µs after each client ACK, and each ACK costs it about 140 µs of sending time.
 On 16 MiB `GENERATE_SERIES` reads (SQL Server 2025, median of 3 rotated repetitions, MiB/s with
-TLS off / on, ~±10% host noise; plain TDS ~700 / 485):
+TLS off / on; plain TDS ~700 / 485):
 - `64 / 16` (base): `373 / 252`; `64 / 48` (too little headroom): `264 / 218`.
 - `256 / 64`: `553 / 342`; **`256 / 128` (intermediate grown step)**: `488 / 373` (TLS on beats
-  `256 / 64`; TLS off reps `480.1 / 487.5 / 608.1` fall within ±10% host noise).
+  `256 / 64` with reps `368.4 / 372.6 / 414.0` MiB/s; TLS off showed wide run-to-run spread across
+  the three reps, `480.1 / 487.5 / 608.1` MiB/s, with the top rep exceeding `256 / 64`'s median).
 - `512 / 128`: `645 / 401`; `512 / 256`: `667 / 382`.
 - `1024 / 16`: `454 / 257`; `1024 / 256`: `604 / 389`; **`1024 / 512` (max grown step)**:
   `634 / 410` (beats `1024 / 256` on both TLS off and on and sits near `1024 / 768` at `644 / 424`
@@ -69,8 +70,8 @@ At the base `64/16` window, measured workload rates separate by an order of magn
 queries ran at `14.2–16.3` MiB/s (~`15` MiB/s), cross-join sources at `175–220` MiB/s, and fast
 `GENERATE_SERIES` streaming at `230–376 / 189–261` MiB/s (TLS off / on). Analytically, per-ACK
 server cost is roughly `rate / (T · P) × 140 µs`: at `T = 16`, `P = 8000` bytes, `32` MiB/s
-corresponds to ~`3.7%` ACK overhead (vs ~`35%` at `300` MiB/s) while still letting credit-limited
-links up to ~`16` ms RTT (`512 KiB / 32 MiB/s`) grow. The `32 MiB/s` trigger was chosen from these
+corresponds to ~`3.7%` ACK overhead (vs ~`34%` at `300` MiB/s) while still letting credit-limited
+links up to ~`15–16` ms RTT (`512 KiB / 32 MiB/s`) grow. The `32 MiB/s` trigger was chosen from these
 measured workload endpoints and the ACK-cost derivation rather than from a sweep over intermediate
 trigger values.
 
