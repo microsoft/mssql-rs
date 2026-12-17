@@ -1,0 +1,99 @@
+# Template: vpn-signer-template.yml
+#
+# Signs the per-run VPN client certificate for one macOS job on the ACES pool.
+# The macOS job generates its own key and publishes only a CSR (see
+# macos-vpn-template.yml); this job, on a trusted x64 agent that Key Vault's
+# firewall admits, checks the CSR's CN, signs a 24h clientAuth certificate with
+# the P2S root, and publishes it with the OpenVPN profile. The macOS job never
+# reads Key Vault and this job never sees the client key.
+#
+# Caller contract:
+#   * Same stage as the macOS job, no dependsOn either way (they rendezvous
+#     through artifacts, like sql-host-template.yml).
+#   * `clientId` matches the macOS job's macos-vpn-template.yml clientId.
+#   * The stage depends directly on InitializeValidation.
+
+parameters:
+  - name: clientId
+    type: string
+  # Teardown sentinel of the macOS job; lets this job stop waiting if the macOS
+  # job ends before requesting a certificate.
+  - name: consumerSentinel
+    type: string
+  # Stage-relative timeline id of the macOS job (e.g. Test_MacOS.__default).
+  # This job stays running until it finishes and fails when it fails, so
+  # "retry failed jobs" also reruns the signer for the new CSR.
+  - name: consumerJob
+    type: string
+  - name: poolName
+    type: string
+  - name: poolImageOverride
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: keyVault
+    type: string
+  - name: rootCertName
+    type: string
+  - name: rootActiveSecret
+    type: string
+  - name: profileSecret
+    type: string
+  - name: jobCondition
+    type: string
+    default: succeeded()
+
+jobs:
+  - job: Vpn_Signer_${{ parameters.clientId }}
+    displayName: 'VPN signer (${{ parameters.clientId }})'
+    condition: ${{ parameters.jobCondition }}
+    timeoutInMinutes: 240
+    pool:
+      name: ${{ parameters.poolName }}
+      demands:
+        - ${{ parameters.poolImageOverride }}
+    variables:
+      SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
+      Codeql.SkipTaskAutoInjection: true
+    steps:
+      - checkout: self
+        fetchDepth: 1
+
+      - template: install-host-dependency.yaml
+        parameters:
+          installAzCli: true
+
+      - task: AzureCLI@2
+        displayName: 'Sign VPN client certificate'
+        inputs:
+          azureSubscription: ${{ parameters.serviceConnection }}
+          scriptType: bash
+          scriptLocation: scriptPath
+          scriptPath: .pipeline/scripts/vpn/sign-csr.sh
+        env:
+          CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          CERT_ARTIFACT_NAME: 'vpn-cert-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          ABORT_ARTIFACT_NAME: '${{ parameters.consumerSentinel }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          EXPECTED_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+          KEY_VAULT: ${{ parameters.keyVault }}
+          ROOT_CERT_NAME: ${{ parameters.rootCertName }}
+          ROOT_ACTIVE_SECRET: ${{ parameters.rootActiveSecret }}
+          PROFILE_SECRET: ${{ parameters.profileSecret }}
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+      - bash: bash .pipeline/scripts/vpn/watch-consumer.sh
+        displayName: 'Wait for the macOS job'
+        env:
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          MAX_LIFETIME_MINUTES: '220'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

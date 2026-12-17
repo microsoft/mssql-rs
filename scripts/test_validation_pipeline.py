@@ -36,7 +36,57 @@ def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
 
 
+_REMOTE_IF = re.compile(r"^\$\{\{ if eq\(parameters\.(macOSRemoteSql|remoteSql), (true|false)\) \}\}$")
+
+
+def _resolve_remote(node, remote):
+    """Expand only the macOS remote-SQL `${{ if }}`/`${{ else }}` pairs."""
+    if isinstance(node, list):
+        out, pending = [], None
+        for item in node:
+            if isinstance(item, dict) and len(item) == 1:
+                (key, value), = item.items()
+                if isinstance(key, str) and _REMOTE_IF.match(key):
+                    taken = remote == (_REMOTE_IF.match(key).group(2) == "true")
+                    pending = not taken
+                    if taken:
+                        out.extend(_resolve_remote(value, remote))
+                    continue
+                if key == "${{ else }}" and pending is not None:
+                    if pending:
+                        out.extend(_resolve_remote(value, remote))
+                    pending = None
+                    continue
+            pending = None
+            out.append(_resolve_remote(item, remote))
+        return out
+    if isinstance(node, dict):
+        out, pending = {}, None
+        for key, value in node.items():
+            if isinstance(key, str) and _REMOTE_IF.match(key):
+                taken = remote == (_REMOTE_IF.match(key).group(2) == "true")
+                pending = not taken
+                if taken:
+                    out.update(_resolve_remote(value, remote))
+                continue
+            if key == "${{ else }}" and pending is not None:
+                if pending:
+                    out.update(_resolve_remote(value, remote))
+                pending = None
+                continue
+            pending = None
+            out[key] = _resolve_remote(value, remote)
+        return out
+    return node
+
+
+def load_hosted_macos(name):
+    """The template as PR builds see it: hosted macOS-latest with Colima."""
+    return _resolve_remote(load_template(name), remote=False)
+
+
 def native_test_steps(template):
+    template = _resolve_remote(template, remote=False)
     return [
         item
         for step in template["steps"]
@@ -1622,7 +1672,7 @@ def test_linux_drop_publication_is_non_pr_only():
 
 
 def test_obsolete_mssql_python_linux_build_is_removed():
-    stages = load_template("validation-stages.yml")["stages"]
+    stages = load_hosted_macos("validation-stages.yml")["stages"]
     stage = next(stage for stage in stages if stage["stage"] == "Build_mssql_python")
     jobs = {job["job"]: job for job in stage["jobs"]}
     assert "Build_mssql_python_Linux" not in jobs
@@ -1698,11 +1748,11 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     assert attempts >= 2
     assert colima >= 2 * attempt + 120
 
-    stages = load_template("validation-stages.yml")["stages"]
+    stages = load_hosted_macos("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
     tests = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
     rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
-    python = load_template("test-mssql-python-macos-template.yml")["steps"]
+    python = load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
     before_test_steps = rust["parameters"]["beforeTestSteps"]
     joins = [
         next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
@@ -2085,7 +2135,7 @@ def test_build_template_test_overlap_parameters():
 
 
 def test_mssql_python_macos_build_overlaps_startup_and_readiness_gates_tests():
-    steps = load_template("test-mssql-python-macos-template.yml")["steps"]
+    steps = load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
     named = {step["displayName"]: step for step in steps if "displayName" in step}
     ready = "and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))"
     sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
@@ -2678,8 +2728,239 @@ def test_shared_miri_filter_does_not_require_the_odbc_package():
     ) in profile
 
 
+def _vpn_phases(steps):
+    """(phase, parameters) for each macos-vpn-template use, in run order."""
+    found = []
+    for step in steps:
+        if step.get("template") == "macos-vpn-template.yml":
+            found.append((step["parameters"]["phase"], step["parameters"]))
+        elif step.get("template") == "build-template.yml":
+            found += _vpn_phases(step["parameters"].get("beforeTestSteps", []))
+    return found
+
+
+@pytest.mark.parametrize(
+    "stage_name, job_name, sql_id, client",
+    [
+        ("Build_mssql_python", "Build_mssql_python_MacOS", "macos_py", "py_macos"),
+    ],
+)
+def test_macos_remote_sql_pairs_aces_job_with_sql_host_and_signer(
+    stage_name, job_name, sql_id, client
+):
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    stage = next(stage for stage in stages if stage["stage"] == stage_name)
+    templates = [job for job in stage["jobs"] if "template" in job]
+    host = next(
+        job["parameters"] for job in templates
+        if job["template"] == "sql-host-template.yml"
+        and job["parameters"]["instanceId"] == sql_id
+    )
+    assert host["expectedConsumers"] == [{"job": f"{job_name}.__default", "sentinel": client}]
+    signer = next(
+        job["parameters"] for job in templates
+        if job["template"] == "vpn-signer-template.yml"
+        and job["parameters"]["clientId"] == client
+    )
+    assert signer["consumerSentinel"] == client
+
+    job = next(job for job in stage["jobs"] if job.get("job") == job_name)
+    assert job["pool"] == {
+        "name": "${{ parameters.macOSAcesPool }}",
+        "demands": ["ImageOverride -equals ${{ parameters.macOSAcesImage }}"],
+    }
+    assert "dependsOn" not in job
+    assert "SQL_CREDENTIAL_GENERATION" in job["variables"]
+    steps = job["steps"]
+    if job_name == "Build_mssql_python_MacOS":
+        assert steps == [{
+            "template": "test-mssql-python-macos-template.yml",
+            "parameters": {"remoteSql": True},
+        }]
+        steps = _resolve_remote(
+            load_template("test-mssql-python-macos-template.yml"), remote=True
+        )["steps"]
+    assert "colima" not in str(steps).lower()
+    assert all(step.get("template") != "sql-setup-template.yml" for step in steps)
+    assert [step["template"] for step in steps if "template" in step][0] == (
+        "macos-aces-prep-template.yml"
+    )
+    phases = _vpn_phases(steps)
+    assert [phase for phase, _ in phases] == ["request", "connect", "teardown"]
+    for _, params in phases:
+        assert params["clientId"] == client
+        assert params["sentinelName"] == client
+    assert phases[1][1]["sqlInstanceId"] == sql_id
+    teardown = next(i for i, step in enumerate(steps)
+                    if step.get("template") == "macos-vpn-template.yml"
+                    and step["parameters"]["phase"] == "teardown")
+    assert all(step.get("condition") == "always()" for step in steps[teardown + 1:])
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+def test_mssql_python_remote_sql_puts_the_port_in_db_host(tmp_path):
+    steps = _resolve_remote(
+        load_template("test-mssql-python-macos-template.yml"), remote=True
+    )["steps"]
+    step = next(step for step in steps if step.get("displayName") == "Run mssql-python tests")
+    assert step["env"]["REMOTE_SQL_HOST"] == "$(DB_HOST)"
+    assert step["env"]["REMOTE_SQL_PORT"] == "$(DB_PORT)"
+    script = step["script"].replace("$(Build.SourcesDirectory)", "/workspace")
+    script = re.sub(r"\$\{\{.*?\}\}", "10m", script)
+    script_path = tmp_path / "run-step.sh"
+    # DB_HOST arrives as the bare IP, as the runtime pipeline variable did in build 200119.
+    script_path.write_text(
+        "BUILD_REASON=PullRequest DB_HOST=10.0.0.5 SQL_SERVER=10.0.0.5 "
+        "REMOTE_SQL_HOST=10.0.0.5 REMOTE_SQL_PORT=14333 SQL_PASSWORD=pw\n"
+        'pytest() { printf "%s|%s|%s\\n" "$DB_HOST" "$SQL_SERVER" "$DB_CONNECTION_STRING"; }\n'
+        + script,
+        encoding="utf-8", newline="\n",
+    )
+    result = subprocess.run([_BASH, script_path.name], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    seen = next(line for line in result.stdout.splitlines() if line.count("|") == 2)
+    db_host, sql_server, conn = seen.split("|")
+    assert db_host == sql_server == "10.0.0.5,14333"
+    assert "Server=tcp:10.0.0.5,14333;" in conn
+
+
+def test_ci_test_macos_on_aces_needs_no_sql_server():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    assert not [
+        job for job in build["jobs"]
+        if job.get("template") in ("sql-host-template.yml", "vpn-signer-template.yml")
+        and "macos" in str(job["parameters"].get("instanceId", job["parameters"].get("clientId")))
+    ]
+    job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
+    assert "colima" not in str(job["steps"]).lower()
+    assert _vpn_phases(job["steps"]) == []
+    sql_steps = [
+        step for step in job["steps"]
+        if "ODBC" in step.get("displayName", "") or "Cobertura" in step.get("displayName", "")
+    ]
+    assert len(sql_steps) == 5
+    for step in sql_steps:
+        assert "eq(variables['Build.Reason'], 'PullRequest')" in step["condition"], step["displayName"]
+    rust = next(step for step in job["steps"] if step.get("template") == "build-template.yml")
+    assert "remoteSql" not in rust["parameters"]
+    assert "beforeTestSteps" not in rust["parameters"]
+
+
+def test_vpn_signer_waits_for_and_fails_with_its_consumer():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    signers = [
+        job["parameters"] for stage in stages for job in stage.get("jobs", [])
+        if job.get("template") == "vpn-signer-template.yml"
+    ]
+    assert {(s["clientId"], s["consumerJob"]) for s in signers} == {
+        ("py_macos", "Build_mssql_python_MacOS.__default"),
+    }
+    job, = load_template("vpn-signer-template.yml")["jobs"]
+    watch = job["steps"][-1]
+    assert watch["bash"] == "bash .pipeline/scripts/vpn/watch-consumer.sh"
+    assert "condition" not in watch
+    assert watch["env"]["EXPECTED_CONSUMERS"] == (
+        '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+    )
+    assert watch["env"]["SENTINEL_SUFFIX"] == "-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)"
+    assert int(watch["env"]["MAX_LIFETIME_MINUTES"]) < job["timeoutInMinutes"]
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("result, sentinel, code", [
+    ("failed", False, 1),
+    ("canceled", False, 1),
+    ("succeeded", True, 0),
+])
+def test_vpn_watch_consumer_exit_code_follows_the_consumer(tmp_path, result, sentinel, code):
+    timeline = {"records": [
+        {"type": "Stage", "identifier": "Build", "attempt": 2, "startTime": "2026-01-01T00:00:00Z"},
+        {"type": "Job", "identifier": "Build.Test_MacOS.__default", "attempt": 2,
+         "state": "completed", "result": result, "finishTime": "2026-01-01T01:00:00Z"},
+    ]}
+    artifacts = {"value": [{"name": "test_macos-g-2"}] if sentinel else []}
+    (tmp_path / "timeline.json").write_text(json.dumps(timeline), encoding="utf-8")
+    (tmp_path / "artifacts.json").write_text(json.dumps(artifacts), encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(
+        '#!/usr/bin/env bash\nfor a; do u="$a"; done\n'
+        'case "$u" in *timeline*) cat "$FAKE/timeline.json";; *) cat "$FAKE/artifacts.json";; esac\n',
+        encoding="utf-8", newline="\n",
+    )
+    env = {
+        **os.environ,
+        "FAKE": tmp_path.as_posix(),
+        "EXPECTED_CONSUMERS": '[{"job":"Test_MacOS.__default","sentinel":"test_macos"}]',
+        "SENTINEL_SUFFIX": "-g-2", "SYSTEM_STAGENAME": "Build", "SYSTEM_STAGEATTEMPT": "2",
+        "BUILD_BUILDID": "1", "SYSTEM_COLLECTIONURI": "https://example/", "SYSTEM_TEAMPROJECT": "p",
+        "SYSTEM_ACCESSTOKEN": "t", "POLL_INTERVAL_SECONDS": "0", "MAX_LIFETIME_MINUTES": "1",
+    }
+    script = (_ROOT / ".pipeline" / "scripts" / "vpn" / "watch-consumer.sh").as_posix()
+    command = f'chmod +x bin/curl; PATH="$PWD/bin:$PATH" bash "{script}"'
+    proc = subprocess.run([_BASH, "-c", command], cwd=tmp_path, env=env, capture_output=True,
+                          text=True, timeout=90)
+    assert proc.returncode == code, proc.stdout + proc.stderr
+
+
+def _find_templates(node, name):
+    if isinstance(node, dict):
+        if node.get("template") == name:
+            yield node
+        for value in node.values():
+            yield from _find_templates(value, name)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _find_templates(item, name)
+
+
+def test_only_macos_sql_hosts_turn_off_forced_encryption():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
+    hosts = {
+        job["parameters"]["instanceId"]: job["parameters"].get("forceEncryption", True)
+        for job in _find_templates(stages, "sql-host-template.yml")
+    }
+    assert {k for k, v in hosts.items() if not v} == {"macos_py"}
+    assert len(hosts) > 1
+    template = load_template("sql-host-template.yml")
+    param, = [p for p in template["parameters"] if p["name"] == "forceEncryption"]
+    assert param["default"] is True
+    boot, = [s for s in template["jobs"][0]["steps"] if s.get("name") == "publish"]
+    assert boot["env"]["SQL_FORCE_ENCRYPTION"] == (
+        "${{ iif(parameters.forceEncryption, 'true', 'false') }}"
+    )
+
+
+def test_macos_hosted_path_has_no_aces_or_vpn_pieces():
+    text = str(load_hosted_macos("validation-stages.yml")["stages"]) + str(
+        load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
+    )
+    for needle in ("macOSAcesPool", "vpn-signer-template", "macos-vpn-template",
+                   "macos-aces-prep-template", "instanceId': 'macos"):
+        assert needle not in text
+
+
+def test_internal_non_pr_validation_and_main_ci_take_the_remote_macos_path():
+    entry = yaml.safe_load(
+        (_ROOT / ".pipeline" / "validation-pipeline.yml").read_text(encoding="utf-8")
+    )
+    params = entry["stages"][0]["parameters"]
+    assert "macOSRemoteSql" not in params
+    assert "macOSRemoteSql" not in params["${{ if eq(variables['System.TeamProject'], 'public') }}"]
+    internal = params["${{ else }}"]
+    assert internal["${{ if ne(variables['Build.Reason'], 'PullRequest') }}"] == {
+        "macOSRemoteSql": True
+    }
+    ci = yaml.safe_load(
+        (_ROOT / ".pipeline" / "validation-pipeline-ci.yml").read_text(encoding="utf-8")
+    )
+    assert ci["pr"] == "none"
+    assert ci["stages"][0]["parameters"]["macOSRemoteSql"] is True
+
+
 def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
-    stages = load_template("validation-stages.yml")["stages"]
+    stages = load_hosted_macos("validation-stages.yml")["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
     job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
     assert job["pool"]["vmImage"] == "macOS-latest"
@@ -2810,7 +3091,7 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     assert all("maturin develop" not in item.get("script", "") for item in macos)
     recovery = next(
         group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
-        for group in load_template("build-template.yml")["steps"]
+        for group in load_hosted_macos("build-template.yml")["steps"]
         if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
     )
     combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
