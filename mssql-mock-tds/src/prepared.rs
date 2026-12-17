@@ -14,7 +14,7 @@ use bytes::BytesMut;
 use crate::protocol::{
     INTN, MAX_BOUNDED_STRING_BYTES, PacketType, ProtocolError, build_done_response,
     build_procedure_done_response, build_procedure_error_done_response, build_procedure_results,
-    build_query_results, check_request_body,
+    check_request_body,
 };
 use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
 
@@ -117,6 +117,8 @@ const NCHAR: u8 = 0xEF;
 const XML: u8 = 0xF1;
 /// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
 const JSON: u8 = 0xF4;
+/// `fByRefValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
+const BY_REF_VALUE_FLAG: u8 = 0x01;
 /// `fDefaultValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
 const DEFAULT_VALUE_FLAG: u8 = 0x02;
 /// `fEncrypted` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
@@ -172,6 +174,7 @@ enum RpcParamValue {
 
 struct ParsedParam<'a> {
     value: RpcParamValue,
+    is_by_ref: bool,
     is_default: bool,
     raw: &'a [u8],
     rest: &'a [u8],
@@ -186,6 +189,7 @@ enum RpcTerminator {
 
 struct ParsedRpcParams<'a> {
     first_int: Option<i32>,
+    first_by_ref: bool,
     statement: Option<String>,
     non_default_params: Vec<&'a [u8]>,
     terminator: RpcTerminator,
@@ -574,6 +578,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
             "Encrypted RPC parameters require negotiated column encryption",
         ));
     }
+    let is_by_ref = status & BY_REF_VALUE_FLAG != 0;
     let is_default = status & DEFAULT_VALUE_FLAG != 0;
     let need_text = decode_text && !is_default;
     let (value, next) = match type_id {
@@ -847,6 +852,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         } else {
             value
         },
+        is_by_ref,
         is_default,
         raw: &params[..params.len() - next.len()],
         rest: next,
@@ -872,6 +878,7 @@ fn parse_rpc_parameters<'a>(
     statement_index: Option<usize>,
 ) -> Result<ParsedRpcParams<'a>, ProtocolError> {
     let mut first_int = None;
+    let mut first_by_ref = false;
     let mut statement = None;
     let mut non_default_params = Vec::new();
     let mut terminator = RpcTerminator::End;
@@ -904,11 +911,13 @@ fn parse_rpc_parameters<'a>(
                 if !param.is_default {
                     non_default_params.push(param.raw);
                 }
-                if index == 0
-                    && let RpcParamValue::Int32(handle) = param.value
-                {
-                    first_int = Some(handle);
-                } else if statement_index == Some(index)
+                if index == 0 {
+                    first_by_ref = param.is_by_ref;
+                    if let RpcParamValue::Int32(handle) = param.value {
+                        first_int = Some(handle);
+                    }
+                }
+                if statement_index == Some(index)
                     && let RpcParamValue::Text(stmt) = param.value
                 {
                     statement = Some(stmt);
@@ -921,6 +930,7 @@ fn parse_rpc_parameters<'a>(
 
     Ok(ParsedRpcParams {
         first_int,
+        first_by_ref,
         statement,
         non_default_params,
         terminator,
@@ -1084,32 +1094,24 @@ impl PreparedPlans {
         let data_classification = registry.data_classification(&query);
         let following = registry.following_result_sets(&query);
         let trailing_info = registry.trailing_info(&query);
-        let response = match (proc_id, held) {
-            (Some(SP_EXECUTE), Some(_)) => build_procedure_results(
-                registered,
-                data_classification,
-                following,
-                trailing_info,
-                None,
-            ),
-            (Some(SP_PREPEXEC), _) => {
-                let handle = if registered.terminal_error.is_none() {
-                    self.last_handle += 1;
-                    self.queries.insert(self.last_handle, query);
-                    Some(self.last_handle)
-                } else {
-                    None
-                };
-                build_procedure_results(
-                    registered,
-                    data_classification,
-                    following,
-                    trailing_info,
-                    handle,
-                )
-            }
-            _ => build_query_results(registered, data_classification, following, trailing_info),
+        // MS-TDS 2.2.6.6, 2.2.7.8, 2.2.7.19: every matched RPC response closes
+        // with procedure completion tokens (DONEINPROC + RETURNSTATUS +
+        // DONEPROC), and sp_prepexec emits RETURNVALUE @handle only when its
+        // leading @handle parameter carries fByRefValue (OUTPUT).
+        let return_handle = if proc_id == Some(SP_PREPEXEC) && registered.terminal_error.is_none() {
+            self.last_handle += 1;
+            self.queries.insert(self.last_handle, query);
+            parsed.first_by_ref.then_some(self.last_handle)
+        } else {
+            None
         };
+        let response = build_procedure_results(
+            registered,
+            data_classification,
+            following,
+            trailing_info,
+            return_handle,
+        );
         Ok(RpcAnswer {
             call,
             delay: registered.delay,
@@ -1686,7 +1688,7 @@ mod tests {
                     if proc_id == SP_PREPEXEC {
                         build_procedure_results(r, &[], &[], &[], Some(handle))
                     } else {
-                        build_query_results(r, &[], &[], &[])
+                        build_procedure_results(r, &[], &[], &[], None)
                     }
                 };
                 assert_eq!(
@@ -1844,12 +1846,14 @@ mod tests {
             }
             param
         };
-        let int4_handle = vec![0, 0x01, INT4, 7, 0, 0, 0];
+        let mut piggybacked_intn = int_param(5);
+        piggybacked_intn[1] = BY_REF_VALUE_FLAG;
+        let int4_handle = vec![0, BY_REF_VALUE_FLAG, INT4, 7, 0, 0, 0];
 
         let valid_cases = [
             (
                 "piggybacked INTN handle + PLP_NULL params + known multi-chunk PLP stmt",
-                int_param(5),
+                piggybacked_intn,
                 nvarchar_max_param("@params", None),
                 plp_known_multichunk("SELECT 10"),
             ),
@@ -2165,18 +2169,53 @@ mod tests {
     fn named_procedures_and_non_statement_procs_resolve_deterministically() {
         let mut registry = QueryRegistry::new();
         registry.register("DBO.FAIL", rows("e", 99));
+        let mut failing_proc = rows("x", 0);
+        failing_proc.terminal_error = Some(TerminalError::new(50000, 16, "proc failed"));
+        registry.register("DBO.ERRPROC", failing_proc);
         registry.register("ZZQUALIFIEDZZ", rows("q", 7));
         registry.register("SELECT 2", rows("c", 2));
         let mut plans = PreparedPlans::default();
 
         // Lower-case named proc matches upper-cased registration directly (raw
-        // UTF-16 substring scan would miss lower-case "dbo.fail").
+        // UTF-16 substring scan would miss lower-case "dbo.fail") and closes
+        // with procedure completion tokens (DONEINPROC + RETURNSTATUS + DONEPROC).
+        let named_ok = plans
+            .answer(&named_rpc_body("dbo.fail", &[]), &registry)
+            .unwrap();
         assert_eq!(
-            plans
-                .answer(&named_rpc_body("dbo.fail", &[]), &registry)
-                .unwrap()
-                .response,
-            build_query_results(registry.get("DBO.FAIL").unwrap(), &[], &[], &[])
+            named_ok.response,
+            build_procedure_results(registry.get("DBO.FAIL").unwrap(), &[], &[], &[], None)
+        );
+        let ok_tail = [
+            0xFF, 0x01, 0x00, 0xC1, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, // DONEINPROC (MORE, 1 row)
+            0x79, 0, 0, 0, 0, // RETURNSTATUS 0
+            0xFE, 0x00, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // DONEPROC
+        ];
+        assert!(
+            payload(&named_ok.response).ends_with(&ok_tail),
+            "expected DONEINPROC + RETURNSTATUS + DONEPROC, got {:02X?}",
+            payload(&named_ok.response)
+        );
+
+        // Named procedure ending in a terminal error closes with DONEINPROC
+        // (MORE | ERROR) + RETURNSTATUS + DONEPROC (DONE_ERROR) (MS-TDS 2.2.7.8).
+        let named_err = plans
+            .answer(&named_rpc_body("dbo.errproc", &[]), &registry)
+            .unwrap();
+        assert_eq!(
+            named_err.response,
+            build_procedure_results(registry.get("DBO.ERRPROC").unwrap(), &[], &[], &[], None)
+        );
+        let err_tail = [
+            0xFF, 0x03, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // DONEINPROC (MORE | ERROR)
+            0x79, 0, 0, 0, 0, // RETURNSTATUS 0
+            0xFE, 0x02, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // DONEPROC (DONE_ERROR)
+        ];
+        assert_eq!(payload(&named_err.response)[0], 0xAA);
+        assert!(
+            payload(&named_err.response).ends_with(&err_tail),
+            "expected DONEINPROC(MORE|ERROR) + RETURNSTATUS + DONEPROC(DONE_ERROR), got {:02X?}",
+            payload(&named_err.response)
         );
 
         // Qualified catalog procedure matches its registered catalog substring.
@@ -2188,7 +2227,7 @@ mod tests {
                 )
                 .unwrap()
                 .response,
-            build_query_results(registry.get("ZZQUALIFIEDZZ").unwrap(), &[], &[], &[])
+            build_procedure_results(registry.get("ZZQUALIFIEDZZ").unwrap(), &[], &[], &[], None)
         );
 
         // sp_cursorexecute (ProcID 4) has no @stmt and still matches a query
@@ -2200,7 +2239,7 @@ mod tests {
                 .answer(&rpc_body(4, &cursor_exec_params), &registry)
                 .unwrap()
                 .response,
-            build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
+            build_procedure_results(registry.get("SELECT 2").unwrap(), &[], &[], &[], None)
         );
 
         // Corrupted RPC header (headers_len < 4, truncated OptionFlags, or
@@ -2465,7 +2504,7 @@ mod tests {
                     if proc_id == SP_PREPEXEC {
                         build_procedure_results(r, &[], &[], &[], Some(handle))
                     } else {
-                        build_query_results(r, &[], &[], &[])
+                        build_procedure_results(r, &[], &[], &[], None)
                     }
                 };
                 assert_eq!(
@@ -2503,7 +2542,13 @@ mod tests {
                 .answer(&named_rpc_body("app.sp_prepexec", &[]), &registry)
                 .unwrap()
                 .response,
-            build_query_results(registry.get("APP.SP_PREPEXEC").unwrap(), &[], &[], &[])
+            build_procedure_results(
+                registry.get("APP.SP_PREPEXEC").unwrap(),
+                &[],
+                &[],
+                &[],
+                None
+            )
         );
 
         // Non-statement system proc by name falls back to contained UTF-16LE like its ProcID.
@@ -2524,7 +2569,7 @@ mod tests {
         );
         assert_eq!(
             named_ce.response,
-            build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
+            build_procedure_results(registry.get("SELECT 2").unwrap(), &[], &[], &[], None)
         );
     }
 
@@ -2585,7 +2630,7 @@ mod tests {
         assert_eq!(parse_rpc_proc_call(&max_body).unwrap(), None);
         assert_eq!(
             plans.answer(&max_body, &registry).unwrap().response,
-            build_query_results(registry.get(&max_name).unwrap(), &[], &[], &[])
+            build_procedure_results(registry.get(&max_name).unwrap(), &[], &[], &[], None)
         );
 
         // 524-unit BMP and supplementary ProcNames (1,048 bytes) are rejected
@@ -2742,7 +2787,7 @@ mod tests {
         let batch_flag_named = named_rpc_body("dbo.proc1", &[RPC_BATCH_FLAG]);
         assert_eq!(
             plans.answer(&batch_flag_named, &registry).unwrap().response,
-            build_query_results(proc1, &[], &[], &[])
+            build_procedure_results(proc1, &[], &[], &[], None)
         );
 
         // 7. Multi-RPC batches (bytes after BatchFlag or NoExecFlag) are
@@ -2999,9 +3044,19 @@ mod tests {
             build_done_response()
         );
 
-        // Default-valued @handle carrying live handle 1 on sp_prepexec prepares
-        // SELECT 2 under handle 2 without releasing handle 1.
-        let mut prep_default_handle = default_handle_1.to_vec();
+        // Default-valued OUTPUT @handle carrying live handle 1 on sp_prepexec
+        // prepares SELECT 2 under handle 2 without releasing handle 1.
+        let mut prep_default_handle = vec![
+            0,
+            DEFAULT_VALUE_FLAG | BY_REF_VALUE_FLAG,
+            INTN,
+            4,
+            4,
+            1,
+            0,
+            0,
+            0,
+        ];
         prep_default_handle.extend_from_slice(&nvarchar_max_param("", Some("")));
         prep_default_handle.extend_from_slice(&nvarchar_max_param("", Some("SELECT 2")));
         assert_eq!(
@@ -3387,7 +3442,7 @@ mod tests {
                 )
                 .unwrap()
                 .response,
-            build_query_results(qual, &[], &[], &[])
+            build_procedure_results(qual, &[], &[], &[], None)
         );
 
         // Non-default parameter still matches on both named and non-statement
@@ -3402,7 +3457,7 @@ mod tests {
                 )
                 .unwrap()
                 .response,
-            build_query_results(two, &[], &[], &[])
+            build_procedure_results(two, &[], &[], &[], None)
         );
         let mut cursor_mixed = int_param(1);
         cursor_mixed.extend_from_slice(&default_select_1);
@@ -3412,7 +3467,78 @@ mod tests {
                 .answer(&rpc_body(SP_CURSOREXECUTE, &cursor_mixed), &registry)
                 .unwrap()
                 .response,
-            build_query_results(two, &[], &[], &[])
+            build_procedure_results(two, &[], &[], &[], None)
         );
+    }
+
+    /// `MS-TDS 2.2.6.6` / `2.2.7.19`: `sp_prepexec` emits `RETURNVALUE @handle`
+    /// (`0xAC`) only when its leading `@handle` parameter carries
+    /// `StatusFlags.fByRefValue` (`0x01`), for both `ProcID`- and name-encoded
+    /// calls.
+    #[test]
+    fn prepexec_gates_handle_output_on_by_ref_flag() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let one = registry.get("SELECT 1").unwrap();
+
+        let make_params = |status: u8| {
+            let mut p = null_int_param("@handle", status);
+            p.extend_from_slice(&nvarchar_max_param("@params", Some("")));
+            p.extend_from_slice(&nvarchar_max_param("@stmt", Some("SELECT 1")));
+            p
+        };
+
+        let no_return_value_tail = [
+            0xFF, 0x01, 0x00, 0xC1, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, // DONEINPROC (MORE, 1 row)
+            0x79, 0, 0, 0, 0, // RETURNSTATUS 0
+            0xFE, 0x00, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // DONEPROC
+        ];
+
+        for (label, encode_body) in [
+            (
+                "ProcID SP_PREPEXEC",
+                (|p: &[u8]| rpc_body(SP_PREPEXEC, p)) as fn(&[u8]) -> Vec<u8>,
+            ),
+            (
+                "named sp_prepexec",
+                (|p: &[u8]| named_rpc_body("sp_prepexec", p)) as fn(&[u8]) -> Vec<u8>,
+            ),
+        ] {
+            let mut plans = PreparedPlans::default();
+
+            // fByRefValue = 0: executes query and emits DONEINPROC +
+            // RETURNSTATUS + DONEPROC with NO RETURNVALUE (0xAC) token.
+            let by_val = plans
+                .answer(&encode_body(&make_params(0x00)), &registry)
+                .unwrap();
+            assert_eq!(
+                by_val.response,
+                build_procedure_results(one, &[], &[], &[], None),
+                "{label}: fByRefValue = 0 must omit RETURNVALUE"
+            );
+            assert!(
+                payload(&by_val.response).ends_with(&no_return_value_tail),
+                "{label}: fByRefValue = 0 wire tail {:02X?}",
+                payload(&by_val.response)
+            );
+            assert!(
+                !payload(&by_val.response).contains(&0xAC),
+                "{label}: fByRefValue = 0 must not contain RETURNVALUE (0xAC)"
+            );
+
+            // fByRefValue = 1: emits RETURNVALUE @handle before DONEPROC.
+            let by_ref = plans
+                .answer(&encode_body(&make_params(BY_REF_VALUE_FLAG)), &registry)
+                .unwrap();
+            assert_eq!(
+                by_ref.response,
+                build_procedure_results(one, &[], &[], &[], Some(2)),
+                "{label}: fByRefValue = 1 must emit RETURNVALUE @handle"
+            );
+            assert!(
+                payload(&by_ref.response).contains(&0xAC),
+                "{label}: fByRefValue = 1 must contain RETURNVALUE (0xAC)"
+            );
+        }
     }
 }
