@@ -37,10 +37,6 @@ DOCKER_CARGO_RUN_SCRIPT = HERE / "docker-cargo-run.sh"
 BASH = shutil.which("bash")
 
 PR_CONDITION = "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
-COVERAGE_CONDITION = (
-    "and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), "
-    "eq(variables['collectCoverage'], 'true')))"
-)
 STATE_DIR_EXPR = '"$(Agent.TempDirectory)/linux-sql-pull"'
 
 
@@ -309,9 +305,9 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
         self.assertIsNone(certs["branch"])
         self.assertNotIn("condition", certs)
 
-        # Non-PR x64 runs skip SQL pull and startup unless the job collects coverage.
+        # Non-PR x64 runs skip SQL pull and startup altogether.
         for step in (bg_start, bg_wait, sql_start):
-            self.assertEqual(step.get("condition"), COVERAGE_CONDITION)
+            self.assertEqual(step.get("condition"), PR_CONDITION)
 
         # Pull step never handles SQL_PASSWORD; start step passes it only via env:.
         self.assertEqual(bg_start["env"], {})

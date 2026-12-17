@@ -116,16 +116,15 @@ steps:
   displayName: Prepare certs and docker network
 
 # Overlap the x64 SQL Server image pull with SQL-free build, Clippy, and format
-# steps (~8-11m). Non-PR runs execute SQL-dependent tests in this template
-# only when the job sets collectCoverage; otherwise they skip pulling and
-# starting SQL Server altogether.
+# steps (~8-11m). Non-PR runs never execute SQL-dependent tests in this
+# template, so they skip pulling and starting SQL Server altogether.
 - ${{ if ne(parameters.architecture, 'ARM64') }}:
   - script: |
       set -euo pipefail
       bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/linux-sql-pull" \
         bash .pipeline/scripts/start-sql-server-linux.sh pull
     displayName: Start SQL Server image pull in background
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -196,14 +195,14 @@ steps:
   # Covers start-sql-server-linux.sh's 30m PULL_BUDGET_SECONDS plus 2m grace.
   - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/linux-sql-pull" 1920
     displayName: Wait for SQL Server image pull
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     timeoutInMinutes: 35
 
   - script: |
       set -euo pipefail
       bash .pipeline/scripts/start-sql-server-linux.sh start
     displayName: Start SQL Server in Docker
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     timeoutInMinutes: 10
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
@@ -225,14 +224,14 @@ steps:
         $BUILD_IMAGE \
         /workspace/.pipeline/scripts/containerized-test.sh ${{ parameters.testFilter }}
     displayName: Run Tests and Coverage
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
 
   # ODBC C++ gtest e2e suite against the same in-network SQL Server (sql1) this
   # job already uses. Runs inside the build container; the containerized script
   # installs cmake + unixODBC-dev (absent from the build image) then invokes
-  # run_e2e.sh. Runs with the Rust test pass above.
+  # run_e2e.sh. PR-only, matching the Rust test pass above.
   #
   # ODBC_E2E_COMPARE also installs the Microsoft ODBC Driver 18 and reruns the
   # suite against it, so a behavioural divergence between the Rust driver and
@@ -261,7 +260,7 @@ steps:
         $BUILD_IMAGE \
         /workspace/.pipeline/scripts/containerized-odbc-e2e.sh
     displayName: Run ODBC e2e tests (with msodbcsql parity comparison)
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
 
@@ -344,7 +343,7 @@ steps:
       DB_PORT: $(DB_PORT)
 
 - task: PublishTestResults@2
-  condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+  condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
   displayName: Publish test results
   inputs:
     testResultsFormat: JUnit
@@ -354,14 +353,14 @@ steps:
     publishRunAttachments: true
 
 # ODBC e2e JUnit (written by run_e2e.sh inside the container to the mounted
-# workspace). Shared by the x64 and ARM ODBC steps above; runs with them.
+# workspace). Shared by the x64 and ARM ODBC steps above; PR-only.
 #
 # ODBC e2e runs on Linux x64 + ARM only. Windows is intentionally excluded: the
 # driver exports a Unicode-only surface with no SQLConnectW, so the Windows Driver
 # Manager classifies it as ANSI and the live tests fail at SQLDriverConnect with
 # IM001. Re-enable a Windows ODBC e2e step once the driver exports SQLConnectW.
 - task: PublishTestResults@2
-  condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+  condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
   displayName: Publish ODBC e2e test results
   inputs:
     testResultsFormat: JUnit
@@ -375,7 +374,7 @@ steps:
 # by reading the build log.
 - ${{ if ne(parameters.architecture, 'ARM64') }}:
   - task: PublishTestResults@2
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish ODBC e2e test results (msodbcsql reference)
     continueOnError: true
     inputs:
@@ -392,7 +391,7 @@ steps:
 # ADO coverage tab, because ADO does not merge coverage across stages/jobs.
 - ${{ if eq(parameters.collectRustCoverage, true) }}:
   - task: PublishPipelineArtifact@1
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish Rust workspace Linux Cobertura coverage artifact
     continueOnError: true
     inputs:
@@ -406,7 +405,7 @@ steps:
 # the build; the Merge Coverage stage skips it if absent.
 - ${{ if eq(parameters.collectRustCoverage, true) }}:
   - task: PublishPipelineArtifact@1
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish ODBC e2e Linux Cobertura coverage artifact
     continueOnError: true
     inputs:
@@ -485,11 +484,11 @@ steps:
       $BUILD_IMAGE \
       /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh
   displayName: Run Rust unit tests (mssql-py-core)
-  condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')), ne('${{ parameters.architecture }}', 'ARM64'))
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
 
-# Coverage runs include these contracts in the coverage run above.
+# PR runs include these contracts in the coverage run above.
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
 
@@ -501,7 +500,7 @@ steps:
       $BUILD_IMAGE \
       /workspace/.pipeline/scripts/containerized-pycore-rust-test.sh --pool-key-only
   displayName: Run SQL-auth pool-key contracts (mssql-py-core)
-  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne(variables['collectCoverage'], 'true'), ne('${{ parameters.architecture }}', 'ARM64'))
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
   env:
     ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
       CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
@@ -519,7 +518,7 @@ steps:
     failTaskOnMissingResultsFile: true
 
 - task: PublishTestResults@2
-  condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')), ne('${{ parameters.architecture }}', 'ARM64'))
+  condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), ne('${{ parameters.architecture }}', 'ARM64'))
   displayName: Publish mssql-py-core Rust test results
   inputs:
     testResultsFormat: JUnit
@@ -563,7 +562,7 @@ steps:
 # the Coverage stage, since ADO does not merge coverage across stages/jobs.
 - ${{ if eq(parameters.collectPythonCoverage, true) }}:
   - task: PublishPipelineArtifact@1
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish mssql-py-core Rust Cobertura coverage artifact
     continueOnError: true
     inputs:
@@ -587,12 +586,12 @@ steps:
       $BUILD_IMAGE \
       /workspace/.pipeline/scripts/containerized-python-test.sh ${{ parameters.additionalPythonTestArgs }}
   displayName: Test Python bindings (mssql-py-core)
-  condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
 
 - task: PublishTestResults@2
-  condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+  condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
   displayName: Publish Python test results
   inputs:
     testResultsFormat: JUnit
@@ -604,7 +603,7 @@ steps:
 # Coverage stage, since ADO does not merge coverage across stages/jobs.
 - ${{ if eq(parameters.collectPythonCoverage, true) }}:
   - task: PublishPipelineArtifact@1
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish mssql-py-core Cobertura coverage artifact
     continueOnError: true
     inputs:

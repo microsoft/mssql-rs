@@ -24,10 +24,6 @@ _ROOT = Path(__file__).parents[1]
 _TEMPLATES = _ROOT / ".pipeline" / "templates"
 _NON_PR = "and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))"
 _PR = "and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))"
-_COVERAGE = (
-    "and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), "
-    "eq(variables['collectCoverage'], 'true')))"
-)
 _BASH = shutil.which("bash")
 _VERIFY = _ROOT / ".pipeline" / "scripts" / "verify-mssql-python.py"
 _SPEC = importlib.util.spec_from_file_location("verify_mssql_python", _VERIFY)
@@ -2065,7 +2061,7 @@ def test_build_template_test_overlap_parameters():
         "mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time "
         "--profile ci"
     )
-    assert prebuild["condition"] == _COVERAGE
+    assert prebuild["condition"] == _PR
     run = next(
         step for step in steps if isinstance(step, dict)
         and step.get("displayName") == "Run tests (Rust workspace driver packages)"
@@ -2573,8 +2569,7 @@ def test_linux_compilation_and_pr_tests_remain_enabled(architecture):
         step for group in steps for step in group.get(branch, [])
         if step.get("displayName") == "Run Tests and Coverage"
     )
-    # ARM64 tests need the PR-only cross-pool SQL host; x64 also runs on coverage builds.
-    assert tests["condition"] == (_PR if architecture == "ARM64" else _COVERAGE)
+    assert tests["condition"] == _PR
     assert "/workspace/.pipeline/scripts/containerized-test.sh" in tests["script"]
 
 
@@ -2739,10 +2734,10 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
         '"$(Agent.TempDirectory)/rust-cobertura" 2400\n'
         'echo "##vso[task.setvariable variable=rustCoverageReady]true"\n'
     )
-    assert join_report["condition"] == _COVERAGE.replace("succeeded()", "succeededOrFailed()")
+    assert join_report["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
     assert coverage["condition"] == (
-        "and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), "
-        "eq(variables['collectCoverage'], 'true')), eq(variables['rustCoverageReady'], 'true'))"
+        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), "
+        "eq(variables['rustCoverageReady'], 'true'))"
     )
     assert coverage["task"] == "PublishPipelineArtifact@1"
     assert coverage["inputs"] == {

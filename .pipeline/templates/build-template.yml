@@ -67,7 +67,7 @@ parameters:
   default: true
 
 - name: enableOdbcE2E
-  displayName: Enable ODBC C++ e2e suite (Windows, coverage runs only) with coverage
+  displayName: Enable ODBC C++ e2e suite (Windows, PR only) with coverage
   type: boolean
   default: false
 
@@ -174,17 +174,17 @@ steps:
     - script: ./.pipeline/scripts/install-coverage-tools-macos.sh
       displayName: Install llvm-cov and nextest
       ${{ if eq(parameters.runSqlPoolKeyTests, false) }}:
-        condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ if ne(parameters.osType, 'MacOS') }}:
     - script: cargo install cargo-llvm-cov --version 0.6.16 --locked && cargo install cargo-nextest --version 0.9.99 --locked
       displayName: Install llvm-cov and nextest 
-      condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
     - ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
       - script: cargo install cargo-nextest --version 0.9.99 --locked
         displayName: Install nextest (SQL-auth pool-key contracts)
-        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), ne(variables['collectCoverage'], 'true'))
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
 
   # Generate test certificates for mock TDS server TLS tests
   - ${{ if eq(parameters.osType, 'Windows') }}:
@@ -197,14 +197,14 @@ steps:
 
   - script: cargo llvm-cov clean --workspace
     displayName: Clean up old coverage files
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   # `none()` builds and lists every test binary without running any. With
   # --no-report, cargo-llvm-cov keeps the build for the run step.
   - ${{ if eq(parameters.prebuildTests, true) }}:
     - script: cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --profile ci
       displayName: Build tests (Rust workspace driver packages)
-      condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ parameters.beforeTestSteps }}
 
@@ -212,14 +212,14 @@ steps:
         export CERT_HOST_NAME="sql1"
         cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
     displayName: Run tests (Rust workspace driver packages)
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
       RUST_BACKTRACE: full
       SSPI_TEST: '1'
 
   - task: PublishTestResults@2
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: "Publish test results"
     inputs:
       testResultsFormat: "JUnit"
@@ -310,12 +310,12 @@ steps:
   # unit tests; it is not product code, so it is excluded from coverage.
   - ${{ if eq(parameters.backgroundCoverageReport, false) }}:
     - script: cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
-      condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       workingDirectory: "$(Build.SourcesDirectory)"
       displayName: Save Rust coverage in Cobertura format
 
     - task: PublishPipelineArtifact@1
-      condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       displayName: "Publish Cobertura coverage artifact"
       inputs:
         targetPath: "$(Build.SourcesDirectory)/target/cobertura.xml"
@@ -323,7 +323,7 @@ steps:
 
   - ${{ if eq(parameters.backgroundCoverageReport, true) }}:
     - script: bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/rust-cobertura" cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
-      condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       workingDirectory: "$(Build.SourcesDirectory)"
       displayName: Start Rust coverage report in the background
 
@@ -342,7 +342,7 @@ steps:
   # registers separately as "... (Rust)", so the two coexist.
   - task: PowerShell@2
     displayName: Install msodbcsql $(msodbcsqlVersion) (parity reference driver)
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     inputs:
       pwsh: true
       filePath: $(Build.SourcesDirectory)/.pipeline/scripts/install-msodbcsql.ps1
@@ -363,13 +363,13 @@ steps:
         -CompareWithMsodbcsql -BuildJobs $buildJobs -TestJobs $testJobs `
         -CoverageOutput "$(Build.SourcesDirectory)/target/cobertura-odbc-e2e.xml"
     displayName: Run ODBC C++ e2e tests (Windows) with coverage and msodbcsql parity comparison
-    condition: and(succeeded(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
       RUST_BACKTRACE: full
 
   - task: PublishTestResults@2
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: "Publish ODBC e2e test results (Windows)"
     inputs:
       testResultsFormat: "JUnit"
@@ -379,7 +379,7 @@ steps:
   # Reference-driver leg. Published so a parity divergence can be triaged from
   # the test tab rather than by reading the build log.
   - task: PublishTestResults@2
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: "Publish ODBC e2e test results (Windows, msodbcsql reference)"
     continueOnError: true
     inputs:
@@ -390,7 +390,7 @@ steps:
   # Best-effort (continueOnError) so a coverage hiccup never fails the build; the
   # Merge Coverage stage skips it if absent.
   - task: PublishPipelineArtifact@1
-    condition: and(succeededOrFailed(), or(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['collectCoverage'], 'true')))
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: "Publish ODBC e2e Windows Cobertura coverage artifact"
     continueOnError: true
     inputs:
