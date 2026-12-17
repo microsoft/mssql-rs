@@ -43,8 +43,12 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      and a length overrunning the outer buffer. For length-prefixed UTF-16 wire strings and token
      bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
      whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`. For
-     parameterized token emitters (such as batch `DONE` vs procedure `DONEINPROC`), cross every
-     error branch (leading and terminal) with every completion-token context.
+     incoming peer `TYPE_INFO` / parameter decoders, cross valid boundary metadata and discrete
+     nullable-type widths against out-of-range `max_len` (paired with both NULL and short valid
+     payloads) and mismatched non-NULL value lengths, verifying malformed inputs return a distinct
+     parse error rather than a lookup-miss response. For parameterized token emitters and their
+     dispatchers (such as batch `DONE` vs procedure `DONEINPROC`), cross every error branch
+     (leading and terminal, first-set and following-set) with every completion-token context.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      For token insertion, test the final header-inclusive size below, at and above the peer's
