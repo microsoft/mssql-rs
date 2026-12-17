@@ -61,6 +61,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      enumerating existing consumers, including ignored end-to-end tests selected by CI, not
      just new unit or token-level tests. Include isolated runner fixtures that stage sibling
      scripts, and diagnostic/cache selectors that reconstruct the same authentication target.
+     Cross explicit and derived inputs through the consuming entry point, not just its converter.
    - **Exit kind:** every way out of the operation besides success — a server error after the
      final DONE, an early server error, a client failure after admission but before the send,
      drop or cancellation at each `.await`, and timeout. State acquired on the way in must be

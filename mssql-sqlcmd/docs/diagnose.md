@@ -436,6 +436,8 @@ with a `ServerSPN`, the limitation says only that sqlcmd's own connection does
 not report the package it negotiated.
 On Unix, derived SPNs retain the TCP port in `MSSQLSvc@host:port` form;
 explicit realm-qualified principals retain their given form.
+An explicit `ServerSPN` is displayed verbatim; cache lookup follows the same
+platform name-import rules as authentication.
 These Kerberos entries (`spn`, `spnSource`, the client's Kerberos credentials
 with their records and findings, and the limitations about the SPN, the
 credentials and Kerberos encryption types) appear only for endpoints where

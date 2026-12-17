@@ -332,6 +332,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Authentication target changes also affect diagnostics and cache selection.** Does every
   reconstructed target retain the same suffix and realm? Test a cache with only the intended
   service ticket and no TGT, plus a canonicalized host with matching and mismatched suffixes.
+  Drive the actual selection entry point with both explicit and derived targets; assert the
+  displayed identity separately from the normalized lookup identity.
 - **An audit command can report changes the PR did not make.** Does it compare against the
   merge base and distinguish configuration keys from shell text? Try it on a diff containing
   actual settings and shell references to the same names.
