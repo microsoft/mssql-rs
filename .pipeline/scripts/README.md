@@ -89,7 +89,12 @@ isolated (`-I`). Its `render` step runs diff-cover with no secrets; only the
 `post` step receives the GitHub App (Pull requests: write) credentials, the
 `GITHUB_APP_ID` and secret `GITHUB_APP_PRIVATE_KEY` pipeline variables. Store the
 key base64-encoded, because ADO secrets are single-line; a pasted PEM or one with
-`\n` escapes also works. Missing credentials skip with a warning. It edits its own
+`\n` escapes also works. The Cobertura file and the diff come from the PR, so both
+steps run with `target: { commands: restricted, settableVariables: none }` and
+the script prints PR-derived text with `##` changed to `# #`, one line per
+warning: an echoed `##vso[task.prependpath]` must not change what the post step
+runs. The post step runs only when the render step wrote a body. Missing
+credentials skip with a warning. It edits its own
 earlier comment, found by a hidden marker, and never replaces a comment written
 by a newer build.
 

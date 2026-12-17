@@ -1597,22 +1597,35 @@ stages:
               --build-id "$(Build.BuildId)" \
               --head-sha "$(System.PullRequest.SourceCommitId)" \
               --body-out "$tools/body.md"
-            echo "##vso[task.setvariable variable=coverageCommentRendered]true"
           displayName: Render coverage comment
+          # The Cobertura file and the diff come from the PR. Restrict agent
+          # logging commands so nothing printed here (task.prependpath,
+          # task.setvariable) can change what the post step runs.
+          target:
+            commands: restricted
+            settableVariables: none
           continueOnError: true
           timeoutInMinutes: 10
         # Only this step receives the GitHub App secrets. It runs the target
-        # branch's script with the standard library alone.
+        # branch's script with the standard library alone, and only when the
+        # render step wrote a body.
         - bash: |
             set -euo pipefail
             tools="$(Agent.TempDirectory)/coverage-comment"
+            if [ ! -s "$tools/body.md" ] || [ ! -f "$tools/coverage-comment.py" ]; then
+              echo "No rendered coverage comment; skipping"
+              exit 0
+            fi
             python -I "$tools/coverage-comment.py" post \
               --body "$tools/body.md" \
               --repo "$(Build.Repository.Name)" \
               --pr "$(System.PullRequest.PullRequestNumber)" \
               --build-id "$(Build.BuildId)"
           displayName: Post coverage comment
-          condition: and(not(canceled()), eq(variables['coverageCommentRendered'], 'true'))
+          condition: not(canceled())
+          target:
+            commands: restricted
+            settableVariables: none
           continueOnError: true
           timeoutInMinutes: 5
           env:

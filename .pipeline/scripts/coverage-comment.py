@@ -34,6 +34,18 @@ API = "https://api.github.com"
 TIMEOUT_SECONDS = 30
 
 
+def safe(text: object) -> str:
+    # The agent runs any output line containing ##vso[ as a logging command
+    # (task.prependpath would put PR files ahead of python and openssl in the
+    # post step), and the Cobertura file and diff come from the PR.
+    return str(text).replace("##", "# #")
+
+
+def warn(message: object) -> None:
+    # A newline would start an unescaped line, so keep the warning on one.
+    print(f"##vso[task.logissue type=warning]{' '.join(safe(message).split())}")
+
+
 def file_coverage(root: ET.Element) -> list[tuple[str, int, int]]:
     files: dict[str, dict[int, bool]] = {}
     for cls in root.iter("class"):
@@ -69,7 +81,7 @@ def lowest_files(files: list[tuple[str, int, int]]) -> str:
 def run_diff_cover(coverage: Path, repo_root: Path, compare: str, work: Path) -> tuple[str, str]:
     report_json = work / "diff-coverage.json"
     report_md = work / "diff-coverage.md"
-    subprocess.run(
+    result = subprocess.run(
         [
             sys.executable, "-I", "-m", "diff_cover.diff_cover_tool", str(coverage),
             f"--compare-branch={compare}",
@@ -81,8 +93,16 @@ def run_diff_cover(coverage: Path, repo_root: Path, compare: str, work: Path) ->
             "--format", f"json:{report_json},markdown:{report_md}",
         ],
         cwd=repo_root,
-        check=True,
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
     )
+    print(safe(result.stdout))
+    if result.returncode != 0:
+        raise RuntimeError(f"diff-cover exited {result.returncode}: {result.stderr.strip()[:500]}")
     data = json.loads(report_json.read_text(encoding="utf-8"))
     diff_pct = "N/A" if not data.get("total_num_lines") else f"{data['total_percent_covered']:g}%"
     summary = report_md.read_text(encoding="utf-8")
@@ -290,6 +310,15 @@ def unset(value: str | None) -> bool:
 
 
 def render_command(args: argparse.Namespace) -> int:
+    # A traceback would echo PR-controlled values such as a bad line number.
+    try:
+        return render_body(args)
+    except Exception as error:  # noqa: BLE001
+        warn(f"Coverage comment not rendered: {type(error).__name__}: {error}")
+        return 1
+
+
+def render_body(args: argparse.Namespace) -> int:
     root = ET.parse(args.coverage).getroot()
     if root.tag != "coverage":
         raise ValueError("Expected a Cobertura coverage root")
@@ -304,7 +333,7 @@ def render_command(args: argparse.Namespace) -> int:
         lowest_files(files), args.build_url,
     )
     args.body_out.write_text(body, encoding="utf-8", newline="\n")
-    print(f"Diff coverage {diff_pct}, overall {percent(covered, total)} ({covered}/{total})")
+    print(safe(f"Diff coverage {diff_pct}, overall {percent(covered, total)} ({covered}/{total})"))
     return 0
 
 
@@ -312,15 +341,13 @@ def post_command(args: argparse.Namespace) -> int:
     app_id = os.environ.get("GITHUB_APP_ID")
     key = os.environ.get("GITHUB_APP_PRIVATE_KEY")
     if unset(app_id) or unset(key):
-        print("##vso[task.logissue type=warning]GitHub App credentials are not available "
-              "to this build; skipping the coverage comment")
+        warn("GitHub App credentials are not available to this build; skipping the coverage comment")
         return 0
     try:
         body = args.body.read_text(encoding="utf-8")
         post_comment(args.repo, args.pr, body, args.build_id, app_id, load_private_key(key))
     except Exception as error:  # noqa: BLE001 - the comment must never fail validation
-        message = " ".join(str(error).split())
-        print(f"##vso[task.logissue type=warning]Coverage comment not posted: {message}")
+        warn(f"Coverage comment not posted: {error}")
     return 0
 
 
