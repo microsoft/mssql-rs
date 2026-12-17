@@ -89,7 +89,7 @@ leg reads the same tables:
 - `dbo.mssql_odbc_bench_lobmax_10k_c3`
 - `dbo.mssql_odbc_bench_mixedlob_200k_c16`
 - `dbo.mssql_odbc_bench_variant_20k_c4`
-- `dbo.mssql_odbc_bench_boundlob_20k_c3`
+- `dbo.mssql_odbc_bench_boundlob_60k_c3`
 - `dbo.mssql_odbc_bench_param_array`
 - `dbo.mssql_odbc_bench_pyshape_c3`
 - `dbo.mssql_odbc_bench_pyshape_c10`
@@ -119,11 +119,10 @@ Every id encodes the data shape, the row and column counts, and the access shape
 and is identical on all three driver legs. The shapes are drawn from what
 `mssql-python` asks a driver to do; nothing here runs Python.
 
-The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, and `mixedlob_200k_c16`
-tables are sized so one sample takes roughly a second on mssql-odbc;
-`boundlob_20k_c3` takes 0.5-1.5 s on either driver. Same-commit
-runs with 100-300 ms samples drifted 5-13% between runs, wider than the 5%
-regression gate.
+The `fixed_40k_c600`, `fixed_200k_c15`, `lobmax_10k_c3`, `mixedlob_200k_c16`, and
+`boundlob_60k_c3` tables are sized so one sample takes roughly a second on
+mssql-odbc. Same-commit runs with 100-300 ms samples drifted 5-13% between runs,
+wider than the 5% regression gate.
 
 ### `narrow` and `wide` — bound fetch at the fetchall cadence
 
@@ -182,7 +181,7 @@ set for historical comparability; `lobfetch` measures binary delivery.
 
 ### `lobfetch` — bound `MAX` columns
 
-- `fetch/lob_20k_c3_max/bound_rowset_64`
+- `fetch/lob_60k_c3_max/bound_rowset_64`
 
 An `INT` identity plus `NVARCHAR(MAX)` bound as `SQL_C_WCHAR` and
 `VARBINARY(MAX)` bound as `SQL_C_BINARY`, both `NOT NULL`. Most values are

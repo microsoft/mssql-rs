@@ -151,9 +151,7 @@ enum class ValueKind {
     variant_text,
 };
 
-// True for the MAX shapes read by chunked SQLGetData. Their slot is one
-// continuation chunk rather than a whole value, so they are never bound; the
-// bound_lob kinds are the bound form of a MAX column.
+// True for the MAX shapes read by chunked SQLGetData.
 bool is_lob_kind(ValueKind kind) {
     return kind == ValueKind::lob_character || kind == ValueKind::lob_wide_character;
 }
@@ -437,13 +435,31 @@ std::string apply_null_rule(const ColumnSpec& column, const std::string& express
     return sql.str();
 }
 
+// Longest value the column's length rule can generate, in characters.
+std::size_t longest_length(const ColumnSpec& column) {
+    const std::size_t span_max =
+        column.length_base + (column.length_span == 0 ? 0 : column.length_span - 1);
+    return std::max(column.long_length, span_max);
+}
+
+// The row identity column every non-pattern shape leads with.
+ColumnSpec make_identity_column() {
+    ColumnSpec identity;
+    identity.name = column_name(1);
+    identity.kind = ValueKind::integer;
+    identity.sql_type = "INT";
+    identity.sql_expression = "CAST(g.[value] AS INT)";
+    identity.c_type = SQL_C_SLONG;
+    identity.slot_size = sizeof(SQLINTEGER);
+    identity.logical_bytes = 4;
+    identity.expected_indicator = sizeof(SQLINTEGER);
+    return identity;
+}
+
 // Build the server-side generator for one variable-length text column: take the
 // first N characters of a repeated cycle, where N is a function of the row id.
 std::string text_generator(const ColumnSpec& column, bool wide, bool max_length) {
-    const std::size_t longest =
-        std::max(column.long_length, column.length_base + (column.length_span == 0
-                                                               ? 0
-                                                               : column.length_span - 1));
+    const std::size_t longest = longest_length(column);
     const std::size_t repeats = (longest + kTextCycle.size() - 1) / kTextCycle.size();
     std::ostringstream source;
     if (wide) {
@@ -616,8 +632,7 @@ ColumnSpec make_bound_lob(std::vector<ColumnSpec>& columns, ValueKind kind,
     column.long_period = kBoundLobLongPeriod;
     column.long_phase = long_phase;
     column.long_length = long_length;
-    const std::size_t longest = std::max(long_length, length_base + length_span - 1);
-    column.slot_size = (longest + (wide ? 1 : 0)) * column.unit_bytes;
+    column.slot_size = (longest_length(column) + (wide ? 1 : 0)) * column.unit_bytes;
     column.sql_type = wide ? "NVARCHAR(MAX)" : "VARBINARY(MAX)";
     column.sql_expression =
         wide ? text_generator(column, true, true)
@@ -682,16 +697,8 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             columns.push_back(make_lob_text(columns, true, 24, 0, 0));
             break;
         case TableShape::variable_width: {
-            ColumnSpec identity;
-            identity.name = column_name(1);
-            identity.kind = ValueKind::integer;
-            identity.sql_type = "INT";
-            identity.sql_expression = "CAST(g.[value] AS INT)";
-            identity.c_type = SQL_C_SLONG;
-            identity.slot_size = sizeof(SQLINTEGER);
-            identity.logical_bytes = 4;
-            identity.expected_indicator = sizeof(SQLINTEGER);
-            columns.push_back(std::move(identity));
+            columns.push_back(make_identity_column());
+
             columns.push_back(make_inline_text(columns, false, 64, 1));
             columns.push_back(make_inline_text(columns, false, 256, 2));
             columns.push_back(make_inline_text(columns, false, 1024, 3));
@@ -701,16 +708,8 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             break;
         }
         case TableShape::lob_max: {
-            ColumnSpec identity;
-            identity.name = column_name(1);
-            identity.kind = ValueKind::integer;
-            identity.sql_type = "INT";
-            identity.sql_expression = "CAST(g.[value] AS INT)";
-            identity.c_type = SQL_C_SLONG;
-            identity.slot_size = sizeof(SQLINTEGER);
-            identity.logical_bytes = 4;
-            identity.expected_indicator = sizeof(SQLINTEGER);
-            columns.push_back(std::move(identity));
+            columns.push_back(make_identity_column());
+
             // Both values need at least three 8192-byte calls. Transcoding may
             // deliver shorter chunks and require additional calls.
             columns.push_back(make_lob_text(columns, true, 9000, 1000, 1));
@@ -718,16 +717,8 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             break;
         }
         case TableShape::sql_variant: {
-            ColumnSpec identity;
-            identity.name = column_name(1);
-            identity.kind = ValueKind::integer;
-            identity.sql_type = "INT";
-            identity.sql_expression = "CAST(g.[value] AS INT)";
-            identity.c_type = SQL_C_SLONG;
-            identity.slot_size = sizeof(SQLINTEGER);
-            identity.logical_bytes = 4;
-            identity.expected_indicator = sizeof(SQLINTEGER);
-            columns.push_back(std::move(identity));
+            columns.push_back(make_identity_column());
+
             columns.push_back(make_variant(columns, ValueKind::variant_integer, 0));
             columns.push_back(make_variant(columns, ValueKind::variant_text, 0));
             // Nullable so the probe's SQL_NULL_DATA arm is exercised too; that is
@@ -736,16 +727,8 @@ std::vector<ColumnSpec> columns_for(const TableSpec& table) {
             break;
         }
         case TableShape::bound_lob: {
-            ColumnSpec identity;
-            identity.name = column_name(1);
-            identity.kind = ValueKind::integer;
-            identity.sql_type = "INT";
-            identity.sql_expression = "CAST(g.[value] AS INT)";
-            identity.c_type = SQL_C_SLONG;
-            identity.slot_size = sizeof(SQLINTEGER);
-            identity.logical_bytes = 4;
-            identity.expected_indicator = sizeof(SQLINTEGER);
-            columns.push_back(std::move(identity));
+            columns.push_back(make_identity_column());
+
             // 1,024-4,094 bytes, or 20,000 on rows 25, 50, ...
             columns.push_back(make_bound_lob(columns, ValueKind::bound_lob_wide_character,
                                              512, 1536, 10'000, 0));
@@ -890,7 +873,7 @@ const std::array<TableSpec, kTableCount>& tables() {
         {"mssql_odbc_bench_lobmax_10k_c3", TableShape::lob_max, 10'000, 0},
         {"mssql_odbc_bench_mixedlob_200k_c16", TableShape::mixed_lob, 200'000, 1},
         {"mssql_odbc_bench_variant_20k_c4", TableShape::sql_variant, 20'000, 0},
-        {"mssql_odbc_bench_boundlob_20k_c3", TableShape::bound_lob, 20'000, 0},
+        {"mssql_odbc_bench_boundlob_60k_c3", TableShape::bound_lob, 60'000, 0},
     }};
     return catalog;
 }
@@ -947,8 +930,8 @@ const std::array<WorkloadSpec, kWorkloadCount>& workloads() {
          kFetchManyCadenceRowset},
         // Bound NVARCHAR(MAX) and VARBINARY(MAX): the bound PLP delivery path,
         // which the row-wise getdata/*lob* workloads never reach.
-        {"fetch/lob_20k_c3_max/bound_rowset_64", "lobfetch",
-         &table_by_name("mssql_odbc_bench_boundlob_20k_c3"), AccessMode::bound_drain,
+        {"fetch/lob_60k_c3_max/bound_rowset_64", "lobfetch",
+         &table_by_name("mssql_odbc_bench_boundlob_60k_c3"), AccessMode::bound_drain,
          kFetchManyCadenceRowset},
         // Row-at-a-time SQLGetData over ordinary inline values: the same columns
         // as bound_rowset_1, so the pair separates the call shape from the cadence.
@@ -1620,8 +1603,9 @@ bool matches_text_cycle_wide(const unsigned char* bytes, std::size_t characters)
     return value[characters] == 0;
 }
 
-// Check each conversion shape on representative rows without adding work to timing.
-void validate_representative_value(const ColumnBuffer& buffer, std::size_t row,
+// Check one value against its generator. Preflight chooses which rows to check,
+// so none of this work is timed.
+void validate_value(const ColumnBuffer& buffer, std::size_t row,
                                    std::uint64_t row_id) {
     const auto& column = buffer.column();
     if (buffer.indicator(row) == SQL_NULL_DATA) {
@@ -1811,14 +1795,14 @@ public:
             // A bound MAX value's position relative to packet boundaries moves
             // with the data, so every row is checked, not just the representatives.
             if (is_bound_lob_kind(buffer.column().kind)) {
-                validate_representative_value(buffer, row_index, row_id);
+                validate_value(buffer, row_index, row_id);
             }
         }
 
         if (is_representative(row_id)) {
             for (const auto& buffer : buffers) {
                 if (!is_bound_lob_kind(buffer.column().kind)) {
-                    validate_representative_value(buffer, row_index, row_id);
+                    validate_value(buffer, row_index, row_id);
                 }
             }
         }
