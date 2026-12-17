@@ -70,6 +70,13 @@ parameters:
   type: string
   default: RUST-UTIL-WUS3
 
+# Upload the merged PR coverage to Codecov. Only the GitHub PR pipeline sets this:
+# Codecov tracks microsoft/mssql-rs commits, which the ADO mirror does not build.
+- name: uploadCodecov
+  displayName: Upload merged coverage to Codecov
+  type: boolean
+  default: false
+
 stages:
 - stage: InitializeValidation
   displayName: Initialize validation
@@ -1383,8 +1390,8 @@ stages:
 # (Build_Linux x64 and Build_Windows), and the mssql-py-core coverage from the
 # Python tests (Build_Linux) into one Cobertura report. ADO does not merge
 # coverage across stages/jobs, so it is combined here and published as
-# CoberturaCoverage_<stage attempt>_<job attempt> for GitHub diff-cover and
-# to the ADO coverage tab.
+# CoberturaCoverage_<stage attempt>_<job attempt> for GitHub diff-cover, to
+# the ADO coverage tab and, when uploadCodecov is set, to Codecov.
 - stage: Coverage
   displayName: Merge Coverage
   dependsOn:
@@ -1522,6 +1529,38 @@ stages:
         inputs:
           summaryFileLocation: '$(Build.SourcesDirectory)/target/cobertura.xml'
           pathToSources: '$(Build.SourcesDirectory)'
+      # Mirrors dotnet/SqlClient ci-code-coverage-job.yml. CODECOV_TOKEN is a secret
+      # defined on the ADO pipeline. ADO leaves an undefined $(CODECOV_TOKEN)
+      # unexpanded and hides secrets from fork PR builds, so a missing token skips
+      # the upload. Codecov outages must not fail PR validation, so a failed upload
+      # only marks the job as partially succeeded.
+      - ${{ if eq(parameters.uploadCodecov, true) }}:
+        - bash: |
+            set -euo pipefail
+            # Matches an undefined, unexpanded macro without writing the macro
+            # syntax here, which ADO would otherwise expand to the secret itself.
+            if [[ -z "${CODECOV_TOKEN:-}" || "$CODECOV_TOKEN" == \$\(CODECOV_TOKEN\) ]]; then
+              echo "##vso[task.logissue type=warning]CODECOV_TOKEN is not available to this build; skipping Codecov upload"
+              exit 0
+            fi
+            cli_dir="$(Agent.TempDirectory)/codecov-cli"
+            mkdir -p "$cli_dir"
+            curl --fail --silent --show-error --location --retry 3 -o "$cli_dir/codecov" https://cli.codecov.io/latest/linux/codecov
+            curl --fail --silent --show-error --location --retry 3 -o "$cli_dir/codecov.SHA256SUM" https://cli.codecov.io/latest/linux/codecov.SHA256SUM
+            (cd "$cli_dir" && sha256sum --check --strict codecov.SHA256SUM)
+            chmod +x "$cli_dir/codecov"
+            # Build.SourceBranch is refs/pull/<n>/merge for GitHub PRs; Codecov
+            # tracks the PR source branch instead.
+            branch="${SYSTEM_PULLREQUEST_SOURCEBRANCH:-$(Build.SourceBranch)}"
+            branch="${branch#refs/heads/}"
+            "$cli_dir/codecov" --verbose upload-process --fail-on-error --disable-search \
+              --git-service github -t "$CODECOV_TOKEN" -B "$branch" \
+              -f "$(Build.SourcesDirectory)/target/cobertura.xml"
+          condition: and(succeeded(), eq(variables['coverageMerged'], 'true'))
+          continueOnError: true
+          displayName: Upload merged coverage to Codecov
+          env:
+            CODECOV_TOKEN: $(CODECOV_TOKEN)
 
 - ${{ if eq(parameters.includeInfraStages, true) }}:
   # Long-haul BCP test stage (30 minutes)

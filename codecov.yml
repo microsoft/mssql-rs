@@ -1,0 +1,19 @@
+# Codecov settings: https://docs.codecov.com/docs/codecov-yaml
+#
+# Coverage comes from the Merge Coverage stage of the ADO PR validation pipeline
+# (.pipeline/templates/validation-stages.yml), which uploads one merged
+# Cobertura report whose file paths are already repo-root relative.
+coverage:
+  status:
+    # Reporting-only, like the existing diff-cover and ADO coverage checks.
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        target: 85%
+        informational: true
+
+comment:
+  layout: "condensed_header, diff, files"
+  require_changes: false

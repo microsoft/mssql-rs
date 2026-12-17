@@ -76,6 +76,7 @@ stages:
       poolName: RUST-PUBLIC-X64-WUS3
       armPoolName: RUST-PUBLIC-ARM64-WUS3
       utilPoolName: RUST-PUBLIC-UTIL-WUS3
+      uploadCodecov: true
     ${{ else }}:
       poolName: RUST-X64-WUS3
       armPoolName: RUST-ARM64-WUS3
