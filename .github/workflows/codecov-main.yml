@@ -1,0 +1,143 @@
+name: Codecov main baseline
+
+# Gives Codecov a report for each main commit without building or testing it
+# again. Coverage is produced only by ADO PR validation (definition 2267 in
+# SqlClientDrivers/public), whose Merge Coverage stage publishes the merged
+# Cobertura report as the CoberturaCoverage_<stage attempt>_<job attempt>
+# artifact. When a PR merges, this workflow finds that PR's last successful
+# build for its final head commit and uploads the same report for the new main
+# commit, so later PRs have a base to compare against.
+#
+# The ADO build ran on refs/pull/<n>/merge, i.e. the PR merged into main as it
+# was then. If main moved before the merge, the report can be slightly off for
+# the lines that changed in between.
+#
+# Direct pushes, PRs whose validation build was skipped (for example docs-only
+# changes) and builds without a coverage artifact are skipped with a notice.
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: codecov-main-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 15
+    steps:
+      - name: Find the merged PR
+        id: pr
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data: pulls } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              ...context.repo, commit_sha: context.sha
+            });
+            const pr = pulls.find(p => p.merged_at && p.merge_commit_sha === context.sha);
+            if (!pr) {
+              core.notice(`No merged PR has ${context.sha} as its merge commit; skipping the Codecov upload.`);
+              core.setOutput('found', 'false');
+              return;
+            }
+            core.setOutput('found', 'true');
+            core.setOutput('number', String(pr.number));
+            core.setOutput('head_sha', pr.head.sha);
+
+      - name: Download the PR's merged coverage from ADO
+        id: ado
+        if: steps.pr.outputs.found == 'true'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        shell: python
+        run: |
+          import io, json, os, re, sys, urllib.parse, urllib.request, zipfile
+
+          base = "https://dev.azure.com/SqlClientDrivers/public/_apis/build"
+          number, head = os.environ["PR_NUMBER"], os.environ["PR_HEAD_SHA"]
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=60) as response:
+                  return response.read()
+
+          def output(**values):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  for key, value in values.items():
+                      out.write(f"{key}={value}\n")
+
+          query = urllib.parse.urlencode({
+              "definitions": 2267,
+              "branchName": f"refs/pull/{number}/merge",
+              "statusFilter": "completed",
+              "queryOrder": "queueTimeDescending",
+              "$top": 50,
+              "api-version": "7.1",
+          })
+          builds = json.loads(get(f"{base}/builds?{query}"))["value"]
+          # A build skipped as a duplicate of an earlier one for the same head has
+          # no coverage artifact, so keep looking at older builds of that head.
+          for build in builds:
+              if build.get("result") not in ("succeeded", "partiallySucceeded"):
+                  continue
+              if build.get("triggerInfo", {}).get("pr.sourceSha") != head:
+                  continue
+              artifacts = json.loads(get(f"{base}/builds/{build['id']}/artifacts?api-version=7.1"))["value"]
+              attempts = []
+              for artifact in artifacts:
+                  match = re.fullmatch(r"CoberturaCoverage_(\d+)_(\d+)", artifact["name"])
+                  if match:
+                      attempts.append(((int(match[1]), int(match[2])), artifact))
+              if not attempts:
+                  continue
+              artifact = max(attempts, key=lambda item: item[0])[1]
+              archive = zipfile.ZipFile(io.BytesIO(get(artifact["resource"]["downloadUrl"])))
+              name = next(n for n in archive.namelist() if n.endswith("/cobertura.xml"))
+              path = os.path.join(os.environ["RUNNER_TEMP"], "cobertura.xml")
+              with open(path, "wb") as report:
+                  report.write(archive.read(name))
+              print(f"Using {artifact['name']} from ADO build {build['id']} ({build['_links']['web']['href']})")
+              output(found="true", build_id=build["id"], report=path)
+              sys.exit(0)
+
+          print(f"::notice::No successful ADO build of PR #{number} at {head} has a coverage artifact; skipping the Codecov upload.")
+          output(found="false")
+
+      - name: Check out the main commit
+        if: steps.ado.outputs.found == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Upload to Codecov for the main commit
+        if: steps.ado.outputs.found == 'true'
+        timeout-minutes: 10
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+          REPORT: ${{ steps.ado.outputs.report }}
+          BUILD_ID: ${{ steps.ado.outputs.build_id }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CODECOV_TOKEN" ]]; then
+            echo "::warning::The CODECOV_TOKEN secret is not set; skipping the Codecov upload."
+            exit 0
+          fi
+          cli_dir="$RUNNER_TEMP/codecov-cli"
+          mkdir -p "$cli_dir"
+          curl_opts=(--fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 60 --retry-max-time 180)
+          curl "${curl_opts[@]}" -o "$cli_dir/codecov" https://cli.codecov.io/latest/linux/codecov
+          curl "${curl_opts[@]}" -o "$cli_dir/codecov.SHA256SUM" https://cli.codecov.io/latest/linux/codecov.SHA256SUM
+          (cd "$cli_dir" && sha256sum --check --strict codecov.SHA256SUM)
+          chmod +x "$cli_dir/codecov"
+          "$cli_dir/codecov" --verbose upload-process --fail-on-error --disable-search \
+            --git-service github -r "$GITHUB_REPOSITORY" -t "$CODECOV_TOKEN" \
+            -C "$GITHUB_SHA" -B main -n "pr-${PR_NUMBER}-ado-${BUILD_ID}" -f "$REPORT"

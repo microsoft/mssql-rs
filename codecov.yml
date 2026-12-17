@@ -2,12 +2,15 @@
 #
 # Coverage comes from the Merge Coverage stage of the ADO PR validation pipeline
 # (.pipeline/templates/validation-stages.yml), which uploads one merged
-# Cobertura report whose file paths are already repo-root relative.
+# Cobertura report whose file paths are already repo-root relative. Main gets
+# no build of its own: .github/workflows/codecov-main.yml re-uploads each
+# merged PR's report for its main commit, which is the base later PRs use.
 coverage:
   status:
-    # Only patch (diff) coverage is reported: main CI uploads no coverage, so
-    # there is no base for a project status to compare against.
-    project: off
+    # Reporting-only: neither status blocks a merge.
+    project:
+      default:
+        informational: true
     patch:
       default:
         target: 85%
@@ -16,5 +19,6 @@ coverage:
 comment:
   layout: "condensed_header, diff, files"
   require_changes: false
-  # Post even though the base commit on main has no report.
+  # Post even when the base commit has no report: a direct push, a docs-only
+  # PR that skipped validation, or a base older than the first main upload.
   require_base: false
