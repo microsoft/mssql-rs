@@ -1737,6 +1737,58 @@ async fn sync_rpc_tail_leaves_an_unbuffered_return_value_type_to_async() {
     assert_eq!(values[0].param_name, "@text");
 }
 
+/// With no batch open `close_query` does no I/O; `try_close_query` does the
+/// same reset without a runtime, and unlike `try_abandon_query` keeps the
+/// parameter-array results the caller has yet to collect.
+#[tokio::test]
+async fn try_close_query_resets_a_finished_request_like_close_query() {
+    fn finished_client() -> TdsClient {
+        let mut client = create_test_client();
+        client.batch_error_mode = BatchErrorMode::Continue;
+        client.interrupted_read_settled = true;
+        client.last_result_row_count = Some(3);
+        client.prepared_batch = Some(Box::new(PreparedBatchReadState {
+            current: None,
+            remaining: Vec::new().into_iter(),
+            completed: Vec::new(),
+            discarded: None,
+        }));
+        client
+    }
+    fn closed_state(client: &TdsClient) -> String {
+        format!(
+            "{:?} {} {:?} {} {}",
+            client.batch_error_mode,
+            client.interrupted_read_settled,
+            client.last_result_row_count,
+            client.prepared_batch.is_some(),
+            client.has_open_batch(),
+        )
+    }
+
+    let mut sync_client = finished_client();
+    assert_eq!(sync_client.try_close_query(), CursorPoll::Ready(()));
+    let mut async_client = finished_client();
+    async_client.close_query().await.unwrap();
+
+    assert_eq!(closed_state(&sync_client), closed_state(&async_client));
+    assert_eq!(sync_client.batch_error_mode, BatchErrorMode::Abort);
+    assert!(!sync_client.interrupted_read_settled);
+    assert_eq!(sync_client.last_result_row_count, None);
+    assert!(sync_client.prepared_batch.is_some());
+}
+
+#[test]
+fn try_close_query_leaves_an_open_batch_to_close_query() {
+    let mut client = create_test_client();
+    client.execution_context.set_has_open_batch(true);
+    client.batch_error_mode = BatchErrorMode::Continue;
+
+    assert_eq!(client.try_close_query(), CursorPoll::Pending);
+    assert!(client.has_open_batch());
+    assert_eq!(client.batch_error_mode, BatchErrorMode::Continue);
+}
+
 #[tokio::test]
 async fn sync_cursor_claims_cancelled_parked_rows_like_async() {
     for synchronous in [false, true] {

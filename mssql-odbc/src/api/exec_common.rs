@@ -2195,8 +2195,11 @@ pub(super) fn finish_execute(
     if !has_result_set {
         // DDL / DML (last / only statement): drain trailing DONE tokens and
         // return to idle so the statement can re-execute without an explicit
-        // close.
-        if let Err(e) = dbc.runtime.block_on(client.close_query()) {
+        // close. The batch is already closed here, so this needs no I/O.
+        let closed = client
+            .try_close_query()
+            .resolve(|| dbc.runtime.block_on(client.close_query()));
+        if let Err(e) = closed {
             error!(%e, "{op}: failed to drain after DDL/DML");
             return fail_with_tds(dbc, stmt, statement_handle, client, &e);
         }
@@ -3030,6 +3033,98 @@ mod tests {
             assert!(stmt.inner.lock().unwrap().pending_output_params.is_none());
             assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
         }
+    }
+
+    #[test]
+    fn finish_execute_closes_a_finished_last_dml_statement_with_its_outputs() {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{SQL_C_SLONG, SQL_PARAM_OUTPUT};
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{done_with_count, info, return_status, return_value};
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        // A single UPDATE, as SQLExecDirect sends it.
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut client =
+            tds_client_from_tokens(vec![info(50000, 10, "after update"), done_with_count(1)]);
+        dbc.runtime
+            .block_on(client.execute("UPDATE t SET v = v + 1".to_owned(), ()))
+            .unwrap();
+        assert!(!client.has_open_batch());
+        let client = lease_for_test(dbc, h.stmt, client);
+        assert_eq!(
+            finish_execute(dbc, stmt, h.stmt, client, "SQLExecDirectW"),
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.row_count, 1);
+            assert!(state.pending_row_counts.is_empty());
+            assert!(state.has_state(STMT_STATE_EXEC_CONTEXT));
+            assert!(!state.has_state(STMT_STATE_CURSOR_OPEN | STMT_STATE_EXEC_STARTED));
+            assert_eq!(state.diag_records.len(), 1);
+            assert_eq!(state.diag_records[0].native_error, 50000);
+        }
+
+        // An RPC whose only result is its output parameters and return status.
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut buffers = [-1i32; 2];
+        let mut lengths = [-1; 2];
+        for (index, (buffer, length)) in buffers.iter_mut().zip(&mut lengths).enumerate() {
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter(
+                        h.stmt,
+                        u16::try_from(index + 1).unwrap(),
+                        SQL_PARAM_OUTPUT,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        std::ptr::from_mut(buffer).cast(),
+                        4,
+                        length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        stmt.inner.lock().unwrap().call_returns_status = true;
+        let mut client = tds_client_from_tokens(vec![
+            return_status(17),
+            return_value(ReturnValue {
+                param_ordinal: 0,
+                param_name: "@P2".to_owned(),
+                value: ColumnValues::Int(73),
+                column_metadata: Box::new(int_columns(1).remove(0)),
+                status: ReturnValueStatus::OutputParam,
+            }),
+            done_proc_no_more(),
+        ]);
+        dbc.runtime
+            .block_on(client.execute("{? = call p(?)}".to_owned(), ()))
+            .unwrap();
+        assert!(!client.has_open_batch());
+        let client = lease_for_test(dbc, h.stmt, client);
+        assert_eq!(
+            finish_execute(dbc, stmt, h.stmt, client, "SQLExecute"),
+            SQL_SUCCESS
+        );
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+        assert_eq!(buffers, [17, 73]);
+        assert_eq!(lengths, [4, 4]);
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.row_count, -1);
+        assert!(state.pending_output_params.is_none());
+        assert!(state.diag_records.is_empty());
     }
 
     #[test]
