@@ -42,8 +42,22 @@ base="${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}"
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 classifier="${script_dir}/../sql-host/consumer-state.py"
 
+# Seconds left before the deadline, at least 1, so no request or sleep
+# outlives MAX_LIFETIME.
+left() {
+    local n=$(( deadline - $(date +%s) ))
+    [ "${n}" -gt 0 ] || n=1
+    echo "${n}"
+}
+
+clip() {
+    local l
+    l="$(left)"
+    [ "$1" -lt "${l}" ] && echo "$1" || echo "${l}"
+}
+
 fetch() {
-    curl -sS -f --connect-timeout 10 --max-time 60 -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+    curl -sS -f --connect-timeout "$(clip 10)" --max-time "$(clip 60)" -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
         -H "Accept: application/json" "$1"
 }
 
@@ -58,7 +72,7 @@ while :; do
     if ! artifacts="$(fetch "${base}/artifacts?api-version=7.1")" \
             || ! timeline="$(fetch "${base}/timeline?api-version=7.1")"; then
         echo "WARN: build API request failed; retrying." >&2
-        sleep "${POLL_INTERVAL_SECONDS}"
+        sleep "$(clip "${POLL_INTERVAL_SECONDS}")"
         continue
     fi
     report="$(printf '{"timeline":%s,"artifacts":%s}' "${timeline}" "${artifacts}" \
@@ -87,5 +101,5 @@ while :; do
         echo "Consumer succeeded."
         exit 0
     fi
-    sleep "${POLL_INTERVAL_SECONDS}"
+    sleep "$(clip "${POLL_INTERVAL_SECONDS}")"
 done
