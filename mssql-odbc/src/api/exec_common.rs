@@ -1925,8 +1925,24 @@ pub(super) fn build_tvp_dae_params(
     Ok(staged)
 }
 
+/// Built without `core::fmt`: execution names every bound parameter, and the
+/// formatter dominated profiles of wide parameter lists.
 pub(super) fn parameter_name(index: usize) -> String {
-    format!("@P{}", index + 1)
+    let mut ordinal = index + 1;
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (ordinal % 10) as u8;
+        ordinal /= 10;
+        if ordinal == 0 {
+            break;
+        }
+    }
+    let mut name = String::with_capacity(2 + digits.len() - start);
+    name.push_str("@P");
+    name.extend(digits[start..].iter().copied().map(char::from));
+    name
 }
 
 pub(super) fn finish_execute_with_param_warning(
@@ -2355,6 +2371,13 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::ffi::c_void;
+
+    #[test]
+    fn parameter_name_matches_decimal_ordinal() {
+        for index in [0, 8, 9, 98, 99, 2099, usize::MAX - 1] {
+            assert_eq!(parameter_name(index), format!("@P{}", index + 1));
+        }
+    }
 
     // The success path of `try_claim_idle_client` needs a real `TdsClient`,
     // which unit tests can't construct; these cover the guard branches (each
