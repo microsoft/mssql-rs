@@ -7,16 +7,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::*;
 use crate::async_errors::OperationalError;
 use crate::async_handle::{CLOSE_TIMEOUT, CloseMode};
+use crate::connection_key::prepare_exact_token_connection;
 use crate::pool::connection::{
-    AuthBinding, AuthMetadata, ConnectSpec, OpenedConnection, PoolKey, TokenExpiry,
+    AuthBinding, AuthMetadata, ConnectSpec, OpenedConnection, PoolKey, ResolvedAccessToken,
+    TokenExpiry,
 };
 use crate::pool::error::OpenError;
 use async_trait::async_trait;
 use mssql_tds::connection::client_context::ClientContext;
 use mssql_tds::core::CancelHandle;
 use mssql_tds::test_client_support::{
-    done_no_more, env_change_reset_connection, tds_client_from_tokens_capturing,
+    ScriptedToken, done_more_with_count, done_no_more, env_change_reset_connection,
+    tds_client_from_tokens_capturing, tds_client_from_tokens_gated,
 };
+use tokio::sync::Semaphore;
 
 struct Factory {
     clients: Mutex<VecDeque<OpenedConnection>>,
@@ -49,6 +53,75 @@ fn manager() -> AsyncPoolManager {
     let manager = AsyncPoolManager::new(config.clone()).unwrap();
     manager.enable(config).unwrap();
     manager
+}
+
+fn prepared_exact(
+    token_id: u8,
+    expires_on: Option<chrono::DateTime<chrono::Utc>>,
+    application_name: &str,
+) -> (PoolKey, ConnectSpec) {
+    let mut context = ClientContext::with_data_source("tcp:localhost,1433"); // DevSkim: ignore DS162092 -- Scripted pool tests use a nonconnecting context.
+    context.connect_retry_count = 0;
+    context.application_name = application_name.into();
+    prepare_exact_token_connection(
+        context,
+        ResolvedAccessToken::new(
+            String::from_utf8(vec![b'a' + token_id; 32]).unwrap(),
+            expires_on,
+        )
+        .unwrap(),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .into_parts()
+}
+
+fn exact_opened(
+    client: mssql_tds::connection::tds_client::TdsClient,
+    spec: &ConnectSpec,
+) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec.expected_auth().clone(),
+            expiry: spec.exact_token_expiry().unwrap().clone(),
+        },
+    )
+}
+
+fn exact_factory(
+    spec: &ConnectSpec,
+    tokens: Vec<ScriptedToken>,
+    destroyed: Arc<AtomicUsize>,
+) -> Factory {
+    let permits = tokens.len();
+    Factory {
+        clients: Mutex::new(VecDeque::from([exact_opened(
+            tds_client_from_tokens_gated(tokens, Arc::new(Semaphore::new(permits)), destroyed),
+            spec,
+        )])),
+        calls: AtomicUsize::new(0),
+    }
+}
+
+async fn acquire_exact(
+    manager: &AsyncPoolManager,
+    key: PoolKey,
+    spec: &ConnectSpec,
+    factory: &Factory,
+) -> crate::pool::session::PoolLease {
+    manager
+        .acquire(
+            key,
+            spec,
+            factory,
+            isolation(None).unwrap(),
+            AcquireControl::from_timeout(Instant::now(), CLOSE_TIMEOUT, CancellationToken::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 #[test]
@@ -176,6 +249,83 @@ asyncio.run(run())
         )
         .unwrap();
     });
+}
+
+#[tokio::test]
+async fn prepared_exact_token_rotation_composes_family_from_physical_settings() {
+    let manager = manager();
+    let (first_key, first_spec) = prepared_exact(1, None, "application");
+    let (rotated_key, rotated_spec) = prepared_exact(2, None, "application");
+    let (expiry_key, expiry_spec) = prepared_exact(
+        2,
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        "application",
+    );
+    let (isolated_key, isolated_spec) = prepared_exact(3, None, "other-application");
+    assert_ne!(first_key, rotated_key);
+    assert_ne!(rotated_key, expiry_key);
+    assert_ne!(first_key, isolated_key);
+    let first_destroyed = Arc::new(AtomicUsize::new(0));
+    let first_factory = exact_factory(&first_spec, vec![done_no_more()], first_destroyed.clone());
+    acquire_exact(&manager, first_key, &first_spec, &first_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+
+    let isolated_destroyed = Arc::new(AtomicUsize::new(0));
+    let isolated_factory = exact_factory(
+        &isolated_spec,
+        vec![
+            done_no_more(),
+            env_change_reset_connection(),
+            done_more_with_count(0),
+            done_no_more(),
+        ],
+        isolated_destroyed.clone(),
+    );
+    acquire_exact(
+        &manager,
+        isolated_key.clone(),
+        &isolated_spec,
+        &isolated_factory,
+    )
+    .await
+    .return_quiescent()
+    .unwrap();
+
+    let rotated_destroyed = Arc::new(AtomicUsize::new(0));
+    let rotated_factory = exact_factory(
+        &rotated_spec,
+        vec![done_no_more()],
+        rotated_destroyed.clone(),
+    );
+    acquire_exact(&manager, rotated_key, &rotated_spec, &rotated_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(first_destroyed.load(Ordering::SeqCst), 1);
+
+    let expiry_factory = exact_factory(
+        &expiry_spec,
+        vec![done_no_more()],
+        Arc::new(AtomicUsize::new(0)),
+    );
+    acquire_exact(&manager, expiry_key, &expiry_spec, &expiry_factory)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(rotated_destroyed.load(Ordering::SeqCst), 1);
+
+    let isolated_hit = Factory {
+        clients: Mutex::new(VecDeque::new()),
+        calls: AtomicUsize::new(0),
+    };
+    acquire_exact(&manager, isolated_key, &isolated_spec, &isolated_hit)
+        .await
+        .return_quiescent()
+        .unwrap();
+    assert_eq!(isolated_hit.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(isolated_destroyed.load(Ordering::SeqCst), 0);
 }
 
 #[test]

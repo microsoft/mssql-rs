@@ -499,6 +499,8 @@ fn connection_descriptor(
             &context.user_agent.library_name,
             &context.user_agent.driver_version,
             &context.user_agent.runtime,
+            context.user_agent.application_id,
+            context.user_agent.driver_properties,
         ),
     ))
     .map_err(|_| invalid_options())

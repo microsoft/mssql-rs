@@ -749,6 +749,12 @@ fn exact_token_key_partitions_every_admitted_physical_setting() {
         ("user_agent_runtime", |context| {
             context.user_agent.runtime = "different-runtime".into()
         }),
+        ("user_agent_application_id", |context| {
+            context.user_agent.application_id = 1
+        }),
+        ("user_agent_driver_properties", |context| {
+            context.user_agent.driver_properties = 1
+        }),
     ];
     for (field, mutate) in cases {
         let mut context = exact_context();
