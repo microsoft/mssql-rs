@@ -258,12 +258,12 @@ impl TdsClient {
             Ok(()) => writer.finish().await,
             Err(error) => Err(error),
         };
-        let message = writer.take_message();
+        let send_incomplete = writer.take_message().send_incomplete();
         drop(writer);
         let rows_written = match write_result {
             Ok(rows_written) => rows_written,
             Err(original_error) => {
-                if message.send_incomplete() {
+                if send_incomplete {
                     // Neither ATTENTION nor TLS shutdown is safe after a
                     // partially written packet.
                     self.retire_without_writing();
