@@ -1430,20 +1430,36 @@ def test_idle_client_retains_no_owned_credential(context, monkeypatch):
 
 @pytest.mark.parametrize("disabled", [False, True])
 @pytest.mark.parametrize(
-    "failure",
+    "failure, provider",
     [
-        "get-token", "constructor", "close", "spoofed-tenant", "token-property",
-        "expiry-property", "spoofed-validation-type", "spoofed-validation-value",
+        ("get-token", "managed-identity"),
+        ("constructor", "managed-identity"),
+        ("close", "managed-identity"),
+        ("spoofed-tenant", "managed-identity"),
+        ("token-property", "managed-identity"),
+        ("expiry-property", "managed-identity"),
+        ("spoofed-validation-type", "managed-identity"),
+        ("spoofed-validation-value", "managed-identity"),
+        ("get-token", "service-principal"),
     ],
 )
 def test_provider_failure_redacts_the_complete_exception_chain(
-    context, server, builtin_sdk, monkeypatch, disabled, failure
+    context, server, builtin_sdk, monkeypatch, disabled, failure, provider
 ):
     read_properties = []
+    messages = []
+    sdk_secret = "sdk-client-secret-sentinel"
+    connection_secret = "connection-option-secret-sentinel"
+    is_service_principal = provider == "service-principal"
+    secret_suffix = f": {sdk_secret}" if is_service_principal else ""
+
+    class Logger:
+        def py_core_log(self, _level, message, _module, _line):
+            messages.append(message)
 
     def fail():
         try:
-            raise RuntimeError("private-sdk-inner-diagnostic")
+            raise RuntimeError(f"private-sdk-inner-diagnostic{secret_suffix}")
         except RuntimeError as cause:
             error_type, message = {
                 "spoofed-tenant": (ValueError, "Entra authority tenant changed"),
@@ -1453,10 +1469,10 @@ def test_provider_failure_redacts_the_complete_exception_chain(
                 "spoofed-validation-value": (
                     ValueError, "Async token provider returned an empty token"
                 ),
-            }.get(failure, (ValueError, "private-sdk-diagnostic"))
+            }.get(failure, (ValueError, f"private-sdk-diagnostic{secret_suffix}"))
             error = error_type(message)
             if hasattr(error, "add_note"):
-                error.add_note("private-sdk-note")
+                error.add_note(f"private-sdk-note{secret_suffix}")
             if failure == "close":
                 raise error
             raise error from cause
@@ -1496,19 +1512,54 @@ def test_provider_failure_redacts_the_complete_exception_chain(
             builtin_sdk.close_hook = close
 
         builtin_sdk.get_hook = token
+        connection_context = (
+            service_principal_context(server, credential=connection_secret)
+            if is_service_principal
+            else context
+        )
+        connect_with_pool = (
+            pooled_service_principal_connect if is_service_principal else pooled_connect
+        )
         async with identity_pool() as active:
             if disabled:
                 active.disable()
             with pytest.raises(mssql_py_core.OperationalError) as caught:
-                await pooled_connect(context, active)
+                await connect_with_pool(connection_context, active, python_logger=Logger())
+            assert server.get_last_access_token() is None
+            if is_service_principal:
+                failed_credential = builtin_sdk.instances[0]
+                assert failed_credential.kwargs["client_secret"] == connection_secret
+                assert failed_credential.close_calls == 1
+                assert failed_credential.close_finished
+                assert messages
+                failure_logs = "\n".join(messages)
+                for secret in (sdk_secret, connection_secret):
+                    assert secret not in failure_logs
+
+                async def recover(instance):
+                    return valid_token(instance)
+
+                builtin_sdk.get_hook = recover
+                connection = await connect_with_pool(
+                    connection_context, active, python_logger=Logger()
+                )
+                await select_one(connection)
+                await connection.close()
+                assert failed_credential.close_calls == 1
         rendered = "".join(traceback.format_exception(caught.value))
         assert "private-sdk-" not in rendered
         assert "Entra authority tenant changed" not in rendered
         assert isinstance(caught.value.__cause__, RuntimeError)
         assert str(caught.value.__cause__) == "Async Entra credential provider failed"
-        assert server.get_last_access_token() is None
         if failure != "constructor":
+            assert builtin_sdk.instances[0].close_calls == 1
             assert builtin_sdk.instances[0].close_finished
+        if is_service_principal:
+            for secret in (sdk_secret, connection_secret):
+                assert secret not in rendered
+            assert len(builtin_sdk.instances) == 2
+            assert builtin_sdk.instances[1].close_calls == 1
+            assert builtin_sdk.instances[1].close_finished
         if failure in ("token-property", "expiry-property"):
             assert read_properties == (
                 ["token"] if failure == "token-property" else ["token", "expires_on"]
