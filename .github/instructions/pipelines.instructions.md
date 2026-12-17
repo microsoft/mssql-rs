@@ -47,6 +47,8 @@ When moving existing steps behind a compile-time branch, keep the tests for the 
 
 When setup runs a process as a different user, ask whether teardown can read its control files with the job's permissions and verify termination independently of the signal's exit status. Test unreadable and malformed control files, a process that exits after signaling, and one that survives the bounded wait. A failure must not skip unrelated cleanup.
 
+Do not signal a persisted PID without checking that it still identifies the process started by this job. Test PID reuse before the first signal and between graceful and forced termination. Before mounting a downloaded disk image or running its tools, verify a pinned digest from the publisher; test that a mismatched download cannot reach the mount.
+
 When a template opts a step into a check through an environment variable that a script reads, testing the YAML that sets the variable and the checker it eventually runs proves nothing about the script in between. Ask: if the script's branch that calls the checker were deleted, would any test fail? Run the real script with its tools stubbed, once with the variable set and once unset. Assert the exact checker arguments (including the report path), that a failing checker fails the step, and that nothing runs when the variable is unset.
 
 In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.

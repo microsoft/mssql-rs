@@ -1675,13 +1675,24 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
     phases = [step["parameters"] for step in steps if step.get("template") == "macos-vpn-template.yml"]
     assert [phase["phase"] for phase in phases] == ["request", "connect", "teardown"]
     assert phases[1]["sqlInstanceId"] == host["instanceId"]
+    tests = next(step for step in steps if step.get("displayName") == "Run mssql-python tests")
+    assert phases[1]["connectCondition"] == tests["condition"]
     for phase in phases:
         assert phase["sentinelName"] == consumer["sentinel"] == signer["consumerSentinel"]
         assert phase["clientId"] == signer["clientId"]
-    teardown = load_template("macos-vpn-template.yml")["steps"]
+    vpn_steps = load_template("macos-vpn-template.yml")["steps"]
+    [endpoint, connect] = next(
+        entry["${{ if eq(parameters.phase, 'connect') }}"]
+        for entry in vpn_steps if "${{ if eq(parameters.phase, 'connect') }}" in entry
+    )
+    assert endpoint["condition"] == connect["condition"] == "${{ parameters.connectCondition }}"
+    hosted = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, False)
+    join = next(step for step in hosted if step.get("displayName") == "Wait for Colima and SQL Server")
+    assert endpoint["timeoutInMinutes"] == join["timeoutInMinutes"]
+    assert int(endpoint["env"]["MAX_WAIT_SECONDS"]) == int(join["script"].rsplit(" ", 1)[1])
     [disconnect, stage, publish] = next(
         entry["${{ if eq(parameters.phase, 'teardown') }}"]
-        for entry in teardown
+        for entry in vpn_steps
         if "${{ if eq(parameters.phase, 'teardown') }}" in entry
     )
     assert disconnect["script"] == "bash .pipeline/scripts/vpn/disconnect.sh"

@@ -129,6 +129,7 @@ steps:
   - template: macos-vpn-template.yml
     parameters:
       phase: connect
+      connectCondition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
       clientId: py_macos
       sqlInstanceId: macos_py
       sentinelName: py_macos

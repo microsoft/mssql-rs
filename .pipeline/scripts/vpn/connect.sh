@@ -19,7 +19,7 @@
 #   CERT_WAIT_SECONDS   default 900; the signer starts long before the mac
 #                       build ends, so this only covers a slow signer.
 #   VPN_UP_SECONDS      default 120
-#   TUNNELBLICK_URL     Fallback when brew cannot install openvpn.
+#   TUNNELBLICK_URL     Mirror of the pinned fallback disk image.
 
 set -euo pipefail
 
@@ -27,6 +27,8 @@ set -euo pipefail
 
 # shellcheck source=.pipeline/scripts/vpn/artifact-lib.sh
 . "$(dirname "$0")/artifact-lib.sh"
+# shellcheck source=.pipeline/scripts/vpn/process-lib.sh
+. "${BASH_SOURCE[0]%/*}/process-lib.sh"
 
 vpn_check_name "${CERT_ARTIFACT_NAME}"
 VPN_CLIENT_PREFIX="${VPN_CLIENT_PREFIX:-192.168.125.}"
@@ -91,14 +93,25 @@ fi
 if [ -z "${openvpn_bin}" ] || [ ! -x "${openvpn_bin}" ]; then
     echo "Homebrew openvpn unavailable; falling back to Tunnelblick's bundled binary."
     curl -sS -f -L --connect-timeout 10 --max-time 600 -o "${VPN_KEY_DIR}/Tunnelblick.dmg" "${TUNNELBLICK_URL}"
+    # Published checksum: https://github.com/Tunnelblick/Tunnelblick/releases/tag/v4.0.1
+    if ! (cd "${VPN_KEY_DIR}" &&
+        printf '%s  Tunnelblick.dmg\n' 403b0e9bb110dd9ce3251d8921cb81751e195623e6b579847b1db6fbb2e44031 |
+            shasum -a 256 -c -); then
+        echo "##vso[task.logissue type=error]Tunnelblick disk image failed SHA-256 verification." >&2
+        exit 1
+    fi
     hdiutil attach "${VPN_KEY_DIR}/Tunnelblick.dmg" -mountpoint "${VPN_KEY_DIR}/tunnelblick" -nobrowse -quiet
     openvpn_bin="${VPN_KEY_DIR}/tunnelblick/Tunnelblick.app/Contents/Resources/openvpn/default"
 fi
 "${openvpn_bin}" --version | head -n 1
 
+pidfile="${VPN_KEY_DIR}/openvpn.pid"
 sudo "${openvpn_bin}" --config "${ovpn}" --daemon mssql-rs-vpn \
-    --writepid "${VPN_KEY_DIR}/openvpn.pid" --log "${VPN_KEY_DIR}/openvpn.log"
-echo "##vso[task.setvariable variable=VPN_STARTED]true"
+    --writepid "${pidfile}" --log "${VPN_KEY_DIR}/openvpn.log"
+if ! vpn_record_identity "${VPN_KEY_DIR}"; then
+    echo "##vso[task.logissue type=error]Could not identify the OpenVPN process started by this job." >&2
+    exit 1
+fi
 
 echo "=== Waiting for a ${VPN_CLIENT_PREFIX}x address ==="
 deadline=$(( $(date +%s) + VPN_UP_SECONDS ))

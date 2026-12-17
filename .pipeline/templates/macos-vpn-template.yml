@@ -35,6 +35,9 @@ parameters:
     default: ''
   - name: sentinelName
     type: string
+  - name: connectCondition
+    type: string
+    default: succeeded()
 
 steps:
   - ${{ if eq(parameters.phase, 'request') }}:
@@ -50,8 +53,11 @@ steps:
   - ${{ if eq(parameters.phase, 'connect') }}:
     - script: bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
       displayName: 'Wait for SQL host endpoint and credential'
+      condition: ${{ parameters.connectCondition }}
+      timeoutInMinutes: 60
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
+        MAX_WAIT_SECONDS: '3300'
         ARTIFACT_NAME: 'sql-ready-${{ parameters.sqlInstanceId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
         SENTINEL_ARTIFACT_NAME: '${{ parameters.sentinelName }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
         SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
@@ -64,6 +70,7 @@ steps:
 
     - script: bash .pipeline/scripts/vpn/connect.sh
       displayName: 'Connect VPN to SQL host'
+      condition: ${{ parameters.connectCondition }}
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
         CERT_ARTIFACT_NAME: 'vpn-cert-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
