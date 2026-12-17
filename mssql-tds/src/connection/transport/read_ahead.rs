@@ -126,6 +126,10 @@ impl Stream for ReadAheadStream {
     fn delimits_writes(&self) -> bool {
         self.inner.delimits_writes()
     }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.inner.enter_blocking_io()
+    }
 }
 
 #[cfg(test)]

@@ -600,6 +600,10 @@ impl<S: Stream> Stream for TlsOverTdsStream<S> {
     fn delimits_writes(&self) -> bool {
         self.wrapped_stream.delimits_writes()
     }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.wrapped_stream.enter_blocking_io()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -620,6 +624,10 @@ impl Stream for BufferedTdsStream {
 
     fn delimits_writes(&self) -> bool {
         self.tls_over_tds_stream.delimits_writes()
+    }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.tls_over_tds_stream.enter_blocking_io()
     }
 }
 

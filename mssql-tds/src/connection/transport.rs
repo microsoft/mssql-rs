@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 pub(crate) mod any_transport;
+/// EXPERIMENT (A0): post-login blocking TCP I/O.
+pub(crate) mod blocking_tcp;
 pub(crate) mod buffers;
 pub(crate) mod certificate_validator;
 pub(crate) mod colmetadata_cache;
