@@ -212,6 +212,35 @@ ODBC_TEST_F_MODES(ColAttributeLiveTest, InvalidColumnOrdinal, odbc_concurrency::
     SQLCloseCursor(stmt_);
 }
 
+// A result without columns is not a cursor specification: both drivers count
+// zero columns and report 07005 for a column field (msodbcsql's
+// SQLColAttributeW, sqlcdesc.cpp). unixODBC answers in state S4 itself with
+// 24000 (DriverManager/SQLColAttribute.c), before either driver runs.
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NoColumnResultIsNotCursorSpecification,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("DECLARE @unused INT");
+    {
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+#ifdef _WIN32
+        EXPECT_EQ(0, NumericAttr(stmt_, 1, SQL_DESC_COUNT));
+#endif
+        for (SQLUSMALLINT col : {static_cast<SQLUSMALLINT>(1), static_cast<SQLUSMALLINT>(2)}) {
+            SQLLEN value = 0;
+            SQLRETURN rc =
+                SQLColAttribute(stmt_, col, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
+            EXPECT_EQ(SQL_ERROR, rc) << "column " << col;
+#ifdef _WIN32
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07005");
+#else
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "24000");
+#endif
+        }
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+}
+
 // An identifier this driver does not report is rejected rather than answered
 // with a silent zero. msodbcsql reports a wider set, so only compare our leg.
 ODBC_TEST_F_MODES(ColAttributeLiveTest, UnknownFieldIdentifier, odbc_concurrency::kAllModes) {

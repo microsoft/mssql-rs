@@ -226,6 +226,38 @@ ODBC_TEST_F_MODES(DescribeColLiveTest, InvalidColumnOrdinal, odbc_concurrency::k
     SQLCloseCursor(stmt_);
 }
 
+// A result without columns is not a cursor specification, so ordinals past
+// zero report 07005 from both drivers (msodbcsql's GetIRDRec finds no
+// selection). unixODBC answers in state S4 itself with HY010
+// (DriverManager/SQLDescribeCol.c), before either driver runs.
+ODBC_TEST_F_MODES(DescribeColLiveTest, NoColumnResultIsNotCursorSpecification,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("DECLARE @unused INT");
+
+    SQLSMALLINT dataType = 0;
+    SQLULEN colSize = 0;
+    SQLSMALLINT decDigits = 0;
+    SQLSMALLINT nullable = 0;
+
+    {
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        for (SQLUSMALLINT ordinal : {SQLUSMALLINT{1}, SQLUSMALLINT{2}}) {
+            SCOPED_TRACE("ordinal=" + std::to_string(ordinal));
+            SQLRETURN rc = SQLDescribeCol(stmt_, ordinal, nullptr, 0, nullptr, &dataType,
+                                          &colSize, &decDigits, &nullable);
+            EXPECT_SQL_ERROR(rc);
+#ifdef _WIN32
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07005");
+#else
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY010");
+#endif
+        }
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+}
+
 ODBC_TEST_F_MODES(DescribeColLiveTest, DecimalAndNumericPrecisionAndScale,
                   odbc_concurrency::kAllModes) {
     ExecDirect(
