@@ -451,6 +451,10 @@ pub struct UserAgent {
     pub driver_version: String,
     /// Custom runtime details (e.g. `CPython 3.12.3`).
     pub runtime: String,
+    /// USERAGENT V2 middleware identifier. Zero means unknown; unregistered IDs are valid.
+    pub application_id: u16,
+    /// USERAGENT V2 feature bits defined by the driver. Defaults to zero.
+    pub driver_properties: u64,
 }
 
 impl Default for UserAgent {
@@ -459,6 +463,8 @@ impl Default for UserAgent {
             library_name: DEFAULT_LIBRARY_NAME.to_string(),
             driver_version: env!("CARGO_PKG_VERSION").to_string(),
             runtime: UNKNOWN_RUNTIME.to_string(),
+            application_id: 0,
+            driver_properties: 0,
         }
     }
 }
