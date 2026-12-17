@@ -425,8 +425,8 @@ resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
 (`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
 `https://index.crates.io/config.json`).
 
-Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
-jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+Wired as the first step of the `Azure Pipelines` macOS jobs: `Build_MacOS`,
+`Test_MacOS` (CI only, on ACES), and `Build_mssql_python_MacOS`
 (`.pipeline/templates/validation-stages.yml` /
 `test-mssql-python-macos-template.yml`), `MacOS_universal2`
 (`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
