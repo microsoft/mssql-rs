@@ -2,21 +2,30 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 #
-# sign-csr.sh — signer side. Runs inside AzureCLI@2 on a trusted x64 agent.
-# Waits for the macOS job's CSR, checks its CN, signs a short-lived clientAuth
-# certificate with the P2S root from Key Vault, and publishes the certificate
-# plus the OpenVPN profile template. The macOS job never talks to Key Vault
-# (the vault firewall does not admit ACES agents), and the root key is wiped
-# before this script returns.
+# sign-csr.sh — signer side, on a trusted x64 agent. Two phases, run as two
+# steps of the signer job:
+#
+#   sign-csr.sh wait   Plain script step; needs only System.AccessToken. Waits
+#                      for the macOS job's CSR, checks it, and sets the job
+#                      variable VPN_CSR_READY=true.
+#   sign-csr.sh sign   AzureCLI@2 step, run only when VPN_CSR_READY is true.
+#                      Signs a short-lived clientAuth certificate with the P2S
+#                      root from Key Vault and publishes it plus the OpenVPN
+#                      profile template.
+#
+# The wait can take over an hour, so it must not run inside AzureCLI@2: a
+# workload-identity-federation service connection's ID token lasts about 10
+# minutes, after which az cannot get a token for a new scope such as Key Vault
+# (AADSTS700024). The macOS job never talks to Key Vault (the vault firewall
+# does not admit ACES agents), and the root key is wiped before this returns.
 #
 # Required env:
-#   CSR_ARTIFACT_NAME, CERT_ARTIFACT_NAME
-#   EXPECTED_CN          Exact CN the CSR must carry.
-#   KEY_VAULT            Vault holding the root and the profile.
-#   ROOT_CERT_NAME       Key Vault certificate (exportable key) used as the CA.
-#   ROOT_ACTIVE_SECRET   Secret whose value is the root version to sign with.
-#   PROFILE_SECRET       Secret holding the .ovpn template (no cert, no key).
-#   plus the artifact-lib.sh env.
+#   CSR_ARTIFACT_NAME, EXPECTED_CN (Exact CN the CSR must carry), and the
+#   artifact-lib.sh env.
+#   sign also: CERT_ARTIFACT_NAME, KEY_VAULT (vault holding the root and the
+#   profile), ROOT_CERT_NAME (Key Vault certificate with exportable key, the
+#   CA), ROOT_ACTIVE_SECRET (secret whose value is the root version to sign
+#   with), PROFILE_SECRET (.ovpn template, no cert, no key).
 #
 # Optional env:
 #   CERT_VALIDITY_DAYS   default 1
@@ -27,39 +36,39 @@
 
 set -euo pipefail
 
-: "${CSR_ARTIFACT_NAME:?}" "${CERT_ARTIFACT_NAME:?}" "${EXPECTED_CN:?}"
-: "${KEY_VAULT:?}" "${ROOT_CERT_NAME:?}" "${ROOT_ACTIVE_SECRET:?}" "${PROFILE_SECRET:?}"
+phase="${1:-}"
+case "${phase}" in
+    wait|sign) ;;
+    *) echo "usage: sign-csr.sh wait|sign" >&2; exit 2 ;;
+esac
+
+: "${CSR_ARTIFACT_NAME:?}" "${EXPECTED_CN:?}"
 
 # shellcheck source=.pipeline/scripts/vpn/artifact-lib.sh
 . "$(dirname "$0")/artifact-lib.sh"
 
 vpn_check_name "${CSR_ARTIFACT_NAME}"
-vpn_check_name "${CERT_ARTIFACT_NAME}"
 vpn_check_name "${EXPECTED_CN}"
 
 CERT_VALIDITY_DAYS="${CERT_VALIDITY_DAYS:-1}"
 CSR_WAIT_SECONDS="${CSR_WAIT_SECONDS:-5400}"
+# The CSR holds no secret; it only has to survive from the wait step to the
+# sign step of the same job.
+csr_dir="${AGENT_TEMPDIRECTORY}/${CSR_ARTIFACT_NAME}"
 
-work="$(mktemp -d "${AGENT_TEMPDIRECTORY}/vpn-signer.XXXXXX")"
-chmod 700 "${work}"
-wipe() {
-    if [ -d "${work}" ]; then
-        find "${work}" -type f -exec sh -c 'command -v shred >/dev/null && shred -u "$1" || rm -f "$1"' _ {} \;
-        rm -rf "${work}"
+if [ "${phase}" = "wait" ]; then
+    echo "=== Waiting for CSR ${CSR_ARTIFACT_NAME} ==="
+    rc=0
+    vpn_wait_and_download "${CSR_ARTIFACT_NAME}" "${csr_dir}" "${CSR_WAIT_SECONDS}" "${ABORT_ARTIFACT_NAME:-}" || rc=$?
+    if [ "${rc}" -eq 2 ]; then
+        echo "##vso[task.logissue type=warning]The macOS job finished without requesting a certificate; nothing to sign."
+        exit 0
+    elif [ "${rc}" -ne 0 ]; then
+        exit "${rc}"
     fi
-}
-trap wipe EXIT
-
-echo "=== Waiting for CSR ${CSR_ARTIFACT_NAME} ==="
-rc=0
-vpn_wait_and_download "${CSR_ARTIFACT_NAME}" "${work}/csr" "${CSR_WAIT_SECONDS}" "${ABORT_ARTIFACT_NAME:-}" || rc=$?
-if [ "${rc}" -eq 2 ]; then
-    echo "##vso[task.logissue type=warning]The macOS job finished without requesting a certificate; nothing to sign."
-    exit 0
-elif [ "${rc}" -ne 0 ]; then
-    exit "${rc}"
 fi
-csr="$(find "${work}/csr" -type f -name client.csr | head -n 1)"
+
+csr="$(find "${csr_dir}" -type f -name client.csr 2>/dev/null | head -n 1)"
 if [ -z "${csr}" ]; then
     echo "ERROR: client.csr not found in ${CSR_ARTIFACT_NAME}." >&2
     exit 1
@@ -79,6 +88,25 @@ if [ -z "${bits}" ] || [ "${bits}" -lt 2048 ]; then
     exit 1
 fi
 echo "CSR accepted: ${subject} (${bits}-bit)."
+
+if [ "${phase}" = "wait" ]; then
+    echo "##vso[task.setvariable variable=VPN_CSR_READY]true"
+    exit 0
+fi
+
+: "${CERT_ARTIFACT_NAME:?}"
+: "${KEY_VAULT:?}" "${ROOT_CERT_NAME:?}" "${ROOT_ACTIVE_SECRET:?}" "${PROFILE_SECRET:?}"
+vpn_check_name "${CERT_ARTIFACT_NAME}"
+
+work="$(mktemp -d "${AGENT_TEMPDIRECTORY}/vpn-signer.XXXXXX")"
+chmod 700 "${work}"
+wipe() {
+    if [ -d "${work}" ]; then
+        find "${work}" -type f -exec sh -c 'command -v shred >/dev/null && shred -u "$1" || rm -f "$1"' _ {} \;
+        rm -rf "${work}"
+    fi
+}
+trap wipe EXIT
 
 echo "=== Reading root from ${KEY_VAULT} ==="
 vault_host="${KEY_VAULT}.vault.azure.net"
