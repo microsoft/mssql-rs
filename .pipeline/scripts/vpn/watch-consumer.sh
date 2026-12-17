@@ -43,7 +43,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 classifier="${script_dir}/../sql-host/consumer-state.py"
 
 fetch() {
-    curl -sS -f -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+    curl -sS -f --connect-timeout 10 --max-time 60 -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
         -H "Accept: application/json" "$1"
 }
 
