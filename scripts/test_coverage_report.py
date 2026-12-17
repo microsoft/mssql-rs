@@ -329,7 +329,6 @@ COVERAGE_OWNERS = {
     "CoberturaCoverageOdbcE2E_Linux": "Build_Linux",
     "CoberturaCoveragePython": "Build_Linux",
     "CoberturaCoveragePyCoreRust": "Build_Linux",
-    "CoberturaCoverageRust_MacOS": "Test_MacOS",
 }
 ATTEMPT = "$(coverageAttempt.value)"
 
@@ -415,11 +414,11 @@ def coverage_wiring():
     )
 
 
-@pytest.mark.parametrize("macos_attempt", ["1_2", "2_2"])
-def test_coverage_downloads_follow_each_producers_recorded_attempt(macos_attempt):
+@pytest.mark.parametrize("linux_attempt", ["1_2", "2_2"])
+def test_coverage_downloads_follow_each_producers_recorded_attempt(linux_attempt):
     wiring = coverage_wiring()
     assert wiring.merge["workspace"]["clean"] == "all"
-    outputs = {"Build_Windows": "1_1", "Build_Linux": "1_1", "Test_MacOS": macos_attempt}
+    outputs = {"Build_Windows": "1_1", "Build_Linux": linux_attempt}
 
     published = set()
     for owner, suffix in outputs.items():
@@ -562,9 +561,7 @@ def expected_sources(attempts):
     }
 
 
-@pytest.mark.parametrize("retried", [
-    "Build_Windows", "Build_Linux", pytest.param("Test_MacOS", id="partial_macos_retry"),
-])
+@pytest.mark.parametrize("retried", ["Build_Windows", "Build_Linux"])
 def test_job_retry_in_the_same_build_publishes_and_reports_its_coverage(tmp_path, monkeypatch, retried):
     build = SimulatedRetryBuild(tmp_path, monkeypatch)
     for owner in build.wiring.producers:

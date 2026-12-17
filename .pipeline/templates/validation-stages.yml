@@ -173,6 +173,32 @@ stages:
           sentinel: build_win_arm
       sqlImageTag: ${{ parameters.sqlImageTag }}
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
+  - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+    # ACES macOS agents cannot run Colima, so Test_MacOS reaches this host
+    # through the P2S VPN. The lifetime covers ACES queueing plus the build.
+    - template: sql-host-template.yml
+      parameters:
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        instanceId: macos
+        expectedConsumers:
+          - job: Test_MacOS.__default
+            sentinel: test_macos
+        sqlImageTag: ${{ parameters.sqlImageTag }}
+        maxLifetimeMinutes: 230
+        forceEncryption: false
+    - template: vpn-signer-template.yml
+      parameters:
+        clientId: test_macos
+        consumerSentinel: test_macos
+        consumerJob: Test_MacOS.__default
+        poolName: ${{ parameters.poolName }}
+        poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
+        serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
+        keyVault: ${{ parameters.vpnKeyVault }}
+        rootCertName: ${{ parameters.vpnRootCertName }}
+        rootActiveSecret: ${{ parameters.vpnRootActiveSecret }}
+        profileSecret: ${{ parameters.vpnProfileSecret }}
   - job: Build_Windows
     displayName: Build Windows
     # Driver tests push this job beyond the default 60-minute limit.
@@ -634,139 +660,93 @@ stages:
             ${{ if eq(parameters.macOSRemoteSql, true) }}:
               usePythonVersionTask: false
 
-  - job: Test_MacOS
-    displayName: Test MacOS
-    # Colima startup plus the Rust and ODBC suites can exceed 90m: build 188168
-    # reached ODBC test 72/78 with every completed case passing before cancellation.
-    # Keep per-test hang limits intact; this is the whole job's budget.
-    timeoutInMinutes: 120
-    pool:
-      ${{ if eq(parameters.macOSRemoteSql, true) }}:
+  # PR builds only compile macOS, in Build_MacOS. The macOS SQL suites run on
+  # CI, where ACES agents reach a remote SQL host over the P2S VPN.
+  - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+    - job: Test_MacOS
+      displayName: Test MacOS
+      # Hosted agents already needed over 90m for the Rust and ODBC suites
+      # (build 188168). ACES VMs are slower and reach SQL over the VPN.
+      # Keep per-test hang limits intact; this is the whole job's budget.
+      timeoutInMinutes: 180
+      pool:
         name: ${{ parameters.macOSAcesPool }}
         demands:
           - ImageOverride -equals ${{ parameters.macOSAcesImage }}
-      ${{ else }}:
-        name: Azure Pipelines
-        vmImage: macOS-latest
-    variables:
-      CARGO_TARGET_DIR: $(Build.SourcesDirectory)
-      ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
-      TRUST_SERVER_CERTIFICATE: 'true'
-    steps:
-      - script: bash .pipeline/scripts/configure-macos-dns.sh
-        displayName: 'Configure macOS fallback DNS'
-      # The SQL-backed steps below run only on PRs, which keep the hosted
-      # agent and Colima. CI on ACES runs the build and the mock-only suites.
-      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
+      variables:
+        CARGO_TARGET_DIR: $(Build.SourcesDirectory)
+        ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
+        TRUST_SERVER_CERTIFICATE: 'true'
+        SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
+      steps:
+        - script: bash .pipeline/scripts/configure-macos-dns.sh
+          displayName: 'Configure macOS fallback DNS'
         - template: macos-aces-prep-template.yml
           parameters:
             requirePwsh: true
-      - ${{ else }}:
-        # Colima and SQL Server come up in the background while the Rust tests
-        # compile; beforeTestSteps joins them once the binaries are built.
-        - template: sql-setup-template.yml
+        - template: macos-vpn-template.yml
           parameters:
-            buildTarget: MacOS
-      - template: cargo-authenticate-template.yml
-        parameters:
-          osType: MacOS
-      - template: install-dependencies.yml
-        parameters:
-          osType: MacOS
-          enableJsDeps: false
-      - template: build-template.yml
-        parameters:
-          osType: MacOS
-          buildType: ${{ parameters.buildType }}
-          testFilter: -E 'not (test(connectivity))'
-          enableClippy: false
-          prebuildTests: true
-          runRecoveryAuthTests: true
-          includePythonLifecycleTests: true
-          # The report takes ~12 minutes here and needs only the Rust test
-          # data, so it runs alongside the ODBC e2e suite below.
-          backgroundCoverageReport: true
-          ${{ if eq(parameters.macOSRemoteSql, true) }}:
+            phase: request
+            clientId: test_macos
+            sentinelName: test_macos
+        - template: cargo-authenticate-template.yml
+          parameters:
+            osType: MacOS
+        - template: install-dependencies.yml
+          parameters:
+            osType: MacOS
+            enableJsDeps: false
+        - template: build-template.yml
+          parameters:
+            osType: MacOS
+            buildType: ${{ parameters.buildType }}
+            testFilter: -E 'not (test(connectivity))'
+            enableClippy: false
+            prebuildTests: true
+            runRecoveryAuthTests: true
+            includePythonLifecycleTests: true
             usePythonVersionTask: false
-          ${{ else }}:
+            remoteSql: true
             beforeTestSteps:
-              # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
-              - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
-                displayName: 'Wait for Colima and SQL Server'
-                timeoutInMinutes: 60
-              - script: |
-                  set -euo pipefail
-                  colima status
-                  docker ps -a
-                  docker inspect sqlserver --format \
-                    'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}'
-                  docker exec sqlserver \
-                    /opt/mssql-tools18/bin/sqlcmd \
-                    -S localhost -U SA -P "$SQL_PASSWORD" \
-                    -C -b -Q "SELECT 1"
-                  nc -z -v 127.0.0.1 1433
-                displayName: 'Verify macOS SQL Server before tests'
-                env:
-                  SQL_PASSWORD: $(SQL_PASSWORD)
-      - script: |
-          set -euo pipefail
-          bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
-          bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
-        displayName: 'Install ODBC C++ e2e dependencies (macOS)'
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-      - script: |
-          set -euo pipefail
-          CMAKE_PREFIX_PATH="$(brew --prefix unixodbc)${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
-          export CMAKE_PREFIX_PATH
-          cpus="$(sysctl -n hw.ncpu)"
-          bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3 \
-            --test-jobs="$(( cpus < 4 ? cpus : 4 ))"
-        displayName: 'Run ODBC C++ e2e tests (macOS)'
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        env:
-          ODBC_TEST_SERVER: '127.0.0.1,1433'
-          ODBC_TEST_UID: 'sa'
-          ODBC_TEST_PWD: $(SQL_PASSWORD)
-          ODBC_TEST_TRUST_CERT: 'Yes'
-          RUST_BACKTRACE: full
-      - task: PublishTestResults@2
-        displayName: 'Publish ODBC e2e test results (macOS)'
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml
-          testRunTitle: $(System.PhaseName)-OdbcE2E
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: true
-      - script: |
-          set -euo pipefail
-          bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/rust-cobertura" 2400
-          echo "##vso[task.setvariable variable=rustCoverageReady]true"
-        displayName: Wait for Cobertura coverage report (mssql-tds and mssqlodbc)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-      - task: PublishPipelineArtifact@1
-        displayName: Publish Cobertura coverage artifact
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['rustCoverageReady'], 'true'))
-        inputs:
-          targetPath: $(Build.SourcesDirectory)/target/cobertura.xml
-          artifactName: CoberturaCoverageRust_MacOS_$(coverageAttempt.value)
-      - ${{ if eq(parameters.macOSRemoteSql, false) }}:
+              - template: macos-vpn-template.yml
+                parameters:
+                  phase: connect
+                  clientId: test_macos
+                  sqlInstanceId: macos
+                  sentinelName: test_macos
         - script: |
-            set +e
-            echo "=== Colima status ==="
-            colima status || true
-            echo "=== Docker containers ==="
-            docker ps -a || true
-            echo "=== SQL Server state ==="
-            docker inspect sqlserver --format \
-              'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' || true
-            echo "=== SQL Server logs ==="
-            docker logs --tail 500 sqlserver || true
-            echo "=== Host port 1433 ==="
-            lsof -nP -iTCP:1433 -sTCP:LISTEN || true
-            exit 0
-          displayName: 'Diagnose macOS SQL Server failure'
-          condition: or(failed(), canceled())
+            set -euo pipefail
+            bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
+            bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
+          displayName: 'Install ODBC C++ e2e dependencies (macOS)'
+        - script: |
+            set -euo pipefail
+            CMAKE_PREFIX_PATH="$(brew --prefix unixodbc)${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+            export CMAKE_PREFIX_PATH
+            cpus="$(sysctl -n hw.ncpu)"
+            bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3 \
+              --test-jobs="$(( cpus < 4 ? cpus : 4 ))"
+          displayName: 'Run ODBC C++ e2e tests (macOS)'
+          env:
+            ODBC_TEST_SERVER: '$(DB_HOST),$(DB_PORT)'
+            ODBC_TEST_UID: 'sa'
+            ODBC_TEST_PWD: $(SQL_PASSWORD)
+            ODBC_TEST_TRUST_CERT: 'Yes'
+            RUST_BACKTRACE: full
+        - task: PublishTestResults@2
+          displayName: 'Publish ODBC e2e test results (macOS)'
+          condition: succeededOrFailed()
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: $(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml
+            testRunTitle: $(System.PhaseName)-OdbcE2E
+            failTaskOnFailedTests: true
+            failTaskOnMissingResultsFile: true
+        - template: macos-vpn-template.yml
+          parameters:
+            phase: teardown
+            clientId: test_macos
+            sentinelName: test_macos
 
 # Kerberos tests for PRs (fast - 2 distros: ubuntu22 + alpine318)
 - stage: Kerberos_Test_PR
@@ -1475,8 +1455,8 @@ stages:
               container: ghcr.io/microsoft/mssql-rs/import/redhat/ubi8:latest
               entry: odbc-e2e-rhel.sh
 
-# Merge Rust workspace coverage from every OS that runs the tests
-# (Build_Windows, Build_Linux, Test_MacOS), the ODBC C++ e2e coverage
+# Merge Rust workspace coverage from every OS whose PR jobs run the tests
+# (Build_Windows, Build_Linux; macOS PRs only build), the ODBC C++ e2e coverage
 # (Build_Linux x64 and Build_Windows), and the mssql-py-core coverage from the
 # Python tests (Build_Linux) into one Cobertura report. ADO does not merge
 # coverage across stages/jobs, so it is combined here and published as
@@ -1495,7 +1475,6 @@ stages:
     variables:
       windowsCoverageAttempt: $[ stageDependencies.Build.Build_Windows.outputs['coverageAttempt.value'] ]
       linuxCoverageAttempt: $[ stageDependencies.Build.Build_Linux.outputs['coverageAttempt.value'] ]
-      macosCoverageAttempt: $[ stageDependencies.Build.Test_MacOS.outputs['coverageAttempt.value'] ]
     pool:
       name: ${{ parameters.utilPoolName }}
       demands:
@@ -1532,13 +1511,6 @@ stages:
           artifactName: 'CoberturaCoverageOdbcE2E_Windows_$(windowsCoverageAttempt)'
           targetPath: '$(Pipeline.Workspace)/cov-odbc-e2e-windows'
       - task: DownloadPipelineArtifact@2
-        displayName: Download Rust workspace macOS coverage
-        continueOnError: true
-        inputs:
-          buildType: 'current'
-          artifactName: 'CoberturaCoverageRust_MacOS_$(macosCoverageAttempt)'
-          targetPath: '$(Pipeline.Workspace)/cov-rust-macos'
-      - task: DownloadPipelineArtifact@2
         displayName: Download Python (mssql-py-core) coverage
         continueOnError: true
         inputs:
@@ -1564,7 +1536,6 @@ stages:
           for report in \
             "$(Pipeline.Workspace)/cov-rust-windows/cobertura.xml" \
             "$(Pipeline.Workspace)/cov-rust-linux/cobertura.xml" \
-            "$(Pipeline.Workspace)/cov-rust-macos/cobertura.xml" \
             "$(Pipeline.Workspace)/cov-odbc-e2e-linux/cobertura-odbc-e2e.xml" \
             "$(Pipeline.Workspace)/cov-odbc-e2e-windows/cobertura-odbc-e2e.xml"; do
             [ -f "$report" ] && inputs+=("$report")

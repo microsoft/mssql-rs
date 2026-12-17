@@ -36,7 +36,7 @@ def load_template(name):
     return yaml.safe_load((_TEMPLATES / name).read_text(encoding="utf-8"))
 
 
-_REMOTE_IF = re.compile(r"^\$\{\{ if eq\(parameters\.(macOSRemoteSql|remoteSql), (true|false)\) \}\}$")
+_REMOTE_IF = re.compile(r"^\$\{\{ if eq\(parameters\.(macOSRemoteSql|remoteSql), true\) \}\}$")
 
 
 def _resolve_remote(node, remote):
@@ -47,9 +47,8 @@ def _resolve_remote(node, remote):
             if isinstance(item, dict) and len(item) == 1:
                 (key, value), = item.items()
                 if isinstance(key, str) and _REMOTE_IF.match(key):
-                    taken = remote == (_REMOTE_IF.match(key).group(2) == "true")
-                    pending = not taken
-                    if taken:
+                    pending = not remote
+                    if remote:
                         out.extend(_resolve_remote(value, remote))
                     continue
                 if key == "${{ else }}" and pending is not None:
@@ -64,9 +63,8 @@ def _resolve_remote(node, remote):
         out, pending = {}, None
         for key, value in node.items():
             if isinstance(key, str) and _REMOTE_IF.match(key):
-                taken = remote == (_REMOTE_IF.match(key).group(2) == "true")
-                pending = not taken
-                if taken:
+                pending = not remote
+                if remote:
                     out.update(_resolve_remote(value, remote))
                 continue
             if key == "${{ else }}" and pending is not None:
@@ -598,7 +596,7 @@ def merge_coverage_script():
 @pytest.mark.parametrize("present", [(), ("cov-rust-linux/cobertura.xml",)])
 def test_coverage_merge_runs_with_any_input_and_fails_with_none(tmp_path, present):
     for directory in (
-        "cov-rust-windows", "cov-rust-linux", "cov-rust-macos", "cov-odbc-e2e-linux",
+        "cov-rust-windows", "cov-rust-linux", "cov-odbc-e2e-linux",
         "cov-odbc-e2e-windows", "cov-python", "cov-pycore-rust",
     ):
         (tmp_path / "ws" / directory).mkdir(parents=True)
@@ -1748,20 +1746,12 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     assert attempts >= 2
     assert colima >= 2 * attempt + 120
 
-    stages = load_hosted_macos("validation-stages.yml")["stages"]
-    build = next(stage for stage in stages if stage["stage"] == "Build")
-    tests = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
-    rust = next(step for step in tests["steps"] if step.get("template") == "build-template.yml")
+    # mssql-python is the only hosted macOS job that still starts Colima.
     python = load_hosted_macos("test-mssql-python-macos-template.yml")["steps"]
-    before_test_steps = rust["parameters"]["beforeTestSteps"]
-    joins = [
-        next(step for step in before_test_steps if step.get("displayName") == "Wait for Colima and SQL Server"),
-        next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server"),
-    ]
-    for join in joins:
-        timeout = int(join["script"].rsplit(" ", 1)[1])
-        assert timeout >= colima + sql + 180
-        assert join["timeoutInMinutes"] * 60 > timeout
+    join = next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server")
+    timeout = int(join["script"].rsplit(" ", 1)[1])
+    assert timeout >= colima + sql + 180
+    assert join["timeoutInMinutes"] * 60 > timeout
 
 
 def _background_step(tmp_path, *args, timeout=30):
@@ -2742,6 +2732,7 @@ def _vpn_phases(steps):
 @pytest.mark.parametrize(
     "stage_name, job_name, sql_id, client",
     [
+        ("Build", "Test_MacOS", "macos", "test_macos"),
         ("Build_mssql_python", "Build_mssql_python_MacOS", "macos_py", "py_macos"),
     ],
 )
@@ -2824,27 +2815,74 @@ def test_mssql_python_remote_sql_puts_the_port_in_db_host(tmp_path):
     assert "Server=tcp:10.0.0.5,14333;" in conn
 
 
-def test_ci_test_macos_on_aces_needs_no_sql_server():
+def test_remote_sql_runs_pr_sql_tests_on_ci_against_the_vpn_host():
+    def flat(steps):
+        out = []
+        for step in steps:
+            if isinstance(step, dict) and len(step) == 1 and next(iter(step)).startswith("${{"):
+                out += flat(next(iter(step.values())))
+            elif isinstance(step, dict):
+                out.append(step)
+        return out
+
+    template = load_template("build-template.yml")
+    remote = flat(_resolve_remote(template, remote=True)["steps"])
+    hosted = flat(_resolve_remote(template, remote=False)["steps"])
+    by_name = lambda steps, name: next(s for s in steps if s.get("displayName") == name)
+    for name in (
+        "Clean up old coverage files",
+        "Build tests (Rust workspace driver packages)",
+        "Run tests (Rust workspace driver packages)",
+        "Publish test results",
+        "Run pool contracts, stack regression and live SQL tests (mssql-py-core)",
+        "Publish pool test results (mssql-py-core)",
+    ):
+        assert "PullRequest" not in by_name(remote, name)["condition"], name
+        assert "eq(variables['Build.Reason'], 'PullRequest')" in by_name(hosted, name)["condition"]
+    for name in ("Run tests (Rust workspace driver packages)",
+                 "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"):
+        env = by_name(remote, name)["env"]
+        assert (env["DB_HOST"], env["DB_PORT"]) == ("$(DB_HOST)", "$(DB_PORT)")
+    assert by_name(hosted, "Run pool contracts, stack regression and live SQL tests (mssql-py-core)")[
+        "env"]["DB_HOST"] == "localhost"
+    assert "DB_HOST" not in by_name(hosted, "Run tests (Rust workspace driver packages)")["env"]
+
+    recovery = next(
+        group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
+        for group in template["steps"]
+        if "${{ if eq(parameters.runRecoveryAuthTests, true) }}" in group
+    )
+    combined = next(item for item in recovery if "run_recovery_auth_tests.py" in item.get("pwsh", ""))
+    ci = combined[
+        "${{ elseif and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(parameters.remoteSql, true)) }}"
+    ]
+    assert ci["env"]["LIFECYCLE_SQL_SERVER"] == "$(DB_HOST),$(DB_PORT)"
+    assert ci["env"]["RUN_PLATFORM_LIFECYCLE_TESTS"] == "true"
+
     stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
-    assert not [
-        job for job in build["jobs"]
-        if job.get("template") in ("sql-host-template.yml", "vpn-signer-template.yml")
-        and "macos" in str(job["parameters"].get("instanceId", job["parameters"].get("clientId")))
-    ]
     job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
-    assert "colima" not in str(job["steps"]).lower()
-    assert _vpn_phases(job["steps"]) == []
-    sql_steps = [
-        step for step in job["steps"]
-        if "ODBC" in step.get("displayName", "") or "Cobertura" in step.get("displayName", "")
-    ]
-    assert len(sql_steps) == 5
-    for step in sql_steps:
-        assert "eq(variables['Build.Reason'], 'PullRequest')" in step["condition"], step["displayName"]
     rust = next(step for step in job["steps"] if step.get("template") == "build-template.yml")
-    assert "remoteSql" not in rust["parameters"]
-    assert "beforeTestSteps" not in rust["parameters"]
+    assert rust["parameters"]["remoteSql"] is True
+    for name in ("Install ODBC C++ e2e dependencies (macOS)", "Run ODBC C++ e2e tests (macOS)",
+                 "Publish ODBC e2e test results (macOS)"):
+        assert "PullRequest" not in by_name(job["steps"], name).get("condition", "")
+
+
+@pytest.mark.parametrize("server, expected", [(None, "localhost,1433"), ("10.0.0.5,14333", "10.0.0.5,14333")])
+def test_recovery_runner_points_lifecycle_tests_at_the_configured_server(monkeypatch, server, expected):
+    text = (_ROOT / ".pipeline" / "scripts" / "run_recovery_auth_tests.py").read_text(encoding="utf-8")
+    assert '"SQL_SERVER": sql_server,' in text
+    namespace = {"os": os}
+    if server is None:
+        monkeypatch.delenv("LIFECYCLE_SQL_SERVER", raising=False)
+    else:
+        monkeypatch.setenv("LIFECYCLE_SQL_SERVER", server)
+    line = next(l.strip() for l in text.splitlines() if l.strip().startswith("sql_server = "))
+    exec(line, namespace)
+    assert namespace["sql_server"] == expected
+    assert "LIFECYCLE_SQL_SERVER" not in os.environ
 
 
 def test_vpn_signer_waits_for_and_fails_with_its_consumer():
@@ -2854,6 +2892,7 @@ def test_vpn_signer_waits_for_and_fails_with_its_consumer():
         if job.get("template") == "vpn-signer-template.yml"
     ]
     assert {(s["clientId"], s["consumerJob"]) for s in signers} == {
+        ("test_macos", "Test_MacOS.__default"),
         ("py_macos", "Build_mssql_python_MacOS.__default"),
     }
     job, = load_template("vpn-signer-template.yml")["jobs"]
@@ -2921,8 +2960,8 @@ def test_only_macos_sql_hosts_turn_off_forced_encryption():
         job["parameters"]["instanceId"]: job["parameters"].get("forceEncryption", True)
         for job in _find_templates(stages, "sql-host-template.yml")
     }
-    assert {k for k, v in hosts.items() if not v} == {"macos_py"}
-    assert len(hosts) > 1
+    assert {k for k, v in hosts.items() if not v} == {"macos", "macos_py"}
+    assert len(hosts) > 2
     template = load_template("sql-host-template.yml")
     param, = [p for p in template["parameters"] if p["name"] == "forceEncryption"]
     assert param["default"] is True
@@ -2959,74 +2998,39 @@ def test_internal_non_pr_validation_and_main_ci_take_the_remote_macos_path():
     assert ci["stages"][0]["parameters"]["macOSRemoteSql"] is True
 
 
-def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
-    stages = load_hosted_macos("validation-stages.yml")["stages"]
+def test_macos_sql_suites_run_only_on_ci_and_prs_only_build_macos():
+    hosted = load_hosted_macos("validation-stages.yml")["stages"]
+    pr_build = next(stage for stage in hosted if stage["stage"] == "Build")
+    pr_jobs = {job.get("job") for job in pr_build["jobs"]}
+    assert "Test_MacOS" not in pr_jobs
+    assert "Build_MacOS" in pr_jobs
+    merge = next(stage for stage in hosted if stage["stage"] == "Coverage")
+    assert "macos" not in str(merge).lower()
+
+
+def test_macos_ci_runs_native_odbc_e2e_against_the_vpn_host():
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
     job = next(job for job in build["jobs"] if job.get("job") == "Test_MacOS")
-    assert job["pool"]["vmImage"] == "macOS-latest"
     steps = job["steps"]
-    sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
-    assert sql["parameters"] == {"buildTarget": "MacOS"}
+    assert all(step.get("template") != "sql-setup-template.yml" for step in steps)
     rust = next(step for step in steps if step.get("template") == "build-template.yml")
     assert rust["parameters"].get("enableTests", True) is True
     assert rust["parameters"]["prebuildTests"] is True
-    assert rust["parameters"]["backgroundCoverageReport"] is True
-    before_test_steps = rust["parameters"]["beforeTestSteps"]
-    join_sql = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Wait for Colima and SQL Server"
-    )
-    verify = next(
-        step for step in before_test_steps
-        if step.get("displayName") == "Verify macOS SQL Server before tests"
-    )
-    assert before_test_steps == [join_sql, verify]
-    assert join_sql["script"] == (
-        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300'
-    )
-    assert join_sql["timeoutInMinutes"] * 60 > 3300
-    assert verify["displayName"] == "Verify macOS SQL Server before tests"
-    install = next(
+    assert "backgroundCoverageReport" not in rust["parameters"]
+    by_name = lambda name: next(step for step in steps if step.get("displayName") == name)
+    install = by_name("Install ODBC C++ e2e dependencies (macOS)")
+    run = by_name("Run ODBC C++ e2e tests (macOS)")
+    publish = by_name("Publish ODBC e2e test results (macOS)")
+    teardown = next(
         step for step in steps
-        if step.get("displayName") == "Install ODBC C++ e2e dependencies (macOS)"
+        if step.get("template") == "macos-vpn-template.yml" and step["parameters"]["phase"] == "teardown"
     )
-    run = next(
-        step for step in steps
-        if step.get("displayName") == "Run ODBC C++ e2e tests (macOS)"
-    )
-    publish = next(
-        step for step in steps
-        if step.get("displayName") == "Publish ODBC e2e test results (macOS)"
-    )
-    join_report = next(
-        step for step in steps
-        if step.get("displayName") == "Wait for Cobertura coverage report (mssql-tds and mssqlodbc)"
-    )
-    coverage = next(
-        step for step in steps
-        if step.get("displayName") == "Publish Cobertura coverage artifact"
-    )
-    order = [steps.index(step) for step in (sql, rust, install, run, publish, join_report,
-                                            coverage)]
+    order = [steps.index(step) for step in (rust, install, run, publish, teardown)]
     assert order == sorted(order)
-    assert join_report["script"] == (
-        "set -euo pipefail\n"
-        "bash .pipeline/scripts/background-step.sh wait "
-        '"$(Agent.TempDirectory)/rust-cobertura" 2400\n'
-        'echo "##vso[task.setvariable variable=rustCoverageReady]true"\n'
-    )
-    assert join_report["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
-    assert coverage["condition"] == (
-        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), "
-        "eq(variables['rustCoverageReady'], 'true'))"
-    )
-    assert coverage["task"] == "PublishPipelineArtifact@1"
-    assert coverage["inputs"] == {
-        "targetPath": "$(Build.SourcesDirectory)/target/cobertura.xml",
-        "artifactName": "CoberturaCoverageRust_MacOS_$(coverageAttempt.value)",
-    }
+    assert all("Cobertura" not in step.get("displayName", "") for step in steps)
     for step in (install, run):
-        assert step["condition"] == _PR
+        assert "condition" not in step
         assert "set -euo pipefail" in step["script"]
         assert not step.get("continueOnError", False)
     assert "bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake" in install["script"]
@@ -3036,16 +3040,14 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
     assert "bash mssql-odbc/tests/e2e/run_e2e.sh --retries=3" in run["script"]
     assert "docker" not in run["script"]
     assert run["env"] == {
-        "ODBC_TEST_SERVER": "127.0.0.1,1433",
+        "ODBC_TEST_SERVER": "$(DB_HOST),$(DB_PORT)",
         "ODBC_TEST_UID": "sa",
         "ODBC_TEST_PWD": "$(SQL_PASSWORD)",
         "ODBC_TEST_TRUST_CERT": "Yes",
         "RUST_BACKTRACE": "full",
     }
     assert publish["task"] == "PublishTestResults@2"
-    assert publish["condition"] == (
-        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
-    )
+    assert publish["condition"] == "succeededOrFailed()"
     assert not publish.get("continueOnError", False)
     assert publish["inputs"] == {
         "testResultsFormat": "JUnit",
@@ -3059,7 +3061,7 @@ def test_macos_pr_runs_native_odbc_e2e_against_existing_sql():
 
 
 def test_windows_and_macos_run_python_lifecycle_tests():
-    stages = load_template("validation-stages.yml")["stages"]
+    stages = _resolve_remote(load_template("validation-stages.yml"), remote=True)["stages"]
     build = next(stage for stage in stages if stage["stage"] == "Build")
     jobs = {job.get("job"): job for job in build["jobs"]}
 

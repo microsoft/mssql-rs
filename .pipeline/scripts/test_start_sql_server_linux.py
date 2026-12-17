@@ -203,7 +203,7 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
             "Build_Linux": 90,
             "Build_Linux_ARM": 90,
             "Build_MacOS": 90,
-            "Test_MacOS": 120,
+            "Test_MacOS": 180,
         }
         for job_name, expected_minutes in expected.items():
             self.assertIn(job_name, jobs)
@@ -217,9 +217,19 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
         if yaml is not None:
             doc = yaml.safe_load(text)
             build_stage = next(s for s in doc["stages"] if s.get("stage") == "Build")
-            yaml_jobs = {
-                j["job"]: j for j in build_stage["jobs"] if isinstance(j, dict) and "job" in j
-            }
+            def flatten(entries):
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if "job" in entry:
+                        yield entry
+                        continue
+                    # `${{ if ... }}:` wrappers hold jobs defined only on some paths.
+                    for nested in entry.values():
+                        if isinstance(nested, list):
+                            yield from flatten(nested)
+
+            yaml_jobs = {j["job"]: j for j in flatten(build_stage["jobs"])}
             for job_name, expected_minutes in expected.items():
                 self.assertEqual(yaml_jobs[job_name].get("timeoutInMinutes"), expected_minutes)
 

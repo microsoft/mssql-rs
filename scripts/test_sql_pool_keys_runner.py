@@ -314,6 +314,13 @@ def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
     )["stages"]
     stage = next(item for item in stages if item.get("stage") == "Build")
     jobs = {job.get("job"): job for job in stage["jobs"]}
+    # Test_MacOS exists only on the CI path, inside a `${{ if }}` wrapper.
+    for entry in stage["jobs"]:
+        if "job" in entry:
+            continue
+        for nested in entry.values():
+            if isinstance(nested, list):
+                jobs.update({job.get("job"): job for job in nested if isinstance(job, dict)})
 
     def native_template(job):
         return next(step for step in job["steps"] if step.get("template") == "build-template.yml")
