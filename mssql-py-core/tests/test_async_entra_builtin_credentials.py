@@ -1940,10 +1940,12 @@ def test_system_assigned_identity_requires_a_trusted_principal_before_io(
     asyncio.run(run())
 
 
-def test_tenant_requires_the_private_pool(context, builtin_sdk):
+def test_tenant_requires_the_private_pool(context, server, builtin_sdk):
     async def run():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
+            with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
+                mssql_py_core.PyAsyncConnection.connect(context, entra_tenant=TENANT)
             with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
                 mssql_py_core.PyAsyncConnection.connect(context, managed_identity_tenant=TENANT)
             with pytest.raises(mssql_py_core.InterfaceError, match="private async pool"):
@@ -1952,5 +1954,6 @@ def test_tenant_requires_the_private_pool(context, builtin_sdk):
                     managed_identity_principal_id=SYSTEM_PRINCIPAL_ID,
                 )
         assert not builtin_sdk.instances
+        assert server.connection_count() == 0
 
     asyncio.run(run())

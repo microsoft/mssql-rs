@@ -118,11 +118,11 @@ pub(crate) fn prepare_connection(
         (None, Some(tenant)) => Some((tenant, true)),
         (None, None) => None,
     };
-    let supplied_password = options
+    let has_supplied_password = options
         .get_item("password")?
         .map(|value| value.extract::<String>())
         .transpose()?
-        .unwrap_or_default();
+        .is_some_and(|password| !password.is_empty());
     let mut context =
         PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
     let auth = match (
@@ -137,7 +137,7 @@ pub(crate) fn prepare_connection(
             Some((tenant, _)),
             principal_id,
         ) => {
-            if !supplied_password.is_empty() {
+            if has_supplied_password {
                 return Err(invalid_options());
             }
             validate_tenant(tenant).map_err(|_| invalid_options())?;
@@ -163,9 +163,6 @@ pub(crate) fn prepare_connection(
         (TdsAuthenticationMethod::ActiveDirectoryServicePrincipal, Some((tenant, false)), None) => {
             validate_tenant(tenant).map_err(|_| invalid_options())?;
             context.user_name = normalize_uuid(&context.user_name)?;
-            if supplied_password.is_empty() {
-                return Err(invalid_options());
-            }
             PooledAuth::ServicePrincipal {
                 tenant: tenant.to_ascii_lowercase(),
             }

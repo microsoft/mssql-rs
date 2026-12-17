@@ -170,10 +170,6 @@ impl ConnectSpec {
         }
     }
 
-    pub(crate) fn managed_identity_tenant(&self) -> Option<&str> {
-        self.entra_tenant.as_deref()
-    }
-
     pub(crate) fn entra_tenant(&self) -> Option<&str> {
         self.entra_tenant.as_deref()
     }

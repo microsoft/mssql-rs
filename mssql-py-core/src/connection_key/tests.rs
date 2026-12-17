@@ -599,7 +599,7 @@ fn system_assigned_identity_is_tenant_keyed_and_distinct_from_user_assigned() {
             "tenant.example",
             SYSTEM_PRINCIPAL_ID,
         );
-        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
+        assert_eq!(first.spec.entra_tenant(), Some("tenant.example"));
         assert_eq!(
             first.spec.managed_identity_principal_id(),
             Some(SYSTEM_PRINCIPAL_ID)
@@ -664,7 +664,7 @@ fn system_assigned_identity_is_tenant_keyed_and_distinct_from_user_assigned() {
 fn managed_identity_binding_partitions_tenant_selector_and_mode_before_lookup() {
     Python::attach(|py| {
         let first = prepared_identity(&identity_options(py), "tenant.example");
-        assert_eq!(first.spec.managed_identity_tenant(), Some("tenant.example"));
+        assert_eq!(first.spec.entra_tenant(), Some("tenant.example"));
         assert_eq!(
             first.spec.context().tds_authentication_method,
             TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
