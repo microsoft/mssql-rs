@@ -82,8 +82,10 @@ if [ "${subject}" != "CN=${EXPECTED_CN}" ]; then
     echo "##vso[task.logissue type=error]CSR subject '${subject}' does not match expected 'CN=${EXPECTED_CN}'; refusing to sign."
     exit 1
 fi
-bits="$(openssl req -in "${csr}" -noout -text | sed -n 's/.*Public-Key: (\([0-9]*\) bit).*/\1/p' | head -n 1)"
-if [ -z "${bits}" ] || [ "${bits}" -lt 2048 ]; then
+csr_text="$(openssl req -in "${csr}" -noout -text)"
+bits="$(printf '%s\n' "${csr_text}" | sed -n 's/.*Public-Key: (\([0-9]*\) bit).*/\1/p' | head -n 1)"
+if ! printf '%s\n' "${csr_text}" | grep -q 'Public Key Algorithm: rsaEncryption' \
+        || [ -z "${bits}" ] || [ "${bits}" -lt 2048 ]; then
     echo "ERROR: CSR key must be RSA of at least 2048 bits (got '${bits:-unknown}')." >&2
     exit 1
 fi
