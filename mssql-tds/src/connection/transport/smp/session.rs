@@ -226,30 +226,30 @@ pub(crate) struct RecvOutcome {
 /// Per-SID `[MC-SMP]` Abstract Data Model (`MC-SMP 3.1.1.1` & `3.1.3.1`).
 #[derive(Debug)]
 pub(crate) struct SmpSessionCore {
-    pub(crate) sid: u16,
-    pub(crate) state: SmpSessionState,
+    sid: u16,
+    state: SmpSessionState,
     /// Last `DATA` sequence number committed to the wire (`Session.SeqNumForSend`).
-    pub(crate) seq_num_for_send: u32,
+    seq_num_for_send: u32,
     /// Count of `DATA` ops reserved by callers and waiting in the driver queue.
-    pub(crate) reserved_sends: u32,
+    reserved_sends: u32,
     /// Peer receive high-water mark (`Session.HighWaterForSend`).
-    pub(crate) high_water_for_send: u32,
+    high_water_for_send: u32,
     /// Last `DATA` sequence number received from peer (`Session.SeqNumForRecv`).
-    pub(crate) seq_num_for_recv: u32,
+    seq_num_for_recv: u32,
     /// Local receive high-water mark advertised in `WNDW` (`Session.HighWaterForRecv`).
-    pub(crate) high_water_for_recv: u32,
+    high_water_for_recv: u32,
     /// Last `WNDW` value actually emitted to the wire (`Session.LastHighWaterForRecv`,
     /// `MC-SMP Appendix A <3>`).
-    pub(crate) last_high_water_for_recv: u32,
+    last_high_water_for_recv: u32,
     /// True once `FIN` has been enqueued (linearizes `FIN` behind committed `DATA`).
-    pub(crate) closing: bool,
+    closing: bool,
     /// The session's `SYN` was stamped for the wire: its `DATA` may be written
     /// without queueing behind it.
-    pub(crate) syn_stamped: bool,
+    syn_stamped: bool,
     /// Bounded queue of received `DATA` payloads (`Session.ReceivePacketQueue`).
-    pub(crate) recv_queue: VecDeque<Bytes>,
+    recv_queue: VecDeque<Bytes>,
     /// Cumulative payload bytes currently held in `recv_queue`.
-    pub(crate) recv_buffered_bytes: usize,
+    recv_buffered_bytes: usize,
     /// The rest of the arena the next payload is copied into ([`RECV_ARENA_BYTES`]).
     recv_arena: BytesMut,
     /// The previous arena, reused once no payload cut from it is left.
@@ -345,6 +345,36 @@ impl SmpSessionCore {
     #[cfg(test)]
     pub(crate) fn fixed(sid: u16, window: u32) -> Self {
         Self::new(sid, window.into(), Arc::new(SmpRecvGrowthPool::new(0)))
+    }
+
+    /// Current session lifecycle state (`MC-SMP 3.1.1.2`).
+    pub(crate) fn state(&self) -> SmpSessionState {
+        self.state
+    }
+
+    /// True once `mark_closing()` has queued `FIN` behind committed `DATA`.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing
+    }
+
+    /// True once `stamp_syn()` has committed the session's `SYN` to the wire.
+    pub(crate) fn is_syn_stamped(&self) -> bool {
+        self.syn_stamped
+    }
+
+    /// Count of reserved outbound `DATA` frames not yet stamped.
+    pub(crate) fn reserved_sends(&self) -> u32 {
+        self.reserved_sends
+    }
+
+    /// True when at least one received `DATA` payload is queued for retrieval.
+    pub(crate) fn has_recv_data(&self) -> bool {
+        !self.recv_queue.is_empty()
+    }
+
+    /// True when the next queued `DATA` payload is zero-byte (`LENGTH == 16`, `MC-SMP 2.2.5`).
+    pub(crate) fn front_recv_is_empty(&self) -> bool {
+        self.recv_queue.front().is_some_and(Bytes::is_empty)
     }
 
     /// Window growth this session holds, borrowed from its pool.
@@ -1244,6 +1274,68 @@ mod tests {
         // Dropping the session returns credit while retaining cumulative grant count.
         drop(s);
         assert_eq!((pool.grants(), pool.available()), (2, 20));
+    }
+
+    /// Pins every read-only `pub(crate)` accessor on `SmpSessionCore` across
+    /// `SYN`, send reservation/stamping, zero-byte vs non-empty `DATA` queuing,
+    /// `closing` (before `stamp_fin()`), `FinSent`, and `Closed`.
+    #[test]
+    fn read_only_accessors_reflect_lifecycle_queue_and_closing_data_transitions() {
+        let mut s = SmpSessionCore::fixed(17, INITIAL_SMP_WINDOW);
+        assert_eq!(s.state(), SmpSessionState::Established);
+        assert!(!s.is_closing());
+        assert!(!s.is_syn_stamped());
+        assert_eq!(s.reserved_sends(), 0);
+        assert!(!s.has_recv_data());
+        assert!(!s.front_recv_is_empty());
+
+        let _ = s.stamp_syn();
+        assert!(s.is_syn_stamped());
+
+        assert!(s.try_reserve_send());
+        assert!(s.try_reserve_send());
+        assert_eq!(s.reserved_sends(), 2);
+        s.stamp_data(4).unwrap();
+        assert_eq!(s.reserved_sends(), 1);
+        s.release_reserved_send();
+        assert_eq!(s.reserved_sends(), 0);
+
+        // Zero-byte DATA at the front sets both `has_recv_data` and `front_recv_is_empty`.
+        s.on_recv_data(&SmpHeader::data(17, 0, 1, 4).unwrap(), b"")
+            .unwrap();
+        s.on_recv_data(&SmpHeader::data(17, 3, 2, 4).unwrap(), b"abc")
+            .unwrap();
+        assert!(s.has_recv_data());
+        assert!(s.front_recv_is_empty());
+
+        let (empty, _) = s.consume_recv_packet(Instant::now).unwrap();
+        assert!(empty.is_empty());
+        assert!(s.has_recv_data());
+        assert!(!s.front_recv_is_empty());
+
+        // While `closing` (after `mark_closing()`, before `stamp_fin()`), state stays
+        // `Established` and inbound DATA continues to be validated and buffered, while
+        // `consume_recv_packet` suppresses new ACKs.
+        assert!(s.mark_closing());
+        assert!(s.is_closing());
+        assert_eq!(s.state(), SmpSessionState::Established);
+        s.on_recv_data(&SmpHeader::data(17, 2, 3, 4).unwrap(), b"hi")
+            .unwrap();
+        let (second, should_ack) = s.consume_recv_packet(Instant::now).unwrap();
+        assert_eq!(second.as_ref(), b"abc");
+        assert!(!should_ack, "closing suppresses new ACKs");
+        assert!(s.has_recv_data());
+
+        // `stamp_fin()` transitions to `FinSent`; peer FIN clears remaining queued DATA.
+        let (_, recycle) = s.stamp_fin().unwrap();
+        assert!(!recycle);
+        assert_eq!(s.state(), SmpSessionState::FinSent);
+        assert!(s.has_recv_data());
+        let out = s.on_recv_fin(&SmpHeader::fin(17, 3, 4)).unwrap();
+        assert!(out.recycle_sid);
+        assert_eq!(s.state(), SmpSessionState::Closed);
+        assert!(!s.has_recv_data());
+        assert!(!s.front_recv_is_empty());
     }
 
     /// Scalar `From<u32>` and any `SmpRecvWindow` with `max <= base` request a

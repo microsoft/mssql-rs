@@ -19,6 +19,10 @@ applyTo: "docs/protocols/**"
     of a resolution — only in the PR whose code and tests pin it at that commit; audit every
     **Resolution** claim, **Pinned by** file/test path, and companion design-doc bullet against
     the PR's diff so no unlanded behavior or absent file is described as current.
+  - When justifying a tuned protocol policy in the ledger or a companion design doc, include the
+    measurements for the exact parameter points the policy actually reaches, state transparently
+    which thresholds are analytically derived rather than swept, and record intentional wire
+    divergences from reference drivers (`msodbcsql`, `Microsoft.Data.SqlClient`) explicitly.
 
 ## Local-Only Spec Copies (`docs/protocols/.local/`)
 

@@ -15,6 +15,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Follow module layout: `foo.rs` declares `pub mod` items; implementations live under `foo/`.
 - Prefix core public types with `Tds` (`TdsClient`, `TdsTransport`, `TdsResult`, etc.); default new
   internal helpers to `pub(crate)`.
+- Encapsulate protocol state-machine internals: keep transition, sequence/window accounting, and
+  queue fields private and expose only minimal read-only `&self` accessors needed by callers so
+  external code cannot bypass validated transitions (inline `#[cfg(test)]` modules can inspect
+  private fields directly without widening visibility).
 
 ## Wire Correctness & Spec Discipline
 

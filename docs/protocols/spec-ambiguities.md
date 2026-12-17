@@ -48,10 +48,31 @@ these versions.
 Beyond about 64 packets, credit stops being the limit; **ACK frequency** is. With 64 packets of
 credit and an ACK every 16, the server still holds 31–60 credits after each burst of DATA, but its
 bursts start about 150 µs after each client ACK, and each ACK costs it about 140 µs of sending time.
-A 16 MiB read (SQL Server 2025, MiB/s with TLS off / on) runs at 373 / 252 with 64 packets and an
-ACK every 16, at 454 / 257 with 1024 packets and an ACK every 16, at 604 / 389 with 1024 and an ACK
-every 256, and at 667 / 382 with 512 and an ACK every 256, against about 700 / 485 over plain TDS.
-Too little headroom stalls again: 64 packets with an ACK every 48 runs at 264 / 218.
+On 16 MiB `GENERATE_SERIES` reads (SQL Server 2025, median of 3 rotated repetitions, MiB/s with
+TLS off / on, ~±10% host noise; plain TDS ~700 / 485):
+- `64 / 16` (base): `373 / 252`; `64 / 48` (too little headroom): `264 / 218`.
+- `256 / 64`: `553 / 342`; **`256 / 128` (intermediate grown step)**: `488 / 373` (TLS on beats
+  `256 / 64`; TLS off reps `480.1 / 487.5 / 608.1` fall within ±10% host noise).
+- `512 / 128`: `645 / 401`; `512 / 256`: `667 / 382`.
+- `1024 / 16`: `454 / 257`; `1024 / 256`: `604 / 389`; **`1024 / 512` (max grown step)**:
+  `634 / 410` (beats `1024 / 256` on both TLS off and on and sits near `1024 / 768` at `644 / 424`
+  while retaining 512 packets of credit headroom).
+
+On 32 MiB reads (SQL Server 2025, median of 3 rotated repetitions, TLS off / on), the full adaptive
+policy (`auto`: `64/16 -> 256/128 -> 1024/512`) ran at `717 / 477` MiB/s vs fixed `1024/512` at
+`714 / 444`, non-growing `64/16` (`nogrow`) at `500 / 245`, and plain TDS at `783 / 465`. In the
+paired server-CPU sweep on the same workload, `auto` cut SQL Server CPU per MiB by ~47% vs `nogrow`
+(`1.67 / 2.71` vs `3.13 / 5.08` ms/MiB), matching fixed `1024/512` (`1.66 / 2.71` ms/MiB; plain
+TDS `1.50 / 2.16` ms/MiB).
+
+At the base `64/16` window, measured workload rates separate by an order of magnitude: CPU-paced
+queries ran at `14.2–16.3` MiB/s (~`15` MiB/s), cross-join sources at `175–220` MiB/s, and fast
+`GENERATE_SERIES` streaming at `230–376 / 189–261` MiB/s (TLS off / on). Analytically, per-ACK
+server cost is roughly `rate / (T · P) × 140 µs`: at `T = 16`, `P = 8000` bytes, `32` MiB/s
+corresponds to ~`3.7%` ACK overhead (vs ~`35%` at `300` MiB/s) while still letting credit-limited
+links up to ~`16` ms RTT (`512 KiB / 32 MiB/s`) grow. The `32 MiB/s` trigger was chosen from these
+measured workload endpoints and the ACK-cost derivation rather than from a sweep over intermediate
+trigger values.
 
 **Resolution (what we do).** `SmpSessionCore` accepts a `SmpRecvWindow { base, max }` clamped to
 `4..=64` base and `base..=1024` max (`INITIAL_SMP_WINDOW`, `MAX_SMP_RECV_WINDOW`,
