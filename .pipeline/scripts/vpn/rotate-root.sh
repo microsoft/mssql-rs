@@ -32,11 +32,12 @@
 #   KEEP_ROOTS           default 2 (new + previous)
 #   PRUNE_GRACE_HOURS    default 25 (client cert lifetime 24h + 1h margin); a
 #                        root active within this window is never removed
-#   DRY_RUN              set to 1 to print the plan without changing anything
+#   SKIP_WRITES          set to 1 to make no writes: every read and safety
+#                        check still runs, and each write is logged instead
 #
 # Both modes need SYSTEM_ACCESSTOKEN plus the predefined SYSTEM_COLLECTIONURI,
 # SYSTEM_TEAMPROJECTID, SYSTEM_DEFINITIONID and BUILD_BUILDID to check that no
-# other rotation is running; a dry run reports what a real run would do.
+# other rotation is running.
 
 set -euo pipefail
 
@@ -48,15 +49,22 @@ ROOT_VALIDITY_DAYS="${ROOT_VALIDITY_DAYS:-365}"
 GATEWAY_ROOT_PREFIX="${GATEWAY_ROOT_PREFIX:-rust-p2s-root-}"
 KEEP_ROOTS="${KEEP_ROOTS:-2}"
 PRUNE_GRACE_HOURS="${PRUNE_GRACE_HOURS:-25}"
-DRY_RUN="${DRY_RUN:-0}"
+SKIP_WRITES="${SKIP_WRITES:-0}"
 
-run() {
-    if [ "${DRY_RUN}" = "1" ]; then
-        echo "DRY_RUN: $*"
-    else
+# The only place SKIP_WRITES is read for writes. A skipped write's planned
+# result is recorded in the PLANNED_* variables, and the read helpers below
+# overlay it, so every later check sees the state a real run would see.
+writes_enabled() { [ "${SKIP_WRITES}" != "1" ]; }
+write() {
+    if writes_enabled; then
         "$@"
+    else
+        echo "skipWrites: would run: $*"
     fi
 }
+PLANNED_ROOT_NAME=""
+PLANNED_ROOT_DATA=""
+PLANNED_ACTIVE_VERSION=""
 
 live_roots() {
     az network vnet-gateway show --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
@@ -73,9 +81,16 @@ read_roots() {
     if [ -n "${out}" ]; then
         mapfile -t into <<<"${out}"
     fi
+    if [ -n "${PLANNED_ROOT_NAME}" ] && ! printf '%s\n' "${into[@]}" | grep -qx -- "${PLANNED_ROOT_NAME}"; then
+        into+=("${PLANNED_ROOT_NAME}")
+    fi
 }
 
 root_data() {
+    if [ -n "${PLANNED_ROOT_NAME}" ] && [ "$1" = "${PLANNED_ROOT_NAME}" ]; then
+        printf '%s' "${PLANNED_ROOT_DATA}"
+        return
+    fi
     az network vnet-gateway show --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
         --query "vpnClientConfiguration.vpnClientRootCertificates[?name=='$1'].publicCertData | [0]" -o tsv \
         | tr -d '\r\n '
@@ -93,10 +108,10 @@ trap wipe EXIT
 
 # Two overlapping real runs can both pass the same-day check below, and
 # root-cert create replaces a same-named root, so one run could swap out the
-# other's root before it is activated. Refuse while any other non-dry-run of
-# this pipeline is queued or running: whichever run checks second sees the
-# first, and two runs that check together both refuse. A dry run runs the
-# same read-only query and only reports.
+# other's root before it is activated. Refuse while any other run of this
+# pipeline that writes is queued or running: whichever run checks second sees
+# the first, and two runs that check together both refuse. A run that skips
+# writes cannot collide, so it only reports.
 : "${SYSTEM_ACCESSTOKEN:?SYSTEM_ACCESSTOKEN is required to check for concurrent rotations}"
 : "${SYSTEM_COLLECTIONURI:?}" "${SYSTEM_TEAMPROJECTID:?}" "${SYSTEM_DEFINITIONID:?}" "${BUILD_BUILDID:?}"
 builds="$(curl -sS -f --connect-timeout 10 --max-time 60 \
@@ -106,13 +121,13 @@ others="$(BUILD_BUILDID="${BUILD_BUILDID}" python3 -c '
 import json, os, sys
 me = int(os.environ["BUILD_BUILDID"])
 for b in json.load(sys.stdin)["value"]:
-    if b["id"] != me and str((b.get("templateParameters") or {}).get("dryRun", "false")).lower() != "true":
+    if b["id"] != me and str((b.get("templateParameters") or {}).get("skipWrites", "false")).lower() != "true":
         print(b["id"])
 ' <<<"${builds}")"
 if [ -z "${others}" ]; then
     echo "No other active rotation runs."
-elif [ "${DRY_RUN}" = "1" ]; then
-    echo "DRY_RUN: a real run would refuse; other active rotation run(s): $(echo ${others} | tr ' ' ',')"
+elif ! writes_enabled; then
+    echo "skipWrites: a run that writes would refuse; other active rotation run(s): $(echo ${others} | tr ' ' ',')"
 else
     echo "ERROR: another rotation run is active ($(echo ${others} | tr ' ' ',')); refusing to rotate concurrently." >&2
     exit 1
@@ -162,13 +177,13 @@ cat > "${work}/policy.json" <<'EOF'
   "secretProperties": {"contentType": "application/x-pem-file"}
 }
 EOF
-if [ "${DRY_RUN}" = "1" ]; then
-    echo "DRY_RUN: az keyvault certificate import --name ${ROOT_CERT_NAME} ..."
-    version="<new-version>"
-else
+if writes_enabled; then
     id="$(az keyvault certificate import --vault-name "${KEY_VAULT}" --name "${ROOT_CERT_NAME}" \
         --file "${work}/root.pem" --policy "@${work}/policy.json" --query id -o tsv)"
     version="${id##*/}"
+else
+    echo "skipWrites: would run: az keyvault certificate import --vault-name ${KEY_VAULT} --name ${ROOT_CERT_NAME} ..."
+    version="planned-$(date -u +%s)"
 fi
 shred_key "${work}/root.pem"
 echo "New root version: ${version}"
@@ -178,28 +193,28 @@ echo "=== Adding ${root_name} to ${GATEWAY_NAME} ==="
 # Pass a DER file: az treats a value containing '/' (common in base64) as a
 # path and base64-encodes the file's bytes, so a file of base64 text would be
 # encoded twice.
-run az network vnet-gateway root-cert create --resource-group "${GATEWAY_RG}" --gateway-name "${GATEWAY_NAME}" \
+write az network vnet-gateway root-cert create --resource-group "${GATEWAY_RG}" --gateway-name "${GATEWAY_NAME}" \
     --name "${root_name}" --public-cert-data "${work}/root.der" -o none
-if [ "${DRY_RUN}" != "1" ]; then
-    read_roots after
-    for r in "${before[@]}" "${root_name}"; do
-        if ! printf '%s\n' "${after[@]}" | grep -qx "${r}"; then
-            echo "ERROR: ${r} is missing from ${GATEWAY_NAME} after adding ${root_name}; not activating." >&2
-            exit 1
-        fi
-    done
-    stored="$(root_data "${root_name}")"
-    if [ "${stored}" != "$(cat "${work}/root.b64")" ]; then
-        echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; removing it, not activating." >&2
-        az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
-            --gateway-name "${GATEWAY_NAME}" --name "${root_name}" -o none
+writes_enabled || { PLANNED_ROOT_NAME="${root_name}"; PLANNED_ROOT_DATA="$(cat "${work}/root.b64")"; }
+read_roots after
+for r in "${before[@]}" "${root_name}"; do
+    if ! printf '%s\n' "${after[@]}" | grep -qx "${r}"; then
+        echo "ERROR: ${r} is missing from ${GATEWAY_NAME} after adding ${root_name}; not activating." >&2
         exit 1
     fi
+done
+stored="$(root_data "${root_name}")"
+if [ "${stored}" != "$(cat "${work}/root.b64")" ]; then
+    echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; removing it, not activating." >&2
+    write az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
+        --gateway-name "${GATEWAY_NAME}" --name "${root_name}" -o none
+    exit 1
 fi
 
 echo "=== Pointing ${ROOT_ACTIVE_SECRET} at ${version} ==="
-run az keyvault secret set --vault-name "${KEY_VAULT}" --name "${ROOT_ACTIVE_SECRET}" \
+write az keyvault secret set --vault-name "${KEY_VAULT}" --name "${ROOT_ACTIVE_SECRET}" \
     --value "${version}" -o none
+writes_enabled || PLANNED_ACTIVE_VERSION="${version}"
 
 echo "=== Removing all but the newest ${KEEP_ROOTS} ${GATEWAY_ROOT_PREFIX}* roots ==="
 # Newest-by-name is not enough: two rotations under 24h apart, or a failed run
@@ -219,23 +234,27 @@ while IFS=$'\t' read -r sid created; do
     secret_ids+=("${sid}")
     secret_created+=("$(date -u -d "${created}" +%s)")
 done <<<"${history}"
+if [ -n "${PLANNED_ACTIVE_VERSION}" ]; then
+    secret_ids+=("planned")
+    secret_created+=("${now}")
+fi
 protected_data=()
 last=$(( ${#secret_ids[@]} - 1 ))
 for i in "${!secret_ids[@]}"; do
     if [ "${i}" -lt "${last}" ] && [ $(( now - secret_created[i + 1] )) -ge "${grace_seconds}" ]; then
         continue
     fi
-    cert_version="$(az keyvault secret show --id "${secret_ids[$i]}" --query value -o tsv | tr -d '\r\n ')"
-    protected_data+=("$(az keyvault certificate show --vault-name "${KEY_VAULT}" --name "${ROOT_CERT_NAME}" \
-        --version "${cert_version}" --query cer -o tsv | tr -d '\r\n ')")
+    if [ "${secret_ids[$i]}" = "planned" ]; then
+        cert_version="${PLANNED_ACTIVE_VERSION}"
+        protected_data+=("${PLANNED_ROOT_DATA}")
+    else
+        cert_version="$(az keyvault secret show --id "${secret_ids[$i]}" --query value -o tsv | tr -d '\r\n ')"
+        protected_data+=("$(az keyvault certificate show --vault-name "${KEY_VAULT}" --name "${ROOT_CERT_NAME}" \
+            --version "${cert_version}" --query cer -o tsv | tr -d '\r\n ')")
+    fi
     echo "Protecting root version ${cert_version} (active within the last ${PRUNE_GRACE_HOURS}h)"
 done
 read_roots live
-if [ "${DRY_RUN}" = "1" ]; then
-    # A real run would have added and activated the planned root by now.
-    live+=("${root_name}")
-    protected_data+=("$(cat "${work}/root.b64")")
-fi
 roots=()
 for r in "${live[@]}"; do
     case "${r}" in "${GATEWAY_ROOT_PREFIX}"*) roots+=("${r}") ;; esac
@@ -246,11 +265,7 @@ fi
 keep=()
 unmatched=("${protected_data[@]}")
 for i in "${!roots[@]}"; do
-    if [ "${DRY_RUN}" = "1" ] && [ "${roots[$i]}" = "${root_name}" ]; then
-        data="$(cat "${work}/root.b64")"
-    else
-        data="$(root_data "${roots[$i]}")"
-    fi
+    data="$(root_data "${roots[$i]}")"
     is_protected=0
     for j in "${!unmatched[@]}"; do
         if [ "${unmatched[$j]}" = "${data}" ]; then
@@ -273,7 +288,7 @@ for r in "${roots[@]}"; do
         echo "Keeping ${r}"
     else
         echo "Removing ${r}"
-        run az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
+        write az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
             --gateway-name "${GATEWAY_NAME}" --name "${r}" -o none
     fi
 done
@@ -302,7 +317,7 @@ current="$(az keyvault secret show --vault-name "${KEY_VAULT}" --name "${PROFILE
 if [ "${current}" = "$(cat "${profile}")" ]; then
     echo "Profile unchanged."
 else
-    run az keyvault secret set --vault-name "${KEY_VAULT}" --name "${PROFILE_SECRET}" \
+    write az keyvault secret set --vault-name "${KEY_VAULT}" --name "${PROFILE_SECRET}" \
         --file "${profile}" --encoding utf-8 -o none
     echo "Profile updated."
 fi
