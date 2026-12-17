@@ -5,6 +5,7 @@ use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{IPAddressPreference, TransportContext};
 use crate::connection::connect_stage;
 use crate::connection::dns_cache::{self, Resolution};
+use crate::connection::transport::blocking_tcp::{TcpTransportStream, probing};
 use crate::connection::transport::buffers::TdsReadBuffer;
 use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
@@ -653,7 +654,7 @@ async fn connect_in_order(
         },
     )
     .await?;
-    Ok(Box::new(stream))
+    Ok(Box::new(TcpTransportStream::new(stream)))
 }
 
 /// [`connect_in_order`] with the connect to each address supplied by the
@@ -773,7 +774,7 @@ async fn create_base_stream_parallel(
         result.connected_address, result.total_addresses, result.failed_attempts
     );
 
-    Ok((Box::new(result.stream), resolution))
+    Ok((Box::new(TcpTransportStream::new(result.stream)), resolution))
 }
 
 /// Races `connect` to every address `host` resolves to, within
@@ -1133,6 +1134,13 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     /// after a login-only TLS handshake leaves it wrapping a message-type named
     /// pipe.
     fn delimits_writes(&self) -> bool;
+
+    /// EXPERIMENT (A0): switches the socket under this stream to blocking I/O
+    /// on the calling thread, leaving Tokio's reactor. Returns `false` when
+    /// this stream has no socket that can switch, so it stays asynchronous.
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
 }
 
 impl Stream for TcpStream {
@@ -1195,6 +1203,10 @@ impl Stream for Box<dyn Stream> {
 
     fn delimits_writes(&self) -> bool {
         (**self).delimits_writes()
+    }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        (**self).enter_blocking_io()
     }
 }
 
@@ -1303,6 +1315,10 @@ impl Stream for SharedStream {
 
     fn delimits_writes(&self) -> bool {
         self.lock().delimits_writes()
+    }
+
+    fn enter_blocking_io(&mut self) -> std::io::Result<bool> {
+        self.lock().enter_blocking_io()
     }
 }
 
@@ -1508,6 +1524,8 @@ pub(crate) struct NetworkTransport {
     attention_settlement: Option<Box<AttentionSettlement>>,
     /// The last COLMETADATA, reused when a re-execute sends it again.
     colmetadata_cache: Option<Box<ColMetadataCache>>,
+    /// EXPERIMENT (A0): the socket does blocking I/O on the calling thread.
+    blocking_io: bool,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -1627,6 +1645,28 @@ impl NetworkTransport {
             data_classification_version: None,
             attention_settlement: None,
             colmetadata_cache: None,
+            blocking_io: false,
+        }
+    }
+
+    /// EXPERIMENT (A0): moves this connection's socket to blocking I/O on the
+    /// calling thread. Returns `false` when the transport cannot switch (named
+    /// pipes, shared memory, Network.framework TLS) and stays asynchronous.
+    pub(crate) fn enter_blocking_io(&mut self) -> TdsResult<bool> {
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            crate::error::Error::ConnectionClosed(
+                "Cannot switch to blocking I/O: connection has been closed".to_string(),
+            )
+        })?;
+        match stream.enter_blocking_io() {
+            Ok(entered) => {
+                self.blocking_io = entered;
+                Ok(entered)
+            }
+            Err(error) => {
+                self.known_dead = true;
+                Err(error.into())
+            }
         }
     }
 
@@ -1983,6 +2023,21 @@ impl NetworkTransport {
         } else {
             self.tds_read_buffer.reset_to_length(0);
         }
+        // A blocking socket cannot wait at most `deadline`, and the failed
+        // procedure's later work may still be running, so look only at what
+        // has already arrived.
+        if self.blocking_io {
+            if cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+                return Ok(false);
+            }
+            return match self.try_get_new_tds_packet()? {
+                Some(packet_size) => {
+                    self.tds_read_buffer.remove_header_from_packet(packet_size);
+                    Ok(true)
+                }
+                None => Ok(false),
+            };
+        }
         let cancelled = async {
             match cancel_handle {
                 Some(handle) => handle.cancel_token.cancelled().await,
@@ -2218,6 +2273,7 @@ impl NetworkTransport {
     /// `get_new_tds_packet`, which registers a real waker. The `&mut self`
     /// receiver prevents this poll from replacing a parked async reader's waker.
     fn try_get_new_tds_packet(&mut self) -> TdsResult<Option<usize>> {
+        let _probe = probing();
         self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()))
     }
 
