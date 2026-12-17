@@ -387,6 +387,8 @@ where
             plain_out,
             ..
         } = &mut this.mode;
+        use crate::diag_counters as diag;
+        diag::add(&diag::TLS_POLLS, 1);
 
         loop {
             // 1. Drain any buffered plaintext first.
@@ -394,6 +396,7 @@ where
                 let n = std::cmp::min(plain_out.len(), buf.remaining());
                 buf.put_slice(&plain_out[..n]);
                 plain_out.drain(..n);
+                diag::add(&diag::TLS_PLAIN_LEFT, plain_out.len() as u64);
                 return Poll::Ready(Ok(()));
             }
 
@@ -404,10 +407,14 @@ where
                 Err(e) => return Poll::Ready(Err(e)),
             };
             if missing == 0 {
-                match record.decrypt(enc_in, plain_out) {
+                let started = std::time::Instant::now();
+                let decrypted = record.decrypt(enc_in, plain_out);
+                diag::add(&diag::TLS_DECRYPT, 1);
+                diag::add(&diag::TLS_DECRYPT_NS, started.elapsed().as_nanos() as u64);
+                match decrypted {
                     Ok(Decrypted::Ok) => continue, // back to step 1 to drain
                     Ok(Decrypted::PeerClosed) => return Poll::Ready(Ok(())),
-                    Ok(Decrypted::NeedMoreInput) => {}
+                    Ok(Decrypted::NeedMoreInput) => diag::add(&diag::TLS_NEED_MORE, 1),
                     Err(e) => return Poll::Ready(Err(e)),
                 }
             }
@@ -415,11 +422,26 @@ where
             // 3. Read more from the socket, straight into enc_in, with room
             // for at least one full record so it arrives in one read.
             enc_in.reserve(MAX_TLS_RECORD);
-            match tokio_util::io::poll_read_buf(Pin::new(&mut this.socket), cx, enc_in) {
+            diag::set_max(&diag::TLS_ENC_CAP, enc_in.capacity() as u64);
+            let before = enc_in.len();
+            let started = std::time::Instant::now();
+            let cycles = diag::thread_cycles();
+            let polled = tokio_util::io::poll_read_buf(Pin::new(&mut this.socket), cx, enc_in);
+            diag::add(&diag::TLS_SOCK_POLLS, 1);
+            diag::add(&diag::TLS_SOCK_NS, started.elapsed().as_nanos() as u64);
+            diag::add(
+                &diag::TLS_SOCK_CYCLES,
+                diag::thread_cycles().wrapping_sub(cycles),
+            );
+            diag::add(&diag::TLS_SOCK_BYTES, (enc_in.len() - before) as u64);
+            match polled {
                 Poll::Ready(Ok(0)) => return read_eof_outcome(enc_in.is_empty()),
                 Poll::Ready(Ok(_)) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    diag::add(&diag::TLS_SOCK_PENDING, 1);
+                    return Poll::Pending;
+                }
             }
         }
     }

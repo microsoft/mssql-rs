@@ -108,6 +108,8 @@ pub use encoding_rs;
 /// Cursor types and response structures for TDS cursor RPCs.
 pub mod cursor;
 pub mod datatypes;
+#[doc(hidden)]
+pub mod diag_counters;
 /// Error definitions for TDS operations.
 pub mod error;
 pub(crate) mod handler;

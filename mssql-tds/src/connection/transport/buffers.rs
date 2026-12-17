@@ -202,6 +202,8 @@ impl TdsReadBuffer {
     pub(crate) fn shift_data_to_front(&mut self) {
         self.invalidate_marks();
         let remaining = self.get_remaining_byte_count();
+        crate::diag_counters::add(&crate::diag_counters::SHIFT_CALLS, 1);
+        crate::diag_counters::add(&crate::diag_counters::SHIFT_BYTES, remaining as u64);
 
         // Move the remaining data to front FIRST, before touching pending bytes.
         // This prevents the pending copy from clobbering the tail of the remaining

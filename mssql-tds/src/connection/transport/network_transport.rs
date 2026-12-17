@@ -2244,6 +2244,20 @@ impl NetworkTransport {
     }
 
     async fn get_new_tds_packet(&mut self) -> TdsResult<usize> {
+        use crate::diag_counters as diag;
+        let started = std::time::Instant::now();
+        let cycles = diag::thread_cycles();
+        diag::add(&diag::PKT_CALLS, 1);
+        let result = self.get_new_tds_packet_counted().await;
+        diag::add(&diag::PKT_NS, started.elapsed().as_nanos() as u64);
+        diag::add(
+            &diag::PKT_CYCLES,
+            diag::thread_cycles().wrapping_sub(cycles),
+        );
+        result
+    }
+
+    async fn get_new_tds_packet_counted(&mut self) -> TdsResult<usize> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
 
@@ -2269,6 +2283,9 @@ impl NetworkTransport {
                     return Err(error.into());
                 }
             };
+            crate::diag_counters::add(&crate::diag_counters::PKT_READS, 1);
+            crate::diag_counters::add(&crate::diag_counters::PKT_READ_BYTES, bytes_read as u64);
+            crate::diag_counters::read_bucket(bytes_read);
             if bytes_read == 0 {
                 self.known_dead = true;
                 let section = if bytes_available < PacketWriter::PACKET_HEADER_SIZE {
