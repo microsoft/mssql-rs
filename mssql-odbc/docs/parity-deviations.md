@@ -1895,8 +1895,11 @@ msodbcsql build is measured.
     server-side close (KILL, failover, restart) within 1 s of a response
     fails the next request, where msodbcsql usually polls and recovers
     transparently. Back-to-back requests here never poll, where msodbcsql
-    polls about once every 5 ms. The forced `SQL_ATTR_CONNECTION_DEAD` check
-    is unchanged. The window counts from when the client frames the final
+    polls about once every 5 ms. Connection-dead attributes are unaffected:
+    `SQL_ATTR_CONNECTION_DEAD` reports the cached verdict in both drivers, and
+    msodbcsql's forced probe, `SQL_COPT_SS_CONNECTION_DEAD`
+    (`CheckConnection(true)`, `odbc/sqlcmisc.cpp:3127-3151`), is not
+    implemented here. The window counts from when the client frames the final
     packet, not when it arrived, so a close that occurs while a response's
     tail sits unread in client buffers is also missed if the next request
     follows within 1 s of reading it; SqlClient has the same exposure. Chosen
