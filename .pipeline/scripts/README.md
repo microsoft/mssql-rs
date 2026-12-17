@@ -237,6 +237,14 @@ The executable regression cases run in the existing release-test CI selector:
 python -m pytest scripts/test_release_pipeline.py -k crate_stamp -q
 ```
 
+### Python recovery-authentication tests
+
+Linux x64 PR validation checks the recovery cases in the regular Python JUnit
+report. Other cases may skip, but each recovery module must run without skips.
+Outside PRs, the Linux x64 job runs just the recovery cases on the container's
+Python. On Windows and macOS, the focused recovery suite and the live lifecycle
+suite share one native build, with separate JUnit reports.
+
 ### clone-mssql-python.sh
 
 Both the macOS cross-repo tests and the full upstream suite against the Rust

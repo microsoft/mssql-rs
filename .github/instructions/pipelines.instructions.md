@@ -35,11 +35,17 @@ Each new job pays for its own agent, checkout, toolchain setup and Rust build, w
 
 If a check must also run on non-PR builds, give its step a non-PR condition. Do not add a separate job for this. Give each extra nextest run its own profile so its JUnit file does not overwrite another run's results.
 
+When folding one step into another, carry over every setting the removed step had, such as `timeoutInMinutes`, `condition`, and `env`, scoped to the cases it covered. Use the PR's merge-base diff and match setting names at the start of removed lines, so unrelated base changes and shell references such as `$env:` do not show up as removed settings. For a PR targeting `main`, use `git diff origin/main...HEAD -- .pipeline | Select-String -CaseSensitive '^-\s*(timeoutInMinutes|condition|env):'`. Check that each removed setting has a replacement, and pin each carried-over setting in a test.
+
 Add a new job only for a different OS or architecture, isolation the existing jobs cannot provide, or work that would push a job past its timeout. Explain why in a YAML comment.
 
 ## Template parameters and their guards
 
 A template parameter that selects an input (producer job, output step, artifact or path) must drive every guard, pattern and download that depends on that input. Otherwise, inline the value. A guard that hard-codes one value turns every non-default override into a failure. Pin the coupling with a test that derives the expected guard from the selector actually wired. Then mutate either side: the test must fail.
+
+When a template opts a step into a check through an environment variable that a script reads, testing the YAML that sets the variable and the checker it eventually runs proves nothing about the script in between. Ask: if the script's branch that calls the checker were deleted, would any test fail? Run the real script with its tools stubbed, once with the variable set and once unset. Assert the exact checker arguments (including the report path), that a failing checker fails the step, and that nothing runs when the variable is unset.
+
+In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.
 
 ## Overlapped background steps and startup budgets
 

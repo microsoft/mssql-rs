@@ -328,6 +328,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
   output and warning text, and require no command prefix in either payload.
+- **An audit command can report changes the PR did not make.** Does it compare against the
+  merge base and distinguish configuration keys from shell text? Try it on a diff containing
+  actual settings and shell references to the same names.
+- **A script can shadow a stub by prepending to `PATH`.** Would the test still reach its stub
+  if that directory contained a competing executable?
 - **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
   rejected connection check from a failed cleanup RPC by admission rather than error type?
   Contrast both phases and verify the original diagnostic, retry count and handle ownership.
