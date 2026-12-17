@@ -294,7 +294,7 @@ impl<'a> PacketWriter<'a> {
             start_time: Instant::now(),
             max_timeout_sec: effective_timeout,
             operation_deadline: None,
-            cancel_handle: cancel_handle.map(|handle| handle.child_handle()),
+            cancel_handle: cancel_handle.map(CancelHandle::observer),
             reset_mode,
             eom_pending: false,
             code_page_conversion_loss: false,
