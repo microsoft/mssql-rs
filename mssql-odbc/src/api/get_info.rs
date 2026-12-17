@@ -2556,49 +2556,15 @@ mod tests {
     /// lease is out for "recovery logged in to a different build".
     #[test]
     fn dbms_ver_follows_the_session_across_connect_lease_recovery_and_disconnect() {
-        use crate::api::exports::{SQLDisconnect, SQLDriverConnectW};
-        use crate::api::odbc_types::{SQL_DRIVER_NOPROMPT, SQL_NTS, SQL_SUCCESS_WITH_INFO};
+        use crate::api::exports::SQLDisconnect;
         use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
-        use mssql_mock_tds::MockTdsServer;
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (address, shutdown, server_task) = runtime.block_on(async {
-            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
-            let address = server.local_addr();
-            let (shutdown, receiver) = tokio::sync::oneshot::channel();
-            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
-            (address, shutdown, task)
-        });
 
         let h = TestHandles::with_env_dbc();
         let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         dbc_ref.inner.lock().unwrap().server_version =
             Some(mssql_tds::core::Version::new(15, 0, 4000, 0));
 
-        let input: Vec<u16> = crate::test_support::cs(&format!(
-            "Server=tcp:{},{};UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;",
-            address.ip(),
-            address.port()
-        ))
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-        let rc = unsafe {
-            SQLDriverConnectW(
-                h.dbc,
-                ptr::null_mut(),
-                input.as_ptr(),
-                SQL_NTS as SqlSmallInt,
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                SQL_DRIVER_NOPROMPT,
-            )
-        };
-        assert!(
-            matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
-            "connect: {rc}"
-        );
+        let stop_server = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION);
         assert_eq!(get_wide_str(h.dbc, SQL_DBMS_VER).1, "16.00.0000");
 
         let lease = dbc_ref
@@ -2635,8 +2601,7 @@ mod tests {
         assert_eq!(get_wide_str(h.dbc, SQL_DBMS_VER).1, "00.00.0000");
         assert!(dbc_ref.inner.lock().unwrap().server_version.is_none());
 
-        shutdown.send(()).unwrap();
-        runtime.block_on(server_task).unwrap().unwrap();
+        stop_server();
     }
 
     fn identifier_cases(dbc: SqlHandle) -> [(SqlReturn, u16, SqlSmallInt); 2] {

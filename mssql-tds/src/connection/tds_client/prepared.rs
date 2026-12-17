@@ -900,8 +900,7 @@ impl TdsClient {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn set_database_collation_for_test(&mut self, collation: SqlCollation) {
-        self.negotiated_settings.database_collation = collation;
-        self.negotiated_settings.case_sensitive_collation_seen |= !collation.ignore_case();
+        self.negotiated_settings.apply_database_collation(collation);
     }
 
     #[cfg(any(test, feature = "test-util"))]

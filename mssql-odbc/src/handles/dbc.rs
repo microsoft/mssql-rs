@@ -324,7 +324,8 @@ pub(crate) struct DbcState {
     /// Effective idle connection resiliency settings, cleared with the session.
     pub(crate) connect_retry: Option<ConnectRetrySettings>,
     /// Whether this connection has reported a case-sensitive database
-    /// collation, recorded from each lease as it returns or parks so
+    /// collation. Seeded from the login collation when the client is installed
+    /// at connect, then OR-ed from each lease as it returns or parks, so
     /// `SQL_IDENTIFIER_CASE` can answer while a statement holds the client.
     /// Sticky like msodbcsql's `SERVCAP_ANSICASESENSITIVE`
     /// (`sqlctokn.cpp:2994-2998`): a reset or a recovered session leaves it
