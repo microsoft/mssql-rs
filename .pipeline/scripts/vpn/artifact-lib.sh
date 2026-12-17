@@ -16,6 +16,17 @@
 : "${AGENT_TEMPDIRECTORY:?AGENT_TEMPDIRECTORY is required}"
 
 VPN_POLL_INTERVAL_SECONDS="${VPN_POLL_INTERVAL_SECONDS:-10}"
+VPN_REQUEST_TIMEOUT_SECONDS="${VPN_REQUEST_TIMEOUT_SECONDS:-60}"
+
+# Seconds a request or sleep may take: the per-request cap, clipped to what is
+# left before deadline $1, so a stalled request cannot outlive the deadline.
+_vpn_budget() {
+    local left=$(( $1 - $(date +%s) ))
+    if [ "${left}" -gt "${VPN_REQUEST_TIMEOUT_SECONDS}" ]; then
+        left="${VPN_REQUEST_TIMEOUT_SECONDS}"
+    fi
+    printf '%s' "${left}"
+}
 
 _vpn_artifacts_url() {
     local collection="${SYSTEM_COLLECTIONURI%/}/"
@@ -24,10 +35,12 @@ _vpn_artifacts_url() {
     printf '%s' "${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}/artifacts?api-version=7.1"
 }
 
-# Prints the download URL of artifact $1, or nothing if it is not published yet.
+# vpn_artifact_url <artifact> [max_seconds]
+# Prints the download URL of the artifact, or nothing if it is not published yet.
 vpn_artifact_url() {
-    local body
-    body="$(curl -sS -f -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+    local body max_time="${2:-${VPN_REQUEST_TIMEOUT_SECONDS}}"
+    body="$(curl -sS -f --connect-timeout 10 --max-time "${max_time}" \
+        -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
         -H "Accept: application/json" "$(_vpn_artifacts_url)")" || return 1
     printf '%s' "${body}" | ARTIFACT="$1" python3 -c '
 import json, os, sys
@@ -43,39 +56,58 @@ for a in json.load(sys.stdin).get("value", []):
 # Blocks until the artifact exists, then extracts it into dest_dir. Returns 2
 # without downloading if abort_artifact appears first, so a waiter can stop
 # early when its peer job has already finished without producing anything.
+# Every request, retry and sleep is bounded by the same deadline. Callers may
+# run this with errexit off (`|| rc=$?`), so each step checks its own status.
 vpn_wait_and_download() {
     local name="$1" dest="$2" max_wait="$3" abort_name="${4:-}"
-    local deadline download_url="" attempt now
+    local deadline download_url="" attempt budget
     deadline=$(( $(date +%s) + max_wait ))
     while :; do
-        now="$(date +%s)"
-        if [ "${now}" -ge "${deadline}" ]; then
+        budget="$(_vpn_budget "${deadline}")"
+        if [ "${budget}" -le 0 ]; then
             echo "##vso[task.logissue type=error]artifact ${name} did not appear within ${max_wait}s."
             return 1
         fi
-        if download_url="$(vpn_artifact_url "${name}" 2>/dev/null)" && [ -n "${download_url}" ]; then
+        if download_url="$(vpn_artifact_url "${name}" "${budget}" 2>/dev/null)" && [ -n "${download_url}" ]; then
             break
         fi
-        if [ -n "${abort_name}" ] && [ -n "$(vpn_artifact_url "${abort_name}" 2>/dev/null || true)" ]; then
+        budget="$(_vpn_budget "${deadline}")"
+        if [ -n "${abort_name}" ] && [ "${budget}" -gt 0 ] \
+                && [ -n "$(vpn_artifact_url "${abort_name}" "${budget}" 2>/dev/null || true)" ]; then
             echo "${abort_name} was published before ${name}; giving up."
             return 2
         fi
-        echo "$(date -u +%H:%M:%S) waiting for ${name}; $(( deadline - now ))s left."
-        sleep "${VPN_POLL_INTERVAL_SECONDS}"
+        echo "$(date -u +%H:%M:%S) waiting for ${name}; $(( deadline - $(date +%s) ))s left."
+        budget="$(_vpn_budget "${deadline}")"
+        if [ "${budget}" -gt 0 ]; then
+            sleep "$(( budget < VPN_POLL_INTERVAL_SECONDS ? budget : VPN_POLL_INTERVAL_SECONDS ))"
+        fi
     done
-    rm -rf "${dest}"
-    mkdir -p "${dest}"
+    rm -rf "${dest}" && mkdir -p "${dest}" || return 1
     for attempt in 1 2 3 4 5; do
-        if curl -sS -f -L -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
+        budget="$(_vpn_budget "${deadline}")"
+        if [ "${budget}" -le 0 ]; then
+            break
+        fi
+        if curl -sS -f -L --connect-timeout 10 --max-time "${budget}" \
+                -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
                 -o "${dest}/artifact.zip" "${download_url}"; then
-            python3 -m zipfile -e "${dest}/artifact.zip" "${dest}"
+            if ! python3 -m zipfile -e "${dest}/artifact.zip" "${dest}"; then
+                echo "ERROR: ${name} could not be extracted." >&2
+                rm -rf "${dest}"
+                return 1
+            fi
             rm -f "${dest}/artifact.zip"
             return 0
         fi
         echo "WARN: ${name} download attempt ${attempt} failed; retrying." >&2
-        sleep $(( attempt * 5 ))
+        budget="$(_vpn_budget "${deadline}")"
+        if [ "${budget}" -gt 0 ]; then
+            sleep "$(( budget < attempt * 5 ? budget : attempt * 5 ))"
+        fi
     done
-    echo "ERROR: failed to download ${name} after 5 attempts." >&2
+    echo "ERROR: failed to download ${name} before its ${max_wait}s deadline." >&2
+    rm -rf "${dest}"
     return 1
 }
 
