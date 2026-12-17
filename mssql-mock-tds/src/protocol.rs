@@ -1413,6 +1413,25 @@ pub fn build_procedure_done_response() -> BytesMut {
     frame_message(PacketType::TabularResult, result)
 }
 
+/// `MS-TDS 2.2.6.6`: ERROR followed by DONEPROC (`DONE_ERROR`, `CurCmd` `0xE0`)
+/// for an RPC suppressed by `NoExecFlag` (`0xFE`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_procedure_error_done_response(
+    number: u32,
+    severity: u8,
+    message: &str,
+) -> BytesMut {
+    let mut result = BytesMut::new();
+    result.extend_from_slice(&build_error_token(number, severity, message));
+    result.extend_from_slice(&build_done_family_token(
+        TokenType::DoneProc,
+        DONE_ERROR,
+        0x00E0,
+        0,
+    ));
+    frame_message(PacketType::TabularResult, result)
+}
+
 /// The answer to a request the mock has nothing registered for: a lone DONE.
 pub fn build_done_response() -> BytesMut {
     frame_message(PacketType::TabularResult, build_done_token(0))

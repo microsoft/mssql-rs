@@ -13,7 +13,8 @@ use bytes::BytesMut;
 
 use crate::protocol::{
     INTN, MAX_BOUNDED_STRING_BYTES, ProtocolError, build_done_response,
-    build_procedure_done_response, build_procedure_results, build_query_results,
+    build_procedure_done_response, build_procedure_error_done_response, build_procedure_results,
+    build_query_results,
 };
 use crate::query_response::{QueryRegistry, RPC_DELAY_KEY};
 
@@ -48,22 +49,88 @@ const SP_PREPEXECRPC: u16 = 14;
 /// `sp_unprepare`'s `ProcID`.
 pub const SP_UNPREPARE: u16 = 15;
 
+/// Zero-length `NULLTYPE` (MS-TDS 2.2.5.4.1).
+const NULLTYPE: u8 = 0x1F;
+/// Fixed 1-byte integer `INT1TYPE` (MS-TDS 2.2.5.4.1).
+const INT1: u8 = 0x30;
+/// Fixed 1-byte boolean `BITTYPE` (MS-TDS 2.2.5.4.1).
+const BIT: u8 = 0x32;
+/// Fixed 2-byte integer `INT2TYPE` (MS-TDS 2.2.5.4.1).
+const INT2: u8 = 0x34;
 /// Fixed 4-byte integer `INT4TYPE` (MS-TDS 2.2.5.4.1).
 const INT4: u8 = 0x38;
+/// Fixed 4-byte `DATETIM4TYPE` (MS-TDS 2.2.5.4.1).
+const DATETIM4: u8 = 0x3A;
+/// Fixed 4-byte `FLT4TYPE` (MS-TDS 2.2.5.4.1).
+const FLT4: u8 = 0x3B;
+/// Fixed 8-byte `MONEYTYPE` (MS-TDS 2.2.5.4.1).
+const MONEY: u8 = 0x3C;
+/// Fixed 8-byte `DATETIMETYPE` (MS-TDS 2.2.5.4.1).
+const DATETIME: u8 = 0x3D;
+/// Fixed 8-byte `FLT8TYPE` (MS-TDS 2.2.5.4.1).
+const FLT8: u8 = 0x3E;
+/// Fixed 4-byte `MONEY4TYPE` (MS-TDS 2.2.5.4.1).
+const MONEY4: u8 = 0x7A;
+/// Fixed 8-byte `INT8TYPE` (MS-TDS 2.2.5.4.1).
+const INT8: u8 = 0x7F;
+/// Nullable 16-byte `GUIDTYPE` (MS-TDS 2.2.5.4.3).
+const GUID: u8 = 0x24;
+/// Nullable 3-byte `DATENTYPE` (MS-TDS 2.2.5.4.3).
+const DATEN: u8 = 0x28;
+/// Nullable `TIMENTYPE` (MS-TDS 2.2.5.4.3).
+const TIMEN: u8 = 0x29;
+/// Nullable `DATETIME2NTYPE` (MS-TDS 2.2.5.4.3).
+const DATETIME2N: u8 = 0x2A;
+/// Nullable `DATETIMEOFFSETNTYPE` (MS-TDS 2.2.5.4.3).
+const DATETIMEOFFSETN: u8 = 0x2B;
+/// Nullable 1-byte `BITNTYPE` (MS-TDS 2.2.5.4.3).
+const BITN: u8 = 0x68;
+/// Nullable `DECIMALNTYPE` (MS-TDS 2.2.5.4.3).
+const DECIMALN: u8 = 0x6A;
+/// Nullable `NUMERICNTYPE` (MS-TDS 2.2.5.4.3).
+const NUMERICN: u8 = 0x6C;
+/// Nullable `FLTNTYPE` (MS-TDS 2.2.5.4.3).
+const FLTN: u8 = 0x6D;
+/// Nullable `MONEYNTYPE` (MS-TDS 2.2.5.4.3).
+const MONEYN: u8 = 0x6E;
+/// Nullable `DATETIMNTYPE` (MS-TDS 2.2.5.4.3).
+const DATETIMN: u8 = 0x6F;
+/// Legacy binary LOB `IMAGETYPE` (MS-TDS 2.2.5.4.2).
+const IMAGE: u8 = 0x22;
+/// Legacy text LOB `TEXTTYPE` (MS-TDS 2.2.5.4.2).
+const TEXT: u8 = 0x23;
 /// Legacy Unicode LOB `NTEXTTYPE` (MS-TDS 2.2.5.4.2).
 const NTEXT: u8 = 0x63;
+/// Variable-length or PLP binary `BIGVARBINARYTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
+const BIGVARBINARY: u8 = 0xA5;
+/// Variable-length or PLP string `BIGVARCHARTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
+const BIGVARCHAR: u8 = 0xA7;
+/// Fixed-width binary `BIGBINARYTYPE` (MS-TDS 2.2.5.4.2).
+const BIGBINARY: u8 = 0xAD;
+/// Fixed-width string `BIGCHARTYPE` (MS-TDS 2.2.5.4.2).
+const BIGCHAR: u8 = 0xAF;
 /// Variable-length or PLP Unicode string `NVARCHARTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
 const NVARCHAR: u8 = 0xE7;
 /// Fixed-width Unicode string `NCHARTYPE` (MS-TDS 2.2.5.4.2).
 const NCHAR: u8 = 0xEF;
+/// PLP `XMLTYPE` (MS-TDS 2.2.5.4.4).
+const XML: u8 = 0xF1;
+/// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
+const JSON: u8 = 0xF4;
 /// `fEncrypted` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
 const ENCRYPTED_FLAG: u8 = 0x08;
+/// `MS-TDS 2.2.6.6`: `ProcName` length MUST be at most 1,046 bytes (523 UTF-16 code units).
+const MAX_PROC_NAME_UTF16_UNITS: u16 = 523;
+/// `MS-TDS 2.2.6.6`: TDS 7.2+ `BatchFlag` separating RPC requests in a batch.
+const RPC_BATCH_FLAG: u8 = 0xFF;
+/// `MS-TDS 2.2.6.6`: TDS 7.2+ `NoExecFlag` suppressing the preceding RPC.
+const RPC_NO_EXEC_FLAG: u8 = 0xFE;
 /// `PLP_NULL` sentinel (MS-TDS 2.2.5.2.3).
 const PLP_NULL: u64 = u64::MAX;
 /// `UNKNOWN_PLP_LEN` sentinel (MS-TDS 2.2.5.2.3).
 const PLP_UNKNOWN_LEN: u64 = u64::MAX - 1;
-/// Maximum byte length of `NTEXTTYPE` (MS-TDS 2.2.5.4.2: 0 to 2 GB, `0x7FFF_FFFF`).
-const MAX_NTEXT_BYTES: u32 = i32::MAX as u32;
+/// Maximum byte length of legacy LOBs (`TEXT`/`NTEXT`/`IMAGE`, MS-TDS 2.2.5.4.2: 0 to 2 GB).
+const MAX_LONG_LOB_BYTES: u32 = i32::MAX as u32;
 
 /// A system stored procedure an RPC request calls — either via `ProcID`
 /// shortcut or by a recognized MS-TDS 2.2.6.6 procedure name normalized to its
@@ -77,19 +144,34 @@ pub struct RpcProcCall {
 
 enum RpcTarget<'a> {
     ProcId { proc_id: u16, params: &'a [u8] },
-    Named(String),
+    Named { name: String, params: &'a [u8] },
+}
+
+impl<'a> RpcTarget<'a> {
+    fn params(&self) -> &'a [u8] {
+        match self {
+            Self::ProcId { params, .. } | Self::Named { params, .. } => params,
+        }
+    }
 }
 
 enum RpcParamValue {
+    Int32(i32),
     Text(String),
     Other,
 }
 
-enum ParamStep<'a> {
-    Value(RpcParamValue, &'a [u8]),
-    /// Valid wire framing whose plaintext value cannot be inspected (e.g., an
-    /// `fEncrypted` parameter carrying `CryptoMetadata`).
-    Opaque,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcTerminator {
+    End,
+    BatchFlag,
+    NoExecFlag,
+}
+
+struct ParsedRpcParams {
+    first_int: Option<i32>,
+    statement: Option<String>,
+    terminator: RpcTerminator,
 }
 
 fn rpc_error(msg: impl Into<String>) -> ProtocolError {
@@ -197,11 +279,17 @@ fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
         else {
             return Err(rpc_error("Truncated RPC ProcID or OptionFlags"));
         };
-        Ok(RpcTarget::ProcId {
-            proc_id: u16::from_le_bytes([*id_lo, *id_hi]),
-            params,
-        })
+        let proc_id = u16::from_le_bytes([*id_lo, *id_hi]);
+        if !(SP_CURSOR..=SP_UNPREPARE).contains(&proc_id) {
+            return Err(rpc_error(format!("Undefined RPC ProcID: {proc_id}")));
+        }
+        Ok(RpcTarget::ProcId { proc_id, params })
     } else {
+        if name_len > MAX_PROC_NAME_UTF16_UNITS {
+            return Err(rpc_error(format!(
+                "RPC ProcName length {name_len} UTF-16 units exceeds maximum {MAX_PROC_NAME_UTF16_UNITS}"
+            )));
+        }
         let name_bytes = usize::from(name_len) * 2;
         let name_slice = after_headers
             .get(2..2 + name_bytes)
@@ -213,7 +301,7 @@ fn parse_rpc_target(body: &[u8]) -> Result<RpcTarget<'_>, ProtocolError> {
         if let Some(proc_id) = system_proc_id(&name) {
             Ok(RpcTarget::ProcId { proc_id, params })
         } else {
-            Ok(RpcTarget::Named(name))
+            Ok(RpcTarget::Named { name, params })
         }
     }
 }
@@ -230,6 +318,34 @@ fn statement_param_index(proc_id: u16) -> Option<usize> {
     }
 }
 
+fn read_ushort_bytes(max_len: u16, data: &[u8]) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+    if max_len > MAX_BOUNDED_STRING_BYTES {
+        return Err(rpc_error(format!(
+            "Invalid bounded variable-length max length: {max_len}"
+        )));
+    }
+    let len_bytes: [u8; 2] = data
+        .get(..2)
+        .ok_or_else(|| rpc_error("Truncated USHORT parameter length"))?
+        .try_into()
+        .unwrap();
+    let len = u16::from_le_bytes(len_bytes);
+    let rest = &data[2..];
+    if len == u16::MAX {
+        return Ok((None, rest));
+    }
+    if len > max_len {
+        return Err(rpc_error(format!(
+            "USHORT parameter length {len} exceeds max length {max_len}"
+        )));
+    }
+    let len = usize::from(len);
+    let bytes = rest
+        .get(..len)
+        .ok_or_else(|| rpc_error("Truncated USHORT parameter value"))?;
+    Ok((Some(bytes), &rest[len..]))
+}
+
 fn read_ushort_utf16(max_len: u16, data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
     // MS-TDS 2.2.5.4.2: bounded NCHAR/NVARCHAR max_len is at most 8,000 bytes
     // (4,000 UTF-16 code units, so always even).
@@ -238,29 +354,14 @@ fn read_ushort_utf16(max_len: u16, data: &[u8]) -> Result<(RpcParamValue, &[u8])
             "Invalid bounded Unicode string max length: {max_len}"
         )));
     }
-    let len_bytes: [u8; 2] = data
-        .get(..2)
-        .ok_or_else(|| rpc_error("Truncated Unicode string parameter length"))?
-        .try_into()
-        .unwrap();
-    let len = u16::from_le_bytes(len_bytes);
-    let rest = &data[2..];
-    if len == u16::MAX {
-        return Ok((RpcParamValue::Other, rest));
+    let (bytes, rest) = read_ushort_bytes(max_len, data)?;
+    match bytes {
+        None => Ok((RpcParamValue::Other, rest)),
+        Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(bytes)?), rest)),
     }
-    if len > max_len {
-        return Err(rpc_error(format!(
-            "Unicode string parameter length {len} exceeds max length {max_len}"
-        )));
-    }
-    let len = usize::from(len);
-    let bytes = rest
-        .get(..len)
-        .ok_or_else(|| rpc_error("Truncated Unicode string parameter value"))?;
-    Ok((RpcParamValue::Text(decode_utf16le(bytes)?), &rest[len..]))
 }
 
-fn read_plp_utf16(data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+fn read_plp_bytes(data: &[u8]) -> Result<(Option<Vec<u8>>, &[u8]), ProtocolError> {
     let total_len_bytes: [u8; 8] = data
         .get(..8)
         .ok_or_else(|| rpc_error("Truncated PLP total length"))?
@@ -269,7 +370,7 @@ fn read_plp_utf16(data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> 
     let total_len = u64::from_le_bytes(total_len_bytes);
     let mut rest = &data[8..];
     if total_len == PLP_NULL {
-        return Ok((RpcParamValue::Other, rest));
+        return Ok((None, rest));
     }
     let mut bytes = Vec::new();
     loop {
@@ -296,45 +397,247 @@ fn read_plp_utf16(data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> 
             bytes.len()
         )));
     }
-    Ok((RpcParamValue::Text(decode_utf16le(&bytes)?), rest))
+    Ok((Some(bytes), rest))
 }
 
-/// Reads one leading `ParameterData` entry (MS-TDS 2.2.6.6) of the integer or
-/// Unicode-text types carried ahead of or in `@stmt` (`INTN`, `INT4`,
-/// `NVARCHAR`, `NVARCHAR(MAX)` PLP, `NCHAR`, `NTEXT`).
-fn read_rpc_param(params: &[u8]) -> Result<ParamStep<'_>, ProtocolError> {
-    let (&name_len, rest) = params
+fn read_plp_utf16(data: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+    let (bytes, rest) = read_plp_bytes(data)?;
+    match bytes {
+        None => Ok((RpcParamValue::Other, rest)),
+        Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(&bytes)?), rest)),
+    }
+}
+
+fn read_b_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let (&char_len, rest) = data
         .split_first()
-        .ok_or_else(|| rpc_error("Empty RPC parameter slice"))?;
-    let name_bytes = usize::from(name_len) * 2;
-    let name_slice = rest
-        .get(..name_bytes)
-        .ok_or_else(|| rpc_error("Truncated RPC parameter name"))?;
-    decode_utf16le(name_slice)?;
-    let after_name = &rest[name_bytes..];
+        .ok_or_else(|| rpc_error("Truncated B_VARCHAR length"))?;
+    let byte_len = usize::from(char_len) * 2;
+    let slice = rest
+        .get(..byte_len)
+        .ok_or_else(|| rpc_error("Truncated B_VARCHAR payload"))?;
+    decode_utf16le(slice)?;
+    Ok(&rest[byte_len..])
+}
+
+fn read_us_varchar(data: &[u8]) -> Result<&[u8], ProtocolError> {
+    let len_bytes: [u8; 2] = data
+        .get(..2)
+        .ok_or_else(|| rpc_error("Truncated US_VARCHAR length"))?
+        .try_into()
+        .unwrap();
+    let byte_len = usize::from(u16::from_le_bytes(len_bytes)) * 2;
+    let rest = &data[2..];
+    let slice = rest
+        .get(..byte_len)
+        .ok_or_else(|| rpc_error("Truncated US_VARCHAR payload"))?;
+    decode_utf16le(slice)?;
+    Ok(&rest[byte_len..])
+}
+
+fn read_long_lob(
+    after_type: &[u8],
+    collation_bytes: usize,
+) -> Result<(Option<&[u8]>, &[u8]), ProtocolError> {
+    let max_len_bytes: [u8; 4] = after_type
+        .get(..4)
+        .ok_or_else(|| rpc_error("Truncated legacy LOB max length"))?
+        .try_into()
+        .unwrap();
+    let max_len = u32::from_le_bytes(max_len_bytes);
+    if max_len > MAX_LONG_LOB_BYTES {
+        return Err(rpc_error(format!(
+            "Invalid legacy LOB max length: {max_len}"
+        )));
+    }
+    let data = after_type
+        .get(4 + collation_bytes..)
+        .ok_or_else(|| rpc_error("Truncated legacy LOB header"))?;
+    let len_bytes: [u8; 4] = data
+        .get(..4)
+        .ok_or_else(|| rpc_error("Truncated legacy LOB value length"))?
+        .try_into()
+        .unwrap();
+    let len = u32::from_le_bytes(len_bytes);
+    let rest = &data[4..];
+    if len == u32::MAX {
+        return Ok((None, rest));
+    }
+    if len > max_len {
+        return Err(rpc_error(format!(
+            "Legacy LOB length {len} exceeds max length {max_len}"
+        )));
+    }
+    let len = usize::try_from(len).map_err(|_| rpc_error("Legacy LOB length overflows usize"))?;
+    let bytes = rest
+        .get(..len)
+        .ok_or_else(|| rpc_error("Truncated legacy LOB payload"))?;
+    Ok((Some(bytes), &rest[len..]))
+}
+
+fn read_scaled_temporal(after_type: &[u8], base_len: u8) -> Result<&[u8], ProtocolError> {
+    let &[scale, len, ref value @ ..] = after_type else {
+        return Err(rpc_error("Truncated scaled temporal parameter header"));
+    };
+    let time_len = match scale {
+        0..=2 => 3,
+        3..=4 => 4,
+        5..=7 => 5,
+        _ => return Err(rpc_error(format!("Invalid temporal scale: {scale}"))),
+    };
+    let expected = base_len + time_len;
+    if len != 0 && len != expected {
+        return Err(rpc_error(format!(
+            "Invalid temporal value length {len} for scale {scale}"
+        )));
+    }
+    value
+        .get(usize::from(len)..)
+        .ok_or_else(|| rpc_error("Truncated temporal parameter value"))
+}
+
+/// Reads and validates one `ParameterData` entry (MS-TDS 2.2.6.6, 2.2.5.4).
+fn read_rpc_param(params: &[u8]) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+    let after_name = read_b_varchar(params)?;
     let &[status, type_id, ref after_type @ ..] = after_name else {
         return Err(rpc_error("Truncated RPC parameter status or type"));
     };
     if status & ENCRYPTED_FLAG != 0 {
-        return Ok(ParamStep::Opaque);
+        return Err(rpc_error(
+            "Encrypted RPC parameters require negotiated column encryption",
+        ));
     }
-    let (value, next) = match type_id {
+    match type_id {
+        NULLTYPE => Ok((RpcParamValue::Other, after_type)),
+        INT1 | BIT => Ok((
+            RpcParamValue::Other,
+            after_type
+                .get(1..)
+                .ok_or_else(|| rpc_error("Truncated 1-byte fixed parameter"))?,
+        )),
+        INT2 => Ok((
+            RpcParamValue::Other,
+            after_type
+                .get(2..)
+                .ok_or_else(|| rpc_error("Truncated 2-byte fixed parameter"))?,
+        )),
+        INT4 => {
+            let bytes: [u8; 4] = after_type
+                .get(..4)
+                .ok_or_else(|| rpc_error("Truncated INT4 parameter value"))?
+                .try_into()
+                .unwrap();
+            Ok((
+                RpcParamValue::Int32(i32::from_le_bytes(bytes)),
+                &after_type[4..],
+            ))
+        }
+        DATETIM4 | FLT4 | MONEY4 => Ok((
+            RpcParamValue::Other,
+            after_type
+                .get(4..)
+                .ok_or_else(|| rpc_error("Truncated 4-byte fixed parameter"))?,
+        )),
+        MONEY | DATETIME | FLT8 | INT8 => Ok((
+            RpcParamValue::Other,
+            after_type
+                .get(8..)
+                .ok_or_else(|| rpc_error("Truncated 8-byte fixed parameter"))?,
+        )),
         INTN => {
             let &[max_len, len, ref value @ ..] = after_type else {
                 return Err(rpc_error("Truncated INTN parameter header"));
             };
             validate_intn_lengths(max_len, len)?;
+            let bytes = value
+                .get(..usize::from(len))
+                .ok_or_else(|| rpc_error("Truncated INTN parameter value"))?;
+            let parsed = if max_len == 4 && len == 4 {
+                RpcParamValue::Int32(i32::from_le_bytes(bytes.try_into().unwrap()))
+            } else {
+                RpcParamValue::Other
+            };
+            Ok((parsed, &value[usize::from(len)..]))
+        }
+        BITN => {
+            let &[max_len, len, ref value @ ..] = after_type else {
+                return Err(rpc_error("Truncated BITN parameter header"));
+            };
+            if max_len != 1 || (len != 0 && len != 1) {
+                return Err(rpc_error(format!(
+                    "Invalid BITN lengths: max_len={max_len}, len={len}"
+                )));
+            }
             let next = value
                 .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated INTN parameter value"))?;
-            (RpcParamValue::Other, next)
+                .ok_or_else(|| rpc_error("Truncated BITN parameter value"))?;
+            Ok((RpcParamValue::Other, next))
         }
-        INT4 => (
-            RpcParamValue::Other,
-            after_type
-                .get(4..)
-                .ok_or_else(|| rpc_error("Truncated INT4 parameter value"))?,
-        ),
+        FLTN | MONEYN | DATETIMN => {
+            let &[max_len, len, ref value @ ..] = after_type else {
+                return Err(rpc_error("Truncated nullable 4/8-byte parameter header"));
+            };
+            if !matches!(max_len, 4 | 8) || (len != 0 && len != max_len) {
+                return Err(rpc_error(format!(
+                    "Invalid nullable 4/8-byte lengths: max_len={max_len}, len={len}"
+                )));
+            }
+            let next = value
+                .get(usize::from(len)..)
+                .ok_or_else(|| rpc_error("Truncated nullable 4/8-byte parameter value"))?;
+            Ok((RpcParamValue::Other, next))
+        }
+        GUID => {
+            let &[max_len, len, ref value @ ..] = after_type else {
+                return Err(rpc_error("Truncated GUID parameter header"));
+            };
+            if max_len != 16 || (len != 0 && len != 16) {
+                return Err(rpc_error(format!(
+                    "Invalid GUID lengths: max_len={max_len}, len={len}"
+                )));
+            }
+            let next = value
+                .get(usize::from(len)..)
+                .ok_or_else(|| rpc_error("Truncated GUID parameter value"))?;
+            Ok((RpcParamValue::Other, next))
+        }
+        DATEN => {
+            let &[len, ref value @ ..] = after_type else {
+                return Err(rpc_error("Truncated DATEN parameter header"));
+            };
+            if len != 0 && len != 3 {
+                return Err(rpc_error(format!("Invalid DATEN length: {len}")));
+            }
+            let next = value
+                .get(usize::from(len)..)
+                .ok_or_else(|| rpc_error("Truncated DATEN parameter value"))?;
+            Ok((RpcParamValue::Other, next))
+        }
+        TIMEN => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 0)?)),
+        DATETIME2N => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 3)?)),
+        DATETIMEOFFSETN => Ok((RpcParamValue::Other, read_scaled_temporal(after_type, 5)?)),
+        DECIMALN | NUMERICN => {
+            let &[max_len, precision, scale, len, ref value @ ..] = after_type else {
+                return Err(rpc_error("Truncated DECIMALN/NUMERICN parameter header"));
+            };
+            if !matches!(max_len, 5 | 9 | 13 | 17)
+                || !(1..=38).contains(&precision)
+                || scale > precision
+            {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
+                )));
+            }
+            if len != 0 && (!matches!(len, 5 | 9 | 13 | 17) || len > max_len) {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
+                )));
+            }
+            let next = value
+                .get(usize::from(len)..)
+                .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN parameter value"))?;
+            Ok((RpcParamValue::Other, next))
+        }
         NVARCHAR => {
             let max_len_bytes: [u8; 2] = after_type
                 .get(..2)
@@ -347,9 +650,9 @@ fn read_rpc_param(params: &[u8]) -> Result<ParamStep<'_>, ProtocolError> {
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated NVARCHAR collation"))?;
             if max_len == u16::MAX {
-                read_plp_utf16(data)?
+                read_plp_utf16(data)
             } else {
-                read_ushort_utf16(max_len, data)?
+                read_ushort_utf16(max_len, data)
             }
         }
         NCHAR => {
@@ -362,135 +665,186 @@ fn read_rpc_param(params: &[u8]) -> Result<ParamStep<'_>, ProtocolError> {
             let data = after_type
                 .get(7..)
                 .ok_or_else(|| rpc_error("Truncated NCHAR collation"))?;
-            read_ushort_utf16(max_len, data)?
+            read_ushort_utf16(max_len, data)
+        }
+        BIGVARCHAR => {
+            let max_len_bytes: [u8; 2] = after_type
+                .get(..2)
+                .ok_or_else(|| rpc_error("Truncated BIGVARCHAR max length"))?
+                .try_into()
+                .unwrap();
+            let max_len = u16::from_le_bytes(max_len_bytes);
+            let data = after_type
+                .get(7..)
+                .ok_or_else(|| rpc_error("Truncated BIGVARCHAR collation"))?;
+            if max_len == u16::MAX {
+                let (_, rest) = read_plp_bytes(data)?;
+                Ok((RpcParamValue::Other, rest))
+            } else {
+                let (_, rest) = read_ushort_bytes(max_len, data)?;
+                Ok((RpcParamValue::Other, rest))
+            }
+        }
+        BIGCHAR => {
+            let max_len_bytes: [u8; 2] = after_type
+                .get(..2)
+                .ok_or_else(|| rpc_error("Truncated BIGCHAR max length"))?
+                .try_into()
+                .unwrap();
+            let max_len = u16::from_le_bytes(max_len_bytes);
+            let data = after_type
+                .get(7..)
+                .ok_or_else(|| rpc_error("Truncated BIGCHAR collation"))?;
+            let (_, rest) = read_ushort_bytes(max_len, data)?;
+            Ok((RpcParamValue::Other, rest))
+        }
+        BIGVARBINARY => {
+            let max_len_bytes: [u8; 2] = after_type
+                .get(..2)
+                .ok_or_else(|| rpc_error("Truncated BIGVARBINARY max length"))?
+                .try_into()
+                .unwrap();
+            let max_len = u16::from_le_bytes(max_len_bytes);
+            let data = &after_type[2..];
+            if max_len == u16::MAX {
+                let (_, rest) = read_plp_bytes(data)?;
+                Ok((RpcParamValue::Other, rest))
+            } else {
+                let (_, rest) = read_ushort_bytes(max_len, data)?;
+                Ok((RpcParamValue::Other, rest))
+            }
+        }
+        BIGBINARY => {
+            let max_len_bytes: [u8; 2] = after_type
+                .get(..2)
+                .ok_or_else(|| rpc_error("Truncated BIGBINARY max length"))?
+                .try_into()
+                .unwrap();
+            let max_len = u16::from_le_bytes(max_len_bytes);
+            let (_, rest) = read_ushort_bytes(max_len, &after_type[2..])?;
+            Ok((RpcParamValue::Other, rest))
         }
         NTEXT => {
-            let max_len_bytes: [u8; 4] = after_type
-                .get(..4)
-                .ok_or_else(|| rpc_error("Truncated NTEXT max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u32::from_le_bytes(max_len_bytes);
-            if max_len > MAX_NTEXT_BYTES {
-                return Err(rpc_error(format!("Invalid NTEXT max length: {max_len}")));
-            }
             // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
-            let data = after_type
-                .get(9..)
-                .ok_or_else(|| rpc_error("Truncated NTEXT collation"))?;
-            let len_bytes: [u8; 4] = data
-                .get(..4)
-                .ok_or_else(|| rpc_error("Truncated NTEXT value length"))?
-                .try_into()
-                .unwrap();
-            let len = u32::from_le_bytes(len_bytes);
-            let rest = &data[4..];
-            if len == u32::MAX {
-                (RpcParamValue::Other, rest)
-            } else {
-                if len > max_len {
+            let (bytes, rest) = read_long_lob(after_type, 5)?;
+            match bytes {
+                None => Ok((RpcParamValue::Other, rest)),
+                Some(bytes) => Ok((RpcParamValue::Text(decode_utf16le(bytes)?), rest)),
+            }
+        }
+        TEXT => {
+            let (_, rest) = read_long_lob(after_type, 5)?;
+            Ok((RpcParamValue::Other, rest))
+        }
+        IMAGE => {
+            let (_, rest) = read_long_lob(after_type, 0)?;
+            Ok((RpcParamValue::Other, rest))
+        }
+        XML => {
+            let (&schema_present, mut rest) = after_type
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated XML schema flag"))?;
+            match schema_present {
+                0 => {}
+                1 => {
+                    rest = read_b_varchar(rest)?;
+                    rest = read_b_varchar(rest)?;
+                    rest = read_us_varchar(rest)?;
+                }
+                _ => {
                     return Err(rpc_error(format!(
-                        "NTEXT parameter length {len} exceeds max length {max_len}"
+                        "Invalid XML schema_present flag: {schema_present}"
                     )));
                 }
-                let len = usize::try_from(len)
-                    .map_err(|_| rpc_error("NTEXT parameter length overflows usize"))?;
-                let bytes = rest
-                    .get(..len)
-                    .ok_or_else(|| rpc_error("Truncated NTEXT parameter value"))?;
-                (RpcParamValue::Text(decode_utf16le(bytes)?), &rest[len..])
             }
+            let (_, next) = read_plp_bytes(rest)?;
+            Ok((RpcParamValue::Other, next))
         }
-        other => {
-            return Err(rpc_error(format!(
-                "Unsupported or invalid RPC parameter type: 0x{other:02x}"
-            )));
+        JSON => {
+            let (_, rest) = read_plp_bytes(after_type)?;
+            Ok((RpcParamValue::Other, rest))
         }
-    };
-    Ok(ParamStep::Value(value, next))
+        other => Err(rpc_error(format!(
+            "Unsupported or invalid RPC parameter type: 0x{other:02x}"
+        ))),
+    }
 }
 
-fn parse_statement_at(
-    mut params: &[u8],
-    target_index: usize,
-) -> Result<Option<String>, ProtocolError> {
-    for index in 0..=target_index {
-        if params.is_empty() {
-            return Ok(None);
-        }
-        match read_rpc_param(params)? {
-            ParamStep::Opaque => return Ok(None),
-            ParamStep::Value(value, next) => {
-                if index == target_index {
-                    return Ok(match value {
-                        RpcParamValue::Text(stmt) => Some(stmt),
-                        RpcParamValue::Other => None,
-                    });
+/// Validates the complete `ParameterData` stream and optional trailing
+/// `BatchFlag` (`0xFF`) / `NoExecFlag` (`0xFE`) terminator (`MS-TDS 2.2.6.6`)
+/// before dispatch or state mutation.
+fn parse_rpc_parameters(
+    mut rest: &[u8],
+    statement_index: Option<usize>,
+) -> Result<ParsedRpcParams, ProtocolError> {
+    let mut first_int = None;
+    let mut statement = None;
+    let mut terminator = RpcTerminator::End;
+    let mut index = 0usize;
+
+    while !rest.is_empty() {
+        match rest[0] {
+            RPC_BATCH_FLAG => {
+                if rest.len() == 1 {
+                    // MS-TDS 2.2.6.6: trailing BatchFlag after the last
+                    // RPCReqBatch MUST be ignored.
+                    terminator = RpcTerminator::BatchFlag;
+                    break;
                 }
-                params = next;
+                return Err(rpc_error(
+                    "Multi-RPC batches after BatchFlag are not supported",
+                ));
+            }
+            RPC_NO_EXEC_FLAG => {
+                if rest.len() == 1 {
+                    terminator = RpcTerminator::NoExecFlag;
+                    break;
+                }
+                return Err(rpc_error(
+                    "Multi-RPC batches after NoExecFlag are not supported",
+                ));
+            }
+            _ => {
+                let (value, next) = read_rpc_param(rest)?;
+                if index == 0
+                    && let RpcParamValue::Int32(handle) = value
+                {
+                    first_int = Some(handle);
+                } else if statement_index == Some(index)
+                    && let RpcParamValue::Text(stmt) = value
+                {
+                    statement = Some(stmt);
+                }
+                rest = next;
+                index += 1;
             }
         }
     }
-    Ok(None)
+
+    Ok(ParsedRpcParams {
+        first_int,
+        statement,
+        terminator,
+    })
 }
 
-fn parse_first_int(params: &[u8]) -> Result<Option<i32>, ProtocolError> {
-    let Some((&name_len, rest)) = params.split_first() else {
-        return Ok(None);
-    };
-    let name_bytes = usize::from(name_len) * 2;
-    let name_slice = rest
-        .get(..name_bytes)
-        .ok_or_else(|| rpc_error("Truncated RPC parameter name"))?;
-    decode_utf16le(name_slice)?;
-    let after_name = &rest[name_bytes..];
-    let &[status, type_id, ref after_type @ ..] = after_name else {
-        return Err(rpc_error("Truncated RPC parameter status or type"));
-    };
-    if status & ENCRYPTED_FLAG != 0 {
-        return Ok(None);
-    }
-    match type_id {
-        INTN => {
-            let &[max_len, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated INTN parameter header"));
-            };
-            validate_intn_lengths(max_len, len)?;
-            let bytes = value
-                .get(..usize::from(len))
-                .ok_or_else(|| rpc_error("Truncated INTN parameter value"))?;
-            if max_len == 4 && len == 4 {
-                Ok(Some(i32::from_le_bytes(bytes.try_into().unwrap())))
-            } else {
-                Ok(None)
-            }
-        }
-        INT4 => {
-            let bytes: [u8; 4] = after_type
-                .get(..4)
-                .ok_or_else(|| rpc_error("Truncated INT4 parameter value"))?
-                .try_into()
-                .unwrap();
-            Ok(Some(i32::from_le_bytes(bytes)))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Reads an RPC request body (MS-TDS 2.2.6.6) as far as its first parameter:
-/// `ALL_HEADERS`, either `0xFFFF` + `ProcID` or a recognized system procedure
-/// `ProcName` normalized to its `ProcID`, the option flags, then the
-/// parameter's name, status and `INTN`/`INT4` value. Returns `Ok(None)` for
-/// any other procedure called by name and `Err` for a truncated or malformed
-/// header or leading `INTN`/`INT4` parameter.
+/// Reads and validates an RPC request body (MS-TDS 2.2.6.6): `ALL_HEADERS`,
+/// either `0xFFFF` + `ProcID` (`1..=15`) or a bounded `ProcName` (`<= 1,046`
+/// bytes, with recognized system procedure names normalized to `ProcID`),
+/// `OptionFlags`, and the complete `ParameterData` stream + optional trailing
+/// `BatchFlag`/`NoExecFlag`. Returns `Ok(None)` for any other valid procedure
+/// called by name and `Err` for malformed headers, parameters, or unsupported
+/// multi-RPC batches.
 pub fn parse_rpc_proc_call(body: &[u8]) -> Result<Option<RpcProcCall>, ProtocolError> {
-    let RpcTarget::ProcId { proc_id, params } = parse_rpc_target(body)? else {
-        return Ok(None);
-    };
-    Ok(Some(RpcProcCall {
-        proc_id,
-        first_int: parse_first_int(params)?,
-    }))
+    let target = parse_rpc_target(body)?;
+    let parsed = parse_rpc_parameters(target.params(), None)?;
+    match target {
+        RpcTarget::ProcId { proc_id, .. } => Ok(Some(RpcProcCall {
+            proc_id,
+            first_int: parsed.first_int,
+        })),
+        RpcTarget::Named { .. } => Ok(None),
+    }
 }
 
 /// The mock's answer to one RPC request.
@@ -516,12 +870,16 @@ pub struct PreparedPlans {
 impl PreparedPlans {
     /// Answers the RPC request `body` from `registry`.
     ///
-    /// Returns `Err` when `body` violates `MS-TDS 2.2.6.6` / `2.2.5.4` wire
-    /// framing or parameter metadata rules (truncated headers or parameters,
-    /// invalid `INTN` widths/lengths, out-of-range bounded string/text maxima,
-    /// malformed PLP chunks, or invalid UTF-16LE), keeping malformed requests
-    /// distinct from valid lookup misses (which return `Ok` with a lone DONE
-    /// after [`RPC_DELAY_KEY`]'s delay).
+    /// Parses and validates the entire `MS-TDS 2.2.6.6` request header,
+    /// complete `ParameterData` stream, and trailing `BatchFlag`/`NoExecFlag`
+    /// terminator before dispatching or mutating handle state. Returns `Err`
+    /// for malformed wire framing, undefined `ProcID`, overlong `ProcName`
+    /// (`> 1,046` bytes), invalid parameter metadata/values, unnegotiated
+    /// `fEncrypted` parameters, or unsupported multi-RPC batches, keeping
+    /// protocol errors distinct from valid lookup misses (which return `Ok`
+    /// with a lone DONE after [`RPC_DELAY_KEY`]'s delay). A trailing
+    /// `NoExecFlag` (`0xFE`) suppresses execution without mutating handles and
+    /// returns `ERROR` followed by `DONEPROC (DONE_ERROR)` (`MS-TDS 2.2.6.6`).
     ///
     /// Recognized MS-TDS 2.2.6.6 system procedures work identically whether
     /// encoded by `ProcID` or by `ProcName` (optionally `sys.`/`dbo.`-qualified
@@ -542,13 +900,29 @@ impl PreparedPlans {
         registry: &QueryRegistry,
     ) -> Result<RpcAnswer, ProtocolError> {
         let target = parse_rpc_target(body)?;
-        let call = match &target {
-            RpcTarget::ProcId { proc_id, params } => Some(RpcProcCall {
-                proc_id: *proc_id,
-                first_int: parse_first_int(params)?,
-            }),
-            RpcTarget::Named(_) => None,
+        let stmt_index = match &target {
+            RpcTarget::ProcId { proc_id, .. } => statement_param_index(*proc_id),
+            RpcTarget::Named { .. } => None,
         };
+        let parsed = parse_rpc_parameters(target.params(), stmt_index)?;
+        let call = match &target {
+            RpcTarget::ProcId { proc_id, .. } => Some(RpcProcCall {
+                proc_id: *proc_id,
+                first_int: parsed.first_int,
+            }),
+            RpcTarget::Named { .. } => None,
+        };
+        if parsed.terminator == RpcTerminator::NoExecFlag {
+            return Ok(RpcAnswer {
+                call,
+                delay: None,
+                response: build_procedure_error_done_response(
+                    2812,
+                    16,
+                    "RPC execution suppressed by NoExecFlag.",
+                ),
+            });
+        }
         let unmatched_delay = registry.get(RPC_DELAY_KEY).and_then(|r| r.delay);
         let proc_id = call.map(|call| call.proc_id);
         let held = call
@@ -573,11 +947,10 @@ impl PreparedPlans {
                 proc_id: SP_EXECUTE,
                 ..
             } => held.map(|handle| self.queries[&handle].clone()),
-            RpcTarget::ProcId { proc_id, params } if statement_param_index(proc_id).is_some() => {
-                let index = statement_param_index(proc_id).unwrap();
-                parse_statement_at(params, index)?.map(|stmt| stmt.to_uppercase())
+            RpcTarget::ProcId { proc_id, .. } if statement_param_index(proc_id).is_some() => {
+                parsed.statement.map(|stmt| stmt.to_uppercase())
             }
-            RpcTarget::Named(name) => {
+            RpcTarget::Named { name, .. } => {
                 if registry.get(&name).is_some() {
                     Some(name.to_uppercase())
                 } else {
@@ -873,7 +1246,7 @@ mod tests {
         by_name.extend_from_slice(&[2, 0, b'p', 0, b'r', 0, 0, 0]);
         assert_eq!(parse_rpc_proc_call(&by_name).unwrap(), None);
 
-        // Fixed INT4 (0x38) handle is decoded; encrypted handles are ignored.
+        // Fixed INT4 (0x38) handle is decoded; unnegotiated fEncrypted params are rejected.
         let int4_param = [0, 0, INT4, 0x34, 0x12, 0, 0];
         assert_eq!(
             parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &int4_param)).unwrap(),
@@ -886,12 +1259,12 @@ mod tests {
             vec![0, ENCRYPTED_FLAG, INTN, 4, 4, 1, 0, 0, 0],
             vec![0, ENCRYPTED_FLAG, INT4, 1, 0, 0, 0],
         ] {
-            assert_eq!(
-                parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &encrypted)).unwrap(),
-                Some(RpcProcCall {
-                    proc_id: SP_EXECUTE,
-                    first_int: None,
-                })
+            assert!(
+                matches!(
+                    parse_rpc_proc_call(&rpc_body(SP_EXECUTE, &encrypted)),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{encrypted:02X?}"
             );
         }
 
@@ -1399,7 +1772,7 @@ mod tests {
                 "NULL handle + NTEXT NULL params + NTEXT stmt at 2GB max_len",
                 null_int_param("", 0x01),
                 ntext_param("", None),
-                ntext_with_max(MAX_NTEXT_BYTES, Some("SELECT 10")),
+                ntext_with_max(MAX_LONG_LOB_BYTES, Some("SELECT 10")),
             ),
             (
                 "NULL handle + non-empty NCHAR params + inline NVARCHAR(4000) stmt",
@@ -1460,13 +1833,12 @@ mod tests {
         // without issuing a handle or falling back to trailing bytes.
         let mut encrypted_stmt = nvarchar_max_param("", Some("SELECT 1"));
         encrypted_stmt[1] = ENCRYPTED_FLAG;
-        let lookup_miss_cases: [(&str, Vec<u8>); 6] = [
+        let lookup_miss_cases: [(&str, Vec<u8>); 5] = [
             ("PLP_NULL @stmt", nvarchar_max_param("", None)),
             ("inline NVARCHAR NULL @stmt", nvarchar_param("", None)),
             ("NCHAR NULL @stmt", nchar_param("", None)),
             ("NTEXT NULL @stmt", ntext_param("", None)),
             ("INTN @stmt (not text)", int_param(1)),
-            ("encrypted @stmt", encrypted_stmt),
         ];
         for (case, non_text_stmt) in lookup_miss_cases {
             let mut body_params = null_int_param("", 0x01);
@@ -1573,12 +1945,13 @@ mod tests {
             ),
             (
                 "NTEXT max_len > 2GB with text",
-                ntext_with_max(MAX_NTEXT_BYTES + 1, Some("SELECT 1")),
+                ntext_with_max(MAX_LONG_LOB_BYTES + 1, Some("SELECT 1")),
             ),
             (
                 "NTEXT max_len > 2GB with NULL",
-                ntext_with_max(MAX_NTEXT_BYTES + 1, None),
+                ntext_with_max(MAX_LONG_LOB_BYTES + 1, None),
             ),
+            ("unnegotiated fEncrypted @stmt", encrypted_stmt),
             ("NVARCHAR len > max_len", over_max_ushort(NVARCHAR)),
             ("NCHAR len > max_len", over_max_ushort(NCHAR)),
             ("NTEXT len > max_len", over_max_ntext),
@@ -2053,5 +2426,398 @@ mod tests {
             named_ce.response,
             build_query_results(registry.get("SELECT 2").unwrap(), &[], &[], &[])
         );
+    }
+
+    /// `MS-TDS 2.2.6.6`: `ProcID` defines only `1..=15` and `ProcName` is
+    /// bounded to 1,046 bytes (523 UTF-16 code units). Undefined IDs and
+    /// overlong names (BMP and supplementary characters) are rejected with
+    /// `Err(ProtocolError)` rather than falling back to substring lookup.
+    #[test]
+    fn rejects_undefined_proc_ids_and_overlong_proc_names() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let max_name = "A".repeat(usize::from(MAX_PROC_NAME_UTF16_UNITS));
+        registry.register(&max_name, rows("m", 523));
+        let over_bmp_name = "B".repeat(usize::from(MAX_PROC_NAME_UTF16_UNITS) + 1);
+        registry.register(&over_bmp_name, rows("o", 524));
+        // 262 supplementary characters = 262 chars, 524 UTF-16 code units (> 523).
+        let over_supplementary_name = "\u{1F600}".repeat(262);
+        registry.register(&over_supplementary_name, rows("s", 524));
+        let mut plans = PreparedPlans::default();
+
+        // Valid boundary ProcIDs (1 and 15) succeed.
+        for valid_id in [SP_CURSOR, SP_UNPREPARE] {
+            let body = rpc_body(valid_id, &int_param(7));
+            assert_eq!(
+                parse_rpc_proc_call(&body).unwrap(),
+                Some(RpcProcCall {
+                    proc_id: valid_id,
+                    first_int: Some(7),
+                }),
+                "ProcID {valid_id}"
+            );
+            assert_eq!(
+                plans.answer(&body, &registry).unwrap().response,
+                build_done_response(),
+                "ProcID {valid_id}"
+            );
+        }
+
+        // Undefined ProcIDs (0, 16, 0xFFFF) are rejected even with a parameter
+        // containing "SELECT 1".
+        for bad_id in [0u16, 16, u16::MAX] {
+            let body = rpc_body(bad_id, &nvarchar_param("@p", Some("SELECT 1")));
+            assert!(
+                matches!(parse_rpc_proc_call(&body), Err(ProtocolError::Protocol(_))),
+                "parse_rpc_proc_call accepted undefined ProcID {bad_id}"
+            );
+            assert!(
+                matches!(
+                    plans.answer(&body, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "answer accepted undefined ProcID {bad_id}"
+            );
+        }
+
+        // Exact 523-unit ProcName (1,046 bytes) succeeds and matches registry.
+        let max_body = named_rpc_body(&max_name, &[]);
+        assert_eq!(parse_rpc_proc_call(&max_body).unwrap(), None);
+        assert_eq!(
+            plans.answer(&max_body, &registry).unwrap().response,
+            build_query_results(registry.get(&max_name).unwrap(), &[], &[], &[])
+        );
+
+        // 524-unit BMP and supplementary ProcNames (1,048 bytes) are rejected
+        // even when registered and fully supplied.
+        for (case, bad_name) in [
+            ("524 BMP code units", over_bmp_name.as_str()),
+            (
+                "262 supplementary chars (524 UTF-16 units)",
+                over_supplementary_name.as_str(),
+            ),
+        ] {
+            let body = named_rpc_body(bad_name, &nvarchar_param("@p", Some("SELECT 1")));
+            assert!(
+                matches!(parse_rpc_proc_call(&body), Err(ProtocolError::Protocol(_))),
+                "parse_rpc_proc_call accepted {case}"
+            );
+            assert!(
+                matches!(
+                    plans.answer(&body, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "answer accepted {case}"
+            );
+        }
+    }
+
+    /// `MS-TDS 2.2.6.6`: the complete parameter stream and trailing
+    /// `BatchFlag`/`NoExecFlag` terminator are validated before dispatch or
+    /// state mutation across `sp_prepexec`, `sp_execute`, `sp_unprepare`, and
+    /// named procedures.
+    #[test]
+    fn validates_trailing_parameters_and_batch_or_no_exec_flags_before_dispatch() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        registry.register("DBO.PROC1", rows("p", 9));
+        let one = registry.get("SELECT 1").unwrap();
+        let proc1 = registry.get("DBO.PROC1").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        let malformed_tail = [0u8, 0, INTN, 4, 3, 1, 2, 3];
+
+        // 1. Malformed trailing INTN after sp_prepexec's @stmt fails and
+        // allocates no handle.
+        let mut bad_prep = prepexec_body("SELECT 1");
+        bad_prep.extend_from_slice(&malformed_tail);
+        assert!(matches!(
+            plans.answer(&bad_prep, &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_rpc_proc_call(&bad_prep),
+            Err(ProtocolError::Protocol(_))
+        ));
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "malformed trailing parameter must not allocate a handle"
+        );
+
+        // 2. Trailing NoExecFlag (0xFE) suppresses sp_prepexec without
+        // allocating a handle and emits ERROR (0xAA) + DONEPROC (DONE_ERROR).
+        let mut no_exec_prep = prepexec_body("SELECT 1");
+        no_exec_prep.push(RPC_NO_EXEC_FLAG);
+        let suppressed = plans.answer(&no_exec_prep, &registry).unwrap();
+        let suppressed_tokens = payload(&suppressed.response);
+        assert_eq!(suppressed_tokens[0], 0xAA, "NoExecFlag starts with ERROR");
+        let doneproc_err = [0xFE, 0x02, 0x00, 0xE0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(
+            suppressed_tokens.ends_with(&doneproc_err),
+            "NoExecFlag ends with DONEPROC(DONE_ERROR): {:02X?}",
+            suppressed_tokens
+        );
+        assert!(
+            !suppressed_tokens.contains(&0xAC),
+            "NoExecFlag must not emit RETURNVALUE @handle"
+        );
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_done_response(),
+            "NoExecFlag on sp_prepexec must not allocate a handle"
+        );
+
+        // 3. Trailing BatchFlag (0xFF) after the final RPC is ignored per
+        // MS-TDS 2.2.6.6 and allocates handle 1 normally.
+        let mut batch_flag_prep = prepexec_body("SELECT 1");
+        batch_flag_prep.push(RPC_BATCH_FLAG);
+        let prepared = plans.answer(&batch_flag_prep, &registry).unwrap();
+        assert_eq!(
+            prepared.response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+
+        // 4. Malformed trailing bytes after sp_execute and sp_unprepare fail,
+        // and sp_unprepare leaves handle 1 intact.
+        let mut bad_exec = rpc_body(SP_EXECUTE, &int_param(1));
+        bad_exec.extend_from_slice(&malformed_tail);
+        assert!(matches!(
+            plans.answer(&bad_exec, &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+        let mut bad_unprep = rpc_body(SP_UNPREPARE, &int_param(1));
+        bad_unprep.extend_from_slice(&malformed_tail);
+        assert!(matches!(
+            plans.answer(&bad_unprep, &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+
+        // 5. Trailing NoExecFlag on sp_unprepare and sp_execute suppresses
+        // execution and leaves handle 1 intact.
+        let mut no_exec_unprep = rpc_body(SP_UNPREPARE, &int_param(1));
+        no_exec_unprep.push(RPC_NO_EXEC_FLAG);
+        let unprep_suppressed = plans.answer(&no_exec_unprep, &registry).unwrap();
+        assert_eq!(payload(&unprep_suppressed.response)[0], 0xAA);
+        assert!(payload(&unprep_suppressed.response).ends_with(&doneproc_err));
+
+        let mut no_exec_exec = rpc_body(SP_EXECUTE, &int_param(1));
+        no_exec_exec.push(RPC_NO_EXEC_FLAG);
+        let exec_suppressed = plans.answer(&no_exec_exec, &registry).unwrap();
+        assert_eq!(payload(&exec_suppressed.response)[0], 0xAA);
+        assert!(payload(&exec_suppressed.response).ends_with(&doneproc_err));
+
+        // Handle 1 is still live and runs with a trailing BatchFlag.
+        let mut batch_flag_exec = rpc_body(SP_EXECUTE, &int_param(1));
+        batch_flag_exec.push(RPC_BATCH_FLAG);
+        assert_eq!(
+            plans.answer(&batch_flag_exec, &registry).unwrap().response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
+
+        // 6. Named procedure validates its trailing parameters and NoExecFlag/BatchFlag.
+        let mut bad_named = named_rpc_body("dbo.proc1", &malformed_tail);
+        assert!(matches!(
+            plans.answer(&bad_named, &registry),
+            Err(ProtocolError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse_rpc_proc_call(&bad_named),
+            Err(ProtocolError::Protocol(_))
+        ));
+        bad_named.clear();
+
+        let mut no_exec_named = named_rpc_body("dbo.proc1", &[RPC_NO_EXEC_FLAG]);
+        let named_suppressed = plans.answer(&no_exec_named, &registry).unwrap();
+        assert_eq!(payload(&named_suppressed.response)[0], 0xAA);
+        assert!(payload(&named_suppressed.response).ends_with(&doneproc_err));
+        no_exec_named.clear();
+
+        let batch_flag_named = named_rpc_body("dbo.proc1", &[RPC_BATCH_FLAG]);
+        assert_eq!(
+            plans.answer(&batch_flag_named, &registry).unwrap().response,
+            build_query_results(proc1, &[], &[], &[])
+        );
+
+        // 7. Multi-RPC batches (bytes after BatchFlag or NoExecFlag) are
+        // explicitly rejected without mutating handles.
+        for flag in [RPC_BATCH_FLAG, RPC_NO_EXEC_FLAG] {
+            let mut multi = rpc_body(SP_UNPREPARE, &int_param(1));
+            multi.push(flag);
+            multi.extend_from_slice(&[0xFF, 0xFF, 15, 0, 0, 0]);
+            assert!(
+                matches!(
+                    plans.answer(&multi, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "multi-RPC with flag 0x{flag:02X}"
+            );
+        }
+        // Handle 1 remained untouched through every rejection and suppression.
+        assert_eq!(
+            plans
+                .answer(&rpc_body(SP_EXECUTE, &int_param(1)), &registry)
+                .unwrap()
+                .response,
+            build_procedure_results(one, &[], &[], &[], None)
+        );
+    }
+
+    /// Trailing user parameters of standard `MS-TDS 2.2.5.4` data types are
+    /// validated completely after `@stmt` / `@handle`, and malformed metadata
+    /// or lengths on each type are rejected with `Err(ProtocolError)`.
+    #[test]
+    fn validates_all_supported_trailing_parameter_types() {
+        let mut registry = QueryRegistry::new();
+        registry.register("SELECT 1", rows("a", 1));
+        let one = registry.get("SELECT 1").unwrap();
+        let mut plans = PreparedPlans::default();
+
+        let plp_bytes = |data: &[u8]| {
+            let mut out = (data.len() as u64).to_le_bytes().to_vec();
+            if !data.is_empty() {
+                out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out
+        };
+
+        let mut bigvarchar_plp = vec![0, 0, BIGVARCHAR, 0xFF, 0xFF];
+        bigvarchar_plp.extend_from_slice(&COLLATION);
+        bigvarchar_plp.extend_from_slice(&plp_bytes(b"abc"));
+
+        let mut bigvarchar_bounded = vec![0, 0, BIGVARCHAR, 10, 0];
+        bigvarchar_bounded.extend_from_slice(&COLLATION);
+        bigvarchar_bounded.extend_from_slice(&[3, 0, b'a', b'b', b'c']);
+
+        let mut bigchar = vec![0, 0, BIGCHAR, 4, 0];
+        bigchar.extend_from_slice(&COLLATION);
+        bigchar.extend_from_slice(&u16::MAX.to_le_bytes());
+
+        let mut bigvarbinary_plp = vec![0, 0, BIGVARBINARY, 0xFF, 0xFF];
+        bigvarbinary_plp.extend_from_slice(&plp_bytes(&[1, 2, 3]));
+
+        let bigvarbinary_bounded = vec![0, 0, BIGVARBINARY, 4, 0, 2, 0, 0xDE, 0xAD];
+        let bigbinary = vec![0, 0, BIGBINARY, 4, 0, 0xFF, 0xFF];
+
+        let mut text_param = vec![0, 0, TEXT, 4, 0, 0, 0];
+        text_param.extend_from_slice(&COLLATION);
+        text_param.extend_from_slice(&[2, 0, 0, 0, b'h', b'i']);
+
+        let image_param = vec![0, 0, IMAGE, 4, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+
+        let mut xml_no_schema = vec![0, 0, XML, 0];
+        xml_no_schema.extend_from_slice(&plp_bytes(b"<a/>"));
+
+        let mut xml_with_schema = vec![0, 0, XML, 1, 0, 0, 1, 0, b's', 0];
+        xml_with_schema.extend_from_slice(&PLP_NULL.to_le_bytes());
+
+        let mut json_param = vec![0, 0, JSON];
+        json_param.extend_from_slice(&plp_bytes(b"{}"));
+
+        let valid_trailing_params: [(&str, Vec<u8>); 27] = [
+            ("NULLTYPE", vec![0, 0, NULLTYPE]),
+            ("INT1", vec![0, 0, INT1, 7]),
+            ("BIT", vec![0, 0, BIT, 1]),
+            ("INT2", vec![0, 0, INT2, 1, 0]),
+            ("DATETIM4", vec![0, 0, DATETIM4, 0, 0, 0, 0]),
+            ("FLT4", vec![0, 0, FLT4, 0, 0, 0, 0]),
+            ("MONEY4", vec![0, 0, MONEY4, 0, 0, 0, 0]),
+            ("MONEY", vec![0, 0, MONEY, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("DATETIME", vec![0, 0, DATETIME, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("FLT8", vec![0, 0, FLT8, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("INT8", vec![0, 0, INT8, 1, 0, 0, 0, 0, 0, 0, 0]),
+            ("BITN", vec![0, 0, BITN, 1, 1, 1]),
+            ("FLTN", vec![0, 0, FLTN, 4, 4, 0, 0, 0, 0]),
+            ("MONEYN", vec![0, 0, MONEYN, 8, 0]),
+            (
+                "DATETIMN",
+                vec![0, 0, DATETIMN, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            ("GUID", vec![0, 0, GUID, 16, 0]),
+            ("DATEN", vec![0, 0, DATEN, 3, 1, 2, 3]),
+            ("TIMEN scale 2", vec![0, 0, TIMEN, 2, 3, 1, 2, 3]),
+            (
+                "DATETIME2N scale 4",
+                vec![0, 0, DATETIME2N, 4, 7, 1, 2, 3, 4, 5, 6, 7],
+            ),
+            (
+                "DATETIMEOFFSETN scale 7",
+                vec![0, 0, DATETIMEOFFSETN, 7, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            ),
+            (
+                "DECIMALN",
+                vec![0, 0, DECIMALN, 9, 18, 2, 5, 1, 42, 0, 0, 0],
+            ),
+            ("NUMERICN NULL", vec![0, 0, NUMERICN, 17, 38, 0, 0]),
+            ("BIGVARCHAR PLP", bigvarchar_plp),
+            ("BIGVARCHAR bounded", bigvarchar_bounded),
+            ("BIGCHAR NULL", bigchar),
+            ("BIGVARBINARY PLP", bigvarbinary_plp),
+            ("BIGVARBINARY bounded", bigvarbinary_bounded),
+        ];
+        let mut all_valid = prepexec_body("SELECT 1");
+        for (_, param) in &valid_trailing_params {
+            all_valid.extend_from_slice(param);
+        }
+        all_valid.extend_from_slice(&bigbinary);
+        all_valid.extend_from_slice(&text_param);
+        all_valid.extend_from_slice(&image_param);
+        all_valid.extend_from_slice(&xml_no_schema);
+        all_valid.extend_from_slice(&xml_with_schema);
+        all_valid.extend_from_slice(&json_param);
+
+        assert_eq!(
+            plans.answer(&all_valid, &registry).unwrap().response,
+            build_procedure_results(one, &[], &[], &[], Some(1))
+        );
+
+        let invalid_trailing_params: [(&str, Vec<u8>); 12] = [
+            ("BITN max_len = 2", vec![0, 0, BITN, 2, 1, 1]),
+            ("FLTN max_len = 2", vec![0, 0, FLTN, 2, 2, 0, 0]),
+            ("GUID max_len = 8", vec![0, 0, GUID, 8, 0]),
+            ("DATEN len = 4", vec![0, 0, DATEN, 4, 1, 2, 3, 4]),
+            ("TIMEN scale = 8", vec![0, 0, TIMEN, 8, 0]),
+            (
+                "TIMEN scale 2 wrong len",
+                vec![0, 0, TIMEN, 2, 4, 1, 2, 3, 4],
+            ),
+            ("DECIMALN bad precision", vec![0, 0, DECIMALN, 5, 0, 0, 0]),
+            (
+                "DECIMALN bad len",
+                vec![0, 0, DECIMALN, 9, 10, 2, 6, 1, 2, 3, 4, 5, 6],
+            ),
+            (
+                "BIGVARBINARY max_len = 8001",
+                vec![0, 0, BIGVARBINARY, 0x41, 0x1F, 0, 0],
+            ),
+            (
+                "BIGBINARY max_len = 0xFFFF",
+                vec![0, 0, BIGBINARY, 0xFF, 0xFF, 0, 0],
+            ),
+            ("XML bad schema_present", vec![0, 0, XML, 2, 0]),
+            (
+                "IMAGE max_len > 2GB",
+                vec![0, 0, IMAGE, 0, 0, 0, 0x80, 0xFF, 0xFF, 0xFF, 0xFF],
+            ),
+        ];
+        for (case, bad_param) in invalid_trailing_params {
+            let mut body = prepexec_body("SELECT 1");
+            body.extend_from_slice(&bad_param);
+            assert!(
+                matches!(
+                    plans.answer(&body, &registry),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{case}"
+            );
+        }
     }
 }

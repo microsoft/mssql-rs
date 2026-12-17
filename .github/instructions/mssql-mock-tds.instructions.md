@@ -62,14 +62,19 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checked arithmetic before reading inner fields. Test declared length `0` followed by valid
   trailing bytes, a length shorter than the inner field, and a length extending past the outer
   buffer.
-- **Validate peer `TYPE_INFO` metadata bounds and discrete nullable widths before reading NULL or
-  value payloads.** Request parameter decoders must reject out-of-range type metadata (such as
-  bounded UTF-16 `max_len` above 8,000 bytes or odd byte widths, or legacy text `max_len` above
-  2 GB) and enforce discrete nullable-type width sets (such as `INTN` widths `{1, 2, 4, 8}` with
-  value length `0` for NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3) rather
-  than checking only `len <= max_len`. Ask whether an invalid declared width or oversized `max_len`
-  can still pass with a NULL or short payload and advance into later parameters, and test valid
-  boundary widths alongside out-of-range metadata paired with both NULL and short valid payloads.
+- **Validate peer `TYPE_INFO` metadata bounds, identifier limits, discrete widths, and the
+  complete parameter/batch tail before dispatch or state mutation.** Request parsers must enforce
+  enum/ID ranges and identifier caps (such as `ProcID` `1..=15` and `ProcName` `<= 1,046` bytes in
+  MS-TDS 2.2.6.6) before decoding, reject out-of-range type metadata (such as bounded UTF-16
+  `max_len` above 8,000 bytes or odd byte widths, or legacy LOB `max_len` above 2 GB) and enforce
+  discrete nullable-type width sets (such as `INTN` widths `{1, 2, 4, 8}` with value length `0` for
+  NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3) rather than checking only
+  `len <= max_len`, and parse through the entire parameter stream and any trailing batch/no-exec
+  delimiter (`BatchFlag` `0xFF`, `NoExecFlag` `0xFE`) before executing or mutating connection
+  state. Ask whether an invalid ID, overlong identifier, invalid declared width, malformed trailing
+  parameter, or trailing `NoExecFlag` can bypass validation or mutate state, and test valid
+  boundaries alongside out-of-range metadata (with both NULL and short valid payloads), malformed
+  tails after valid leading parameters, and `BatchFlag`/`NoExecFlag` terminators.
 - **Thread the completion-token family and failure status through every statement, procedure
   branch, and dispatcher arm.** When a response builder is parameterized by completion token
   (`DONE` for batches vs `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch and
