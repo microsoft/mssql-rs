@@ -11,10 +11,13 @@
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
 
+#include "multithreaded_tests/lifecycle_support.h"
+#include "multithreaded_tests/tcp_pause_proxy.h"
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
 
 #include <chrono>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -234,6 +237,69 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     EXPECT_NE(original_connect_time, recovered_connect_time)
         << "expected a fresh physical login after the aborted streamed write";
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
+}
+
+static void CheckRecoveryDiagnostics(SQLHENV env, const char* retries, const char* interval,
+                                     SQLULEN timeout, std::initializer_list<const char*> states) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (!config.HasSqlAuth() || config.HasConnStr() ||
+        config.Server().find('\\') != std::string::npos) {
+        GTEST_SKIP() << "Recovery relay requires a direct TCP ODBC_TEST_SERVER and SQL login";
+    }
+
+    TcpPauseProxy proxy(config.Server());
+    lifecycle::Connection victim(env);
+    std::string error;
+    const auto connection = lifecycle::ConnStrWith(
+        lifecycle::BaseConnStr(), {{"Server", "127.0.0.1," + std::to_string(proxy.Port())},
+                                   {"ConnectRetryCount", retries}, {"ConnectRetryInterval", interval}});
+    ASSERT_TRUE(victim.Open(connection, error)) << error;
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(victim.dbc(), SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, victim.dbc());
+    testing::Test::RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    ASSERT_TRUE(lifecycle::CheckToken(victim.stmt(), 42, error)) << error;
+    // A refused connect can take the full login timeout on retail.
+    ASSERT_SQL_OK(SQLSetConnectAttr(victim.dbc(), SQL_ATTR_LOGIN_TIMEOUT,
+                                    reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_DBC, victim.dbc());
+    const auto stmt = victim.stmt();
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(timeout), 0),
+                  SQL_HANDLE_STMT, stmt);
+    proxy.BreakIdleConnection();
+
+    // Pass both idle probe windows (parity entry 55): 1 s after the last
+    // response here and 5 ms on msodbcsql. An earlier send tests plain I/O.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+    for (const char* call : {"first execute", "second execute"}) {
+        SCOPED_TRACE(call);
+        ASSERT_EQ(SQL_ERROR, lifecycle::ExecDirect(stmt, "SELECT 1"));
+        SCOPED_TRACE(ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt));
+        SQLTCHAR state[6] = {};
+        SQLINTEGER native = 0;
+        SQLSMALLINT record = 1;
+        for (const char* expected : states) {
+            ASSERT_SQL_OK(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native, nullptr,
+                                        0, nullptr),
+                          SQL_HANDLE_STMT, stmt);
+            EXPECT_EQ(expected, ODBCTestUtils::ToNarrow(SqlTString(state)));
+            EXPECT_EQ(0, native);
+            ++record;
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native,
+                                             nullptr, 0, nullptr));
+    }
+}
+
+// Benefits-from-mock-tds: count the recovery attempts independently of the
+// diagnostics. The relay refuses the connection before login.
+TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
+    CheckRecoveryDiagnostics(env_, "1", "1", 15, {"08S01", "IMC01"});
+}
+
+// Benefits-from-mock-tds: verify that the second login never starts.
+TEST_F(ODBCTest, RecoveryQueryDeadlineReportsOnlyHYT00) {
+    CheckRecoveryDiagnostics(env_, "2", "10", 5, {"HYT00"});
 }
 
 // Without session recovery, the first execute after a KILL reads the reset
