@@ -697,10 +697,10 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
         )
         _write_exec(
             self.fake_bin / "ps",
-            '#!/bin/bash\n[[ "$*" == "-ww -p 4321 -o stat= -o lstart= -o command=" ]] || exit 2\n'
+            '#!/bin/bash\n[[ "$*" == "-ww -p 4321 -o stat= -o uid= -o lstart= -o command=" ]] || exit 2\n'
             'case "${DAEMON:?}" in\n'
             '  gone) exit 1 ;;\n'
-            '  zombie) printf "Z Thu Dec 17 10:00:00 2026 openvpn\\n"; exit 0 ;;\n'
+            '  zombie) printf "Z 0 Thu Dec 17 10:00:00 2026 openvpn\\n"; exit 0 ;;\n'
             '  probe-error) echo "cannot inspect processes" >&2; exit 1 ;;\n'
             '  probe-error-zero) echo "Failure calling sysctl" >&2; exit 0 ;;\n'
             '  probe-hung) exec /bin/sleep 30 ;;\n'
@@ -715,12 +715,14 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
             '[[ "$DAEMON" == term && "$last" == "kill -TERM 4321" ]] && exit 1\n'
             '[[ "$DAEMON" == delayed-kill && "${forced:-}" == 1 && "$last" == "sleep 1" ]] && exit 1\n'
             'if [[ "$DAEMON" == reused ]]; then\n'
-            '  printf "S Thu Dec 17 10:01:00 2026 /usr/bin/other\\n"\n'
-            'elif [[ "$DAEMON" == reused-after-term && -n "$last" ]]; then\n'
-            '  printf "S Thu Dec 17 10:01:00 2026 /bin/openvpn --daemon mssql-rs-vpn --writepid %s/openvpn.pid --log /tmp/vpn.log\\n" "$VPN_KEY_DIR"\n'
-            'else\n'
-            '  printf "S Thu Dec 17 10:00:00 2026 /bin/openvpn --daemon mssql-rs-vpn --writepid %s/openvpn.pid --log /tmp/vpn.log\\n" "$VPN_KEY_DIR"\n'
-            'fi\n',
+            '  printf "S 0 Thu Dec 17 10:01:00 2026 /usr/bin/other\\n"; exit 0\n'
+            'fi\n'
+            'uid=0; start="10:00:00"; dir="$VPN_KEY_DIR"; log="$dir/openvpn.log"\n'
+            '[[ "$DAEMON" == reused-after-term && -n "$last" ]] && start="10:01:00"\n'
+            '[[ "$DAEMON" == nonroot ]] && uid=501\n'
+            '[[ "$DAEMON" == other-job ]] && dir="$dir-other"\n'
+            '[[ "$DAEMON" == other-log ]] && log="$dir/other.log"\n'
+            'printf "S %s Thu Dec 17 %s 2026 /bin/openvpn --config %s/mssql-rs.ovpn --daemon mssql-rs-vpn --writepid %s/openvpn.pid --log %s\\n" "$uid" "$start" "$dir" "$dir" "$log"\n',
         )
         _write_exec(
             self.fake_bin / "sudo",
@@ -751,8 +753,9 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
         identity = identity_path.read_text(encoding="utf-8")
         self.assertEqual(
             identity,
-            f"4321 Thu Dec 17 10:00:00 2026 /bin/openvpn --daemon mssql-rs-vpn "
-            f"--writepid {key_dir.as_posix()}/openvpn.pid --log /tmp/vpn.log\n",
+            f"4321 0 Thu Dec 17 10:00:00 2026 /bin/openvpn --config {key_dir.as_posix()}/mssql-rs.ovpn "
+            f"--daemon mssql-rs-vpn --writepid {key_dir.as_posix()}/openvpn.pid "
+            f"--log {key_dir.as_posix()}/openvpn.log\n",
         )
         shutil.rmtree(key_dir)
         for contents, deny_read, daemon, diagnostic, expected_calls in (
@@ -767,7 +770,15 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
             ("4321\n", "0", "probe-hung", "Could not check the OpenVPN process", []),
             ("4321\n", "0", "reused", mismatch, []),
             ("4321\n", "0", "reused-after-term", mismatch, [term]),
-            ("4321\n", "0", "missing-identity", mismatch, []),
+            ("4321\n", "0", "missing:term", "", [term]),
+            ("4321\n", "0", "missing:delayed-kill", "", [term, *term_wait, force, "sleep 1"]),
+            ("4321\n", "0", "missing:gone", "", []),
+            ("4321\n", "0", "missing:reused", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:nonroot", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:other-job", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:other-log", "Cannot verify OpenVPN belongs to this job", []),
+            ("4321\n", "0", "missing:reused-after-term", mismatch, [term]),
+            ("4321\n", "0", "missing:probe-error", "Could not check the OpenVPN process", []),
             ("4321\n", "1", "term", "OpenVPN may still be running", []),
             ("", "0", "term", "OpenVPN may still be running", []),
             ("0\n", "0", "term", "OpenVPN may still be running", []),
@@ -776,14 +787,14 @@ class AcesJobCleanupTests(_IsolatedBashTestCase):
                 self.call_log.unlink(missing_ok=True)
                 key_dir.mkdir()
                 (key_dir / "openvpn.pid").write_text(contents, encoding="utf-8")
-                if daemon != "missing-identity":
+                if not daemon.startswith("missing:"):
                     identity_path.write_text(identity, encoding="utf-8")
                 result = self._run_bash(
                     "bash ./disconnect.sh",
                     extra_env={
                         "VPN_KEY_DIR": key_dir.as_posix(),
                         "DENY_PID_READ": deny_read,
-                        "DAEMON": daemon,
+                        "DAEMON": daemon.removeprefix("missing:"),
                     },
                 )
                 self.assertFalse(key_dir.exists())

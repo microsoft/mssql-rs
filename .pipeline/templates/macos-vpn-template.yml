@@ -46,7 +46,7 @@ steps:
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
         VPN_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
-        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
         CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
         AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
 
@@ -74,7 +74,7 @@ steps:
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
         CERT_ARTIFACT_NAME: 'vpn-cert-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
-        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
         DB_HOST: $(DB_HOST)
         DB_PORT: $(DB_PORT)
         BUILD_BUILDID: $(Build.BuildId)
@@ -89,7 +89,7 @@ steps:
       condition: always()
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
-        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)'
 
     # always() so failures and cancellations release the SQL host and the
     # signer instead of leaving them to their timeouts.

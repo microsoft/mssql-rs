@@ -37,7 +37,23 @@ wait_for_openvpn_exit() {
 }
 
 stop_openvpn() {
-    local pid="$1" expected="$2" seconds=0 signal
+    local pid="$1" expected="$2" seconds=0 signal result=0
+    if [ -z "${expected}" ]; then
+        expected="$(vpn_process_identity "${pid}")" || result=$?
+        case "${result}" in
+            1) return 0 ;;
+            0) ;;
+            *)
+                echo "##vso[task.logissue type=error]Could not check the OpenVPN process." >&2
+                return 2
+                ;;
+        esac
+        if ! [[ "${expected}" == "${pid} 0 "* ]] ||
+            ! vpn_is_job_openvpn "${VPN_KEY_DIR}" "${expected}"; then
+            echo "##vso[task.logissue type=error]Cannot verify OpenVPN belongs to this job; will not signal it." >&2
+            return 2
+        fi
+    fi
     for signal in TERM KILL; do
         wait_for_openvpn_exit "${pid}" "${seconds}" "${expected}" && return 0
         [ "$?" -eq 1 ] || return 2

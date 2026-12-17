@@ -1696,6 +1696,14 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
         if "${{ if eq(parameters.phase, 'teardown') }}" in entry
     )
     assert disconnect["script"] == "bash .pipeline/scripts/vpn/disconnect.sh"
+    [request] = next(
+        entry["${{ if eq(parameters.phase, 'request') }}"]
+        for entry in vpn_steps if "${{ if eq(parameters.phase, 'request') }}" in entry
+    )
+    for step in (request, connect, disconnect):
+        assert step["env"]["VPN_KEY_DIR"] == (
+            "$(Agent.TempDirectory)/vpn-client-$(Build.BuildId)-$(System.JobId)-$(System.JobAttempt)"
+        )
     assert publish["task"] == "PublishPipelineArtifact@1"
     assert [step["condition"] for step in (disconnect, stage, publish)] == ["always()"] * 3
 

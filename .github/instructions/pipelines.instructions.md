@@ -49,6 +49,8 @@ When setup runs a process as a different user, ask whether teardown can read its
 
 Do not signal a persisted PID without checking that it still identifies the process started by this job. Test PID reuse before the first signal and between graceful and forced termination. Before mounting a downloaded disk image or running its tools, verify a pinned digest from the publisher; test that a mismatched download cannot reach the mount.
 
+When a daemon starts before its identity can be saved, ask how teardown verifies ownership if that save never completes. Use evidence scoped to the job attempt, not a shared agent path. Test missing identity with both a matching daemon and a process from another job, then replace the matching process between signals and confirm teardown refuses to signal the replacement.
+
 When a template opts a step into a check through an environment variable that a script reads, testing the YAML that sets the variable and the checker it eventually runs proves nothing about the script in between. Ask: if the script's branch that calls the checker were deleted, would any test fail? Run the real script with its tools stubbed, once with the variable set and once unset. Assert the exact checker arguments (including the report path), that a failing checker fails the step, and that nothing runs when the variable is unset.
 
 In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.
