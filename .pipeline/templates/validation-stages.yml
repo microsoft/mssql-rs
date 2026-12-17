@@ -1532,11 +1532,8 @@ stages:
           summaryFileLocation: '$(Build.SourcesDirectory)/target/cobertura.xml'
           pathToSources: '$(Build.SourcesDirectory)'
 
-  # Kept apart from Merge_Coverage so only this job receives the GitHub App
-  # secrets. It builds and tests nothing: it runs only coverage-comment.py and
-  # diff-cover against the checkout. ADO hides secrets from fork PR builds, and
-  # the script skips with a warning when they are missing. Every step continues on error: a coverage
-  # comment must never fail PR validation.
+  # Only this job persists the GitHub checkout credential. It does not build
+  # or test PR code, and does not run for fork PRs.
   - ${{ if eq(parameters.postCoverageComment, true) }}:
     - job: Coverage_Comment
       displayName: Post coverage comment on the PR
@@ -1553,18 +1550,6 @@ stages:
         demands:
           - imageOverride -equals ${{ parameters.linuxImage }}
       steps:
-        # HEAD is the PR merge commit, so its first parent is the target branch
-        # tip that diff-cover compares against.
-        - checkout: self
-          fetchDepth: 2
-          fetchTags: false
-        - task: DownloadPipelineArtifact@2
-          displayName: Download merged Cobertura coverage
-          continueOnError: true
-          inputs:
-            buildType: 'current'
-            artifactName: 'CoberturaCoverage_$(mergedCoverageAttempt)'
-            targetPath: '$(Pipeline.Workspace)/coverage'
         # coverage-comment-requirements.txt pins CPython 3.12 x64 wheel hashes.
         - task: UsePythonVersion@0
           displayName: Use Python 3.12
@@ -1572,13 +1557,77 @@ stages:
           inputs:
             versionSpec: '3.12'
             addToPath: true
-        # The comment script and its requirements come from the target branch
-        # (HEAD^1), not the PR, so a PR cannot change the code that later receives
-        # the app key. Python runs isolated (-I) so modules in the checkout are
-        # never importable. Rendering runs diff-cover over the PR checkout and
-        # gets no secrets.
+        # HEAD is the PR merge commit, so its first parent is the target branch
+        # tip that diff-cover compares against.
+        - checkout: self
+          fetchDepth: 2
+          fetchTags: false
+          persistCredentials: true
         - bash: |
             set -euo pipefail
+            python -I - "$(Agent.TempDirectory)/coverage-comment/token" <<'PY'
+            import base64
+            import os
+            from pathlib import Path
+            import re
+            import subprocess
+            import sys
+
+            key = "http.https://github.com/microsoft/mssql-rs.extraheader"
+            path = Path(sys.argv[1])
+            headers = subprocess.run(
+                ["git", "config", "--local", "--get-all", key],
+                capture_output=True, check=False,
+            )
+            removed = subprocess.run(
+                ["git", "config", "--local", "--unset-all", key],
+                capture_output=True, check=False,
+            )
+            if removed.returncode not in (0, 5):
+                sys.exit("Could not remove the GitHub checkout header from Git config")
+
+            path.unlink(missing_ok=True)
+            for header in headers.stdout.splitlines():
+                match = re.fullmatch(rb"authorization:\s*basic\s+(\S+)", header, re.I)
+                if not match:
+                    continue
+                try:
+                    credential = base64.b64decode(match[1], validate=True)
+                except ValueError:
+                    continue
+                username, _, token = credential.partition(b":")
+                if username == b"x-access-token" and re.fullmatch(rb"[\x21-\x7e]+", token):
+                    path.parent.mkdir(mode=0o700, exist_ok=True)
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(token)
+                    break
+            PY
+          displayName: Isolate GitHub checkout token
+          target:
+            commands: restricted
+            settableVariables: none
+          continueOnError: true
+          timeoutInMinutes: 1
+        - task: DownloadPipelineArtifact@2
+          displayName: Download merged Cobertura coverage
+          continueOnError: true
+          inputs:
+            buildType: 'current'
+            artifactName: 'CoberturaCoverage_$(mergedCoverageAttempt)'
+            targetPath: '$(Pipeline.Workspace)/coverage'
+        # The comment script and its requirements come from the target branch
+        # (HEAD^1), not the PR. Python runs isolated (-I) so it cannot load
+        # modules planted in the checkout.
+        - bash: |
+            set -euo pipefail
+            config_status=0
+            git config --local --get-all http.https://github.com/microsoft/mssql-rs.extraheader \
+              >/dev/null 2>&1 || config_status=$?
+            if [ "$config_status" -ne 1 ]; then
+              echo "##vso[task.logissue type=warning]Git checkout credentials were not cleared; skipping the coverage comment"
+              exit 0
+            fi
             tools="$(Agent.TempDirectory)/coverage-comment"
             mkdir -p "$tools"
             for file in coverage-comment.py coverage-comment-requirements.txt; do
@@ -1606,18 +1655,17 @@ stages:
             settableVariables: none
           continueOnError: true
           timeoutInMinutes: 10
-        # Only this step receives the GitHub App secrets. It runs the target
-        # branch's script with the standard library alone, and only when the
-        # render step wrote a body.
         - bash: |
             set -euo pipefail
             tools="$(Agent.TempDirectory)/coverage-comment"
+            trap 'rm -f -- "$tools/token"' EXIT
             if [ ! -s "$tools/body.md" ] || [ ! -f "$tools/coverage-comment.py" ]; then
               echo "No rendered coverage comment; skipping"
               exit 0
             fi
             python -I "$tools/coverage-comment.py" post \
               --body "$tools/body.md" \
+              --token-file "$tools/token" \
               --repo "$(Build.Repository.Name)" \
               --pr "$(System.PullRequest.PullRequestNumber)" \
               --build-id "$(Build.BuildId)" \
@@ -1629,9 +1677,6 @@ stages:
             settableVariables: none
           continueOnError: true
           timeoutInMinutes: 5
-          env:
-            GITHUB_APP_ID: $(GITHUB_APP_ID)
-            GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
 
 - ${{ if eq(parameters.includeInfraStages, true) }}:
   # Long-haul BCP test stage (30 minutes)

@@ -261,10 +261,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
   PR measured 83.9% locally and 97% in CI. The comment shows diff and overall
   coverage against an 85% diff target that is *reported, not enforced*.
   - **Its absence is usually expected, not a CI failure.** The ADO PR validation build
-    posts it through a GitHub App, so a PR touching only `.github/**`,
+    posts it as `azure-pipelines[bot]`. A PR touching only `.github/**`,
     `docs/**`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`,
-    `LICENSE` or `es-metadata.yml` (which ADO skips) never gets one, and fork PR
-    builds can't post because ADO hides the app's secrets from them.
+    `LICENSE` or `es-metadata.yml` (which ADO skips) never gets one. Fork PR
+    builds do not run the comment job.
 - **Coverage gaps**: don't assert one, prove it. Introduce the bug the missing test
   would catch, run the affected crate's suite, show it still passes, then restore.
   One incremental build and a suite run converts a concern into a fact.

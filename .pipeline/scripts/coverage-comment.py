@@ -4,28 +4,24 @@
 """Render the PR coverage comment from a merged Cobertura report and post it.
 
 The comment is sticky: a hidden marker identifies it, and later builds of the
-same PR edit it in place. Posting authenticates as a GitHub App whose
-installation token is limited to one repository and to pull_requests: write.
-`render` runs diff-cover and gets no secrets; `post` holds the app key and uses
-only the standard library and the openssl CLI.
+same PR edit it in place. `render` runs diff-cover; `post` uses the Azure
+Pipelines checkout token and only the standard library.
 """
 
 import argparse
-import base64
 import json
-import os
 import re
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 MARKER = "<!-- ado-coverage-report -->"
-BUILD_LINE = re.compile(r"<!-- ado-coverage-build: (\d+) sha: [0-9a-f]* -->")
+BUILD_LINE = re.compile(r"<!-- ado-coverage-build: (\d+) sha: [0-9a-f]+ -->")
+BOT_LOGIN = "azure-pipelines[bot]"
 DIFF_TARGET = 85
 LOWEST_FILES = 10
 # GitHub rejects comment bodies over 65536 characters.
@@ -191,63 +187,27 @@ def render(
 """
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def load_private_key(value: str) -> bytes:
-    # ADO secret fields are single-line, so the PEM may arrive as pasted (with its
-    # line breaks turned into spaces), with literal \n escapes, or base64-encoded.
-    value = value.replace("\\n", "\n").strip()
-    if "-----BEGIN" not in value:
-        value = base64.b64decode(value, validate=True).decode("ascii")
-    pem = re.fullmatch(r"\s*-----BEGIN ([A-Z ]+)-----(.+?)-----END \1-----\s*", value, re.DOTALL)
-    if not pem:
-        raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key")
-    label, body = pem.group(1), re.sub(r"\s", "", pem.group(2))
-    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
-    return "\n".join([f"-----BEGIN {label}-----", *lines, f"-----END {label}-----", ""]).encode()
-
-def app_jwt(app_id: str, key_pem: bytes) -> str:
-    now = int(time.time())
-    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
-    # Backdated to tolerate clock skew; GitHub caps the lifetime at 10 minutes.
-    payload = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode())
-    signing_input = f"{header}.{payload}".encode("ascii")
-    with tempfile.TemporaryDirectory() as directory:
-        key_path = Path(directory) / "app.pem"
-        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as key_file:
-            key_file.write(key_pem)
-        signature = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
-            input=signing_input,
-            capture_output=True,
-            check=True,
-            timeout=TIMEOUT_SECONDS,
-        ).stdout
-    return f"{header}.{payload}.{b64url(signature)}"
-
-
-def github(method: str, url: str, token: str, scheme: str, body: object = None):
+def github(method: str, url: str, token: str, body: object = None):
+    if url.startswith("/"):
+        url = API + url
+    elif not url.startswith(API + "/"):
+        raise ValueError("Unexpected GitHub pagination URL")
     request = urllib.request.Request(
-        url if url.startswith("https://") else API + url,
+        url,
         method=method,
         data=None if body is None else json.dumps(body).encode("utf-8"),
         headers={
             "Accept": "application/vnd.github+json",
-            "Authorization": f"{scheme} {token}",
             "User-Agent": "mssql-rs-ado-coverage-comment",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             return json.loads(response.read() or b"null"), response.headers.get("Link", "")
     except urllib.error.HTTPError as error:
-        # The response body is safe to show; request headers carry the token.
-        detail = error.read(500).decode("utf-8", "replace")
-        raise RuntimeError(f"{method} {request.full_url} failed: {error.code} {detail}") from None
+        raise RuntimeError(f"GitHub {method} returned HTTP {error.code}") from None
 
 
 def next_link(link: str) -> str | None:
@@ -258,36 +218,25 @@ def next_link(link: str) -> str | None:
     return None
 
 
-def post_comment(
-    repo: str, pr: str, body: str, build_id: int, head_sha: str, app_id: str, key_pem: bytes
-) -> None:
-    jwt = app_jwt(app_id, key_pem)
-    app, _ = github("GET", "/app", jwt, "Bearer")
-    bot_login = f"{app['slug']}[bot]"
-    installation, _ = github("GET", f"/repos/{repo}/installation", jwt, "Bearer")
-    grant, _ = github(
-        "POST",
-        f"/app/installations/{installation['id']}/access_tokens",
-        jwt,
-        "Bearer",
-        {"repositories": [repo.split("/", 1)[1]], "permissions": {"pull_requests": "write"}},
-    )
-    token = grant["token"]
-
+def post_comment(repo: str, pr: str, body: str, build_id: int, head_sha: str, token: str) -> None:
     matches = []
+    recorded = []
     url: str | None = f"/repos/{repo}/issues/{pr}/comments?per_page=100"
     while url:
-        page, link = github("GET", url, token, "token")
-        matches += [
-            c for c in page
-            if c["user"]["login"] == bot_login and MARKER in (c.get("body") or "")
-        ]
+        page, link = github("GET", url, token)
+        for comment in page:
+            if comment["user"]["login"] != BOT_LOGIN:
+                continue
+            lines = (comment.get("body") or "").split("\n", 2)
+            if len(lines) >= 2 and lines[0] == MARKER and (match := BUILD_LINE.fullmatch(lines[1])):
+                matches.append(comment)
+                recorded.append(int(match.group(1)))
         url = next_link(link)
 
     # A build of a superseded revision must not publish, even when no newer
     # build has written yet. Checked right before writing so a build that
     # finishes after a push (or a retry of an old build) stays quiet.
-    pull, _ = github("GET", f"/repos/{repo}/pulls/{pr}", token, "token")
+    pull, _ = github("GET", f"/repos/{repo}/pulls/{pr}", token)
     current = pull["head"]["sha"]
     if current.lower() != head_sha.lower():
         print(f"Skipping: this build covers {head_sha}, but the PR head is now {current}")
@@ -295,28 +244,22 @@ def post_comment(
 
     if not matches:
         created, _ = github(
-            "POST", f"/repos/{repo}/issues/{pr}/comments", token, "token", {"body": body}
+            "POST", f"/repos/{repo}/issues/{pr}/comments", token, {"body": body}
         )
         print(f"Posted coverage comment {created['html_url']}")
         return
 
-    # Builds of one PR can finish out of order; never replace a newer report.
-    recorded = [int(m.group(1)) for c in matches if (m := BUILD_LINE.search(c.get("body") or ""))]
+    # Builds of one PR can finish out of order.
     if recorded and max(recorded) > build_id:
         print(f"Skipping: a newer build ({max(recorded)}) already wrote the coverage comment")
         return
     matches.sort(key=lambda c: (c["created_at"], c["id"]))
     keep, duplicates = matches[0], matches[1:]
-    github("PATCH", f"/repos/{repo}/issues/comments/{keep['id']}", token, "token", {"body": body})
+    github("PATCH", f"/repos/{repo}/issues/comments/{keep['id']}", token, {"body": body})
     print(f"Updated coverage comment {keep['html_url']}")
     for duplicate in duplicates:
-        github("DELETE", f"/repos/{repo}/issues/comments/{duplicate['id']}", token, "token")
+        github("DELETE", f"/repos/{repo}/issues/comments/{duplicate['id']}", token)
         print(f"Deleted duplicate coverage comment {duplicate['html_url']}")
-
-def unset(value: str | None) -> bool:
-    # ADO leaves an undefined variable as its literal macro text.
-    return not value or value.startswith("$(")
-
 
 def render_command(args: argparse.Namespace) -> int:
     # A traceback would echo PR-controlled values such as a bad line number.
@@ -347,16 +290,18 @@ def render_body(args: argparse.Namespace) -> int:
 
 
 def post_command(args: argparse.Namespace) -> int:
-    app_id = os.environ.get("GITHUB_APP_ID")
-    key = os.environ.get("GITHUB_APP_PRIVATE_KEY")
-    if unset(app_id) or unset(key):
-        warn("GitHub App credentials are not available to this build; skipping the coverage comment")
-        return 0
     try:
+        try:
+            token = args.token_file.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            token = ""
+        finally:
+            args.token_file.unlink(missing_ok=True)
+        if not token:
+            warn("Azure Pipelines checkout token is not available; skipping the coverage comment")
+            return 0
         body = args.body.read_text(encoding="utf-8")
-        post_comment(
-            args.repo, args.pr, body, args.build_id, args.head_sha, app_id, load_private_key(key)
-        )
+        post_comment(args.repo, args.pr, body, args.build_id, args.head_sha, token)
     except Exception as error:  # noqa: BLE001 - the comment must never fail validation
         warn(f"Coverage comment not posted: {error}")
     return 0
@@ -365,7 +310,6 @@ def post_command(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    # Rendering runs diff-cover over the PR checkout, so it gets no secrets.
     render_parser = commands.add_parser("render", help="write the comment body")
     render_parser.add_argument("--coverage", type=Path, required=True)
     render_parser.add_argument("--repo-root", type=Path, default=Path("."))
@@ -377,6 +321,7 @@ def main() -> int:
     render_parser.set_defaults(handler=render_command)
     post_parser = commands.add_parser("post", help="post or update the sticky comment")
     post_parser.add_argument("--body", type=Path, required=True)
+    post_parser.add_argument("--token-file", type=Path, required=True)
     post_parser.add_argument("--repo", required=True)
     post_parser.add_argument("--pr", required=True)
     post_parser.add_argument("--build-id", type=int, required=True)
