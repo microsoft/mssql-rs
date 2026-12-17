@@ -30,6 +30,8 @@
 #   ROOT_VALIDITY_DAYS   default 365
 #   GATEWAY_ROOT_PREFIX  default rust-p2s-root- (names are <prefix>YYYYMMDD)
 #   KEEP_ROOTS           default 2 (new + previous)
+#   PRUNE_GRACE_HOURS    default 25 (client cert lifetime 24h + 1h margin); a
+#                        root active within this window is never removed
 #   DRY_RUN              set to 1 to print the plan without changing anything
 
 set -euo pipefail
@@ -41,6 +43,7 @@ ROOT_SUBJECT="${ROOT_SUBJECT:-/CN=mssql-rs-p2s-root}"
 ROOT_VALIDITY_DAYS="${ROOT_VALIDITY_DAYS:-365}"
 GATEWAY_ROOT_PREFIX="${GATEWAY_ROOT_PREFIX:-rust-p2s-root-}"
 KEEP_ROOTS="${KEEP_ROOTS:-2}"
+PRUNE_GRACE_HOURS="${PRUNE_GRACE_HOURS:-25}"
 DRY_RUN="${DRY_RUN:-0}"
 
 run() {
@@ -56,6 +59,24 @@ live_roots() {
         --query "vpnClientConfiguration.vpnClientRootCertificates[].name" -o tsv
 }
 
+# read_roots <array-name>: a failed az call must abort the script, which
+# mapfile over a process substitution would hide.
+read_roots() {
+    local -n into="$1"
+    local out
+    out="$(live_roots)"
+    into=()
+    if [ -n "${out}" ]; then
+        mapfile -t into <<<"${out}"
+    fi
+}
+
+root_data() {
+    az network vnet-gateway show --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
+        --query "vpnClientConfiguration.vpnClientRootCertificates[?name=='$1'].publicCertData | [0]" -o tsv \
+        | tr -d '\r\n '
+}
+
 work="$(mktemp -d "${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/vpn-rotate.XXXXXX")"
 chmod 700 "${work}"
 wipe() {
@@ -67,7 +88,7 @@ wipe() {
 trap wipe EXIT
 
 root_name="${GATEWAY_ROOT_PREFIX}$(date -u +%Y%m%d)"
-mapfile -t before < <(live_roots)
+read_roots before
 echo "Live gateway roots: ${before[*]:-<none>}"
 for r in "${before[@]}"; do
     if [ "${r}" = "${root_name}" ]; then
@@ -129,16 +150,14 @@ echo "=== Adding ${root_name} to ${GATEWAY_NAME} ==="
 run az network vnet-gateway root-cert create --resource-group "${GATEWAY_RG}" --gateway-name "${GATEWAY_NAME}" \
     --name "${root_name}" --public-cert-data "${work}/root.der" -o none
 if [ "${DRY_RUN}" != "1" ]; then
-    mapfile -t after < <(live_roots)
+    read_roots after
     for r in "${before[@]}" "${root_name}"; do
         if ! printf '%s\n' "${after[@]}" | grep -qx "${r}"; then
             echo "ERROR: ${r} is missing from ${GATEWAY_NAME} after adding ${root_name}; not activating." >&2
             exit 1
         fi
     done
-    stored="$(az network vnet-gateway show --resource-group "${GATEWAY_RG}" --name "${GATEWAY_NAME}" \
-        --query "vpnClientConfiguration.vpnClientRootCertificates[?name=='${root_name}'].publicCertData | [0]" -o tsv \
-        | tr -d '\r\n ')"
+    stored="$(root_data "${root_name}")"
     if [ "${stored}" != "$(cat "${work}/root.b64")" ]; then
         echo "ERROR: ${root_name} on ${GATEWAY_NAME} does not match the generated root; removing it, not activating." >&2
         az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
@@ -152,14 +171,70 @@ run az keyvault secret set --vault-name "${KEY_VAULT}" --name "${ROOT_ACTIVE_SEC
     --value "${version}" -o none
 
 echo "=== Removing all but the newest ${KEEP_ROOTS} ${GATEWAY_ROOT_PREFIX}* roots ==="
-mapfile -t roots < <(live_roots | grep "^${GATEWAY_ROOT_PREFIX}" | sort -r)
+# Newest-by-name is not enough: two rotations under 24h apart, or a failed run
+# that added a root but never activated it, would push the previously active
+# root out while client certificates it signed are still valid. Each version
+# of ROOT_ACTIVE_SECRET names a root; a root stops being active when the next
+# version is created. Keep the active root and every root that stopped being
+# active less than PRUNE_GRACE_HOURS ago.
+grace_seconds=$(( PRUNE_GRACE_HOURS * 3600 ))
+now="$(date -u +%s)"
+history="$(az keyvault secret list-versions --vault-name "${KEY_VAULT}" --name "${ROOT_ACTIVE_SECRET}" \
+    --query "sort_by([], &attributes.created)[].[id, attributes.created]" -o tsv)"
+secret_ids=()
+secret_created=()
+while IFS=$'\t' read -r sid created; do
+    [ -n "${sid}" ] || continue
+    secret_ids+=("${sid}")
+    secret_created+=("$(date -u -d "${created}" +%s)")
+done <<<"${history}"
+protected_data=()
+last=$(( ${#secret_ids[@]} - 1 ))
+for i in "${!secret_ids[@]}"; do
+    if [ "${i}" -lt "${last}" ] && [ $(( now - secret_created[i + 1] )) -ge "${grace_seconds}" ]; then
+        continue
+    fi
+    cert_version="$(az keyvault secret show --id "${secret_ids[$i]}" --query value -o tsv | tr -d '\r\n ')"
+    protected_data+=("$(az keyvault certificate show --vault-name "${KEY_VAULT}" --name "${ROOT_CERT_NAME}" \
+        --version "${cert_version}" --query cer -o tsv | tr -d '\r\n ')")
+    echo "Protecting root version ${cert_version} (active within the last ${PRUNE_GRACE_HOURS}h)"
+done
+read_roots live
+roots=()
+for r in "${live[@]}"; do
+    case "${r}" in "${GATEWAY_ROOT_PREFIX}"*) roots+=("${r}") ;; esac
+done
+if [ "${#roots[@]}" -gt 0 ]; then
+    mapfile -t roots < <(printf '%s\n' "${roots[@]}" | sort -r)
+fi
+keep=()
+unmatched=("${protected_data[@]}")
 for i in "${!roots[@]}"; do
-    if [ "${i}" -ge "${KEEP_ROOTS}" ]; then
-        echo "Removing ${roots[$i]}"
-        run az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
-            --gateway-name "${GATEWAY_NAME}" --name "${roots[$i]}" -o none
+    data="$(root_data "${roots[$i]}")"
+    is_protected=0
+    for j in "${!unmatched[@]}"; do
+        if [ "${unmatched[$j]}" = "${data}" ]; then
+            is_protected=1
+            unset 'unmatched[j]'
+        fi
+    done
+    if [ "${i}" -lt "${KEEP_ROOTS}" ] || [ "${is_protected}" = "1" ]; then
+        keep+=("${roots[$i]}")
+    fi
+done
+if [ "${#unmatched[@]}" -gt 0 ]; then
+    # A recently active root that cannot be matched to a gateway root makes the
+    # prune unsafe to judge; leave every root in place.
+    echo "##vso[task.logissue type=warning]${#unmatched[@]} recently active root(s) not found on ${GATEWAY_NAME}; skipping pruning."
+    keep=("${roots[@]}")
+fi
+for r in "${roots[@]}"; do
+    if printf '%s\n' "${keep[@]}" | grep -qx -- "${r}"; then
+        echo "Keeping ${r}"
     else
-        echo "Keeping ${roots[$i]}"
+        echo "Removing ${r}"
+        run az network vnet-gateway root-cert delete --resource-group "${GATEWAY_RG}" \
+            --gateway-name "${GATEWAY_NAME}" --name "${r}" -o none
     fi
 done
 echo "=== Refreshing ${PROFILE_SECRET} ==="
