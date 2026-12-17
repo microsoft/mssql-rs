@@ -1,0 +1,103 @@
+# Template: macos-vpn-template.yml
+#
+# macOS (ACES) side of the remote-SQL setup. ACES agents cannot run a SQL
+# container (no nested virtualisation for colima), so macOS jobs use a SQL
+# container on an x64 agent (sql-host-template.yml) reached through the Azure
+# P2S VPN gateway. Three phases, called from different points of the job:
+#
+#   request   – early in the job, after macos-aces-prep-template.yml: generate
+#               the client key and publish a CSR for vpn-signer-template.yml.
+#   connect   – right before the tests: wait for the SQL endpoint and the signed
+#               certificate, start OpenVPN, confirm SQL answers PRELOGIN.
+#               Exports DB_HOST, DB_PORT and SQL_PASSWORD.
+#   teardown  – last steps, always(): stop OpenVPN, delete key material, and
+#               publish the teardown sentinel that releases the SQL host (the
+#               signer also stops waiting on it).
+#
+# Caller contract:
+#   * The job maps SQL_CREDENTIAL_GENERATION from InitializeValidation and has
+#     no dependsOn on the SQL host or the signer.
+#   * `clientId` matches the signer's clientId; `sentinelName` is listed in the
+#     SQL host's expectedConsumers and is the signer's consumerSentinel.
+#   * The job never calls Key Vault; only artifacts cross the trust boundary.
+
+parameters:
+  - name: phase
+    type: string
+    values:
+      - request
+      - connect
+      - teardown
+  - name: clientId
+    type: string
+  - name: sqlInstanceId
+    type: string
+    default: ''
+  - name: sentinelName
+    type: string
+
+steps:
+  - ${{ if eq(parameters.phase, 'request') }}:
+    - script: bash .pipeline/scripts/vpn/new-csr.sh
+      displayName: 'Request VPN client certificate'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      env:
+        VPN_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+        CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+        AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+  - ${{ if eq(parameters.phase, 'connect') }}:
+    - script: bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
+      displayName: 'Wait for SQL host endpoint and credential'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      env:
+        ARTIFACT_NAME: 'sql-ready-${{ parameters.sqlInstanceId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+        SENTINEL_ARTIFACT_NAME: '${{ parameters.sentinelName }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+        SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
+        BUILD_BUILDID: $(Build.BuildId)
+        BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
+        SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+        SYSTEM_TEAMPROJECT: $(System.TeamProject)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+    - script: bash .pipeline/scripts/vpn/connect.sh
+      displayName: 'Connect VPN to SQL host'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      env:
+        CERT_ARTIFACT_NAME: 'vpn-cert-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+        DB_HOST: $(DB_HOST)
+        DB_PORT: $(DB_PORT)
+        BUILD_BUILDID: $(Build.BuildId)
+        SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+        SYSTEM_TEAMPROJECT: $(System.TeamProject)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+  - ${{ if eq(parameters.phase, 'teardown') }}:
+    - script: bash .pipeline/scripts/vpn/disconnect.sh
+      displayName: 'Disconnect VPN and delete client key'
+      condition: always()
+      workingDirectory: '$(Build.SourcesDirectory)'
+      env:
+        VPN_KEY_DIR: '$(Agent.TempDirectory)/vpn-client'
+
+    # always() so failures and cancellations release the SQL host and the
+    # signer instead of leaving them to their timeouts.
+    - script: |
+        set -euo pipefail
+        dir="$(Agent.TempDirectory)/teardown-${{ parameters.sentinelName }}"
+        mkdir -p "$dir"
+        echo "${{ parameters.sentinelName }} done at $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dir/done.txt"
+      displayName: 'Stage teardown sentinel'
+      condition: always()
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish teardown sentinel (release SQL host)'
+      condition: always()
+      inputs:
+        targetPath: '$(Agent.TempDirectory)/teardown-${{ parameters.sentinelName }}'
+        artifact: '${{ parameters.sentinelName }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+        publishLocation: 'pipeline'

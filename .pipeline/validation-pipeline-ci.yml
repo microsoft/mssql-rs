@@ -71,5 +71,8 @@ stages:
     poolName: RUST-X64-WUS3
     armPoolName: RUST-ARM64-WUS3
     utilPoolName: RUST-UTIL-WUS3
+    # macOS jobs run on ACES with SQL reached over the P2S VPN; see
+    # macos-vpn-template.yml.
+    macOSRemoteSql: true
     # Runs with internal resource access, so keep the infra stages.
     includeInfraStages: true
