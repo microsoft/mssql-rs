@@ -136,7 +136,7 @@ async fn every_row_set_read_failure_after_a_row_set_error_closes_the_batch() {
     assert_closed(&client, "finish_row_prefix_into");
 
     let mut client = failed_row_set(plp_paused());
-    assert!(client.read_active_plp_bytes(&mut [0u8; 4]).await.is_err());
+    assert!(client.read_active_plp_chunk(&mut [0u8; 4]).await.is_err());
     assert_closed(&client, "read_active_plp_bytes");
 }
 

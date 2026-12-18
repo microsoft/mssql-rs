@@ -50,6 +50,7 @@ pub(crate) const SQLSTATE_HY000: [u8; 5] = *b"HY000";
 pub(crate) const SQLSTATE_HY001: [u8; 5] = *b"HY001";
 pub(crate) const SQLSTATE_HY003: [u8; 5] = *b"HY003";
 pub(crate) const SQLSTATE_HY004: [u8; 5] = *b"HY004";
+pub(crate) const SQLSTATE_HY007: [u8; 5] = *b"HY007";
 pub(crate) const SQLSTATE_HY012: [u8; 5] = *b"HY012";
 pub(crate) const SQLSTATE_HYC00: [u8; 5] = *b"HYC00";
 pub(crate) const SQLSTATE_HY009: [u8; 5] = *b"HY009";
@@ -153,6 +154,10 @@ diag_msgs! {
         "A statement on this connection is unusable and did not receive the attribute"
     );
     ERR_FUNCTION_SEQUENCE = (SQLSTATE_HY010, "Function sequence error");
+    /// msodbcsql's `IDS_HY_007` text for reading result metadata from a
+    /// statement that is neither prepared nor on a result (measured on
+    /// 18.6.2.1).
+    ERR_STATEMENT_NOT_PREPARED = (SQLSTATE_HY007, "Associated statement is not prepared");
     /// msodbcsql's text for describing a statement positioned on no result set
     /// (measured on 18.6.2.1).
     ERR_NOT_CURSOR_SPECIFICATION = (

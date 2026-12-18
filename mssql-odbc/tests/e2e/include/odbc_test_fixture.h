@@ -145,6 +145,10 @@ public:
     static std::string Utf8ToCodePage(const std::string& utf8, unsigned codePage,
                                       bool* usedDefault = nullptr);
 
+    /// Decode complete client bytes independently of the driver. Zero uses the
+    /// native client code page; explicit code pages support isolated test overrides.
+    static std::string ClientBytesToUtf8(const std::string& bytes, unsigned codePage = 0);
+
     /// True when the host can produce |codePage| bytes for Utf8ToCodePage. Unix
     /// iconv converters vary by libc and package: musl before 1.2.5 has no
     /// cp932, and RHEL needs glibc-gconv-extra for CP932 and CP1251.

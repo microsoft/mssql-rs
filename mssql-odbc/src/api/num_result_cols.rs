@@ -8,7 +8,7 @@ use tracing::{debug, error};
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SqlHandle, SqlReturn, SqlSmallInt,
 };
-use crate::api::sqlstate::{ERR_FUNCTION_SEQUENCE, post_diag};
+use crate::api::sqlstate::{ERR_STATEMENT_NOT_PREPARED, post_diag};
 use crate::api::util::write_if_some;
 use crate::error::free_errors;
 use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
@@ -65,7 +65,8 @@ fn sql_num_result_cols_safe(stmt: &StmtHandle, column_count_ptr: *mut SqlSmallIn
     free_errors(&mut stmt_state);
 
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
-        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+        let diag = super::ird::missing_result_diag(&stmt_state, ERR_STATEMENT_NOT_PREPARED);
+        post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
     }
 
@@ -125,19 +126,29 @@ mod tests {
     }
 
     #[test]
-    fn fresh_stmt_returns_sequence_error() {
-        let h = TestHandles::with_env_dbc_stmt();
+    fn stmt_without_result_reports_not_prepared_unless_prepared_or_executing() {
+        use crate::api::sqlstate::ERR_FUNCTION_SEQUENCE;
+        use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED};
+        for (flags, expected) in [
+            (0, ERR_STATEMENT_NOT_PREPARED),
+            (STMT_STATE_PREPARED, ERR_FUNCTION_SEQUENCE),
+            (STMT_STATE_EXEC_STARTED, ERR_FUNCTION_SEQUENCE),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt_handle.inner.lock().unwrap().set_state(flags);
 
-        let mut count: SqlSmallInt = -1;
-        let rc = unsafe { sql_num_result_cols(h.stmt, &mut count) };
-        assert_eq!(rc, SQL_ERROR);
+            let mut count: SqlSmallInt = -1;
+            let rc = unsafe { sql_num_result_cols(h.stmt, &mut count) };
+            assert_eq!(rc, SQL_ERROR, "flags {flags:#x}");
+            assert_eq!(count, -1, "flags {flags:#x}");
 
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_FUNCTION_SEQUENCE.state
-        );
+            let stmt_state = stmt_handle.inner.lock().unwrap();
+            let [record] = stmt_state.diag_records.as_slice() else {
+                panic!("flags {flags:#x}: expected one record");
+            };
+            assert_eq!(record.sql_state, expected.state, "flags {flags:#x}");
+            assert!(record.message.ends_with(expected.text), "flags {flags:#x}");
+        }
     }
 }
