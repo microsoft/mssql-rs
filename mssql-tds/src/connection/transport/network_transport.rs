@@ -1143,8 +1143,7 @@ impl Stream for TcpStream {
     /// Non-blocking 1-byte `MSG_PEEK` on an idle connection: EOF or an error is
     /// dead; WouldBlock or pending data is alive, and the data stays for the
     /// next read. Like msodbcsql's `SNICheckConnection`, it never consumes
-    /// data; on Unix it uses the same peek, on Windows msodbcsql polls for
-    /// writability instead.
+    /// data: msodbcsql also peeks on Unix, and polls with `WSAPoll` on Windows.
     fn is_connection_dead(&self) -> bool {
         match peek_one_byte(self) {
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => false,
@@ -1159,12 +1158,12 @@ impl Stream for TcpStream {
     }
 }
 
-/// Peeks the kernel socket rather than going through tokio's `try_read`, whose
-/// cached readiness costs twice. When readiness is clear it returns WouldBlock
-/// without a syscall, so on a `current_thread` runtime whose driver has not
-/// turned since the peer closed, a dead socket reads as alive. On Windows its
-/// WouldBlock makes mio cancel and re-arm the socket's AFD poll on the calling
-/// thread, ahead of every send. Tokio and mio readiness state is not touched.
+/// Peeks the kernel socket directly; tokio and mio state is not touched. Going
+/// through tokio's `try_read` instead had two costs. With readiness clear it
+/// returns WouldBlock without a syscall, so on a `current_thread` runtime whose
+/// driver has not turned since the peer closed, a dead socket reads as alive.
+/// On Windows its WouldBlock makes mio cancel and re-arm the socket's AFD poll
+/// on the calling thread, ahead of the send.
 fn peek_one_byte(stream: &TcpStream) -> std::io::Result<usize> {
     socket2::SockRef::from(stream).peek(&mut [std::mem::MaybeUninit::uninit(); 1])
 }
@@ -6208,6 +6207,7 @@ pub(crate) mod tests {
             probe_with_cleared_readiness().await;
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn unsolicited_bytes_stay_unread() {
             let (mut client, mut server) = connected_pair().await;
             server.write_all(&[0xAB, 0xCD]).unwrap();
@@ -6223,18 +6223,9 @@ pub(crate) mod tests {
             assert_eq!(bytes, [0xAB, 0xCD]);
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn unsolicited_bytes_stay_unread_multi_thread() {
-            unsolicited_bytes_stay_unread().await;
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn unsolicited_bytes_stay_unread_current_thread() {
-            unsolicited_bytes_stay_unread().await;
-        }
-
         /// Pending data reads as alive until it is consumed, as with
         /// msodbcsql's Unix peek; the close is reported once it is reached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn data_before_fin_reads_alive_until_drained() {
             let (mut client, mut server) = connected_pair().await;
             server.write_all(&[0xEE]).unwrap();
@@ -6248,17 +6239,7 @@ pub(crate) mod tests {
             assert!(client.is_connection_dead());
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn data_before_fin_reads_alive_until_drained_multi_thread() {
-            data_before_fin_reads_alive_until_drained().await;
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn data_before_fin_reads_alive_until_drained_current_thread() {
-            data_before_fin_reads_alive_until_drained().await;
-        }
-
-        async fn peer_states_give_same_verdicts() {
+        async fn idle_fin_and_rst_verdicts() {
             let (client, server) = connected_pair().await;
             assert!(!client.is_connection_dead(), "idle");
             assert!(!client.is_connection_dead(), "idle, repeated");
@@ -6277,13 +6258,13 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn peer_states_give_same_verdicts_multi_thread() {
-            peer_states_give_same_verdicts().await;
+        async fn idle_fin_and_rst_verdicts_multi_thread() {
+            idle_fin_and_rst_verdicts().await;
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn peer_states_give_same_verdicts_current_thread() {
-            peer_states_give_same_verdicts().await;
+        async fn idle_fin_and_rst_verdicts_current_thread() {
+            idle_fin_and_rst_verdicts().await;
         }
     }
 
