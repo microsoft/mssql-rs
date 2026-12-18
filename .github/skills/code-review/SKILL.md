@@ -472,6 +472,20 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
   stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
   and after commit across every framing variant, including direct drop without detaching.
+- **Split per-entity atomic flags and shared aggregate counters can race into missed exits.**
+  When a helper updates a per-entity `AtomicBool` and a shared counter (or packed count+epoch
+  word) in separate unsynchronized steps, ask whether a concurrent clear or opposing toggle can
+  interleave between them, underflowing the counter or leaving the final state idle while neither
+  caller observes the last-exit transition; require per-entity lock serialization around the paired
+  transition and a deterministic interleaving test. When the helper (or any sibling state guard)
+  pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
+  retry, ask whether deleting the recheck or retry still leaves every test passing; require a
+  deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
+- **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
+  non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
+  immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
+  deadline`; require checking expiration before mutating accounting or writing and a regression
+  pinning zero bytes written plus unskipped sequence on the next valid call.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before reading payloads.**
   When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`) or inner
   length-prefixed fields (`B_VARBYTE`/`US_VARBYTE`), ask whether any branch discards the outer
