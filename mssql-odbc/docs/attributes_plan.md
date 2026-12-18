@@ -55,9 +55,9 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | Attribute | Set | Get | Note |
 |---|---|---|---|
 | `SQL_ATTR_LOGIN_TIMEOUT` | ✅ | ✅ | clamped to `0xFFFE`, `01S02` on clamp |
-| `SQL_ATTR_CONNECTION_TIMEOUT` | ✅ | ✅ | |
+| `SQL_ATTR_CONNECTION_TIMEOUT` | ✅ | ✅ | bounds connection-scoped requests, internal metadata lookups, and cancellation settlement; see the [timeout contract](driver-guide.md#connection-operation-timeouts) |
 | `SQL_ATTR_PACKET_SIZE` | ✅ | ✅ | pre-connect only |
-| `SQL_ATTR_ACCESS_MODE` | ✅ | ✅ | |
+| `SQL_ATTR_ACCESS_MODE` | ✅ | ✅ | stored hint, not DML enforcement; an actually read-only database overrides the connected getter (see below) |
 | `SQL_ATTR_AUTOCOMMIT` | ✅ | ✅ | |
 | `SQL_ATTR_TXN_ISOLATION` / `SQL_COPT_SS_TXN_ISOLATION` | ✅ | ✅ | |
 | `SQL_ATTR_RESET_CONNECTION` / `SQL_COPT_SS_RESET_CONNECTION` | ✅ | — | |
@@ -65,12 +65,15 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_ACCESS_TOKEN` | ✅ | — | pre-connect only |
 | `SQL_ATTR_ANSI_APP` | ✅ no-op | ✗ `HYC00` | deliberate |
 | `SQL_ATTR_QUERY_TIMEOUT` | ✅ fan-out | ✗ `HY092` | write-only on a connection |
+| `SQL_ATTR_MAX_LENGTH` | ✅ fan-out | ✗ `HY092` | sets the limit on existing statements and the default for new statements; read it on the statement |
 | **`SQL_ATTR_CURRENT_CATALOG`** | ✅ | ✅ | **delivered by S3** |
 | `SQL_COPT_SS_INTEGRATED_SECURITY` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
 | `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
 | `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
+| `SQL_COPT_SS_WARN_ON_CP_ERROR` | ✅ | ✅ | settable pre- and post-connect; `HY024` outside `SQL_WARN_NO`/`SQL_WARN_YES` (deviation 23) |
+| `SQL_COPT_SS_AUTOBEGINTXN` | ✅ unchecked | ✗ `HY092` | low 32 bits nonzero = on (default); survives disconnect. See [transactions plan §4.2](transactions_plan.md) |
 
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
@@ -85,7 +88,7 @@ their measured not-implemented diagnostic; an unknown identifier returns `HY092`
 | `SQL_ATTR_ROWS_FETCHED_PTR` | ✅ | ✅ |
 | `SQL_ATTR_ROW_STATUS_PTR` / `ROW_BIND_TYPE` | ✅ | ✅ |
 | `SQL_ATTR_PARAMSET_SIZE` | ✅ | ✅ |
-| `SQL_ATTR_APP_PARAM_DESC` / `APP_ROW_DESC` | ✅ no-op | ✅ |
+| `SQL_ATTR_APP_PARAM_DESC` / `APP_ROW_DESC` | ✅ descriptor association | ✅ |
 | `SQL_ATTR_IMP_ROW_DESC` / `IMP_PARAM_DESC` | — | ✅ |
 | `SQL_ATTR_MAX_ROWS` | ✅ enforced | ✅ |
 | `SQL_ATTR_MAX_LENGTH`, `NOSCAN`, `RETRIEVE_DATA`, `USE_BOOKMARKS` | ✅ | ✅ |
@@ -99,6 +102,72 @@ Unknown identifiers return `HY092`; recognized optional behavior that is not
 implemented returns `HYC00`.
 
 ---
+
+### Access mode: hint versus database state
+
+`SQL_ATTR_ACCESS_MODE` stores `SQL_MODE_READ_WRITE` (`0`, the default) or
+`SQL_MODE_READ_ONLY` (`1`) before and after connect. The read-only hint does
+not block DML, set `ApplicationIntent`, or reject a login to a read-only
+database when the caller requested read/write. Other values return `HY024`
+without changing the stored hint.
+
+While connected, the getter returns `SQL_MODE_READ_ONLY` if the current
+database is actually read-only; otherwise it returns the stored hint.
+Setting `SQL_MODE_READ_WRITE` while connected to an actually read-only
+database returns `SQL_ERROR` / `HY024` and preserves that hint. Switching
+back to a writable database therefore exposes the previous stored value.
+`SQL_DATA_SOURCE_READ_ONLY` reports actual database state independently of
+the hint; see [SQLGetInfo support](sql-get-info-plan.md#database-read-only-state).
+The shared database-state cache is keyed by catalog and
+`database_change_count`. Catalog changes, including raw `USE`, invalidate
+the result; connect, disconnect, and reset clear it.
+A cold lookup while another statement is streaming must preserve that
+statement's rows, using a secondary connection rather than issuing metadata
+SQL on its occupied session. An idle connection queries its original session.
+Lookup failures propagate instead of being treated as a writable database;
+missing, NULL, or invalid scalar answers produce `HY000`.
+
+Reference evidence: retail msodbcsql **18.7.1.1**,
+`SQL_DRIVER_VER=18.07.0001`, SQL Server **16.0.4305.5**. The owning classic
+source is `sqlcmisc.cpp`, `ExportImp::SQLSetConnectAttrW`'s access-mode
+validation and connected read/write rejection branch, and
+`ExportImp::SQLGetConnectAttrW`'s `IsDataBaseReadOnly` override.
+`sqlcinfo.cpp`, `SQLGetInfoW` and `ExecOption`, supply the corresponding
+database-state information path. These measurements distinguish the stored
+hint from server state; they do not imply client-side write filtering.
+
+Regression coverage in `tests/e2e/tests/attributes_test.cpp`:
+
+- `AccessModeReadOnlyHintAllowsDml` and `AccessModeInvalidValuePreservesMode`.
+- `AccessModeColdGetPreservesStreamingCursor` and
+  `AccessModeColdGetInfoPreservesStreamingCursor`, with worker-specific data.
+- `AccessModePreConnectRoundTripsAndSurvivesConnect` for both hint values.
+- `AccessModeTracksReadOnlyDatabaseAndRawUse` for both pre-connect values,
+  read-only login, idle lookups in both getter orders, rejected setter,
+  preserved storage, and cache invalidation across writable/read-only raw
+  `USE` switches.
+- `AccessModeTracksReadOnlyDatabaseDuringStream` exercises the read-only
+  database with cold lookups while rows are pending.
+
+Idle-session assertions run on both parity legs. The three streaming cases
+skip the reference leg: msodbcsql's spawned login omits the session's trust
+settings and fails against CI's force-encryption server (deviation 31).
+Build 184911 confirms all nine streaming cases, including concurrency
+variants, failed on the pinned msodbcsql 18.6.2.1 leg while the Rust leg passed.
+The writable cases use the normal writable suite database. The read-only
+case needs generated DSN-less settings (`ODBC_TEST_SERVER`,
+`ODBC_TEST_DATABASE`, and the usual authentication variables; no
+`ODBC_TEST_DSN` or `ODBC_TEST_CONNSTR`) and permission to create, alter, and
+drop a private database. It capability-skips if provisioning is unavailable.
+It creates a random `odbc_access_mode_*` database, never changes the shared
+suite database to read-only, and uses RAII cleanup even on fatal assertions.
+Connect/provisioning cases use `TEST_F`; the remaining cases use `ODBC_TEST_F`.
+
+Run from the repository root with the normal e2e connection environment:
+
+```powershell
+.\mssql-odbc\tests\e2e\run_e2e.ps1 -CompareWithMsodbcsql -FilterTests attributes_test
+```
 
 ## 3. Findings that shape the split
 
@@ -286,7 +355,7 @@ by unit + e2e tests.
 - `SQLGetConnectAttrW` deliberately has **no** arm, so it falls through to
   `HY092` exactly as msodbcsql does (`sqlcmisc.cpp:4378`).
 
-**Enforcement (AB#46385 — delivered):** the statement-scoped entry points that
+**Enforcement (AB#46385):** the statement-scoped entry points that
 run a wire operation thread `StmtState::query_timeout` into
 `ExecuteOptions::timeout_secs`, so a non-zero value bounds the wait for a
 response: on expiry the client sends `ATTENTION` and reports the failure as
@@ -307,11 +376,10 @@ functions and `SQLGetTypeInfo` are executed *through `SQLExecDirectW` itself*
 (`sqlcprot.h:1607`). `SQLPrepare` needs no wiring because this driver defers
 the server-side prepare to execute.
 
-**Known exception:** `SQLFreeHandle(SQL_HANDLE_STMT)`'s best-effort
-`sp_unprepare` (`free_handle.rs:497`) still runs unbounded. msodbcsql bounds
-its equivalent in `DropPrepHandle` (`sqlcfunc.cpp:790-830`); closing the gap
-here needs the timeout captured before the statement state is torn down, so it
-is tracked separately by mssql-rs#546 rather than folded into #466.
+`SQLFreeHandle(SQL_HANDLE_STMT)` also bounds its best-effort `sp_unprepare`
+by the statement's timeout (mssql-rs#546), like msodbcsql's `DropPrepHandle`
+(`sqlcfunc.cpp:790-830`). An expiry is logged and does not prevent the
+statement handle from being freed.
 
 **Acceptance:** `cursor.timeout = N` in mssql-python stops logging
 "Failed to set query timeout"; value round-trips through get; clamp + `01S02`
@@ -417,10 +485,10 @@ ideal rather than what this driver does.
 |---|---|---|---|
 | 1 | `MAX_ROWS` | 0 | **enforced**: bounds each result set; 0 is unlimited |
 | 2 | `NOSCAN` | 0 | stored, round-trips |
-| 3 | `MAX_LENGTH` | 0 | 0 and 8000 → success; any other non-zero → `01S02` and the stored value is substituted with 8000 |
+| 3 | `MAX_LENGTH` | 0 | 0 is unlimited; other values clamp to 8000–2147483647 with `01S02` on substitution. Applied on execution via `SET TEXTSIZE`. |
 | 4 | `ASYNC_ENABLE` | 0 | stored |
 | 8 | `KEYSET_SIZE` | 0 | 0 → success; non-zero → `01S02`, stays 0 |
-| 9 | `SQL_ROWSET_SIZE` | 1 | stored, **independent of `ROW_ARRAY_SIZE`** |
+| 9 | `SQL_ROWSET_SIZE` | 1 | stored on the effective ARD, **independent of `ROW_ARRAY_SIZE`** |
 | 10 | `SIMULATE_CURSOR` | `SQL_SC_UNIQUE` | only unique; otherwise `01S02`, unchanged |
 | 11 | `RETRIEVE_DATA` | `SQL_RD_ON` | stored |
 | 12 | `USE_BOOKMARKS` | 0 | stored |
@@ -545,6 +613,7 @@ the two cannot drift.
 return codes but no *confirmed routing*. They are
 left to S5b rather than wired up on the assumption that they behave like the
 three above — which the `CURRENT_CATALOG` contrast shows is not safe.
+(`MULTISUBNET_FAILOVER` was routed later in AB#49293; `TNIR` accepts off only.)
 `CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
 treats both as get-only (`HY092` on set) and reports the live connection's
 values, so they shipped as getters under AB#52141 (§2).
@@ -559,11 +628,13 @@ values, so they shipped as getters under AB#52141 (§2).
 
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
-  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `MULTISUBNET_FAILOVER`, `TNIR`,
-  `SERVER_SPN`,
-  `FAILOVER_PARTNER`, `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`.
-- **Read-only/diagnostic:** `SQL_COPT_SS_CLIENT_CONNECTION_ID`, `SQL_COPT_SS_SPID`,
-  `SQL_COPT_SS_USER_DATA`.
+  first: `AUTHENTICATION`, `APPLICATION_INTENT`, `SERVER_SPN`, `FAILOVER_PARTNER`,
+  `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`. `MULTISUBNET_FAILOVER`
+  is routed (AB#49293); `TNIR` is deliberately omitted, with off accepted as a
+  no-op and on returning `HYC00`.
+- **Read-only/diagnostic:** `SQL_COPT_SS_SPID`, `SQL_COPT_SS_USER_DATA`.
+  `SQL_COPT_SS_CLIENT_CONNECTION_ID` is implemented as a read-only UTF-16 GUID
+  string; see the [tracing guide](driver-guide.md#tracing).
 - **Standard leftovers:** `SQL_ATTR_METADATA_ID = SQL_TRUE` (currently `HYC00`
   because catalog dispatch still forces pattern mode), `SQL_ATTR_ASYNC_ENABLE`,
   `SQL_ATTR_AUTO_IPD`, `SQL_ATTR_TRANSLATE_LIB`, `SQL_ATTR_TRANSLATE_OPTION`.
@@ -613,12 +684,12 @@ suites; none of it came from `msodbcsql.h`.
 | 1233 | `QUERYNOTIFICATION_TIMEOUT` | int | **432000** | `1..=i32::MAX` — **0 is rejected** |
 | 1234 | `QUERYNOTIFICATION_MSGTEXT` | **string** | `""` | any string; `StringLength` ≥ 0 or `SQL_NTS` |
 | 1235 | `QUERYNOTIFICATION_OPTIONS` | **string** | `""` | any string; `StringLength` ≥ 0 or `SQL_NTS` |
-| 1236 | `PARAM_FOCUS` | int | 0 | **always `HY024`** |
+| 1236 | `PARAM_FOCUS` | int | 0 | 0 restores top-level binding; a bound TVP ordinal selects its columns; other values are `HY024` |
 | 1237 | `NAME_SCOPE` | int | 0 | range `0..=3` |
 | 1238 | `COLUMN_ENCRYPTION` | int | 0 | **always `HY024`** |
 
-A rejected set leaves the previous value in place. `PARAM_FOCUS` and
-`COLUMN_ENCRYPTION` reject *every* value including 0 — `COLUMN_ENCRYPTION` does
+A rejected set leaves the previous value in place.
+`COLUMN_ENCRYPTION` rejects *every* value including 0 — it does
 so even on a connection opened with `ColumnEncryption=Enabled`, so the rejection
 is unconditional rather than a licence check. The QN timeout ceiling is
 `i32::MAX`, not the full `SQLULEN` width the pointer slot can carry on a 64-bit
@@ -713,9 +784,9 @@ driver refuses. Variation 29 is therefore inverted from "this one is not
 implemented" into a completeness sweep asserting that all 41 comparable
 identifiers answer with neither `HY092` nor `HYC00`.
 
-**Cross-story notes:** `PARAM_FOCUS` rejects every value today, which matches
-msodbcsql; if AB#46374 (Descriptors) later implements it, the rejection is the
-single line to revisit.
+**Cross-story notes:** AB#49353 implements `PARAM_FOCUS` for TVP column binding.
+Its binding and execution coverage lives in `tvp_test`; the unsupported-feature
+attribute test now covers only `COLUMN_ENCRYPTION`.
 
 **Size:** M. **Depends on:** S1, S3 (string I/O), S4 (`begin_batch` call sites).
 
@@ -760,7 +831,7 @@ the remaining follow-up under AB#47526.
 ## 6. Risks & open questions
 
 1. **Statement-option fan-out (F3)** remains a structural S5b change to
-   `SQLSetConnectAttrW`; S2 implements only the measured `QUERY_TIMEOUT` case.
+   `SQLSetConnectAttrW` beyond `QUERY_TIMEOUT` and `MAX_LENGTH`.
 2. **Attribute vs. keyword precedence** is measured for S5a's three attributes.
    Every S5b keyword-equivalent attribute still needs its own measurement because
    the `CURRENT_CATALOG` result proves there is no safe global rule.

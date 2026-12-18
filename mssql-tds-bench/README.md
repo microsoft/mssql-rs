@@ -2,7 +2,7 @@
 
 A **fixed Criterion harness** for benchmarking [`mssql-tds`](../mssql-tds) with a
 **swappable dependency**, so a stable baseline build and a candidate build can be
-compared on the same host with `mssql-tds` as the only variable.
+compared on the same host with only the `mssql-tds` source swapped.
 
 See [`../docs/perf-testing-plan.md`](../docs/perf-testing-plan.md)
 for the full design and rationale.
@@ -19,8 +19,10 @@ runs rather than building a different harness:
   pinned in [`perf-lab/baseline-commit.txt`](perf-lab/baseline-commit.txt) (see
   [`perf-lab/run-benchmarks.sh`](perf-lab/run-benchmarks.sh)).
 
-Any statistically significant delta is therefore attributable to `mssql-tds`
-itself. The baseline is pinned by a **commit SHA committed to
+This controls the build inputs, not server or host conditions. A significant
+delta still needs confirmation across runs; see the
+[monitoring runbook](perf-lab/MONITORING.md#what-the-quorum-does-not-cover).
+The baseline is pinned by a **commit SHA committed to
 `perf-lab/baseline-commit.txt`**; advancing it requires a pull request that edits
 that file, so every move is reviewed and recorded in git history.
 
@@ -31,7 +33,7 @@ that file, so every move is reviewed and recorded in git history.
 | `connection` | single connect/close; N concurrent connects (50/100) |
 | `query_rows` | simple SELECT; N-row reads (100/1k/10k); single INSERT |
 | `query_procs` | `sp_executesql`; stored procedure; stored procedure with OUTPUT parameter |
-| `query_prepared` | prepared execute (`sp_prepare`/`sp_execute`); one-shot `sp_prepexec`; batched statements |
+| `query_prepared` | prepared execute (`sp_prepare`/`sp_execute`); one-shot `sp_prepexec`; batched statements; repeat prepared execute with 1000 INT/NVARCHAR/FLOAT parameters |
 | `datatypes` | primitives; VARCHAR/NVARCHAR; temporal types; LOB (1 MB/20 MB, byte throughput) |
 | `bulk` | `BulkCopy` insert across batch sizes 500/5,000 |
 | `tds_specific` | packet-size sensitivity (4096/8192/32768); zero-copy `next_row` row-iteration throughput |
@@ -42,8 +44,15 @@ closes.
 
 ## Running locally
 
+Run from the repository root with the connection environment below configured.
+The full suite requires SQL Server 2022 or later and database compatibility
+level 160 or later for `GENERATE_SERIES`.
+
 ```sh
-# Run everything (real SQL Server required)
+# Require a server rather than silently skipping benchmarks (POSIX shell)
+export BENCH_REQUIRE_SERVER=1
+
+# Run everything
 cargo bench -p mssql-tds-bench
 
 # A single bench file
@@ -56,12 +65,14 @@ cargo bench -p mssql-tds-bench -- --save-baseline candidate
 critcmp base candidate
 ```
 
-When no server is reachable, each benchmark probes the connection once and skips
-gracefully (this is what lets the bench binaries run as tests in CI without a DB).
+`BENCH_REQUIRE_SERVER=1` makes missing connection settings or an unreachable
+server fatal; use it for validation and baseline comparisons, as the perf-lab
+runners do. In PowerShell, set `$env:BENCH_REQUIRE_SERVER = '1'`. Without it,
+benchmarks skip gracefully, allowing CI to run the bench binaries without a DB.
 
 ## Environment contract
 
-Shared with `mssql-tds/benches/perf.rs`:
+Connection settings shared with `mssql-tds/benches/perf.rs`:
 
 | Variable | Purpose |
 |----------|---------|
@@ -103,9 +114,19 @@ VM and:
    `--save-baseline base`.
 3. `critcmp base candidate` into `results/comparison.txt`.
 
+Windows images must provide Git or an installed `winget`/Chocolatey package
+manager. The runner can install Git through either manager, but does not bootstrap
+Chocolatey by evaluating downloaded scripts or bypassing execution policy.
+
 The harness is always built from the candidate tree (it does not exist at the
 baseline commit); only the `mssql-tds` *source* is swapped, so the harness, Criterion
-version, and toolchain stay constant. `SQL_SERVER` and `SQL_PASSWORD` are injected
+version, and toolchain stay constant. For both builds, the runners temporarily limit
+the workspace to the harness and `mssql-tds` and drop `mssql-tds`'s dev-dependencies,
+so newer sibling crates cannot request `mssql-tds` features the baseline lacks. Both
+manifests are restored afterwards. `scripts/test_perf_lab_runner.py` covers this
+without a SQL Server.
+
+`SQL_SERVER` and `SQL_PASSWORD` are injected
 by the lab template. The baseline commit is advanced via a pull request that edits
 `perf-lab/baseline-commit.txt`; see [`perf-lab/MONITORING.md`](perf-lab/MONITORING.md)
 for how the weekly runs are triaged and when the baseline may be advanced.

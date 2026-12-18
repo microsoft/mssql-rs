@@ -37,28 +37,33 @@ ARM tests finish. No new Azure-service dependency is introduced.
 For each ARM test stage:
 
 ```
-Build (existing)                                                   completes
+InitializeValidation (nonsecret generation ID), then Build          completes
    |
    |                                                       x64 1ES agent
    +---> Sql_Host_<id>  --------------------------------------------+
-   |        1. derive SA password from build context                |
+   |        1. generate job-local SA password                       |
    |        2. boot mcr.microsoft.com/mssql/server                  |
    |        3. probe readiness via sqlcmd                           |
    |        4. publish sql-ready-<id> artifact (contains endpoint)  |
-   |        5. poll ADO REST API for teardown sentinels             |
+   |        5. poll ADO REST API: encrypt the password to each      |
+   |           sql-key-<S> and publish sql-cred-<S>; wait for       |
+   |           teardown sentinels                                   |
    |        6. always() docker stop + rm                            |
    |                                                                |
    |                                                       ARM 1ES agent(s)
    +---> Test_*  ---------------------------------------------------+
             (no `dependsOn` on Sql_Host_<id> — runs concurrently)
-            1. derive SA password from build context (same value)
-            2. download Build_Linux_ARM artifact
+            1. download Build_Linux_ARM artifact
+            2. generate an ephemeral RSA key; publish sql-key-<S>
             3. poll ADO REST API for sql-ready-<id> artifact
-            4. download endpoint, set DB_HOST/DB_PORT
+            4. download endpoint; poll for sql-cred-<S> and decrypt
+               it; set SQL_PASSWORD, DB_HOST, DB_PORT
             5. run docker-cargo-run.sh against $DB_HOST:$DB_PORT
             6. publish junit
             7. always() PublishPipelineArtifact@1
-                       artifact = <sentinel name>      ----> releases SQL host
+                       artifact = <S>                  ----> releases SQL host
+
+<S> = <sentinelName>-<generation>-<stageAttempt>, the consumer's teardown sentinel
 ```
 
 ### Why no `dependsOn` between SQL host and test job?
@@ -80,31 +85,80 @@ ADO dependency between the jobs:
 
 | Direction | Artifact name              | Producer side                       | Consumer side                                |
 |-----------|----------------------------|-------------------------------------|----------------------------------------------|
-| host→test | `sql-ready-<instanceId>-<stageAttempt>`   | `PublishPipelineArtifact@1` after `start.sh` | `poll-for-endpoint.sh` at start of test job  |
-| test→host | `<sentinelName>-<stageAttempt>` (per matrix entry) | `PublishPipelineArtifact@1` always() at end of test job | `wait-for-teardown.sh` poll loop in SQL host |
+| host→test | `sql-ready-<instanceId>-<generation>-<stageAttempt>`   | `PublishPipelineArtifact@1` after `start.sh` | `poll-for-endpoint.sh` at start of test job  |
+| test→host | `sql-key-<S>` (consumer public key)  | `poll-for-endpoint.sh` before polling for the endpoint | `wait-for-teardown.sh` poll loop in SQL host |
+| host→test | `sql-cred-<S>` (encrypted password)  | `wait-for-teardown.sh` once `sql-key-<S>` appears | `poll-for-endpoint.sh` after the endpoint |
+| test→host | `<S>` = `<sentinelName>-<generation>-<stageAttempt>` (per matrix entry) | `PublishPipelineArtifact@1` always() at end of test job | `wait-for-teardown.sh` poll loop in SQL host |
 
 Both jobs are queued at the start of the stage and run concurrently. The
 test job's first SQL-touching step blocks on the `sql-ready` sentinel; the
 SQL host's wait step blocks on the teardown sentinels.
 
-Every rendezvous artifact name is suffixed with `$(System.StageAttempt)` (see
+Every rendezvous artifact name is suffixed with `$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)` (see
 the *Rerun safety* property below), so a stage rerun forms a fresh, isolated
 handshake instead of colliding with the previous attempt's artifacts.
 
-### Shared SA password
+### SA password key exchange
 
-`generate-sql-password-template.yml` produces a job-scoped random password
-and is fine for the amd64 stages where SQL Server and the test runner share
-a job. For the cross-pool ARM design, the SQL host job and the test jobs
-must agree on the password without sharing a secret across jobs (artifacts
-are readable by anyone with build read access; we do not want to leak the
-SA password through the `sql-ready` artifact).
+`generate-sql-password-template.yml` produces a job-scoped random password and
+is fine for the amd64 stages where SQL Server and the test runner share a job.
+In the cross-pool ARM design, the SQL host job and its consumers must agree on
+that password without a shared secret. Azure Pipelines withholds secret
+variables, including secret output variables, from fork PR builds, so secrets
+cannot cross a job boundary. Build IDs and collection IDs are visible to fork
+authors, so a password derived from them is not secret. Pipeline artifacts are
+readable by anyone with build read access, so they never carry plaintext
+credentials.
 
-Both the SQL host job and the test jobs invoke
-`sql-host/derive-sql-password.sh`, which deterministically produces the same
-policy-compliant value from build context without any cross-job transport.
-The script uses the same `SQL_PASSWORD_GENERATED` marker as the random template
-so the two are interchangeable.
+Instead, each consumer receives the host's job-local password through a
+per-consumer public-key exchange over pipeline artifacts:
+
+1. The SQL host generates its SA password with
+   `generate-sql-password-template.yml`. It never leaves the host job in
+   plaintext.
+2. Each consumer creates an ephemeral RSA-3072 key before polling for the
+   endpoint and publishes the SPKI public key as `sql-key-<S>/key.pem`, where
+   `<S>` is the consumer's own teardown sentinel name. The Bash poller writes
+   the private key under a `umask 077` temporary directory that it removes on
+   exit. The PowerShell poller keeps it in memory.
+3. `wait-for-teardown.sh` downloads each active consumer's `sql-key-<S>`, requires an
+   RSA key of at least 3072 bits, encrypts the password with RSA-OAEP
+   (SHA-256, MGF1 SHA-256), and publishes the ciphertext as
+   `sql-cred-<S>/credential.bin`. Each key is served at most once. The host
+   warns about and skips an unusable key, then keeps waiting for teardown
+   sentinels so that cleanup still runs.
+4. After it accepts the endpoint, the consumer polls for `sql-cred-<S>` for up
+   to `CREDENTIAL_WAIT_SECONDS` (default 600), decrypts it, and requires
+   `^Aa1![A-Za-z0-9]{22}$`. Only then does it set the job-local secret
+   `SQL_PASSWORD`, the `SQL_PASSWORD_GENERATED` marker, `DB_HOST`, and
+   `DB_PORT`.
+
+The private key never leaves the consumer step, and only ciphertext reaches an
+artifact. Decryption or validation failures fail the consumer without
+exposing the endpoint. A key artifact published early by someone else makes
+the consumer's own upload of that name fail, so the exchange fails closed. The
+trust boundary matches the existing endpoint artifact: anyone who can write
+artifacts to this build can already redirect consumers.
+
+`InitializeValidation` runs on the utility pool for normal PR and CI
+validation. Its `Initialize` job first checks PR duplicates; CI emits an
+explicit false decision without a lookup. Confirmed duplicates skip validation.
+Lookup failures retain the full-validation fallback. Fuzz-only and
+long-haul-only runs bypass initialization. A separate `GenerateSqlCredential`
+step emits only the random, nonsecret `SQL_CREDENTIAL_GENERATION` output, which
+works in fork builds. RNG failure fails initialization, with no fallback.
+
+`Build`, `Test_arm64`, and `Test_alpine_arm64` depend directly on successful
+initialization. SQL hosts, ARM test matrix jobs (including ODBC), and PR-only
+Linux and Windows ARM build consumers map only the generation through
+`stageDependencies.InitializeValidation.Initialize.outputs[...]`. No test job
+depends on completion of its SQL host.
+
+Consuming-stage retries reuse the original generation, and the new stage
+attempt boots a new host with a new password. Every artifact name includes the
+generation and stage attempt, and both endpoint readers verify the generation
+in the payload before continuing, so old endpoints, keys, credentials, and
+teardown sentinels cannot be reused.
 
 ### Shared TLS cert chain
 
@@ -162,11 +216,11 @@ so the test side polls for the right sentinel.
 2. `start.sh` execs `sqlcmd -Q "SELECT 1"` inside the container in a retry
    loop (default deadline 180 s).
 3. On success, `start.sh` writes `${BUILD_ARTIFACTSTAGINGDIRECTORY}/sql-endpoint-${INSTANCE_ID}/endpoint.txt`
-   containing a single line `IP PORT DEADLINE_EPOCH`. The deadline is the
+   containing a single line `IP PORT DEADLINE_EPOCH GENERATION`. The deadline is the
    wall-clock UTC epoch second past which `wait-for-teardown.sh` will give
    up and let `teardown.sh` destroy the container.
 4. The next YAML step is a `PublishPipelineArtifact@1` that publishes that
-   directory under the artifact name `sql-ready-${INSTANCE_ID}`.
+   directory under `sql-ready-<instanceId>-<generation>-<stageAttempt>`.
 5. The test job's `poll-for-endpoint.sh` polls
    `GET .../_apis/build/builds/{Build.BuildId}/artifacts?api-version=7.1`
    until that artifact appears, downloads its zip (with retry), extracts
@@ -174,8 +228,10 @@ so the test side polls for the right sentinel.
    refuses to proceed if the embedded deadline leaves less than
    `MIN_HOST_LIFE_REMAINING_SECONDS` (default 5 min) of host life — that
    case usually means the SQL host hit its lifetime cap while the test
-   job was queued — and otherwise sets pipeline variables `DB_HOST` and
-   `DB_PORT`.
+   job was queued — and otherwise waits for and decrypts `sql-cred-<S>` (see
+   *SA password key exchange*) before setting `SQL_PASSWORD`, `DB_HOST`, and
+   `DB_PORT`. It rechecks the remaining host lifetime after the credential wait
+   and rejects the endpoint if it has fallen below the same threshold.
 
 If the readiness probe fails, `start.sh` exits non-zero, the publish step
 is skipped, and the test job's poll script will time out at its
@@ -190,42 +246,50 @@ failure, and cancellation, so the SQL host is released regardless of test
 outcome.
 
 The SQL host job, after publishing the `sql-ready` artifact, runs
-`wait-for-teardown.sh`, which polls
+`wait-for-teardown.sh`, which polls both the build's artifacts and timeline:
 
 ```
 GET {System.CollectionUri}/{System.TeamProject}
     /_apis/build/builds/{Build.BuildId}/artifacts?api-version=7.1
+GET {System.CollectionUri}/{System.TeamProject}
+    /_apis/build/builds/{Build.BuildId}/timeline?api-version=7.1
 ```
 
 every `POLL_INTERVAL_SECONDS` (default 15 s), authenticated with
-`$(System.AccessToken)`. The watcher exits 0 when every name in
-`EXPECTED_SENTINELS` is present in the build's artifact list.
+`$(System.AccessToken)`. `EXPECTED_CONSUMERS` maps each sentinel base name to
+its stage-relative job timeline identifier; matrix legs include their matrix
+key. On reruns, completed successful or skipped jobs from earlier attempts are
+ignored, while prior failures are awaited for their new attempt. The host
+returns successfully only after every active consumer succeeds and publishes
+the current-attempt sentinel. Any active consumer failure or timeout fails the
+host job, causing Azure Pipelines' **Rerun failed jobs** to restart it along
+with the failed consumer.
 
-`EXPECTED_SENTINELS` is computed at template-eval time:
-
-- `shared` mode: comma-joined list of all target names (each matrix entry
-  publishes its own sentinel; the SQL host waits for all of them).
-- `per-job` mode: a single sentinel for the paired test job.
-
-A `MAX_LIFETIME_SECONDS` cap (default 7200 = 120 min) ensures the watcher
-returns even if a test agent goes offline before publishing its sentinel.
-The ADO `timeoutInMinutes` for the SQL host job is a separate hard ceiling
-so a misbehaving watcher cannot pin a 1ES VM.
+A `MAX_LIFETIME_SECONDS` cap (default 7200 = 120 min) fails the host if a
+dependent job does not finish, allowing the always-run teardown to release the
+SQL container while keeping the validation result unsuccessful. The ADO
+`timeoutInMinutes` for the SQL host job is a separate hard ceiling so a
+misbehaving watcher cannot pin a 1ES VM.
 
 ### Sequence diagram (shared mode)
 
 ```
 ARM job(s)                        Sql_Host (x64)                 ADO Pipelines
     | (start at the same time)         |                                |
-    | derive SA password               | derive SA password             |
-    | (download Build artifact)        | start.sh: docker run           |
+    | (download Build artifact)        | generate job-local password    |
+    | generate RSA key; publish sql-key-<S> ---------------------------->|
     | poll-for-endpoint.sh: GET /artifacts                              |
-    |  (artifact missing — backoff)    | start.sh: probe sqlcmd         |
+    |  (artifact missing — backoff)    | start.sh: docker run           |
+    |                                  | start.sh: probe sqlcmd         |
     |                                  | start.sh: write endpoint.txt   |
     |                                  | PublishPipelineArtifact ------>|
     |                                  |   sql-ready-shared             |
+    |                                  | wait-for-teardown.sh: poll     |
+    |                                  |   sees sql-key-<S> <-----------|
+    |                                  |   publish sql-cred-<S> ------->|
     | poll-for-endpoint.sh: GET /artifacts (sees sql-ready-shared) <----|
-    | download zip, set DB_HOST/DB_PORT                                 |
+    | download endpoint; poll and decrypt sql-cred-<S> <----------------|
+    | set SQL_PASSWORD, DB_HOST, DB_PORT                                |
     | run tests against $DB_HOST:$DB_PORT                               |
     | always(): publish "Ubuntu22" artifact ---------------------------->|
     | always(): publish "Alpine3_18" artifact -------------------------->|
@@ -293,15 +357,15 @@ coverage is the Rust integration suite.
 | Path                                                          | Role                                                           |
 |---------------------------------------------------------------|----------------------------------------------------------------|
 | `.pipeline/templates/sql-host-template.yml`                   | Job template for the on-demand SQL host.                       |
-| `.pipeline/scripts/sql-host/derive-sql-password.sh`           | Derive shared SA password from build context.                  |
+| `.pipeline/scripts/sql-host/generate-credential-generation.py` | Generate the nonsecret generation ID in `InitializeValidation`. |
 | `.pipeline/scripts/sql-host/start.sh`                         | Boot SQL container, probe readiness, stage endpoint payload.   |
-| `.pipeline/scripts/sql-host/poll-for-endpoint.sh`             | Test-side: poll for sql-ready artifact, set DB_HOST/DB_PORT.   |
-| `.pipeline/scripts/sql-host/wait-for-teardown.sh`             | SQL-host-side: poll ADO REST for teardown sentinels.         |
+| `.pipeline/scripts/sql-host/poll-for-endpoint.sh`, `Wait-ForSqlEndpoint.ps1` | Test-side: publish the public key, poll for the sql-ready artifact, decrypt the credential, set SQL_PASSWORD/DB_HOST/DB_PORT. |
+| `.pipeline/scripts/sql-host/wait-for-teardown.sh`             | SQL-host-side: serve encrypted credentials, poll ADO REST for teardown sentinels. |
 | `.pipeline/scripts/sql-host/teardown.sh`                      | Idempotent docker cleanup for `always()` step.                 |
 | `.pipeline/templates/test-matrix-template-arm64.yml`          | Refactored; targets list + sqlInstanceMode; consumes endpoint. |
 | `.pipeline/templates/test-matrix-template-alpine_arm64.yml`   | Same refactor for the musl/alpine flow.                        |
 | `.pipeline/templates/validation-stages.yml`                   | Converts ARM stage matrices into `targets` lists; threads `sqlInstanceMode` / `sqlImageTag`; adds PR-only `Sql_Host_build_arm` to the Build stage. |
-| `.pipeline/templates/build-template-container.yml`           | ARM64 branch: derive password, poll the cross-pool endpoint, run the integration suite against it, publish the `build_arm` teardown sentinel. x64 path unchanged. |
+| `.pipeline/templates/build-template-container.yml`           | ARM64 branch: poll the cross-pool endpoint and credential, run the integration suite against it, publish the `build_arm` teardown sentinel. x64 retains job-local generation. |
 | `.pipeline/validation-pipeline.yml`, `.pipeline/validation-pipeline-ci.yml` | Add `sqlInstanceMode` and `sqlImageTag` parameters and pass them to `validation-stages.yml`. |
 
 The amd64 templates and `sql-setup-template.yml` are intentionally left
@@ -311,16 +375,16 @@ unchanged.
 
 - **Rerun safety (attempt namespacing).** Every rendezvous artifact name —
   `sql-ready-<instanceId>` and each teardown sentinel — is suffixed with
-  `$(System.StageAttempt)`. Pipeline artifacts are build-scoped and immutable,
+  `$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)`. Pipeline artifacts are build-scoped and immutable,
   so without this a stage rerun would (a) fail `PublishPipelineArtifact@1` with
   "artifact already exists" from the prior attempt, and (b) risk the test side
   reading a stale endpoint. Because the SQL host and its test consumers live in
   the same stage, they observe the same `System.StageAttempt` and rendezvous
   only within their attempt; the previous attempt's artifacts are inert.
   (Publishers append the suffix inline; `wait-for-teardown.sh` appends the same
-  value via `SENTINEL_SUFFIX`.) Note this makes **Rerun stage** clean; making
-  **Rerun failed jobs** work additionally requires coupling the SQL host's
-  outcome to the test's — see *Open assumptions*.
+  value via `SENTINEL_SUFFIX`.) On **Rerun failed jobs**, the host compares job
+  completion times against the current timeline stage's start time to ignore
+  prior successes. Stage and job attempt counters are independent.
 - **No deadlock.** Symmetric pipeline-artifact sentinels with no ADO
   `dependsOn` between SQL host and test jobs. Either side can be late and
   the other side polls until it appears.
@@ -334,7 +398,7 @@ unchanged.
 - **Teardown signal is `always()` on the test side.** Cancellation and
   failure paths still publish the sentinel.
 - **Cleanup is `always()` on the SQL side and idempotent.** Cleans up even
-  if the watcher hits the timeout cap or fails internally.
+  when the watcher fails a dependent job or hits its timeout cap.
 - **Hard timeout.** `MAX_LIFETIME_SECONDS` plus the ADO job-level
   `timeoutInMinutes` together cap the SQL host's lifetime.
 - **No new Azure resources.** Uses pipeline artifacts, the ADO REST API,
@@ -343,6 +407,15 @@ unchanged.
 
 ## Open assumptions
 
+- The key exchange requires live Azure Pipelines validation, including a fork
+  PR build. Local executable tests and YAML graph assertions use a fake artifact
+  store, so they do not prove that `##vso[artifact.upload]` works in fork
+  builds, that artifact `downloadUrl` zips are readable with
+  `System.AccessToken` and rooted at the artifact name, or that the agent
+  finishes asynchronous uploads while the host step keeps polling. Validate
+  normal and fork PR paths, CI, both SQL-host cardinality modes, Linux and
+  Windows consumers, and a consuming-stage retry before marking the PR ready.
+  Do not manually queue a full PR matrix as a CI run.
 - Cross-pool reachability within both pool sets: `RUST-X64-WUS3` (x64) to
   `RUST-ARM64-WUS3` (ARM), and `RUST-PUBLIC-X64-WUS3` (x64) to
   `RUST-PUBLIC-ARM64-WUS3` (ARM), on the SQL host's private IPv4 and the
@@ -352,35 +425,34 @@ unchanged.
 - `mcr.microsoft.com/mssql/server:<sqlImageTag>` ships
   `/opt/mssql-tools18/bin/sqlcmd`, which `start.sh` uses for the readiness
   probe. The current default tag (`2025-latest`) does.
-- The ubuntu image used by the x64 SQL host (`RUST-UBUSLIM`) provides
+- The Azure Linux image used by the x64 SQL host (`RUST-AZL3`) provides
   `curl` and `docker`. The latter is enforced by `DockerInstaller@0` and
-  `install-ubuntu-dependency.yaml`; the former is standard in the image.
-- Both ARM and x64 1ES pool agents have `python3` available (used by
-  `poll-for-endpoint.sh` for JSON parsing). Standard in the Ubuntu images.
-- **Rerun granularity.** Attempt namespacing makes **Rerun stage** fully clean
-  (all jobs re-run under a new `System.StageAttempt`, forming a fresh
-  handshake). **Rerun failed jobs** is *not* fully supported yet: on a test
-  failure the SQL host job still reports success (its `always()` teardown
-  released it), so ADO does not re-run it, and the re-run test job polls for a
-  `sql-ready-*-<newAttempt>` artifact that no host will publish. To keep that
-  misuse from silently burning the full poll timeout, `poll-for-endpoint.sh`
-  detects `System.StageAttempt > 1` with no endpoint and surfaces ADO
-  `logissue` guidance — an early warning, then a failing error — telling the
-  operator to use **Rerun stage** instead. Fully supporting **Rerun failed
-  jobs** would additionally require coupling the SQL host's outcome to the test
-  job's (host mirrors the test's failure so both re-run together) — deferred as
-  a follow-up.
+  `install-host-dependency.yaml`; the former is standard in the image.
+  The image also ships `net-tools` and `iproute`, but `net-tools`' `hostname`
+  has no `-I` flag and exits 3 on it, so `start.sh` relies on the `ip(8)`
+  fallback to advertise the agent's private IPv4.
+- Both ARM and x64 1ES pool agents have `python3` (JSON parsing and zip
+  extraction) and `openssl` (key generation, encryption, and decryption)
+  available. Both are standard in the Azure Linux images; the scripts fail
+  with a clear error when `openssl` is missing.
+- **Rerun granularity.** Attempt namespacing keeps **Rerun stage** clean.
+  **Rerun failed jobs** is also supported: timeline state distinguishes earlier
+  successful consumers from failed consumers being rerun, and the host mirrors
+  failures so it is included in the retry. Validate both paths with a live ADO
+  run because local tests cannot fully emulate Azure Pipelines retry timelines.
 
 ## Operational notes
 
-- To diagnose a stuck SQL host, look at the `Wait for test-completion
-  sentinels` step's logs — it prints the missing sentinel count every poll.
+- To diagnose a stuck SQL host, look at the `Serve SQL credentials and monitor
+  dependent jobs` step's logs — it lists jobs still running or missing their
+  sentinel and warns about any rejected `sql-key-*` artifact.
   Cross-reference against the test job's `Publish teardown sentinel` step
   to see whether a particular matrix entry never published.
-- To diagnose a stuck test job, look at the `Wait for SQL host endpoint
-  sentinel` step — it prints remaining wait time every poll. If it never
-  finds the sentinel, check whether the SQL host job published it (look at
-  the SQL host's own timeline).
+- To diagnose a stuck test job, look at the `Wait for SQL host endpoint and
+  credential` step — it prints remaining wait time every poll. If it never
+  finds the endpoint, check whether the SQL host job published it (look at
+  the SQL host's own timeline). If it never finds `sql-cred-<S>`, check the
+  SQL host's serving step for a warning about `sql-key-<S>`.
 - To force shutdown of a stuck SQL host without cancelling the build,
   manually publish a pipeline artifact with the missing sentinel name from
   any other job in the same build.

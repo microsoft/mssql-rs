@@ -10,10 +10,12 @@
 use std::borrow::Cow;
 
 use crate::core::TdsResult;
-use crate::datatypes::column_values::ColumnValues;
-use crate::datatypes::lcid_encoding::lcid_to_encoding;
+use crate::datatypes::column_values::{ColumnValues, SqlTime};
 use crate::datatypes::sql_json::SqlJson;
-use crate::datatypes::sql_string::{EncodingType, SqlString, encode_narrow};
+use crate::datatypes::sql_string::{
+    EncodingType, NARROW_SUBSTITUTE_BYTE, NarrowEncoded, SqlString, encode_narrow,
+    encode_narrow_with, try_resolve_collation,
+};
 use crate::datatypes::sql_vector::{SqlVector, VectorData};
 use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::datatypes::sqltypes::get_time_length_from_scale;
@@ -22,8 +24,8 @@ use crate::io::packet_writer::{PacketWriter, TdsPacketWriter, TdsPacketWriterUnc
 use crate::token::tokens::SqlCollation;
 
 // NULL markers for different type classes
-const NULL_LENGTH: u8 = 0x00;
-const VARNULL: u16 = 0xFFFF;
+pub(crate) const NULL_LENGTH: u8 = 0x00;
+pub(crate) const VARNULL: u16 = 0xFFFF;
 
 /// PLP sentinel indicating a SQL NULL value.
 pub const PLP_NULL: u64 = 0xFFFFFFFFFFFFFFFF;
@@ -111,6 +113,29 @@ impl TdsTypeContext {
 pub struct TdsValueSerializer;
 
 impl TdsValueSerializer {
+    fn effective_narrow_string_byte_limit(
+        value: &SqlString,
+        column_limit: Option<usize>,
+    ) -> Option<usize> {
+        match (value.narrow_string_byte_limit(), column_limit) {
+            (Some(value_limit), Some(column_limit)) => Some(value_limit.min(column_limit)),
+            (Some(value_limit), None) => Some(value_limit),
+            (None, column_limit) => column_limit,
+        }
+    }
+
+    fn narrow_string_maximum(
+        ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+    ) -> Option<usize> {
+        match (narrow_string_byte_limit, ctx.is_plp) {
+            (Some(maximum), false) => Some(maximum.min(ctx.max_size)),
+            (Some(maximum), true) => Some(maximum),
+            (None, false) => Some(ctx.max_size),
+            (None, true) => None,
+        }
+    }
+
     /// Serialize a value using the provided type context.
     ///
     /// This writes ONLY the value portion:
@@ -130,13 +155,104 @@ impl TdsValueSerializer {
     where
         'b: 'a,
     {
+        if ctx.tds_type == SQL_VARIANT {
+            return Self::serialize_as_variant(writer, value, ctx, None, false).await;
+        }
+
+        Self::serialize_value_inner(writer, value, ctx, None, false).await
+    }
+
+    #[inline]
+    pub(crate) async fn serialize_value_with_narrow_string_byte_limit<'a, 'b>(
+        writer: &'a mut PacketWriter<'b>,
+        value: &ColumnValues,
+        ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+    ) -> TdsResult<()>
+    where
+        'b: 'a,
+    {
         // Check if target column is sql_variant (TDS type SQL_VARIANT)
         // If so, wrap the value with variant wire format
         if ctx.tds_type == SQL_VARIANT {
-            return Self::serialize_as_variant(writer, value, ctx).await;
+            return Self::serialize_as_variant(writer, value, ctx, narrow_string_byte_limit, true)
+                .await;
         }
 
-        Self::serialize_value_inner(writer, value, ctx).await
+        Self::serialize_value_inner(writer, value, ctx, narrow_string_byte_limit, true).await
+    }
+
+    pub(crate) fn validate_narrow_string_length(
+        value: &ColumnValues,
+        ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+    ) -> TdsResult<()> {
+        if !matches!(ctx.tds_type, VARCHAR | CHAR | TEXT) {
+            return Ok(());
+        }
+
+        let narrow_string_byte_limit = match value {
+            ColumnValues::String(value) => {
+                Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit)
+            }
+            _ => narrow_string_byte_limit,
+        };
+        let Some(maximum) = Self::narrow_string_maximum(ctx, narrow_string_byte_limit) else {
+            return Ok(());
+        };
+        Self::narrow_string_bytes(value, ctx, Some(maximum))?;
+        Ok(())
+    }
+
+    pub(crate) fn narrow_string_bytes<'a>(
+        value: &'a ColumnValues,
+        ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+    ) -> TdsResult<Option<(Cow<'a, [u8]>, bool)>> {
+        let ColumnValues::String(value) = value else {
+            return Ok(None);
+        };
+        if !matches!(ctx.tds_type, VARCHAR | CHAR | TEXT) {
+            return Ok(None);
+        }
+
+        let narrow_string_byte_limit =
+            Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
+        let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
+        if let Some(bytes) = value.as_raw_wire_bytes() {
+            let bytes = match maximum {
+                Some(maximum) => Self::fit_narrow_bytes(bytes, maximum)?,
+                None => bytes,
+            };
+            return Ok(Some((Cow::Borrowed(bytes), false)));
+        }
+
+        let text = value.to_utf8_string();
+        let mut encoded = Self::encode_narrow_for_wire(&text, ctx.collation);
+        if let Some(maximum) = maximum {
+            let fitted_len = Self::fit_narrow_bytes(&encoded.bytes, maximum)?.len();
+            encoded.bytes.truncate(fitted_len);
+        }
+        Ok(Some((Cow::Owned(encoded.bytes), encoded.had_loss)))
+    }
+
+    /// Shared by the async string serializer and the batched RPC fast path so
+    /// both emit the same event from the same target.
+    pub(crate) fn trace_variable_length_string(
+        is_unicode: bool,
+        tds_type: u8,
+        char_count: usize,
+        data_len: usize,
+    ) {
+        tracing::debug!(
+            "Writing variable-length string: is_unicode={}, tds_type=0x{:02X}, char_count={}, data_len={}, length_prefix={}, utf16_bytes.len()={}",
+            is_unicode,
+            tds_type,
+            char_count,
+            data_len,
+            data_len as u16,
+            data_len
+        );
     }
 
     /// Serialize a NULL value using the appropriate NULL marker for the type.
@@ -649,6 +765,24 @@ impl TdsValueSerializer {
         Ok(())
     }
 
+    /// A time-of-day in its scale's units, little-endian, and how many of
+    /// those bytes the wire carries. Shared by the TIME, DATETIME2 and
+    /// DATETIMEOFFSET serializers and the synchronous RPC path.
+    pub(crate) fn time_wire_bytes(time: &SqlTime) -> TdsResult<([u8; 8], u8)> {
+        let length = get_time_length_from_scale(time.scale)?;
+        let units = match time.scale {
+            0 => time.time_nanoseconds / 10_000_000,
+            1 => time.time_nanoseconds / 1_000_000,
+            2 => time.time_nanoseconds / 100_000,
+            3 => time.time_nanoseconds / 10_000,
+            4 => time.time_nanoseconds / 1_000,
+            5 => time.time_nanoseconds / 100,
+            6 => time.time_nanoseconds / 10,
+            _ => time.time_nanoseconds,
+        };
+        Ok((units.to_le_bytes(), length))
+    }
+
     #[inline(always)]
     async fn serialize_time<'a, 'b>(
         writer: &'a mut PacketWriter<'b>,
@@ -667,31 +801,7 @@ impl TdsValueSerializer {
         //   - Scale 3-4: 4 bytes
         //   - Scale 5-7: 5 bytes
 
-        // Determine the byte length based on scale
-        let time_length = get_time_length_from_scale(value.scale)?;
-
-        // Scale the time value based on the scale
-        // The time_nanoseconds is always in 100-nanosecond units internally
-        // But SQL Server expects the value to be in units appropriate for the scale:
-        // Scale 0: seconds (divide by 10^7)
-        // Scale 1: tenths of seconds (divide by 10^6)
-        // Scale 2: hundredths of seconds (divide by 10^5)
-        // Scale 3: milliseconds (divide by 10^4)
-        // Scale 4: ten-thousandths (divide by 10^3)
-        // Scale 5: hundred-thousandths (divide by 10^2)
-        // Scale 6: microseconds (divide by 10^1)
-        // Scale 7: 100-nanoseconds (divide by 10^0 = no scaling)
-        let time_value = match value.scale {
-            0 => value.time_nanoseconds / 10_000_000, // Seconds
-            1 => value.time_nanoseconds / 1_000_000,  // Tenths
-            2 => value.time_nanoseconds / 100_000,    // Hundredths
-            3 => value.time_nanoseconds / 10_000,     // Milliseconds
-            4 => value.time_nanoseconds / 1_000,      // Ten-thousandths
-            5 => value.time_nanoseconds / 100,        // Hundred-thousandths
-            6 => value.time_nanoseconds / 10,         // Microseconds
-            7 => value.time_nanoseconds,              // 100-nanoseconds (no scaling)
-            _ => value.time_nanoseconds,
-        };
+        let (time_bytes, time_length) = Self::time_wire_bytes(value)?;
 
         if !ctx.is_fixed_type() && !ctx.is_fixed_length {
             // TimeN with length prefix
@@ -699,17 +809,15 @@ impl TdsValueSerializer {
             match writer.has_space(total_size) {
                 false => {
                     writer.write_byte_async(time_length).await?; // Length byte
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_async(byte_val).await?;
                     }
                 }
                 true => {
                     writer.write_byte_unchecked(time_length); // Length byte
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_unchecked(byte_val);
                     }
                 }
@@ -718,15 +826,13 @@ impl TdsValueSerializer {
             // Fixed type (Time, 0x2A) - just write value (3, 4, or 5 bytes)
             match writer.has_space(time_length as usize) {
                 false => {
-                    for i in 0..time_length {
-                        writer
-                            .write_byte_async(((time_value >> (i * 8)) & 0xFF) as u8)
-                            .await?;
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_async(byte_val).await?;
                     }
                 }
                 true => {
-                    for i in 0..time_length {
-                        writer.write_byte_unchecked(((time_value >> (i * 8)) & 0xFF) as u8);
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_unchecked(byte_val);
                     }
                 }
             }
@@ -913,24 +1019,10 @@ impl TdsValueSerializer {
         //   - Scale 3-4: 7 bytes (4 for time + 3 for date)
         //   - Scale 5-7: 8 bytes (5 for time + 3 for date)
 
-        // Determine the time length based on scale
-        let time_length = get_time_length_from_scale(value.time.scale)?;
+        let (time_bytes, time_length) = Self::time_wire_bytes(&value.time)?;
 
         let date_length = 3u8;
         let total_value_length = time_length + date_length;
-
-        // Scale the time value based on the scale (same logic as serialize_time)
-        let time_value = match value.time.scale {
-            0 => value.time.time_nanoseconds / 10_000_000, // Seconds
-            1 => value.time.time_nanoseconds / 1_000_000,  // Tenths
-            2 => value.time.time_nanoseconds / 100_000,    // Hundredths
-            3 => value.time.time_nanoseconds / 10_000,     // Milliseconds
-            4 => value.time.time_nanoseconds / 1_000,      // Ten-thousandths
-            5 => value.time.time_nanoseconds / 100,        // Hundred-thousandths
-            6 => value.time.time_nanoseconds / 10,         // Microseconds
-            7 => value.time.time_nanoseconds,              // 100-nanoseconds (no scaling)
-            _ => value.time.time_nanoseconds,
-        };
 
         if !ctx.is_fixed_type() && !ctx.is_fixed_length {
             // DateTime2N with length prefix
@@ -939,9 +1031,8 @@ impl TdsValueSerializer {
                 false => {
                     writer.write_byte_async(total_value_length).await?; // Length byte
 
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_async(byte_val).await?;
                     }
 
@@ -954,9 +1045,8 @@ impl TdsValueSerializer {
                 true => {
                     writer.write_byte_unchecked(total_value_length); // Length byte
 
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_unchecked(byte_val);
                     }
 
@@ -971,11 +1061,9 @@ impl TdsValueSerializer {
             // Fixed type - just write value (time + 3-byte date)
             match writer.has_space(total_value_length as usize) {
                 false => {
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        writer
-                            .write_byte_async(((time_value >> (i * 8)) & 0xFF) as u8)
-                            .await?;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_async(byte_val).await?;
                     }
 
                     // Write date as 3-byte little-endian unsigned integer
@@ -985,9 +1073,9 @@ impl TdsValueSerializer {
                     writer.write_byte_async(date_bytes[2]).await?;
                 }
                 true => {
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        writer.write_byte_unchecked(((time_value >> (i * 8)) & 0xFF) as u8);
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_unchecked(byte_val);
                     }
 
                     // Write date as 3-byte little-endian unsigned integer
@@ -1031,25 +1119,11 @@ impl TdsValueSerializer {
         //   - Scale 3-4: 9 bytes (4 for time + 3 for date + 2 for offset)
         //   - Scale 5-7: 10 bytes (5 for time + 3 for date + 2 for offset)
 
-        // Determine the time length based on scale
-        let time_length = get_time_length_from_scale(value.datetime2.time.scale)?;
+        let (time_bytes, time_length) = Self::time_wire_bytes(&value.datetime2.time)?;
 
         let date_length = 3u8;
         let offset_length = 2u8;
         let total_value_length = time_length + date_length + offset_length;
-
-        // Scale the time value based on the scale (same logic as serialize_time)
-        let time_value = match value.datetime2.time.scale {
-            0 => value.datetime2.time.time_nanoseconds / 10_000_000, // Seconds
-            1 => value.datetime2.time.time_nanoseconds / 1_000_000,  // Tenths
-            2 => value.datetime2.time.time_nanoseconds / 100_000,    // Hundredths
-            3 => value.datetime2.time.time_nanoseconds / 10_000,     // Milliseconds
-            4 => value.datetime2.time.time_nanoseconds / 1_000,      // Ten-thousandths
-            5 => value.datetime2.time.time_nanoseconds / 100,        // Hundred-thousandths
-            6 => value.datetime2.time.time_nanoseconds / 10,         // Microseconds
-            7 => value.datetime2.time.time_nanoseconds,              // 100-nanoseconds (no scaling)
-            _ => value.datetime2.time.time_nanoseconds,
-        };
 
         if !ctx.is_fixed_type() && !ctx.is_fixed_length {
             // DateTimeOffsetN with length prefix
@@ -1058,9 +1132,8 @@ impl TdsValueSerializer {
                 false => {
                     writer.write_byte_async(total_value_length).await?; // Length byte
 
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_async(byte_val).await?;
                     }
 
@@ -1078,9 +1151,8 @@ impl TdsValueSerializer {
                 true => {
                     writer.write_byte_unchecked(total_value_length); // Length byte
 
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        let byte_val = ((time_value >> (i * 8)) & 0xFF) as u8;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
                         writer.write_byte_unchecked(byte_val);
                     }
 
@@ -1100,11 +1172,9 @@ impl TdsValueSerializer {
             // Fixed type or sql_variant - just write value (time + date + offset, no length prefix)
             match writer.has_space(total_value_length as usize) {
                 false => {
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        writer
-                            .write_byte_async(((time_value >> (i * 8)) & 0xFF) as u8)
-                            .await?;
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_async(byte_val).await?;
                     }
 
                     // Write date as 3-byte little-endian unsigned integer
@@ -1119,9 +1189,9 @@ impl TdsValueSerializer {
                     writer.write_byte_async(offset_bytes[1]).await?;
                 }
                 true => {
-                    // Write time_value in little-endian format (variable bytes)
-                    for i in 0..time_length {
-                        writer.write_byte_unchecked(((time_value >> (i * 8)) & 0xFF) as u8);
+                    // Write the scaled time in little-endian format (variable bytes)
+                    for &byte_val in &time_bytes[..usize::from(time_length)] {
+                        writer.write_byte_unchecked(byte_val);
                     }
 
                     // Write date as 3-byte little-endian unsigned integer
@@ -1252,7 +1322,7 @@ impl TdsValueSerializer {
 
     /// Serialize a JSON value using PLP encoding.
     ///
-    /// JSON type (0xF4) uses UTF-8 encoding and PLP (Partially Length Prefixed) structure.
+    /// Bulk JSON uses NVARCHAR(MAX) UTF-16LE and PLP framing.
     /// Format: PLP_UNKNOWN_LEN (8 bytes) + chunk_len (4 bytes) + data + terminator (4 bytes)
     async fn serialize_json<'a, 'b>(
         writer: &'a mut PacketWriter<'b>,
@@ -1270,7 +1340,7 @@ impl TdsValueSerializer {
 
         // Encode as UTF-16LE (no BOM needed for NVARCHAR)
         let utf16_data: Vec<u16> = json_str.encode_utf16().collect();
-        let byte_len = utf16_data.len() * 2; // Each u16 is 2 bytes
+        let byte_len = Self::json_plp_chunk_length(utf16_data.len())?;
 
         // JSON uses PLP encoding with UTF-16LE for NVARCHAR type
         // Write PLP_UNKNOWN_LEN (0xFFFFFFFFFFFFFFFE)
@@ -1279,7 +1349,7 @@ impl TdsValueSerializer {
         // Skip empty chunk: chunk_len=0 IS the PLP terminator (see MS-TDS).
         if byte_len > 0 {
             // Write chunk length (4 bytes)
-            writer.write_u32_async(byte_len as u32).await?;
+            writer.write_u32_async(byte_len).await?;
 
             // Write UTF-16LE encoded data
             for code_unit in utf16_data {
@@ -1291,6 +1361,17 @@ impl TdsValueSerializer {
         writer.write_u32_async(PLP_TERMINATOR).await?;
 
         Ok(())
+    }
+
+    fn json_plp_chunk_length(code_units: usize) -> TdsResult<u32> {
+        code_units
+            .checked_mul(2)
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| {
+                Error::TypeConversionError(
+                    "JSON UTF-16 payload exceeds the single PLP chunk limit".into(),
+                )
+            })
     }
 
     /// Serialize an XML value for bulk copy using PLP encoding.
@@ -1375,10 +1456,15 @@ impl TdsValueSerializer {
         writer: &'a mut PacketWriter<'b>,
         value: &crate::datatypes::sql_string::SqlString,
         ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+        fit_narrow_overflow: bool,
     ) -> TdsResult<()>
     where
         'b: 'a,
     {
+        let narrow_string_byte_limit =
+            Self::effective_narrow_string_byte_limit(value, narrow_string_byte_limit);
+
         // For NVARCHAR/NCHAR types, we need UTF-16LE encoding
         // The SqlString might already be UTF-16 encoded, so check first to avoid re-encoding
         let (utf16_bytes, is_unicode) = match ctx.tds_type {
@@ -1413,18 +1499,26 @@ impl TdsValueSerializer {
                 }
             }
             VARCHAR | CHAR | TEXT => {
-                // VARCHAR/CHAR/TEXT - single-byte encoding
-                // If the bytes are already in wire format (DelayedSet or LcidBased),
-                // use them directly without decode→re-encode roundtrip.
-                // This is critical for the RPC path where bytes are pre-encoded.
-                if let Some(raw_bytes) = value.as_raw_wire_bytes() {
-                    return Self::serialize_char_varchar_direct(writer, raw_bytes, ctx).await;
+                let (bytes, had_loss) = Self::narrow_string_wire_bytes(value, ctx.collation);
+                // Marked only once the value has actually serialized.
+                // `serialize_char_varchar_direct` rejects an over-length value
+                // before writing a byte, and a substitution shortens nothing
+                // into range -- an astral `??` still overflows `varchar(1)`.
+                // Marking first would report loss for bytes that never reached
+                // the wire, which the bulk-load error path then publishes
+                // (AB#47598).
+                let result = Self::serialize_char_varchar_direct(
+                    writer,
+                    &bytes,
+                    ctx,
+                    narrow_string_byte_limit,
+                    fit_narrow_overflow,
+                )
+                .await;
+                if result.is_ok() && had_loss {
+                    writer.note_code_page_conversion_loss();
                 }
-
-                // Otherwise (UTF-8 or UTF-16 source), decode and re-encode to target code page
-                let decoded_str = value.to_utf8_string();
-                let single_byte_data = Self::encode_narrow_for_wire(&decoded_str, ctx.collation);
-                return Self::serialize_char_varchar_direct(writer, &single_byte_data, ctx).await;
+                return result;
             }
             _ => {
                 return Err(Error::UsageError(format!(
@@ -1555,15 +1649,7 @@ impl TdsValueSerializer {
             // where ADP.CharSize = 2 for Unicode
             let length_prefix = data_len as u16;
 
-            tracing::debug!(
-                "Writing variable-length string: is_unicode={}, tds_type=0x{:02X}, char_count={}, data_len={}, length_prefix={}, utf16_bytes.len()={}",
-                is_unicode,
-                ctx.tds_type,
-                char_count,
-                data_len,
-                length_prefix,
-                utf16_bytes.len()
-            );
+            Self::trace_variable_length_string(is_unicode, ctx.tds_type, char_count, data_len);
 
             writer.write_u16_async(length_prefix).await?;
 
@@ -1574,55 +1660,108 @@ impl TdsValueSerializer {
         Ok(())
     }
 
-    /// Encodes `text` into the legacy wire representation used for
-    /// VARCHAR/CHAR/TEXT: `collation`'s LCID codepage, or a Latin-1-like mapping
-    /// (anything above U+00FF becomes `?`) when no collation is known.
+    /// Resolve once when RPC metadata and the value both need the encoded length.
+    pub(crate) fn narrow_string_wire_bytes(
+        value: &crate::datatypes::sql_string::SqlString,
+        collation: Option<SqlCollation>,
+    ) -> (Cow<'_, [u8]>, bool) {
+        if let Some(raw_bytes) = value.as_raw_wire_bytes() {
+            return (Cow::Borrowed(raw_bytes), false);
+        }
+        // A declared encoding is not proof that the bytes are valid. Preserve
+        // the existing decoder path for malformed input (AB#47576).
+        let borrowed = match value.encoding_type() {
+            EncodingType::Utf8 => std::str::from_utf8(&value.bytes).ok(),
+            _ => None,
+        };
+        if borrowed.is_some() && collation.is_some_and(|c| c.utf8()) {
+            return (Cow::Borrowed(&value.bytes), false);
+        }
+        let decoded = match borrowed {
+            Some(text) => Cow::Borrowed(text),
+            None => Cow::Owned(value.to_utf8_string()),
+        };
+        let encoded = Self::encode_narrow_for_wire(&decoded, collation);
+        (Cow::Owned(encoded.bytes), encoded.had_loss)
+    }
+
+    /// Encodes `text` into the wire representation used for VARCHAR/CHAR/TEXT:
+    /// `collation`'s narrow encoding, or a Latin-1-like mapping when the
+    /// collation is absent or names no encoding this crate maps.
     ///
     /// Extracted from [`Self::serialize_string`]'s `VARCHAR | CHAR | TEXT` arm
     /// so it stays available to a caller needing that exact behaviour.
-    /// Unlike [`encode_narrow`], ignores both the UTF-8 flag and SQL sort ID.
-    /// Unifying this path with the shared resolver changes inline parameter
-    /// serialization and is deferred alongside the UTF-8 discrepancy in
-    /// AB#47590, rather than folded into the fetch fix in #627.
-    /// This is `serialize_string`'s helper
-    /// only: [`Self::resolve_narrow_wire_bytes`] always resolves a concrete
-    /// collation (see [`DEFAULT_VARIANT_COLLATION`]) and calls [`encode_narrow`]
-    /// directly, so it never reaches this function's own no-collation case.
-    fn encode_narrow_for_wire(text: &str, collation: Option<SqlCollation>) -> Vec<u8> {
+    ///
+    /// Resolution is [`try_resolve_collation`], the same order [`encode_narrow`]
+    /// uses: the UTF-8 flag, then the SQL sort ID's code page, then the LCID's.
+    /// It previously resolved the LCID alone (AB#48437).
+    ///
+    /// The fallback is deliberately *not* shared. [`encode_narrow`] defaults an
+    /// unmapped collation to Windows-1252; this arm keeps its own Latin-1
+    /// mapping, which is also what it uses when no collation is known at all,
+    /// so the two unmapped cases stay identical to each other and to what this
+    /// path has always sent. Unifying that default is a separate behaviour
+    /// change and is not part of the resolver fix.
+    ///
+    /// Both differ from msodbcsql, which has no fallback here at all:
+    /// `CodePageFromTDSCollation` (`cli_common/src/clntcomn.cpp:152-157`)
+    /// returns `E_FAIL` when the LCID names no ANSI code page, rather than
+    /// substituting one. So neither of this crate's defaults is the reference
+    /// behaviour -- they are a deliberate choice to keep sending *something*
+    /// for a collation the crate cannot map, made in knowledge of the
+    /// reference rather than in ignorance of it. Recorded as entry 24 in
+    /// `mssql-odbc/docs/parity-deviations.md`.
+    ///
+    /// A character the resolved encoding cannot represent becomes
+    /// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`], matching
+    /// msodbcsql. That must not be left to `encoding_rs`, which emits a numeric
+    /// character reference (`U+65E5` as the eight ASCII bytes `&#26085;`)
+    /// rather than substituting a single byte (AB#47598); [`encode_narrow`]
+    /// handles it.
+    ///
+    /// **Not only parameters.** `serialize_value` is also the serializer for
+    /// bulk copy (`message/bulk_load.rs`, per column from `col_meta.collation`)
+    /// and for TVP rows (`datatypes/sql_tvp.rs`, from `db_collation`), so both
+    /// resolve through here. Both were previously writing the LCID's
+    /// single-byte encoding under a collation they had declared as `_UTF8` or
+    /// a CP437/CP850 sort ID -- a BCP cell stored corrupt rather than merely
+    /// mis-framed -- and both are fixed by the same change. The over-length
+    /// rejection below reaches them too: a cell that fit before can now exceed
+    /// its declared length once the encoding grows it, surfacing mid-stream
+    /// rather than before the first row is written (AB#47584).
+    fn encode_narrow_for_wire(text: &str, collation: Option<SqlCollation>) -> NarrowEncoded {
         let Some(collation) = collation else {
-            return text
-                .chars()
-                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-                .collect();
+            return Self::encode_latin1_for_wire(text);
         };
+        let Some(resolved) = try_resolve_collation(collation) else {
+            let lcid = collation.info & 0x000F_FFFF;
+            tracing::warn!(
+                "Unsupported collation (LCID 0x{lcid:04X}, sort ID {}), falling back to Latin-1.",
+                collation.sort_id
+            );
+            return Self::encode_latin1_for_wire(text);
+        };
+        encode_narrow_with(text, resolved)
+    }
 
-        // Extract LCID from the lower 20 bits of collation.info
-        let lcid = collation.info & 0x000F_FFFF;
-        match lcid_to_encoding(lcid) {
-            Ok(encoding) => {
-                let (encoded, _encoding_used, had_errors) = encoding.encode(text);
-                if had_errors {
-                    tracing::warn!(
-                        "Encountered encoding errors while converting string to LCID 0x{:04X} ({}) encoding. \
-                         Some characters may have been replaced.",
-                        lcid,
-                        lcid
-                    );
+    /// The Latin-1-like mapping [`Self::encode_narrow_for_wire`] falls back to:
+    /// a scalar value at or below U+00FF is its own byte, and anything above it
+    /// becomes [`NARROW_SUBSTITUTE_BYTE`] -- one per UTF-16 code unit, for the
+    /// reason [`crate::datatypes::sql_string::substitute_unmappable`]
+    /// documents.
+    fn encode_latin1_for_wire(text: &str) -> NarrowEncoded {
+        let mut had_loss = false;
+        let mut bytes = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            match u8::try_from(u32::from(c)) {
+                Ok(byte) => bytes.push(byte),
+                Err(_) => {
+                    had_loss = true;
+                    bytes.extend(std::iter::repeat_n(NARROW_SUBSTITUTE_BYTE, c.len_utf16()));
                 }
-                encoded.into_owned()
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Unsupported LCID 0x{:04X} ({}), falling back to Latin-1. Error: {}",
-                    lcid,
-                    lcid,
-                    e
-                );
-                text.chars()
-                    .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-                    .collect()
             }
         }
+        NarrowEncoded { bytes, had_loss }
     }
 
     /// Resolves the final wire bytes for a narrow (non-UTF-16) string about to
@@ -1649,16 +1788,23 @@ impl TdsValueSerializer {
     /// inside a `sql_variant` already carries `Some(collation)`, see
     /// `sqltypes.rs`'s `to_column_value_and_context` arms), but not by
     /// anything this layer enforces on its own.
+    ///
+    /// # Loss
+    ///
+    /// Reports [`NarrowEncoded::had_loss`] from [`encode_narrow`] alongside the
+    /// bytes. Raw wire bytes are passed through, so they never report loss:
+    /// whatever encoding produced them already happened elsewhere.
     fn resolve_narrow_wire_bytes(
         value: &SqlString,
         collation: Option<SqlCollation>,
-    ) -> Cow<'_, [u8]> {
+    ) -> (Cow<'_, [u8]>, bool) {
         if let Some(raw) = value.as_raw_wire_bytes() {
-            return Cow::Borrowed(raw);
+            return (Cow::Borrowed(raw), false);
         }
         let text = value.to_utf8_string();
         let collation = collation.unwrap_or(DEFAULT_VARIANT_COLLATION);
-        Cow::Owned(encode_narrow(&text, collation))
+        let encoded = encode_narrow(&text, collation);
+        (Cow::Owned(encoded.bytes), encoded.had_loss)
     }
 
     /// Helper to serialize a UTF-8 string as UTF-16LE for NVARCHAR/NCHAR types.
@@ -1733,6 +1879,21 @@ impl TdsValueSerializer {
     /// - 2 bytes: actual length (USHORT) = 8 (header) + dims * element_size
     /// - 8 bytes: header [layout_format=0xA9, version=0x01, dims:u16, base_type:u8, 0,0,0]
     /// - n bytes: element values (little-endian)
+    ///
+    /// Float16 elements are narrowed with `half::f16::from_f32` (IEEE 754
+    /// round-to-nearest, ties-to-even), matching the msodbcsql
+    /// `Float32ToFloat16Bits` reference. The conversion is lossy and never fails:
+    /// - Magnitudes that round above `65504.0` (i.e. `>= 65520.0`, including
+    ///   `f32::MAX`) become signed infinity with no error or diagnostic. Values in
+    ///   `(65504.0, 65520.0)`, such as `65505.0`, round to the finite `±65504.0`.
+    /// - Magnitudes `<= 2^-25` round to signed zero (exactly `2^-25` is a tie and
+    ///   rounds to even, i.e. zero). Magnitudes in `(2^-25, 2^-24)` round up to the
+    ///   smallest binary16 subnormal `±2^-24`, so they are not zero. Binary16
+    ///   subnormals themselves are preserved, not flushed to zero.
+    /// - `±inf` is preserved and NaN stays NaN (payload may change).
+    ///
+    /// Callers that need to reject out-of-range input must validate before building
+    /// the vector.
     #[inline(always)]
     async fn serialize_vector<'a, 'b>(
         writer: &'a mut PacketWriter<'b>,
@@ -1742,9 +1903,36 @@ impl TdsValueSerializer {
     where
         'b: 'a,
     {
-        // Compute total payload size
-        let dims = value.dimension_count();
+        // `base_type` and `data` are both public; reject mismatches before writing so the
+        // declared length can never disagree with the emitted element width.
+        let consistent = matches!(
+            (value.base_type, &value.data),
+            (
+                crate::datatypes::sqldatatypes::VectorBaseType::Float32,
+                VectorData::Float32(_)
+            ) | (
+                crate::datatypes::sqldatatypes::VectorBaseType::Float16,
+                VectorData::Float16(_)
+            )
+        );
+        if !consistent {
+            return Err(Error::UsageError(format!(
+                "Vector base type {:?} does not match its element data",
+                value.base_type
+            )));
+        }
+
+        // `data` is public, so a caller can bypass `try_from_*`; the USHORT dimension count and
+        // length prefix below would silently wrap for an oversized vector.
         let total_size = value.total_size();
+        if total_size > crate::datatypes::sqldatatypes::VECTOR_MAX_SIZE {
+            return Err(Error::UsageError(format!(
+                "Vector with base type {:?} and {} elements is not a valid vector value",
+                value.base_type,
+                value.element_count()
+            )));
+        }
+        let dims = value.dimension_count();
 
         // Length prefix (USHORT)
         writer.write_u16_async(total_size as u16).await?;
@@ -1761,35 +1949,49 @@ impl TdsValueSerializer {
                     writer.write_i32_async((*f).to_bits() as i32).await?;
                 }
             }
-            VectorData::Float16(_) => {
-                todo!("Phase 2: Float16 serialization");
+            VectorData::Float16(vs) => {
+                // Narrow to IEEE 754 half-precision (round-to-nearest-even)
+                for f in vs {
+                    writer
+                        .write_u16_async(half::f16::from_f32(*f).to_bits())
+                        .await?;
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Helper to serialize a single-byte string for CHAR/VARCHAR types.
-    ///
-    /// Takes single-byte encoded data and serializes it according to the TDS type context.
+    pub(crate) fn fit_narrow_bytes(bytes: &[u8], maximum: usize) -> TdsResult<&[u8]> {
+        crate::datatypes::sql_string::fit_narrow_byte_limit(bytes, maximum)
+    }
+
     async fn serialize_char_varchar_direct<'a, 'b>(
         writer: &'a mut PacketWriter<'b>,
         single_byte_data: &[u8],
         ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+        fit_narrow_overflow: bool,
     ) -> TdsResult<()>
     where
         'b: 'a,
     {
+        let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit);
+        let single_byte_data = match maximum {
+            Some(maximum) if fit_narrow_overflow => {
+                Self::fit_narrow_bytes(single_byte_data, maximum)?
+            }
+            Some(maximum) if single_byte_data.len() > maximum => {
+                return Err(Error::EncodedValueTooLong {
+                    actual: single_byte_data.len(),
+                    maximum,
+                });
+            }
+            None => single_byte_data,
+            Some(_) => single_byte_data,
+        };
         let char_count = single_byte_data.len();
         let schema_char_count = ctx.max_size;
-
-        // Check for size overflow (skip for PLP types)
-        if !ctx.is_plp && char_count > schema_char_count {
-            return Err(Error::UsageError(format!(
-                "String length ({} characters) exceeds schema size ({} characters)",
-                char_count, schema_char_count
-            )));
-        }
 
         // Serialize based on type classification
         if ctx.tds_type == TEXT {
@@ -1867,6 +2069,8 @@ impl TdsValueSerializer {
         writer: &'a mut PacketWriter<'b>,
         value: &ColumnValues,
         ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+        fit_narrow_overflow: bool,
     ) -> TdsResult<()>
     where
         'b: 'a,
@@ -1897,6 +2101,13 @@ impl TdsValueSerializer {
         // transcoding it, corrupting the value on the wire without changing a
         // single data byte, which is strictly worse. get_variant_base_type
         // below must stay in lockstep with this.
+        //
+        // The substitution verdict is held here and applied only after the
+        // variant has fully serialized: the base-type, property-length and
+        // 8000/8016-byte checks below all reject before a wrapper byte is
+        // written, so marking at resolve time would report loss for a value
+        // that never reached the wire (AB#47598).
+        let mut narrow_had_loss = false;
         let resolved_narrow: Option<Cow<'_, [u8]>> = match value {
             ColumnValues::String(s)
                 if matches!(
@@ -1904,7 +2115,30 @@ impl TdsValueSerializer {
                     EncodingType::Utf8 | EncodingType::LcidBased(_)
                 ) =>
             {
-                Some(Self::resolve_narrow_wire_bytes(s, ctx.collation))
+                let (bytes, had_loss) = Self::resolve_narrow_wire_bytes(s, ctx.collation);
+                narrow_had_loss = had_loss;
+                let narrow_string_byte_limit =
+                    Self::effective_narrow_string_byte_limit(s, narrow_string_byte_limit);
+                let maximum = Self::narrow_string_maximum(ctx, narrow_string_byte_limit)
+                    .unwrap_or(ctx.max_size);
+                if fit_narrow_overflow {
+                    let fitted_len = Self::fit_narrow_bytes(&bytes, maximum)?.len();
+                    Some(match bytes {
+                        Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[..fitted_len]),
+                        Cow::Owned(mut bytes) => {
+                            bytes.truncate(fitted_len);
+                            Cow::Owned(bytes)
+                        }
+                    })
+                } else {
+                    if bytes.len() > maximum {
+                        return Err(Error::EncodedValueTooLong {
+                            actual: bytes.len(),
+                            maximum,
+                        });
+                    }
+                    Some(bytes)
+                }
             }
             _ => None,
         };
@@ -1970,8 +2204,14 @@ impl TdsValueSerializer {
         // other value, including a wide string sent as-is, uses the normal
         // inner serializer.
         match &resolved_narrow {
-            Some(bytes) => Self::serialize_char_varchar_direct(writer, bytes, &temp_ctx).await?,
-            None => Self::serialize_value_inner(writer, value, &temp_ctx).await?,
+            Some(bytes) => {
+                Self::serialize_char_varchar_direct(writer, bytes, &temp_ctx, None, false).await?
+            }
+            None => Self::serialize_value_inner(writer, value, &temp_ctx, None, false).await?,
+        }
+
+        if narrow_had_loss {
+            writer.note_code_page_conversion_loss();
         }
 
         Ok(())
@@ -2561,6 +2801,8 @@ impl TdsValueSerializer {
         writer: &'a mut PacketWriter<'b>,
         value: &ColumnValues,
         ctx: &TdsTypeContext,
+        narrow_string_byte_limit: Option<usize>,
+        fit_narrow_overflow: bool,
     ) -> TdsResult<()>
     where
         'b: 'a,
@@ -2588,7 +2830,16 @@ impl TdsValueSerializer {
             ColumnValues::SmallDateTime(v) => Self::serialize_smalldatetime(writer, v, ctx).await,
             ColumnValues::Bytes(v) => Self::serialize_bytes(writer, v, ctx).await,
             ColumnValues::Json(v) => Self::serialize_json(writer, v, ctx).await,
-            ColumnValues::String(v) => Self::serialize_string(writer, v, ctx).await,
+            ColumnValues::String(v) => {
+                Self::serialize_string(
+                    writer,
+                    v,
+                    ctx,
+                    narrow_string_byte_limit,
+                    fit_narrow_overflow,
+                )
+                .await
+            }
             ColumnValues::Vector(v) => Self::serialize_vector(writer, v, ctx).await,
             ColumnValues::Xml(v) => Self::serialize_xml(writer, v, ctx).await,
             ColumnValues::Uuid(v) => Self::serialize_uuid(writer, v, ctx).await,
@@ -2997,6 +3248,63 @@ mod serializer_tests {
     }
 
     // ── serialize_time ──
+
+    /// 23:59:59.9999999 at every scale, in the scale's units per MS-TDS, for
+    /// TIME, DATETIME2 and DATETIMEOFFSET; all three share `time_wire_bytes`.
+    #[test]
+    fn time_units_at_every_scale() {
+        use crate::datatypes::column_values::{SqlDateTime2, SqlDateTimeOffset, SqlTime};
+        let units: [(u64, usize); 8] = [
+            (86_399, 3),
+            (863_999, 3),
+            (8_639_999, 3),
+            (86_399_999, 4),
+            (863_999_999, 4),
+            (8_639_999_999, 5),
+            (86_399_999_999, 5),
+            (863_999_999_999, 5),
+        ];
+        for (scale, (units, len)) in units.into_iter().enumerate() {
+            let time = SqlTime {
+                time_nanoseconds: 863_999_999_999,
+                scale: scale as u8,
+            };
+            let time_bytes = &units.to_le_bytes()[..len];
+            let datetime2 = SqlDateTime2 {
+                days: 0x0A_0B0C,
+                time: time.clone(),
+            };
+            for (tds_type, value, tail) in [
+                (0x29, ColumnValues::Time(time.clone()), &[][..]),
+                (
+                    0x2A,
+                    ColumnValues::DateTime2(datetime2.clone()),
+                    &[0x0C, 0x0B, 0x0A][..],
+                ),
+                (
+                    0x2B,
+                    ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+                        datetime2: datetime2.clone(),
+                        offset: -0x0102,
+                    }),
+                    &[0x0C, 0x0B, 0x0A, 0xFE, 0xFE][..],
+                ),
+            ] {
+                let mut mock = MockNetworkWriter::new(64);
+                let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+                block_on(TdsValueSerializer::serialize_value(
+                    &mut w,
+                    &value,
+                    &nullable_ctx(tds_type),
+                ))
+                .unwrap();
+                let mut expected = vec![(len + tail.len()) as u8];
+                expected.extend_from_slice(time_bytes);
+                expected.extend_from_slice(tail);
+                assert_eq!(payload(&w), expected, "type {tds_type:#x} scale {scale}");
+            }
+        }
+    }
 
     #[test]
     fn time_null() {
@@ -3724,6 +4032,19 @@ mod serializer_tests {
     // ── JSON and XML ──
 
     #[test]
+    fn json_plp_length_checks_wire_units_and_overflow() {
+        assert_eq!(TdsValueSerializer::json_plp_chunk_length(0).unwrap(), 0);
+        assert_eq!(TdsValueSerializer::json_plp_chunk_length(2).unwrap(), 4);
+        let max_units = (u32::MAX / 2) as usize;
+        assert_eq!(
+            TdsValueSerializer::json_plp_chunk_length(max_units).unwrap(),
+            u32::MAX - 1
+        );
+        assert!(TdsValueSerializer::json_plp_chunk_length(max_units + 1).is_err());
+        assert!(TdsValueSerializer::json_plp_chunk_length(usize::MAX).is_err());
+    }
+
+    #[test]
     fn json_value() {
         use crate::datatypes::sql_json::SqlJson;
         let mut mock = MockNetworkWriter::new(128);
@@ -3880,12 +4201,218 @@ mod serializer_tests {
         assert_eq!(p[5], 0x07); // prop_len = 7
     }
 
+    // ── serialize_vector ──
+
+    fn vector_ctx() -> TdsTypeContext {
+        nullable_ctx(crate::datatypes::sqldatatypes::TdsDataType::Vector as u8)
+    }
+
+    #[test]
+    fn vector_float32_elements() {
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let vector =
+            crate::datatypes::sql_vector::SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap();
+        let ctx = vector_ctx();
+        block_on(TdsValueSerializer::serialize_value(
+            &mut w,
+            &ColumnValues::Vector(vector),
+            &ctx,
+        ))
+        .unwrap();
+        let p = payload(&w);
+        assert_eq!(&p[0..2], &20u16.to_le_bytes()); // 8 header + 3 * 4
+        assert_eq!(&p[2..10], &[0xA9, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&p[10..14], &1.0f32.to_le_bytes());
+        assert_eq!(&p[14..18], &2.0f32.to_le_bytes());
+        assert_eq!(&p[18..22], &3.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn vector_mismatched_base_type_and_data_is_rejected() {
+        use crate::datatypes::sql_vector::{SqlVector, VectorData};
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+        let cases = [
+            (VectorBaseType::Float32, VectorData::Float16(vec![1.0, 2.0])),
+            (VectorBaseType::Float16, VectorData::Float32(vec![1.0, 2.0])),
+        ];
+        for (base_type, data) in cases {
+            let mut mock = MockNetworkWriter::new(64);
+            let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+            let vector = SqlVector { base_type, data };
+            let result = block_on(TdsValueSerializer::serialize_value(
+                &mut w,
+                &ColumnValues::Vector(vector),
+                &vector_ctx(),
+            ));
+            assert!(
+                matches!(result, Err(crate::error::Error::UsageError(_))),
+                "{base_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_oversized_is_rejected_without_wrapping() {
+        use crate::datatypes::sql_vector::{SqlVector, VectorData};
+        use crate::datatypes::sqldatatypes::VectorBaseType;
+        // 65,538 elements wrap to 2 dimensions and a 12-byte size as u16.
+        let cases = [
+            (
+                VectorBaseType::Float16,
+                VectorData::Float16(vec![0.0; 65_538]),
+            ),
+            (
+                VectorBaseType::Float32,
+                VectorData::Float32(vec![0.0; 65_538]),
+            ),
+        ];
+        for (base_type, data) in cases {
+            let mut mock = MockNetworkWriter::new(64);
+            let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+            let vector = SqlVector { base_type, data };
+            assert_eq!(vector.dimension_count(), 2);
+            let result = block_on(TdsValueSerializer::serialize_value(
+                &mut w,
+                &ColumnValues::Vector(vector),
+                &vector_ctx(),
+            ));
+            assert!(
+                matches!(result, Err(crate::error::Error::UsageError(_))),
+                "{base_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_float16_elements() {
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let vector =
+            crate::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, 2.0, 3.0]).unwrap();
+        let ctx = vector_ctx();
+        block_on(TdsValueSerializer::serialize_value(
+            &mut w,
+            &ColumnValues::Vector(vector),
+            &ctx,
+        ))
+        .unwrap();
+        let p = payload(&w);
+        assert_eq!(&p[0..2], &14u16.to_le_bytes()); // 8 header + 3 * 2
+        // base type byte is 0x01 (float16)
+        assert_eq!(&p[2..10], &[0xA9, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(&p[10..16], &[0x00, 0x3C, 0x00, 0x40, 0x00, 0x42]);
+    }
+
+    #[test]
+    fn vector_float16_rounds_to_nearest_even() {
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        // Exact midpoints: 0x3C00/0x3C01 and 0x3C01/0x3C02, plus negative ties.
+        let vector = crate::datatypes::sql_vector::SqlVector::try_from_f16(vec![
+            0.1,
+            1.0 + 1.0 / 2048.0,
+            1.0 + 3.0 / 2048.0,
+            -(1.0 + 1.0 / 2048.0),
+            -(1.0 + 3.0 / 2048.0),
+        ])
+        .unwrap();
+        let ctx = vector_ctx();
+        block_on(TdsValueSerializer::serialize_value(
+            &mut w,
+            &ColumnValues::Vector(vector),
+            &ctx,
+        ))
+        .unwrap();
+        let p = payload(&w);
+        assert_eq!(&p[0..2], &18u16.to_le_bytes());
+        let expected: Vec<u8> = [0x2E66u16, 0x3C00, 0x3C02, 0xBC00, 0xBC02]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&p[10..], expected.as_slice());
+    }
+
+    #[test]
+    fn vector_float16_wire_boundaries() {
+        let cases = [
+            (0.0, 0x0000u16),
+            (-0.0, 0x8000),
+            (2.0f32.powi(-24), 0x0001),
+            (-2.0f32.powi(-24), 0x8001),
+            (2.0f32.powi(-14), 0x0400),
+            (-2.0f32.powi(-14), 0x8400),
+            (65504.0, 0x7BFF),
+            (-65504.0, 0xFBFF),
+            (65505.0, 0x7BFF),
+            (-65505.0, 0xFBFF),
+            (65519.0, 0x7BFF),
+            (65520.0, 0x7C00),
+            (-65520.0, 0xFC00),
+            (f32::MAX, 0x7C00),
+            (-f32::MAX, 0xFC00),
+            (f32::INFINITY, 0x7C00),
+            (f32::NEG_INFINITY, 0xFC00),
+            (2.0f32.powi(-25), 0x0000),
+            (-2.0f32.powi(-25), 0x8000),
+            (2.0f32.powi(-26), 0x0000),
+            (-2.0f32.powi(-26), 0x8000),
+            // Strictly between 2^-25 and 2^-24 rounds up to the smallest subnormal.
+            (3.0 * 2.0f32.powi(-26), 0x0001),
+            (-3.0 * 2.0f32.powi(-26), 0x8001),
+        ];
+        for (value, expected_bits) in cases {
+            let mut mock = MockNetworkWriter::new(64);
+            let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+            let vector =
+                crate::datatypes::sql_vector::SqlVector::try_from_f16(vec![value]).unwrap();
+            block_on(TdsValueSerializer::serialize_value(
+                &mut w,
+                &ColumnValues::Vector(vector),
+                &vector_ctx(),
+            ))
+            .unwrap();
+            let mut expected = vec![10, 0, 0xA9, 1, 1, 0, 1, 0, 0, 0];
+            expected.extend_from_slice(&expected_bits.to_le_bytes());
+            assert_eq!(payload(&w), expected, "input {value:?}");
+        }
+    }
+
+    #[test]
+    fn vector_float16_wire_nan() {
+        for value in [f32::NAN, -f32::NAN] {
+            let mut mock = MockNetworkWriter::new(64);
+            let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+            let vector =
+                crate::datatypes::sql_vector::SqlVector::try_from_f16(vec![value]).unwrap();
+            block_on(TdsValueSerializer::serialize_value(
+                &mut w,
+                &ColumnValues::Vector(vector),
+                &vector_ctx(),
+            ))
+            .unwrap();
+            let p = payload(&w);
+            assert_eq!(&p[..10], &[10, 0, 0xA9, 1, 1, 0, 1, 0, 0, 0]);
+            assert_eq!(p.len(), 12);
+            let bits = u16::from_le_bytes([p[10], p[11]]);
+            assert_eq!(bits & 0x7C00, 0x7C00);
+            assert_ne!(bits & 0x03FF, 0);
+            assert!(half::f16::from_bits(bits).is_nan());
+        }
+    }
+
     /// A UTF-8-aware collation (`fUTF8`, `col_flags` bit `0x40`) must produce
     /// UTF-8 wire bytes for a narrow variant payload rather than
     /// codepage-mangled ones: `resolve_narrow_wire_bytes` calls the public,
-    /// collation-aware `encode_narrow` -- which special-cases `collation.utf8()`
-    /// -- instead of the codepage-only `encode_narrow_for_wire` used by the
-    /// pre-existing (unrelated) `serialize_string` VARCHAR path.
+    /// collation-aware `encode_narrow`, which special-cases `collation.utf8()`.
+    ///
+    /// Since AB#48437 `serialize_string`'s `VARCHAR | CHAR | TEXT` arm resolves
+    /// the UTF-8 flag too, so this is no longer a distinction between the two
+    /// helpers -- the only difference left is the unmapped-collation fallback,
+    /// recorded as entry 24 in `mssql-odbc/docs/parity-deviations.md`. The
+    /// variant path is pinned against being merged into that arm by
+    /// `the_sql_variant_narrow_path_still_encodes_through_the_shared_encoder`,
+    /// whose probe has to use an unmapped collation for exactly that reason.
     #[test]
     fn variant_varchar_utf8_collation_keeps_utf8_bytes() {
         let mut mock = MockNetworkWriter::new(128);
@@ -3913,6 +4440,77 @@ mod serializer_tests {
         assert_eq!(&p[13..18], "café".as_bytes());
     }
 
+    #[test]
+    fn variant_varchar_serialization_applies_trailing_space_fitting() {
+        let mut mock = MockNetworkWriter::new(128);
+        let mut writer = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let mut ctx = nullable_ctx(0x62);
+        ctx.max_size = 1;
+        ctx.collation = Some(crate::token::tokens::SqlCollation {
+            info: 0,
+            lcid_language_id: 0,
+            col_flags: 0x40,
+            sort_id: 0,
+        });
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            b"a ".to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+
+        block_on(
+            TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+                &mut writer,
+                &value,
+                &ctx,
+                None,
+            ),
+        )
+        .unwrap();
+
+        let bytes = payload(&writer);
+        assert_eq!(&bytes[0..4], &10u32.to_le_bytes());
+        assert_eq!(bytes[4], 0xA7);
+        assert_eq!(u16::from_le_bytes([bytes[11], bytes[12]]), 1);
+        assert_eq!(&bytes[13..], b"a");
+    }
+
+    #[test]
+    fn variant_varchar_applies_value_level_narrow_byte_limit() {
+        let mut ctx = nullable_ctx(0x62);
+        ctx.max_size = 10;
+        ctx.collation = Some(crate::token::tokens::SqlCollation {
+            info: 0,
+            lcid_language_id: 0,
+            col_flags: 0x40,
+            sort_id: 0,
+        });
+        for (text, value_limit, parameter_limit) in
+            [(b"a ".as_slice(), 1, None), (b"a  ".as_slice(), 2, Some(1))]
+        {
+            let mut mock = MockNetworkWriter::new(128);
+            let mut writer = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+            let mut value = crate::datatypes::sql_string::SqlString::new(
+                text.to_vec(),
+                crate::datatypes::sql_string::EncodingType::Utf8,
+            );
+            value.set_narrow_string_byte_limit(value_limit);
+            block_on(
+                TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+                    &mut writer,
+                    &ColumnValues::String(value),
+                    &ctx,
+                    parameter_limit,
+                ),
+            )
+            .unwrap();
+
+            let bytes = payload(&writer);
+            assert_eq!(&bytes[0..4], &10u32.to_le_bytes());
+            assert_eq!(u16::from_le_bytes([bytes[11], bytes[12]]), 1);
+            assert_eq!(&bytes[13..], b"a");
+        }
+    }
+
     /// The collation defaulted when none is known must be the same one used
     /// to declare `VARIANT_PROPERTIES` and the one the narrow payload is
     /// actually encoded under -- these were two independently-chosen
@@ -3923,14 +4521,14 @@ mod serializer_tests {
     /// see `sqltypes.rs`), but not guaranteed to agree by anything in this
     /// file alone.
     ///
-    /// '€' (U+20AC), not 'é': CP1252 and the old Latin-1-pass-through
-    /// fallback (`encode_narrow_for_wire`'s `None` arm: any char `<= 0xFF`
-    /// passes through, else `?`) agree on every codepoint `<= 0xFF`,
-    /// including 'é' (U+00E9) -- so a test built on 'é' passes identically
-    /// whether or not the two defaults actually share one constant, proving
-    /// nothing. '€' is `> 0xFF` -- the fallback maps it to `b'?'`
-    /// (`0x3F`) -- but CP1252 still represents it, at byte `0x80`, so only
-    /// this codepoint actually discriminates the fix from the bug it pins.
+    /// '€' (U+20AC), not 'é': CP1252 and the Latin-1-pass-through fallback
+    /// (`encode_narrow_for_wire`'s `None` arm: any scalar value `<= 0xFF`
+    /// passes through) agree on every codepoint `<= 0xFF`, including 'é'
+    /// (U+00E9) -- so a test built on 'é' passes identically whether or not
+    /// the two defaults actually share one constant, proving nothing. '€' is
+    /// `> 0xFF`, which that fallback cannot represent at all, but CP1252 still
+    /// represents it, at byte `0x80`, so only this codepoint actually
+    /// discriminates the fix from the bug it pins.
     #[test]
     fn variant_varchar_no_collation_uses_the_same_default_for_declaration_and_encoding() {
         let mut mock = MockNetworkWriter::new(128);
@@ -3950,7 +4548,7 @@ mod serializer_tests {
         assert_eq!(u32::from_le_bytes([p[6], p[7], p[8], p[9]]), 0x00000409); // collation.info
         assert_eq!(p[10], 52); // collation.sort_id
         assert_eq!(u16::from_le_bytes([p[11], p[12]]), 1); // max_length = 1 encoded byte
-        assert_eq!(p[13], 0x80); // CP1252 '€', not a Latin-1-fallback '?' (0x3F)
+        assert_eq!(p[13], 0x80); // CP1252 '€', not a Latin-1-fallback rejection
     }
 
     /// A TDS type the variant writers do not handle must be an error, never a
@@ -4007,7 +4605,20 @@ mod serializer_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::{PLP_TERMINATOR, PLP_UNKNOWN_LEN, TdsTypeContext, TdsValueSerializer, VARCHAR};
+    use crate::datatypes::column_values::ColumnValues;
     use crate::datatypes::lcid_encoding::lcid_to_encoding;
+    use crate::datatypes::sql_string::encode_narrow;
+    use crate::error::Error;
+    use crate::io::packet_writer::PacketWriter;
+    use crate::io::packet_writer::tests::MockNetworkWriter;
+    use crate::message::messages::PacketType;
+    use crate::token::tokens::SqlCollation;
+    use futures::executor::block_on;
+
+    fn payload(writer: &PacketWriter) -> Vec<u8> {
+        writer.get_payload().into_inner()[8..].to_vec()
+    }
 
     /// Test that different collations use different encodings for non-ASCII characters
     #[test]
@@ -4238,18 +4849,775 @@ mod tests {
         assert_eq!(first_encoding, b"Hello123", "ASCII should be encoded as-is");
     }
 
-    /// A character the target code page cannot represent is not dropped and not
-    /// replaced with `?`: `encoding_rs` substitutes a decimal numeric character
-    /// reference, so one character becomes eight ASCII bytes and what the server
-    /// stores is markup rather than text. `serialize_string` only logs a warning
-    /// for `had_errors`, so nothing upstream sees this.
+    /// A character the target code page cannot represent is neither dropped nor
+    /// left to `encoding_rs`, whose `encode` substitutes a decimal numeric
+    /// character reference -- one character became eight ASCII bytes, so the
+    /// server stored markup rather than text, behind nothing but a
+    /// `tracing::warn!` (AB#47598). `serialize_string` now writes a single `?`,
+    /// matching msodbcsql and SQL Server's own `CAST`, and marks the message so
+    /// `mssql-odbc` can report SQLSTATE `01000` under
+    /// `SQL_COPT_SS_WARN_ON_CP_ERROR`.
+    ///
+    /// The numeric character reference is still asserted, because it is the
+    /// reason the substitution has to be written by hand rather than taken from
+    /// the encoder.
     #[test]
-    fn unmappable_character_becomes_a_numeric_character_reference() {
+    fn unmappable_character_is_substituted_rather_than_escaped() {
         let encoding = lcid_to_encoding(0x0409).unwrap();
         let (encoded, _enc, had_errors) = encoding.encode("\u{65E5}");
-
         assert!(had_errors);
-        assert_eq!(&encoded[..], b"&#26085;");
+        assert_eq!(
+            &encoded[..],
+            b"&#26085;",
+            "the escape this substitution exists to prevent"
+        );
+
+        let (payload, had_loss) = serialize_varchar("\u{65E5}", Some(windows_1252_collation()));
+        // 2-byte length prefix, then the value.
+        assert_eq!(payload, b"\x01\x00?");
+        assert!(had_loss, "the message must carry the loss for the caller");
+    }
+
+    /// Both of `encode_narrow_for_wire`'s Latin-1 arms -- the no-collation
+    /// default and the fallback for an LCID this crate cannot map -- used to
+    /// substitute a `?` silently. They keep the byte and now report the loss
+    /// with it.
+    #[test]
+    fn unmappable_character_is_reported_by_both_latin1_fallbacks() {
+        for collation in [
+            None,
+            Some(SqlCollation {
+                info: 0x000F_FFFF, // no mapped encoding
+                lcid_language_id: 0,
+                col_flags: 0,
+                sort_id: 0,
+            }),
+        ] {
+            let (payload, had_loss) = serialize_varchar("\u{65E5}", collation);
+            assert_eq!(payload, b"\x01\x00?", "collation {collation:?}");
+            assert!(had_loss, "collation {collation:?}");
+        }
+    }
+
+    /// The loss flag is confined to characters the encoding genuinely cannot
+    /// hold: the Latin-1 fallbacks still pass every scalar value at or below
+    /// U+00FF straight through, and report nothing.
+    #[test]
+    fn latin1_fallback_encodes_a_representable_character_without_loss() {
+        let encoded = TdsValueSerializer::encode_narrow_for_wire("Caf\u{e9}", None);
+        assert_eq!(encoded.bytes, b"Caf\xe9");
+        assert!(!encoded.had_loss);
+    }
+
+    /// The Latin-1 fallback is a second, independent `len_utf16()` site, so it
+    /// needs its own astral case: substituting once per scalar here would make
+    /// a no-collation value a byte shorter than the same value under a real
+    /// code page, and shorter than Windows msodbcsql and the engine produce
+    /// (the glibc leg emits one byte — parity-deviations entry 21).
+    /// Verified by mutation - replacing the `repeat_n` with a single `push`
+    /// leaves every other test green.
+    #[test]
+    fn latin1_fallback_substitutes_one_byte_per_utf16_unit() {
+        // No collation, and an LCID this crate cannot map: both reach the same
+        // fallback and must agree.
+        let unmapped = SqlCollation {
+            info: 0x000F_FFFF,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        for collation in [None, Some(unmapped)] {
+            let encoded = TdsValueSerializer::encode_narrow_for_wire("\u{1F600}", collation);
+            assert_eq!(encoded.bytes, b"??", "collation {collation:?}");
+            assert!(encoded.had_loss, "collation {collation:?}");
+
+            // A representable neighbour keeps its own single byte, so the width
+            // is per-character rather than a blanket doubling.
+            let mixed = TdsValueSerializer::encode_narrow_for_wire("\u{e9}\u{1F600}", collation);
+            assert_eq!(mixed.bytes, b"\xe9??", "collation {collation:?}");
+        }
+    }
+
+    /// A value that encodes cleanly must not mark the message, or every
+    /// statement would warn once the attribute is on.
+    #[test]
+    fn a_mappable_value_leaves_the_message_unmarked() {
+        let (payload, had_loss) = serialize_varchar("Caf\u{e9}", Some(windows_1252_collation()));
+        assert_eq!(payload, b"\x04\x00Caf\xe9");
+        assert!(!had_loss);
+    }
+
+    /// Honouring the collation grows the value, and
+    /// `serialize_char_varchar_direct` measures encoded bytes against the
+    /// declared length, so a value that fit before can now be rejected. On the
+    /// bulk-copy and TVP routes this surfaces mid-stream, after earlier rows
+    /// are already buffered, rather than before anything is written (AB#47584).
+    ///
+    /// The encoding itself is pinned for a real per-column collation by
+    /// `bulk_row_encodes_for_the_column_collation` in `message/bulk_load.rs`,
+    /// which drives `begin()` and so also covers `column_contexts` carrying
+    /// that collation into this arm.
+    #[test]
+    fn a_grown_value_can_exceed_a_column_length_it_previously_fit() {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le("\u{e9}"),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 1,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(utf8_collation()),
+            is_nullable: true,
+        };
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let err = block_on(TdsValueSerializer::serialize_value(&mut w, &value, &ctx))
+            .expect_err("two encoded bytes do not fit varchar(1)");
+        assert!(matches!(
+            err,
+            Error::EncodedValueTooLong {
+                actual: 2,
+                maximum: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn encoded_length_validation_trims_only_trailing_blanks() {
+        assert_eq!(
+            TdsValueSerializer::fit_narrow_bytes("é ".as_bytes(), 2).unwrap(),
+            "é".as_bytes()
+        );
+        assert!(matches!(
+            TdsValueSerializer::fit_narrow_bytes(" é".as_bytes(), 2),
+            Err(Error::EncodedValueTooLong {
+                actual: 3,
+                maximum: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn row_serialization_rejects_trailing_space_overflow() {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            b"a ".to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 1,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(utf8_collation()),
+            is_nullable: true,
+        };
+
+        let mut row_mock = MockNetworkWriter::new(64);
+        let mut row_writer =
+            PacketWriter::new(PacketType::TabularResult, &mut row_mock, None, None);
+        let err = block_on(TdsValueSerializer::serialize_value(
+            &mut row_writer,
+            &value,
+            &ctx,
+        ))
+        .expect_err("bulk and TVP values must not use RPC trailing-space fitting");
+        assert!(matches!(
+            err,
+            Error::EncodedValueTooLong {
+                actual: 2,
+                maximum: 1
+            }
+        ));
+
+        let mut rpc_mock = MockNetworkWriter::new(64);
+        let mut rpc_writer =
+            PacketWriter::new(PacketType::TabularResult, &mut rpc_mock, None, None);
+        block_on(
+            TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+                &mut rpc_writer,
+                &value,
+                &ctx,
+                None,
+            ),
+        )
+        .unwrap();
+        assert_eq!(payload(&rpc_writer), [1, 0, b'a']);
+    }
+
+    #[test]
+    fn explicit_limit_cannot_relax_non_plp_declaration() {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le("ab"),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 1,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(utf8_collation()),
+            is_nullable: true,
+        };
+        assert!(matches!(
+            TdsValueSerializer::validate_narrow_string_length(&value, &ctx, Some(2)),
+            Err(Error::EncodedValueTooLong {
+                actual: 2,
+                maximum: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn explicit_limit_applies_to_plp_narrow_strings() {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le("é "),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: usize::MAX,
+            is_plp: true,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(utf8_collation()),
+            is_nullable: true,
+        };
+
+        let mut bounded_mock = MockNetworkWriter::new(64);
+        let mut bounded =
+            PacketWriter::new(PacketType::TabularResult, &mut bounded_mock, None, None);
+        block_on(
+            TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+                &mut bounded,
+                &value,
+                &ctx,
+                Some(2),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            payload(&bounded),
+            [
+                PLP_UNKNOWN_LEN.to_le_bytes().as_slice(),
+                2u32.to_le_bytes().as_slice(),
+                "é".as_bytes(),
+                PLP_TERMINATOR.to_le_bytes().as_slice(),
+            ]
+            .concat()
+        );
+
+        let mut unbounded_mock = MockNetworkWriter::new(64);
+        let mut unbounded =
+            PacketWriter::new(PacketType::TabularResult, &mut unbounded_mock, None, None);
+        block_on(TdsValueSerializer::serialize_value(
+            &mut unbounded,
+            &value,
+            &ctx,
+        ))
+        .unwrap();
+        assert_eq!(
+            payload(&unbounded),
+            [
+                PLP_UNKNOWN_LEN.to_le_bytes().as_slice(),
+                3u32.to_le_bytes().as_slice(),
+                "é ".as_bytes(),
+                PLP_TERMINATOR.to_le_bytes().as_slice(),
+            ]
+            .concat()
+        );
+
+        let spaces = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le("  "),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        let mut spaces_mock = MockNetworkWriter::new(64);
+        let mut spaces_writer =
+            PacketWriter::new(PacketType::TabularResult, &mut spaces_mock, None, None);
+        block_on(
+            TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+                &mut spaces_writer,
+                &spaces,
+                &ctx,
+                Some(0),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            payload(&spaces_writer),
+            [
+                PLP_UNKNOWN_LEN.to_le_bytes().as_slice(),
+                PLP_TERMINATOR.to_le_bytes().as_slice(),
+            ]
+            .concat()
+        );
+
+        let too_long = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le("éé"),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        assert!(matches!(
+            TdsValueSerializer::validate_narrow_string_length(&too_long, &ctx, Some(3)),
+            Err(Error::EncodedValueTooLong {
+                actual: 4,
+                maximum: 3
+            })
+        ));
+    }
+
+    /// The UTF-8 passthrough must not forward bytes that are not actually
+    /// UTF-8. `EncodingType::Utf8` is a declaration -- `SqlString::new` stores
+    /// whatever it is handed -- so a caller can label malformed bytes as UTF-8,
+    /// and sending those to a `_UTF8` collation would put invalid data on the
+    /// wire under a declaration that it is valid.
+    ///
+    /// The fast path therefore validates before taking itself, and malformed
+    /// input falls through to the established decode path, which replaces the
+    /// invalid sequence with U+FFFD before re-encoding.
+    #[test]
+    fn the_utf8_passthrough_rejects_bytes_that_are_not_utf8() {
+        // A lone continuation byte: never valid UTF-8.
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            vec![0x80],
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        let (payload, _) = serialize_narrow(&value, Some(utf8_collation()));
+        assert_eq!(payload, b"\x03\x00\xef\xbf\xbd");
+    }
+
+    // ---- AB#48437: the inline serializer resolves the full collation --------
+    //
+    // These run through `serialize_varchar`, i.e. the real `serialize_string`
+    // arm, not `encode_narrow_for_wire` in isolation: the defect was that the
+    // arm reached an LCID-only helper, so asserting the helper alone would have
+    // passed both before and after the fix.
+    //
+    // Reaching the arm is not the same as reaching the resolver. A UTF-8 source
+    // under a `_UTF8` collation returns at the arm's passthrough and never
+    // consults `try_resolve_collation`, so the `_UTF8` cases below assert from a
+    // UTF-16 source as well, which is what pins the resolver's UTF-8 branch.
+    //
+    // Every case below holds LCID 0x0409 (US English -> Windows-1252) fixed and
+    // varies only the UTF-8 flag or the sort ID, so a byte that differs from the
+    // Windows-1252 control is attributable to the resolver and nothing else.
+
+    /// The UTF-8 flag wins over the LCID. U+00E9 is `C3 A9` under a `_UTF8`
+    /// collation, not the `E9` that LCID 0x0409 alone would give.
+    ///
+    /// The length prefix is asserted with it: the encoded form is two bytes for
+    /// one character, so a prefix of 1 would frame the value short and desync
+    /// the parameter stream rather than merely mis-encoding it.
+    ///
+    /// Asserted from both sources. A UTF-8 source takes the arm's passthrough,
+    /// which forwards the bytes without consulting the resolver, so it alone
+    /// would pass even with the resolver's UTF-8 branch removed; the UTF-16 one
+    /// is decoded and re-encoded, so it is what pins the branch.
+    #[test]
+    fn a_utf8_collation_encodes_utf8_rather_than_the_lcid_codepage() {
+        let (payload, had_loss) = serialize_varchar("\u{e9}", Some(utf8_collation()));
+        assert_eq!(payload, b"\x02\x00\xc3\xa9");
+        assert!(!had_loss, "UTF-8 represents every character");
+
+        let (payload, had_loss) = serialize_varchar_utf16(&utf16le("\u{e9}"), utf8_collation());
+        assert_eq!(
+            payload, b"\x02\x00\xc3\xa9",
+            "the resolver must honour the UTF-8 flag"
+        );
+        assert!(!had_loss);
+    }
+
+    /// A SQL sort ID wins over the LCID. CP437 and CP850 both put U+00E9 at
+    /// `82`, where Windows-1252 puts it at `E9`.
+    #[test]
+    fn a_sql_sort_id_selects_its_code_page_over_the_lcid() {
+        for (sort_id, what) in [(32u8, "CP437"), (42u8, "CP850")] {
+            let (payload, had_loss) = serialize_varchar("\u{e9}", Some(sort_id_collation(sort_id)));
+            assert_eq!(payload, b"\x01\x00\x82", "{what} (sort id {sort_id})");
+            assert!(!had_loss, "{what} represents U+00E9");
+        }
+    }
+
+    /// CP437 and CP850 are not interchangeable, so the sort ID has to select
+    /// between them rather than standing for "some OEM page".
+    ///
+    /// Both code pages put a character at `E0`, but a different one: U+03B1
+    /// GREEK SMALL ALPHA in CP437, U+00D3 LATIN CAPITAL O WITH ACUTE in CP850.
+    /// Each is unmappable in the other page, so the pair pins both directions -
+    /// swapping the two arms of the resolver makes all four assertions fail.
+    #[test]
+    fn cp437_and_cp850_are_told_apart() {
+        let cp437 = sort_id_collation(32);
+        let cp850 = sort_id_collation(42);
+
+        // U+03B1 is CP437's E0 and has no CP850 encoding.
+        let (payload, had_loss) = serialize_varchar("\u{3b1}", Some(cp437));
+        assert_eq!(payload, b"\x01\x00\xe0", "U+03B1 under CP437");
+        assert!(!had_loss);
+        let (payload, had_loss) = serialize_varchar("\u{3b1}", Some(cp850));
+        assert_eq!(payload, b"\x01\x00?", "U+03B1 has no CP850 encoding");
+        assert!(had_loss, "an unmappable character is a reportable loss");
+
+        // U+00D3 is CP850's E0 and has no CP437 encoding.
+        let (payload, had_loss) = serialize_varchar("\u{d3}", Some(cp850));
+        assert_eq!(payload, b"\x01\x00\xe0", "U+00D3 under CP850");
+        assert!(!had_loss);
+        let (payload, had_loss) = serialize_varchar("\u{d3}", Some(cp437));
+        assert_eq!(payload, b"\x01\x00?", "U+00D3 has no CP437 encoding");
+        assert!(had_loss);
+    }
+
+    /// The control: an ordinary Windows collation - no UTF-8 flag, sort ID 0 -
+    /// still resolves through the LCID exactly as before, so the fix adds
+    /// branches ahead of that path rather than replacing it.
+    #[test]
+    fn a_windows_collation_still_encodes_through_the_lcid_codepage() {
+        let (payload, had_loss) = serialize_varchar("\u{e9}", Some(windows_1252_collation()));
+        assert_eq!(payload, b"\x01\x00\xe9");
+        assert!(!had_loss);
+    }
+
+    /// Buffered and streamed writes must agree. `encode_narrow` is what the
+    /// data-at-execution path streams through; the inline arm now resolves the
+    /// same way, so the same value under the same collation reaches the wire as
+    /// the same bytes whichever route it took. Before the fix the two disagreed
+    /// under exactly the collations above.
+    ///
+    /// Driven through `serialize_varchar` rather than calling
+    /// `encode_narrow_for_wire` directly, so it also fails if `serialize_string`
+    /// is ever rerouted away from that helper — comparing the two helpers to
+    /// each other could not see that.
+    #[test]
+    fn the_inline_arm_agrees_with_the_streamed_encoder() {
+        let probes = ["\u{e9}", "\u{3b1}", "\u{d3}", "Caf\u{e9} \u{65e5}", "plain"];
+        let collations = [
+            ("utf8", utf8_collation()),
+            ("cp437", sort_id_collation(32)),
+            ("cp850", sort_id_collation(42)),
+            ("windows-1252", windows_1252_collation()),
+        ];
+        for (what, collation) in collations {
+            for probe in probes {
+                let (payload, had_loss) = serialize_varchar(probe, Some(collation));
+                let streamed = encode_narrow(probe, collation);
+                // `varchar(n)` frames with a two-byte little-endian prefix; the
+                // streamed encoder returns the bare body.
+                let prefix = u16::from_le_bytes([payload[0], payload[1]]) as usize;
+                assert_eq!(
+                    &payload[2..],
+                    streamed.bytes.as_slice(),
+                    "{what}: inline and streamed bytes differ for {probe:?}"
+                );
+                assert_eq!(
+                    prefix,
+                    streamed.bytes.len(),
+                    "{what}: length prefix does not count the encoded bytes for {probe:?}"
+                );
+                assert_eq!(
+                    had_loss, streamed.had_loss,
+                    "{what}: inline and streamed loss flags differ for {probe:?}"
+                );
+            }
+        }
+    }
+
+    /// The unmapped case keeps this arm's own Latin-1 fallback rather than
+    /// inheriting `encode_narrow`'s Windows-1252 one, so a collation naming no
+    /// encoding this crate knows still sends what it always sent. Deliberately
+    /// *not* unified: that is a behaviour change on a path the resolver fix does
+    /// not otherwise touch.
+    ///
+    /// U+0080 separates the two - it is its own byte under the Latin-1 mapping
+    /// and unmappable in Windows-1252, whose `80` is the Euro sign.
+    #[test]
+    fn an_unmapped_collation_keeps_the_latin1_fallback() {
+        let unmapped = SqlCollation {
+            info: 0x000F_FFFF,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let (payload, had_loss) = serialize_varchar("\u{80}", Some(unmapped));
+        assert_eq!(payload, b"\x01\x00\x80", "Latin-1 passes U+0080 through");
+        assert!(!had_loss);
+
+        // Windows-1252 would have substituted instead, which is what makes this
+        // an assertion about the fallback rather than about U+0080.
+        assert_eq!(encode_narrow("\u{80}", unmapped).bytes, b"?");
+    }
+
+    /// A UTF-8 collation must not be mistaken for "no re-encoding needed" in
+    /// general: a character outside ASCII still expands, and the length prefix
+    /// has to count the encoded bytes.
+    ///
+    /// The UTF-16 source is what reaches the resolver; see
+    /// [`Self::a_utf8_collation_encodes_utf8_rather_than_the_lcid_codepage`].
+    #[test]
+    fn a_utf8_collation_frames_multibyte_output_by_byte_count() {
+        // U+65E5 is three UTF-8 bytes and is unmappable in every single-byte
+        // page, so this also shows the UTF-8 arm avoids the substitution the
+        // Windows-1252 control would make.
+        let (payload, had_loss) = serialize_varchar("\u{65e5}", Some(utf8_collation()));
+        assert_eq!(payload, b"\x03\x00\xe6\x97\xa5");
+        assert!(!had_loss);
+
+        let (payload, had_loss) = serialize_varchar_utf16(&utf16le("\u{65e5}"), utf8_collation());
+        assert_eq!(
+            payload, b"\x03\x00\xe6\x97\xa5",
+            "the resolver must frame the re-encoded form by byte count"
+        );
+        assert!(!had_loss);
+
+        let (payload, had_loss) = serialize_varchar("\u{65e5}", Some(windows_1252_collation()));
+        assert_eq!(payload, b"\x01\x00?");
+        assert!(had_loss);
+    }
+
+    /// A `_UTF8` collation, i.e. the UTF-8 flag set in `col_flags`. Same LCID as
+    /// [`windows_1252_collation`] so the two differ only in the flag.
+    fn utf8_collation() -> SqlCollation {
+        SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            // fUTF8 lives at 0x40 of the collation's flag nibble-pair; `utf8()`
+            // is the accessor the resolver reads.
+            col_flags: 0x40,
+            sort_id: 0,
+        }
+    }
+
+    /// A SQL (sort-ID-bearing) collation over the same LCID, so a byte that
+    /// differs from [`windows_1252_collation`] is attributable to `sort_id`.
+    fn sort_id_collation(sort_id: u8) -> SqlCollation {
+        SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id,
+        }
+    }
+
+    fn windows_1252_collation() -> SqlCollation {
+        SqlCollation {
+            info: 0x0409, // US English LCID -> Windows-1252
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        }
+    }
+
+    /// Serializes `text` as a `varchar` parameter, returning the wire payload
+    /// and whether the message was marked as having substituted a character, so
+    /// the assertions above run through `serialize_string` rather than against
+    /// the helper in isolation.
+    fn serialize_varchar(text: &str, collation: Option<SqlCollation>) -> (Vec<u8>, bool) {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            text.as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        serialize_narrow(&value, collation)
+    }
+
+    /// [`serialize_varchar`] for a UTF-16LE source, so a genuinely malformed
+    /// one -- an unpaired surrogate, which cannot be expressed as a `&str` --
+    /// can be driven through the same path.
+    fn serialize_varchar_utf16(utf16le: &[u8], collation: SqlCollation) -> (Vec<u8>, bool) {
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            utf16le.to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf16,
+        ));
+        serialize_narrow(&value, Some(collation))
+    }
+
+    /// Serializes an already-built `value` as a `varchar` parameter under
+    /// `collation`, returning the payload and the message's code-page loss
+    /// verdict.
+    ///
+    /// Shared by [`serialize_varchar`] and [`serialize_varchar_utf16`], which
+    /// differ only in how they build the `SqlString`.
+    ///
+    /// **Single-packet only.** This reads the writer's current buffer, and
+    /// `PacketWriter` flushes a completed packet through `NetworkWriter::send`
+    /// and reuses that buffer for the remainder, so a value crossing
+    /// `max_payload_size` would come back as its tail alone -- plausible bytes
+    /// rather than a panic, against assertions that compare bytes exactly. The
+    /// assertion below turns that into a failure naming its own cause. A
+    /// multi-packet value belongs in `tests/test_narrow_param_encoding.rs`,
+    /// whose helper captures the flushed packets.
+    fn serialize_narrow(value: &ColumnValues, collation: Option<SqlCollation>) -> (Vec<u8>, bool) {
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 8000,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation,
+            is_nullable: true,
+        };
+        block_on(TdsValueSerializer::serialize_value(&mut w, value, &ctx)).expect("serializes");
+        let payload = w.get_payload().into_inner()[PacketWriter::PACKET_HEADER_SIZE..].to_vec();
+        let had_loss = w.code_page_conversion_loss();
+        // Ends the writer's borrow of `mock`, so the flush check below can read
+        // what was sent.
+        drop(w);
+        assert!(
+            mock.data.is_empty(),
+            "value crossed a packet boundary; this helper only reads the current buffer, \
+             so the payload it returned is a tail rather than the whole value"
+        );
+        (payload, had_loss)
+    }
+
+    /// `'a'`, an unpaired high surrogate, `'b'` as raw UTF-16LE.
+    fn lone_surrogate_utf16le() -> Vec<u8> {
+        [0x0061u16, 0xD800, 0x0062]
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect()
+    }
+
+    /// `text` as raw UTF-16LE, for driving a value through the decode and
+    /// re-encode rather than the arm's UTF-8 passthrough.
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// A lone surrogate is repaired to U+FFFD, which a single-byte collation
+    /// cannot represent, so it is substituted *and the message is marked*.
+    ///
+    /// The mark is the point. `SQL_COPT_SS_WARN_ON_CP_ERROR` reports `01000`
+    /// off `code_page_conversion_loss`, and only this layer can observe it:
+    /// the integration tests in `tests/test_narrow_param_encoding.rs` see the
+    /// payload alone, so the flag has to be pinned here or not at all.
+    #[test]
+    fn a_lone_surrogate_substitutes_and_marks_the_message() {
+        let (payload, had_loss) =
+            serialize_varchar_utf16(&lone_surrogate_utf16le(), windows_1252_collation());
+        assert_eq!(payload, b"\x03\x00a?b");
+        assert!(
+            had_loss,
+            "the substitution must mark the message so SQL_COPT_SS_WARN_ON_CP_ERROR reports 01000"
+        );
+    }
+
+    /// The same input under a `_UTF8` collation is *not* substituted: U+FFFD is
+    /// representable, so the repaired character survives and nothing is lost.
+    ///
+    /// The message must therefore stay unmarked -- the warning channel is quiet
+    /// for the same bound value under this collation, which is the half a
+    /// payload-only assertion cannot show.
+    #[test]
+    fn a_lone_surrogate_under_a_utf8_collation_leaves_the_message_unmarked() {
+        let (payload, had_loss) =
+            serialize_varchar_utf16(&lone_surrogate_utf16le(), utf8_collation());
+        assert_eq!(payload, b"\x05\x00a\xef\xbf\xbdb");
+        assert!(
+            !had_loss,
+            "nothing was lost, so the message must stay unmarked"
+        );
+    }
+
+    /// A value that substitutes and is then *rejected* must not mark the
+    /// message: the bytes never reached the wire, and the bulk-load error path
+    /// publishes this verdict, so a false positive there is observable.
+    ///
+    /// `U+1F600` is two substitute bytes against `varchar(1)`, so substitution
+    /// does not shrink it into range and
+    /// `serialize_char_varchar_direct` rejects it — before writing a byte,
+    /// which is why suppressing the mark cannot leave a partial write
+    /// unaccounted for (AB#47598).
+    ///
+    /// Mutation-sensitive: moving the `note_code_page_conversion_loss()` call
+    /// back above the serialize call makes this fail, where the pre-existing
+    /// substitution tests all still pass.
+    #[test]
+    fn a_rejected_lossy_varchar_does_not_mark_the_message() {
+        let mut mock = MockNetworkWriter::new(64);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 1,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation: Some(windows_1252_collation()),
+            is_nullable: true,
+        };
+        let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            "\u{1F600}".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        block_on(TdsValueSerializer::serialize_value(&mut w, &value, &ctx))
+            .expect_err("two substitute bytes overflow varchar(1)");
+        assert!(
+            !w.code_page_conversion_loss(),
+            "a value that never reached the wire must not be reported as lost"
+        );
+    }
+
+    /// The flag is sticky across values, so the suppression above must be
+    /// confined to the rejected value: an earlier value that substituted *and*
+    /// serialized keeps its verdict even when a later one is refused.
+    ///
+    /// Without this, "do not mark on rejection" could be implemented as a
+    /// clear-on-rejection and still pass the test above.
+    #[test]
+    fn a_rejected_lossy_varchar_leaves_an_earlier_verdict_standing() {
+        let mut mock = MockNetworkWriter::new(128);
+        let mut w = PacketWriter::new(PacketType::TabularResult, &mut mock, None, None);
+        let collation = Some(windows_1252_collation());
+
+        let accepted_ctx = TdsTypeContext {
+            tds_type: VARCHAR,
+            max_size: 8000,
+            is_plp: false,
+            is_fixed_length: false,
+            precision: None,
+            scale: None,
+            collation,
+            is_nullable: true,
+        };
+        let accepted = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            "caf\u{65e5}".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        block_on(TdsValueSerializer::serialize_value(
+            &mut w,
+            &accepted,
+            &accepted_ctx,
+        ))
+        .expect("serializes");
+        assert!(w.code_page_conversion_loss());
+
+        let rejected_ctx = TdsTypeContext {
+            max_size: 1,
+            ..accepted_ctx
+        };
+        let rejected = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+            "\u{1F600}".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        ));
+        block_on(TdsValueSerializer::serialize_value(
+            &mut w,
+            &rejected,
+            &rejected_ctx,
+        ))
+        .expect_err("two substitute bytes overflow varchar(1)");
+        assert!(
+            w.code_page_conversion_loss(),
+            "the earlier value did reach the wire; its verdict must survive"
+        );
     }
 
     #[test]

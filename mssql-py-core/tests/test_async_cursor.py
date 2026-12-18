@@ -19,6 +19,101 @@ async def connect(client_context, *, autocommit=True):
         )
 
 
+@pytest.mark.parametrize(
+    "context_fixture",
+    ["mock_client_context", pytest.param("client_context", marks=pytest.mark.integration)],
+)
+def test_retained_cursor_survives_connection_wrapper_collection(
+    request, context_fixture
+):
+    async def run():
+        conn = await connect(request.getfixturevalue(context_fixture))
+        cursor = conn.cursor()
+        del conn
+        gc.collect()
+
+        try:
+            await cursor.execute("SELECT 1", use_prepare=False)
+            assert await cursor.fetchone() is not None
+        finally:
+            await cursor.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "context_fixture",
+    ["mock_client_context", pytest.param("client_context", marks=pytest.mark.integration)],
+)
+def test_cursor_close_preserves_parent_and_sibling(request, context_fixture):
+    async def run():
+        conn = await connect(request.getfixturevalue(context_fixture))
+        try:
+            first = conn.cursor()
+            sibling = conn.cursor()
+            await first.execute("SELECT 1", use_prepare=False)
+            await first.close()
+
+            assert not conn.closed
+            await sibling.execute("SELECT 1", use_prepare=False)
+            assert await sibling.fetchone() is not None
+            await sibling.close()
+            assert await conn.commit() is None
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "context_fixture",
+    ["mock_client_context", pytest.param("client_context", marks=pytest.mark.integration)],
+)
+@pytest.mark.parametrize(
+    "operation", ["execute", "executemany", "fetchone", "fetchmany", "fetchall", "nextset"]
+)
+def test_retained_cursor_rejects_work_after_connection_close(
+    request, context_fixture, operation
+):
+    async def run():
+        conn = await connect(request.getfixturevalue(context_fixture))
+        cursor = conn.cursor()
+        await conn.close()
+
+        arguments = {
+            "execute": ("SELECT 1",),
+            "executemany": ("SELECT ?", [(1,)]),
+        }
+        with pytest.raises(mssql_py_core.InterfaceError, match="Connection is closed"):
+            await getattr(cursor, operation)(*arguments.get(operation, ()))
+        assert await cursor.close() is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "context_fixture",
+    ["mock_client_context", pytest.param("client_context", marks=pytest.mark.integration)],
+)
+@pytest.mark.parametrize("operation", ["fetchone", "fetchmany", "fetchall", "nextset"])
+def test_buffered_cursor_rejects_work_after_connection_close(
+    request, context_fixture, operation
+):
+    async def run():
+        conn = await connect(request.getfixturevalue(context_fixture))
+        cursor = conn.cursor()
+        try:
+            await cursor.executemany("SELECT ?", [(1,), (2,)], use_prepare=False)
+        finally:
+            await conn.close()
+
+        with pytest.raises(mssql_py_core.InterfaceError, match="Connection is closed"):
+            await getattr(cursor, operation)()
+        assert await cursor.close() is None
+
+    asyncio.run(run())
+
+
 @pytest.mark.integration
 def test_cursor_close_drains_results_and_rejects_further_use(client_context):
     async def run():
@@ -77,7 +172,7 @@ def test_cursor_close_can_retry_after_another_cursor_releases_results(
             blocked = conn.cursor()
             await owner.execute("SELECT 1", use_prepare=False)
 
-            with pytest.raises(RuntimeError, match="busy with another cursor"):
+            with pytest.raises(mssql_py_core.InterfaceError, match="busy with another cursor"):
                 blocked.close()
 
             await owner.close()
@@ -106,7 +201,7 @@ def test_dropped_cursor_with_unread_rows_does_not_leave_connection_busy(
                 probe = conn.cursor()
                 try:
                     await probe.execute("SET NOCOUNT ON", use_prepare=False)
-                except RuntimeError as error:
+                except mssql_py_core.InterfaceError as error:
                     if "busy" in str(error).lower():
                         continue
                     assert "broken" in str(error).lower()
@@ -147,7 +242,7 @@ def test_dropped_idle_cursor_does_not_break_another_cursor(mock_client_context):
 
 @pytest.mark.integration
 @pytest.mark.parametrize("transaction_method", ["commit", "rollback"])
-def test_transaction_operation_rejects_pending_cursor_results(
+def test_transaction_operation_drains_pending_cursor_results(
     client_context, transaction_method
 ):
     async def run():
@@ -155,8 +250,7 @@ def test_transaction_operation_rejects_pending_cursor_results(
         try:
             cursor = conn.cursor()
             await cursor.execute("SELECT 1", use_prepare=False)
-            with pytest.raises(RuntimeError, match="busy with another operation"):
-                await getattr(conn, transaction_method)()
+            assert await getattr(conn, transaction_method)() is None
             await cursor.close()
             assert await getattr(conn, transaction_method)() is None
         finally:
@@ -182,12 +276,35 @@ def test_async_api_exposes_user_facing_docstrings():
     cursor_doc = " ".join(mssql_py_core.PyAsyncCursor.__doc__.split())
     assert "only one cursor may own an active batch" in cursor_doc
     assert "row-producing execute retains ownership" in cursor_doc
-    assert "`commit()` or `rollback()` report busy" in cursor_doc
+    assert "transaction completion drains dormant results" in cursor_doc
     assert "Positional parameters use `?` markers" in mssql_py_core.PyAsyncCursor.execute.__doc__
     assert "consumed only after" in mssql_py_core.PyAsyncCursor.setinputsizes.__doc__
     close_doc = " ".join(mssql_py_core.PyAsyncCursor.close.__doc__.split())
     assert "Closing an already closed cursor is a no-op" in close_doc
     assert "table-valued parameter" in mssql_py_core.TableValuedParameter.__doc__
+
+
+@pytest.mark.integration
+def test_cursor_close_preserves_buffered_server_diagnostics(client_context):
+    async def run():
+        conn = await connect(client_context)
+        try:
+            cursor = conn.cursor()
+            await cursor.execute(
+                "SELECT 1; PRINT 'b3 cleanup details';"
+                "RAISERROR ('b3 cleanup failure', 16, 1)",
+                use_prepare=False,
+            )
+            with pytest.raises(mssql_py_core.DatabaseError, match="b3 cleanup failure") as error:
+                await cursor.close()
+            assert any(
+                message["message"] == "b3 cleanup details"
+                for message in error.value.info_messages
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
 
 
 def test_two_cursors_can_be_created(mock_client_context):
@@ -234,7 +351,7 @@ def test_conn_cursor_after_close_raises_connection_closed(mock_client_context):
             warnings.simplefilter("ignore", FutureWarning)
             conn = await mssql_py_core.PyAsyncConnection.connect(mock_client_context)
             await conn.close()
-            with pytest.raises(RuntimeError, match="Connection is closed"):
+            with pytest.raises(mssql_py_core.InterfaceError, match="Connection is closed"):
                 conn.cursor()
 
     asyncio.run(run())

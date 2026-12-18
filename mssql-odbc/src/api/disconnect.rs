@@ -13,7 +13,7 @@ use crate::api::txn::rollback_before_disconnect;
 use crate::error::free_errors;
 use crate::handles::DbcHandle;
 use crate::handles::StmtHandle;
-use crate::handles::dbc::{ConnectionIdentity, ConnectionState};
+use crate::handles::dbc::{ConnectionIdentity, ConnectionState, DbcState};
 use crate::handles::desc::DescHandle;
 use crate::handles::{HandleType, free_handle, handle_from_raw};
 
@@ -23,10 +23,12 @@ use crate::handles::{HandleType, free_handle, handle_from_raw};
 /// - `connection_handle` must be a valid `DbcHandle` allocated by
 ///   `SQLAllocHandle(SQL_HANDLE_DBC, ...)`.
 pub(crate) unsafe fn sql_disconnect(connection_handle: SqlHandle) -> SqlReturn {
-    debug!(?connection_handle, "SQLDisconnect called");
-    crate::ffi_entry!("SQLDisconnect", unsafe {
-        sql_disconnect_impl(connection_handle)
-    })
+    crate::ffi_entry!(
+        "SQLDisconnect",
+        connection_handle,
+        debug!(?connection_handle, "SQLDisconnect called"),
+        unsafe { sql_disconnect_impl(connection_handle) }
+    )
 }
 
 /// # Safety
@@ -85,8 +87,8 @@ fn sql_disconnect_safe(dbc: &DbcHandle) -> SqlReturn {
     }
 
     // Manual-commit mode leaves a driver-begun transaction open between
-    // statements. It holds no user work, so roll it back explicitly instead of
-    // relying on the server's cleanup when the socket closes.
+    // statements. Like msodbcsql, leave it to the server's rollback at socket
+    // close; only user work another thread started since is rolled back here.
     rollback_before_disconnect(dbc);
 
     let Ok(mut state) = dbc.inner.lock() else {
@@ -147,17 +149,30 @@ fn sql_disconnect_safe(dbc: &DbcHandle) -> SqlReturn {
         unsafe { free_handle::<DescHandle>(desc_ptr) };
     }
 
-    // Drop the TDS client (closes the connection) and clear connection-level cursor claim.
-    state.client = None;
-    state.active_stmt = None;
-    state.effective_vendor_settings = None;
-    state.effective_packet_size = None;
-    state.identity = ConnectionIdentity::default();
-    state.connect_retry = None;
-    state.connection_state = ConnectionState::Disconnected;
-
+    clear_session(dbc, &mut state);
     debug!("SQLDisconnect: disconnected successfully");
     SQL_SUCCESS
+}
+
+/// Clears a disconnected session without changing connection attributes or diagnostics.
+pub(super) fn clear_session(dbc: &DbcHandle, state: &mut DbcState) {
+    // An outstanding lease becomes stale and closes its client when returned.
+    drop(state.wire.uninstall());
+    state.effective_vendor_settings = None;
+    state.effective_packet_size = None;
+    dbc.publish_data_classification_version(None);
+    dbc.publish_vector_version(0);
+    state.identity = ConnectionIdentity::default();
+    state.connect_retry = None;
+    dbc.trace.clear();
+    state.database_user_name = None;
+    state.database_read_only = None;
+    state.alias_types = None;
+    state.catalog_procedures = Default::default();
+    state.last_collation_code_page = None;
+    state.last_char_set = None;
+    state.server_version = None;
+    state.connection_state = ConnectionState::Disconnected;
 }
 
 #[cfg(test)]

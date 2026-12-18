@@ -88,10 +88,13 @@ pub(crate) fn query_remote_cert_der(ctx: &SecCtx) -> io::Result<Vec<u8>> {
 /// Called by the engine ([`super::engine`]) immediately
 /// after `SchannelTlsStream::connect` returns successfully but before the
 /// stream is exposed to TDS-layer code.
+/// queried is the certificate the caller already read from the context, so a
+/// pinned handshake reads it once; None reads it here.
 pub(crate) fn validate_after_handshake(
     ctx: &SecCtx,
     kind: CredKind,
     server_certificate_path: Option<&Path>,
+    queried: Option<io::Result<Vec<u8>>>,
 ) -> Result<(), ValidationError> {
     match (kind, server_certificate_path) {
         (CredKind::AutoValidate, _) => {
@@ -106,7 +109,11 @@ pub(crate) fn validate_after_handshake(
             Ok(())
         }
         (CredKind::ManualValidate, Some(path)) => {
-            let der = query_remote_cert_der(ctx).map_err(ValidationError::QueryCert)?;
+            let der = match queried {
+                Some(Ok(der)) => der,
+                Some(Err(e)) => return Err(ValidationError::QueryCert(e)),
+                None => query_remote_cert_der(ctx).map_err(ValidationError::QueryCert)?,
+            };
             validate_pinned_cert(path, &der)
         }
         (CredKind::ManualValidate, None) => Err(ValidationError::ConfigMismatch(
@@ -175,21 +182,21 @@ mod tests {
     #[test]
     fn novalidate_is_a_noop() {
         let dummy = SecCtx::for_test_only();
-        let r = validate_after_handshake(&dummy, CredKind::NoValidate, None);
+        let r = validate_after_handshake(&dummy, CredKind::NoValidate, None, None);
         assert!(r.is_ok());
     }
 
     #[test]
     fn autovalidate_is_a_noop_too() {
         let dummy = SecCtx::for_test_only();
-        let r = validate_after_handshake(&dummy, CredKind::AutoValidate, None);
+        let r = validate_after_handshake(&dummy, CredKind::AutoValidate, None, None);
         assert!(r.is_ok());
     }
 
     #[test]
     fn manualvalidate_without_path_is_config_error() {
         let dummy = SecCtx::for_test_only();
-        let r = validate_after_handshake(&dummy, CredKind::ManualValidate, None);
+        let r = validate_after_handshake(&dummy, CredKind::ManualValidate, None, None);
         assert!(matches!(r, Err(ValidationError::ConfigMismatch(_))));
     }
 
@@ -200,7 +207,7 @@ mod tests {
         // error branch and the ManualValidate+Some(path) arm.
         let dummy = SecCtx::for_test_only();
         let path = std::path::PathBuf::from("nonexistent-cert.cer");
-        let r = validate_after_handshake(&dummy, CredKind::ManualValidate, Some(&path));
+        let r = validate_after_handshake(&dummy, CredKind::ManualValidate, Some(&path), None);
         assert!(matches!(r, Err(ValidationError::QueryCert(_))));
     }
 

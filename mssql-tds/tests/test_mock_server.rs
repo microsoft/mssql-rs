@@ -129,6 +129,99 @@ mod mock_server_tests {
         Ok(())
     }
 
+    async fn connect_with_dns_fallback(
+        feature_ext_ack: bool,
+        multi_subnet_failover: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_tds::test_client_support::{dns_cache_fallback, set_dns_cache_entry};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        let host = format!("mock-{}.dns-cache.invalid", server_addr.port());
+        let addresses = if multi_subnet_failover {
+            vec![
+                SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), server_addr.port())),
+                server_addr,
+            ]
+        } else {
+            vec![server_addr]
+        };
+        set_dns_cache_entry(&host, addresses.clone(), true);
+        let mut context = ClientContext::default();
+        context.user_name = "sa".to_string();
+        context.password = generate_test_password();
+        context.database = "master".to_string();
+        context.multi_subnet_failover = Some(multi_subnet_failover);
+        context.connect_timeout = 5;
+        context.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        if feature_ext_ack {
+            // The mock acknowledges Data Classification, but not DNS caching.
+            context.requested_data_classification_version =
+                Some(mssql_tds::token::data_classification::DataClassificationVersion::Version2);
+        }
+
+        let provider = TdsConnectionProvider {};
+        let datasource = format!("tcp:{host},{}", server_addr.port());
+        let client = provider
+            .create_client(context.clone(), &datasource, None)
+            .await?;
+        let policy = client.multi_subnet_failover_policy().unwrap();
+        assert_eq!(policy.enabled, multi_subnet_failover);
+        assert_eq!(
+            client
+                .secondary_client_context()
+                .unwrap()
+                .multi_subnet_failover_policy(),
+            Some(policy),
+        );
+        drop(client);
+
+        let cached = dns_cache_fallback(&host, server_addr.port()).await;
+        let retry = provider.create_client(context, &datasource, None).await;
+        if feature_ext_ack {
+            assert_eq!(cached.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            assert!(retry.is_err(), "the accepted verdict revoked the fallback");
+        } else {
+            assert_eq!(cached?, addresses);
+            drop(retry?);
+        }
+
+        set_dns_cache_entry(&host, Vec::new(), false);
+        shutdown_tx.send(()).expect("mock server is still running");
+        let server_result =
+            tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await?;
+        server_result??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_login_without_feature_ext_ack_preserves_dns_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        connect_with_dns_fallback(false, false).await
+    }
+
+    #[tokio::test]
+    async fn test_feature_ext_ack_without_dns_caching_revokes_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        connect_with_dns_fallback(true, false).await
+    }
+
+    #[tokio::test]
+    async fn test_multi_subnet_failover_uses_dns_fallback_after_an_unreachable_address()
+    -> Result<(), Box<dyn std::error::Error>> {
+        connect_with_dns_fallback(false, true).await
+    }
+
     /// Test executing "SELECT 1" against mock server
     #[tokio::test]
     async fn test_execute_select_one() -> Result<(), Box<dyn std::error::Error>> {
@@ -241,6 +334,65 @@ mod mock_server_tests {
         client.close_connection().await?;
 
         // Cleanup
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await;
+
+        Ok(())
+    }
+
+    /// A batch larger than the packet size arrives as several packets with EOM
+    /// only on the last; the mock must answer once, for the whole text.
+    #[tokio::test]
+    async fn test_multi_packet_batch_is_reassembled() -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_mock_tds::QueryResponse;
+
+        init_tracing();
+
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        let long_query = format!("SELECT 1 /*{}*/", "x".repeat(10_000));
+        server
+            .query_registry()
+            .lock()
+            .await
+            .register(&long_query, QueryResponse::select_one());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut context = ClientContext::default();
+        context.user_name = "sa".to_string();
+        context.password = generate_test_password();
+        context.database = "master".to_string();
+        context.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+
+        let provider = TdsConnectionProvider {};
+        let mut client = provider.create_client(context, &datasource, None).await?;
+
+        // The single-packet query afterwards proves no partial batch lingers.
+        for query in [long_query.as_str(), "SELECT 1"] {
+            client.execute(query.to_string(), ()).await?;
+            let mut row_count = 0;
+            if client.on_rows() {
+                while client.next_row().await?.is_some() {
+                    row_count += 1;
+                }
+            }
+            assert_eq!(row_count, 1, "query of {} chars", query.len());
+            client.close_query().await?;
+        }
+
+        client.close_connection().await?;
+
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await;
 
@@ -969,6 +1121,11 @@ mod mock_server_tests {
 
         let datasource = format!("tcp:{},{}", bound_addr.ip(), bound_addr.port());
         let mut context = ClientContext::default();
+        context.user_agent.set_driver_version("1.2.3".into());
+        context.user_agent.set_runtime("TestRuntime".into());
+        context.user_agent.application_id = 0xBEEF;
+        context.user_agent.driver_properties = 0x1234_5678_ABCD;
+
         context.user_name = "sa".to_string();
         context.password = generate_test_password();
         context.database = "master".to_string();
@@ -994,13 +1151,18 @@ mod mock_server_tests {
             .next()
             .expect("Should have at least one connection");
 
-        let returned_agent = conn_info.received_user_agent().unwrap_or_default();
-        println!("Intercepted User Agent: {}", returned_agent);
-        assert!(
-            returned_agent.contains("MS-TDS"),
-            "Expected formatted MS-TDS, got {}",
-            returned_agent
-        );
+        let agent = conn_info.received_user_agent().expect("LOGIN7 USERAGENT");
+        let fields: Vec<_> = agent.split('|').collect();
+        assert_eq!(fields.len(), 9);
+        assert_eq!(fields[0], "2");
+        assert_eq!(fields[1], "MS-TDS");
+        assert_eq!(fields[2], "1.2.3");
+        assert!(!fields[3].is_empty()); // Architecture
+        assert!(!fields[4].is_empty()); // OS type
+        assert!(!fields[5].is_empty()); // OS details
+        assert_eq!(fields[6], "TestRuntime");
+        assert_eq!(fields[7], "BEEF");
+        assert_eq!(fields[8], "12345678ABCD");
 
         // Cleanup
         let _ = shutdown_tx.send(());
@@ -1193,6 +1355,144 @@ mod mock_server_tests {
         let _ = shutdown_tx.send(());
         let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), server_handle).await;
 
+        Ok(())
+    }
+
+    async fn check_delayed_transaction_completion(
+        commit: bool,
+        timeout_secs: Option<u32>,
+        cancel_request: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use mssql_mock_tds::{QueryResponse, TM_COMMIT_DELAY_KEY, TM_ROLLBACK_DELAY_KEY};
+        use mssql_tds::connection::tds_client::ExecuteOptions;
+        use mssql_tds::core::CancelHandle;
+        use mssql_tds::error::Error;
+        use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+        use std::time::{Duration, Instant};
+
+        let bounded = timeout_secs == Some(1) || cancel_request;
+        let delay = if bounded {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_millis(200)
+        };
+        let server = MockTdsServer::new("127.0.0.1:0").await?;
+        let server_addr = server.local_addr();
+        server.query_registry().lock().await.register(
+            if commit {
+                TM_COMMIT_DELAY_KEY
+            } else {
+                TM_ROLLBACK_DELAY_KEY
+            },
+            QueryResponse::new(vec![], vec![]).with_delay(delay),
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_handle =
+            tokio::spawn(async move { server.run_with_shutdown(shutdown_rx).await });
+        let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+        let mut context = ClientContext::default();
+        context.user_name = "sa".to_string();
+        context.password = generate_test_password();
+        context.database = "master".to_string();
+        context.encryption_options = EncryptionOptions {
+            mode: EncryptionSetting::PreferOff,
+            trust_server_certificate: true,
+            host_name_in_cert: None,
+            server_certificate: None,
+        };
+        let mut client = TdsConnectionProvider {}
+            .create_client(context, &datasource, None)
+            .await?;
+        client
+            .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
+            .await?;
+        assert!(client.has_active_transaction());
+
+        let mut cancel = CancelHandle::new();
+        cancel.set_cancel_timeout_secs(timeout_secs.filter(|seconds| *seconds != 0).unwrap_or(120));
+        let request_cancel = cancel.child_handle();
+        let cancel_task = cancel_request.then(|| {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            })
+        });
+        let mut options = ExecuteOptions::new().cancel(&request_cancel);
+        if let Some(seconds) = timeout_secs {
+            options = options.timeout_secs(seconds);
+        }
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            if commit {
+                client
+                    .commit_transaction_with_options(None, None, options)
+                    .await
+            } else {
+                client
+                    .rollback_transaction_with_options(None, None, options)
+                    .await
+            }
+        })
+        .await
+        .expect("transaction completion must honor its timeout or cancellation");
+        let elapsed = started.elapsed();
+        if let Some(task) = cancel_task {
+            task.await?;
+        }
+        if cancel_request {
+            assert!(matches!(outcome, Err(Error::OperationCancelledError(_))));
+        } else if bounded {
+            assert!(matches!(outcome, Err(Error::TimeoutError(_))));
+            assert!(elapsed >= Duration::from_secs(1));
+        } else {
+            outcome?;
+            assert!(elapsed >= delay);
+            assert!(!client.has_active_transaction());
+        }
+        if bounded {
+            assert!(elapsed < delay, "the request waited out the server delay");
+            assert!(
+                client.has_active_transaction(),
+                "no transaction completion was acknowledged"
+            );
+        }
+        assert!(!client.has_open_batch());
+        assert!(
+            !client.is_connection_dead(),
+            "the mock acknowledges attention"
+        );
+        drop(client);
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transaction_completion_timeout_interrupts_delayed_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for commit in [true, false] {
+            check_delayed_transaction_completion(commit, Some(1), false).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transaction_completion_zero_and_none_wait_for_delayed_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for commit in [true, false] {
+            for timeout in [Some(0), None] {
+                check_delayed_transaction_completion(commit, timeout, false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transaction_completion_cancellation_interrupts_delayed_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for commit in [true, false] {
+            check_delayed_transaction_completion(commit, Some(0), true).await?;
+        }
         Ok(())
     }
 

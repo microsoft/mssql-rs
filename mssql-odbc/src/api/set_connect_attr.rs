@@ -7,8 +7,9 @@
 //! pre-acquired Entra access token), `SQL_ATTR_LOGIN_TIMEOUT` (the login
 //! deadline applied at connect time), `SQL_ATTR_CURRENT_CATALOG` (the current
 //! database, which sends `USE` when connected), and `SQL_ATTR_QUERY_TIMEOUT`
-//! (the statement option in its connection-wide form). Other standard
-//! attributes are accepted as no-ops for now.
+//! (the statement option in its connection-wide form).
+//! `SQL_ATTR_CONNECTION_TIMEOUT` bounds connection-owned network requests and
+//! supplies the separate cancellation settlement budget.
 
 use tracing::{debug, error};
 
@@ -18,17 +19,20 @@ use super::set_stmt_attr::clamp_query_timeout;
 use super::sqlstate::*;
 use super::txn::{reset_connection, set_autocommit, set_txn_isolation};
 use crate::api::attributes::{AttrOp, AttrScope, unimplemented_attr_diag};
-use crate::api::odbc_types::{
-    SQL_ATTR_ACCESS_MODE, SQL_ATTR_ANSI_APP, SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_TIMEOUT,
-    SQL_ATTR_CURRENT_CATALOG, SQL_ATTR_LOGIN_TIMEOUT, SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT,
-    SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_ACCESS_TOKEN,
-    SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY, SQL_COPT_SS_RESET_CONNECTION,
-    SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION, SQL_EN_OFF, SQL_EN_ON,
-    SQL_EN_STRICT, SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
-};
 #[cfg(not(windows))]
-use crate::api::odbc_types::{SQL_NTS, SYSNAMELEN, SqlWChar};
+use crate::api::odbc_types::SYSNAMELEN;
+use crate::api::odbc_types::{
+    DATACLASSIFICATION_VERSION_MAX, SQL_ATTR_ACCESS_MODE, SQL_ATTR_ANSI_APP, SQL_ATTR_AUTOCOMMIT,
+    SQL_ATTR_CONNECTION_TIMEOUT, SQL_ATTR_CURRENT_CATALOG, SQL_ATTR_LOGIN_TIMEOUT,
+    SQL_ATTR_MAX_LENGTH, SQL_ATTR_PACKET_SIZE, SQL_ATTR_QUERY_TIMEOUT, SQL_ATTR_RESET_CONNECTION,
+    SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_ACCESS_TOKEN, SQL_COPT_SS_AUTOBEGINTXN,
+    SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
+    SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
+    SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
+    SQL_COPT_SS_VECTOR_TYPE_SUPPORT, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON,
+    SQL_EN_STRICT, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO,
+    SQL_WARN_NO, SQL_WARN_YES, SqlHandle, SqlInteger, SqlPointer, SqlReturn, SqlWChar,
+};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::dbc::ConnectionState;
 use crate::handles::{DbcHandle, HandleType, StmtHandle, handle_from_raw};
@@ -54,22 +58,30 @@ const MAX_LOGIN_TIMEOUT_SECS: u64 = 0xfffe;
 /// - For `SQL_ATTR_CURRENT_CATALOG`, `value_ptr` must point to `string_length`
 ///   readable bytes of UTF-16, or to a NUL-terminated wide string when
 ///   `string_length` is `SQL_NTS`.
+/// - For `SQL_COPT_SS_VECTOR_TYPE_SUPPORT`, `value_ptr` must be null or point
+///   to `string_length` readable bytes of UTF-16 (off, v1, or v2), or to a
+///   NUL-terminated wide string when `string_length` is `SQL_NTS`. NULL
+///   selects off.
 pub(crate) unsafe fn sql_set_connect_attr_w(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
     value_ptr: SqlPointer,
     string_length: SqlInteger,
 ) -> SqlReturn {
-    debug!(
-        ?connection_handle,
-        attribute,
-        ?value_ptr,
-        "SQLSetConnectAttrW called",
-    );
-
-    crate::ffi_entry!("SQLSetConnectAttrW", unsafe {
-        sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
-    })
+    crate::ffi_entry!(
+        "SQLSetConnectAttrW",
+        connection_handle,
+        debug!(
+            ?connection_handle,
+            attribute,
+            ?value_ptr,
+            string_length,
+            "SQLSetConnectAttrW called",
+        ),
+        unsafe {
+            sql_set_connect_attr_w_impl(connection_handle, attribute, value_ptr, string_length)
+        }
+    )
 }
 
 /// Unix ANSI entry point used by unixODBC to replay pre-connect attributes.
@@ -92,22 +104,28 @@ pub(crate) unsafe fn sql_set_connect_attr(
     value_ptr: SqlPointer,
     string_length: SqlInteger,
 ) -> SqlReturn {
-    debug!(
-        ?connection_handle,
-        attribute,
-        ?value_ptr,
-        string_length,
-        "SQLSetConnectAttr called",
-    );
-
-    crate::ffi_entry!("SQLSetConnectAttr", unsafe {
-        sql_set_connect_attr_impl(connection_handle, attribute, value_ptr, string_length)
-    })
+    crate::ffi_entry!(
+        "SQLSetConnectAttr",
+        connection_handle,
+        debug!(
+            ?connection_handle,
+            attribute,
+            ?value_ptr,
+            string_length,
+            "SQLSetConnectAttr called",
+        ),
+        unsafe {
+            sql_set_connect_attr_impl(connection_handle, attribute, value_ptr, string_length)
+        }
+    )
 }
 
 #[cfg(not(windows))]
 fn requires_ansi_transcoding(attribute: SqlInteger) -> bool {
-    matches!(attribute, SQL_ATTR_CURRENT_CATALOG)
+    matches!(
+        attribute,
+        SQL_ATTR_CURRENT_CATALOG | SQL_COPT_SS_VECTOR_TYPE_SUPPORT
+    )
 }
 
 /// # Safety
@@ -163,7 +181,8 @@ unsafe fn sql_set_connect_attr_impl(
 /// `SQL_COPT_SS_ACCESS_TOKEN`, `value_ptr` must point to a four-byte
 /// native-endian length followed by that many readable token bytes. For
 /// `SQL_ATTR_CURRENT_CATALOG`, it must be readable for `string_length` bytes of
-/// UTF-16, or through a NUL terminator when `string_length` is `SQL_NTS`.
+/// UTF-16, or through a NUL terminator when `string_length` is `SQL_NTS`; the
+/// same holds for `SQL_COPT_SS_VECTOR_TYPE_SUPPORT`, where NULL selects off.
 unsafe fn sql_set_connect_attr_w_impl(
     connection_handle: SqlHandle,
     attribute: SqlInteger,
@@ -185,6 +204,9 @@ unsafe fn sql_set_connect_attr_w_impl(
     // The transaction attributes talk to the server, which must not happen while
     // the DBC mutex is held, so they manage their own locking.
     match attribute {
+        SQL_ATTR_ACCESS_MODE => {
+            return super::database_read_only::set_access_mode(dbc, value_ptr as usize as u32);
+        }
         SQL_ATTR_AUTOCOMMIT => return set_autocommit(dbc, value_ptr as usize as u64),
         // Both spellings drive the same session setting. The vendor attribute is
         // the only one that can carry SQL_TXN_SS_SNAPSHOT, because the Driver
@@ -201,8 +223,7 @@ unsafe fn sql_set_connect_attr_w_impl(
         SQL_ATTR_CURRENT_CATALOG => {
             return unsafe { set_current_catalog(dbc, value_ptr, string_length) };
         }
-        // Fans out to every statement on the connection, so it takes statement
-        // locks and must not hold the DBC mutex while doing so.
+        // Manages its own DBC-to-STMT locking; call before taking the outer DBC guard.
         SQL_ATTR_QUERY_TIMEOUT => return set_query_timeout(dbc, value_ptr as usize as u64),
         _ => {}
     }
@@ -212,8 +233,23 @@ unsafe fn sql_set_connect_attr_w_impl(
         return SQL_ERROR;
     };
     free_errors(&mut state);
-
     match attribute {
+        SQL_ATTR_MAX_LENGTH => {
+            let requested = value_ptr as usize;
+            let effective = super::set_stmt_attr::clamp_max_length(requested);
+            state.stmt_max_length = effective;
+            for &raw in &state.statements {
+                // SAFETY: the held DBC lock prevents child handle removal.
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+                stmt.max_length
+                    .store(effective, std::sync::atomic::Ordering::Relaxed);
+            }
+            if effective != requested {
+                post_diag(&mut state, WARN_OPTION_VALUE_CHANGED);
+                return SQL_SUCCESS_WITH_INFO;
+            }
+            SQL_SUCCESS
+        }
         SQL_COPT_SS_ACCESS_TOKEN => {
             // The access token is a pre-connect attribute; reject it once a
             // connection attempt has started. msodbcsql posts HY011 ("attribute
@@ -256,6 +292,30 @@ unsafe fn sql_set_connect_attr_w_impl(
                 }
             }
         }
+        SQL_COPT_SS_VECTOR_TYPE_SUPPORT => {
+            // msodbcsql validates the length before the connection state
+            // (`sqlcmisc.cpp:1686-1688`, then `:2316`).
+            if !value_ptr.is_null()
+                && string_length < 0
+                && string_length != SqlInteger::from(SQL_NTS)
+            {
+                post_diag(&mut state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                return SQL_ERROR;
+            }
+            if state.connection_state != ConnectionState::Disconnected {
+                post_diag(&mut state, ERR_ATTRIBUTE_CANNOT_BE_SET_NOW);
+                return SQL_ERROR;
+            }
+            // SAFETY: the caller's string is readable for `string_length` bytes,
+            // or through its terminator for SQL_NTS; NULL selects the default OFF.
+            let version = unsafe { decode_vector_type_support(value_ptr, string_length) };
+            let Some(version) = version else {
+                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            state.vendor_overrides.vector_type_support = Some(version);
+            SQL_SUCCESS
+        }
         // The attribute forms of Encrypt / TrustServerCertificate /
         // Trusted_Connection. All three are pre-connect only (measured: HY011
         // afterwards, like the access token) and all three override the keyword
@@ -291,6 +351,124 @@ unsafe fn sql_set_connect_attr_w_impl(
             );
             SQL_SUCCESS
         }
+        // The attribute forms of MultiSubnetFailover and
+        // TransparentNetworkIPResolution. msodbcsql handles both in one arm
+        // (`sqlcmisc.cpp`): `HY011` once connected, `HY024` above `SQL_IS_ON`.
+        // MSF overrides its keyword; TNIR off is only a compatibility no-op.
+        SQL_COPT_SS_MULTISUBNET_FAILOVER | SQL_COPT_SS_TNIR => {
+            if state.connection_state != ConnectionState::Disconnected {
+                error!(
+                    attribute,
+                    "SQLSetConnectAttrW: vendor attribute set after connect"
+                );
+                post_sql_error(
+                    &mut state,
+                    SQLSTATE_HY011,
+                    0,
+                    "Attribute must be set before connecting",
+                );
+                return SQL_ERROR;
+            }
+            let value = value_ptr as usize as u64;
+            let Ok(value @ 0..=1) = u32::try_from(value) else {
+                error!(attribute, value, "SQLSetConnectAttrW: invalid on/off value");
+                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            };
+            if attribute == SQL_COPT_SS_TNIR {
+                if value != 0 {
+                    error!("SQLSetConnectAttrW: TNIR is not supported; use MultiSubnetFailover");
+                    post_diag(&mut state, ERR_TNIR_NOT_SUPPORTED);
+                    return SQL_ERROR;
+                }
+                return SQL_SUCCESS;
+            }
+            let overrides = &mut state.vendor_overrides;
+            overrides.multi_subnet_failover = Some(value);
+            debug!(
+                attribute,
+                value, "SQLSetConnectAttrW: vendor override stored"
+            );
+            SQL_SUCCESS
+        }
+        // msodbcsql (`sqlcmisc.cpp:2871`) takes the low DWORD, accepts
+        // 1..=DATACLASSIFICATION_VERSION_MAX and answers HY024 otherwise, with
+        // no connection-state gate: a value set while connected is stored and
+        // requested at the next login.
+        SQL_COPT_SS_DATACLASSIFICATION_VERSION => {
+            // Deliberate truncation, as msodbcsql's static_cast<DWORD>.
+            let version = value_ptr.addr() as u32;
+            match u8::try_from(version) {
+                Ok(version @ 1..=DATACLASSIFICATION_VERSION_MAX) => {
+                    state.data_classification_version = version;
+                    SQL_SUCCESS
+                }
+                _ => {
+                    error!(
+                        version,
+                        "SQLSetConnectAttrW: invalid SQL_COPT_SS_DATACLASSIFICATION_VERSION"
+                    );
+                    post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                    SQL_ERROR
+                }
+            }
+        }
+        SQL_COPT_SS_LONGASMAX => {
+            let value = value_ptr.addr();
+            state.vendor_overrides.long_as_max = Some(value);
+            if let Some(settings) = state.effective_vendor_settings.as_mut() {
+                settings.long_as_max = Some(value);
+            }
+            // Existing prepared handles retain their declarations, as in
+            // msodbcsql. New executions snapshot this setting for their values.
+            SQL_SUCCESS
+        }
+        // Unchecked, as on msodbcsql. `SQLEndTran` reads it as a `BOOL`
+        // (`sqlctran.cpp:43,50`), so only the low 32 bits count.
+        SQL_COPT_SS_AUTOBEGINTXN => {
+            state.auto_begin_txn = value_ptr.addr() as u32 != 0;
+            SQL_SUCCESS
+        }
+        // Settable at any time, before or after connect: it changes only how the
+        // driver reports a substitution, never how the connection is made.
+        //
+        // Only SQL_WARN_NO / SQL_WARN_YES are legal, and anything else is
+        // HY024 (msodbcsql `sqlcmisc.cpp:2473`). Measured on retail 18.6.2.1:
+        // value 7 answers HY024 after connect, but is accepted silently
+        // *before* connect -- `dbcinfotoken.cpp:171` guards a path
+        // SQLSetConnectAttr does not reach. This driver validates in both
+        // states: storing an out-of-range value as "off" would make a typo read
+        // back as a deliberate setting. See parity-deviations entry 23.
+        SQL_COPT_SS_WARN_ON_CP_ERROR => {
+            let value = value_ptr as usize as u64;
+            if value != SQL_WARN_NO && value != SQL_WARN_YES {
+                error!(
+                    value,
+                    "SQLSetConnectAttrW: invalid SQL_COPT_SS_WARN_ON_CP_ERROR value"
+                );
+                post_diag(&mut state, ERR_INVALID_ATTRIBUTE_VALUE);
+                return SQL_ERROR;
+            }
+            state.warn_on_cp_error = value == SQL_WARN_YES;
+            for &raw in &state.statements {
+                // SAFETY: the DBC owns its statements; its lock prevents
+                // removal while the child setting is updated.
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+                let Ok(mut stmt_state) = stmt.inner.lock() else {
+                    error!(
+                        "SQLSetConnectAttrW: stmt mutex poisoned while setting code-page warnings"
+                    );
+                    post_diag(&mut state, ERR_INTERNAL_CONVERSION);
+                    return SQL_ERROR;
+                };
+                stmt_state.text_output.warn_on_loss = state.warn_on_cp_error;
+            }
+            debug!(
+                value,
+                "SQLSetConnectAttrW: warn-on-code-page-error preference stored"
+            );
+            SQL_SUCCESS
+        }
         SQL_ATTR_LOGIN_TIMEOUT => {
             // Integer attribute: the SQLUINTEGER value is passed by value in the
             // pointer slot (not a pointer to it). Store it so SQLDriverConnect
@@ -316,20 +494,26 @@ unsafe fn sql_set_connect_attr_w_impl(
                 SQL_SUCCESS
             }
         }
-        // Standard attributes the Driver Manager sets before connecting. Stored
-        // rather than discarded so `SQLGetConnectAttrW` reports back what was
-        // set; none of them changes behaviour on the wire yet.
-        // TODO: honor these (connection timeout, packet size, access mode).
-        SQL_ATTR_ACCESS_MODE => {
-            state.access_mode = value_ptr as usize as u32;
-            SQL_SUCCESS
-        }
         SQL_ATTR_CONNECTION_TIMEOUT => {
+            // Connection-owned requests use this for request I/O; statement
+            // execution keeps its query timeout. Zero leaves requests unbounded
+            // and selects the 120-second cancellation settlement default.
+            // Publish to execution children here, not on every fetch/GetData call.
             // Shares msodbcsql's clamp with SQL_ATTR_LOGIN_TIMEOUT
             // (`sqlcmisc.cpp:1733-1741`), but names this attribute in the
             // warning rather than reusing msodbcsql's "Login timeout changed".
             let requested = value_ptr as usize as u64;
-            state.connection_timeout = requested.min(MAX_LOGIN_TIMEOUT_SECS) as u32;
+            dbc.set_connection_timeout(requested.min(MAX_LOGIN_TIMEOUT_SECS) as u32);
+            let mut poisoned = false;
+            for &raw in &state.statements {
+                // SAFETY: the DBC lock keeps each child alive during publication.
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+                poisoned |= stmt.refresh_cancel_timeout().is_err();
+            }
+            if poisoned {
+                post_diag(&mut state, ERR_STATEMENT_UNUSABLE);
+                return SQL_ERROR;
+            }
             if requested > MAX_LOGIN_TIMEOUT_SECS {
                 post_diag(&mut state, WARN_CONNECTION_TIMEOUT_CHANGED);
                 SQL_SUCCESS_WITH_INFO
@@ -425,26 +609,17 @@ fn normalize_encrypt(value: u64) -> u32 {
 fn set_query_timeout(dbc: &DbcHandle, requested: u64) -> SqlReturn {
     let (seconds, clamped) = clamp_query_timeout(requested as usize);
 
-    let statements = {
-        let Ok(mut state) = dbc.inner.lock() else {
-            error!("SQLSetConnectAttrW: dbc mutex poisoned");
-            return SQL_ERROR;
-        };
-        free_errors(&mut state);
-        state.stmt_query_timeout = seconds;
-        // Clone so the statement locks below are taken with the DBC mutex
-        // released, matching `close_all_cursors`.
-        state.statements.clone()
+    let Ok(mut state) = dbc.inner.lock() else {
+        error!("SQLSetConnectAttrW: dbc mutex poisoned");
+        return SQL_ERROR;
     };
+    free_errors(&mut state);
+    state.stmt_query_timeout = seconds;
 
     let mut poisoned = false;
-    for stmt_ptr in statements {
-        // SAFETY: every pointer in `statements` came from
-        // `handle_to_raw::<StmtHandle>` and is owned by this DBC.
-        // A concurrent `SQLFreeHandle(SQL_HANDLE_STMT)` could still free it
-        // between the clone above and this call — the same handle-lifetime gap
-        // `close_all_cursors` and `SQLDisconnect` document (see the TODO in
-        // `disconnect.rs`), which refcounted handles will close driver-wide.
+    for &stmt_ptr in &state.statements {
+        // SAFETY: the DBC lock prevents child unregistration and deallocation.
+        // This non-I/O fan-out takes locks in parent-before-child order.
         let stmt = unsafe { handle_from_raw::<StmtHandle>(stmt_ptr) };
         match stmt.inner.lock() {
             Ok(mut stmt_state) => stmt_state.query_timeout = seconds,
@@ -468,10 +643,6 @@ fn set_query_timeout(dbc: &DbcHandle, requested: u64) -> SqlReturn {
         return SQL_SUCCESS;
     };
 
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("SQLSetConnectAttrW: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
     post_diag(&mut state, outcome.0);
     outcome.1
 }
@@ -506,10 +677,51 @@ unsafe fn decode_access_token(value_ptr: SqlPointer) -> Option<String> {
     // guarantees the payload is `dataSize` bytes after the 4-byte length prefix.
     let data = unsafe { std::slice::from_raw_parts(base.add(4), data_size) };
     let units: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     String::from_utf16(&units).ok()
+}
+
+/// Decodes `SQL_COPT_SS_VECTOR_TYPE_SUPPORT`. msodbcsql copies a nonnegative
+/// `StringLength` worth of bytes into a terminated buffer before comparing
+/// (`sqlcmisc.cpp:1657-1683`), so an explicit length bounds the value even
+/// without a terminator, and an odd count rounds down. `SQL_NTS` reads to the
+/// terminator. Either way the value ends at the first NUL, as `_wcsicmp` does.
+///
+/// # Safety
+/// A non-null pointer must be readable for `string_length` bytes, or through a
+/// NUL terminator when `string_length` is `SQL_NTS`.
+unsafe fn decode_vector_type_support(
+    value_ptr: SqlPointer,
+    string_length: SqlInteger,
+) -> Option<mssql_tds::connection::client_context::VectorVersion> {
+    use mssql_tds::connection::client_context::VectorVersion;
+    if value_ptr.is_null() {
+        return Some(VectorVersion::Off);
+    }
+    // Every accepted spelling fits in three WCHARs, so one more unit decides.
+    let mut value = [0_u8; 3];
+    let limit = if string_length == SqlInteger::from(SQL_NTS) {
+        value.len() + 1
+    } else {
+        usize::try_from(string_length).ok()? / size_of::<SqlWChar>()
+    };
+    let mut length = 0;
+    while length < limit {
+        // SAFETY: `length` stays inside the caller's explicit length, or before
+        // its terminator; unaligned reads accept packed application buffers.
+        let unit = unsafe { value_ptr.cast::<u16>().add(length).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        *value.get_mut(length)? = u8::try_from(unit).ok()?;
+        length += 1;
+    }
+    let text = std::str::from_utf8(value.get(..length)?).ok()?;
+    crate::connection::connection_string_parser::vector_type_support(text)
 }
 
 #[cfg(test)]
@@ -523,6 +735,32 @@ mod tests {
     use crate::error::HasDiagnostics;
     use crate::handles::dbc::VendorConnOverrides;
     use crate::test_support::TestHandles;
+
+    #[test]
+    fn code_page_warning_setting_updates_existing_and_new_statements() {
+        let mut h = TestHandles::with_env_dbc_stmt();
+        for value in [SQL_WARN_YES, SQL_WARN_NO] {
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr_w(
+                        h.dbc,
+                        SQL_COPT_SS_WARN_ON_CP_ERROR,
+                        value as usize as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let extra = h.alloc_extra_stmt();
+            for raw in [h.stmt, extra] {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(raw) };
+                assert_eq!(
+                    stmt.inner.lock().unwrap().text_output.warn_on_loss,
+                    value == SQL_WARN_YES
+                );
+            }
+        }
+    }
 
     /// Build a `SQL_COPT_SS_ACCESS_TOKEN` struct the way msodbcsql apps do:
     /// a 4-byte native-endian length followed by UTF-16-LE token bytes.
@@ -581,6 +819,55 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
+    fn ansi_setter_transcodes_preconnect_vector_type_support() {
+        use mssql_tds::connection::client_context::VectorVersion;
+        for (value, length, expected) in [
+            (
+                &b"v2\0"[..],
+                SqlInteger::from(SQL_NTS),
+                Some(VectorVersion::V2),
+            ),
+            (&b"V1-ignored"[..], 2, Some(VectorVersion::V1)),
+            (
+                &b"off\0"[..],
+                SqlInteger::from(SQL_NTS),
+                Some(VectorVersion::Off),
+            ),
+        ] {
+            let h = TestHandles::with_env_dbc();
+            let ret = unsafe {
+                sql_set_connect_attr(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    value.as_ptr() as SqlPointer,
+                    length,
+                )
+            };
+            assert_eq!(ret, SQL_SUCCESS, "{value:?}");
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .vendor_overrides
+                    .vector_type_support,
+                expected
+            );
+        }
+        let h = TestHandles::with_env_dbc();
+        let ret = unsafe {
+            sql_set_connect_attr(
+                h.dbc,
+                SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                c"bad".as_ptr() as SqlPointer,
+                SqlInteger::from(SQL_NTS),
+            )
+        };
+        assert_eq!(ret, SQL_ERROR);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
     fn ansi_setter_respects_explicit_byte_length() {
         let h = TestHandles::with_env_dbc();
         let catalog = b"tempdb-not-part-of-value";
@@ -633,6 +920,169 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.access_token.as_deref(), Some(jwt));
+    }
+
+    #[test]
+    fn vector_attribute_wide_string_roundtrip_and_invalid_value_preserves_option() {
+        use crate::api::exports::{SQLGetConnectAttrW, SQLSetConnectAttrW};
+        use crate::api::odbc_types::SQL_NTS;
+        let h = TestHandles::with_env_dbc();
+        for (text, expected) in [("V1", 1_u32), ("v2", 2), ("oFf", 0)] {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        wide.as_ptr() as SqlPointer,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let invalid = [u16::from(b'b'), u16::from(b'a'), u16::from(b'd'), 0];
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        invalid.as_ptr() as SqlPointer,
+                        SqlInteger::from(SQL_NTS),
+                    )
+                },
+                SQL_ERROR
+            );
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records[0].sql_state,
+                SQLSTATE_HY024
+            );
+            let mut value = u32::MAX;
+            let mut length = 0;
+            assert_eq!(
+                unsafe {
+                    SQLGetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                        (&mut value as *mut u32).cast(),
+                        0,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, length), (expected, 4));
+        }
+        assert_eq!(
+            unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert_eq!(
+            dbc.inner
+                .lock()
+                .unwrap()
+                .vendor_overrides
+                .vector_type_support,
+            Some(mssql_tds::connection::client_context::VectorVersion::Off)
+        );
+    }
+
+    /// msodbcsql copies a nonnegative `StringLength` worth of bytes before
+    /// comparing (`sqlcmisc.cpp:1657-1688`), so the value need not be
+    /// terminated and anything past the length is ignored.
+    #[test]
+    fn vector_attribute_honours_an_explicit_string_length() {
+        use crate::api::exports::SQLSetConnectAttrW;
+        use mssql_tds::connection::client_context::VectorVersion;
+        let units = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
+        let cases: [(&str, SqlInteger, Option<VectorVersion>); 7] = [
+            ("v2x", 4, Some(VectorVersion::V2)),
+            ("offx", 6, Some(VectorVersion::Off)),
+            ("v1", 4, Some(VectorVersion::V1)),
+            ("v2x", 5, Some(VectorVersion::V2)),
+            ("v1\0x", 8, Some(VectorVersion::V1)),
+            ("v2", 2, None),
+            ("v2", 0, None),
+        ];
+        for (text, length, expected) in cases {
+            let h = TestHandles::with_env_dbc();
+            // Exactly the given units on the heap, unterminated, so Miri
+            // reports any read past them.
+            let value = units(text).into_boxed_slice();
+            let rc = unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    value.as_ptr() as SqlPointer,
+                    length,
+                )
+            };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            match expected {
+                Some(version) => {
+                    assert_eq!(rc, SQL_SUCCESS, "{text:?} / {length}");
+                    assert_eq!(state.vendor_overrides.vector_type_support, Some(version));
+                }
+                None => {
+                    assert_eq!(rc, SQL_ERROR, "{text:?} / {length}");
+                    assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY024);
+                }
+            }
+        }
+
+        // Any other negative length is HY090, before the connection state.
+        for connected in [false, true] {
+            let h = TestHandles::with_env_dbc();
+            if connected {
+                h.mark_dbc_connected();
+            }
+            let value = units("v2");
+            let rc = unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    value.as_ptr() as SqlPointer,
+                    -7,
+                )
+            };
+            assert_eq!(rc, SQL_ERROR);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records[0].sql_state,
+                SQLSTATE_HY090,
+                "connected={connected}"
+            );
+        }
+    }
+
+    #[test]
+    fn vector_attribute_postconnect_is_hy011_without_reading_pointer() {
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_VECTOR_TYPE_SUPPORT,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            },
+            SQL_ERROR
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY011);
+        assert_eq!(state.vendor_overrides.vector_type_support, None);
     }
 
     #[test]
@@ -703,7 +1153,7 @@ mod tests {
     /// A statement attribute aimed at a connection is `HYC00`, not `HY092`:
     /// msodbcsql accepts the ODBC 2.x statement options here and fans them out
     /// to every statement (`SQL_ATTR_MAX_ROWS` = 1). This driver implements the
-    /// fan-out only for `SQL_ATTR_QUERY_TIMEOUT`.
+    /// fan-out for `SQL_ATTR_QUERY_TIMEOUT` and `SQL_ATTR_MAX_LENGTH`.
     #[test]
     fn statement_option_on_a_connection_reports_not_implemented() {
         let h = TestHandles::with_env_dbc();
@@ -747,6 +1197,105 @@ mod tests {
         let later = h.alloc_extra_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(later) };
         assert_eq!(stmt.inner.lock().unwrap().query_timeout, 17);
+    }
+
+    #[test]
+    fn query_timeout_fan_out_excludes_statement_allocation_and_free() {
+        use std::sync::{TryLockError, mpsc};
+        use std::time::{Duration, Instant};
+
+        struct WaitForRelease(mpsc::Receiver<()>);
+        impl Drop for WaitForRelease {
+            fn drop(&mut self) {
+                let _ = self.0.recv();
+            }
+        }
+
+        for freeing in [false, true] {
+            std::thread::scope(|scope| {
+                let (handles_tx, handles_rx) = mpsc::channel();
+                let (start_tx, start_rx) = mpsc::channel();
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let churn = scope.spawn(move || {
+                    let mut h = TestHandles::with_env_dbc();
+                    // On panic too, wait until the nested setter scope has joined
+                    // before TestHandles can release any statement or its DBC.
+                    let _release = WaitForRelease(release_rx);
+                    h.mark_dbc_connected();
+                    let first = h.alloc_extra_stmt();
+                    let blocked = h.alloc_extra_stmt();
+                    handles_tx
+                        .send((h.dbc as usize, first as usize, blocked as usize))
+                        .unwrap();
+                    if start_rx.recv().is_err() {
+                        return;
+                    }
+                    started_tx.send(()).unwrap();
+                    let result = if freeing {
+                        (h.free_extra_stmt(first), None)
+                    } else {
+                        let new = h.alloc_extra_stmt();
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(new) };
+                        (SQL_SUCCESS, Some(stmt.inner.lock().unwrap().query_timeout))
+                    };
+                    done_tx.send(result).unwrap();
+                });
+                let (dbc_raw, first_raw, blocked_raw) =
+                    handles_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(dbc_raw as SqlHandle) };
+                let blocked = unsafe { handle_from_raw::<StmtHandle>(blocked_raw as SqlHandle) };
+                let (protected, early, setter_result, propagated) = std::thread::scope(|scope| {
+                    // This guard drops before the nested scope joins on unwind.
+                    let guard = blocked.inner.lock().unwrap();
+                    let setter = scope.spawn(move || unsafe {
+                        sql_set_connect_attr_w(
+                            dbc_raw as SqlHandle,
+                            SQL_ATTR_QUERY_TIMEOUT,
+                            17usize as SqlPointer,
+                            0,
+                        )
+                    });
+
+                    // The first update proves fan-out entered; the second lock keeps
+                    // it parked. Free only the already-visited child, safe on baseline too.
+                    {
+                        let first =
+                            unsafe { handle_from_raw::<StmtHandle>(first_raw as SqlHandle) };
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while first.inner.lock().unwrap().query_timeout != 17 {
+                            assert!(
+                                Instant::now() < deadline,
+                                "setter did not enter fan-out before the setup deadline"
+                            );
+                            std::thread::yield_now();
+                        }
+                    }
+                    let protected = matches!(dbc.inner.try_lock(), Err(TryLockError::WouldBlock));
+                    start_tx.send(()).unwrap();
+                    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let early = done_rx.recv_timeout(Duration::from_millis(50));
+                    drop(guard);
+                    let setter_result = setter.join().unwrap();
+                    let propagated = blocked.inner.lock().unwrap().query_timeout;
+                    (protected, early, setter_result, propagated)
+                });
+                let churn_result = early
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+                release_tx.send(()).unwrap();
+                churn.join().unwrap();
+
+                assert!(protected, "fan-out released its child-lifetime guard");
+                assert!(early.is_err(), "child allocation/free escaped fan-out");
+                assert_eq!(setter_result, SQL_SUCCESS);
+                assert_eq!(propagated, 17);
+                assert_eq!(churn_result.0, SQL_SUCCESS);
+                assert_eq!(churn_result.1, if freeing { None } else { Some(17) });
+            });
+        }
     }
 
     #[test]
@@ -812,6 +1361,57 @@ mod tests {
     }
 
     #[test]
+    fn code_page_warning_fan_out_reports_a_poisoned_statement() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _guard = stmt.inner.lock().unwrap();
+                        panic!("poison the statement lock");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+        assert_eq!(
+            unsafe {
+                sql_set_connect_attr_w(
+                    h.dbc,
+                    SQL_COPT_SS_WARN_ON_CP_ERROR,
+                    SQL_WARN_YES as SqlPointer,
+                    0,
+                )
+            },
+            SQL_ERROR
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.warn_on_cp_error);
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INTERNAL_CONVERSION.state
+        );
+        stmt.inner.clear_poison();
+        drop(state);
+        assert_eq!(
+            unsafe {
+                sql_set_connect_attr_w(
+                    h.dbc,
+                    SQL_COPT_SS_WARN_ON_CP_ERROR,
+                    SQL_WARN_YES as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert!(stmt.inner.lock().unwrap().text_output.warn_on_loss);
+        assert!(dbc.inner.lock().unwrap().diag_records.is_empty());
+    }
+
+    #[test]
     fn query_timeout_fails_cleanly_on_a_poisoned_connection() {
         let h = TestHandles::with_env_dbc();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
@@ -835,7 +1435,7 @@ mod tests {
         };
         assert_eq!(ret, SQL_SUCCESS);
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert_eq!(dbc.inner.lock().unwrap().connection_timeout, 0);
+        assert_eq!(dbc.connection_timeout(), 0);
     }
 
     #[test]
@@ -920,7 +1520,7 @@ mod tests {
         assert_eq!(ret, SQL_SUCCESS_WITH_INFO);
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let state = dbc.inner.lock().unwrap();
-        assert_eq!(state.connection_timeout, MAX_LOGIN_TIMEOUT_SECS as u32);
+        assert_eq!(dbc.connection_timeout(), MAX_LOGIN_TIMEOUT_SECS as u32);
 
         let record = &state.diag_records()[0];
         assert_eq!(record.sql_state, SQLSTATE_01S02);
@@ -1096,7 +1696,7 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.access_mode, 1);
-        assert_eq!(state.connection_timeout, 30);
+        assert_eq!(dbc.connection_timeout(), 30);
         assert_eq!(state.packet_size, 16384);
     }
 
@@ -1192,7 +1792,7 @@ mod tests {
     #[test]
     fn setting_the_current_isolation_level_again_is_a_no_op() {
         // Matches the same-value short-circuit autocommit uses
-        // (`sqlcmisc.cpp:1720`): no cursor sweep and no round trip.
+        // (`sqlcmisc.cpp:1720`): no round trip.
         let h = TestHandles::with_env_dbc();
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         h.mark_dbc_connected();
@@ -1281,15 +1881,128 @@ mod tests {
         }
     }
 
+    /// msodbcsql rejects anything above `SQL_IS_ON` for MSF with `HY024`
+    /// (`sqlcmisc.cpp`), unlike the folding attributes above.
+    #[test]
+    fn multi_subnet_failover_accepts_only_on_and_off() {
+        let attribute = SQL_COPT_SS_MULTISUBNET_FAILOVER;
+        for (raw, expected) in [(0usize, Some(0u32)), (1, Some(1)), (2, None), (7, None)] {
+            let h = TestHandles::with_env_dbc();
+            let ret = unsafe { sql_set_connect_attr_w(h.dbc, attribute, raw as SqlPointer, 0) };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            let stored = state.vendor_overrides.multi_subnet_failover;
+            assert_eq!(stored, expected, "attribute {attribute} value {raw}");
+            if expected.is_some() {
+                assert_eq!(ret, SQL_SUCCESS, "attribute {attribute} value {raw}");
+            } else {
+                assert_eq!(ret, SQL_ERROR, "attribute {attribute} value {raw}");
+                assert_eq!(
+                    state.diag_records()[0].sql_state,
+                    ERR_INVALID_ATTRIBUTE_VALUE.state,
+                    "attribute {attribute} value {raw}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tnir_only_accepts_off_without_changing_msf() {
+        use crate::api::exports::SQLSetConnectAttrW;
+
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(
+            unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_MULTISUBNET_FAILOVER,
+                    1usize as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        for (raw, expected) in [
+            (0usize, None),
+            (1, Some(SQLSTATE_HYC00)),
+            (2, Some(SQLSTATE_HY024)),
+        ] {
+            let rc = unsafe { SQLSetConnectAttrW(h.dbc, SQL_COPT_SS_TNIR, raw as SqlPointer, 0) };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.vendor_overrides.multi_subnet_failover, Some(1));
+            if let Some(state_code) = expected {
+                assert_eq!(rc, SQL_ERROR);
+                assert_eq!(state.diag_records()[0].sql_state, state_code);
+            } else {
+                assert_eq!(rc, SQL_SUCCESS);
+            }
+        }
+    }
+
+    /// `SQL_COPT_SS_WARN_ON_CP_ERROR` is a reporting preference, not a
+    /// connection property, so it is settable in either state; only
+    /// `SQL_WARN_YES` turns it on and anything outside the pair is `HY024`,
+    /// matching msodbcsql (measured on retail 18.6.2.1 post-connect). See
+    /// parity-deviations entry 23 (AB#47598).
+    #[test]
+    fn warn_on_cp_error_accepts_only_the_two_legal_values() {
+        for (raw, expected) in [(0usize, Some(false)), (1, Some(true)), (2, None), (7, None)] {
+            let h = TestHandles::with_env_dbc();
+            let ret = unsafe {
+                sql_set_connect_attr_w(h.dbc, SQL_COPT_SS_WARN_ON_CP_ERROR, raw as SqlPointer, 0)
+            };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            match expected {
+                Some(stored) => {
+                    assert_eq!(ret, SQL_SUCCESS, "value {raw}");
+                    assert_eq!(state.warn_on_cp_error, stored, "value {raw}");
+                }
+                None => {
+                    assert_eq!(ret, SQL_ERROR, "value {raw}");
+                    assert_eq!(
+                        state.diag_records()[0].sql_state,
+                        ERR_INVALID_ATTRIBUTE_VALUE.state,
+                        "value {raw}"
+                    );
+                    assert!(
+                        !state.warn_on_cp_error,
+                        "a rejected value must not change the setting"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Unlike the vendor attributes above, this one is accepted after connect:
+    /// it changes nothing about the session, only what the driver reports.
+    #[test]
+    fn warn_on_cp_error_is_settable_after_connect() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner.lock().unwrap().connection_state = ConnectionState::Connected;
+
+        let ret = unsafe {
+            sql_set_connect_attr_w(h.dbc, SQL_COPT_SS_WARN_ON_CP_ERROR, 1usize as SqlPointer, 0)
+        };
+        assert_eq!(ret, SQL_SUCCESS);
+        assert!(dbc.inner.lock().unwrap().warn_on_cp_error);
+    }
+
     #[test]
     fn vendor_attributes_after_connect_are_rejected() {
         // These select the transport and the credential, both fixed by the
         // handshake, so a late set could never apply. Measured against
         // msodbcsql: post-connect sets in the vendor band return HY011.
+        // MultiSubnetFailover and TNIR share msodbcsql's `HY011` arm
+        // (`sqlcmisc.cpp`).
         for attribute in [
             SQL_COPT_SS_ENCRYPT,
             SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
             SQL_COPT_SS_INTEGRATED_SECURITY,
+            SQL_COPT_SS_MULTISUBNET_FAILOVER,
+            SQL_COPT_SS_TNIR,
         ] {
             let h = TestHandles::with_env_dbc();
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };

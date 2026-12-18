@@ -6,7 +6,7 @@
 //
 // Verifies:
 //   1.  NullHandle                        - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2.  FreshStatementReturnsSequenceError- no active stmt → HY010
+//   2.  FreshStatementReturnsSequenceError- no active stmt → DM HY010
 //   3.  InvalidColumnOrdinal              - column 0 and past-end → 07009
 //   4.  UnknownFieldIdentifier            - unreported field id → HY091
 //   5.  DescCountIgnoresColumnNumber      - SQL_DESC_COUNT describes the result set
@@ -39,41 +39,40 @@
 //   32. VariantExactNumericsReportNumeric - decimal/numeric/money/smallmoney → SQL_C_NUMERIC
 //   33. VariantDecimalStillDeliversAsCharacter - the SQL_C_CHAR read after the attribute
 //   34. VariantBaseTypesMatchMsodbcsql    - every measured-parity base type
+//   35. NameIsReportedWhileTheCursorIsOpen - alias name in both type-name fields
+//   36. NameIsReportedOnceTheRowsAreRead  - the idle session reads the names
+//   37. TypeCreatedAfterTheReadIsNamedAfterADatabaseChange - re-read on a database change
+//   38. LookupOnTheSessionBeginsNoImplicitTransaction - the application's setting is kept
+//   39. UnicodeNamesAndByteLengths - Unicode metadata fields and byte-counted lengths
+//   40. NoColumnResultIsNotCursorSpecification - result without columns: count 0, fields → 07005
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
+#include "odbc_sql_server_types.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <iterator>
 #include <string>
+#include <vector>
 
-// SQL Server-specific identifiers not in standard <sqlext.h>.
-#ifndef SQL_CA_SS_VARIANT_TYPE
-#define SQL_CA_SS_VARIANT_TYPE (1215)
-#endif
-#ifndef SQL_SS_VARIANT
-#define SQL_SS_VARIANT (-150)
-#endif
-#ifndef SQL_SS_UDT
-#define SQL_SS_UDT (-151)
-#endif
-#ifndef SQL_CA_SS_UDT_CATALOG_NAME
-#define SQL_CA_SS_UDT_CATALOG_NAME (1218)
-#endif
-#ifndef SQL_CA_SS_UDT_SCHEMA_NAME
-#define SQL_CA_SS_UDT_SCHEMA_NAME (1219)
-#endif
-#ifndef SQL_CA_SS_UDT_TYPE_NAME
-#define SQL_CA_SS_UDT_TYPE_NAME (1220)
-#endif
-#ifndef SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME
-#define SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME (1221)
-#endif
-#ifndef SQL_C_SS_TIME2
-#define SQL_C_SS_TIME2 0x4000
-#endif
-#ifndef SQL_C_SS_TIMESTAMPOFFSET
-#define SQL_C_SS_TIMESTAMPOFFSET 0x4001
-#endif
+namespace {
+
+std::basic_string<SQLWCHAR> ToSqlWString(const std::u16string& value) {
+    return {value.begin(), value.end()};
+}
+
+std::u16string FromSqlWString(const SQLWCHAR* value, size_t capacity) {
+    std::u16string result;
+    for (size_t i = 0; i < capacity && value[i] != 0; ++i) {
+        result.push_back(static_cast<char16_t>(value[i]));
+    }
+    return result;
+}
+
+} // namespace
 
 class ColAttributeLiveTest : public ODBCTest {
 protected:
@@ -83,6 +82,21 @@ protected:
             FAIL() << "No connection configured – set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
         }
         Connect();
+    }
+};
+
+class UnicodeColAttributeLiveTest : public ColAttributeLiveTest {
+protected:
+    std::u16string table_name_;
+
+    void TearDown() override {
+        if (stmt_ != SQL_NULL_HSTMT && !table_name_.empty()) {
+            SQLCloseCursor(stmt_);
+            std::basic_string<SQLWCHAR> drop =
+                ToSqlWString(u"DROP TABLE IF EXISTS [" + table_name_ + u"]");
+            SQLExecDirectW(stmt_, drop.data(), SQL_NTS);
+        }
+        ColAttributeLiveTest::TearDown();
     }
 };
 
@@ -100,6 +114,12 @@ protected:
     }
 };
 
+// Single and CrossThread only: SetUp sets SQL_ATTR_ODBC_VERSION, and SharedEnv
+// and SharedStmt lend an ENV that already has a connection, on which the Driver
+// Manager refuses that with HY010 (measured on both drivers).
+constexpr unsigned kColAttributeOdbc3Modes =
+    odbc_concurrency::kSingle | odbc_concurrency::kCrossThread;
+
 // Reads a numeric attribute, asserting the call succeeded.
 static SQLLEN NumericAttr(SQLHSTMT stmt, SQLUSMALLINT col, SQLUSMALLINT field) {
     SQLLEN value = -1;
@@ -116,6 +136,20 @@ static std::string TextAttr(SQLHSTMT stmt, SQLUSMALLINT col, SQLUSMALLINT field)
         SQLColAttribute(stmt, col, field, value, sizeof(value), &length, nullptr);
     EXPECT_TRUE(SQL_SUCCEEDED(rc)) << "field " << field;
     return ODBCTestUtils::ToNarrow(SqlTString(value));
+}
+
+// Runs a single-value integer query on |stmt| and closes its cursor.
+static SQLINTEGER ScalarInt(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString wide = ODBCTestUtils::ToSqlTStr(sql);
+    EXPECT_SQL_OK(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(wide.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt);
+    EXPECT_SQL_OK(SQLFetch(stmt), SQL_HANDLE_STMT, stmt);
+    SQLINTEGER value = -1;
+    SQLLEN indicator = 0;
+    EXPECT_SQL_OK(SQLGetData(stmt, 1, SQL_C_SLONG, &value, sizeof(value), &indicator),
+                  SQL_HANDLE_STMT, stmt);
+    SQLCloseCursor(stmt);
+    return value;
 }
 
 static void ExpectVariantType(SQLHSTMT stmt, SQLUSMALLINT col, SQLLEN expected) {
@@ -143,29 +177,63 @@ TEST(ColAttributeTest, NullHandle) {
     EXPECT_EQ(SQL_INVALID_HANDLE, rc);
 }
 
-TEST_F(ColAttributeLiveTest, FreshStatementReturnsSequenceError) {
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report HY007; the unit tests in
+// src/api/col_attribute.rs and src/api/cancel.rs cover that path.
+ODBC_TEST_F_MODES(ColAttributeLiveTest, FreshStatementReturnsSequenceError,
+                  odbc_concurrency::kAllModes) {
     SQLLEN value = 0;
+    // The DM's HY010 is cleaned up before unixODBC takes its statement lock.
+    std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
     SQLRETURN rc =
         SQLColAttribute(stmt_, 1, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
     EXPECT_EQ(SQL_ERROR, rc);
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY010");
+    SQLULEN timeout = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, InvalidColumnOrdinal) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, InvalidColumnOrdinal, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1 AS INT) AS c1");
-    for (SQLUSMALLINT col : {static_cast<SQLUSMALLINT>(0), static_cast<SQLUSMALLINT>(2)}) {
-        SQLLEN value = 0;
-        SQLRETURN rc =
-            SQLColAttribute(stmt_, col, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
-        EXPECT_EQ(SQL_ERROR, rc) << "column " << col;
-        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    {
+        // unixODBC posts column 0's 07009 itself; see FreshStatementReturnsSequenceError.
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        for (SQLUSMALLINT col : {static_cast<SQLUSMALLINT>(0), static_cast<SQLUSMALLINT>(2)}) {
+            SQLLEN value = 0;
+            SQLRETURN rc =
+                SQLColAttribute(stmt_, col, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
+            EXPECT_EQ(SQL_ERROR, rc) << "column " << col;
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+        }
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
     }
     SQLCloseCursor(stmt_);
 }
 
+// A result without columns is not a cursor specification: both drivers count
+// zero columns and report 07005 for a column field (msodbcsql's
+// SQLColAttributeW, sqlcdesc.cpp). Both Driver Managers pass these calls to
+// the driver: unixODBC leaves a statement executed successfully in S5
+// (DriverManager/SQLExecDirect.c).
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NoColumnResultIsNotCursorSpecification,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("DECLARE @unused INT");
+    EXPECT_EQ(0, NumericAttr(stmt_, 1, SQL_DESC_COUNT));
+    for (SQLUSMALLINT col : {static_cast<SQLUSMALLINT>(1), static_cast<SQLUSMALLINT>(2)}) {
+        SQLLEN value = 0;
+        SQLRETURN rc =
+            SQLColAttribute(stmt_, col, SQL_DESC_CONCISE_TYPE, nullptr, 0, nullptr, &value);
+        EXPECT_EQ(SQL_ERROR, rc) << "column " << col;
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07005");
+    }
+}
+
 // An identifier this driver does not report is rejected rather than answered
 // with a silent zero. msodbcsql reports a wider set, so only compare our leg.
-TEST_F(ColAttributeLiveTest, UnknownFieldIdentifier) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, UnknownFieldIdentifier, odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect("SELECT CAST(1 AS INT) AS c1");
     SQLLEN value = 0;
@@ -177,14 +245,14 @@ TEST_F(ColAttributeLiveTest, UnknownFieldIdentifier) {
 
 // SQL_DESC_COUNT describes the result set, so it answers for a column number
 // that would otherwise be out of range.
-TEST_F(ColAttributeLiveTest, DescCountIgnoresColumnNumber) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, DescCountIgnoresColumnNumber, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS a, 2 AS b, 3 AS c");
     EXPECT_EQ(3, NumericAttr(stmt_, 1, SQL_DESC_COUNT));
     EXPECT_EQ(3, NumericAttr(stmt_, 99, SQL_DESC_COUNT));
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, ConciseTypePerColumnType) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, ConciseTypePerColumnType, odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(1 AS INT) AS i, CAST('a' AS VARCHAR(10)) AS v,"
         " CAST(N'b' AS NVARCHAR(10)) AS n, CAST(1.5 AS DECIMAL(10,2)) AS d");
@@ -195,10 +263,159 @@ TEST_F(ColAttributeLiveTest, ConciseTypePerColumnType) {
     SQLCloseCursor(stmt_);
 }
 
+// Alias types are numbered per database, so COLMETADATA names one only by its
+// UserType. msodbcsql reads the names from systypes when an alias-typed column
+// is first described and after each database change (sqlccmd.cpp
+// RefreshShilohUDTCache), on the session when it is idle and on a separate
+// login while rows are pending, and reports them for both type-name fields
+// (sqlcdesc.cpp GetIRDField).
+class AliasTypeLiveTest : public ColAttributeLiveTest {
+protected:
+    void TearDown() override {
+        SQLCloseCursor(stmt_);
+        // A transaction left open by a failed run would roll the drops back at
+        // disconnect.
+        ExecDirectIgnoreError("IF @@TRANCOUNT > 0 ROLLBACK; SET IMPLICIT_TRANSACTIONS OFF");
+        for (const std::string& name : typeNames_) {
+            ExecDirectIgnoreError("DROP TYPE dbo." + name);
+        }
+        ColAttributeLiveTest::TearDown();
+    }
+
+    std::string CreateAliasType() {
+        // Concurrent workers share the database, so the time alone could repeat.
+        static std::atomic<unsigned> sequence{0};
+        const std::string name =
+            "mssqlrs_alias_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
+            std::to_string(sequence++);
+        ExecDirect("CREATE TYPE dbo." + name + " FROM varchar(17)");
+        typeNames_.push_back(name);
+        return name;
+    }
+
+    // CAST accepts only system types (error 243), so the rows come from a
+    // table variable declared with the alias type.
+    void SelectAliasColumn(const std::string& typeName) {
+        ExecDirect("SET NOCOUNT ON;"
+                   " DECLARE @t TABLE (alias_col " + typeName + ", base_col varchar(5));"
+                   " INSERT @t VALUES ('first', 'x'), ('second', 'y');"
+                   " SELECT alias_col, base_col FROM @t ORDER BY base_col");
+    }
+
+    void FetchAliasValues() {
+        for (const char* expected : {"first", "second"}) {
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLCHAR value[32] = {};
+            SQLLEN valueLen = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, value, sizeof(value), &valueLen),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_STREQ(expected, reinterpret_cast<const char*>(value));
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    }
+
+    void SetCatalog(const std::string& name) {
+        SqlTString catalog = ODBCTestUtils::ToSqlTStr(name);
+        ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, SQL_ATTR_CURRENT_CATALOG,
+                                        const_cast<SQLTCHAR*>(catalog.c_str()), SQL_NTS),
+                      SQL_HANDLE_DBC, dbc_);
+    }
+
+private:
+    std::vector<std::string> typeNames_;
+};
+
+// Not /SharedEnv or /SharedDbc: concurrent CREATE and DROP TYPE from other
+// workers deadlock the best-effort systypes lookup (error 1205), which then
+// falls back to the base type name. msodbcsql fails the same way at 8 x 20.
+constexpr unsigned kAliasTypeModes =
+    odbc_concurrency::kSingle | odbc_concurrency::kCrossThread | odbc_concurrency::kSharedStmt;
+
+// The first description happens with the cursor's rows pending, so the names
+// are read without touching the session that is serving them.
+//
+// Skipped under comparison: parity-deviations entry 31. msodbcsql's separate
+// login takes neither the session's encryption settings nor its DSN's, so
+// against a server that forces encryption with a certificate the client trusts
+// only through TrustServerCertificate, as CI's does, its lookup fails and the
+// column keeps its base type name. Where that login succeeds, msodbcsql 18.6.2.1
+// reports the alias name too.
+ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedWhileTheCursorIsOpen, kAliasTypeModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+    const std::string typeName = CreateAliasType();
+    SelectAliasColumn(typeName);
+
+    EXPECT_EQ(typeName, TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+    EXPECT_EQ(typeName, TextAttr(stmt_, 1, SQL_DESC_LOCAL_TYPE_NAME));
+    EXPECT_EQ("varchar", TextAttr(stmt_, 2, SQL_DESC_TYPE_NAME));
+    EXPECT_EQ("varchar", TextAttr(stmt_, 2, SQL_DESC_LOCAL_TYPE_NAME));
+    FetchAliasValues();
+}
+
+// Once every row has been read the session is idle and answers itself.
+ODBC_TEST_F_MODES(AliasTypeLiveTest, NameIsReportedOnceTheRowsAreRead, kAliasTypeModes) {
+    const std::string typeName = CreateAliasType();
+    SelectAliasColumn(typeName);
+    FetchAliasValues();
+
+    EXPECT_EQ(typeName, TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+    EXPECT_EQ(typeName, TextAttr(stmt_, 1, SQL_DESC_LOCAL_TYPE_NAME));
+}
+
+// No supported server sends the "Type added." message msodbcsql also watches
+// for (sqlcerr.cpp), so a type created after the read keeps its base type name
+// until a database change, even one that returns to the same database. Each
+// column is described after its rows are read, so both drivers read the names
+// on the session.
+ODBC_TEST_F_MODES(AliasTypeLiveTest, TypeCreatedAfterTheReadIsNamedAfterADatabaseChange,
+                  kAliasTypeModes) {
+    const std::string earlier = CreateAliasType();
+    SelectAliasColumn(earlier);
+    FetchAliasValues();
+    EXPECT_EQ(earlier, TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+    SQLCloseCursor(stmt_);
+
+    const std::string later = CreateAliasType();
+    SelectAliasColumn(later);
+    FetchAliasValues();
+    EXPECT_EQ("varchar", TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+    SQLCloseCursor(stmt_);
+
+    const std::string database = ODBCTestConfig::Instance().Database();
+    SetCatalog(database == "master" ? "tempdb" : "master");
+    SetCatalog(database);
+    SelectAliasColumn(later);
+    FetchAliasValues();
+    EXPECT_EQ(later, TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+}
+
+// The application can enable implicit transactions itself. msodbcsql reads the
+// names inside sp_executesql with the option turned off there (sqlcstr.cpp
+// g_szSqlUdtQuery), so the lookup on the idle session neither begins a
+// transaction nor changes the application's setting.
+ODBC_TEST_F_MODES(AliasTypeLiveTest, LookupOnTheSessionBeginsNoImplicitTransaction,
+                  kAliasTypeModes) {
+    const std::string typeName = CreateAliasType();
+    SelectAliasColumn(typeName);
+    FetchAliasValues();
+
+    SQLHSTMT other = AllocStmt();
+    SqlTString implicitOn = ODBCTestUtils::ToSqlTStr("SET IMPLICIT_TRANSACTIONS ON");
+    ASSERT_SQL_OK(SQLExecDirect(other, const_cast<SQLTCHAR*>(implicitOn.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, other);
+    ASSERT_EQ(0, ScalarInt(other, "SELECT @@TRANCOUNT"));
+
+    EXPECT_EQ(typeName, TextAttr(stmt_, 1, SQL_DESC_TYPE_NAME));
+
+    EXPECT_EQ(0, ScalarInt(other, "SELECT @@TRANCOUNT"));
+    EXPECT_EQ(2, ScalarInt(other, "SELECT @@OPTIONS & 2"));
+}
+
 // Matches retail msodbcsql 18.6.2.1. GetIRDField in
 // Sql/Ntdbms/sqlncli/odbc/sqlcdesc.cpp copies these four UDT name-pool entries,
 // keeps SQL_DESC_TYPE_NAME as "udt", and returns empty entries for non-UDT columns.
-TEST_F(ColAttributeLiveTest, ClrUdtDescriptorFields) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, ClrUdtDescriptorFields, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(NULL AS geography) AS geography_col, "
                "CAST(NULL AS geometry) AS geometry_col, "
                "CAST(NULL AS hierarchyid) AS hierarchyid_col");
@@ -249,7 +466,8 @@ TEST_F(ColAttributeLiveTest, ClrUdtDescriptorFields) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, ClrUdtIdentityFieldsAreEmptyForNonUdtColumns) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, ClrUdtIdentityFieldsAreEmptyForNonUdtColumns,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1 AS int)");
 
     for (SQLUSMALLINT field : {
@@ -263,7 +481,7 @@ TEST_F(ColAttributeLiveTest, ClrUdtIdentityFieldsAreEmptyForNonUdtColumns) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, TypeNameAndRadix) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, TypeNameAndRadix, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1 AS INT) AS i, CAST(1.5 AS FLOAT) AS f,"
                " CAST('a' AS VARCHAR(10)) AS v");
 
@@ -281,7 +499,7 @@ TEST_F(ColAttributeLiveTest, TypeNameAndRadix) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, PrecisionScaleAndNullable) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, PrecisionScaleAndNullable, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1.5 AS DECIMAL(10,2)) AS d,"
                " CAST(NULL AS INT) AS n");
     EXPECT_EQ(10, NumericAttr(stmt_, 1, SQL_DESC_PRECISION));
@@ -294,7 +512,8 @@ TEST_F(ColAttributeLiveTest, PrecisionScaleAndNullable) {
 // SQL_DESC_UNSIGNED is SQL_FALSE only for the signed numeric types. Every
 // nonnumeric column is "unsigned" by the ODBC definition, which is the opposite
 // of the intuitive reading and the easiest field to get backwards.
-TEST_F(ColAttributeLiveTest, UnsignedIsFalseOnlyForSignedNumerics) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, UnsignedIsFalseOnlyForSignedNumerics,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(1 AS TINYINT) AS c1, CAST(1 AS SMALLINT) AS c2,"
         "       CAST(1 AS INT) AS c3, CAST(1 AS BIGINT) AS c4,"
@@ -321,7 +540,7 @@ TEST_F(ColAttributeLiveTest, UnsignedIsFalseOnlyForSignedNumerics) {
 // Display size is the rendered width, not the column size: an int needs a
 // character for the sign, a GUID renders as 36, and binary renders as two hex
 // characters per byte.
-TEST_F(ColAttributeLiveTest, DisplaySizeIsRenderedWidth) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, DisplaySizeIsRenderedWidth, odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(1 AS INT) AS c1, CAST(1 AS TINYINT) AS c2,"
         "       CAST(1 AS SMALLINT) AS c3, CAST(1 AS BIGINT) AS c4,"
@@ -345,7 +564,8 @@ TEST_F(ColAttributeLiveTest, DisplaySizeIsRenderedWidth) {
 
 // The approximate numerics report the width of their rendered exponential form,
 // which is unrelated to both the column size and the wire width.
-TEST_F(ColAttributeLiveTest, DisplaySizeForApproximateNumerics) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, DisplaySizeForApproximateNumerics,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1 AS REAL) AS c1, CAST(1 AS FLOAT) AS c2");
     EXPECT_EQ(14, NumericAttr(stmt_, 1, SQL_DESC_DISPLAY_SIZE)) << "real";
     EXPECT_EQ(24, NumericAttr(stmt_, 2, SQL_DESC_DISPLAY_SIZE)) << "float";
@@ -356,7 +576,7 @@ TEST_F(ColAttributeLiveTest, DisplaySizeForApproximateNumerics) {
 // temporal types report their C struct size, not the TDS payload width. A date
 // is 3 bytes on the wire but transfers as a 6-byte SQL_DATE_STRUCT; reporting
 // the wire width would have callers allocate short.
-TEST_F(ColAttributeLiveTest, OctetLengthIsTransferSize) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, OctetLengthIsTransferSize, odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST('2020-01-01' AS DATE) AS c1,"
         "       CAST(SYSDATETIME() AS TIME(3)) AS c2,"
@@ -392,7 +612,8 @@ TEST_F(ColAttributeLiveTest, OctetLengthIsTransferSize) {
 // SQL_DESC_TYPE is the verbose field: the timestamp family collapses to
 // SQL_DATETIME with the member in SQL_DESC_DATETIME_INTERVAL_CODE, while
 // SQL_DESC_CONCISE_TYPE keeps SQL_TYPE_TIMESTAMP.
-TEST_F(ColAttributeLiveTest, VerboseTypeDiffersFromConciseForTimestamps) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VerboseTypeDiffersFromConciseForTimestamps,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(SYSDATETIME() AS DATETIME) AS c1,"
         "       CAST(SYSDATETIME() AS SMALLDATETIME) AS c2,"
@@ -409,7 +630,8 @@ TEST_F(ColAttributeLiveTest, VerboseTypeDiffersFromConciseForTimestamps) {
 // Having collapsed the verbose type to SQL_DATETIME, the driver still answers
 // which member it was. msodbcsql rejects this field through SQLColAttribute, so
 // only our leg is compared.
-TEST_F(ColAttributeLiveTest, DatetimeSubtypeAccompaniesTheVerboseType) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, DatetimeSubtypeAccompaniesTheVerboseType,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect(
         "SELECT CAST(SYSDATETIME() AS DATETIME) AS c1,"
@@ -424,7 +646,8 @@ TEST_F(ColAttributeLiveTest, DatetimeSubtypeAccompaniesTheVerboseType) {
 
 // date, time and datetimeoffset sit outside the ODBC datetime range, so the
 // verbose and concise fields agree.
-TEST_F(ColAttributeLiveTest, VerboseTypeMatchesConciseForNonTimestamps) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VerboseTypeMatchesConciseForNonTimestamps,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST('2020-01-01' AS DATE) AS c1,"
         "       CAST(SYSDATETIME() AS TIME(3)) AS c2,"
@@ -440,7 +663,8 @@ TEST_F(ColAttributeLiveTest, VerboseTypeMatchesConciseForNonTimestamps) {
 
 // Searchability is derived from the type: the LOB text types take only LIKE and
 // xml/image take neither, so a blanket SQL_PRED_SEARCHABLE overstates them.
-TEST_F(ColAttributeLiveTest, SearchableIsDerivedFromTheType) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, SearchableIsDerivedFromTheType,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST('a' AS VARCHAR(10)) AS c1, CAST(N'a' AS NVARCHAR(10)) AS c2,"
         "       CAST('2020-01-01' AS DATE) AS c3, CAST(1 AS INT) AS c4,"
@@ -462,7 +686,7 @@ TEST_F(ColAttributeLiveTest, SearchableIsDerivedFromTheType) {
 
 // SQL_DESC_AUTO_UNIQUE_VALUE reflects IDENTITY, which needs a real table since
 // a projected expression is never an identity column.
-TEST_F(ColAttributeLiveTest, IdentityColumnReportsAutoUniqueValue) {
+ODBC_TEST_F(ColAttributeLiveTest, IdentityColumnReportsAutoUniqueValue) {
     ExecDirect("CREATE TABLE #colattr_identity (id INT IDENTITY(1,1), val INT)");
     ExecDirect("SELECT id, val FROM #colattr_identity");
     EXPECT_EQ(SQL_TRUE, NumericAttr(stmt_, 1, SQL_DESC_AUTO_UNIQUE_VALUE)) << "identity";
@@ -474,7 +698,7 @@ TEST_F(ColAttributeLiveTest, IdentityColumnReportsAutoUniqueValue) {
 // SQL_DESC_NAME and SQL_DESC_LABEL report the alias; SQL_DESC_BASE_COLUMN_NAME
 // must not. Without FOR BROWSE the server sends no base-column name, so ODBC
 // asks for an empty string rather than the alias.
-TEST_F(ColAttributeLiveTest, AliasedColumnDoesNotReportTheAliasAsBaseColumnName) {
+ODBC_TEST_F(ColAttributeLiveTest, AliasedColumnDoesNotReportTheAliasAsBaseColumnName) {
     ExecDirect("CREATE TABLE #colattr_alias (source_col INT)");
     ExecDirect("SELECT source_col AS alias_col FROM #colattr_alias");
 
@@ -498,7 +722,7 @@ TEST_F(ColAttributeLiveTest, AliasedColumnDoesNotReportTheAliasAsBaseColumnName)
 }
 
 // The wide entry point reports string lengths in bytes, not characters.
-TEST_F(ColAttributeLiveTest, NameIsReportedInBytes) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NameIsReportedInBytes, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS abcd");
     SQLTCHAR name[32] = {};
     SQLSMALLINT nameLen = 0;
@@ -510,7 +734,7 @@ TEST_F(ColAttributeLiveTest, NameIsReportedInBytes) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, NameTruncationReturnsInfo) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NameTruncationReturnsInfo, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS averylongcolumnname");
     SQLTCHAR name[3] = {};
     SQLSMALLINT nameLen = 0;
@@ -518,6 +742,58 @@ TEST_F(ColAttributeLiveTest, NameTruncationReturnsInfo) {
         SQLColAttribute(stmt_, 1, SQL_DESC_NAME, name, sizeof(name), &nameLen, nullptr);
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+    SQLCloseCursor(stmt_);
+}
+
+// Benefits-from-mock-tds: a mock could return COLMETADATA with non-ASCII names
+// directly, isolating SQLColAttributeW from server DDL behavior.
+ODBC_TEST_F_MODES(UnicodeColAttributeLiveTest, UnicodeNamesAndByteLengths,
+                  odbc_concurrency::kSingle | odbc_concurrency::kCrossThread |
+                      odbc_concurrency::kSharedEnv | odbc_concurrency::kSharedDbc) {
+    const std::string token = WorkerToken("unicode");
+    const std::u16string table =
+        u"#colattr_" + std::u16string(token.begin(), token.end()) + u"_\u8868";
+    table_name_ = table;
+    const std::u16string column = u"column_\u5217\U0001F600";
+    const std::u16string label = u"label_\u540D\U0001F600";
+    std::u16string create = u"DROP TABLE IF EXISTS [" + table + u"]; CREATE TABLE [" + table +
+                            u"] ([" + column + u"] INT NOT NULL)";
+    std::basic_string<SQLWCHAR> wide_sql = ToSqlWString(create);
+    ASSERT_SQL_OK(SQLExecDirectW(stmt_, wide_sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt_);
+
+    std::u16string select =
+        u"SELECT [" + column + u"] AS [" + label + u"] FROM [" + table + u"]";
+    wide_sql = ToSqlWString(select);
+    ASSERT_SQL_OK(SQLExecDirectW(stmt_, wide_sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt_);
+
+    const struct {
+        SQLUSMALLINT field;
+        const std::u16string* expected;
+    } textFields[] = {
+        {SQL_DESC_NAME, &label},
+        {SQL_DESC_LABEL, &label},
+    };
+    for (const auto& test : textFields) {
+        SQLWCHAR value[128] = {};
+        SQLSMALLINT length = 0;
+        ASSERT_SQL_OK(SQLColAttributeW(stmt_, 1, test.field, value, sizeof(value), &length,
+                                       nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(*test.expected, FromSqlWString(value, std::size(value))) << test.field;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(test.expected->size() * sizeof(SQLWCHAR)), length)
+            << test.field;
+    }
+
+    SQLWCHAR shortName[9] = {};
+    SQLSMALLINT length = 0;
+    SQLRETURN rc = SQLColAttributeW(stmt_, 1, SQL_DESC_NAME, shortName, sizeof(shortName),
+                                    &length, nullptr);
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(label.size() * sizeof(SQLWCHAR)), length);
+    EXPECT_EQ(label.substr(0, 8), FromSqlWString(shortName, std::size(shortName)));
+    EXPECT_EQ(static_cast<SQLWCHAR>(0xD83D), shortName[7]);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+
     SQLCloseCursor(stmt_);
 }
 
@@ -529,7 +805,8 @@ TEST_F(ColAttributeLiveTest, NameTruncationReturnsInfo) {
 // `SQL_CA_SS_VARIANT_SERVER_TYPE` case does `SETRC_SERR_GOTO(retcode, ErrorRet)`
 // with the same error — so the diagnostic it prepares is never actually returned.
 // Recorded in the divergence table in docs/typed-columnar-fetch-plan.md.
-TEST_F(ColAttributeLiveTest, VariantTypeOnNonVariantColumn) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantTypeOnNonVariantColumn,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect("SELECT CAST(1 AS INT) AS c1");
     SQLLEN value = 0;
@@ -544,7 +821,8 @@ TEST_F(ColAttributeLiveTest, VariantTypeOnNonVariantColumn) {
 // column, probe it with a zero-length SQL_C_BINARY read, then ask for the
 // underlying C type. The underlying type belongs to the value, so it tracks the
 // row rather than the column.
-TEST_F(ColAttributeLiveTest, VariantUnderlyingTypeAfterProbe) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantUnderlyingTypeAfterProbe,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(42 AS SQL_VARIANT) AS v"
         " UNION ALL SELECT CAST(CAST('abc' AS VARCHAR(10)) AS SQL_VARIANT)");
@@ -576,7 +854,7 @@ TEST_F(ColAttributeLiveTest, VariantUnderlyingTypeAfterProbe) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeOdbc3LiveTest, Odbc3TemporalVariantTypes) {
+ODBC_TEST_F_MODES(ColAttributeOdbc3LiveTest, Odbc3TemporalVariantTypes, kColAttributeOdbc3Modes) {
     ExecDirect(TEMPORAL_VARIANTS_QUERY);
 
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -590,7 +868,7 @@ TEST_F(ColAttributeOdbc3LiveTest, Odbc3TemporalVariantTypes) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(ColAttributeLiveTest, Odbc38TemporalVariantTypes) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, Odbc38TemporalVariantTypes, odbc_concurrency::kAllModes) {
     ExecDirect(TEMPORAL_VARIANTS_QUERY);
 
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -625,7 +903,8 @@ TEST_F(ColAttributeLiveTest, Odbc38TemporalVariantTypes) {
 // either, so this test asserts the parts that matter without pinning that
 // difference; it is invisible to mssql-python, whose probe is gated on
 // SQL_SUCCEEDED.
-TEST_F(ColAttributeLiveTest, EmptyVariantProbeConsumesValueButKeepsBaseType) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, EmptyVariantProbeConsumesValueButKeepsBaseType,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(CAST('' AS VARBINARY(8)) AS SQL_VARIANT) AS v");
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
 
@@ -650,7 +929,8 @@ TEST_F(ColAttributeLiveTest, EmptyVariantProbeConsumesValueButKeepsBaseType) {
 // SQL_SUCCESS_WITH_INFO/01004 for a variant wrapping an empty value, where this
 // driver answers SQL_SUCCESS. Registry entry 13 records the decision; if a
 // later msodbcsql build stops warning here, this test is what reports it.
-TEST_F(ColAttributeLiveTest, EmptyVariantProbeReturnsSuccessWithoutWarning) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, EmptyVariantProbeReturnsSuccessWithoutWarning,
+                  odbc_concurrency::kAllModes) {
     const char* target = std::getenv("ODBC_TEST_TARGET");
     const bool comparing_msodbcsql = target && std::string(target) == "msodbcsql";
 
@@ -674,7 +954,8 @@ TEST_F(ColAttributeLiveTest, EmptyVariantProbeReturnsSuccessWithoutWarning) {
 // A NULL sql_variant is just a zero length on the wire, with no base type or
 // property byte following it. Reading those anyway would consume the next
 // column's bytes, so the column after the variant is what actually proves it.
-TEST_F(ColAttributeLiveTest, NullVariantDoesNotDisturbTheFollowingColumn) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, NullVariantDoesNotDisturbTheFollowingColumn,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(NULL AS SQL_VARIANT) AS v, CAST(12345 AS INT) AS following");
 
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -695,7 +976,7 @@ TEST_F(ColAttributeLiveTest, NullVariantDoesNotDisturbTheFollowingColumn) {
 
 // The base type belongs to the value that was probed, so probing one variant
 // column must not answer for another.
-TEST_F(ColAttributeLiveTest, VariantTypeIsPerColumn) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantTypeIsPerColumn, odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect("SELECT CAST(42 AS SQL_VARIANT) AS a,"
                " CAST(CAST('x' AS VARCHAR(5)) AS SQL_VARIANT) AS b");
@@ -720,7 +1001,8 @@ TEST_F(ColAttributeLiveTest, VariantTypeIsPerColumn) {
 
 // Without the probe there is no value to report a type for; msodbcsql relies on
 // the same ordering, so this only pins our diagnostic.
-TEST_F(ColAttributeLiveTest, VariantTypeBeforeProbeIsSequenceError) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantTypeBeforeProbeIsSequenceError,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect("SELECT CAST(42 AS SQL_VARIANT) AS v");
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -741,7 +1023,8 @@ TEST_F(ColAttributeLiveTest, VariantTypeBeforeProbeIsSequenceError) {
 // and 4) that the driver maps separately.
 //
 // This compares against msodbcsql: the value is the whole point of the test.
-TEST_F(ColAttributeLiveTest, VariantExactNumericsReportNumeric) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantExactNumericsReportNumeric,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* label;
         const char* expr;
@@ -775,7 +1058,8 @@ TEST_F(ColAttributeLiveTest, VariantExactNumericsReportNumeric) {
 // character fetch that mssql-python actually performs after reading the
 // attribute has to keep working, digits intact. Compared against msodbcsql,
 // which renders the same padded form.
-TEST_F(ColAttributeLiveTest, VariantDecimalStillDeliversAsCharacter) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantDecimalStillDeliversAsCharacter,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(CAST(999.99 AS DECIMAL(18, 4)) AS SQL_VARIANT) AS v");
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
 
@@ -805,7 +1089,8 @@ TEST_F(ColAttributeLiveTest, VariantDecimalStillDeliversAsCharacter) {
 //
 // Temporal types are covered separately above because their expected values
 // depend on the declared ODBC version.
-TEST_F(ColAttributeLiveTest, VariantBaseTypesMatchMsodbcsql) {
+ODBC_TEST_F_MODES(ColAttributeLiveTest, VariantBaseTypesMatchMsodbcsql,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* label;
         const char* expr;

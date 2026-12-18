@@ -12,24 +12,26 @@
 //! `NoChange` and inherits the session setting.
 
 use mssql_tds::connection::tds_client::{ExecuteOptions, TdsClient};
-use mssql_tds::message::transaction_management::TransactionIsolationLevel;
+use mssql_tds::core::CancelHandle;
+use mssql_tds::message::transaction_management::{CreateTxnParams, TransactionIsolationLevel};
 use tracing::{debug, error};
 
-use super::close_cursor::close_cursor_for_connection_op;
+use super::close_cursor::{Sweep, close_cursor_for_connection_op};
 use super::odbc_types::{
     SQL_AUTOCOMMIT_OFF, SQL_AUTOCOMMIT_ON, SQL_ERROR, SQL_RESET_CONNECTION_YES, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SQL_TXN_READ_COMMITTED, SQL_TXN_READ_UNCOMMITTED,
     SQL_TXN_REPEATABLE_READ, SQL_TXN_SERIALIZABLE, SQL_TXN_SS_SNAPSHOT, SqlReturn,
 };
 use super::sqlstate::{
-    ERR_ATTRIBUTE_CANNOT_BE_SET_NOW, ERR_CONNECTION_BUSY, ERR_CONNECTION_DOES_NOT_EXIST,
-    ERR_INVALID_ATTRIBUTE_VALUE, ERR_NO_ACTIVE_TDS_CLIENT, ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED,
-    SQLSTATE_08S01, SQLSTATE_01000, SQLSTATE_08007, SQLSTATE_HY000, WARN_TRANSACTION_COMMITTED,
-    post_diag, post_tds_error,
+    ERR_ATTRIBUTE_CANNOT_BE_SET_NOW, ERR_CONNECTION_DOES_NOT_EXIST, ERR_INVALID_ATTRIBUTE_VALUE,
+    ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED, SQLSTATE_08S01, SQLSTATE_01000, SQLSTATE_08001,
+    SQLSTATE_08007, SQLSTATE_HY000, WARN_TRANSACTION_COMMITTED, claim_error_diag, post_diag,
+    post_tds_error,
 };
 use crate::error::{HasDiagnostics, free_errors, post_sql_error};
 use crate::handles::DbcHandle;
 use crate::handles::dbc::{ConnectionState, DbcState};
+use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireLease, WireOwner};
 use crate::handles::{StmtHandle, handle_from_raw, process_is_shutting_down};
 
 /// Maps an ODBC `SQL_TXN_*` bit to the T-SQL clause msodbcsql emits for it
@@ -68,12 +70,9 @@ fn fail_cursor_close(dbc: &DbcHandle, op: &str) -> SqlReturn {
 /// Claims the connection's TDS client for a connection-scoped operation that no
 /// statement owns (commit, rollback, isolation change, autocommit change).
 ///
-/// Unlike [`super::exec_common::claim_connection`] there is no statement handle
-/// to attribute the claim to, so `active_stmt` is left alone; the caller must
-/// have closed every cursor first (see [`close_all_cursors`]) so the connection
-/// is genuinely idle. Returns `Err` with the diagnostic already posted to the
-/// DBC.
-pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<TdsClient, SqlReturn> {
+/// Requires an idle wire, not closed cursors: exhausted cursors may remain
+/// open. Returns `Err` with the diagnostic already posted to the DBC.
+pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<WireLease, SqlReturn> {
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned");
         return Err(SQL_ERROR);
@@ -83,34 +82,123 @@ pub(super) fn claim_dbc_client(dbc: &DbcHandle, op: &str) -> Result<TdsClient, S
         post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
         return Err(SQL_ERROR);
     }
-    if state.active_stmt.is_some() {
-        error!("{op}: connection is busy with results for another statement");
-        post_diag(&mut state, ERR_CONNECTION_BUSY);
-        return Err(SQL_ERROR);
+    match state
+        .wire
+        .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+    {
+        Ok(lease) => Ok(lease),
+        Err(claim_error) => {
+            error!(?claim_error, "{op}: connection is not available");
+            post_diag(&mut state, claim_error_diag(claim_error));
+            Err(SQL_ERROR)
+        }
     }
-    let Some(client) = state.client.take() else {
-        error!("{op}: no active TDS client");
-        post_diag(&mut state, ERR_NO_ACTIVE_TDS_CLIENT);
-        return Err(SQL_ERROR);
-    };
-    Ok(client)
 }
 
-/// Returns a client claimed by [`claim_dbc_client`].
+/// Claims the connection's TDS client for an **internal** connection-scoped
+/// query, without posting any diagnostic.
 ///
-/// If the DBC mutex is poisoned the client cannot be stored and is dropped, so
-/// the connection is marked disconnected rather than left as `Connected` with
-/// `client == None`. That combination otherwise reads as "claimed, not known
-/// dead" to `SQL_ATTR_CONNECTION_DEAD`, and a pool would keep handing out a DBC
-/// on which every operation fails with `ERR_NO_ACTIVE_TDS_CLIENT`.
-pub(super) fn release_dbc_client(dbc: &DbcHandle, client: TdsClient) {
-    match dbc.inner.lock() {
-        Ok(mut state) => state.client = Some(client),
-        Err(mut poisoned) => {
-            error!("release_dbc_client: dbc mutex poisoned; marking DBC disconnected");
-            // The lock guard is still reachable through the poison error, so the
-            // state can be corrected even though the mutex is poisoned.
-            poisoned.get_mut().connection_state = ConnectionState::Disconnected;
+/// Unlike [`claim_dbc_client`], a refusal here is not an application-visible
+/// error: the caller must fall back to whatever it already knows. That mirrors
+/// msodbcsql's `RefreshShilohUDTCache` (`sqlccmd.cpp:10337`), which returns
+/// `void` — when the connection is busy it spawns a second connection, and if
+/// even that fails it simply leaves the cached value alone rather than failing
+/// the `SQLGetInfo` that triggered it.
+///
+/// Returns `None` — with no side effects and no diagnostic — when the DBC is
+/// not connected or the wire is reserved or checked out. On success the cached
+/// `USER_NAME()` entry is returned **with** the lease, read under the same
+/// lock: the caller uses it as the value to report if the lookup yields
+/// nothing, and reading it separately would let a session change land in
+/// between and attach one session's principal to another.
+pub(super) fn try_claim_idle_dbc_client(dbc: &DbcHandle) -> Option<(WireLease, u64, String)> {
+    let mut state = dbc.inner.lock().ok()?;
+    if state.connection_state != ConnectionState::Connected {
+        return None;
+    }
+    let generation = state.session_generation;
+    let cached = state
+        .database_user_name
+        .as_ref()
+        .map(|entry| entry.value.clone())
+        .unwrap_or_default();
+    // Snapshot the collation before the client leaves the DBC, exactly as
+    // `claim_connection` does: `SQL_COLLATION_SEQ` reads the live client when it
+    // is present and these fields when it is not, so a concurrent read during
+    // the lookup would otherwise report the empty string for a connection that
+    // answers normally on either side of it.
+    let cache = state
+        .wire
+        .client()
+        .map(super::get_info::collation_cache_inputs);
+    let lease = state
+        .wire
+        .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+        .ok()?;
+    if let Some((code_page, char_set)) = cache {
+        state.last_collation_code_page = code_page;
+        state.last_char_set = char_set;
+    }
+    Some((lease, generation, cached))
+}
+
+/// Returns a lease claimed by [`claim_dbc_client`] or
+/// [`try_claim_idle_dbc_client`]. `false` means the operation's session is gone
+/// (see [`fail_lost_session`]).
+#[must_use]
+pub(super) fn release_dbc_client(dbc: &DbcHandle, client: WireLease) -> bool {
+    dbc.return_lease(client, LeaseReturn::Release)
+}
+
+pub(super) fn release_dbc_client_and_publish<R>(
+    dbc: &DbcHandle,
+    client: WireLease,
+    op: &str,
+    publish: impl FnOnce(&mut DbcState) -> R,
+) -> Result<R, SqlReturn> {
+    let published = dbc
+        .return_lease_and_publish(client, LeaseReturn::Release, publish)
+        .ok_or_else(|| fail_lost_session(dbc, op));
+    #[cfg(test)]
+    test_hooks::after_connection_release();
+    published
+}
+
+/// Fails a connection-scoped operation whose lease could not be returned. Its
+/// outcome belonged to a session `SQLDisconnect` has since torn down, so none of
+/// it is recorded: the attributes it would set outlive that session.
+pub(super) fn fail_lost_session(dbc: &DbcHandle, op: &str) -> SqlReturn {
+    error!("{op}: the session ended during the operation; its outcome is not recorded");
+    if let Ok(mut state) = dbc.inner.lock() {
+        post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
+    }
+    SQL_ERROR
+}
+
+struct ConnectionTimeout {
+    seconds: u32,
+    cancel: CancelHandle,
+}
+
+impl ConnectionTimeout {
+    fn new(dbc: &DbcHandle) -> Result<Self, mssql_tds::error::Error> {
+        let Ok(_state) = dbc.inner.lock() else {
+            error!("dbc mutex poisoned reading the connection timeout");
+            return Err(mssql_tds::error::Error::ImplementationError(
+                "connection state is poisoned".to_string(),
+            ));
+        };
+        let seconds = dbc.connection_timeout();
+        let mut cancel = CancelHandle::new();
+        cancel.set_cancel_timeout_secs(dbc.cancel_timeout_secs());
+        Ok(Self { seconds, cancel })
+    }
+
+    fn options(&self) -> ExecuteOptions<'_> {
+        ExecuteOptions {
+            timeout: Some(self.seconds),
+            cancel: Some(&self.cancel),
+            ..ExecuteOptions::default()
         }
     }
 }
@@ -123,8 +211,9 @@ pub(super) fn exec_batch(
     client: &mut TdsClient,
     sql: &str,
 ) -> Result<(), mssql_tds::error::Error> {
+    let timeout = ConnectionTimeout::new(dbc)?;
     dbc.runtime.block_on(async {
-        client.execute(sql.to_string(), ()).await?;
+        client.execute(sql.to_string(), timeout.options()).await?;
         client.close_query().await
     })
 }
@@ -144,6 +233,12 @@ pub(super) fn exec_batch(
 /// would fail with a usage error.
 #[must_use]
 pub(super) fn close_all_cursors(dbc: &DbcHandle) -> SqlReturn {
+    sweep_cursors(dbc, Sweep::Close, None)
+}
+
+/// Closes every statement's cursor under `sweep`; `spared` is passed to each
+/// [`close_cursor_for_connection_op`].
+fn sweep_cursors(dbc: &DbcHandle, sweep: Sweep, mut spared: Option<&mut Vec<u64>>) -> SqlReturn {
     let statements = match dbc.inner.lock() {
         Ok(state) => state.statements.clone(),
         Err(_) => {
@@ -160,7 +255,8 @@ pub(super) fn close_all_cursors(dbc: &DbcHandle) -> SqlReturn {
         // `SQLDisconnect` documents (see the TODO in `disconnect.rs`), which
         // refcounted handles will close for the whole driver at once.
         let stmt = unsafe { handle_from_raw::<StmtHandle>(stmt_ptr) };
-        if close_cursor_for_connection_op(stmt, stmt_ptr) == SQL_ERROR {
+        if close_cursor_for_connection_op(stmt, stmt_ptr, sweep, spared.as_deref_mut()) == SQL_ERROR
+        {
             error!(?stmt_ptr, "close_all_cursors: could not close cursor");
             worst = SQL_ERROR;
         }
@@ -175,7 +271,7 @@ pub(super) fn close_all_cursors(dbc: &DbcHandle) -> SqlReturn {
 /// transaction started there is no transaction-manager request and the result is
 /// a **silent success**, never a warning or error.
 pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlReturn {
-    let started = {
+    let (started, begin_next) = {
         let Ok(mut state) = dbc.inner.lock() else {
             error!("{op}: dbc mutex poisoned");
             return SQL_ERROR;
@@ -185,7 +281,7 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
             post_diag(&mut state, ERR_CONNECTION_DOES_NOT_EXIST);
             return SQL_ERROR;
         }
-        state.local_tran_started
+        (state.local_tran_started, state.auto_begin_txn)
     };
 
     // The sweep runs on every successful `SQLEndTran`, including the
@@ -194,7 +290,7 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
     // connection cursor-closed on the strength of that. The combination is
     // reachable in plain autocommit mode: nothing there ever sets
     // `local_tran_started`, and no other path sweeps, so a cursor left open
-    // across `SQLEndTran` would keep `active_stmt` claimed behind the DM's back
+    // across `SQLEndTran` would keep the wire reserved behind the DM's back
     // and lock out every other statement on the connection.
     //
     // msodbcsql returns before its own sweep here (`sqlctran.cpp:293` precedes
@@ -202,7 +298,13 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
     // `SQL_CB_PRESERVE`, so the DM never closes cursors on its behalf. Both
     // drivers are internally consistent; they just report different truths about
     // themselves.
-    if close_all_cursors(dbc) == SQL_ERROR {
+    let sweep = if started {
+        Sweep::EndTransaction
+    } else {
+        Sweep::Close
+    };
+    let mut spared = Vec::new();
+    if sweep_cursors(dbc, sweep, Some(&mut spared)) == SQL_ERROR {
         return fail_cursor_close(dbc, op);
     }
 
@@ -212,6 +314,8 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
         return SQL_SUCCESS;
     }
 
+    #[cfg(test)]
+    test_hooks::after_ending_sweep();
     let mut client = match claim_dbc_client(dbc, op) {
         Ok(c) => c,
         Err(ret) => return ret,
@@ -220,47 +324,62 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
     // The server transaction can already be gone (XACT_ABORT, deadlock victim,
     // or a raw T-SQL ROLLBACK), in which case the flag is stale and the TM
     // request would fail. msodbcsql guards the same way via FIsLocalTranActive.
+    //
+    // With `SQL_COPT_SS_AUTOBEGINTXN` on, the same request begins the next
+    // transaction (`sqlctran.cpp:345-351`). `local_tran_started` is still
+    // cleared below: the new transaction holds no user work yet.
     let result = if client.has_active_transaction() {
-        dbc.runtime.block_on(async {
-            if commit {
-                client.commit_transaction(None, None).await
-            } else {
-                client.rollback_transaction(None, None).await
-            }
-        })
+        let begin = begin_next.then_some(CreateTxnParams {
+            level: TransactionIsolationLevel::NoChange,
+            name: None,
+        });
+        match ConnectionTimeout::new(dbc) {
+            Ok(timeout) => dbc.runtime.block_on(async {
+                if commit {
+                    client
+                        .commit_transaction_with_options(None, begin, timeout.options())
+                        .await
+                } else {
+                    client
+                        .rollback_transaction_with_options(None, begin, timeout.options())
+                        .await
+                }
+            }),
+            Err(error) => Err(error),
+        }
     } else {
         debug!("{op}: no server-side transaction active — clearing stale flag");
         Ok(())
     };
+    end_transaction_for_work_since_sweep(dbc, op, &mut spared);
 
-    release_dbc_client(dbc, client);
+    release_dbc_client_and_publish(dbc, client, op, |state| {
+        // Cleared unconditionally, matching msodbcsql's `Return:` label, so a failed
+        // commit cannot strand the connection permanently un-disconnectable.
+        state.local_tran_started = false;
 
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{op}: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
-    // Cleared unconditionally, matching msodbcsql's `Return:` label, so a failed
-    // commit cannot strand the connection permanently un-disconnectable.
-    state.local_tran_started = false;
+        if let Err(e) = result {
+            error!(%e, "{op}: transaction-manager request failed");
+            // 08007 is ODBC's specific state for "connection failure during
+            // transaction": the commit or rollback did not reach the server, so its
+            // outcome is unknown to the application. Neither 08007 nor HY000 puts
+            // the connection into the suspended state, so this is a strictly more
+            // precise diagnostic, not a behavioural change.
+            post_tds_error(state, &e, SQLSTATE_08007);
+            return SQL_ERROR;
+        }
 
-    if let Err(e) = result {
-        error!(%e, "{op}: transaction-manager request failed");
-        // 08007 is ODBC's specific state for "connection failure during
-        // transaction": the commit or rollback did not reach the server, so its
-        // outcome is unknown to the application. Neither 08007 nor HY000 puts
-        // the connection into the suspended state, so this is a strictly more
-        // precise diagnostic, not a behavioural change.
-        post_tds_error(&mut state, &e, SQLSTATE_08007);
-        return SQL_ERROR;
-    }
-
-    debug!(
-        "{op}: transaction {} complete",
-        if commit { "commit" } else { "rollback" }
-    );
-    SQL_SUCCESS
+        debug!(
+            "{op}: transaction {} complete",
+            if commit { "commit" } else { "rollback" }
+        );
+        SQL_SUCCESS
+    })
+    .unwrap_or_else(|ret| ret)
 }
 
+/// Synchronizes the statement's TEXTSIZE and manual transaction on the leased
+/// connection, matching `CheckOptions` (msodbcsql `sqlccmd.cpp:10512-10656`).
 /// Begins a transaction on an already-claimed client when the connection is in
 /// manual-commit mode and the server has none active, then marks the connection
 /// as holding user work. Called immediately before every statement execution;
@@ -270,8 +389,10 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
 /// its use of the statement's query timeout: `CheckOptions` passes
 /// `GetQueryTimeOut(lpstmt)` to `ExecTMRImmediate` so this implicit begin
 /// cannot outlast `SQL_ATTR_QUERY_TIMEOUT` any more than the statement it
-/// precedes. `timeout_secs` is that budget (already deducted for any elapsed
-/// time from earlier steps in the same call); `0` means unlimited. Running it
+/// precedes. `budget` is the original, undeducted `SQL_ATTR_QUERY_TIMEOUT`
+/// (`0` means unlimited); `started` is the call's fixed start, taken before any
+/// deferred unprepare. Each internal request is charged cumulatively from
+/// `started`, so callers must not pre-deduct elapsed time. Running it
 /// per statement — rather than only at the autocommit switch — is what
 /// recovers from a transaction the server aborted or the application rolled
 /// back with raw T-SQL.
@@ -279,18 +400,29 @@ pub(super) fn end_transaction(dbc: &DbcHandle, commit: bool, op: &str) -> SqlRet
 /// The transaction-manager request carries `NoChange` so it inherits the
 /// session isolation level already applied by `SET TRANSACTION ISOLATION LEVEL`.
 ///
-/// This runs before every statement, so it is a hot path: both steady states
+/// The owning statement's cancellation handle also bounds startup and settlement;
+/// standalone connection-scoped transaction operations do not use this helper.
+///
+/// With an unchanged TEXTSIZE, both steady states
 /// (autocommit on, and manual-commit with a transaction already open and
 /// recorded) cost exactly one lock and no network round trip. The DBC lock is
 /// never held across the `begin_transaction` await.
-pub(super) fn begin_transaction_if_manual(
+pub(super) fn apply_statement_options(
     dbc: &DbcHandle,
+    stmt: &StmtHandle,
     client: &mut TdsClient,
     op: &str,
-    timeout_secs: u32,
+    budget: u32,
+    started: std::time::Instant,
+    cancel: &CancelHandle,
 ) -> Result<(), mssql_tds::error::Error> {
-    let (autocommit, already_recorded) = match dbc.inner.lock() {
-        Ok(state) => (state.autocommit, state.local_tran_started),
+    let (autocommit, already_recorded, generation, applied) = match dbc.inner.lock() {
+        Ok(state) => (
+            state.autocommit,
+            state.local_tran_started,
+            state.session_generation,
+            state.applied_max_length,
+        ),
         Err(_) => {
             error!("{op}: dbc mutex poisoned reading autocommit");
             return Err(mssql_tds::error::Error::ImplementationError(
@@ -298,35 +430,93 @@ pub(super) fn begin_transaction_if_manual(
             ));
         }
     };
-    if autocommit {
+    let requested = stmt.max_length.load(std::sync::atomic::Ordering::Relaxed);
+    // Charge each request from the start of the statement, including any deferred unprepare.
+    let remaining = || {
+        super::exec_common::deduct_query_timeout(budget, started.elapsed())
+            .map_err(|()| super::exec_common::query_timeout_expired_error())
+    };
+    if !(autocommit || already_recorded && client.has_active_transaction()) {
+        begin_manual_transaction(dbc, client, op, remaining()?, cancel, generation)?;
+    }
+    if applied == Some(requested) {
         return Ok(());
     }
 
-    if client.has_active_transaction() {
-        // Steady state: transaction already open and already recorded, so there
-        // is nothing to write back and no reason to retake the lock.
-        if already_recorded {
-            return Ok(());
-        }
+    // CheckOptions sends one language batch for all changed SET options, after
+    // any separate transaction-manager BEGIN. TEXTSIZE is currently our only
+    // wire SET here (MAX_ROWS is enforced at fetch). Append future SET options
+    // to this batch rather than issuing more requests.
+    let remaining = remaining()?;
+    let sql = if requested == 0 {
+        String::from("SET TEXTSIZE -1")
+    } else {
+        format!("SET TEXTSIZE {requested}")
+    };
+    let result = dbc.runtime.block_on(async {
+        client
+            .execute(
+                sql,
+                ExecuteOptions::new().timeout_secs(remaining).cancel(cancel),
+            )
+            .await?;
+        client.close_query().await
+    });
+    let mut state = dbc.inner.lock().map_err(|_| {
+        mssql_tds::error::Error::ImplementationError("connection state is poisoned".to_owned())
+    })?;
+    if state.session_generation != generation
+        || state.connection_state != ConnectionState::Connected
+    {
+        return Err(mssql_tds::error::Error::ConnectionClosed(
+            "the session ended while setting TEXTSIZE".to_owned(),
+        ));
+    }
+    // A cancelled SET may already have been applied on the server.
+    state.applied_max_length = result.is_ok().then_some(requested);
+    result
+}
+
+fn begin_manual_transaction(
+    dbc: &DbcHandle,
+    client: &mut TdsClient,
+    op: &str,
+    timeout_secs: u32,
+    cancel: &CancelHandle,
+    generation: u64,
+) -> Result<(), mssql_tds::error::Error> {
+    let result = if client.has_active_transaction() {
+        Ok(())
     } else {
         debug!("{op}: manual-commit mode with no active transaction — beginning one");
-        dbc.runtime.block_on(client.begin_transaction_with_options(
-            TransactionIsolationLevel::NoChange,
-            None,
-            ExecuteOptions::new().timeout_secs(timeout_secs),
-        ))?;
-    }
+        dbc.runtime.block_on(
+            client.begin_transaction_with_options(
+                TransactionIsolationLevel::NoChange,
+                None,
+                ExecuteOptions::new()
+                    .timeout_secs(timeout_secs)
+                    .cancel(cancel),
+            ),
+        )
+    };
 
-    // The transaction is open on the server at this point; failing to record it
-    // would leak it past commit/rollback and past disconnect.
+    // ATTENTION may arrive after BEGIN succeeded. Preserve the transaction
+    // state observed during settlement even when the owning statement is cancelled.
     let Ok(mut state) = dbc.inner.lock() else {
         error!("{op}: dbc mutex poisoned recording transaction state");
         return Err(mssql_tds::error::Error::ImplementationError(
             "connection state is poisoned".to_string(),
         ));
     };
-    state.local_tran_started = true;
-    Ok(())
+    if state.connection_state != ConnectionState::Connected
+        || state.session_generation != generation
+    {
+        return Err(mssql_tds::error::Error::ConnectionClosed(
+            "the session ended while beginning a transaction".to_string(),
+        ));
+    }
+    state.local_tran_started = client.has_active_transaction();
+    result
 }
 
 /// Applies `SQL_ATTR_AUTOCOMMIT`.
@@ -383,9 +573,15 @@ pub(super) fn set_autocommit(dbc: &DbcHandle, value: u64) -> SqlReturn {
 ///
 /// Mirrors msodbcsql's `SQL_COPT_SS_RESET_CONNECTION` handler
 /// (`sqlcmisc.cpp:2373-2461`): reject any value but `SQL_RESET_CONNECTION_YES`
-/// with HY024 (D7), roll back a live local transaction first (D4), then arm the
+/// with HY024 (D7), roll back a live user transaction first (D4), then arm the
 /// session reset. Pool checkout does not preserve transactions, so this never
 /// uses RESETCONNECTIONSKIPTRAN.
+///
+/// A driver-begun transaction (autocommit switch or `SQLEndTran`) carries no
+/// user work and is left for the reset to discard. msodbcsql rolls back any
+/// active transaction here (`FIsLocalTranActive`, `sqlcmisc.cpp:2394`); the
+/// difference is one round trip and is visible only in the server's session
+/// views until the next request.
 ///
 /// The reset is armed without I/O. RESETCONNECTION is a TDS packet-header bit
 /// (MS-TDS 2.2.3.1.2), and the server resets the session before executing the
@@ -440,7 +636,7 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     // D4: read the transaction flag *before* claiming the client. Every other
     // claim site in this file does the same, and the ordering matters: if this
     // lock were taken after the claim and turned out to be poisoned, the early
-    // return would drop the owned client, leaving `state.client == None` while
+    // return would drop the owned lease, leaving the wire checked out while
     // `connection_state` is still `Connected` — which the cached liveness read
     // interprets as "busy but healthy", so the pool would keep handing out a
     // connection that can never serve a request again.
@@ -451,9 +647,18 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     // leaves no window in which another thread's checkout SET could still
     // short-circuit. Arming may yet fail below, in which case the flag costs at
     // most one redundant SET on a connection the pool is about to discard.
+    //
+    // The cached database user goes with it, for the same reason and one more:
+    // `release_dbc_client` below makes the client claimable again a few lines
+    // before the post-arm block runs, so a clear deferred to there would leave a
+    // window in which `SQL_USER_NAME` still answers from this borrower's
+    // principal. Clearing here also covers the rollback-failure path, which
+    // returns before that block is reached.
     let started = match dbc.inner.lock() {
         Ok(mut state) => {
             state.server_isolation_unknown = true;
+            state.database_user_name = None;
+            state.database_read_only = None;
             state.local_tran_started
         }
         Err(_) => {
@@ -475,8 +680,8 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
         return fail_cursor_close(dbc, OP);
     }
 
-    // Claim the idle client: this rejects a busy connection (open cursor /
-    // `active_stmt`) with ERR_CONNECTION_BUSY and a disconnected DBC with
+    // Claim the idle client: this rejects a busy connection (a reserved or
+    // checked-out wire) with ERR_CONNECTION_BUSY and a disconnected DBC with
     // ERR_CONNECTION_DOES_NOT_EXIST (08003, D7). From here until
     // `release_dbc_client` the DBC mutex is never taken again.
     let mut client = match claim_dbc_client(dbc, OP) {
@@ -490,8 +695,12 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     // session. The ODBC flag can be stale, hence the descriptor guard.
     let result = if started && client.has_active_transaction() {
         debug!("{OP}: rolling back live local transaction before reset");
-        dbc.runtime
-            .block_on(client.rollback_transaction(None, None))
+        match ConnectionTimeout::new(dbc) {
+            Ok(timeout) => dbc
+                .runtime
+                .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(())
     };
@@ -510,40 +719,76 @@ pub(super) fn reset_connection(dbc: &DbcHandle, value: u64) -> SqlReturn {
     if result.is_err() {
         client.mark_connection_dead();
     }
-    release_dbc_client(dbc, client);
-
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{OP}: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
-    if let Err(e) = result {
-        // The rollback failed, so the reset was never armed and the server may
-        // still hold the transaction. Leave `local_tran_started` alone: claiming
-        // no transaction is open would be a lie the next operation acts on.
-        error!(%e, "{OP}: connection reset failed");
-        post_tds_error(&mut state, &e, SQLSTATE_08S01);
-        return SQL_ERROR;
-    }
-    // The reset is armed; the server discards the transaction before it
-    // processes the carrying request, so the driver's view catches up here.
-    state.local_tran_started = false;
-    // Re-assert the invalidation under the lock that records the completed arm,
-    // and bump the generation. The early set above narrows the window before
-    // arming; this pair is what makes the invalidation stick afterwards. A
-    // checkout SET that claimed the client first and is clearing the flag around
-    // now captured an older generation, so it will leave this newer invalidation
-    // alone instead of short-circuiting the next checkout against a session this
-    // reset just made unknown again.
-    state.server_isolation_unknown = true;
-    state.reset_generation = state.reset_generation.wrapping_add(1);
-    debug!("{OP}: reset armed; it will be carried by the next request");
-    SQL_SUCCESS
+    release_dbc_client_and_publish(dbc, client, OP, |state| {
+        if let Err(e) = result {
+            // The rollback failed, so the reset was never armed and the server may
+            // still hold the transaction. Leave `local_tran_started` alone: claiming
+            // no transaction is open would be a lie the next operation acts on.
+            error!(%e, "{OP}: connection reset failed");
+            post_tds_error(state, &e, SQLSTATE_08S01);
+            return SQL_ERROR;
+        }
+        // The reset is armed; the server discards the transaction before it
+        // processes the carrying request, so the driver's view catches up here.
+        state.local_tran_started = false;
+        state.applied_max_length = Some(0);
+        // The reset restores the login's defaults — security context included, so
+        // an `EXECUTE AS` this borrower ran is undone — but the cached principal
+        // would survive it. The catalog key cannot catch that: the reset returns
+        // the session to the login's default database, which is usually the one
+        // the entry was already keyed to, so the next borrower would get a cache
+        // hit carrying the previous borrower's `USER_NAME()`. Re-asserted here with
+        // the isolation flag; the clear that closes the window is the early one.
+        state.database_user_name = None;
+        state.database_read_only = None;
+        // Re-assert the invalidation under the lock that records the completed arm,
+        // and bump the generation. The early set above narrows the window before
+        // arming; this pair is what makes the invalidation stick afterwards. A
+        // checkout SET that claimed the client first and is clearing the flag around
+        // now captured an older generation, so it will leave this newer invalidation
+        // alone instead of short-circuiting the next checkout against a session this
+        // reset just made unknown again.
+        state.server_isolation_unknown = true;
+        state.reset_generation = state.reset_generation.wrapping_add(1);
+        debug!("{OP}: reset armed; it will be carried by the next request");
+        SQL_SUCCESS
+    })
+    .unwrap_or_else(|ret| ret)
 }
 
 /// Manual-commit → autocommit. Any transaction holding user work is **committed**
 /// with a `01000` warning; a driver-begun piggyback transaction is rolled back
-/// silently (`sqlcconn.cpp:3692-3741`).
+/// silently (`sqlcconn.cpp:3692-3741`). The cursor sweep is `CommitAbortTran`'s,
+/// so it ends a transaction exactly when user work started one.
 fn switch_to_autocommit(dbc: &DbcHandle, op: &str) -> SqlReturn {
+    // The sweep runs before the client is claimed, so another statement can
+    // still add user work after this snapshot. The commit decision re-reads
+    // the flag once the claim shuts that out, and work that ran after the
+    // sweep is swept before the claim is released.
+    let swept_as_ending = match dbc.inner.lock() {
+        Ok(state) => state.local_tran_started,
+        Err(_) => {
+            error!("{op}: dbc mutex poisoned");
+            return SQL_ERROR;
+        }
+    };
+    #[cfg(test)]
+    test_hooks::after_autocommit_snapshot();
+    let mut spared = Vec::new();
+    let sweep = if swept_as_ending {
+        Sweep::EndTransaction
+    } else {
+        Sweep::Close
+    };
+    if sweep_cursors(dbc, sweep, Some(&mut spared)) == SQL_ERROR {
+        return fail_cursor_close(dbc, op);
+    }
+    #[cfg(test)]
+    test_hooks::after_ending_sweep();
+    let mut client = match claim_dbc_client(dbc, op) {
+        Ok(c) => c,
+        Err(ret) => return ret,
+    };
     let had_user_txn = match dbc.inner.lock() {
         Ok(state) => state.local_tran_started,
         Err(_) => {
@@ -551,51 +796,135 @@ fn switch_to_autocommit(dbc: &DbcHandle, op: &str) -> SqlReturn {
             return SQL_ERROR;
         }
     };
-
-    if had_user_txn {
-        let ret = end_transaction(dbc, true, op);
-        if ret != SQL_SUCCESS {
-            return ret;
+    let result = if had_user_txn && client.has_active_transaction() {
+        debug!("{op}: committing user transaction");
+        match ConnectionTimeout::new(dbc) {
+            Ok(timeout) => dbc.runtime.block_on(client.commit_transaction_with_options(
+                None,
+                None,
+                timeout.options(),
+            )),
+            Err(error) => Err(error),
         }
-        let Ok(mut state) = dbc.inner.lock() else {
-            error!("{op}: dbc mutex poisoned");
-            return SQL_ERROR;
-        };
-        state.autocommit = true;
-        post_diag(&mut state, WARN_TRANSACTION_COMMITTED);
-        return SQL_SUCCESS_WITH_INFO;
-    }
-
-    if close_all_cursors(dbc) == SQL_ERROR {
-        return fail_cursor_close(dbc, op);
-    }
-    let mut client = match claim_dbc_client(dbc, op) {
-        Ok(c) => c,
-        Err(ret) => return ret,
-    };
-    let result = if client.has_active_transaction() {
+    } else if client.has_active_transaction() {
         debug!("{op}: rolling back driver-begun transaction");
-        dbc.runtime
-            .block_on(client.rollback_transaction(None, None))
+        match ConnectionTimeout::new(dbc) {
+            Ok(timeout) => dbc
+                .runtime
+                .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(())
     };
-    release_dbc_client(dbc, client);
-
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{op}: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
-    if let Err(e) = result {
-        error!(%e, "{op}: rollback of driver-begun transaction failed");
-        post_tds_error(&mut state, &e, SQLSTATE_HY000);
-        return SQL_ERROR;
+    if had_user_txn {
+        end_transaction_for_work_since_sweep(dbc, op, &mut spared);
     }
-    state.autocommit = true;
-    state.local_tran_started = false;
-    SQL_SUCCESS
+    release_dbc_client_and_publish(dbc, client, op, |state| {
+        if had_user_txn {
+            // A failed commit has an unknown server outcome, but retaining this
+            // flag would make SQLDisconnect reject the connection with 25000.
+            // Match end_transaction and msodbcsql's unconditional Return cleanup.
+            state.local_tran_started = false;
+        }
+        if let Err(e) = result {
+            if had_user_txn {
+                error!(%e, "{op}: transaction-manager request failed");
+                post_tds_error(state, &e, SQLSTATE_08007);
+            } else {
+                error!(%e, "{op}: rollback of driver-begun transaction failed");
+                post_tds_error(state, &e, SQLSTATE_HY000);
+            }
+            return SQL_ERROR;
+        }
+        state.autocommit = true;
+        state.local_tran_started = false;
+        if had_user_txn {
+            post_diag(state, WARN_TRANSACTION_COMMITTED);
+            SQL_SUCCESS_WITH_INFO
+        } else {
+            SQL_SUCCESS
+        }
+    })
+    .unwrap_or_else(|ret| ret)
 }
 
+/// Applies the transaction-ending sweep to what other statements ran between
+/// the first sweep, which collected `spared`, and the client claim. Call
+/// holding the client: that keeps new executes out and leaves every open
+/// cursor with nothing to drain. A failure is logged rather than returned,
+/// because the transaction has already ended.
+fn end_transaction_for_work_since_sweep(dbc: &DbcHandle, op: &str, spared: &mut Vec<u64>) {
+    if sweep_cursors(dbc, Sweep::EndTransactionForLateWork, Some(spared)) == SQL_ERROR {
+        error!("{op}: ending the transaction for work since the sweep failed");
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::cell::RefCell;
+    use std::thread::LocalKey;
+
+    type Hook = RefCell<Option<Box<dyn FnOnce()>>>;
+
+    std::thread_local! {
+        static AFTER_AUTOCOMMIT_SNAPSHOT: Hook = const { RefCell::new(None) };
+        static AFTER_ENDING_SWEEP: Hook = const { RefCell::new(None) };
+        static AFTER_CONNECTION_RELEASE: Hook = const { RefCell::new(None) };
+        static AFTER_UNSENT_ARRAY_RELEASE: Hook = const { RefCell::new(None) };
+    }
+
+    fn set(slot: &'static LocalKey<Hook>, hook: impl FnOnce() + 'static) {
+        slot.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    fn run(slot: &'static LocalKey<Hook>) {
+        if let Some(hook) = slot.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Runs `hook` once, between `switch_to_autocommit`'s snapshot and its
+    /// cursor sweep, on this thread.
+    pub(in crate::api) fn set_after_autocommit_snapshot(hook: impl FnOnce() + 'static) {
+        set(&AFTER_AUTOCOMMIT_SNAPSHOT, hook);
+    }
+
+    /// Runs `hook` once, between the cursor sweep of `switch_to_autocommit`, or
+    /// of `end_transaction` with a transaction started, and its client claim,
+    /// on this thread.
+    pub(in crate::api) fn set_after_ending_sweep(hook: impl FnOnce() + 'static) {
+        set(&AFTER_ENDING_SWEEP, hook);
+    }
+
+    /// Runs `hook` once, as soon as a connection-scoped operation releases the
+    /// client and before it does anything else, on this thread.
+    pub(in crate::api) fn set_after_connection_release(hook: impl FnOnce() + 'static) {
+        set(&AFTER_CONNECTION_RELEASE, hook);
+    }
+
+    /// Runs `hook` once, after a parameter array that sent no set returns the
+    /// client and before it restores the classification, on this thread.
+    pub(in crate::api) fn set_after_unsent_array_release(hook: impl FnOnce() + 'static) {
+        set(&AFTER_UNSENT_ARRAY_RELEASE, hook);
+    }
+
+    pub(in crate::api) fn after_unsent_array_release() {
+        run(&AFTER_UNSENT_ARRAY_RELEASE);
+    }
+
+    pub(super) fn after_autocommit_snapshot() {
+        run(&AFTER_AUTOCOMMIT_SNAPSHOT);
+    }
+
+    pub(super) fn after_ending_sweep() {
+        run(&AFTER_ENDING_SWEEP);
+    }
+
+    pub(super) fn after_connection_release() {
+        run(&AFTER_CONNECTION_RELEASE);
+    }
+}
 /// Autocommit → manual-commit. Opens a transaction immediately so `@@TRANCOUNT`
 /// reflects the new mode without waiting for a statement (`sqlcconn.cpp:3692`).
 /// The transaction carries no user work yet, so `local_tran_started` stays false.
@@ -604,11 +933,9 @@ fn switch_to_autocommit(dbc: &DbcHandle, op: &str) -> SqlReturn {
 /// optimization, and it is not free: it costs a round trip at the switch and
 /// leaves an empty transaction pinning the log and version store until the
 /// application commits, rolls back, or disconnects. On a pooled connection that
-/// can be the life of the pool entry. `set_txn_isolation` and
-/// `rollback_before_disconnect` dispose of an open transaction with
-/// `local_tran_started == false` for this reason; `end_transaction` leaves it
-/// in place, since msodbcsql issues no transaction-manager request when nothing
-/// was started.
+/// can be the life of the pool entry. `set_txn_isolation` disposes of an open
+/// transaction with `local_tran_started == false`; `end_transaction` and
+/// disconnect leave it in place, as msodbcsql does.
 fn switch_to_manual_commit(dbc: &DbcHandle, op: &str) -> SqlReturn {
     if close_all_cursors(dbc) == SQL_ERROR {
         return fail_cursor_close(dbc, op);
@@ -620,27 +947,47 @@ fn switch_to_manual_commit(dbc: &DbcHandle, op: &str) -> SqlReturn {
     let result = if client.has_active_transaction() {
         Ok(())
     } else {
-        dbc.runtime
-            .block_on(client.begin_transaction(TransactionIsolationLevel::NoChange, None))
+        let result = ConnectionTimeout::new(dbc).and_then(|timeout| {
+            dbc.runtime.block_on(client.begin_transaction_with_options(
+                TransactionIsolationLevel::NoChange,
+                None,
+                timeout.options(),
+            ))
+        });
+        if result.is_err()
+            && client.has_active_transaction()
+            && !client.is_connection_dead()
+            && let Err(error) = ConnectionTimeout::new(dbc).and_then(|timeout| {
+                dbc.runtime
+                    .block_on(client.rollback_transaction_with_options(
+                        None,
+                        None,
+                        timeout.options(),
+                    ))
+            })
+        {
+            error!(%error, "{op}: rollback after a failed transaction begin failed");
+            client.mark_connection_dead();
+        }
+        result
     };
-    release_dbc_client(dbc, client);
-
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{op}: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
-    if let Err(e) = result {
-        error!(%e, "{op}: could not begin transaction");
-        post_tds_error(&mut state, &e, SQLSTATE_HY000);
-        return SQL_ERROR;
-    }
-    state.autocommit = false;
-    state.local_tran_started = false;
-    SQL_SUCCESS
+    release_dbc_client_and_publish(dbc, client, op, |state| {
+        if let Err(e) = result {
+            error!(%e, "{op}: could not begin transaction");
+            post_tds_error(state, &e, SQLSTATE_HY000);
+            return SQL_ERROR;
+        }
+        state.autocommit = false;
+        state.local_tran_started = false;
+        SQL_SUCCESS
+    })
+    .unwrap_or_else(|ret| ret)
 }
 
 /// Applies `SQL_ATTR_TXN_ISOLATION` (msodbcsql `sqlcmisc.cpp:1754-1827`), and
 /// its vendor spelling `SQL_COPT_SS_TXN_ISOLATION`.
+/// Preserves application cursors and diagnostics; unread results make the
+/// connection busy rather than being discarded.
 pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
     const OP: &str = "SQLSetConnectAttrW(SQL_ATTR_TXN_ISOLATION)";
 
@@ -659,13 +1006,10 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
             post_diag(&mut state, ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED);
             return SQL_ERROR;
         };
-        // Setting the level already in effect is a no-op, matching the
-        // same-value short-circuit `SetCommitModeOption` uses for autocommit
-        // (`sqlcmisc.cpp:1720`). Checked before the open-transaction rejection
-        // below so that asking for no change never fails: an application that
-        // explicitly selects the default READ COMMITTED at startup pays neither
-        // an error inside a transaction nor a cursor sweep and round trip
-        // outside one.
+        // Retain the cached-value shortcut: unlike msodbcsql's isolation
+        // branch (`sqlcmisc.cpp:1761-1828`), this skips the busy/transaction
+        // checks and round trip. It does not restore changes made by raw SQL.
+        // Changing this pre-existing shortcut is tracked in #798.
         //
         // This cache tracks only isolation set through this attribute. Raw T-SQL
         // can therefore make SQLGetConnectAttr report a stale value.
@@ -701,26 +1045,29 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         (level, tsql, state.reset_generation)
     };
 
-    if close_all_cursors(dbc) == SQL_ERROR {
-        return fail_cursor_close(dbc, OP);
-    }
+    // msodbcsql closes only its private driver statement after the SET
+    // (`sqlcmisc.cpp:1822`), never the application's statements.
+    // Busy rejection retains the last applied isolation, unlike msodbcsql's
+    // unconditional cache update (parity entry 38); #798 tracks the shortcut.
     let mut client = match claim_dbc_client(dbc, OP) {
         Ok(c) => c,
         Err(ret) => return ret,
     };
 
     // `local_tran_started` was false above, so any transaction open here was
-    // begun by the driver at the autocommit switch and carries no user work.
-    // SQL Server rejects SET TRANSACTION ISOLATION LEVEL SNAPSHOT inside an
-    // active transaction, so close the empty one, apply the change, and reopen
-    // it so manual-commit mode is left with a transaction pending, the state
-    // the autocommit switch establishes. Rolling back loses nothing because
-    // there is nothing in it.
+    // begun by the driver (autocommit switch or `SQLEndTran`) and carries no
+    // user work. A SET to SNAPSHOT inside it makes the next data access fail
+    // with 3951, so close it, apply the change, and reopen it under the new
+    // level (parity entry 46). Rolling back loses nothing.
     let reopen = client.has_active_transaction();
     let mut result = if reopen {
         debug!("{OP}: rolling back empty driver-begun transaction to apply isolation");
-        dbc.runtime
-            .block_on(client.rollback_transaction(None, None))
+        match ConnectionTimeout::new(dbc) {
+            Ok(timeout) => dbc
+                .runtime
+                .block_on(client.rollback_transaction_with_options(None, None, timeout.options())),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(())
     };
@@ -728,44 +1075,47 @@ pub(super) fn set_txn_isolation(dbc: &DbcHandle, value: u64) -> SqlReturn {
         result = exec_batch(dbc, &mut client, tsql);
     }
     if result.is_ok() && reopen {
-        result = dbc
-            .runtime
-            .block_on(client.begin_transaction(TransactionIsolationLevel::NoChange, None));
+        result = ConnectionTimeout::new(dbc).and_then(|timeout| {
+            dbc.runtime.block_on(client.begin_transaction_with_options(
+                TransactionIsolationLevel::NoChange,
+                None,
+                timeout.options(),
+            ))
+        });
     }
-    release_dbc_client(dbc, client);
-
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{OP}: dbc mutex poisoned");
-        return SQL_ERROR;
-    };
-    if let Err(e) = result {
-        // A failed SET leaves the server's level unknown, so the flag stays set
-        // and the next attempt emits again. If the failure was an armed reset
-        // going unacknowledged, `TdsClient` has already marked the connection
-        // dead and `post_tds_error` maps it to 08S01 so the pool discards it.
-        error!(%e, "{OP}: could not apply isolation level");
-        post_tds_error(&mut state, &e, SQLSTATE_HY000);
-        return SQL_ERROR;
-    }
-    // The batch reached the server, so the cache and the session agree again —
-    // unless a reset was armed while it was in flight, which made the server's
-    // level unknown all over again. That newer invalidation is not this batch's
-    // to clear.
-    if !settle_isolation_invalidation(&mut state, reset_generation) {
-        debug!(
-            "{OP}: a reset was armed while this batch was in flight; the server's isolation level is unknown again"
-        );
-    }
-    // `value` was validated into `level` above.
-    state.txn_isolation = level;
-    debug!(tsql, "{OP}: isolation level applied");
-    SQL_SUCCESS
+    release_dbc_client_and_publish(dbc, client, OP, |state| {
+        state.txn_isolation = level;
+        if let Err(e) = result {
+            // The SET may have run before its drain or transaction reopen failed.
+            // Keep the cache unknown so the next attempt emits again. An armed reset
+            // going unacknowledged, `TdsClient` has already marked the connection
+            // dead and `post_tds_error` maps it to 08S01 so the pool discards it.
+            state.server_isolation_unknown = true;
+            error!(%e, "{OP}: could not apply isolation level");
+            post_tds_error(state, &e, SQLSTATE_HY000);
+            return SQL_ERROR;
+        }
+        // The batch reached the server, so the cache and the session agree again —
+        // unless a reset was armed while it was in flight, which made the server's
+        // level unknown all over again. That newer invalidation is not this batch's
+        // to clear.
+        if !settle_isolation_invalidation(state, reset_generation) {
+            debug!(
+                "{OP}: a reset was armed while this batch was in flight; the server's isolation level is unknown again"
+            );
+        }
+        debug!(tsql, "{OP}: isolation level applied");
+        SQL_SUCCESS
+    })
+    .unwrap_or_else(|ret| ret)
 }
 
-/// Rolls back a driver-begun transaction that carries no user work, so the
-/// session is not left holding locks when the socket drops. Best-effort: every
-/// failure is logged and swallowed, and no diagnostic is posted, because the
-/// caller is already tearing the connection down.
+/// Closes cursors and rolls back user work another thread started after
+/// `SQLDisconnect`'s 25000 check. A driver-begun transaction is left to the
+/// server's rollback at socket close, as msodbcsql does (`sqlcconn.cpp`,
+/// `SQLDisconnect`). Best-effort: every failure is logged and swallowed, and no
+/// diagnostic is posted, because the caller is already tearing the connection
+/// down.
 ///
 /// Skipped entirely once the process is exiting — see the round-trip guard
 /// below. `SQLDisconnect` sits between `SQLFreeHandle(SQL_HANDLE_STMT)` and
@@ -789,13 +1139,21 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
         return;
     }
 
-    let client = match dbc.inner.lock() {
-        Ok(mut state) => state.client.take(),
+    // Read with the claim, which shuts out further executes.
+    let (client, user_work) = match dbc.inner.lock() {
+        Ok(mut state) => (
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .ok(),
+            state.local_tran_started,
+        ),
         Err(_) => {
             error!("{OP}: dbc mutex poisoned");
             return;
         }
     };
+    // If another thread holds the wire, the server rolls back on disconnect.
     let Some(mut client) = client else {
         return;
     };
@@ -803,19 +1161,23 @@ fn rollback_before_disconnect_inner(dbc: &DbcHandle, process_is_shutting_down: b
     // drive the socket — and that worker is gone if the host is disconnecting
     // from a static destructor or `onexit` handler during
     // `DLL_PROCESS_DETACH`, where `block_on` would park this thread forever
-    // (AB#47510). Skipping costs nothing the exit does not already cost: this
-    // transaction carries no user work, and the server rolls it back when the
-    // socket closes — the same fallback the cursor-sweep bail-out above takes.
-    if process_is_shutting_down {
+    // (AB#47510). Skipping costs nothing the exit does not already cost: the
+    // server rolls the transaction back when the socket closes — the same
+    // fallback the cursor-sweep bail-out above takes.
+    if !user_work {
+        debug!("{OP}: no user work — the server will roll back on disconnect");
+    } else if process_is_shutting_down {
         debug!("{OP}: process is exiting — the server will roll back on disconnect");
     } else if client.has_active_transaction()
-        && let Err(e) = dbc
-            .runtime
-            .block_on(client.rollback_transaction(None, None))
+        && let Err(e) = ConnectionTimeout::new(dbc).and_then(|timeout| {
+            dbc.runtime
+                .block_on(client.rollback_transaction_with_options(None, None, timeout.options()))
+        })
     {
         error!(%e, "{OP}: rollback failed; the server will roll back on disconnect");
     }
-    release_dbc_client(dbc, client);
+    // Nothing is recorded after it, and the caller tears the session down next.
+    let _ = release_dbc_client(dbc, client);
 }
 
 /// Records that `DbcState::txn_isolation` once again reflects the server, so
@@ -857,11 +1219,8 @@ fn settle_isolation_invalidation(state: &mut DbcState, captured_generation: u64)
 /// Applies transaction attributes that were set before `SQLDriverConnect` and so
 /// could not reach the server. Called once the login completes.
 ///
-/// A failure does not fail the connection — the session is usable — but it must
-/// not pass unnoticed either: an unapplied isolation level would leave
-/// `SQLGetConnectAttr` reporting a level the server is not actually running at.
-/// Returns `SQL_SUCCESS_WITH_INFO` with a diagnostic posted in that case, which
-/// the caller promotes into the `SQLDriverConnect` result.
+/// A settings failure on a usable session returns `SQL_SUCCESS_WITH_INFO`.
+/// A retired connection or stale lease fails the connect instead.
 #[must_use]
 pub(super) fn apply_post_connect_txn_settings(dbc: &DbcHandle) -> SqlReturn {
     const OP: &str = "SQLDriverConnectW(transaction settings)";
@@ -901,52 +1260,1184 @@ pub(super) fn apply_post_connect_txn_settings(dbc: &DbcHandle) -> SqlReturn {
         }
     };
 
-    let mut failure: Option<String> = None;
+    let mut failure = None;
 
     if isolation != SQL_TXN_READ_COMMITTED
         && let Some(tsql) = txn_isolation_to_tsql(isolation)
         && let Err(e) = exec_batch(dbc, &mut client, tsql)
     {
         error!(%e, "{OP}: could not apply pre-connect isolation level");
-        failure = Some(format!(
+        let message = format!(
             "The transaction isolation level set before connecting could not be \
              applied to the session: {e}"
-        ));
+        );
+        failure = Some((e, message));
     }
-    if failure.is_none() {
-        // Either the cached level reached the server or the session was already
-        // at it, so the cache is evidence again.
-        mark_server_isolation_known(dbc);
-    }
+    let isolation_applied = failure.is_none();
 
     if !autocommit
+        && !client.is_connection_dead()
         && !client.has_active_transaction()
-        && let Err(e) = dbc
-            .runtime
-            .block_on(client.begin_transaction(TransactionIsolationLevel::NoChange, None))
+        && let Err(e) = ConnectionTimeout::new(dbc).and_then(|timeout| {
+            dbc.runtime.block_on(client.begin_transaction_with_options(
+                TransactionIsolationLevel::NoChange,
+                None,
+                timeout.options(),
+            ))
+        })
     {
         error!(%e, "{OP}: could not begin transaction for manual-commit mode");
-        failure.get_or_insert_with(|| {
-            format!("The manual-commit transaction could not be started: {e}")
-        });
+        if client.is_connection_dead() || failure.is_none() {
+            let message = format!("The manual-commit transaction could not be started: {e}");
+            failure = Some((e, message));
+        }
     }
 
-    release_dbc_client(dbc, client);
+    finish_post_connect_txn_settings(dbc, client, isolation_applied, failure, OP)
+}
 
-    let Some(message) = failure else {
-        return SQL_SUCCESS;
-    };
-    let Ok(mut state) = dbc.inner.lock() else {
-        error!("{OP}: dbc mutex poisoned");
-        return SQL_SUCCESS;
-    };
-    post_sql_error(&mut state, SQLSTATE_01000, 0, &message);
-    SQL_SUCCESS_WITH_INFO
+fn finish_post_connect_txn_settings(
+    dbc: &DbcHandle,
+    client: WireLease,
+    isolation_applied: bool,
+    failure: Option<(mssql_tds::error::Error, String)>,
+    op: &str,
+) -> SqlReturn {
+    match release_dbc_client_and_publish(dbc, client, op, |state| {
+        state.server_isolation_unknown = !isolation_applied;
+        if let Some((error, message)) = failure {
+            if state
+                .wire
+                .client()
+                .is_some_and(|client| client.is_connection_dead())
+            {
+                super::disconnect::clear_session(dbc, state);
+                post_tds_error(state, &error, SQLSTATE_08001);
+                return SQL_ERROR;
+            }
+            post_sql_error(state, SQLSTATE_01000, 0, &message);
+            SQL_SUCCESS_WITH_INFO
+        } else {
+            SQL_SUCCESS
+        }
+    }) {
+        Ok(rc) | Err(rc) => rc,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::odbc_types::{
+        SQL_ATTR_AUTOCOMMIT, SQL_ATTR_CONNECTION_DEAD, SQL_ATTR_CONNECTION_TIMEOUT,
+        SQL_ATTR_RESET_CONNECTION, SQL_ATTR_TXN_ISOLATION, SQL_CD_TRUE, SQL_COMMIT, SQL_HANDLE_DBC,
+        SQL_ROLLBACK, SqlInteger, SqlPointer,
+    };
+    use crate::test_support::{MockServer, TestHandles, connect_mock_server};
+    use mssql_mock_tds::{ATTENTION_DELAY_KEY, QueryResponse, TM_ROLLBACK_DELAY_KEY};
+    use std::time::{Duration, Instant};
+
+    const ISOLATION_SQL: &str = "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+    const SLOW_RESPONSE: Duration = Duration::from_secs(4);
+
+    fn set_attr(h: &TestHandles, attribute: SqlInteger, value: u32) -> SqlReturn {
+        unsafe {
+            crate::api::SQLSetConnectAttrW(
+                h.dbc,
+                attribute,
+                usize::try_from(value).unwrap() as SqlPointer,
+                0,
+            )
+        }
+    }
+
+    fn get_attr(h: &TestHandles, attribute: SqlInteger) -> u32 {
+        let mut value = u32::MAX;
+        assert_eq!(
+            unsafe {
+                crate::api::SQLGetConnectAttrW(
+                    h.dbc,
+                    attribute,
+                    std::ptr::from_mut(&mut value).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        value
+    }
+
+    fn connect_to_mock(h: &TestHandles, server: &MockServer) -> SqlReturn {
+        let address = server.local_addr();
+        let connection_string = crate::test_support::cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused-by-the-mock-server;\
+             Encrypt=No;TrustServerCertificate=Yes;ConnectRetryCount=0",
+            address.ip(),
+            address.port()
+        ));
+        let connection_string: Vec<u16> = connection_string.encode_utf16().collect();
+        unsafe {
+            crate::api::SQLDriverConnectW(
+                h.dbc,
+                std::ptr::null_mut(),
+                connection_string.as_ptr(),
+                connection_string.len().try_into().unwrap(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                crate::api::odbc_types::SQL_DRIVER_NOPROMPT,
+            )
+        }
+    }
+
+    fn timeout_fixture(query: &str) -> (TestHandles, MockServer) {
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let server = connect_mock_server(
+            dbc,
+            query,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(SLOW_RESPONSE),
+        );
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT), 1);
+        (h, server)
+    }
+
+    fn assert_timed_out(h: &TestHandles, operation: impl FnOnce() -> SqlReturn) {
+        let started = Instant::now();
+        assert_eq!(operation(), SQL_ERROR);
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(500)..Duration::from_secs(3)).contains(&elapsed),
+            "connection timeout did not bound the operation: {elapsed:?}"
+        );
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records()[0].sql_state, *b"HYT00");
+        assert!(state.wire.client().is_some());
+        assert!(state.wire.owner().is_none());
+    }
+
+    #[test]
+    fn connection_timeout_options_keep_request_and_settlement_budgets_separate() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        for (configured, settlement) in [(0, 120), (1, 1), (30, 30)] {
+            dbc.set_connection_timeout(configured);
+            let request = ConnectionTimeout::new(dbc).unwrap();
+            assert_eq!(request.seconds, configured);
+            assert_eq!(request.cancel.cancel_timeout_secs(), Some(settlement));
+        }
+    }
+
+    #[test]
+    fn connection_timeout_options_reject_a_poisoned_dbc() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _guard = dbc.inner.lock().unwrap();
+                        panic!("poison the dbc lock");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+        assert!(matches!(
+            ConnectionTimeout::new(dbc),
+            Err(mssql_tds::error::Error::ImplementationError(ref message))
+                if message == "connection state is poisoned"
+        ));
+        dbc.inner.clear_poison();
+    }
+
+    #[test]
+    fn connection_timeout_bounds_catalog_change() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = connect_mock_server(
+            dbc,
+            "USE [other]",
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        let catalog: Vec<u16> = "other\0".encode_utf16().collect();
+        assert_timed_out(&h, || unsafe {
+            crate::api::SQLSetConnectAttrW(
+                h.dbc,
+                crate::api::odbc_types::SQL_ATTR_CURRENT_CATALOG,
+                catalog.as_ptr().cast_mut().cast(),
+                crate::api::odbc_types::SQL_NTS.into(),
+            )
+        });
+        assert_ne!(
+            dbc.inner.lock().unwrap().current_catalog.as_deref(),
+            Some("other")
+        );
+    }
+
+    #[test]
+    fn connection_timeout_does_not_override_statement_query_timeout() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = connect_mock_server(
+            dbc,
+            "SELECT 1",
+            QueryResponse::select_one().with_delay(Duration::from_secs(2)),
+        );
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        assert_eq!(
+            unsafe {
+                crate::api::SQLSetStmtAttrW(
+                    h.stmt,
+                    crate::api::odbc_types::SQL_ATTR_QUERY_TIMEOUT,
+                    3usize as _,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let sql: Vec<u16> = "SELECT 1\0".encode_utf16().collect();
+        let started = Instant::now();
+        assert_eq!(
+            unsafe {
+                crate::api::SQLExecDirectW(
+                    h.stmt,
+                    sql.as_ptr(),
+                    crate::api::odbc_types::SQL_NTS.into(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(unsafe { crate::api::SQLCloseCursor(h.stmt) }, SQL_SUCCESS);
+    }
+
+    fn begin_user_transaction(h: &TestHandles) {
+        assert_eq!(
+            set_attr(h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+        });
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLFreeStmt(h.stmt, crate::api::odbc_types::SQL_CLOSE)
+        });
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.local_tran_started);
+        assert!(state.wire.client().unwrap().has_active_transaction());
+    }
+
+    #[test]
+    fn connection_timeout_bounds_isolation_and_allows_retry_after_ack() {
+        let (h, server) = timeout_fixture(ISOLATION_SQL);
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE)
+        });
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.txn_isolation, SQL_TXN_SERIALIZABLE);
+            assert!(state.server_isolation_unknown);
+            assert!(!state.wire.client().unwrap().is_connection_dead());
+        }
+        assert_eq!(get_attr(&h, SQL_ATTR_TXN_ISOLATION), SQL_TXN_SERIALIZABLE);
+        assert_eq!(
+            get_attr(&h, crate::api::odbc_types::SQL_COPT_SS_TXN_ISOLATION),
+            SQL_TXN_SERIALIZABLE
+        );
+        server.register_query(
+            ISOLATION_SQL,
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50001,
+                16,
+                "isolation retry reached the server",
+            )),
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_ERROR
+        );
+        server.register_query(ISOLATION_SQL, QueryResponse::new(Vec::new(), Vec::new()));
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(get_attr(&h, SQL_ATTR_TXN_ISOLATION), SQL_TXN_SERIALIZABLE);
+        assert!(!dbc.inner.lock().unwrap().server_isolation_unknown);
+    }
+
+    #[test]
+    fn connection_timeout_bounds_missing_attention_ack_and_retires_connection() {
+        let (h, server) = timeout_fixture(ISOLATION_SQL);
+        server.register_query(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE)
+        });
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+    }
+
+    #[test]
+    fn connection_timeout_bounds_the_pool_reset_carrier() {
+        let (h, _server) = timeout_fixture("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_RESET_CONNECTION, SQL_RESET_CONNECTION_YES),
+            SQL_SUCCESS
+        );
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_READ_COMMITTED)
+        });
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert!(dbc.inner.lock().unwrap().server_isolation_unknown);
+    }
+
+    #[test]
+    fn connection_timeout_bounds_autocommit_begin_and_zero_restores_unlimited_io() {
+        let (h, server) = timeout_fixture(ISOLATION_SQL);
+        server.set_tm_begin_delay(SLOW_RESPONSE);
+        assert_timed_out(&h, || set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF));
+        assert_eq!(get_attr(&h, SQL_ATTR_AUTOCOMMIT), SQL_AUTOCOMMIT_ON);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert!(
+            !dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .client()
+                .unwrap()
+                .has_active_transaction()
+        );
+
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 0), SQL_SUCCESS);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT), 0);
+        server.set_tm_begin_delay(Duration::from_millis(1200));
+        let started = Instant::now();
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(get_attr(&h, SQL_ATTR_AUTOCOMMIT), SQL_AUTOCOMMIT_OFF);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+            SQL_SUCCESS
+        );
+    }
+
+    #[test]
+    fn connection_timeout_bounds_commit_and_rollback_without_stranding_the_wire() {
+        for commit in [false, true] {
+            let (h, server) = timeout_fixture(ISOLATION_SQL);
+            begin_user_transaction(&h);
+            server.set_tm_end_delay(commit, SLOW_RESPONSE);
+            assert_timed_out(&h, || unsafe {
+                crate::api::SQLEndTran(
+                    SQL_HANDLE_DBC,
+                    h.dbc,
+                    if commit { SQL_COMMIT } else { SQL_ROLLBACK },
+                )
+            });
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert!(!dbc.inner.lock().unwrap().local_tran_started);
+            server.set_tm_end_delay(commit, Duration::ZERO);
+            // The next statement and EndTran still work after the timed-out end.
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+            });
+            assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLFreeStmt(h.stmt, crate::api::odbc_types::SQL_CLOSE)
+            });
+            assert!(dbc.inner.lock().unwrap().local_tran_started);
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLEndTran(
+                        SQL_HANDLE_DBC,
+                        h.dbc,
+                        if commit { SQL_COMMIT } else { SQL_ROLLBACK },
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON),
+                SQL_SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    fn connection_timeout_bounds_both_autocommit_on_transaction_paths() {
+        for user_work in [false, true] {
+            let (h, server) = timeout_fixture(ISOLATION_SQL);
+            if user_work {
+                begin_user_transaction(&h);
+            } else {
+                assert_eq!(
+                    set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+                    SQL_SUCCESS
+                );
+            }
+            server.set_tm_end_delay(user_work, SLOW_RESPONSE);
+            assert_timed_out(&h, || set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON));
+            assert_eq!(get_attr(&h, SQL_ATTR_AUTOCOMMIT), SQL_AUTOCOMMIT_OFF);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert!(!dbc.inner.lock().unwrap().local_tran_started);
+        }
+    }
+
+    #[test]
+    fn connection_timeout_during_reset_rollback_preserves_uncertain_transaction_state() {
+        let (h, server) = timeout_fixture(ISOLATION_SQL);
+        begin_user_transaction(&h);
+        server.register_query(
+            TM_ROLLBACK_DELAY_KEY,
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_RESET_CONNECTION, SQL_RESET_CONNECTION_YES)
+        });
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        assert!(dbc.inner.lock().unwrap().local_tran_started);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+    }
+
+    #[test]
+    fn connection_timeout_bounds_isolation_rollback_and_reopen() {
+        let (h, server) = timeout_fixture(ISOLATION_SQL);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        server.register_query(
+            TM_ROLLBACK_DELAY_KEY,
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE)
+        });
+
+        server.register_query(TM_ROLLBACK_DELAY_KEY, QueryResponse::select_one());
+        server.register_query(ISOLATION_SQL, QueryResponse::new(Vec::new(), Vec::new()));
+        server.set_tm_begin_delay(SLOW_RESPONSE);
+        assert_timed_out(&h, || {
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE)
+        });
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert!(state.server_isolation_unknown);
+            assert_eq!(state.txn_isolation, SQL_TXN_SERIALIZABLE);
+        }
+        server.set_tm_begin_delay(Duration::ZERO);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_READ_COMMITTED),
+            SQL_SUCCESS
+        );
+        assert!(!dbc.inner.lock().unwrap().server_isolation_unknown);
+    }
+
+    /// Disconnect rolls back only user work started after its 25000 check, so
+    /// drive that path directly.
+    #[test]
+    fn connection_timeout_bounds_disconnect_rollback() {
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let server = connect_mock_server(
+            dbc,
+            TM_ROLLBACK_DELAY_KEY,
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        dbc.inner.lock().unwrap().local_tran_started = true;
+        let started = Instant::now();
+        rollback_before_disconnect_inner(dbc, false);
+        let elapsed = started.elapsed();
+        assert!((Duration::from_millis(500)..Duration::from_secs(3)).contains(&elapsed));
+        dbc.inner.lock().unwrap().local_tran_started = false;
+        assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+        assert_eq!(get_attr(&h, SQL_ATTR_CONNECTION_DEAD), SQL_CD_TRUE);
+        drop(server);
+    }
+
+    #[test]
+    fn connection_timeout_during_post_connect_does_not_return_a_dead_session() {
+        let server_handles = TestHandles::with_env_dbc();
+        let server_dbc = unsafe { handle_from_raw::<DbcHandle>(server_handles.dbc) };
+        let server = connect_mock_server(server_dbc, ISOLATION_SQL, QueryResponse::select_one());
+        server.set_tm_begin_delay(SLOW_RESPONSE);
+        server.register_query(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::select_one().with_delay(SLOW_RESPONSE),
+        );
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+            SQL_SUCCESS
+        );
+        let started = Instant::now();
+        assert_eq!(connect_to_mock(&h, &server), SQL_ERROR);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.diag_records()[0].sql_state, *b"HYT00");
+            assert_eq!(state.connection_state, ConnectionState::Disconnected);
+            assert!(state.wire.client().is_none());
+            assert!(state.effective_vendor_settings.is_none());
+        }
+
+        server.set_tm_begin_delay(Duration::ZERO);
+        server.register_query(ATTENTION_DELAY_KEY, QueryResponse::select_one());
+        assert_eq!(connect_to_mock(&h, &server), SQL_SUCCESS);
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.connection_state, ConnectionState::Connected);
+        assert!(state.wire.client().unwrap().has_active_transaction());
+        assert!(!state.autocommit);
+    }
+
+    #[test]
+    fn failed_preconnect_isolation_is_retried_even_when_the_requested_value_matches() {
+        let server_handles = TestHandles::with_env_dbc();
+        let server_dbc = unsafe { handle_from_raw::<DbcHandle>(server_handles.dbc) };
+        let server = connect_mock_server(
+            server_dbc,
+            ISOLATION_SQL,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(SLOW_RESPONSE),
+        );
+        let h = TestHandles::with_env_dbc();
+        assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert_eq!(connect_to_mock(&h, &server), SQL_SUCCESS_WITH_INFO);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.diag_records()[0].sql_state, *b"01000");
+            assert!(state.server_isolation_unknown);
+            assert!(!state.wire.client().unwrap().is_connection_dead());
+        }
+
+        server.register_query(
+            ISOLATION_SQL,
+            QueryResponse::error_only(mssql_mock_tds::TerminalError::new(
+                50001,
+                16,
+                "isolation retry reached the server",
+            )),
+        );
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_ERROR
+        );
+        assert!(
+            dbc.inner.lock().unwrap().diag_records()[0]
+                .message
+                .contains("isolation retry reached the server")
+        );
+        server.register_query(ISOLATION_SQL, QueryResponse::new(Vec::new(), Vec::new()));
+        assert_eq!(
+            set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+            SQL_SUCCESS
+        );
+        assert!(!dbc.inner.lock().unwrap().server_isolation_unknown);
+    }
+
+    #[test]
+    fn failed_manual_mode_begin_rolls_back_or_retires_the_started_transaction() {
+        use mssql_mock_tds::protocol::{
+            TM_BEGIN_XACT, TM_ROLLBACK_XACT, build_attention_ack_packet, build_done_token,
+            build_prelogin_response_with_fedauth, build_transaction_manager_response,
+            parse_transaction_manager_request,
+        };
+        use mssql_mock_tds::server::ConnectionProcessor;
+        use mssql_tds::connection::client_context::ClientContext;
+        use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
+        use mssql_tds::core::EncryptionSetting;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn response_packet(payload: &[u8], final_packet: bool, id: u8) -> Vec<u8> {
+            let length = u16::try_from(8 + payload.len()).unwrap().to_be_bytes();
+            let mut packet = vec![4, u8::from(final_packet), length[0], length[1], 0, 0, id, 0];
+            packet.extend_from_slice(payload);
+            packet
+        }
+
+        for rollback_stalls in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let server_runtime = tokio::runtime::Runtime::new().unwrap();
+            let rollbacks = Arc::new(AtomicUsize::new(0));
+            let observed_rollbacks = Arc::clone(&rollbacks);
+            let (address, server) = server_runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let task = tokio::spawn(async move {
+                    tokio::time::timeout(Duration::from_secs(10), async move {
+                        let (mut socket, peer) = listener.accept().await.unwrap();
+                        let registry =
+                            Arc::new(tokio::sync::Mutex::new(mssql_mock_tds::QueryRegistry::new()));
+                        let mut processor = ConnectionProcessor::new(0, peer, registry, None);
+                        let mut pending_tail = None;
+                        let mut transaction_open = false;
+                        loop {
+                            let mut header = [0u8; 8];
+                            if let Err(error) = socket.read_exact(&mut header).await {
+                                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+                                break;
+                            }
+                            let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                            let mut body = vec![0; length - header.len()];
+                            socket.read_exact(&mut body).await.unwrap();
+                            if header[0] == 0x12 {
+                                socket
+                                    .write_all(&build_prelogin_response_with_fedauth(false, true))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            if header[0] == 0x0e {
+                                let request = parse_transaction_manager_request(&body).unwrap();
+                                match request {
+                                    TM_BEGIN_XACT => {
+                                        transaction_open = true;
+                                        let tokens = build_transaction_manager_response(request);
+                                        let split = tokens.len() - build_done_token(0).len();
+                                        socket
+                                            .write_all(&response_packet(&tokens[..split], false, 1))
+                                            .await
+                                            .unwrap();
+                                        pending_tail =
+                                            Some(response_packet(&tokens[split..], true, 2));
+                                    }
+                                    TM_ROLLBACK_XACT => {
+                                        rollbacks.fetch_add(1, Ordering::SeqCst);
+                                        if rollback_stalls {
+                                            pending_tail = Some(Vec::new());
+                                        } else {
+                                            transaction_open = false;
+                                            socket
+                                                .write_all(&response_packet(
+                                                    &build_transaction_manager_response(request),
+                                                    true,
+                                                    1,
+                                                ))
+                                                .await
+                                                .unwrap();
+                                        }
+                                    }
+                                    _ => panic!("unexpected transaction request {request}"),
+                                }
+                                continue;
+                            }
+                            if header[0] == 6 {
+                                let tail = pending_tail.take().unwrap();
+                                socket.write_all(&tail).await.unwrap();
+                                socket
+                                    .write_all(&build_attention_ack_packet())
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            if header[0] == 1 {
+                                assert!(
+                                    !transaction_open,
+                                    "autocommit must not inherit the failed BEGIN"
+                                );
+                            }
+                            processor.buffer_mut().extend_from_slice(&header);
+                            processor.buffer_mut().extend_from_slice(&body);
+                            if let Some(response) =
+                                processor.process_packet(&mut socket).await.unwrap()
+                            {
+                                socket.write_all(&response).await.unwrap();
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                });
+                (address, task)
+            });
+            let mut context = ClientContext::default();
+            context.user_name = "sa".to_string();
+            context.password = "unused-by-the-mock-server".to_string();
+            context.database = "master".to_string();
+            context.encryption_options.mode = EncryptionSetting::PreferOff;
+            context.encryption_options.trust_server_certificate = true;
+            let client = dbc
+                .runtime
+                .block_on(TdsConnectionProvider {}.create_client(
+                    context,
+                    &format!("tcp:{},{}", address.ip(), address.port()),
+                    None,
+                ))
+                .unwrap();
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state.wire.install(client);
+                state.connection_state = ConnectionState::Connected;
+            }
+            assert_eq!(set_attr(&h, SQL_ATTR_CONNECTION_TIMEOUT, 1), SQL_SUCCESS);
+            let started = Instant::now();
+            assert_eq!(
+                set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+                SQL_ERROR
+            );
+            assert!(started.elapsed() < Duration::from_secs(4));
+            {
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(state.diag_records()[0].sql_state, *b"HYT00");
+                assert!(state.autocommit);
+                assert!(!state.local_tran_started);
+                let client = state.wire.client().unwrap();
+                assert_eq!(client.is_connection_dead(), rollback_stalls);
+                if !rollback_stalls {
+                    assert!(!client.has_active_transaction());
+                }
+            }
+            assert_eq!(observed_rollbacks.load(Ordering::SeqCst), 1);
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+                },
+                if rollback_stalls {
+                    SQL_ERROR
+                } else {
+                    SQL_SUCCESS
+                }
+            );
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn isolation_changes_preserve_statement_diagnostics() {
+        use crate::api::SQLSetConnectAttrW;
+        use crate::api::odbc_types::{
+            SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION, SqlPointer,
+        };
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens};
+
+        for attribute in [SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION] {
+            let mut h = TestHandles::with_env_dbc_stmt();
+            let extra = h.alloc_extra_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state
+                    .wire
+                    .put_client_for_test(tds_client_from_tokens(vec![done_no_more()]));
+                post_sql_error(&mut state, SQLSTATE_HY000, 0, "old connection error");
+            }
+            for handle in [h.stmt, extra] {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(handle) };
+                let mut state = stmt.inner.lock().unwrap();
+                post_sql_error(&mut state, SQLSTATE_HY000, 42, "statement error");
+                post_sql_error(&mut state, SQLSTATE_01000, 43, "statement warning");
+            }
+
+            assert_eq!(
+                unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        attribute,
+                        usize::try_from(SQL_TXN_SERIALIZABLE).unwrap() as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let state = dbc.inner.lock().unwrap();
+            assert_eq!(state.txn_isolation, SQL_TXN_SERIALIZABLE);
+            assert!(state.diag_records().is_empty());
+            drop(state);
+            for handle in [h.stmt, extra] {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(handle) };
+                let state = stmt.inner.lock().unwrap();
+                let records = state.diag_records();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0].sql_state, SQLSTATE_HY000);
+                assert_eq!(records[0].native_error, 42);
+                assert!(records[0].message.ends_with("statement error"));
+                assert_eq!(records[1].sql_state, SQLSTATE_01000);
+                assert_eq!(records[1].native_error, 43);
+                assert!(records[1].message.ends_with("statement warning"));
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_changes_preserve_cursors_and_reject_pending_results() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_TXN_ISOLATION, SQL_C_SLONG, SQL_COPT_SS_TXN_ISOLATION, SQL_NO_DATA, SqlPointer,
+        };
+        use crate::api::sqlstate::ERR_CONNECTION_BUSY;
+        use crate::api::{
+            SQLCloseCursor, SQLExecDirectW, SQLFetch, SQLGetData, SQLNumResultCols,
+            SQLSetConnectAttrW,
+        };
+        use crate::test_support::{TestHandles, assert_last_diag, connect_mock_server};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        for attribute in [SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION] {
+            for pending in [false, true] {
+                let h = TestHandles::with_env_dbc_stmt();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                let server = connect_mock_server(
+                    dbc,
+                    "SELECT isolation_probe",
+                    QueryResponse::new(
+                        vec![ColumnDefinition::new("value", SqlDataType::Int)],
+                        (1..=3)
+                            .map(|value| Row::new(vec![ColumnValue::Int(value)]))
+                            .collect(),
+                    ),
+                );
+                server.register_query(
+                    txn_isolation_to_tsql(SQL_TXN_SERIALIZABLE).unwrap(),
+                    QueryResponse::new(vec![], vec![]),
+                );
+                let sql: Vec<u16> = "SELECT isolation_probe".encode_utf16().collect();
+                assert_eq!(
+                    unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap()) },
+                    SQL_SUCCESS
+                );
+                assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS);
+                if !pending {
+                    assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS);
+                    assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS);
+                    assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_NO_DATA);
+                }
+                let set_isolation = || unsafe {
+                    SQLSetConnectAttrW(
+                        h.dbc,
+                        attribute,
+                        usize::try_from(SQL_TXN_SERIALIZABLE).unwrap() as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(
+                    set_isolation(),
+                    if pending { SQL_ERROR } else { SQL_SUCCESS }
+                );
+                {
+                    let state = dbc.inner.lock().unwrap();
+                    assert_eq!(
+                        state.txn_isolation,
+                        if pending {
+                            SQL_TXN_READ_COMMITTED
+                        } else {
+                            SQL_TXN_SERIALIZABLE
+                        }
+                    );
+                    assert_eq!(
+                        state.wire.statement_owner(),
+                        if pending { Some(h.stmt) } else { None }
+                    );
+                    if pending {
+                        assert_last_diag(state.diag_records(), ERR_CONNECTION_BUSY);
+                    }
+                }
+                let mut columns = 0;
+                assert_eq!(
+                    unsafe { SQLNumResultCols(h.stmt, &mut columns) },
+                    SQL_SUCCESS
+                );
+                assert_eq!(columns, 1);
+                if pending {
+                    assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS);
+                    let mut value = 0i32;
+                    let mut length = 0;
+                    assert_eq!(
+                        unsafe {
+                            SQLGetData(
+                                h.stmt,
+                                1,
+                                SQL_C_SLONG,
+                                std::ptr::from_mut(&mut value).cast(),
+                                4,
+                                &mut length,
+                            )
+                        },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!((value, length), (2, 4));
+                }
+                assert_eq!(unsafe { SQLCloseCursor(h.stmt) }, SQL_SUCCESS);
+                if pending {
+                    assert_eq!(set_isolation(), SQL_SUCCESS);
+                    assert_eq!(
+                        dbc.inner.lock().unwrap().txn_isolation,
+                        SQL_TXN_SERIALIZABLE
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_changes_reject_a_pending_result_after_the_first_is_exhausted() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_TXN_ISOLATION, SQL_C_SLONG, SQL_COPT_SS_TXN_ISOLATION, SQL_NO_DATA, SqlPointer,
+        };
+        use crate::api::sqlstate::ERR_CONNECTION_BUSY;
+        use crate::api::{
+            SQLCloseCursor, SQLExecDirectW, SQLFetch, SQLGetData, SQLMoreResults,
+            SQLSetConnectAttrW,
+        };
+        use crate::test_support::{TestHandles, assert_last_diag};
+        use mssql_tds::test_client_support::{
+            done_no_more, tds_client_from_int_rowsets_with_trailing_tokens,
+        };
+
+        for attribute in [SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            dbc.inner.lock().unwrap().wire.put_client_for_test(
+                tds_client_from_int_rowsets_with_trailing_tokens(
+                    vec![vec![vec![1]], vec![vec![2]]],
+                    vec![done_no_more()],
+                ),
+            );
+            let sql: Vec<u16> = "SELECT 1; SELECT 2".encode_utf16().collect();
+            assert_eq!(SQL_SUCCESS, unsafe {
+                SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+            });
+            assert_eq!(SQL_SUCCESS, unsafe { SQLFetch(h.stmt) });
+            assert_eq!(SQL_NO_DATA, unsafe { SQLFetch(h.stmt) });
+            {
+                let mut state = stmt.inner.lock().unwrap();
+                assert!(state.result_set_exhausted);
+                assert!(!state.batch_exhausted);
+                post_sql_error(&mut state, SQLSTATE_01000, 42, "statement warning");
+            }
+            let set_isolation = || unsafe {
+                SQLSetConnectAttrW(
+                    h.dbc,
+                    attribute,
+                    usize::try_from(SQL_TXN_SERIALIZABLE).unwrap() as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(SQL_ERROR, set_isolation());
+            {
+                let state = dbc.inner.lock().unwrap();
+                assert_last_diag(state.diag_records(), ERR_CONNECTION_BUSY);
+                assert_eq!(state.txn_isolation, SQL_TXN_READ_COMMITTED);
+                assert_eq!(state.wire.statement_owner(), Some(h.stmt));
+            }
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert!(state.result_set_exhausted);
+                assert!(!state.batch_exhausted);
+                let records = state.diag_records();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].sql_state, SQLSTATE_01000);
+                assert_eq!(records[0].native_error, 42);
+                assert!(records[0].message.ends_with("statement warning"));
+            }
+            assert_eq!(SQL_SUCCESS, unsafe { SQLMoreResults(h.stmt) });
+            assert_eq!(SQL_SUCCESS, unsafe { SQLFetch(h.stmt) });
+            let mut value = 0i32;
+            let mut length = 0;
+            assert_eq!(SQL_SUCCESS, unsafe {
+                SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    std::ptr::from_mut(&mut value).cast(),
+                    4,
+                    &mut length,
+                )
+            });
+            assert_eq!((value, length), (2, 4));
+            assert_eq!(SQL_SUCCESS, unsafe { SQLCloseCursor(h.stmt) });
+            assert_eq!(SQL_SUCCESS, set_isolation());
+            assert_eq!(
+                dbc.inner.lock().unwrap().txn_isolation,
+                SQL_TXN_SERIALIZABLE
+            );
+        }
+    }
+
+    #[test]
+    fn textsize_changes_once_and_failed_set_does_not_cache_success() {
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+        use std::sync::atomic::Ordering;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        // One server response: any additional batch will run out of tokens.
+        let (mut client, sent) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let mut apply = |length| {
+            stmt.max_length.store(length, Ordering::Relaxed);
+            apply_statement_options(
+                dbc,
+                stmt,
+                &mut client,
+                "test",
+                0,
+                Instant::now(),
+                &CancelHandle::new(),
+            )
+        };
+        apply(0).unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+        apply(8000).unwrap();
+        let batch_size = sent.lock().unwrap().len();
+        assert!(batch_size > 0);
+        apply(8000).unwrap();
+        assert_eq!(sent.lock().unwrap().len(), batch_size);
+        assert!(apply(0).is_err());
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, None);
+    }
+
+    #[test]
+    fn textsize_timeout_leaves_statement_and_connection_reusable() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_MAX_LENGTH, SQL_ATTR_QUERY_TIMEOUT, SQL_C_SLONG, SQL_C_SS_VECTOR,
+            SQL_CA_SS_VECTOR_DIMENSION, SQL_PARAM_INPUT, SQL_RESET_PARAMS, SQL_SS_VECTOR,
+            SqlSsVectorLayout,
+        };
+        use crate::api::{SQLExecDirectW, SQLFetch, SQLGetData, SQLSetStmtAttrW};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let set = "SET TEXTSIZE 8000";
+        let server = connect_mock_server(
+            dbc,
+            set,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(SLOW_RESPONSE),
+        );
+        dbc.publish_vector_version(2);
+        let mut elements = [1.0f32; 4];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 0,
+            data: elements.as_mut_ptr(),
+        };
+        let size = crate::conversion::vector::buffer_size(4);
+        let mut indicator = size as crate::api::odbc_types::SqlLen;
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                size,
+                0,
+                (&raw mut header).cast(),
+                size as _,
+                &mut indicator,
+            )
+        });
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLSetDescFieldW(
+                h.ipd(),
+                1,
+                SQL_CA_SS_VECTOR_DIMENSION as _,
+                9usize as SqlPointer,
+                0,
+            )
+        });
+        for (attr, value) in [
+            (SQL_ATTR_QUERY_TIMEOUT, 1usize),
+            (SQL_ATTR_MAX_LENGTH, 8000),
+        ] {
+            assert_eq!(SQL_SUCCESS, unsafe {
+                SQLSetStmtAttrW(h.stmt, attr, value as SqlPointer, 0)
+            });
+        }
+        let execute = |sql: &str| {
+            let sql: Vec<u16> = sql.encode_utf16().collect();
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap()) }
+        };
+
+        assert_eq!(SQL_ERROR, execute("SELECT ?"));
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records()[0].sql_state,
+            *b"HYT00"
+        );
+        assert_eq!(dbc.inner.lock().unwrap().applied_max_length, None);
+        let ipd = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ipd()) };
+        assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 9);
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLFreeStmt(h.stmt, SQL_RESET_PARAMS)
+        });
+
+        server.register_query(set, QueryResponse::new(Vec::new(), Vec::new()));
+        server.register_query("SELECT 1", QueryResponse::select_one());
+        assert_eq!(SQL_SUCCESS, execute("SELECT 1"));
+        assert_eq!(SQL_SUCCESS, unsafe { SQLFetch(h.stmt) });
+        let mut value = 0i32;
+        let mut length = 0;
+        assert_eq!(SQL_SUCCESS, unsafe {
+            SQLGetData(
+                h.stmt,
+                1,
+                SQL_C_SLONG,
+                std::ptr::from_mut(&mut value).cast(),
+                4,
+                &mut length,
+            )
+        });
+        assert_eq!((value, length), (1, 4));
+    }
+
+    #[test]
+    fn implicit_begin_records_server_transaction_even_when_its_response_fails() {
+        use mssql_tds::test_client_support::{
+            env_change_begin_transaction, tds_client_from_tokens,
+        };
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        dbc.inner.lock().unwrap().autocommit = false;
+        let mut client = tds_client_from_tokens(vec![env_change_begin_transaction(42)]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let result = apply_statement_options(
+            dbc,
+            stmt,
+            &mut client,
+            "test",
+            0,
+            Instant::now(),
+            &CancelHandle::new(),
+        );
+        assert!(result.is_err(), "the response has no terminating DONE");
+        assert!(client.has_active_transaction());
+        assert!(dbc.inner.lock().unwrap().local_tran_started);
+    }
 
     #[test]
     fn isolation_maps_to_expected_tsql() {
@@ -979,6 +2470,100 @@ mod tests {
         for level in [0, 3, 5, 0x10, 0x40, u32::MAX] {
             assert_eq!(txn_isolation_to_tsql(level), None, "level {level:#x}");
         }
+    }
+
+    #[test]
+    fn replaced_session_is_rejected_between_restoration_and_publication() {
+        use std::cell::Cell;
+
+        use crate::api::sqlstate::SQLSTATE_08003;
+        use crate::error::HasDiagnostics;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let client = {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            drop(state.wire.uninstall());
+            state.session_generation = state.session_generation.wrapping_add(1);
+            state.wire.install(tds_client_from_tokens(Vec::new()));
+        }
+
+        let published = Cell::new(false);
+
+        assert_eq!(
+            release_dbc_client_and_publish(dbc, client, "test", |state| {
+                published.set(true);
+                state.autocommit = false;
+            }),
+            Err(SQL_ERROR)
+        );
+
+        assert!(!published.get());
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.autocommit);
+        assert!(state.wire.client().is_some());
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_08003);
+    }
+
+    #[test]
+    fn post_connect_settings_publish_nothing_from_a_stale_lease() {
+        use crate::api::sqlstate::SQLSTATE_08003;
+        use crate::error::HasDiagnostics;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let client = {
+            let mut state = dbc.inner.lock().unwrap();
+            state.server_isolation_unknown = true;
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+            state
+                .wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            drop(state.wire.uninstall());
+            state.session_generation = state.session_generation.wrapping_add(1);
+            state.wire.install(tds_client_from_tokens(Vec::new()));
+        }
+
+        assert_eq!(
+            finish_post_connect_txn_settings(
+                dbc,
+                client,
+                true,
+                Some((
+                    mssql_tds::error::Error::ProtocolError("old session error".to_string()),
+                    "old session warning".to_string(),
+                )),
+                "test",
+            ),
+            SQL_ERROR
+        );
+
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.server_isolation_unknown);
+        assert_eq!(state.diag_records().len(), 1);
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_08003);
     }
 
     #[test]
@@ -1101,15 +2686,19 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![]));
-            state.active_stmt = Some(std::ptr::dangling_mut::<c_void>());
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![]));
+            state
+                .wire
+                .set_owner_for_test(Some(std::ptr::dangling_mut::<c_void>()));
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_HY000);
         // The busy connection was rejected without taking the client.
-        assert!(state.client.is_some());
+        assert!(state.wire.client().is_some());
     }
 
     #[test]
@@ -1127,7 +2716,7 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![
+            state.wire.put_client_for_test(tds_client_from_tokens(vec![
                 env_change_reset_connection(),
                 done_no_more(),
             ]));
@@ -1137,7 +2726,7 @@ mod tests {
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
         let state = dbc.inner.lock().unwrap();
         assert!(!state.local_tran_started);
-        let client = state.client.as_ref().expect("client restored after reset");
+        let client = state.wire.client().expect("client restored after reset");
         assert!(
             !client.is_connection_dead(),
             "a reset that was acknowledged must leave the connection reusable"
@@ -1180,14 +2769,14 @@ mod tests {
                 client.has_active_transaction(),
                 "precondition: the client must start with a live transaction"
             );
-            state.client = Some(client);
+            state.wire.put_client_for_test(client);
             state.local_tran_started = true;
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
         let state = dbc.inner.lock().unwrap();
         assert!(!state.local_tran_started);
-        let client = state.client.as_ref().expect("client restored after reset");
+        let client = state.wire.client().expect("client restored after reset");
         assert!(
             !client.has_active_transaction(),
             "the live transaction must be rolled back before the reset"
@@ -1225,7 +2814,7 @@ mod tests {
                 0xDEAD_BEEF,
             );
             assert!(client.has_active_transaction());
-            state.client = Some(client);
+            state.wire.put_client_for_test(client);
             // The driver-begun transaction carries no user work.
             state.local_tran_started = false;
         }
@@ -1233,7 +2822,7 @@ mod tests {
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
         {
             let state = dbc.inner.lock().unwrap();
-            let client = state.client.as_ref().expect("client restored after arming");
+            let client = state.wire.client().expect("client restored after arming");
             assert!(
                 !client.has_active_transaction(),
                 "arming a full reset must drop the transaction the reset discards"
@@ -1246,7 +2835,7 @@ mod tests {
             SQL_SUCCESS
         );
         let state = dbc.inner.lock().unwrap();
-        let client = state.client.as_ref().expect("client restored");
+        let client = state.wire.client().expect("client restored");
         assert!(
             !client.reset_pending(),
             "the SET must have carried the bit and collected the acknowledgement"
@@ -1271,8 +2860,15 @@ mod tests {
         {
             let mut state = dbc.inner.lock().unwrap();
             // No tokens: the rollback round trip runs dry and fails.
-            state.client = Some(tds_client_from_tokens_in_transaction(vec![], 0xDEAD_BEEF));
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens_in_transaction(vec![], 0xDEAD_BEEF));
             state.local_tran_started = true;
+            state.database_user_name = Some(crate::handles::dbc::CachedDatabaseUserName {
+                catalog: "master".to_string(),
+                database_change_count: 0,
+                value: "impersonated_user".to_string(),
+            });
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_ERROR);
@@ -1286,6 +2882,11 @@ mod tests {
             state.server_isolation_unknown,
             "the connection is being recycled, so the cached isolation level is no longer \
              evidence about the server even though arming failed"
+        );
+        assert!(
+            state.database_user_name.is_none(),
+            "this path returns before the post-arm block, so only the early clear can have \
+             dropped the principal — and it must, since the client was handed back"
         );
     }
 
@@ -1313,21 +2914,21 @@ mod tests {
             stmt.inner.lock().unwrap().set_state(STMT_STATE_CURSOR_OPEN);
 
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![
+            state.wire.put_client_for_test(tds_client_from_tokens(vec![
                 // Drained by the cursor sweep.
                 done_no_more(),
                 // Collected later by the request that carries the reset bit.
                 env_change_reset_connection(),
                 done_no_more(),
             ]));
-            state.active_stmt = Some(h.stmt);
+            state.wire.set_owner_for_test(Some(h.stmt));
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
         let state = dbc.inner.lock().unwrap();
         assert!(state.diag_records().is_empty());
         assert!(
-            state.active_stmt.is_none(),
+            state.wire.statement_owner().is_none(),
             "the sweep must release the cursor claim"
         );
         assert!(state.server_isolation_unknown);
@@ -1348,7 +2949,9 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![]));
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![]));
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
@@ -1358,7 +2961,7 @@ mod tests {
             state.server_isolation_unknown,
             "the reset leaves the server's isolation level unknown, so the checkout SET must emit"
         );
-        let client = state.client.as_ref().expect("client restored after arming");
+        let client = state.wire.client().expect("client restored after arming");
         assert!(
             client.reset_pending(),
             "the acknowledgement is outstanding until the carrying request completes"
@@ -1366,6 +2969,41 @@ mod tests {
         assert!(
             !client.is_connection_dead(),
             "arming must not poison a healthy connection"
+        );
+    }
+
+    #[test]
+    fn reset_connection_drops_the_cached_database_user() {
+        // A pooled connection is the case this protects: one borrower can
+        // `EXECUTE AS USER` and prime `SQL_USER_NAME`, and the reset undoes the
+        // impersonation without touching the cache. The catalog key cannot
+        // notice, because the reset returns the session to the same default
+        // database the entry was keyed to — so the next borrower would read the
+        // previous borrower's principal.
+        use crate::handles::dbc::CachedDatabaseUserName;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![]));
+            state.database_user_name = Some(CachedDatabaseUserName {
+                catalog: "master".to_string(),
+                database_change_count: 0,
+                value: "impersonated_user".to_string(),
+            });
+        }
+
+        assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
+
+        assert!(
+            dbc.inner.lock().unwrap().database_user_name.is_none(),
+            "the next borrower must not inherit this session's principal"
         );
     }
 
@@ -1388,7 +3026,9 @@ mod tests {
         {
             let mut state = dbc.inner.lock().unwrap();
             // The batch completes, but with no ResetConnection acknowledgement.
-            state.client = Some(tds_client_from_tokens(vec![done_no_more()]));
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![done_no_more()]));
         }
 
         assert_eq!(reset_connection(dbc, 1), SQL_SUCCESS);
@@ -1404,7 +3044,7 @@ mod tests {
             state.server_isolation_unknown,
             "the SET never took effect, so the server's isolation level is still unknown"
         );
-        let client = state.client.as_ref().expect("client restored for teardown");
+        let client = state.wire.client().expect("client restored for teardown");
         assert!(
             client.is_connection_dead(),
             "an unacknowledged reset must poison the client so the pool discards it"
@@ -1428,7 +3068,7 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![
+            state.wire.put_client_for_test(tds_client_from_tokens(vec![
                 env_change_reset_connection(),
                 done_no_more(),
             ]));
@@ -1448,7 +3088,7 @@ mod tests {
             !state.server_isolation_unknown,
             "the SET reached the server, so the cache and the session agree again"
         );
-        let client = state.client.as_ref().expect("client restored");
+        let client = state.wire.client().expect("client restored");
         assert!(
             !client.reset_pending(),
             "the SET must have emitted and collected the reset acknowledgement"
@@ -1510,7 +3150,9 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let before = {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![]));
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![]));
             state.reset_generation
         };
 
@@ -1540,7 +3182,7 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![
+            state.wire.put_client_for_test(tds_client_from_tokens(vec![
                 // SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
                 done_no_more(),
                 // reset round trip
@@ -1567,7 +3209,7 @@ mod tests {
             "checkout must re-apply READ COMMITTED after the reset"
         );
         assert!(
-            !state.client.as_ref().unwrap().is_connection_dead(),
+            !state.wire.client().unwrap().is_connection_dead(),
             "the connection stays reusable across reset + isolation re-apply"
         );
         assert!(state.diag_records().is_empty());
@@ -1591,7 +3233,7 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         {
             let mut state = dbc.inner.lock().unwrap();
-            state.client = Some(tds_client_from_tokens(vec![
+            state.wire.put_client_for_test(tds_client_from_tokens(vec![
                 // acquire: reset round trip
                 env_change_reset_connection(),
                 done_no_more(),
@@ -1619,11 +3261,86 @@ mod tests {
 
         let state = dbc.inner.lock().unwrap();
         let client = state
-            .client
-            .as_ref()
+            .wire
+            .client()
             .expect("same client reused across cycle");
         assert!(!client.is_connection_dead());
         assert!(state.diag_records().is_empty());
+    }
+
+    #[test]
+    fn enabling_autocommit_commits_user_work_and_publishes_the_warning() {
+        use crate::error::HasDiagnostics;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::{
+            done_no_more, env_change_commit_transaction, tds_client_from_tokens_in_transaction,
+        };
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens_in_transaction(
+                    vec![env_change_commit_transaction(), done_no_more()],
+                    0xDEAD_BEEF,
+                ));
+            state.autocommit = false;
+            state.local_tran_started = true;
+        }
+
+        assert_eq!(
+            set_autocommit(dbc, u64::from(SQL_AUTOCOMMIT_ON)),
+            SQL_SUCCESS_WITH_INFO
+        );
+
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.autocommit);
+        assert!(!state.local_tran_started);
+        assert!(
+            !state
+                .wire
+                .client()
+                .expect("client restored after commit")
+                .has_active_transaction()
+        );
+        assert_eq!(state.diag_records().len(), 1);
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_01000);
+    }
+
+    #[test]
+    fn failed_autocommit_commit_does_not_strand_the_local_transaction_flag() {
+        use crate::error::HasDiagnostics;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens_in_transaction;
+
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens_in_transaction(
+                    Vec::new(),
+                    0xDEAD_BEEF,
+                ));
+            state.autocommit = false;
+            state.local_tran_started = true;
+        }
+
+        assert_eq!(set_autocommit(dbc, u64::from(SQL_AUTOCOMMIT_ON)), SQL_ERROR);
+
+        let state = dbc.inner.lock().unwrap();
+        assert!(!state.autocommit);
+        assert!(
+            !state.local_tran_started,
+            "a failed commit must not leave SQLDisconnect blocked by stale bookkeeping"
+        );
+        assert_eq!(state.diag_records().len(), 1);
+        assert_eq!(state.diag_records()[0].sql_state, SQLSTATE_08007);
     }
 
     /// The AB#47510 guard on the `SQLDisconnect` rollback. A host that
@@ -1650,10 +3367,12 @@ mod tests {
             // Queued so a rollback that *is* sent completes and clears the
             // transaction. That is what makes "still active" below evidence of
             // a skip rather than of a round-trip that merely failed.
-            state.client = Some(tds_client_from_tokens_in_transaction(
-                vec![env_change_rollback_transaction(), done_no_more()],
-                1,
-            ));
+            state
+                .wire
+                .put_client_for_test(tds_client_from_tokens_in_transaction(
+                    vec![env_change_rollback_transaction(), done_no_more()],
+                    1,
+                ));
             state.local_tran_started = true;
         }
 
@@ -1661,8 +3380,8 @@ mod tests {
 
         let state = dbc.inner.lock().unwrap();
         let client = state
-            .client
-            .as_ref()
+            .wire
+            .client()
             .expect("the client must be handed back so teardown stays consistent");
         assert!(
             client.has_active_transaction(),
@@ -1672,5 +3391,643 @@ mod tests {
             state.diag_records().is_empty(),
             "this path is best-effort and must post no diagnostic"
         );
+    }
+
+    /// AB#49225: an execute while a connection-scoped operation holds the
+    /// client must get the busy error.
+    /// `SQLDisconnect` and a reconnect can land while a connection-scoped
+    /// operation has the session checked out. The operation's outcome belonged
+    /// to the torn-down session, so none of it may reach the replacement.
+    #[test]
+    fn an_operation_whose_session_ended_records_nothing_on_the_replacement() {
+        use crate::error::HasDiagnostics;
+        use crate::test_support::{TestHandles, connect_mock_server};
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+        use std::time::{Duration, Instant};
+
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = connect_mock_server(
+            dbc,
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            mssql_mock_tds::QueryResponse::select_one().with_delay(Duration::from_millis(500)),
+        );
+        let before = dbc.inner.lock().unwrap().txn_isolation;
+
+        let rc = std::thread::scope(|scope| {
+            let set = scope.spawn(|| set_txn_isolation(dbc, u64::from(SQL_TXN_SERIALIZABLE)));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while dbc.inner.lock().unwrap().wire.client().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the SET never checked out the session"
+                );
+                std::thread::yield_now();
+            }
+            let mut state = dbc.inner.lock().unwrap();
+            drop(state.wire.uninstall());
+            state.wire.install(tds_client_from_tokens(Vec::new()));
+            drop(state);
+            set.join().unwrap()
+        });
+
+        assert_eq!(rc, SQL_ERROR);
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.txn_isolation, before);
+        assert!(
+            state.wire.client().is_some(),
+            "the replacement keeps its client"
+        );
+        assert_eq!(
+            state.diag_records().last().unwrap().sql_state,
+            ERR_CONNECTION_DOES_NOT_EXIST.state
+        );
+    }
+
+    #[test]
+    fn a_connection_operation_in_flight_reports_busy_to_an_execute() {
+        use crate::api::exec_common::{claim_connection, return_client_idle};
+        use crate::api::sqlstate::ERR_CONNECTION_BUSY;
+        use crate::handles::wire::WireLease;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        type Claim = fn(&DbcHandle) -> WireLease;
+        let claims: [(&str, Claim); 2] = [
+            ("SQLEndTran", |dbc| {
+                claim_dbc_client(dbc, "SQLEndTran").unwrap()
+            }),
+            ("SQL_USER_NAME / alias-type lookup", |dbc| {
+                try_claim_idle_dbc_client(dbc).unwrap().0
+            }),
+        ];
+        for (name, claim) in claims {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(Vec::new()));
+
+            let lease = claim(dbc);
+            assert!(
+                matches!(
+                    claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW"),
+                    Err(SQL_ERROR)
+                ),
+                "{name}"
+            );
+            {
+                let ss = stmt.inner.lock().unwrap();
+                assert_eq!(ss.diag_records.len(), 1, "{name}");
+                assert!(
+                    ss.diag_records[0]
+                        .message
+                        .ends_with(ERR_CONNECTION_BUSY.text),
+                    "{name}: {}",
+                    ss.diag_records[0].message
+                );
+            }
+
+            assert!(release_dbc_client(dbc, lease));
+            let lease = claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW")
+                .unwrap_or_else(|_| panic!("{name}: the released wire must be claimable"));
+            return_client_idle(dbc, h.stmt, lease);
+        }
+    }
+
+    #[test]
+    fn vector_dimensions_follow_request_admission_and_array_declaration() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAMSET_SIZE, SQL_C_CHAR, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION,
+            SQL_DATA_AT_EXEC, SQL_LONGVARCHAR, SQL_NEED_DATA, SQL_NTS, SQL_PARAM_INPUT,
+            SQL_SS_VECTOR, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for (prepared, failure) in [false, true].into_iter().flat_map(|prepared| {
+            [
+                "busy",
+                "options",
+                "admission",
+                "array_admission",
+                "array_conversion",
+                "array_bad_buffer",
+                "deferred_admission",
+                "deferred_cancel",
+                "deferred_conversion",
+                "deferred_put_error",
+                "mixed_admission",
+                "streaming_admission",
+                "deferred_mixed_conversion",
+                "admitted_refusal",
+            ]
+            .map(|failure| (prepared, failure))
+        }) {
+            if failure.starts_with("array_") && !prepared {
+                continue;
+            }
+            let deferred = failure.starts_with("deferred_") || failure == "mixed_admission";
+            let has_streamed_text = matches!(
+                failure,
+                "mixed_admission" | "streaming_admission" | "deferred_mixed_conversion"
+            );
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let mut client = tds_client_from_tokens(Vec::new());
+            if failure.ends_with("admission") {
+                client.mark_connection_dead();
+            }
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state.autocommit = failure != "options";
+                state.wire.put_client_for_test(client);
+            }
+            dbc.publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut headers: [SqlSsVectorLayout; 2] = std::array::from_fn(|_| SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: i32::from(failure == "admitted_refusal"),
+                data: if matches!(failure, "array_conversion" | "array_bad_buffer") {
+                    std::ptr::null_mut()
+                } else {
+                    values.as_mut_ptr()
+                },
+            });
+            let buffer_length = if failure == "array_conversion" {
+                std::mem::size_of::<SqlSsVectorLayout>()
+            } else {
+                buffer_size(4)
+            } as SqlLen;
+            let mut indicators = [if deferred {
+                SQL_DATA_AT_EXEC
+            } else {
+                buffer_length
+            }; 2];
+            let rc = unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SS_VECTOR,
+                    SQL_SS_VECTOR,
+                    buffer_size(4) as SqlULen,
+                    0,
+                    headers.as_mut_ptr().cast(),
+                    buffer_length,
+                    indicators.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            if failure.starts_with("array_") {
+                assert_eq!(
+                    unsafe {
+                        crate::api::SQLSetStmtAttrW(
+                            h.stmt,
+                            SQL_ATTR_PARAMSET_SIZE,
+                            2usize as SqlPointer,
+                            0,
+                        )
+                    },
+                    SQL_SUCCESS,
+                );
+            }
+            let rc = unsafe {
+                crate::api::SQLSetDescFieldW(
+                    h.ipd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    9usize as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let mut text_indicator = SQL_DATA_AT_EXEC;
+            if has_streamed_text {
+                assert_eq!(SQL_SUCCESS, unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        2,
+                        SQL_PARAM_INPUT,
+                        SQL_C_CHAR,
+                        SQL_LONGVARCHAR,
+                        8001,
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut text_indicator,
+                    )
+                });
+            }
+            let sql: Vec<u16> = if has_streamed_text {
+                "SELECT ?, ?"
+            } else {
+                "SELECT ?"
+            }
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+            if prepared {
+                let rc = unsafe { crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+                assert_eq!(rc, SQL_SUCCESS);
+            }
+
+            let lease = (failure == "busy").then(|| claim_dbc_client(dbc, "SQLEndTran").unwrap());
+            let mut rc = if prepared {
+                unsafe { crate::api::SQLExecute(h.stmt) }
+            } else {
+                unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+            };
+            if deferred {
+                assert_eq!(rc, SQL_NEED_DATA, "prepared={prepared}, failure={failure}");
+                let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+                assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 4);
+                if failure == "deferred_cancel" {
+                    rc = unsafe { crate::api::SQLCancel(h.stmt) };
+                    assert_eq!(rc, SQL_SUCCESS);
+                } else {
+                    let mut token = std::ptr::null_mut();
+                    assert_eq!(
+                        unsafe { crate::api::SQLParamData(h.stmt, &mut token) },
+                        SQL_NEED_DATA
+                    );
+                    assert_eq!(token, headers.as_mut_ptr().cast());
+                    let length =
+                        if matches!(failure, "deferred_conversion" | "deferred_mixed_conversion") {
+                            headers[0].dimensions = 3;
+                            buffer_size(3)
+                        } else {
+                            buffer_size(4)
+                        } as SqlLen;
+                    assert_eq!(
+                        unsafe {
+                            crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
+                        },
+                        SQL_SUCCESS
+                    );
+                    rc = if failure == "deferred_put_error" {
+                        unsafe {
+                            crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
+                        }
+                    } else {
+                        unsafe { crate::api::SQLParamData(h.stmt, &mut token) }
+                    };
+                }
+            }
+            assert_eq!(
+                rc,
+                if failure == "deferred_cancel" {
+                    SQL_SUCCESS
+                } else {
+                    SQL_ERROR
+                },
+                "prepared={prepared}, failure={failure}"
+            );
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            assert_eq!(
+                ipd.inner.lock().unwrap().records[0].vector_dimension,
+                if matches!(failure, "admitted_refusal" | "array_conversion") {
+                    4
+                } else {
+                    9
+                },
+                "prepared={prepared}, failure={failure}"
+            );
+            if matches!(failure, "admitted_refusal" | "deferred_put_error") {
+                let stmt = unsafe { handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+                assert_eq!(
+                    stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                    if failure == "deferred_put_error" {
+                        *b"HY019"
+                    } else {
+                        *b"22031"
+                    }
+                );
+            }
+            if matches!(failure, "array_conversion" | "array_bad_buffer") {
+                let stmt = unsafe { handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records.len(), 2);
+                assert!(
+                    state
+                        .diag_records
+                        .iter()
+                        .all(|diag| diag.sql_state == *b"22027")
+                );
+            }
+            if let Some(lease) = lease {
+                assert!(release_dbc_client(dbc, lease));
+            }
+        }
+    }
+
+    /// msodbcsql declares only the statement's markers, so a vector bound past
+    /// them keeps its IPD dimension (measured with `SELECT 1` and `SELECT ?`).
+    #[test]
+    fn only_vectors_under_a_marker_record_their_dimension() {
+        use crate::api::odbc_types::{
+            SQL_C_SLONG, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_INTEGER, SQL_NTS,
+            SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+            SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for prepared in [false, true] {
+            for (sql, expected) in [("SELECT 1", 9), ("SELECT ?", 9), ("SELECT ?, ?", 4)] {
+                let h = TestHandles::with_env_dbc_stmt();
+                h.mark_dbc_connected();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(tds_client_from_tokens(Vec::new()));
+                dbc.publish_vector_version(2);
+                let mut int_value = 7i32;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        (&raw mut int_value).cast(),
+                        4,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let mut values = [1.0f32; 4];
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 4,
+                    base_type: 0,
+                    data: values.as_mut_ptr(),
+                };
+                let mut indicator = buffer_size(4) as SqlLen;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        2,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SS_VECTOR,
+                        SQL_SS_VECTOR,
+                        buffer_size(4) as SqlULen,
+                        0,
+                        (&raw mut header).cast(),
+                        buffer_size(4) as SqlLen,
+                        &mut indicator,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let rc = unsafe {
+                    crate::api::SQLSetDescFieldW(
+                        h.ipd(),
+                        2,
+                        SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                        9usize as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let text: Vec<u16> = sql.encode_utf16().chain(std::iter::once(0)).collect();
+                // The empty mock fails the reply; recording happens before that.
+                if prepared {
+                    let rc =
+                        unsafe { crate::api::SQLPrepareW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                    assert_eq!(rc, SQL_SUCCESS);
+                    unsafe { crate::api::SQLExecute(h.stmt) };
+                } else {
+                    unsafe { crate::api::SQLExecDirectW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                }
+                let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+                assert_eq!(
+                    ipd.inner.lock().unwrap().records[1].vector_dimension,
+                    expected,
+                    "{sql} prepared={prepared}"
+                );
+            }
+        }
+    }
+
+    mod auto_begin {
+        use super::*;
+        use crate::api::odbc_types::{SQL_CLOSE, SQL_COPT_SS_AUTOBEGINTXN, SQL_HANDLE_ENV};
+        use mssql_mock_tds::protocol::{
+            BEGIN_NEXT_XACT_DESCRIPTOR, TM_BEGIN_NEW_XACT, TM_BEGIN_XACT, TM_COMMIT_XACT,
+            TM_ROLLBACK_XACT,
+        };
+
+        const NO_BEGIN: Option<u8> = Some(0);
+
+        fn fixture() -> (TestHandles, MockServer) {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let server =
+                connect_mock_server(dbc, ISOLATION_SQL, QueryResponse::new(vec![], vec![]));
+            (h, server)
+        }
+
+        fn exec(h: &TestHandles, sql: &str) {
+            let sql: Vec<u16> = sql.encode_utf16().collect();
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap())
+            });
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLFreeStmt(h.stmt, SQL_CLOSE)
+            });
+        }
+
+        fn end_tran(h: &TestHandles, commit: bool) -> SqlReturn {
+            let completion = if commit { SQL_COMMIT } else { SQL_ROLLBACK };
+            unsafe { crate::api::SQLEndTran(SQL_HANDLE_DBC, h.dbc, completion) }
+        }
+
+        /// `(local_tran_started, has_active_transaction())`.
+        fn txn_state(h: &TestHandles) -> (bool, bool) {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let state = dbc.inner.lock().unwrap();
+            let active = state.wire.client().unwrap().has_active_transaction();
+            (state.local_tran_started, active)
+        }
+
+        fn requests_since(server: &MockServer, from: usize) -> Vec<(u16, Option<u8>)> {
+            server.transaction_manager_requests()[from..].to_vec()
+        }
+
+        #[test]
+        fn end_tran_begins_the_next_transaction_in_the_same_request() {
+            for (on_env, commit, request) in [
+                (false, true, TM_COMMIT_XACT),
+                (false, false, TM_ROLLBACK_XACT),
+                (true, true, TM_COMMIT_XACT),
+            ] {
+                let (h, server) = fixture();
+                begin_user_transaction(&h);
+                let from = server.transaction_manager_requests().len();
+                let rc = if on_env {
+                    unsafe { crate::api::SQLEndTran(SQL_HANDLE_ENV, h.env, SQL_COMMIT) }
+                } else {
+                    end_tran(&h, commit)
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(
+                    requests_since(&server, from),
+                    [(request, Some(TM_BEGIN_NEW_XACT))]
+                );
+                assert_eq!(txn_state(&h), (false, true), "no user work yet");
+
+                let from = server.transaction_manager_requests().len();
+                exec(&h, "SELECT 1");
+                assert!(
+                    requests_since(&server, from).is_empty(),
+                    "no separate BEGIN"
+                );
+                assert_eq!(
+                    server.request_transaction_descriptors().last(),
+                    Some(&BEGIN_NEXT_XACT_DESCRIPTOR),
+                    "the statement runs in the transaction the commit began"
+                );
+                assert_eq!(txn_state(&h), (true, true));
+            }
+        }
+
+        #[test]
+        fn autobegin_off_leaves_the_begin_to_the_next_statement() {
+            let (h, server) = fixture();
+            assert_eq!(set_attr(&h, SQL_COPT_SS_AUTOBEGINTXN, 0), SQL_SUCCESS);
+            begin_user_transaction(&h);
+            let from = server.transaction_manager_requests().len();
+            assert_eq!(end_tran(&h, true), SQL_SUCCESS);
+            assert_eq!(txn_state(&h), (false, false));
+            exec(&h, "SELECT 1");
+            assert_eq!(
+                requests_since(&server, from),
+                [(TM_COMMIT_XACT, NO_BEGIN), (TM_BEGIN_XACT, None)]
+            );
+            assert_eq!(txn_state(&h), (true, true));
+        }
+
+        #[test]
+        fn autobegin_is_unchecked_settable_before_connect_and_write_only() {
+            use crate::error::HasDiagnostics;
+            let h = TestHandles::with_env_dbc();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            assert!(dbc.inner.lock().unwrap().auto_begin_txn, "on by default");
+            // msodbcsql reads the stored UINT_PTR through a 32-bit BOOL.
+            let mut cases = vec![(0usize, false), (7, true), (0, false), (1, true)];
+            #[cfg(target_pointer_width = "64")]
+            cases.push((1 << 32, false));
+            for (value, expected) in cases {
+                let rc = unsafe {
+                    crate::api::SQLSetConnectAttrW(
+                        h.dbc,
+                        SQL_COPT_SS_AUTOBEGINTXN,
+                        value as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS, "{value:#x}");
+                assert_eq!(
+                    dbc.inner.lock().unwrap().auto_begin_txn,
+                    expected,
+                    "{value:#x}"
+                );
+            }
+            let mut value = 0u32;
+            let rc = unsafe {
+                crate::api::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_COPT_SS_AUTOBEGINTXN,
+                    std::ptr::from_mut(&mut value).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, SQL_ERROR);
+            assert_eq!(
+                dbc.inner.lock().unwrap().diag_records()[0].sql_state,
+                *b"HY092"
+            );
+        }
+
+        #[test]
+        fn end_tran_without_new_work_sends_nothing_and_keeps_the_replacement() {
+            let (h, server) = fixture();
+            begin_user_transaction(&h);
+            assert_eq!(end_tran(&h, true), SQL_SUCCESS);
+            let from = server.transaction_manager_requests().len();
+            for commit in [false, true, false] {
+                assert_eq!(end_tran(&h, commit), SQL_SUCCESS);
+            }
+            assert!(requests_since(&server, from).is_empty());
+            assert_eq!(txn_state(&h), (false, true));
+        }
+
+        #[test]
+        fn autocommit_on_after_end_tran_rolls_back_the_replacement_without_a_warning() {
+            let (h, server) = fixture();
+            begin_user_transaction(&h);
+            assert_eq!(end_tran(&h, true), SQL_SUCCESS);
+            let from = server.transaction_manager_requests().len();
+            let rc = set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_ON);
+            assert_eq!(rc, SQL_SUCCESS);
+            assert_eq!(
+                requests_since(&server, from),
+                [(TM_ROLLBACK_XACT, NO_BEGIN)]
+            );
+            assert_eq!(txn_state(&h), (false, false));
+        }
+
+        #[test]
+        fn disconnect_after_end_tran_is_allowed_and_sends_nothing() {
+            for (switch_only, commit) in [(false, false), (false, true), (true, false)] {
+                let (h, server) = fixture();
+                if switch_only {
+                    assert_eq!(
+                        set_attr(&h, SQL_ATTR_AUTOCOMMIT, SQL_AUTOCOMMIT_OFF),
+                        SQL_SUCCESS
+                    );
+                } else {
+                    begin_user_transaction(&h);
+                    assert_eq!(end_tran(&h, commit), SQL_SUCCESS);
+                }
+                assert_eq!(txn_state(&h), (false, true));
+                let from = server.transaction_manager_requests().len();
+                assert_eq!(unsafe { crate::api::SQLDisconnect(h.dbc) }, SQL_SUCCESS);
+                assert!(
+                    requests_since(&server, from).is_empty(),
+                    "the server rolls the empty transaction back at socket close"
+                );
+            }
+        }
+
+        #[test]
+        fn isolation_change_after_end_tran_reopens_the_replacement_under_the_new_level() {
+            let (h, server) = fixture();
+            begin_user_transaction(&h);
+            assert_eq!(end_tran(&h, true), SQL_SUCCESS);
+            let from = server.transaction_manager_requests().len();
+            assert_eq!(
+                set_attr(&h, SQL_ATTR_TXN_ISOLATION, SQL_TXN_SERIALIZABLE),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                requests_since(&server, from),
+                [(TM_ROLLBACK_XACT, NO_BEGIN), (TM_BEGIN_XACT, None)]
+            );
+            assert_eq!(txn_state(&h), (false, true));
+        }
     }
 }

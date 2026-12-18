@@ -165,17 +165,27 @@ function ConvertTo-AffinityMask {
 
 function Get-RegistryValueState {
     # Preserve absence separately from an empty value so restoration is exact.
+    # Read raw data and kind: Get-ItemProperty expands REG_EXPAND_SZ references.
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name)
 
+    $absent = [pscustomobject]@{ Exists = $false; Value = $null; Kind = $null }
     if (-not (Test-Path -LiteralPath $Path)) {
-        return [pscustomobject]@{ Exists = $false; Value = $null }
+        return $absent
     }
-    $item = Get-ItemProperty -LiteralPath $Path
-    $property = $item.PSObject.Properties[$Name]
-    if ($null -eq $property) {
-        return [pscustomobject]@{ Exists = $false; Value = $null }
+    $key = Get-Item -LiteralPath $Path
+    try {
+        if ($key.GetValueNames() -notcontains $Name) {
+            return $absent
+        }
+        return [pscustomobject]@{
+            Exists = $true
+            Value = $key.GetValue(
+                $Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            Kind = $key.GetValueKind($Name)
+        }
+    } finally {
+        $key.Dispose()
     }
-    return [pscustomobject]@{ Exists = $true; Value = $property.Value }
 }
 
 function Save-DriverRegistration {
@@ -187,6 +197,7 @@ function Save-DriverRegistration {
         Name = $Name
         KeyPath = $keyPath
         KeyExisted = Test-Path -LiteralPath $keyPath
+        DriversListKeyExisted = Test-Path -LiteralPath $script:DriversRegKey
         Driver = Get-RegistryValueState -Path $keyPath -Name 'Driver'
         Setup = Get-RegistryValueState -Path $keyPath -Name 'Setup'
         ListEntry = Get-RegistryValueState -Path $script:DriversRegKey -Name $Name
@@ -202,12 +213,43 @@ function Set-DriverRegistration {
     )
 
     $keyPath = "$script:OdbcInstRoot\$Name"
-    New-Item -Path $keyPath -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $keyPath)) {
+        New-Item -Path $keyPath | Out-Null
+    }
     Set-ItemProperty -LiteralPath $keyPath -Name 'Driver' -Value $DriverPath
     Set-ItemProperty -LiteralPath $keyPath -Name 'Setup' -Value $DriverPath
-    New-Item -Path $script:DriversRegKey -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $script:DriversRegKey)) {
+        New-Item -Path $script:DriversRegKey | Out-Null
+    }
     Set-ItemProperty -LiteralPath $script:DriversRegKey -Name $Name -Value 'Installed'
     Write-Host ">>> Registered '$Name': $DriverPath"
+}
+
+function Open-WritableRegistryKey {
+    # Open the key in the same registry view as the provider paths used to snapshot and write it.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $providerKey = Get-Item -LiteralPath $Path
+    try {
+        $hiveName, $subKeyPath = $providerKey.Name -split '\\', 2
+    } finally {
+        $providerKey.Dispose()
+    }
+    $hive = switch ($hiveName) {
+        'HKEY_LOCAL_MACHINE' { [Microsoft.Win32.RegistryHive]::LocalMachine }
+        'HKEY_CURRENT_USER' { [Microsoft.Win32.RegistryHive]::CurrentUser }
+        default { throw "Unsupported registry hive in '$Path'." }
+    }
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Default)
+    try {
+        $key = $root.OpenSubKey($subKeyPath, $true)
+    } finally {
+        $root.Dispose()
+    }
+    if ($null -eq $key) {
+        throw "Registry key '$Path' could not be opened for writing."
+    }
+    return $key
 }
 
 function Restore-RegistryValue {
@@ -219,24 +261,77 @@ function Restore-RegistryValue {
     )
 
     if ($State.Exists) {
-        Set-ItemProperty -LiteralPath $Path -Name $Name -Value $State.Value
-    } elseif (Test-Path -LiteralPath $Path) {
-        Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
+        $key = Open-WritableRegistryKey -Path $Path
+        try {
+            $key.SetValue($Name, $State.Value, $State.Kind)
+        } finally {
+            $key.Dispose()
+        }
+    } elseif ((Get-RegistryValueState -Path $Path -Name $Name).Exists) {
+        Remove-ItemProperty -LiteralPath $Path -Name $Name
+    }
+}
+
+function Remove-EmptyRegistryKey {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        $key = Get-Item -LiteralPath $Path
+        if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+            Remove-Item -LiteralPath $Path -Force
+        }
     }
 }
 
 function Restore-DriverRegistration {
-    # Return shared perf hosts to their pre-run registry state.
     param([Parameter(Mandatory)]$State)
 
-    if ($State.KeyExisted) {
-        Restore-RegistryValue -Path $State.KeyPath -Name 'Driver' -State $State.Driver
-        Restore-RegistryValue -Path $State.KeyPath -Name 'Setup' -State $State.Setup
-    } else {
-        Remove-Item -LiteralPath $State.KeyPath -Recurse -Force -ErrorAction SilentlyContinue
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Driver' -State $State.Driver
+    Restore-RegistryValue -Path $State.KeyPath -Name 'Setup' -State $State.Setup
+    if (-not $State.KeyExisted) {
+        Remove-EmptyRegistryKey -Path $State.KeyPath
     }
     Restore-RegistryValue -Path $script:DriversRegKey -Name $State.Name -State $State.ListEntry
+    if (-not $State.DriversListKeyExisted) {
+        Remove-EmptyRegistryKey -Path $script:DriversRegKey
+    }
     Write-Host ">>> Restored registration for '$($State.Name)'"
+}
+
+function Get-OdbcDriverPath {
+    # The x64 harness's Driver Manager reads the 64-bit registry view, which a
+    # 32-bit host's registry provider does not reach.
+    param([Parameter(Mandatory)][string]$Name)
+
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $root.OpenSubKey("SOFTWARE\ODBC\ODBCINST.INI\$Name")
+        if ($null -eq $key) {
+            return $null
+        }
+        try {
+            return $key.GetValue('Driver')
+        } finally {
+            $key.Dispose()
+        }
+    } finally {
+        $root.Dispose()
+    }
+}
+
+function Assert-DriverRegistration {
+    # Reading back this process's own write could not fail, so check the DLL the
+    # harness would load instead.
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$DriverPath
+    )
+    $resolved = Get-OdbcDriverPath -Name $Name
+    if (-not $resolved -or -not (Test-Path -LiteralPath $resolved -PathType Leaf) -or
+        [System.IO.Path]::GetFullPath($resolved) -ne [System.IO.Path]::GetFullPath($DriverPath)) {
+        throw "The lab alias '$Name' resolves to '$resolved' for the x64 harness, not to the in-tree build $DriverPath."
+    }
 }
 
 function Find-CMake {
@@ -505,7 +600,7 @@ $script:ScipyVersion = '1.15.3'
 # Scenario catalog. The C++ harness filters its workloads by scenario, and every
 # downstream step - ordering, comparison, confirmation - iterates this list, so a
 # new scenario needs no other change here.
-$Scenarios = @('narrow', 'wide', 'rowset', 'varwidth', 'getdata', 'write')
+$Scenarios = @('narrow', 'wide', 'rowset', 'varwidth', 'lobfetch', 'getdata', 'write', 'pywrite', 'latency', 'params', 'lobwrite', 'cursorfetch', 'orm', 'connect')
 $script:OdbcInstRoot = 'HKLM:\Software\ODBC\ODBCINST.INI'
 $script:DriversRegKey = "$script:OdbcInstRoot\ODBC Drivers"
 $script:Repetitions = Get-PositiveIntEnv -Name 'ODBC_BENCH_REPETITIONS' -Default 5
@@ -568,9 +663,10 @@ $PreviousAffinity = $null
 # --- No connection-churn network tuning here (deliberate) ---
 # mssql-tds-bench widens the ephemeral port range and enables TIME_WAIT reuse
 # because its concurrent_connects benchmark opens tens of thousands of
-# short-lived TCP connections. This harness opens ONE connection in OdbcSession,
-# holds it for the whole process, and measures only statement execution and
-# fetching, so there is no port pressure to relieve.
+# short-lived TCP connections. This harness holds ONE OdbcSession connection for
+# the whole process; only connect/sql_login_tls/connect_close opens more (1
+# validation + 10 warm-up + 100 per sample = 511 at five repetitions), far below
+# the ephemeral port range, so there is no port pressure to relieve.
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host '>>> Installing Rust toolchain...'
@@ -719,9 +815,11 @@ try {
     $CandidateState = Save-DriverRegistration -Name $CandidateDriverName
     $CandidateRegistrationAttempted = $true
     Set-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
+    Assert-DriverRegistration -Name $CandidateDriverName -DriverPath $CandidateDriver
     $BaselineState = Save-DriverRegistration -Name $script:BaselineDriverName
     $BaselineRegistrationAttempted = $true
     Set-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
+    Assert-DriverRegistration -Name $script:BaselineDriverName -DriverPath $BaselineDriver
 
     $CandidateCommit = (Invoke-Native { git rev-parse HEAD } | Out-String).Trim()
     $RustcVersion = (Invoke-Native { rustc -Vv } | Out-String).TrimEnd()
@@ -739,6 +837,7 @@ try {
         "write_candidate_mode=parameter_array",
         "write_baseline_mode=sequential",
         "write_reference_mode=parameter_array",
+        "pywrite_mode=parameter_array",
         "repetitions=$script:Repetitions",
         "regression_ratio=$(Format-Invariant $RegressionRatio 'F4')",
         "confirm_runs=$ConfirmRuns",

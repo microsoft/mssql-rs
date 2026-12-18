@@ -22,8 +22,9 @@
 //! a separate phase ([`super::util::rewrite_param_markers`]) which only the
 //! execution path runs, because `SQLNativeSql` must return the markers intact —
 //! msodbcsql answers `{? = call sp_who(?)}` with ` EXEC ?=sp_who ?  `. Both
-//! phases walk the same lexer ([`CodeScan`]) so they cannot disagree about what
-//! counts as a comment or a literal.
+//! phases classify comments and literals identically: translation walks
+//! [`CodeScan`], and the marker rewrite runs a byte-level equivalent that the
+//! tests check against it.
 //!
 //! See `mssql-odbc/docs/odbc-escape-sequences-plan.md` for the measured
 //! msodbcsql behaviour this file reproduces.
@@ -144,8 +145,8 @@ pub(crate) struct Translated {
 /// Walks SQL text and reports which characters are *code*, i.e. outside string
 /// literals, quoted and bracketed identifiers, and comments.
 ///
-/// This is the lexer `rewrite_param_markers` has always used, lifted out so
-/// escape translation and marker rewriting share one definition of "inside a
+/// Escape translation walks this lexer, and `rewrite_param_markers` is
+/// differential-tested against it, so both phases agree on what is "inside a
 /// comment". It keeps msodbcsql's two deliberate quirks:
 ///
 /// - **Block comments do not nest** — the first `*/` closes.
@@ -550,13 +551,29 @@ pub(crate) fn translate_for_execution(
     noscan: bool,
     outputs: &[bool],
 ) -> Result<(String, usize, Option<CallSite>), EscapeError> {
-    if noscan {
+    // Without a `{` there is no escape to translate and no nesting to reject,
+    // so translation is the identity and yields no call site.
+    if noscan || !sql.as_bytes().contains(&b'{') {
         let (rewritten, count) = super::util::rewrite_param_markers(sql);
         return Ok((rewritten, count, None));
     }
     validate_nesting(sql)?;
     let translated = translate_escapes_inner(sql, false, outputs, &mut 0)?;
     let (rewritten, count) = super::util::rewrite_param_markers(&translated.sql);
+    Ok((rewritten, count, translated.call))
+}
+
+/// [`translate_for_execution`] with escape scanning on, without its `{`
+/// shortcut, and with the [`CodeScan`] marker rewrite: the differential oracle
+/// for both.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn translate_for_execution_reference(
+    sql: &str,
+    outputs: &[bool],
+) -> Result<(String, usize, Option<CallSite>), EscapeError> {
+    validate_nesting(sql)?;
+    let translated = translate_escapes_inner(sql, false, outputs, &mut 0)?;
+    let (rewritten, count) = super::util::rewrite_param_markers_reference(&translated.sql);
     Ok((rewritten, count, translated.call))
 }
 
@@ -944,7 +961,7 @@ fn is_identifier_part(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '#' || c == '@' || c == '$'
 }
 
-fn is_regular_identifier(name: &str) -> bool {
+pub(super) fn is_regular_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if is_identifier_start(c)) && chars.all(is_identifier_part)
 }
@@ -1775,6 +1792,121 @@ mod tests {
         assert_eq!(markers, 1);
     }
 
+    fn scan_markers(sql: &str) -> Vec<usize> {
+        let mut scan = CodeScan::new(sql);
+        let mut markers = Vec::new();
+        while let Some(step) = scan.next_step() {
+            if step.code && step.ch == '?' {
+                markers.push(step.start);
+            }
+        }
+        markers
+    }
+
+    #[test]
+    fn code_scan_ignores_markers_and_escape_text_in_protected_regions() {
+        for sql in [
+            "SELECT '?', ?",
+            "SELECT 'it''s ? and {fn ABS(''1'')}', ?",
+            r#"SELECT "?", ?"#,
+            r#"SELECT "col""?", ?"#,
+            "SELECT [?], ?",
+            "SELECT [col]]?], ?",
+            "SELECT -- ? {fn ABS(1)}\n ?",
+            "SELECT /* ? {fn ABS(1)} */ ?",
+        ] {
+            let markers = scan_markers(sql);
+            assert_eq!(
+                markers.len(),
+                1,
+                "expected only executable markers to be visible: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_scan_handles_escaped_delimiters_without_leaking_into_code() {
+        assert_eq!(scan_markers("SELECT 'a''?''b', ?"), vec![18]);
+        assert_eq!(scan_markers(r#"SELECT "a""?""b", ?"#), vec![18]);
+        assert_eq!(scan_markers("SELECT [a]]?] , ?"), vec![16]);
+    }
+
+    #[test]
+    fn code_scan_preserves_marker_order_across_lexical_boundaries() {
+        let sql = "SELECT ? AS a, ' ? ', ?, -- ?\n[b?], /* ? */ ?, \"?\", ?";
+        assert_eq!(scan_markers(sql), vec![7, 22, 44, 52]);
+    }
+
+    #[test]
+    fn code_scan_preserves_text_and_byte_spans_for_unicode_input() {
+        let sql = "SELECT N'東京 ?', [名前?], /* 注? */ ?";
+        let mut scan = CodeScan::new(sql);
+        let mut steps = Vec::new();
+        while let Some(step) = scan.next_step() {
+            steps.push((step.start, step.end, step.ch, step.code));
+        }
+
+        let mut rebuilt = String::new();
+        for &(start, end, _, _) in &steps {
+            rebuilt.push_str(&sql[start..end]);
+        }
+
+        assert_eq!(rebuilt, sql);
+        assert_eq!(steps.last().unwrap().2, '?');
+        assert!(steps.last().unwrap().3);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|(_, _, ch, code)| *ch == '?' && *code)
+                .map(|(start, _, _, _)| *start)
+                .collect::<Vec<_>>(),
+            vec![42]
+        );
+    }
+
+    #[test]
+    fn code_scan_uses_odbc_non_nested_block_comments() {
+        let sql = "/* outer /* inner */ ? still outer */ ?";
+        assert_eq!(scan_markers(sql), vec![21, 38]);
+
+        let sql = "/* ? */ ? /* ? */ ?";
+        assert_eq!(scan_markers(sql), vec![8, 18]);
+    }
+
+    #[test]
+    fn code_scan_treats_canonical_odbc_extension_as_code() {
+        // This is intentionally different from the Python scanner. CodeScan
+        // recognizes the canonical ODBC comment extension, so both markers are
+        // executable. The Python scanner treats the line as an ordinary SQL
+        // line comment and only rewrites the marker after the newline. (#561)
+        let sql = "--(* Vendor(Microsoft), Product(ODBC) x *)-- ?\n?";
+        assert_eq!(scan_markers(sql), vec![45, 47]);
+        assert!(scan_markers("-- ordinary comment ?").is_empty());
+        assert!(scan_markers("-- comment *)-- ?").is_empty());
+    }
+
+    #[test]
+    fn code_scan_keeps_unterminated_protected_regions_protected() {
+        for sql in [
+            "SELECT 'unterminated ?",
+            r#"SELECT "unterminated ?"#,
+            "SELECT [unterminated ?",
+            "SELECT /* unterminated ?",
+            "SELECT -- unterminated ?",
+        ] {
+            assert!(
+                scan_markers(sql).is_empty(),
+                "unterminated protected region leaked a marker: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_scan_treats_odbc_escape_contents_as_code() {
+        let sql = "SELECT {fn ABS(?)}, '{d ''2020-01-02''}', [q?mark], -- ?\n?";
+        assert_eq!(scan_markers(sql), vec![15, 57]);
+    }
+
     // -- phase 1 + phase 2 together ---------------------------------------
 
     #[test]
@@ -1878,6 +2010,131 @@ mod tests {
         let t = translate_escapes("").unwrap();
         assert_eq!(t.sql, "");
         assert!(t.call.is_none());
+    }
+
+    // -- byte-level rewrite and `{` shortcut vs the CodeScan oracle ----------
+
+    use crate::test_support::SplitMix64;
+
+    const LEXER_ALPHABET: &[&str] = &[
+        "'", "\"", "[", "]", "-", "/", "*", "?", "{", "}", "(", ")", "\r", "\n", "N", ";", " ",
+        "é", "東", "😀",
+    ];
+
+    /// Delimiter pairs and quirk triggers that single characters rarely form.
+    const LEXER_PIECES: &[&str] = &[
+        "*)--",
+        "--(*",
+        "/*",
+        "*/",
+        "--",
+        "''",
+        "\"\"",
+        "]]",
+        ")--",
+        "*)",
+        "{fn ",
+        "{call p(",
+        "{? = call p(",
+        "{d '2020-01-02'}",
+        "{interval '1' DAY}",
+        "{escape '\\'}",
+    ];
+
+    fn lexer_input(rng: &mut SplitMix64, pieces: usize, filler_percent: usize) -> String {
+        let mut sql = String::new();
+        for _ in 0..pieces {
+            let roll = rng.below(100);
+            if roll < filler_percent {
+                sql.push_str(["x", "SELECT ", "1 ", "東京"][rng.below(4)]);
+            } else if roll.is_multiple_of(2) {
+                sql.push_str(LEXER_PIECES[rng.below(LEXER_PIECES.len())]);
+            } else {
+                sql.push_str(LEXER_ALPHABET[rng.below(LEXER_ALPHABET.len())]);
+            }
+        }
+        sql
+    }
+
+    fn assert_matches_code_scan(sql: &str, rng: &mut SplitMix64) {
+        assert_eq!(
+            super::super::util::rewrite_param_markers(sql),
+            super::super::util::rewrite_param_markers_reference(sql),
+            "{sql:?}"
+        );
+        let outputs: Vec<bool> = (0..rng.below(4)).map(|_| rng.next() & 1 == 1).collect();
+        assert_eq!(
+            translate_for_execution(sql, false, &outputs),
+            translate_for_execution_reference(sql, &outputs),
+            "{sql:?} {outputs:?}"
+        );
+    }
+
+    /// One of eight 125k-input shards, so the 1M inputs stay inside nextest's
+    /// per-test timeout under coverage instrumentation.
+    fn short_text_shard(shard: u64) {
+        let mut rng = SplitMix64(0x6D73_7371_6C2D_7273 ^ shard);
+        for i in 0..125_000usize {
+            let sql = if i.is_multiple_of(2) {
+                (0..rng.below(65))
+                    .map(|_| LEXER_ALPHABET[rng.below(LEXER_ALPHABET.len())])
+                    .collect()
+            } else {
+                let pieces = rng.below(33);
+                lexer_input(&mut rng, pieces, 20)
+            };
+            assert_matches_code_scan(&sql, &mut rng);
+        }
+    }
+
+    macro_rules! short_text_shards {
+        ($($name:ident = $shard:literal),* $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    short_text_shard($shard);
+                }
+            )*
+        };
+    }
+
+    short_text_shards! {
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_0 = 0,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_1 = 1,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_2 = 2,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_3 = 3,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_4 = 4,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_5 = 5,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_6 = 6,
+        byte_rewrite_and_brace_shortcut_match_code_scan_on_short_text_7 = 7,
+    }
+
+    #[test]
+    fn byte_rewrite_and_brace_shortcut_match_code_scan_on_16_kib_text() {
+        let mut rng = SplitMix64(0x0016_4B1B_7E57);
+        for i in 0..64usize {
+            let mut sql = String::new();
+            while sql.len() < 16 * 1024 {
+                sql.push_str(&lexer_input(&mut rng, 64, 90));
+            }
+            if i.is_multiple_of(4) {
+                sql.retain(|c| c != '{');
+            }
+            assert_matches_code_scan(&sql, &mut rng);
+        }
+    }
+
+    /// Unclosed braces never form an escape, but they must still reach the
+    /// nesting check: the shortcut keys on `{` alone.
+    #[test]
+    fn brace_shortcut_still_rejects_unclosed_nesting() {
+        let unclosed = format!("{}?", "{".repeat(65));
+        assert_eq!(
+            translate_for_execution(&unclosed, false, &[])
+                .unwrap_err()
+                .state(),
+            SQLSTATE_42000
+        );
     }
 
     #[test]

@@ -113,8 +113,8 @@ ensure_packages
 # --- Toolchain ---
 # Reuse the repo's canonical rustup installer (the same script the real CI stages
 # use, shipped to the VM at .pipeline/scripts/) rather than a second, drifting
-# copy. It passes no --default-toolchain, so the repo's rust-toolchain.toml
-# (channel = "1.95") drives the version the benches build under.
+# copy. It passes no --default-toolchain, so the channel in the repo's
+# rust-toolchain.toml drives the version the benches build under.
 if ! command -v cargo >/dev/null 2>&1; then
     echo ">>> Installing Rust toolchain via .pipeline/scripts/install-rustup.sh..."
     bash "$REPO_ROOT/.pipeline/scripts/install-rustup.sh"
@@ -260,35 +260,167 @@ for line in sys.stdin:
         print((t.get("name") or "") + "\t" + ex)'
 }
 
+# Print the [package] version from a Cargo manifest. $1 = manifest path.
+package_version() {
+    awk '
+        /^\[/ { in_pkg = ($0 ~ /^\[package\]/); next }
+        in_pkg && /^version[[:space:]]*=/ && match($0, /"[^"]*"/) {
+            print substr($0, RSTART + 1, RLENGTH - 2); exit
+        }' "$1"
+}
+
+# Rewrite a Cargo manifest through an awk program. $1 = manifest, $2 = error message,
+# $3 = awk program, remaining arguments = awk options. A non-zero awk exit fails the run.
+rewrite_manifest() {
+    local manifest="$1" message="$2" program="$3"
+    shift 3
+    if ! awk "$@" "$program" "$manifest" > "$manifest.tmp"; then
+        rm -f "$manifest.tmp"
+        echo "ERROR: ${message} (${manifest})" >&2
+        exit 1
+    fi
+    mv "$manifest.tmp" "$manifest"
+}
+
+# Rewrite the [package] version in a Cargo manifest. $1 = manifest, $2 = version.
+set_package_version() {
+    rewrite_manifest "$1" "could not set the [package] version" '
+        /^\[/ { in_pkg = ($0 ~ /^\[package\]/); print; next }
+        in_pkg && !done && /^version[[:space:]]*=/ { print "version = \"" v "\""; done = 1; next }
+        { print }' -v v="$2"
+}
+
+# Cargo resolves every workspace member, and every member's path dev-dependencies,
+# even for `cargo bench -p`. A current sibling crate (mssql-odbc, mssql-mock-tds, ...)
+# that requests an mssql-tds feature the pinned baseline lacks would fail the baseline
+# build. Both builds therefore see only the harness and mssql-tds. Dev-dependencies
+# never reach the bench binaries, so dropping them leaves the measured code unchanged.
+
+# Replace the [workspace] members array with the harness alone; Cargo adds mssql-tds as
+# its path dependency. $1 = workspace manifest.
+narrow_workspace_members() {
+    rewrite_manifest "$1" "expected one [workspace] members array" '
+        skipping { skipping = ($0 !~ /\]/); next }
+        /^[[:space:]]*\[/ { in_workspace = ($0 ~ /^\[workspace\][[:space:]]*$/) }
+        in_workspace && /^members[[:space:]]*=/ {
+            print "members = [\"mssql-tds-bench\"]"
+            replaced++
+            skipping = ($0 !~ /\]/)
+            next
+        }
+        { print }
+        END { exit replaced != 1 }'
+}
+
+# Remove every [dev-dependencies] table, plain or target-specific. $1 = manifest.
+strip_dev_dependencies() {
+    rewrite_manifest "$1" "could not remove dev-dependencies" '
+        /^[[:space:]]*\[/ { skip = ($0 ~ /^\[(target\..+\.)?dev-dependencies(\..+)?\][[:space:]]*$/) }
+        !skip { print }'
+}
+
+# Stamp the candidate's version onto the baseline manifest. CARGO_PKG_VERSION is
+# compiled into the driver — DriverVersion::from_cargo_version() goes into the TDS login
+# packet and UserAgent::default().driver_version into the login metadata — so stamping
+# makes that compiled-in metadata IDENTICAL on both sides. That removes a difference
+# between the two builds rather than introducing one.
+align_baseline_version() {
+    local manifest="$REPO_ROOT/mssql-tds/Cargo.toml"
+    local cand base
+    cand="$(package_version "$REPO_ROOT/.mssql-tds-candidate/Cargo.toml")"
+    base="$(package_version "$manifest")"
+    if [ -z "$cand" ] || [ -z "$base" ]; then
+        echo "ERROR: could not read [package] version from the mssql-tds manifests." >&2
+        exit 1
+    fi
+    if [ "$cand" != "$base" ]; then
+        echo ">>> Stamping candidate version ${cand} onto the baseline mssql-tds manifest (was ${base})."
+        set_package_version "$manifest" "$cand"
+    fi
+}
+
 swap_to_baseline() {
     mv "$REPO_ROOT/mssql-tds" "$REPO_ROOT/.mssql-tds-candidate"
     cp -r "$BASELINE_TREE/mssql-tds" "$REPO_ROOT/mssql-tds"
+    align_baseline_version
+    strip_dev_dependencies "$REPO_ROOT/mssql-tds/Cargo.toml"
 }
+# Idempotent: this also runs from the EXIT trap, and without the stash check a
+# second call would rm -rf the freshly restored candidate source.
 restore_candidate() {
+    [ -d "$REPO_ROOT/.mssql-tds-candidate" ] || return 0
     rm -rf "$REPO_ROOT/mssql-tds"
     mv "$REPO_ROOT/.mssql-tds-candidate" "$REPO_ROOT/mssql-tds"
 }
 
-echo ">>> Building candidate bench binaries (target/)..."
-compile_benches "$REPO_ROOT/target" "candidate"
-CAND_BINS="$(bench_bins "$REPO_ROOT/target")"
-[ -n "$CAND_BINS" ] || { echo "ERROR: no candidate bench binaries found"; exit 1; }
+# A stash here means an earlier run died before restoring (only reachable outside the
+# lab, where the VM is rebuilt per run). Refuse rather than proceed: `mv` moves INTO an
+# existing directory, so the live source would nest inside the stale stash and the
+# restore would then put the stale tree back with exit 0 — silent corruption. Checked
+# before the EXIT trap is armed, whose restore_candidate would do the same.
+refuse_stale_stash() {
+    [ -e "$REPO_ROOT/.mssql-tds-candidate" ] || return 0
+    echo "ERROR: $REPO_ROOT/.mssql-tds-candidate already exists — an earlier run did not finish restoring." >&2
+    echo "       Move the real mssql-tds source back out of it, remove it, then re-run." >&2
+    exit 1
+}
 
-BASELINE_TREE="$(mktemp -d)/perf-baseline"
-echo ">>> Adding baseline worktree for ${BASELINE_COMMIT} at ${BASELINE_TREE}..."
-git worktree add --detach "$BASELINE_TREE" "$BASELINE_COMMIT"
-echo ">>> Building baseline bench binaries (target-base/)..."
-swap_to_baseline
-# From here until the swap is undone, any exit (a baseline compile failure, or
-# set -e on anything else) would otherwise leave mssql-tds/ holding the baseline
-# source and the candidate stranded in .mssql-tds-candidate.
-trap 'restore_candidate 2>/dev/null || true; git worktree remove --force "$BASELINE_TREE" 2>/dev/null || true' EXIT
-compile_benches "$REPO_ROOT/target-base" "baseline"
-BASE_BINS="$(bench_bins "$REPO_ROOT/target-base")"
-restore_candidate
-git worktree remove --force "$BASELINE_TREE" || true
-trap - EXIT
-[ -n "$BASE_BINS" ] || { echo "ERROR: no baseline bench binaries found"; exit 1; }
+# Byte-exact copies of the two manifests the isolation rewrites. Set only once both
+# copies exist, so a failed backup never triggers a restore from incomplete files.
+MANIFEST_BACKUP=""
+backup_bench_manifests() {
+    local dir
+    dir="$(mktemp -d)"
+    cp "$REPO_ROOT/Cargo.toml" "$dir/workspace.toml"
+    cp "$REPO_ROOT/mssql-tds/Cargo.toml" "$dir/mssql-tds.toml"
+    MANIFEST_BACKUP="$dir"
+}
+# Idempotent: runs after the builds and again from the EXIT trap. Must follow
+# restore_candidate so the candidate mssql-tds manifest is the one restored. The trap
+# calls this under `|| true`, which disables `set -e`, so a failed copy is checked
+# explicitly and keeps the backup instead of deleting the only originals.
+restore_bench_manifests() {
+    [ -n "$MANIFEST_BACKUP" ] || return 0
+    if ! cp "$MANIFEST_BACKUP/workspace.toml" "$REPO_ROOT/Cargo.toml" ||
+        ! cp "$MANIFEST_BACKUP/mssql-tds.toml" "$REPO_ROOT/mssql-tds/Cargo.toml"; then
+        echo "ERROR: could not restore the perf manifests; originals kept in ${MANIFEST_BACKUP}." >&2
+        return 1
+    fi
+    rm -rf "$MANIFEST_BACKUP"
+    MANIFEST_BACKUP=""
+}
+
+isolate_bench_workspace() {
+    narrow_workspace_members "$REPO_ROOT/Cargo.toml"
+    strip_dev_dependencies "$REPO_ROOT/mssql-tds/Cargo.toml"
+}
+
+BASELINE_TREE=""
+remove_baseline_tree() {
+    [ -n "$BASELINE_TREE" ] || return 0
+    git worktree remove --force "$BASELINE_TREE" || true
+    BASELINE_TREE=""
+}
+
+build_candidate_benches() {
+    echo ">>> Building candidate bench binaries (target/)..."
+    compile_benches "$REPO_ROOT/target" "candidate"
+    CAND_BINS="$(bench_bins "$REPO_ROOT/target")"
+    [ -n "$CAND_BINS" ] || { echo "ERROR: no candidate bench binaries found"; exit 1; }
+}
+
+build_baseline_benches() {
+    BASELINE_TREE="$(mktemp -d)/perf-baseline"
+    echo ">>> Adding baseline worktree for ${BASELINE_COMMIT} at ${BASELINE_TREE}..."
+    git worktree add --detach "$BASELINE_TREE" "$BASELINE_COMMIT"
+    echo ">>> Building baseline bench binaries (target-base/)..."
+    swap_to_baseline
+    compile_benches "$REPO_ROOT/target-base" "baseline"
+    BASE_BINS="$(bench_bins "$REPO_ROOT/target-base")"
+    restore_candidate
+    remove_baseline_tree
+    [ -n "$BASE_BINS" ] || { echo "ERROR: no baseline bench binaries found"; exit 1; }
+}
 
 # Run every bench binary once per side, candidate then baseline back-to-back,
 # saving to Criterion baselines $1 (candidate) and $2 (baseline); $3 = optional
@@ -309,9 +441,17 @@ interleave_run() {
     unset CRITERION_HOME
 }
 
+refuse_stale_stash
+backup_bench_manifests
+trap 'restore_candidate || true; restore_bench_manifests || true; remove_baseline_tree' EXIT
+isolate_bench_workspace
+build_candidate_benches
+build_baseline_benches
 # Warm-up once to prime SQL Server's buffer pool and the OS page cache; because
 # interleaving keeps each candidate/baseline pair adjacent, one warm-up suffices.
 warmup_pass
+restore_bench_manifests
+trap - EXIT
 
 echo ">>> Interleaving candidate/baseline per bench binary..."
 cpu_sample "interleave-start" || true

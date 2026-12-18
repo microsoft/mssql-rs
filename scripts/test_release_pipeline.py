@@ -12,10 +12,14 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
+import tomllib
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -26,32 +30,46 @@ from test_verify_python_wheels import write_wheel_matrix
 _ROOT = Path(__file__).parents[1]
 _PIPELINE = _ROOT / ".pipeline" / "OneBranch" / "OfficialPythonWheelsRelease.yml"
 _PYPI_PIPELINE = _ROOT / ".pipeline" / "OneBranch" / "PyPIRelease.yml"
+_SQLCMD_RELEASE_PIPELINE = _ROOT / ".pipeline" / "OneBranch" / "OfficialMssqlSqlcmdRelease.yml"
 _BUILD_STAGES = _ROOT / ".pipeline" / "OneBranch" / "stages.yml"
 _WHEEL_INSTALL_TEMPLATE = (
     _ROOT / ".pipeline" / "templates" / "test-python-wheel-installs-template.yml"
 )
+_SIGN_WINDOWS_WHEELS_TEMPLATE = (
+    _ROOT / ".pipeline" / "templates" / "sign-windows-wheels-template.yml"
+)
+_SIGN_WINDOWS_WHEELS_REF = "/.pipeline/templates/sign-windows-wheels-template.yml"
+_ESRP_GROUP = "ESRP Federated Creds (AME)"
 _METADATA = _ROOT / ".pipeline" / "scripts" / "get-python-release-metadata.ps1"
 _VERIFY_WHEELS_SCRIPT = _ROOT / ".pipeline" / "scripts" / "verify-python-wheels.ps1"
+_SQLCMD_PACK_SCRIPT = _ROOT / ".pipeline" / "scripts" / "pack-mssql-sqlcmd.ps1"
 _SWITCHES = (
-    "publishNuGet",
+    "publishToFeed",
     "publishMssqlTds",
     "publishMssqlMockTds",
+    "publishMssqlRs",
     "validateCratesOnly",
     "tagRelease",
 )
 
 
-def evaluate(expression, parameters, succeeded=True):
-    """Evaluate only the boolean expression subset used by this pipeline."""
+def evaluate(expression, parameters, succeeded=True, variables=None):
+    """Evaluate only the condition subset used by these pipelines."""
     expression = re.sub(r"\band\(", "all_(", expression)
     expression = re.sub(r"\bor\(", "any_(", expression)
 
     def visit(node):
+        if isinstance(node, ast.Constant):
+            return node.value
         if isinstance(node, ast.Name):
             return {"true": True, "false": False}[node.id.lower()]
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             assert node.value.id == "parameters"
             return parameters[node.attr]
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            assert node.value.id == "variables"
+            assert variables is not None
+            return variables[visit(node.slice)]
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             args = [visit(arg) for arg in node.args]
             return {
@@ -66,11 +84,16 @@ def evaluate(expression, parameters, succeeded=True):
     return visit(ast.parse(expression.strip(), mode="eval").body)
 
 
+def _literal(value):
+    """ADO renders booleans lowercase; everything else keeps its casing."""
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
 def expand(value, parameters):
     if isinstance(value, str):
         return re.sub(
             r"\$\{\{(.+?)\}\}",
-            lambda match: str(evaluate(match[1], parameters)).lower(),
+            lambda match: _literal(evaluate(match[1], parameters)),
             value,
         )
     if isinstance(value, list):
@@ -85,7 +108,15 @@ def expand(value, parameters):
     if isinstance(value, dict):
         if value.get("template") == "/.pipeline/templates/validate-release-crates.yml@self":
             template = _ROOT / value["template"].removeprefix("/").removesuffix("@self")
-            return expand(yaml.safe_load(template.read_text(encoding="utf-8"))["steps"], parameters)
+            definition = yaml.safe_load(template.read_text(encoding="utf-8"))
+            template_parameters = {
+                item["name"]: item["default"] for item in definition.get("parameters", [])
+            }
+            template_parameters.update({
+                key: expand(item, parameters)
+                for key, item in value.get("parameters", {}).items()
+            })
+            return expand(definition["steps"], template_parameters)
         result = {}
         matched = False
         for key, item in value.items():
@@ -105,6 +136,35 @@ def expand(value, parameters):
                 result[key] = expand(item, parameters)
         return result
     return value
+
+
+def _stage_flags(**overrides):
+    """Seed from stages.yml's declared defaults so a new parameter cannot break callers."""
+    source = yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8"))
+    flags = {parameter["name"]: parameter["default"] for parameter in source["parameters"]}
+    flags.update(overrides)
+    return flags
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("RUST-AZL3", "RUST-AZL3"),
+        ("MixedCase", "MixedCase"),
+        ("True", "True"),
+        (True, "true"),
+        (False, "false"),
+    ],
+)
+def test_expand_parameter_literals(value, expected):
+    source = {
+        "value": "${{ parameters.value }}",
+        "embedded": ["prefix-${{ parameters.value }}-suffix"],
+    }
+    assert expand(source, {"value": value}) == {
+        "value": expected,
+        "embedded": [f"prefix-{expected}-suffix"],
+    }
 
 
 def test_release_defaults_are_safe():
@@ -263,6 +323,7 @@ def test_pypi_release_switch_graph(publish: bool) -> None:
     assert ("Require stable branch for publish" in names) == publish
     assert ("ESRP Release mssql-python-rs wheels to PyPI" in names) == publish
     assert ("Release summary" in names) == publish
+    assert ("Queue mssql-python dependency update" in names) == publish
     assert any(step.get("download") == "officialBuild" for step in steps)
     assert any(step.get("checkout") == "self" for step in steps)
     stage_step = next(
@@ -274,6 +335,9 @@ def test_pypi_release_switch_graph(publish: bool) -> None:
     else:
         esrp = next(step for step in steps if step.get("task", "").startswith("EsrpRelease@"))
         assert esrp["inputs"]["FolderLocation"] == "$(Agent.TempDirectory)/pypi-publish"
+        assert names.index("ESRP Release mssql-python-rs wheels to PyPI") < names.index(
+            "Queue mssql-python dependency update"
+        )
 
 
 @pytest.mark.parametrize(
@@ -378,6 +442,584 @@ def test_pypi_publish_requires_both_stable_branches(
     )
 
     assert (result.returncode == 0) == succeeds
+
+
+def _sqlcmd_release_job(publish: bool) -> dict:
+    pipeline = expand(
+        yaml.safe_load(_SQLCMD_RELEASE_PIPELINE.read_text(encoding="utf-8")),
+        {"publishNuGet": publish},
+    )
+    stages = pipeline["extends"]["parameters"]["stages"]
+    assert len(stages) == 1 and len(stages[0]["jobs"]) == 1
+    return stages[0]["jobs"][0]
+
+
+def _sqlcmd_release_step(publish: bool, name: str) -> dict:
+    return next(
+        step for step in _sqlcmd_release_job(publish)["steps"] if step.get("displayName") == name
+    )
+
+
+@pytest.mark.parametrize("publish", [False, True])
+def test_sqlcmd_release_gates_precede_download(publish: bool) -> None:
+    source = yaml.safe_load(_SQLCMD_RELEASE_PIPELINE.read_text(encoding="utf-8"))
+    assert source["parameters"] == [
+        {
+            "name": "publishNuGet",
+            "displayName": "Publish the mssql-sqlcmd NuGet package to Azure Artifacts",
+            "type": "boolean",
+            "default": False,
+        }
+    ]
+    assert source["trigger"] == "none"
+    assert source["pr"] == "none"
+
+    job = _sqlcmd_release_job(publish)
+    assert job["variables"]["ob_nugetPublishing_enabled"] == _literal(publish)
+    steps = job["steps"]
+    names = [step.get("displayName") for step in steps]
+    downloads = [i for i, step in enumerate(steps) if step.get("download") == "officialBuild"]
+    assert len(downloads) == 1
+
+    assert names.count("Require a successful Official Build") == 1
+    assert names.index("Require a successful Official Build") < downloads[0]
+    assert steps[names.index("Require a successful Official Build")]["env"] == {
+        "OFFICIAL_BUILD_RUN_ID": "$(resources.pipeline.officialBuild.runID)",
+        "SYSTEM_ACCESSTOKEN": "$(System.AccessToken)",
+        "SYSTEM_COLLECTIONURI": "$(System.CollectionUri)",
+        "SYSTEM_TEAMPROJECTID": "$(System.TeamProjectId)",
+    }
+
+    assert names.count("Require the stable branch for publish") == int(publish)
+    assert ("Stage the mssql-sqlcmd package for publishing" in names) == publish
+    if publish:
+        stable = names.index("Require the stable branch for publish")
+        assert stable < downloads[0]
+        assert steps[stable]["env"] == {
+            "RELEASE_SOURCE_BRANCH": "$(Build.SourceBranch)",
+            "OFFICIAL_BUILD_SOURCE_BRANCH": "$(resources.pipeline.officialBuild.sourceBranch)",
+        }
+
+
+@pytest.mark.parametrize(
+    ("run_id", "status", "result", "succeeds"),
+    [
+        ("123", "completed", "succeeded", True),
+        ("123", "completed", "failed", False),
+        ("123", "completed", "partiallySucceeded", False),
+        ("123", "completed", "canceled", False),
+        ("123", "completed", "Succeeded", False),
+        ("123", "inProgress", "", False),
+        ("123", "notStarted", "", False),
+        ("not-a-number", "completed", "succeeded", False),
+        ("", "completed", "succeeded", False),
+    ],
+)
+def test_sqlcmd_release_requires_successful_official_build(
+    run_id: str, status: str, result: str, succeeds: bool
+) -> None:
+    script = _sqlcmd_release_step(False, "Require a successful Official Build")["pwsh"]
+    stub = r"""
+    function Invoke-RestMethod {
+        param($Method, $Uri, $Headers)
+        Write-Host 'Builds API called'
+        if ($Method -cne 'Get') { throw "Unexpected method: $Method" }
+        if ($Uri -cne 'https://dev.azure.com/test/project-id/_apis/build/builds/123?api-version=7.1') {
+            throw "Unexpected URI: $Uri"
+        }
+        if ($Headers.Authorization -cne 'Bearer test-token') {
+            throw "Unexpected authorization header"
+        }
+        [pscustomobject]@{
+            status = $env:MOCK_BUILD_STATUS
+            result = $env:MOCK_BUILD_RESULT
+        }
+    }
+    """
+    completed = subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", stub + script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "OFFICIAL_BUILD_RUN_ID": run_id,
+            "SYSTEM_ACCESSTOKEN": "test-token",
+            "SYSTEM_COLLECTIONURI": "https://dev.azure.com/test/",
+            "SYSTEM_TEAMPROJECTID": "project-id",
+            "MOCK_BUILD_STATUS": status,
+            "MOCK_BUILD_RESULT": result,
+        },
+    )
+
+    assert (completed.returncode == 0) == succeeds, completed.stderr
+    if succeeds:
+        assert "Selected Official Build 123 is completed and succeeded." in completed.stdout
+    elif run_id != "123":
+        assert f"Invalid Official Build run ID: {run_id}" in completed.stderr
+        assert "Builds API called" not in completed.stdout
+    else:
+        assert (
+            f"Official Build 123 is not eligible for release: status='{status}', "
+            f"result='{result}'."
+        ) in completed.stderr
+
+
+@pytest.mark.parametrize(
+    ("release_branch", "build_branch", "error"),
+    [
+        ("refs/heads/stable", "refs/heads/stable", None),
+        ("refs/heads/main", "refs/heads/stable", "allowed only from refs/heads/stable"),
+        ("refs/heads/STABLE", "refs/heads/stable", "allowed only from refs/heads/stable"),
+        ("refs/heads/stable", "refs/heads/main", "an Official Build produced from"),
+        ("refs/heads/stable", "refs/heads/STABLE", "an Official Build produced from"),
+        ("refs/heads/stable", "", "an Official Build produced from"),
+    ],
+)
+def test_sqlcmd_publish_requires_both_stable_branches(
+    release_branch: str, build_branch: str, error: str | None
+) -> None:
+    script = _sqlcmd_release_step(True, "Require the stable branch for publish")["pwsh"]
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "RELEASE_SOURCE_BRANCH": release_branch,
+            "OFFICIAL_BUILD_SOURCE_BRANCH": build_branch,
+        },
+    )
+
+    assert (result.returncode == 0) == (error is None), result.stderr
+    if error:
+        assert error in result.stderr
+
+
+_SQLCMD_PACKAGE_ENTRIES = (
+    "include/mssql_sqlcmd.h",
+    "runtimes/win-x64/native/mssql_sqlcmd.lib",
+    "runtimes/win-x86/native/mssql_sqlcmd.lib",
+    "runtimes/win-arm64/native/mssql_sqlcmd.lib",
+    "runtimes/linux-x64/native/libmssql_sqlcmd.a",
+    "runtimes/linux-arm64/native/libmssql_sqlcmd.a",
+    "runtimes/linux-musl-x64/native/libmssql_sqlcmd.a",
+    "runtimes/linux-musl-arm64/native/libmssql_sqlcmd.a",
+    "runtimes/osx-x64/native/libmssql_sqlcmd.a",
+    "runtimes/osx-arm64/native/libmssql_sqlcmd.a",
+) + tuple(
+    f"runtimes/{rid}/native/native-static-libs.txt"
+    for rid in (
+        "win-x64",
+        "win-x86",
+        "win-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "linux-musl-x64",
+        "linux-musl-arm64",
+        "osx-x64",
+        "osx-arm64",
+    )
+)
+
+# Stands in for the feed's flat-container index. MOCK_FEED is a comma-separated
+# list of published versions, an HTTP status code to fail with, or
+# "noresponse" for a failure with no HTTP response at all.
+_SQLCMD_FEED_STUB = r"""
+function Invoke-RestMethod {
+    param($Uri, $Headers)
+    Write-Host 'Feed queried'
+    if ($Uri -cne 'https://pkgs.dev.azure.com/sqlclientdrivers/public/_packaging/mssql-rs_Public/nuget/v3/flat2/mssql-sqlcmd/index.json') {
+        throw "Unexpected URI: $Uri"
+    }
+    if ($Headers.Authorization -cne 'Bearer test-token') {
+        throw 'Unexpected authorization header'
+    }
+    if ($env:MOCK_FEED -eq 'noresponse') {
+        throw [System.Net.Http.HttpRequestException]::new('No such host is known.')
+    }
+    if ($env:MOCK_FEED -match '^\d+$') {
+        $status = [System.Net.HttpStatusCode][int]$env:MOCK_FEED
+        throw [Microsoft.PowerShell.Commands.HttpResponseException]::new(
+            "Response status code does not indicate success: $([int]$status).",
+            [System.Net.Http.HttpResponseMessage]::new($status))
+    }
+    [pscustomobject]@{ versions = @($env:MOCK_FEED -split ',' | Where-Object { $_ }) }
+}
+"""
+
+
+def run_sqlcmd_package_validation(
+    tmp_path: Path, packages: dict[str, tuple[str, ...]], feed: str
+) -> subprocess.CompletedProcess[str]:
+    drop = tmp_path / "workspace" / "officialBuild" / "drop_Build_MssqlSqlcmd_Package"
+    drop.mkdir(parents=True)
+    for name, entries in packages.items():
+        with zipfile.ZipFile(drop / name, "w") as archive:
+            for entry in entries:
+                archive.writestr(entry, b"content")
+
+    script = (
+        _sqlcmd_release_step(False, "Validate the mssql-sqlcmd package")["pwsh"]
+        .replace("$(Pipeline.Workspace)", str(tmp_path / "workspace"))
+        .replace("$(resources.pipeline.officialBuild.runID)", "123")
+        .replace("$(resources.pipeline.officialBuild.sourceCommit)", "abc123")
+    )
+    assert not re.search(r"\$\([A-Za-z][\w.]*\)", script), "an unexpanded pipeline macro"
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-Command", _SQLCMD_FEED_STUB + script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "SYSTEM_ACCESSTOKEN": "test-token", "MOCK_FEED": feed},
+    )
+
+
+@pytest.mark.parametrize("feed", ["404", "0.0.9,0.0.10"])
+def test_sqlcmd_release_validation_accepts_a_complete_unpublished_version(
+    tmp_path: Path, feed: str
+) -> None:
+    result = run_sqlcmd_package_validation(
+        tmp_path, {"mssql-sqlcmd.0.1.0.nupkg": _SQLCMD_PACKAGE_ENTRIES}, feed
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "Package: mssql-sqlcmd.0.1.0.nupkg from build 123 (abc123)" in result.stdout
+    assert "Feed queried" in result.stdout
+    assert "mssql-sqlcmd 0.1.0 is not on the feed yet." in result.stdout
+    assert "##vso[task.setvariable variable=packageVersion]0.1.0" in result.stdout
+    path = re.search(r"##vso\[task\.setvariable variable=packagePath\](.+)", result.stdout)
+    assert path and Path(path[1].strip()).name == "mssql-sqlcmd.0.1.0.nupkg"
+
+
+@pytest.mark.parametrize("feed", ["0.0.9,0.1.0", "0.1.0"])
+def test_sqlcmd_release_validation_rejects_a_published_version(
+    tmp_path: Path, feed: str
+) -> None:
+    result = run_sqlcmd_package_validation(
+        tmp_path, {"mssql-sqlcmd.0.1.0.nupkg": _SQLCMD_PACKAGE_ENTRIES}, feed
+    )
+
+    assert result.returncode != 0
+    assert "mssql-sqlcmd 0.1.0 is already on mssql-rs_Public" in result.stderr
+    assert "##vso[task.setvariable" not in result.stdout
+
+
+@pytest.mark.parametrize("version", ["0.1.0-dev.20261005.1", "0.1.0-nightly.20261005"])
+def test_sqlcmd_release_validation_rejects_a_prerelease(tmp_path: Path, version: str) -> None:
+    result = run_sqlcmd_package_validation(
+        tmp_path, {f"mssql-sqlcmd.{version}.nupkg": _SQLCMD_PACKAGE_ENTRIES}, "404"
+    )
+
+    assert result.returncode != 0
+    assert f"mssql-sqlcmd {version} is a prerelease" in result.stderr
+    assert "Feed queried" not in result.stdout
+
+
+@pytest.mark.parametrize("missing", _SQLCMD_PACKAGE_ENTRIES)
+def test_sqlcmd_release_validation_requires_every_runtime(
+    tmp_path: Path, missing: str
+) -> None:
+    entries = tuple(entry for entry in _SQLCMD_PACKAGE_ENTRIES if entry != missing)
+    result = run_sqlcmd_package_validation(
+        tmp_path, {"mssql-sqlcmd.0.1.0.nupkg": entries}, "404"
+    )
+
+    assert result.returncode != 0
+    assert f"The package is missing: {missing}" in result.stderr
+    assert "Feed queried" not in result.stdout
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_sqlcmd_release_validation_requires_exactly_one_package(
+    tmp_path: Path, count: int
+) -> None:
+    packages = {
+        f"mssql-sqlcmd.0.1.{patch}.nupkg": _SQLCMD_PACKAGE_ENTRIES for patch in range(count)
+    }
+    result = run_sqlcmd_package_validation(tmp_path, packages, "404")
+
+    assert result.returncode != 0
+    assert "Expected one mssql-sqlcmd package" in result.stderr
+    assert f"found {count}" in result.stderr
+
+
+@pytest.mark.parametrize("feed", ["500", "401", "noresponse"])
+def test_sqlcmd_release_validation_fails_when_the_feed_cannot_be_read(
+    tmp_path: Path, feed: str
+) -> None:
+    result = run_sqlcmd_package_validation(
+        tmp_path, {"mssql-sqlcmd.0.1.0.nupkg": _SQLCMD_PACKAGE_ENTRIES}, feed
+    )
+
+    assert result.returncode != 0
+    assert "Feed queried" in result.stdout
+    assert "is not on the feed yet" not in result.stdout
+    assert "##vso[task.setvariable" not in result.stdout
+
+
+_SQLCMD_RIDS = (
+    "win-x64",
+    "win-x86",
+    "win-arm64",
+    "linux-x64",
+    "linux-arm64",
+    "linux-musl-x64",
+    "linux-musl-arm64",
+    "osx-x64",
+    "osx-arm64",
+)
+
+
+def _sqlcmd_library(rid: str) -> str:
+    return "mssql_sqlcmd.lib" if rid.startswith("win-") else "libmssql_sqlcmd.a"
+
+
+def write_sqlcmd_artifacts(
+    root: Path,
+    rids: tuple[str, ...] = _SQLCMD_RIDS,
+    versions: tuple[str, ...] = ("0.1.0",),
+    skip: str | None = None,
+) -> None:
+    """Lay out downloaded build artifacts as the package job receives them: one
+    drop per build job, each with runtimes/<rid>/native, and the version the
+    Windows build records."""
+    for rid in rids:
+        drop = "Windows" if rid.startswith("win-") else rid.replace("-", "_")
+        native = root / f"drop_Build_MssqlSqlcmd_{drop}" / "runtimes" / rid / "native"
+        native.mkdir(parents=True, exist_ok=True)
+        for name in (_sqlcmd_library(rid), "native-static-libs.txt"):
+            if f"{rid}/{name}" != skip:
+                (native / name).write_text(f"{rid} {name}\n", encoding="utf-8")
+    for index, version in enumerate(versions):
+        drop = root / f"drop_Build_MssqlSqlcmd_Windows{index or ''}"
+        drop.mkdir(parents=True, exist_ok=True)
+        (drop / "mssql-sqlcmd-version.txt").write_text(f"{version}\n", encoding="ascii")
+
+
+def run_sqlcmd_pack(tmp_path: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+    staging = tmp_path / "staging"
+    result = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            str(_SQLCMD_PACK_SCRIPT),
+            "-ArtifactsDirectory",
+            str(tmp_path / "artifacts"),
+            "-StagingDirectory",
+            str(staging),
+            *arguments,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, staging
+
+
+def _packed_version(result: subprocess.CompletedProcess[str]) -> str:
+    match = re.search(r"##vso\[task\.setvariable variable=mssqlSqlcmdVersion\](\S+)", result.stdout)
+    assert match, result.stdout + result.stderr
+    return match[1]
+
+
+def test_sqlcmd_pack_stages_every_runtime_and_writes_the_nuspec(tmp_path: Path) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts")
+    result, staging = run_sqlcmd_pack(
+        tmp_path, "-IsOfficial", "True", "-BuildId", "7", "-SourceVersion", "abc123"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert _packed_version(result) == "0.1.0"
+    for rid in _SQLCMD_RIDS:
+        native = staging / "runtimes" / rid / "native"
+        assert (native / _sqlcmd_library(rid)).read_text(encoding="utf-8").startswith(rid)
+        assert (native / "native-static-libs.txt").is_file()
+    assert (staging / "include" / "mssql_sqlcmd.h").read_bytes() == (
+        _ROOT / "mssql-sqlcmd" / "include" / "mssql_sqlcmd.h"
+    ).read_bytes()
+    assert (staging / "README.md").is_file() and (staging / "LICENSE.txt").is_file()
+
+    nuspec = ET.parse(staging / "mssql-sqlcmd.nuspec").getroot()
+    ns = {"n": "http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd"}
+    assert nuspec.findtext("n:metadata/n:id", namespaces=ns) == "mssql-sqlcmd"
+    assert nuspec.findtext("n:metadata/n:version", namespaces=ns) == "0.1.0"
+    assert nuspec.find("n:metadata/n:repository", ns).get("commit") == "abc123"
+    nuspec_path = re.search(r"variable=mssqlSqlcmdNuspec\](.+)", result.stdout)
+    assert nuspec_path and Path(nuspec_path[1].strip()) == staging / "mssql-sqlcmd.nuspec"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "pattern"),
+    [
+        (("-IsOfficial", "True", "-BuildReason", "Manual"), r"0\.1\.0"),
+        # An official build is never suffixed, whatever started it.
+        (("-IsOfficial", "True", "-BuildReason", "Schedule"), r"0\.1\.0"),
+        (("-IsOfficial", "False", "-BuildReason", "Schedule"), r"0\.1\.0-nightly\.\d{8}"),
+        (("-IsOfficial", "False", "-BuildReason", "IndividualCI", "-BuildId", "42"), r"0\.1\.0-dev\.\d{8}\.42"),
+        (("-IsOfficial", "False", "-BuildReason", "Manual", "-BuildId", "43"), r"0\.1\.0-dev\.\d{8}\.43"),
+        (("-BuildId", "44",), r"0\.1\.0-dev\.\d{8}\.44"),
+    ],
+)
+def test_sqlcmd_pack_versions_official_nightly_and_dev_builds(
+    tmp_path: Path, arguments: tuple[str, ...], pattern: str
+) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts")
+    result, _ = run_sqlcmd_pack(tmp_path, *arguments)
+
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(pattern, _packed_version(result))
+
+
+def test_sqlcmd_pack_accepts_matching_recorded_versions(tmp_path: Path) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts", versions=("0.2.0", "0.2.0"))
+    result, _ = run_sqlcmd_pack(tmp_path, "-IsOfficial", "True")
+
+    assert result.returncode == 0, result.stderr
+    assert _packed_version(result) == "0.2.0"
+
+
+def test_sqlcmd_pack_rejects_conflicting_recorded_versions(tmp_path: Path) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts", versions=("0.1.0", "0.2.0"))
+    result, _ = run_sqlcmd_pack(tmp_path, "-IsOfficial", "True")
+
+    assert result.returncode != 0
+    assert "The artifacts record different mssql-sqlcmd versions: 0.1.0, 0.2.0" in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="needs cargo for the fallback")
+def test_sqlcmd_pack_falls_back_to_cargo_metadata(tmp_path: Path) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts", versions=())
+    result, _ = run_sqlcmd_pack(tmp_path, "-IsOfficial", "True")
+
+    crate = (_ROOT / "mssql-sqlcmd" / "Cargo.toml").read_text(encoding="utf-8")
+    expected = re.search(r'^version = "([^"]+)"', crate, re.MULTILINE)[1]
+    assert result.returncode == 0, result.stderr
+    assert _packed_version(result) == expected
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [f"{rid}/{_sqlcmd_library(rid)}" for rid in _SQLCMD_RIDS]
+    + [f"{rid}/native-static-libs.txt" for rid in ("win-x64", "linux-musl-arm64", "osx-x64")],
+)
+def test_sqlcmd_pack_requires_every_runtime(tmp_path: Path, missing: str) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts", skip=missing)
+    result, _ = run_sqlcmd_pack(tmp_path, "-IsOfficial", "True")
+
+    assert result.returncode != 0
+    assert f"Missing from the build artifacts: {missing}" in result.stderr
+    assert "variable=mssqlSqlcmdVersion" not in result.stdout
+
+
+def test_sqlcmd_pack_rejects_a_runtime_from_two_artifacts(tmp_path: Path) -> None:
+    write_sqlcmd_artifacts(tmp_path / "artifacts")
+    duplicate = tmp_path / "artifacts" / "drop_Extra" / "runtimes" / "linux-x64" / "native"
+    duplicate.mkdir(parents=True)
+    (duplicate / "libmssql_sqlcmd.a").write_text("other\n", encoding="utf-8")
+    result, _ = run_sqlcmd_pack(tmp_path, "-IsOfficial", "True")
+
+    assert result.returncode != 0
+    assert "Runtime linux-x64 was staged by more than one artifact" in result.stderr
+
+
+# Stands in for cargo: metadata reports FAKE_TARGET_DIR the way cargo resolves
+# [build] target-dir, and rustc writes a "fresh" archive there. The Unix build
+# script has its own test, .pipeline/scripts/test_build_mssql_sqlcmd_native.py,
+# which the Linux validation job runs.
+_FAKE_CARGO = """\
+import json, os, sys
+args = sys.argv[1:]
+target_dir = os.environ["FAKE_TARGET_DIR"]
+if args and args[0] == "metadata":
+    packages = [{"name": "mssql-sqlcmd", "version": "0.1.0"}]
+    print(json.dumps({"packages": packages, "target_directory": target_dir}, separators=(",", ":")))
+elif args and args[0] == "rustc":
+    target = args[args.index("--target") + 1]
+    release = os.path.join(target_dir, target, "release")
+    os.makedirs(release, exist_ok=True)
+    name = "mssql_sqlcmd.lib" if "windows" in target else "libmssql_sqlcmd.a"
+    with open(os.path.join(release, name), "w") as archive:
+        archive.write("fresh\\n")
+    print("note: native-static-libs: -lfake", file=sys.stderr)
+"""
+
+
+def _sqlcmd_native_build_fixture(tmp_path: Path, script: str) -> tuple[Path, dict[str, str]]:
+    """A repository holding only the build script, with a stale archive in the
+    default target/ and cargo configured to build elsewhere."""
+    repo = tmp_path / "repo"
+    scripts = repo / ".pipeline" / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy2(_ROOT / ".pipeline" / "scripts" / script, scripts / script)
+
+    for target, name in (
+        ("x86_64-pc-windows-msvc", "mssql_sqlcmd.lib"),
+        ("x86_64-unknown-linux-gnu", "libmssql_sqlcmd.a"),
+    ):
+        stale = repo / "target" / target / "release"
+        stale.mkdir(parents=True)
+        (stale / name).write_text("stale\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "fake_cargo.py").write_text(_FAKE_CARGO, encoding="utf-8")
+    for tool, body in (("cargo", '"$(dirname "$0")/fake_cargo.py"'), ("rustup", None)):
+        if sys.platform == "win32":
+            run = f'@"{sys.executable}" "%~dp0fake_cargo.py" %*' if body else "@exit /b 0"
+            (bin_dir / f"{tool}.cmd").write_text(run + "\r\n", encoding="ascii")
+        else:
+            run = f'exec "{sys.executable}" {body} "$@"' if body else "exit 0"
+            stub = bin_dir / tool
+            stub.write_text(f"#!/usr/bin/env bash\n{run}\n", newline="\n")
+            stub.chmod(0o755)
+
+    env = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+    env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
+    env["FAKE_TARGET_DIR"] = str(tmp_path / "configured-target")
+    return repo, env
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+def test_sqlcmd_windows_build_stages_from_cargos_target_directory(tmp_path: Path) -> None:
+    repo, env = _sqlcmd_native_build_fixture(tmp_path, "build-mssql-sqlcmd-native.ps1")
+    out = tmp_path / "out"
+    result = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-File",
+            str(repo / ".pipeline" / "scripts" / "build-mssql-sqlcmd-native.ps1"),
+            "-OutputDirectory",
+            str(out),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for rid in ("win-x64", "win-x86", "win-arm64"):
+        native = out / "runtimes" / rid / "native"
+        assert (native / "mssql_sqlcmd.lib").read_text(encoding="utf-8") == "fresh\n"
+        assert (native / "native-static-libs.txt").read_text(encoding="ascii").strip() == "-lfake"
+    assert (out / "mssql-sqlcmd-version.txt").read_text(encoding="ascii").strip() == "0.1.0"
+
+
+def test_sqlcmd_pack_takes_required_runtimes_as_one_comma_separated_argument(
+    tmp_path: Path,
+) -> None:
+    # `pwsh -File` passes a list as a single string.
+    write_sqlcmd_artifacts(tmp_path / "artifacts", rids=("win-x64", "linux-x64"))
+    result, staging = run_sqlcmd_pack(
+        tmp_path, "-IsOfficial", "True", "-RequiredRids", "win-x64, linux-x64"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in (staging / "runtimes").iterdir()) == ["linux-x64", "win-x64"]
 
 
 def prepare_pypi_release(tmp_path: Path, *, duplicate: bool = False):
@@ -495,7 +1137,7 @@ def test_crate_templates_resolve_in_self_repository():
         _PIPELINE.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
-    assert templates == ["/.pipeline/templates/validate-release-crates.yml@self"] * 6
+    assert templates == ["/.pipeline/templates/validate-release-crates.yml@self"] * 4
 
 
 @pytest.mark.parametrize(
@@ -528,11 +1170,13 @@ def test_crate_templates_resolve_in_self_repository():
         ),
     ],
 )
+@pytest.mark.parametrize("is_official", [False, True])
 def test_python_wheel_install_gate_precedes_artifact_publication(
     job_name: str,
     os_type: str,
     architecture: str,
     python_versions: list[str],
+    is_official: bool,
 ) -> None:
     source = yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8"))
     install_template = yaml.safe_load(
@@ -543,18 +1187,22 @@ def test_python_wheel_install_gate_precedes_artifact_publication(
         for parameter in install_template["parameters"]
         if parameter["name"] == "pythonVersions"
     )
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": True,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": True,
-        "isOfficial": True,
-        "publishToFeed": False,
-    }
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=True,
+        buildRustCrates=False,
+        testPythonWheelInstalls=True,
+        isOfficial=is_official,
+        publishToFeed=False,
+    )
     pipeline = expand(source, flags)
     build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
-    job = next(job for job in build["jobs"] if job.get("job") == job_name)
+    # Official Windows wheels are install-tested only after ESRP signing, in
+    # the job that repacks them.
+    signed = is_official and os_type == "Windows"
+    tested_job = f"{job_name}_Finalize" if signed else job_name
+    job = next(job for job in build["jobs"] if job.get("job") == tested_job)
     steps = job["steps"]
     install_steps = [
         (index, step)
@@ -577,14 +1225,18 @@ def test_python_wheel_install_gate_precedes_artifact_publication(
     assert install_index < publish_index
 
     # The gate only proves anything if it runs after every step that mutates the
-    # wheel it installs - ODBC injection and (on Linux) the glibc/glibc-2.28
-    # auditwheel repair - otherwise it can pass while install-testing a wheel
-    # with no driver in it.
+    # wheel it installs - ODBC injection, (on Linux) the glibc/glibc-2.28
+    # auditwheel repair, and (official Windows) the signed-wheel repack -
+    # otherwise it can pass while install-testing a wheel with no driver in it.
     transform_indices = [
         index
         for index, step in enumerate(steps)
         if "Inject ODBC driver into" in str(step.get("displayName", ""))
         or "Repair glibc" in str(step.get("displayName", ""))
+        or (
+            step.get("template") == _SIGN_WINDOWS_WHEELS_REF
+            and step["parameters"]["phase"] == "repack"
+        )
     ]
     assert transform_indices, "expected a wheel-transforming step in this job"
     assert max(transform_indices) < install_index
@@ -622,32 +1274,274 @@ def test_windows_and_macos_install_matrix_tracks_release_python_tags() -> None:
     assert min(default_versions, key=lambda v: tuple(map(int, v.split(".")))) == floor
 
     source = yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8"))
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": True,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": True,
-        "isOfficial": True,
-        "publishToFeed": False,
-    }
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=True,
+        buildRustCrates=False,
+        testPythonWheelInstalls=True,
+        isOfficial=True,
+        publishToFeed=False,
+    )
     pipeline = expand(source, flags)
     build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
-    arm64_job = next(job for job in build["jobs"] if job.get("job") == "Windows_ARM64")
+    jobs = {job["job"]: job for job in build["jobs"] if "job" in job}
 
     # win_arm64 excludes the floor version today (limited hosted-agent
-    # support for it, per the comment in stages.yml), nothing else.
+    # support for it, per the comment in stages.yml), nothing else. Official
+    # wheels are install-tested in the job that repacks them after signing.
     expected_arm64_versions = set(default_versions) - {floor}
-    for template_name in (
-        "build-python-wheels-template.yml",
-        "test-python-wheel-installs-template.yml",
+    for job_name, template_name in (
+        ("Windows_ARM64", "build-python-wheels-template.yml"),
+        ("Windows_ARM64_Finalize", "test-python-wheel-installs-template.yml"),
     ):
         step = next(
             step
-            for step in arm64_job["steps"]
+            for step in jobs[job_name]["steps"]
             if step.get("template") == f"/.pipeline/templates/{template_name}"
         )
         assert set(step["parameters"]["pythonVersions"]) == expected_arm64_versions
+
+    repack = next(
+        step
+        for step in jobs["Windows_ARM64_Finalize"]["steps"]
+        if step.get("template") == _SIGN_WINDOWS_WHEELS_REF
+    )
+    assert repack["parameters"]["phase"] == "repack"
+    assert repack["parameters"]["pythonVersion"] in expected_arm64_versions
+
+
+def _build_jobs(**overrides) -> dict[str, dict]:
+    source = yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8"))
+    flags = _stage_flags(
+        **{
+            "buildAllTargets": True,
+            "buildPythonWheels": True,
+            "buildOdbcNative": True,
+            "buildRustCrates": False,
+            "testPythonWheelInstalls": True,
+            "publishToFeed": False,
+            **overrides,
+        }
+    )
+    pipeline = expand(source, flags)
+    build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
+    return {job["job"]: job for job in build["jobs"] if "job" in job}
+
+
+def _job_variables(job: dict) -> dict[str, str]:
+    variables = job.get("variables", [])
+    if isinstance(variables, dict):
+        return variables
+    return {item["name"]: item["value"] for item in variables if "name" in item}
+
+
+def _onebranch_artifact_name(job: dict) -> str:
+    """The name the governed Windows/Linux job templates require (custom jobs)
+    or publish ob_outputDirectory under (managed jobs)."""
+    variables = _job_variables(job)
+    base = variables.get("ob_artifactBaseName") or f"drop_Build_{job['job']}"
+    return base + variables.get("ob_artifactSuffix", "")
+
+
+def _published_artifacts(job: dict) -> list[str]:
+    return [
+        step["inputs"]["artifact"]
+        for step in job["steps"]
+        if str(step.get("task", "")).startswith("PublishPipelineArtifact@")
+    ]
+
+
+def _is_custom_pool(job: dict) -> bool:
+    pool = job.get("pool")
+    return isinstance(pool, dict) and pool.get("isCustom") is True
+
+
+def _sign_template_steps(job: dict, phase: str) -> list[tuple[int, dict]]:
+    return [
+        (index, step)
+        for index, step in enumerate(job["steps"])
+        if step.get("template") == _SIGN_WINDOWS_WHEELS_REF
+        and step["parameters"]["phase"] == phase
+    ]
+
+
+def _referenced_template_files(steps: list, including_file: Path) -> set[Path]:
+    """Step templates reachable from `steps`, following nested references."""
+    pending = [
+        (step["template"], including_file)
+        for step in steps
+        if isinstance(step, dict) and "template" in step
+    ]
+    found: set[Path] = set()
+    while pending:
+        reference, origin = pending.pop()
+        reference = reference.split("@", 1)[0]
+        path = (
+            _ROOT / reference.removeprefix("/")
+            if reference.startswith("/")
+            else origin.parent / reference
+        ).resolve()
+        if path in found:
+            continue
+        found.add(path)
+        text = path.read_text(encoding="utf-8")
+        pending.extend(
+            (match, path)
+            for match in re.findall(r"^\s*-?\s*template:\s*['\"]?([^'\"\s#]+)", text, re.M)
+        )
+    return found
+
+
+_WINDOWS_SIGNED_BUILDS = {
+    "Windows_x64": "_windows_x64",
+    "Windows_ARM64": "_windows_arm64",
+}
+
+
+@pytest.mark.parametrize("is_official", [False, True])
+def test_custom_build_jobs_publish_the_onebranch_artifact_name(is_official: bool) -> None:
+    """The governed custom-job template fails compilation when a
+    PublishPipelineArtifact name differs from ob_artifactBaseName+Suffix."""
+    for name, job in _build_jobs(isOfficial=is_official).items():
+        if _is_custom_pool(job):
+            for artifact in _published_artifacts(job):
+                assert artifact == _onebranch_artifact_name(job), name
+
+
+@pytest.mark.parametrize("is_official", [False, True])
+def test_esrp_never_runs_on_custom_vnet_pools(is_official: bool) -> None:
+    """IcM 49675: ESRP must be called from IPs with approved service tags. The
+    custom RUST-* pools egress through our VNet NAT gateway, which is not
+    one, so ESRP may only run in managed OneBranch jobs."""
+    for name, job in _build_jobs(isOfficial=is_official).items():
+        if not _is_custom_pool(job):
+            continue
+        assert _ESRP_GROUP not in json.dumps(job.get("variables", [])), name
+        assert "Esrp" not in json.dumps(job["steps"]), name
+        assert not _sign_template_steps(job, "sign"), name
+        for template in _referenced_template_files(job["steps"], _BUILD_STAGES):
+            if template == _SIGN_WINDOWS_WHEELS_TEMPLATE.resolve():
+                continue  # Its ESRP tasks are confined to phase 'sign' (checked above).
+            assert not re.search(
+                r"task:\s*Esrp", template.read_text(encoding="utf-8")
+            ), f"{name} -> {template.relative_to(_ROOT)}"
+
+
+def test_official_windows_wheels_are_signed_by_managed_jobs() -> None:
+    jobs = _build_jobs(isOfficial=True)
+
+    for build_name, final_suffix in _WINDOWS_SIGNED_BUILDS.items():
+        builder = jobs[build_name]
+        sign = jobs[f"{build_name}_Sign"]
+        finalize = jobs[f"{build_name}_Finalize"]
+
+        # Build (custom VNet pool): publish only unpacked, unsigned contents,
+        # unpacked after the driver is injected so the driver gets signed too.
+        unsigned = f"drop_Build_{build_name}_unsigned"
+        assert _published_artifacts(builder) == [unsigned]
+        [(unpack_index, _)] = _sign_template_steps(builder, "unpack")
+        inject_index = next(
+            index
+            for index, step in enumerate(builder["steps"])
+            if "Inject ODBC driver into" in str(step.get("displayName", ""))
+        )
+        publish_index = next(
+            index
+            for index, step in enumerate(builder["steps"])
+            if str(step.get("task", "")).startswith("PublishPipelineArtifact@")
+        )
+        assert inject_index < unpack_index < publish_index
+        # Official Guardian CodeSign validation breaks the build; the unsigned
+        # intermediate tree is validated after signing instead.
+        assert (
+            _job_variables(builder)["ob_sdl_codeSignValidation_excludes"]
+            == r"-|**\wheel-unpacked\**"
+        )
+
+        # Sign (managed OneBranch pool, approved egress): the only ESRP caller.
+        assert sign["pool"] == {"type": "windows"}
+        assert sign["dependsOn"] == build_name
+        assert {"group": _ESRP_GROUP} in sign["variables"]
+        [(_, sign_step)] = _sign_template_steps(sign, "sign")
+        assert sign_step["parameters"]["artifactName"] == unsigned
+
+        # Finalize (same native pool as the build): repack the signed tree,
+        # install-test it and publish the final artifact name.
+        assert _is_custom_pool(finalize)
+        assert finalize["pool"] == builder["pool"]
+        assert finalize["dependsOn"] == f"{build_name}_Sign"
+        [(_, repack_step)] = _sign_template_steps(finalize, "repack")
+        assert repack_step["parameters"]["artifactName"] == _onebranch_artifact_name(sign)
+        final_name = f"drop_Build_{build_name}{final_suffix}"
+        assert _onebranch_artifact_name(finalize) == final_name
+        assert _published_artifacts(finalize) == [final_name]
+
+
+def test_non_official_windows_wheels_skip_signing() -> None:
+    jobs = _build_jobs(isOfficial=False)
+
+    for build_name, final_suffix in _WINDOWS_SIGNED_BUILDS.items():
+        assert f"{build_name}_Sign" not in jobs
+        assert f"{build_name}_Finalize" not in jobs
+        builder = jobs[build_name]
+        assert not any(
+            step.get("template") == _SIGN_WINDOWS_WHEELS_REF for step in builder["steps"]
+        )
+        assert "ob_sdl_codeSignValidation_excludes" not in _job_variables(builder)
+        assert _published_artifacts(builder) == [f"drop_Build_{build_name}{final_suffix}"]
+
+
+def test_sign_windows_wheels_template_confines_esrp_to_sign_phase() -> None:
+    template = yaml.safe_load(_SIGN_WINDOWS_WHEELS_TEMPLATE.read_text(encoding="utf-8"))
+    defaults = {
+        parameter["name"]: parameter.get("default", "")
+        for parameter in template["parameters"]
+    }
+
+    for phase in ("unpack", "sign", "repack"):
+        steps = expand(
+            template["steps"],
+            {**defaults, "phase": phase, "architecture": "x64", "artifactName": "drop"},
+        )
+        esrp_tasks = [
+            step["task"] for step in steps if str(step.get("task", "")).startswith("Esrp")
+        ]
+        if phase != "sign":
+            assert esrp_tasks == [], phase
+            continue
+
+        assert esrp_tasks == ["EsrpMalwareScanning@6", "EsrpCodeSigning@6"]
+        for step in steps:
+            if str(step.get("task", "")).startswith("Esrp"):
+                inputs = step["inputs"]
+                assert inputs["FolderPath"] == r"$(ob_outputDirectory)\wheel-unpacked"
+                assert inputs["Pattern"].split() == ["**/*.pyd", "**/*.dll"]
+        signing = next(step for step in steps if step.get("task") == "EsrpCodeSigning@6")
+        operations = json.loads(signing["inputs"]["inlineOperation"])
+        assert [op["OperationCode"] for op in operations] == ["SigntoolSign", "SigntoolVerify"]
+        assert {op["KeyCode"] for op in operations} == {"CP-230012"}
+
+
+def test_sign_windows_wheels_template_never_publishes_unsigned_wheels() -> None:
+    template = yaml.safe_load(_SIGN_WINDOWS_WHEELS_TEMPLATE.read_text(encoding="utf-8"))
+    defaults = {
+        parameter["name"]: parameter.get("default", "")
+        for parameter in template["parameters"]
+    }
+
+    def script(phase: str) -> str:
+        steps = expand(
+            template["steps"],
+            {**defaults, "phase": phase, "architecture": "x64", "artifactName": "drop"},
+        )
+        return "\n".join(str(step.get("pwsh", "")) for step in steps)
+
+    # The Publish stage and PyPIRelease.yml collect every *.whl from the build
+    # artifacts, so the unsigned wheels must not survive the unpack phase.
+    assert "Remove-Item -Recurse -Force $wheelsDir" in script("unpack")
+    assert "Get-AuthenticodeSignature" in script("repack")
+    assert "$signature.Status -ne 'Valid'" in script("repack")
 
 
 def test_macos_wheel_install_gate_verifies_both_architectures() -> None:
@@ -669,15 +1563,15 @@ def test_macos_wheel_install_gate_verifies_both_architectures() -> None:
 @pytest.mark.parametrize("architecture", ("x64", "ARM64"))
 @pytest.mark.parametrize("build_odbc", (False, True))
 def test_manylinux_repair_does_not_depend_on_odbc(architecture: str, build_odbc: bool) -> None:
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": build_odbc,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": False,
-        "isOfficial": False,
-        "publishToFeed": True,
-    }
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=build_odbc,
+        buildRustCrates=False,
+        testPythonWheelInstalls=False,
+        isOfficial=False,
+        publishToFeed=True,
+    )
     pipeline = expand(yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags)
     build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
     job = next(job for job in build["jobs"] if job["job"] == f"Linux_{architecture}")
@@ -704,70 +1598,316 @@ def test_manylinux_repair_does_not_depend_on_odbc(architecture: str, build_odbc:
 
 
 @pytest.mark.parametrize(
-    ("build_reason", "is_official", "expected_version"),
+    ("build_reason", "is_official", "expected_suffix"),
     [
-        ("Schedule", False, "0.1.0-nightly.20260910"),
-        ("IndividualCI", False, "0.1.0-dev.20260910.12345"),
-        ("Manual", False, "0.1.0-dev.20260910.12345"),
-        ("Manual", True, "0.1.0"),
+        ("Schedule", False, ".dev{date}"),
+        ("IndividualCI", False, ".dev{date}12345"),
+        ("Manual", False, ".dev{date}12345"),
+        ("Manual", True, ""),
     ],
 )
-def test_nonofficial_nuget_versions_follow_python_distribution(
-    tmp_path: Path, build_reason: str, is_official: bool, expected_version: str
+def test_wheel_versions_follow_pep440(
+    build_reason: str, is_official: bool, expected_suffix: str
 ) -> None:
-    source = tmp_path / "source"
-    package = source / "mssql-py-core"
-    package.mkdir(parents=True)
-    (package / "Cargo.toml").write_text(
-        '[package]\nname = "mssql-py-core"\nversion = "0.1.10"\n', encoding="utf-8"
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=True,
+        buildRustCrates=False,
+        testPythonWheelInstalls=False,
+        isOfficial=is_official,
+        publishToFeed=True,
     )
-    (package / "pyproject.toml").write_text(
-        '[project]\nname = "mssql-python-rs"\nversion = "0.1.0"\n', encoding="utf-8"
-    )
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": True,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": False,
-        "isOfficial": is_official,
-        "publishToFeed": True,
-    }
     pipeline = expand(yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags)
-    publish = next(stage for stage in pipeline["stages"] if stage["stage"] == "Publish")
-    step = next(
-        step
-        for step in publish["jobs"][0]["steps"]
-        if step.get("displayName") == "Generate NuGet package metadata"
-    )
-    script = step["pwsh"].replace(
-        '$dateStamp = Get-Date -Format "yyyyMMdd"', '$dateStamp = "20260910"'
-    )
-    variables = {
-        "Build.SourcesDirectory": str(source),
-        "Build.StagingDirectory": str(staging),
-        "Build.Reason": build_reason,
-        "Build.BuildId": "12345",
-        "Build.SourceVersion": "a" * 40,
-        "Build.BuildNumber": "20260910.1",
-    }
-    for key, value in variables.items():
+    build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
+    job = next(job for job in build["jobs"] if job["job"] == "ComputeWheelVersion")
+    step = next(step for step in job["steps"] if step.get("name") == "compute")
+    script = step["pwsh"]
+    for key, value in {"Build.Reason": build_reason, "Build.BuildId": "12345"}.items():
         script = script.replace(f"$({key})", value)
 
     result = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", script],
-        cwd=tmp_path,
+        cwd=_ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
 
     assert result.returncode == 0, result.stderr
-    assert f"Package version: {expected_version}" in result.stdout
-    metadata = ET.parse(staging / "mssql-python-rs-wheels.nuspec").find("metadata")
-    assert metadata.findtext("version") == expected_version
+    match = re.search(
+        r"##vso\[task.setvariable variable=pyCoreWheelVersion;isOutput=true\](.*)",
+        result.stdout,
+    )
+    assert match is not None, result.stdout
+    # Never empty: ADO leaves an empty $(pyCoreWheelVersion) macro unexpanded.
+    emitted = match.group(1).strip()
+    from datetime import datetime, timezone
+
+    date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    pyproject = (_ROOT / "mssql-py-core" / "pyproject.toml").read_text(encoding="utf-8")
+    base = re.search(r'(?ms)^\[project\].*?^version\s*=\s*"([^"]+)"', pyproject).group(1)
+    assert emitted == base + expected_suffix.format(date=date)
+
+
+@pytest.mark.parametrize("build_sqlcmd", (False, True))
+def test_publish_stage_splits_twine_wheels_from_sqlcmd_nuget(build_sqlcmd: bool) -> None:
+    flags = _stage_flags(publishToFeed=True, buildMssqlSqlcmd=build_sqlcmd)
+    pipeline = expand(yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags)
+    publish = next(stage for stage in pipeline["stages"] if stage["stage"] == "Publish")
+    jobs = {job["job"]: job for job in publish["jobs"]}
+    assert set(jobs) == {"PackageAndPublish"} | ({"PublishMssqlSqlcmd"} if build_sqlcmd else set())
+
+    wheels = jobs["PackageAndPublish"]
+    names = [step.get("displayName") for step in wheels["steps"]]
+    assert "ob_nugetPublishing_enabled" not in wheels["variables"]
+    assert not any(step.get("task") == "NuGetCommand@2" for step in wheels["steps"])
+    assert names.index("Validate wheel metadata and ODBC payloads") < names.index(
+        "twine upload to feed"
+    )
+    assert "compute.pyCoreWheelVersion" in wheels["variables"]["pyCoreWheelVersion"]
+
+    if build_sqlcmd:
+        sqlcmd = jobs["PublishMssqlSqlcmd"]
+        assert sqlcmd["variables"]["ob_nugetPublishing_enabled"] is True
+        assert "isCustom" not in sqlcmd["pool"]
+        assert sqlcmd["steps"][0]["artifact"] == "drop_Build_MssqlSqlcmd_Package"
+
+
+def test_publish_validation_reads_wheel_version_from_env() -> None:
+    flags = _stage_flags(publishToFeed=True)
+    pipeline = expand(yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags)
+    publish = next(stage for stage in pipeline["stages"] if stage["stage"] == "Publish")
+    step = next(
+        step
+        for step in publish["jobs"][0]["steps"]
+        if step.get("displayName") == "Validate wheel metadata and ODBC payloads"
+    )
+    # Inside a pwsh string, "$(pyCoreWheelVersion)" is a subexpression, not text.
+    assert "$(pyCoreWheelVersion)" not in step["pwsh"]
+    assert step["env"]["PY_CORE_WHEEL_VERSION"] == "$(pyCoreWheelVersion)"
+
+
+_STAMP_PYPROJECT = """[build-system]
+requires = ["maturin>=1.0,<2.0"]
+
+[project]
+name = "mssql-python-rs"
+version = "0.3.0"
+requires-python = ">=3.10"
+
+[project.urls]
+Source = "https://github.com/microsoft/mssql-rs"
+
+[tool.example]
+version = "9.9.9"
+"""
+_STAMP_CARGO = """[package]
+name = "mssql-py-core"
+version = "0.1.10"
+
+[dependencies]
+pyo3 = { version = "0.29.0" }
+
+[dependencies.foo]
+version = "2.0"
+"""
+
+
+def _run_stamp(tmp_path: Path, runner: str, version: str, pyproject: str = _STAMP_PYPROJECT):
+    package = tmp_path / "mssql-py-core"
+    package.mkdir(exist_ok=True)
+    (package / "pyproject.toml").write_text(pyproject, encoding="utf-8", newline="\n")
+    (package / "Cargo.toml").write_text(_STAMP_CARGO, encoding="utf-8", newline="\n")
+    if runner == "pwsh":
+        command = [
+            "pwsh", "-NoProfile", "-NonInteractive", "-File",
+            str(_ROOT / ".pipeline" / "scripts" / "stamp-python-wheel-version.ps1"),
+            "-Version", version,
+        ]
+    else:
+        if shutil.which("bash") is None:
+            pytest.skip("bash is not available")
+        # Run from a wrapper file next to the manifests: WSL bash on Windows neither
+        # maps Windows paths nor inherits env, and re-parses `bash -c` arguments.
+        shutil.copy2(
+            _ROOT / ".pipeline" / "scripts" / "stamp-python-wheel-version.sh",
+            tmp_path / "stamp.sh",
+        )
+        (tmp_path / "run.sh").write_text(
+            f"WHEEL_VERSION={shlex.quote(version)} bash stamp.sh\n", encoding="utf-8", newline="\n"
+        )
+        command = ["bash", "run.sh"]
+    result = subprocess.run(
+        command,
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    return (
+        result,
+        (package / "pyproject.toml").read_text(encoding="utf-8"),
+        (package / "Cargo.toml").read_text(encoding="utf-8"),
+    )
+
+
+@pytest.mark.parametrize("runner", ("pwsh", "bash"))
+def test_stamp_rewrites_only_project_version(tmp_path: Path, runner: str) -> None:
+    result, pyproject, cargo = _run_stamp(tmp_path, runner, "0.3.0.dev2026101912345")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pyproject == _STAMP_PYPROJECT.replace(
+        'version = "0.3.0"', 'version = "0.3.0.dev2026101912345"'
+    )
+    assert 'version = "9.9.9"' in pyproject
+    assert cargo == _STAMP_CARGO
+
+
+@pytest.mark.parametrize("runner", ("pwsh", "bash"))
+def test_stamp_with_committed_version_is_a_no_op(tmp_path: Path, runner: str) -> None:
+    result, pyproject, cargo = _run_stamp(tmp_path, runner, "0.3.0")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pyproject == _STAMP_PYPROJECT
+    assert cargo == _STAMP_CARGO
+
+
+@pytest.mark.parametrize("runner", ("pwsh", "bash"))
+@pytest.mark.parametrize("version", ("$(pyCoreWheelVersion)", "", "0.3.0-dev.1"))
+def test_stamp_rejects_values_that_are_not_pep440(tmp_path: Path, runner: str, version: str) -> None:
+    result, pyproject, cargo = _run_stamp(tmp_path, runner, version)
+    assert result.returncode != 0
+    output = result.stdout + result.stderr
+    assert "not a PEP 440 version" in output
+    assert f"'{version}'" in output.replace("\n", "")
+    assert pyproject == _STAMP_PYPROJECT
+    assert cargo == _STAMP_CARGO
+
+
+@pytest.mark.parametrize("runner", ("pwsh", "bash"))
+@pytest.mark.parametrize(
+    "pyproject",
+    (
+        _STAMP_PYPROJECT.replace('version = "0.3.0"\n', ""),
+        _STAMP_PYPROJECT.replace('version = "0.3.0"\n', 'version = "0.3.0"\nversion = "0.4.0"\n'),
+    ),
+    ids=("missing", "duplicate"),
+)
+def test_stamp_requires_exactly_one_project_version(
+    tmp_path: Path, runner: str, pyproject: str
+) -> None:
+    result, after, _ = _run_stamp(tmp_path, runner, "0.3.0.dev1", pyproject)
+    assert result.returncode != 0
+    assert "Expected one version line in [project]" in result.stdout + result.stderr
+    assert after == pyproject
+
+
+_TWINE_UPLOAD = _ROOT / ".pipeline" / "scripts" / "twine-upload.ps1"
+_WHEELS = (
+    "mssql_python_rs-1.0.0.dev1-cp310-abi3-win_amd64.whl",
+    "mssql_python_rs-1.0.0.dev1-cp310-abi3-manylinux_2_34_x86_64.whl",
+    "mssql_python_rs-1.0.0.dev1-cp310-abi3-macosx_15_0_universal2.whl",
+)
+
+
+def _run_twine_upload(tmp_path: Path, published: dict[str, str] | None, status: int = 200):
+    """Run twine-upload.ps1 against a local simple index and a stub twine.
+
+    published maps wheel filename -> sha256 on the fake feed; None means the
+    package page returns `status` with no body (404 = never published).
+    """
+    import http.server
+    import threading
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    for name in _WHEELS:
+        (dist / name).write_bytes(name.encode())
+
+    anchors = "".join(
+        f'<a href="https://feed.example/download/{name}#sha256={digest}">{name}</a>\n'
+        for name, digest in (published or {}).items()
+    )
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            ok = published is not None and self.path == "/simple/mssql-python-rs/"
+            self.send_response(200 if ok else status)
+            self.end_headers()
+            if ok:
+                self.wfile.write(f"<html><body>{anchors}</body></html>".encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "twine.log"
+    (bin_dir / "twine.cmd").write_text(f'@echo %* > "{log}"\r\n', encoding="utf-8")
+    posix_stub = bin_dir / "twine"
+    posix_stub.write_text(f'#!/bin/sh\necho "$@" > "{log}"\n', encoding="utf-8")
+    posix_stub.chmod(0o755)
+
+    env = os.environ | {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    try:
+        result = subprocess.run(
+            [
+                "pwsh", "-NoProfile", "-File", str(_TWINE_UPLOAD),
+                "-FeedName", "feed", "-ConfigFile", "pypirc", "-DistDir", str(dist),
+                "-SimpleIndexUrl", f"http://127.0.0.1:{server.server_port}/simple/",
+            ],
+            capture_output=True, text=True, env=env, check=False,
+        )
+    finally:
+        server.shutdown()
+    uploaded = sorted(
+        Path(arg).name for arg in log.read_text().split() if arg.endswith(".whl")
+    ) if log.exists() else None
+    return result, uploaded
+
+
+def _sha(name: str) -> str:
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def test_twine_upload_uploads_everything_when_package_is_new(tmp_path: Path) -> None:
+    result, uploaded = _run_twine_upload(tmp_path, None, status=404)
+    assert result.returncode == 0, result.stderr
+    assert uploaded == sorted(_WHEELS)
+
+
+def test_twine_upload_resumes_after_partial_upload(tmp_path: Path) -> None:
+    published = {name: _sha(name) for name in _WHEELS[:2]}
+    result, uploaded = _run_twine_upload(tmp_path, published)
+    assert result.returncode == 0, result.stderr
+    assert uploaded == [_WHEELS[2]]
+    assert "Uploading 1 of 3" in result.stdout
+
+
+def test_twine_upload_is_a_no_op_when_everything_is_published(tmp_path: Path) -> None:
+    result, uploaded = _run_twine_upload(tmp_path, {name: _sha(name) for name in _WHEELS})
+    assert result.returncode == 0, result.stderr
+    assert uploaded is None
+    assert "nothing to upload" in result.stdout
+
+
+def test_twine_upload_rejects_published_file_with_different_hash(tmp_path: Path) -> None:
+    published = {_WHEELS[0]: _sha(_WHEELS[0]), _WHEELS[1]: "0" * 64}
+    result, uploaded = _run_twine_upload(tmp_path, published)
+    assert result.returncode != 0
+    assert uploaded is None
+    assert "different SHA-256" in result.stdout + result.stderr
+
+
+def test_twine_upload_fails_closed_when_index_is_unreadable(tmp_path: Path) -> None:
+    result, uploaded = _run_twine_upload(tmp_path, None, status=500)
+    assert result.returncode != 0
+    assert uploaded is None
+    assert "HTTP 500" in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
@@ -775,11 +1915,11 @@ def test_nonofficial_nuget_versions_follow_python_distribution(
     [
         (
             "Linux_x64",
-            "ghcr.io/microsoft/mssql-rs/python-build/" "manylinux_2_28_x86_64_rust:latest",
+            "tdslibrs.azurecr.io/python-build/manylinux_2_28_x86_64_rust:latest",
         ),
         (
             "Linux_ARM64",
-            "ghcr.io/microsoft/mssql-rs/python-build/" "manylinux_2_28_aarch64_rust:latest",
+            "tdslibrs.azurecr.io/python-build/manylinux_2_28_aarch64_rust:latest",
         ),
     ],
 )
@@ -787,15 +1927,15 @@ def test_manylinux_228_builds_use_isolated_cargo_targets(
     job_name: str,
     image: str,
 ) -> None:
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": True,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": False,
-        "isOfficial": False,
-        "publishToFeed": False,
-    }
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=True,
+        buildRustCrates=False,
+        testPythonWheelInstalls=False,
+        isOfficial=False,
+        publishToFeed=False,
+    )
     pipeline = expand(
         yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags
     )
@@ -820,15 +1960,15 @@ def test_manylinux_228_builds_use_isolated_cargo_targets(
 
 @pytest.mark.parametrize("job_name", ["Linux_x64", "Linux_ARM64"])
 def test_manylinux_228_odbc_builds_enforce_glibc_ceiling(job_name: str) -> None:
-    flags = {
-        "buildAllTargets": True,
-        "buildPythonWheels": True,
-        "buildOdbcNative": True,
-        "buildRustCrates": False,
-        "testPythonWheelInstalls": False,
-        "isOfficial": False,
-        "publishToFeed": False,
-    }
+    flags = _stage_flags(
+        buildAllTargets=True,
+        buildPythonWheels=True,
+        buildOdbcNative=True,
+        buildRustCrates=False,
+        testPythonWheelInstalls=False,
+        isOfficial=False,
+        publishToFeed=False,
+    )
     pipeline = expand(
         yaml.safe_load(_BUILD_STAGES.read_text(encoding="utf-8")), flags
     )
@@ -935,28 +2075,18 @@ def test_odbc_build_script_enforces_glibc_ceiling(
         )
 
 
-@pytest.mark.parametrize("values", list(itertools.product((False, True), repeat=5)))
+@pytest.mark.parametrize("values", list(itertools.product((False, True), repeat=6)))
 def test_release_switch_graph(values):
     flags = dict(zip(_SWITCHES, values))
     pipeline = expand(yaml.safe_load(_PIPELINE.read_text(encoding="utf-8")), flags)
     stages = {stage["stage"]: stage for stage in pipeline["extends"]["parameters"]["stages"]}
-    nuget, core, mock, dry_run, tag = values
+    to_feed, core, mock, driver, dry_run, tag = values
     for stage in stages.values():
         for job in stage["jobs"]:
-            custom = job["pool"].get("isCustom", False)
+            assert not job["pool"].get("isCustom", False)
             assert not any("target" in step for step in job["steps"])
-            assert sum("checkout" in step for step in job["steps"]) == int(custom)
-            if custom:
-                assert stage["stage"] == "ReleaseCrates"
-                assert job["pool"] == {
-                    "type": "windows", "isCustom": True,
-                    "name": "Azure Pipelines", "vmImage": "windows-2022",
-                }
-                assert "ESRP Federated" not in str(job)
-                assert not any(step.get("task") in ("EsrpRelease@12", "NuGetCommand@2")
-                               for step in job["steps"])
-            else:
-                assert "test-cratesio-package.ps1" not in str(job)
+            assert not any("checkout" in step for step in job["steps"])
+            assert "test-cratesio-package.ps1" not in str(job)
             assert "continueOnError" not in job
             assert all("continueOnError" not in step for step in job["steps"])
 
@@ -966,22 +2096,20 @@ def test_release_switch_graph(values):
     assert not evaluate(release.get("condition", "succeeded()"), flags, succeeded=False)
     assert len(release["jobs"]) == 1
     assert release["jobs"][0]["job"] == "PublishRelease"
-    assert release["jobs"][0]["variables"]["ob_nugetPublishing_enabled"] == str(nuget).lower()
+    assert "ob_nugetPublishing_enabled" not in release["jobs"][0]["variables"]
     release_steps = release["jobs"][0]["steps"]
     release_names = [step.get("displayName") for step in release_steps]
     assert any(step.get("download") == "officialBuild" for step in release_steps)
     assert "Validate official Python wheels" in release_names
-    for name in ("Prepare release NuGet package", "Create NuGet package", "Verify NuGet package"):
-        assert (name in release_names) == nuget
-        if nuget:
+    for name in ("Collect wheels for upload", "Authenticate twine to feed", "twine upload release wheels"):
+        assert (name in release_names) == to_feed
+        if to_feed:
             assert release_names.index("Validate official Python wheels") < release_names.index(name)
-    assert any(step.get("task") == "NuGetCommand@2" for step in release_steps) == nuget
-    if not nuget:
-        assert ".nuspec" not in str(release_steps)
-        assert ".nupkg" not in str(release_steps)
-    assert pipeline["extends"]["parameters"]["nugetPublishing"]["feeds"] == [
-        {"name": "public/mssql-rs_Public", "continueOnConflict": True}
-    ]
+    assert any(step.get("task") == "TwineAuthenticate@1" for step in release_steps) == to_feed
+    assert ".nuspec" not in str(release_steps)
+    assert ".nupkg" not in str(release_steps)
+    assert not any(step.get("task") == "NuGetCommand@2" for step in release_steps)
+    assert "nugetPublishing" not in pipeline["extends"]["parameters"]
     for name, stage in stages.items():
         if name != "Release":
             assert "verify-python-wheels" not in str(stage)
@@ -991,26 +2119,27 @@ def test_release_switch_graph(values):
                 for job in stage["jobs"] for step in job["steps"]
             )
 
-    assert ("ReleaseCrates" in stages) == (core or mock or dry_run)
+    assert ("ReleaseCrates" in stages) == (core or mock or driver or dry_run)
     if "ReleaseCrates" in stages:
         crates = stages["ReleaseCrates"]
         # Explicitly empty: wheel validation or NuGet failure cannot block crates.
         assert crates["dependsOn"] == []
         jobs = {job["job"]: job for job in crates["jobs"]}
         expected_jobs = {"ValidateCrates"}
-        if core or mock:
-            expected_jobs.add("RegistryPreflight")
         if not dry_run:
             if core:
-                expected_jobs.update(("PublishCore", "CoreAvailable"))
+                expected_jobs.add("PublishCore")
             if mock:
-                expected_jobs.update(("PublishMock", "MockAvailable"))
+                expected_jobs.add("PublishMock")
+            if driver:
+                expected_jobs.add("PublishDriver")
         assert set(jobs) == expected_jobs
         steps = [step for job in jobs.values() for step in job["steps"]]
         tasks = [step["displayName"] for step in steps if step.get("task") == "EsrpRelease@12"]
         assert tasks == (
             (["Publish mssql-tds to crates.io"] if core and not dry_run else [])
             + (["Publish mssql-mock-tds to crates.io"] if mock and not dry_run else [])
+            + (["Publish mssql-rs to crates.io"] if driver and not dry_run else [])
         )
         names = [step.get("displayName") for step in steps]
         for job in jobs.values():
@@ -1020,22 +2149,24 @@ def test_release_switch_graph(values):
             assert downloads[0]["artifact"] == "drop_Build_RustCrates"
             job_names = [step.get("displayName") for step in job["steps"]]
             validation_index = job_names.index("Validate Rust crate release artifact")
-            assert validation_index == (2 if job["pool"].get("isCustom") else 1)
+            assert validation_index == 1
             validation = job["steps"][validation_index]
             assert "$(Pipeline.Workspace)/officialBuild/drop_Build_RustCrates" in validation["pwsh"]
-        if core or mock:
-            assert jobs["RegistryPreflight"]["dependsOn"] == "ValidateCrates"
-        assert ("Preflight mssql-tds version" in names) == core
-        assert ("Preflight mssql-mock-tds version" in names) == mock
-        assert ("Verify mssql-tds dependency is published" in names) == (mock and not core)
-        assert ("Wait for mssql-tds on crates.io" in names) == (core and not dry_run)
-        assert ("Verify mssql-mock-tds on crates.io" in names) == (mock and not dry_run)
+            assert f"-RequireMssqlRs '{str(driver).lower()}'" in validation["pwsh"]
+        assert "Preflight mssql-tds version" not in names
+        assert "Preflight mssql-mock-tds version" not in names
+        assert "Preflight mssql-rs version" not in names
+        assert all("-ExpectedState Absent" not in step.get("pwsh", "") for step in steps)
+        assert "Verify mssql-tds dependency is published" not in names
+        assert "Wait for mssql-tds on crates.io" not in names
+        assert "Verify mssql-mock-tds on crates.io" not in names
+        assert "Verify mssql-rs on crates.io" not in names
         if core and not dry_run:
-            assert jobs["PublishCore"]["dependsOn"] == "RegistryPreflight"
-            assert jobs["CoreAvailable"]["dependsOn"] == "PublishCore"
+            assert jobs["PublishCore"]["dependsOn"] == "ValidateCrates"
         if mock and not dry_run:
-            assert jobs["PublishMock"]["dependsOn"] == ("CoreAvailable" if core else "RegistryPreflight")
-            assert jobs["MockAvailable"]["dependsOn"] == "PublishMock"
+            assert jobs["PublishMock"]["dependsOn"] == ("PublishCore" if core else "ValidateCrates")
+        if driver and not dry_run:
+            assert jobs["PublishDriver"]["dependsOn"] == ("PublishCore" if core else "ValidateCrates")
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("task") == "EsrpRelease@12":
@@ -1084,9 +2215,6 @@ def test_release_switch_graph(values):
                 assert step["pwsh"].index("verify-python-wheels.ps1") < step["pwsh"].index(
                     f"task.setvariable variable={variable}"
                 )
-                if nuget:
-                    preparation = release_steps[release_names.index("Prepare release NuGet package")]
-                    assert f"$({variable})" in preparation["pwsh"]
         if name == "Tag":
             git_commands = re.findall(r"^\s*git .+$", step["pwsh"], re.MULTILINE)
             assert len(git_commands) == 4
@@ -1097,10 +2225,9 @@ def test_release_switch_graph(values):
     (core, gate)
     for core in (False, True)
     for gate in (
-        "PublishRelease", "ValidateCrates", "RegistryPreflight",
-        "PublishCore", "CoreAvailable", "PublishMock", "MockAvailable",
+        "PublishRelease", "ValidateCrates", "PublishCore", "PublishMock", "PublishDriver",
     )
-    if core or gate not in ("PublishCore", "CoreAvailable")
+    if core or gate != "PublishCore"
 ])
 @pytest.mark.parametrize("result", ["Failed", "Canceled", "Skipped"])
 def test_release_gate_failure_propagation(core, failed_gate, result):
@@ -1124,15 +2251,794 @@ def test_release_gate_failure_propagation(core, failed_gate, result):
             else:
                 results[job["job"]] = "Succeeded"
     if failed_gate == "PublishRelease":
-        assert results["MockAvailable"] == "Succeeded"
+        assert results["PublishMock"] == "Succeeded"
+        assert results["PublishDriver"] == "Succeeded"
     else:
         assert results["PublishRelease"] == "Succeeded"
-        assert results["MockAvailable"] != "Succeeded"
-        if failed_gate not in ("PublishMock", "MockAvailable"):
+        if failed_gate == "PublishMock":
+            assert results["PublishMock"] == result
+            assert results["PublishDriver"] == "Succeeded"
+        elif failed_gate == "PublishDriver":
+            assert results["PublishDriver"] == result
+            assert results["PublishMock"] == "Succeeded"
+        else:
             assert results["PublishMock"] == "Skipped"
-        if core and failed_gate in ("ValidateCrates", "RegistryPreflight"):
+            assert results["PublishDriver"] == "Skipped"
+        if core and failed_gate == "ValidateCrates":
             assert results["PublishCore"] == "Skipped"
     assert stages["Tag"]["dependsOn"] == "Release"
+
+
+@pytest.fixture
+def stamp_manifests(tmp_path):
+    for name in ("mssql-tds", "mssql-mock-tds", "mssql-rs"):
+        folder = tmp_path / name
+        folder.mkdir()
+        manifest = (
+            f'[package]\nname = "{name}"\nversion = "0.3.0" # source version\n'
+            '\n[dependencies.uuid]\nversion = "1.19.0"\n'
+        )
+        if name in ("mssql-mock-tds", "mssql-rs"):
+            manifest += (
+                '\n[dependencies]\n'
+                'mssql-tds = { path = "../mssql-tds", version = "0.3.0", default-features = false }\n'
+            )
+        if name == "mssql-rs":
+            manifest += (
+                '\n[dev-dependencies]\n'
+                'mssql-tds = { path = "../mssql-tds", version = "0.3.0", '
+                'default-features = false, features = ["test-util"] }\n'
+            )
+        (folder / "Cargo.toml").write_text(manifest, encoding="utf-8", newline="\n")
+    return tmp_path
+
+
+def run_crate_stamp(root, **overrides):
+    arguments = dict(RepositoryRoot=str(root), BuildReason="Manual", BuildId="123")
+    arguments.update(overrides)
+    env = dict(os.environ, STAMP_ARGUMENTS=json.dumps(arguments))
+    script = str(_ROOT / ".pipeline" / "scripts" / "stamp-crate-versions.ps1").replace("'", "''")
+    return subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+         "$parameters = ConvertFrom-Json -AsHashtable $env:STAMP_ARGUMENTS; "
+         # Freeze only the clock; all parsing, edits and output run in PowerShell.
+         "function Get-Date { param($Format) '20261015' }; "
+         f"& '{script}' @parameters"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+
+
+def assert_stamp_rejected(root, **arguments):
+    before = {path: path.read_bytes() for path in root.rglob("Cargo.toml")}
+    result = run_crate_stamp(root, **arguments)
+    assert result.returncode != 0
+    assert result.stdout == "", result.stdout
+    assert "##vso[" not in result.stderr
+    assert "##[error]" not in result.stderr
+    assert before == {path: path.read_bytes() for path in before}
+
+
+@pytest.mark.parametrize(("version", "reason", "official", "expected"), [
+    ("0.3.0", "Manual", "False", "0.3.0-dev.20261015.123"),
+    ("0.3.0", "PullRequest", "false", "0.3.0-dev.20261015.123"),
+    ("0.3.0", "IndividualCI", "False", "0.3.0-dev.20261015.123"),
+    ("0.3.0", "Schedule", "False", "0.3.0-nightly.20261015"),
+    ("0.3.0", "Schedule", "tRuE", "0.3.0"),
+    ("0.3.0-rc.1", "Manual", "False", "0.3.0-rc.1-dev.20261015.123"),
+    ("1.2.3-alpha.0.x-y+build.001", "Manual", "True", "1.2.3-alpha.0.x-y+build.001"),
+    ("18446744073709551615.0.0", "Manual", "True", "18446744073709551615.0.0"),
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_versions(stamp_manifests, version, reason, official, expected, what_if):
+    root = stamp_manifests
+    for path in root.rglob("Cargo.toml"):
+        path.write_text(path.read_text().replace("0.3.0", version), encoding="utf-8")
+    before = {path: path.read_bytes() for path in root.rglob("Cargo.toml")}
+    result = run_crate_stamp(root, BuildReason=reason, IsOfficial=official, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    assert f"Crate version: {expected}" in result.stdout
+    for path, original in before.items():
+        if what_if:
+            assert path.read_bytes() == original
+        else:
+            assert path.read_bytes() == original.replace(version.encode(), expected.encode())
+            manifest = tomllib.loads(path.read_text())
+            assert manifest["package"]["version"] == expected
+            assert manifest["dependencies"]["uuid"]["version"] == "1.19.0"
+            if path.parent.name in ("mssql-mock-tds", "mssql-rs"):
+                assert manifest["dependencies"]["mssql-tds"]["version"] == expected
+            if path.parent.name == "mssql-rs":
+                assert manifest["dev-dependencies"]["mssql-tds"]["version"] == expected
+    if what_if:
+        assert "##vso[" not in result.stdout
+    else:
+        assert result.stdout.count("##vso[task.setvariable ") == 2
+        assert f"##vso[task.setvariable variable=crateVersion]{expected}\n" in result.stdout
+        assert f"##vso[task.setvariable variable=crateVersion;isOutput=true]{expected}\n" in result.stdout
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ('version = "0.3.0", ', ""),
+    ('version = "0.3.0", ', 'version = "0.3.0", version = "0.4.0", '),
+    ("mssql-tds = {", "other = {"),
+    ("mssql-tds = {", 'other = { package = "mssql-tds",'),
+    ("mssql-tds = {", 'mssql-tds = { package = "other",'),
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_invalid_driver_dev_dependency(stamp_manifests, old, new, what_if):
+    path = stamp_manifests / "mssql-rs" / "Cargo.toml"
+    prefix, section = path.read_text().split("[dev-dependencies]", 1)
+    assert old in section
+    path.write_text(prefix + "[dev-dependencies]" + section.replace(old, new, 1))
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_updates_driver_dependencies_in_reversed_section_order(stamp_manifests):
+    path = stamp_manifests / "mssql-rs" / "Cargo.toml"
+    prefix, dependencies = path.read_text().split("\n[dependencies]\n", 1)
+    normal, dev = dependencies.split("\n[dev-dependencies]\n", 1)
+    path.write_text(prefix + "\n[dev-dependencies]\n" + dev + "\n[dependencies]\n" + normal)
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    manifest = tomllib.loads(path.read_text())
+    assert manifest["dependencies"]["mssql-tds"]["version"] == "0.3.0-dev.20261015.123"
+    assert manifest["dev-dependencies"]["mssql-tds"]["version"] == "0.3.0-dev.20261015.123"
+
+
+def synthetic_crate_workspace(root):
+    root.mkdir()
+    (root / "Cargo.toml").write_text(
+        '[workspace]\nresolver = "2"\nmembers = ["mssql-tds", "mssql-mock-tds", "mssql-rs"]\n'
+    )
+    for crate in ("mssql-tds", "mssql-mock-tds", "mssql-rs"):
+        folder = root / crate
+        (folder / "src").mkdir(parents=True)
+        manifest = f'[package]\nname = "{crate}"\nversion = "0.3.0"\nedition = "2021"\n'
+        if crate == "mssql-tds":
+            manifest += '\n[features]\ntest-util = []\n'
+        else:
+            manifest += (
+                '\n[dependencies]\n'
+                'mssql-tds = { path = "../mssql-tds", version = "0.3.0" }\n'
+            )
+        if crate == "mssql-rs":
+            manifest += (
+                '\n[dev-dependencies]\n'
+                'mssql-tds = { path = "../mssql-tds", version = "0.3.0", '
+                'features = ["test-util"] }\n'
+            )
+        (folder / "Cargo.toml").write_text(manifest)
+        source = "pub fn value() -> u8 { 1 }\n" if crate == "mssql-tds" else (
+            "pub fn value() -> u8 { mssql_tds::value() }\n"
+        )
+        (folder / "src" / "lib.rs").write_text(source)
+
+
+def test_stamped_crate_package_and_release_validation(tmp_path):
+    root = tmp_path / "workspace"
+    synthetic_crate_workspace(root)
+    stamp = run_crate_stamp(root)
+    assert stamp.returncode == 0, stamp.stderr
+    version = "0.3.0-dev.20261015.123"
+    output = tmp_path / "artifacts"
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-File",
+         str(_ROOT / ".pipeline" / "scripts" / "package-rust-crates.ps1"),
+         "-RepositoryRoot", str(root), "-OutputDirectory", str(output),
+         "-TargetDirectory", str(tmp_path / "target"), "-Version", version],
+        cwd=root, env=dict(os.environ, CARGO_NET_OFFLINE="true"),
+        capture_output=True, text=True, check=False, timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    entries = json.loads((output / "release-manifest.json").read_text())["crates"]
+    assert [entry["name"] for entry in entries] == ["mssql-tds", "mssql-mock-tds", "mssql-rs"]
+    assert all(entry["version"] == version for entry in entries)
+    assert "Verified packaged mssql-rs against packaged mssql-tds." in result.stdout
+    validation = validate_crate_artifact(output, require_driver=True)
+    assert validation.returncode == 0, validation.stderr
+
+
+@pytest.mark.parametrize("release_version", [False, True])
+def test_sandbox_stamp_keeps_published_workspace_resolvable(tmp_path, release_version):
+    root = tmp_path / "workspace"
+    synthetic_crate_workspace(root)
+    scripts = root / ".pipeline" / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("stamp-crate-versions.ps1", "stamp-crate-versions-sandbox.ps1"):
+        shutil.copy2(_ROOT / ".pipeline" / "scripts" / name, scripts / name)
+    script = str(scripts / "stamp-crate-versions-sandbox.ps1").replace("'", "''")
+    result = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command",
+         "function Get-Date { param($Format) '20261015' }; "
+         f"& '{script}' -ReleaseVersion '{release_version}' -BuildId 123"],
+        cwd=root, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    expected = "0.3.0" if release_version else "0.3.0-dev.20261015.123"
+    manifest = tomllib.loads((root / "mssql-rs" / "Cargo.toml").read_text())
+    assert manifest["package"]["version"] == expected
+    assert manifest["dependencies"]["mssql-tds"]["version"] == expected
+    assert manifest["dev-dependencies"]["mssql-tds"]["version"] == expected
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--offline", "--format-version", "1"],
+        cwd=root, capture_output=True, text=True, check=False,
+    )
+    assert metadata.returncode == 0, metadata.stderr
+
+
+@pytest.mark.parametrize("version", [
+    "1.2", "v1.2.3", "01.2.3", "1.02.3", "1.2.03", "1.2.3-01",
+    "1.2.3-alpha.01", "1.2.3-", "1.2.3+", "1.2.3+meta..data",
+    "1.2.3-rc_1", "1.2.3 ", "١.2.3", "18446744073709551616.0.0",
+    "1.2.3\n##vso[task.setvariable variable=injected]yes",
+    "1.2.3\r##[error]injected", "1.2.3\n", "1.2.3\r", "1.2.3\x1b[2J",
+    "0.3.0-dev.20261015.123", "0.3.0-nightly.20261015",
+])
+def test_crate_stamp_rejects_invalid_source_versions(stamp_manifests, version):
+    # The second manifest must be validated even though the first supplies the version.
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    path.write_text(path.read_text().replace('"0.3.0"', f'"{version}"', 1), encoding="utf-8")
+    assert_stamp_rejected(stamp_manifests, IsOfficial="True")
+
+
+@pytest.mark.parametrize(("parameter", "value"), [
+    ("BuildId", "0"), ("BuildId", "0123"), ("BuildId", "-1"),
+    ("BuildId", "1.2"), ("BuildId", " 123"), ("BuildId", "١٢٣"),
+    ("BuildId", "$(Build.BuildId)"), ("BuildId", "123\n"),
+    ("BuildId", "123\n##vso[task.setvariable variable=injected]yes"),
+    ("BuildReason", "Manual\r\n##[error]injected"),
+    ("BuildReason", "Manual\x1b[2J"), ("BuildReason", "$(Build.Reason)"),
+    ("IsOfficial", "False\n##vso[task.setvariable variable=injected]yes"),
+    ("IsOfficial", " True"), ("IsOfficial", "1"),
+    ("RepositoryRoot", "path\n##vso[task.setvariable variable=injected]yes"),
+    ("RepositoryRoot", "path##[error]injected"),
+    ("Crates", []), ("Crates", ["mssql-tds", "mssql-tds"]),
+    ("Crates", ["mssql-tds", "MSSQL-TDS"]), ("Crates", ["../mssql-tds"]),
+    ("Crates", ["mssql-tds\n##[error]injected"]),
+])
+@pytest.mark.parametrize("official", ["True", "False"])
+def test_crate_stamp_rejects_scalar_inputs(stamp_manifests, parameter, value, official):
+    arguments = dict(IsOfficial=official)
+    arguments[parameter] = value
+    assert_stamp_rejected(stamp_manifests, **arguments)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ('version = "0.3.0" # source version',
+     'version = "0.3.0"\nversion = "0.4.0"'),
+    ('version = "0.3.0" # source version',
+     'version = "0.3.0"\n  version = "0.4.0"'),
+    ('version = "0.3.0" # source version',
+     'version = "0.3.0"\n"version" = "0.4.0"'),
+    ('version = "0.3.0" # source version',
+     'version = "0.3.0"\n"ver\\u0073ion" = "0.4.0"'),
+    ('version = "0.3.0" # source version', "version = '0.3.0'"),
+    ('version = "0.3.0" # source version', 'version = """0.3.0"""'),
+    ('version = "0.3.0" # source version', 'version.workspace = true'),
+    ('version = "0.3.0" # source version', 'version = "0.3.0" trailing'),
+    ('[package]', '[package]\nversion = "0.3.0"\n[package]'),
+    ('[package]', '[package]\nversion = "0.3.0"\n["package"]'),
+    ('[dependencies.uuid]', '[package.version]\n[dependencies.uuid]'),
+    ('[dependencies.uuid]', '[package."version"]\n[dependencies.uuid]'),
+    ('[dependencies.uuid]', '[[package]]\nversion = "0.4.0"\n[dependencies.uuid]'),
+    ('version = "0.3.0", default-features', 'version = "not-semver", default-features'),
+    ('version = "0.3.0", default-features', 'version = "0.3.0", version = "0.4.0", default-features'),
+    ('version = "0.3.0", default-features', 'version = "0.3.0", version.workspace = true, default-features'),
+    ('version = "0.3.0", default-features', 'version = "0.3.0", "version" = "0.4.0", default-features'),
+    ('[dependencies]', '[dependencies.mssql-tds]\nversion = "0.3.0"\n[dependencies]'),
+    ('[dependencies]', '[dependencies]\nmssql-tds = "0.3.0"'),
+    ('[dependencies]', '[dependencies]\n"mssql-tds" = "0.3.0"'),
+    ('[dependencies]', '[dependencies]\n"mssql\\u002dtds" = "0.3.0"'),
+    ('[dependencies]', '[dev-dependencies]'),
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_ambiguous_later_manifest(stamp_manifests, old, new, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    original = path.read_text()
+    assert old in original
+    path.write_text(original.replace(old, new, 1), encoding="utf-8")
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_rejects_missing_later_manifest(stamp_manifests):
+    (stamp_manifests / "mssql-mock-tds" / "Cargo.toml").unlink()
+    assert_stamp_rejected(stamp_manifests)
+
+
+@pytest.mark.parametrize("header", ["[package]", "[dependencies]"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_duplicate_header_at_eof(stamp_manifests, header, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    path.write_bytes(path.read_bytes() + header.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_preserves_hyphenated_feature_name(stamp_manifests):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    feature = '\n[features]\nmssql-tds-test-util = ["mssql-tds/test-util"]\n'
+    path.write_bytes(path.read_bytes() + feature.encode())
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    manifest = tomllib.loads(path.read_text())
+    assert manifest["features"]["mssql-tds-test-util"] == ["mssql-tds/test-util"]
+    assert manifest["dependencies"]["mssql-tds"]["version"] == "0.3.0-dev.20261015.123"
+    assert manifest["package"]["version"] == "0.3.0-dev.20261015.123"
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("[dependencies.uuid]", 'keywords = [\n "sql",\n "tds",\n]\n[dependencies.uuid]'),
+    ("[dependencies]", '[dependencies]\nunrelated = { version = "1", features = [\n "one",\n "two",\n] }\n'),
+    ("[dependencies.uuid]", '[features]\nmssql-tds = ["mssql-tds/test-util"]\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[dependencies.uuid_alias]\npackage = "uuid"\nversion = "1.19.0"\n[dependencies.uuid]'),
+    ("[dependencies]", "[ dependencies ] # mssql-tds is version-aligned"),
+    ("default-features = false", 'features = ["tls-schannel-direct-on-windows", "test-util"]'),
+    ('path = "../mssql-tds"', """path = '../somewhere, version = "9.9.9", other'"""),
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_preserves_supported_toml_values(stamp_manifests, old, new, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    original = path.read_text().replace(old, new, 1)
+    tomllib.loads(original)
+    path.write_bytes(original.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = original if what_if else original.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+    manifest = tomllib.loads(path.read_text())
+    assert manifest["dependencies"]["mssql-tds"]["version"] == (
+        "0.3.0" if what_if else "0.3.0-dev.20261015.123"
+    )
+    assert ("##vso[" in result.stdout) == (not what_if)
+
+
+@pytest.mark.parametrize(("old", "new"), [
+    ("[dependencies]", "[dependencies]\n[ dependencies ]"),
+    ("[dependencies]", "[dependencies]\n[\tdependencies\t]"),
+    ('path = "../mssql-tds", version = "0.3.0", default-features = false',
+     """path = '../somewhere, version = "0.3.0", other'"""),
+    ('default-features = false', 'features = ["one", "two"'),
+    ('default-features = false', 'features = ["one", "two]]'),
+    ('default-features = false', 'features = ["one"]], version = "0.3.0"'),
+    ('default-features = false', 'path = "duplicate"'),
+    ("[dependencies.uuid]", '[target.\'cfg(windows)\'.dependencies]\nmssql-tds = "0.3.0"\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[dev-dependencies.mssql-tds]\nversion = "0.3.0"\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[dev-dependencies]\n"mssql\\u002dtds" = { path = "../mssql-tds", version = "0.3.0" }\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[build-dependencies]\n"mssql\\u002dtds" = "0.3.0"\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[target . \'cfg(windows)\' . dependencies]\nmssql-tds = "0.3.0"\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[target . \'cfg(windows)\' . dev-dependencies]\n"mssql\\u002dtds" = "0.3.0"\n[dependencies.uuid]'),
+    ("[dependencies.uuid]", '[target . \'cfg(windows)\' . dependencies . mssql-tds]\nversion = "0.3.0"\n[dependencies.uuid]'),
+    ("[package]", 'package.version = "0.3.0"\n[package]'),
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_ambiguous_dependency_fields(stamp_manifests, old, new, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    path.write_bytes(path.read_text().replace(old, new, 1).encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_rejects_nonofficial_build_metadata(stamp_manifests):
+    path = stamp_manifests / "mssql-tds" / "Cargo.toml"
+    path.write_text(path.read_text().replace("0.3.0", "0.3.0+build.1"), encoding="utf-8")
+    assert_stamp_rejected(stamp_manifests)
+
+
+@pytest.mark.parametrize("section", ["package", "dependencies"])
+@pytest.mark.parametrize("line", [
+    """description = "SQL escaping of ''' sequences" """,
+    """description = 'SQL escaping of \"\"\" sequences' """,
+    """# avoid \"\"\" and ''' strings""",
+    """description = "escaped \\" quote and '''" # \"\"\"""",
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_allows_literal_triple_quotes(stamp_manifests, section, line, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    # Use a dependency inline table for values, but leave comments as comments.
+    if section == "dependencies" and not line.startswith("#"):
+        line = "unrelated = { path = " + line.split("=", 1)[1].split(" #", 1)[0] + " }"
+    content = path.read_text().replace(f"[{section}]", f"[{section}]\n{line}", 1)
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = content if what_if else content.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("section", ["package", "dependencies"])
+@pytest.mark.parametrize("quote", ['"""', "'''"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_still_rejects_multiline_strings(stamp_manifests, section, quote, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    value = f"description = {quote}first\nsecond{quote}"
+    path.write_bytes(path.read_text().replace(f"[{section}]", f"[{section}]\n{value}", 1).encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("table", [
+    'dev-dependencies."mssql\\u002dtds"',
+    'build-dependencies."mssql\\u002dtds"',
+    """target . 'cfg(windows)' . dependencies . "mssql\\u002dtds" """,
+    """target . 'cfg(windows)' . dev-dependencies . "mssql\\u002dtds" """,
+    """target . 'cfg(windows)' . build-dependencies . "mssql\\u002dtds" """,
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_quoted_dependency_subtables(stamp_manifests, table, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text() + f'\n[{table}]\npath = "../mssql-tds"\nversion = "0.3.0"\n'
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("kind", [
+    '"dependencies"', "'dependencies'",
+    '"dev-dependencies"', "'dev-dependencies'",
+    '"build-dependencies"', "'build-dependencies'",
+    '"dev\\u002ddependencies"',
+])
+@pytest.mark.parametrize("subtable", [False, True])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_quoted_target_table_kinds(stamp_manifests, kind, subtable, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    header = f"target . 'cfg(windows)' . {kind}"
+    if subtable:
+        extra = f'[{header}.mssql-tds]\npath = "../mssql-tds"\nversion = "0.3.0"\n'
+    else:
+        extra = f'[{header}]\nmssql-tds = {{ path = "../mssql-tds", version = "0.3.0" }}\n'
+    content = path.read_text() + "\n" + extra
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("selector", [
+    "'cfg(windows)'", '"cfg(windows)"', "x86_64-pc-windows-msvc",
+    """'cfg(any(windows, target_os = "]"))'""", '"cfg(target_os = \\"]\\")"',
+])
+def test_crate_stamp_preserves_target_selectors(stamp_manifests, selector):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text() + f'\n[target . {selector} . dev-dependencies]\nuuid = "1.19.0"\n'
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == content.replace("0.3.0", "0.3.0-dev.20261015.123").encode()
+
+
+@pytest.mark.parametrize("key", ['"package"', "'package'", '"pack\\u0061ge"'])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_quoted_root_package(stamp_manifests, key, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    path.write_bytes(f'{key}.version = "0.4.0"\n'.encode() + path.read_bytes())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("key", [
+    "dev-dependencies.mssql-tds",
+    '"dev-dependencies".mssql-tds',
+    '"dev\\u002ddependencies"."mssql\\u002dtds"',
+    "build-dependencies.mssql-tds",
+    'dependencies."mssql\\u002dtds"',
+])
+@pytest.mark.parametrize("context", ["root", "target"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_dotted_dependency_declarations(stamp_manifests, key, context, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    declaration = f'{key} = {{ path = "../mssql-tds", version = "0.3.0" }}\n'
+    content = path.read_text()
+    content = declaration + content if context == "root" else content + "\n[target.'cfg(windows)']\n" + declaration
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("context", ["root", "target"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_dotted_target_declarations(stamp_manifests, context, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    declaration = '\'cfg(windows)\'.dev-dependencies.mssql-tds = { path = "../mssql-tds", version = "0.3.0" }\n'
+    content = path.read_text()
+    content = "target." + declaration + content if context == "root" else content + "\n[target]\n" + declaration
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_preserves_dependency_named_metadata(stamp_manifests):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text() + '\n[package.metadata]\n"package".version = "example"\ndev-dependencies.mssql-tds = "example"\n'
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == content.replace("0.3.0", "0.3.0-dev.20261015.123").encode()
+
+
+def test_crate_stamp_preserves_empty_target_parents(stamp_manifests):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = (
+        'cargo-features = []\n' + path.read_text() +
+        "\n[target]\n# Dependency tables follow.\n[target.'cfg(windows)']\n\n"
+        "[target.'cfg(windows)'.dev-dependencies]\nuuid = \"1.19.0\"\n"
+    )
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == content.replace("0.3.0", "0.3.0-dev.20261015.123").encode()
+
+
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_preserves_release_metadata_array(stamp_manifests, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text() + (
+        '\n[[package.metadata.release.pre-release-replacements]]\n'
+        'file = "README.md"\nsearch = "old"\nreplace = "new"\n'
+    )
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = content if what_if else content.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("table", [
+    "dependencies", "dev-dependencies", "build-dependencies", "target",
+    "target.'cfg(windows)'.dependencies",
+    "target.'cfg(windows)'.dev-dependencies.mssql-tds",
+    "package", "package.version", 'package."version"',
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_declaration_array_tables(stamp_manifests, table, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    path.write_bytes(path.read_bytes() + f"\n[[ {table} ]]\n".encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("selector", [
+    """'cfg(any(windows, target_os = "]"))'""",
+    '"cfg(target_os = \\"]\\")"',
+])
+@pytest.mark.parametrize("subtable", [False, True])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_extra_dependency_with_bracket_selector(
+    stamp_manifests, selector, subtable, what_if
+):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    header = f"target.{selector}.dev-dependencies"
+    if subtable:
+        extra = f'[{header}.mssql-tds]\npath = "../mssql-tds"\nversion = "0.3.0"\n'
+    else:
+        extra = f'[{header}]\nmssql-tds = {{ path = "../mssql-tds", version = "0.3.0" }}\n'
+    content = path.read_text() + "\n" + extra
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("dependency_path", [
+    "../checkout{local/mssql-tds",
+    "../checkout}local/mssql-tds",
+    "../checkout{local}/mssql-tds",
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_preserves_braces_in_dependency_path(
+    stamp_manifests, quote, dependency_path, what_if
+):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace('"../mssql-tds"', f"{quote}{dependency_path}{quote}", 1)
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = content if what_if else content.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+    assert tomllib.loads(path.read_text())["dependencies"]["mssql-tds"]["path"] == dependency_path
+
+
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_still_rejects_nested_dependency_tables(stamp_manifests, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace('default-features = false', 'extra = { version = "0.3.0" }')
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_nested_arrays_before_package_extraction(stamp_manifests, duplicate, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    nested = 'metadata = { matrix = [\n    [1, 2],\n] }\nversion = "0.3.0"'
+    if duplicate:
+        nested = 'version = "0.3.0"\n' + nested
+    content = path.read_text().replace('version = "0.3.0" # source version', nested, 1)
+    if not duplicate:
+        tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("nested", ['[[1, 2]]', '[\n ["hidden"]\n]', '[\n [1, 2]\n]'])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_nested_dependency_arrays(stamp_manifests, nested, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace("[dependencies]", f"[dependencies]\nunrelated = {{ features = {nested} }}")
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_preserves_literal_backslash_path(stamp_manifests, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace('"../mssql-tds"', "'..\\mssql-tds'", 1)
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = content if what_if else content.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+    assert tomllib.loads(path.read_text())["dependencies"]["mssql-tds"]["path"] == "..\\mssql-tds"
+
+
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_still_rejects_basic_string_escapes(stamp_manifests, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace('"../mssql-tds"', '"..\\\\mssql-tds"', 1)
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("quote", ['"""', "'''"])
+@pytest.mark.parametrize("has_dependency", [False, True])
+@pytest.mark.parametrize("example_header", ["dependencies", "package", "target.'cfg(windows)'"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_multiline_metadata_before_header_detection(
+    stamp_manifests, quote, has_dependency, example_header, what_if
+):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text()
+    if not has_dependency:
+        content = content[:content.index("\n[dependencies]\n")]
+    content += (
+        f"\n[package.metadata]\nexample = {quote}\n[{example_header}]\n"
+        'mssql-tds = { path = "../mssql-tds", version = "0.3.0" }\n'
+        f"# {quote}\n[features]\n"
+    )
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("quote", ['"""', "'''"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_plain_multiline_metadata(stamp_manifests, quote, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text() + f"\n[package.metadata]\nexample = {quote}first\nsecond{quote}\n"
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("table", [
+    "dependencies", "dev-dependencies", "build-dependencies",
+    "target.'cfg(windows)'.dependencies",
+    "target . 'cfg(windows)' . dev-dependencies",
+    """target.'cfg(target_os = "]")'.build-dependencies""",
+])
+@pytest.mark.parametrize("subtable", [False, True])
+@pytest.mark.parametrize("quote", ['"', "'"])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_package_alias(stamp_manifests, table, subtable, quote, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    fields = f'package = {quote}mssql-tds{quote}, path = "../mssql-tds", version = "0.3.0"'
+    content = path.read_text()
+    if subtable:
+        content += f"\n[{table}.tds-alias]\n" + fields.replace(", ", "\n") + "\n"
+    elif table == "dependencies":
+        content = content.replace("[dependencies]", f"[dependencies]\ntds-alias = {{ {fields} }}")
+    else:
+        content += f"\n[{table}]\ntds-alias = {{ {fields} }}\n"
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("field", [
+    '"package" = "mssql-tds"',
+    '"pack\\u0061ge" = "mssql-tds"',
+    'package = "mssql\\u002dtds"',
+])
+@pytest.mark.parametrize("subtable", [False, True])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_ambiguous_alias_identity(stamp_manifests, field, subtable, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text()
+    if subtable:
+        content += f'\n[dev-dependencies.tds-alias]\n{field}\nversion = "0.3.0"\n'
+    else:
+        content += f'\n[dev-dependencies]\ntds-alias = {{ {field}, version = "0.3.0" }}\n'
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+@pytest.mark.parametrize("subtable", [False, True])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_preserves_unrelated_alias_and_package_text(stamp_manifests, subtable, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text()
+    if subtable:
+        content += '\n[dev-dependencies.uuid_alias]\npackage = "uuid"\nversion = "1.19.0"\n'
+        content += """path = '../package = "mssql-tds"'\n"""
+    else:
+        content += """\n[dev-dependencies]\nuuid_alias = { package = "uuid", version = "1.19.0", path = '../package = "mssql-tds"' }\n"""
+    content += (
+        '# package = "mssql-tds"\n'
+        '\n[package.metadata]\npackage = "mssql-tds"\n'
+        """example = 'package = "mssql-tds"'\n"""
+    )
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    result = run_crate_stamp(stamp_manifests, WhatIf=what_if)
+    assert result.returncode == 0, result.stderr
+    expected = content if what_if else content.replace("0.3.0", "0.3.0-dev.20261015.123")
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("package_field", [
+    'package = "uuid"', "package = 'uuid'", 'package = "mssql-tds"',
+    'package = "mssql\\u002dtds"', '"package" = "uuid"',
+    '"pack\\u0061ge" = "uuid"',
+])
+@pytest.mark.parametrize("what_if", [False, True])
+def test_crate_stamp_rejects_package_override_on_direct_key(stamp_manifests, package_field, what_if):
+    path = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    content = path.read_text().replace(
+        'mssql-tds = { path = "../mssql-tds"',
+        f'mssql-tds = {{ {package_field}, path = "../uuid"',
+        1,
+    )
+    tomllib.loads(content)
+    path.write_bytes(content.encode())
+    assert_stamp_rejected(stamp_manifests, WhatIf=what_if)
+
+
+def test_crate_stamp_preserves_crlf_and_indented_declarations(stamp_manifests):
+    for path in stamp_manifests.rglob("Cargo.toml"):
+        path.write_bytes(path.read_text().replace("version =", "\tversion =").replace("\n", "\r\n").encode())
+    result = run_crate_stamp(stamp_manifests)
+    assert result.returncode == 0, result.stderr
+    for path in stamp_manifests.rglob("Cargo.toml"):
+        assert b"\tversion =" in path.read_bytes()
+        assert b"\n" not in path.read_bytes().replace(b"\r\n", b"")
+        assert tomllib.loads(path.read_text())["package"]["version"] == "0.3.0-dev.20261015.123"
+
+
+def test_crate_stamp_supports_single_selected_crate(stamp_manifests):
+    other = stamp_manifests / "mssql-mock-tds" / "Cargo.toml"
+    before = other.read_bytes()
+    result = run_crate_stamp(stamp_manifests, Crates=["mssql-tds"])
+    assert result.returncode == 0, result.stderr
+    assert other.read_bytes() == before
+    assert tomllib.loads((stamp_manifests / "mssql-tds" / "Cargo.toml").read_text())[
+        "package"
+    ]["version"] == "0.3.0-dev.20261015.123"
+
+
+def test_crate_stamp_handles_literal_root_and_no_final_newline(stamp_manifests):
+    root = stamp_manifests / "checkout [local]"
+    root.mkdir()
+    for name in ("mssql-tds", "mssql-mock-tds", "mssql-rs"):
+        shutil.move(stamp_manifests / name, root / name)
+    for path in root.rglob("Cargo.toml"):
+        path.write_bytes(path.read_bytes().rstrip(b"\r\n"))
+    before = {path: path.read_bytes() for path in root.rglob("Cargo.toml")}
+    result = run_crate_stamp(root)
+    assert result.returncode == 0, result.stderr
+    for path, content in before.items():
+        assert path.read_bytes() == content.replace(b"0.3.0", b"0.3.0-dev.20261015.123")
 
 
 def run_cratesio_script(tmp_path, responses, arguments):
@@ -1200,52 +3106,84 @@ def test_cratesio_http_states(tmp_path, state, responses, success, requests):
     (None, None),
     ("hash", "mssql-tds"),
     ("hash", "mssql-mock-tds"),
+    ("hash", "mssql-rs"),
     ("dependency", "mssql-mock-tds"),
+    ("dependency", "mssql-rs"),
+    ("dev-dependency", "mssql-rs"),
+    ("missing-dev", "mssql-rs"),
+    ("registry", "mssql-rs"),
+    ("version", "mssql-rs"),
     ("missing", "mssql-tds"),
     ("missing", "mssql-mock-tds"),
+    ("missing", "mssql-rs"),
     ("extra", None),
     ("order", None),
 ])
 def test_crate_artifact_revalidation(tmp_path, damage, damaged_name):
+    write_crate_artifact(tmp_path, ("mssql-tds", "mssql-mock-tds", "mssql-rs"), damage, damaged_name)
+    result = validate_crate_artifact(tmp_path, require_driver=True)
+    assert (result.returncode == 0) == (damage is None), result.stderr
+    assert ("Rust crate release artifact is valid." in result.stdout) == (damage is None)
+    if damage is None:
+        assert "variable=mssqlRsCrateVersion]0.1.0" in result.stdout
+
+
+def write_crate_artifact(root, names, damage=None, damaged_name=None):
     entries = []
-    for name in ("mssql-tds", "mssql-mock-tds"):
-        folder = tmp_path / name
+    for name in names:
+        folder = root / name
         folder.mkdir()
         crate = folder / f"{name}-0.1.0.crate"
-        dependency = "9.9.9" if damage == "dependency" else "0.1.0"
+        dependency = "9.9.9" if damage == "dependency" and name == damaged_name else "0.1.0"
         manifest = f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
-        if name == "mssql-mock-tds":
+        if name in ("mssql-mock-tds", "mssql-rs"):
             manifest += f'\n[dependencies.mssql-tds]\nversion = "{dependency}"\n'
+            if damage == "registry" and name == damaged_name:
+                manifest += 'registry-index = "https://example.invalid/index"\n'
+        if name == "mssql-rs" and damage != "missing-dev":
+            dev_version = "9.9.9" if damage == "dev-dependency" else "0.1.0"
+            manifest += f'\n[dev-dependencies.mssql-tds]\nversion = "{dev_version}"\n'
         with tarfile.open(crate, "w:gz") as archive:
             content = manifest.encode("utf-8")
             member = tarfile.TarInfo(f"{name}-0.1.0/Cargo.toml")
             member.size = len(content)
             archive.addfile(member, io.BytesIO(content))
         entries.append({
-            "name": name, "version": "0.1.0", "file": f"{name}/{crate.name}",
+            "name": name, "version": "0.1.1" if damage == "version" and name == damaged_name else "0.1.0",
+            "file": f"{name}/{crate.name}",
             "sha256": hashlib.sha256(crate.read_bytes()).hexdigest(),
         })
     if damage in ("hash", "missing"):
-        damaged_crate = tmp_path / damaged_name / f"{damaged_name}-0.1.0.crate"
+        damaged_crate = root / damaged_name / f"{damaged_name}-0.1.0.crate"
         if damage == "hash":
             damaged_crate.write_bytes(b"replaced after preflight")
         else:
             damaged_crate.unlink()
     elif damage == "extra":
-        (tmp_path / "extra.crate").write_bytes(b"unexpected")
+        (root / "extra.crate").write_bytes(b"unexpected")
     elif damage == "order":
         entries.reverse()
-    (tmp_path / "release-manifest.json").write_text(
+    (root / "release-manifest.json").write_text(
         json.dumps({"schemaVersion": 1, "crates": entries}), encoding="utf-8",
     )
-    result = subprocess.run(
+
+
+def validate_crate_artifact(root, require_driver):
+    return subprocess.run(
         ["pwsh", "-NoProfile", "-File",
          str(_ROOT / ".pipeline" / "scripts" / "validate-crate-release-artifact.ps1"),
-         "-ArtifactDirectory", str(tmp_path)],
+         "-ArtifactDirectory", str(root), "-RequireMssqlRs", str(require_driver)],
         capture_output=True, text=True, check=False,
     )
-    assert (result.returncode == 0) == (damage is None), result.stderr
-    assert ("Rust crate release artifact is valid." in result.stdout) == (damage is None)
+
+
+@pytest.mark.parametrize("require_driver", [False, True])
+def test_legacy_crate_artifact_is_valid_only_when_driver_is_not_selected(tmp_path, require_driver):
+    write_crate_artifact(tmp_path, ("mssql-tds", "mssql-mock-tds"))
+    result = validate_crate_artifact(tmp_path, require_driver)
+    assert (result.returncode == 0) is (not require_driver), result.stderr
+    if require_driver:
+        assert "must contain mssql-rs" in result.stderr
 
 
 def git(directory, *arguments):
@@ -1286,8 +3224,10 @@ def source_repositories(tmp_path):
     return remote, checkout, selected
 
 
-@pytest.mark.parametrize("nuget,wheels_present", [(False, False), (False, True), (True, True)])
-def test_wheel_validation_and_optional_nuspec(source_repositories, tmp_path, nuget, wheels_present):
+@pytest.mark.parametrize("to_feed,wheels_present", [(False, False), (False, True), (True, True)])
+def test_wheel_validation_and_optional_feed_publish(
+    source_repositories, tmp_path, to_feed, wheels_present
+):
     remote, checkout, _ = source_repositories
     (remote / "mssql-py-core" / "pyproject.toml").write_text(
         '[project]\nname = "mssql-python-rs"\nversion = "0.1.0"\n', encoding="utf-8"
@@ -1303,9 +3243,12 @@ def test_wheel_validation_and_optional_nuspec(source_repositories, tmp_path, nug
     if wheels_present:
         write_wheel_matrix(artifact_wheels)
     staging = tmp_path / "staging"
-    flags = dict.fromkeys(_SWITCHES, False) | {"publishNuGet": nuget}
+    flags = dict.fromkeys(_SWITCHES, False) | {"publishToFeed": to_feed}
     pipeline = expand(yaml.safe_load(_PIPELINE.read_text(encoding="utf-8")), flags)
     steps = pipeline["extends"]["parameters"]["stages"][0]["jobs"][0]["steps"]
+    step_names = [step.get("displayName") for step in steps]
+    for name in ("Collect wheels for upload", "Authenticate twine to feed", "twine upload release wheels"):
+        assert (name in step_names) == to_feed
     variables = {
         "Build.SourcesDirectory": str(checkout),
         "Build.StagingDirectory": str(staging),
@@ -1339,13 +3282,6 @@ def test_wheel_validation_and_optional_nuspec(source_repositories, tmp_path, nug
     assert variables["releaseVersion"] == "0.1.0"
     assert variables["sourceCommit"] == selected
     assert variables["releaseDistributionName"] == "mssql-python-rs"
-    if nuget:
-        result = run_step("Prepare release NuGet package")
-        assert result.returncode == 0, result.stderr
-        metadata = ET.parse(staging / "mssql-python-rs-wheels.nuspec").find("metadata")
-        assert metadata.findtext("version") == "0.1.0"
-        assert selected[:8] in metadata.findtext("description")
-        assert "mssql-python-rs" in metadata.findtext("description")
 
 
 def read_metadata(checkout, commit, cwd, branch="refs/heads/main", wheels=True):

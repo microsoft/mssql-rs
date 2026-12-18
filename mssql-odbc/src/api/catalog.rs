@@ -60,7 +60,6 @@ use std::time::Instant;
 
 use tracing::{debug, error};
 
-use mssql_tds::connection::tds_client::ExecuteOptions;
 use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::error::Error as TdsError;
@@ -68,14 +67,13 @@ use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 
 use super::exec_common::{
     claim_connection, deduct_query_timeout, fail_with_tds, finish_execute, flush_pending_unprepare,
-    query_timeout_expired_error,
 };
 use super::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SqlHandle, SqlReturn, SqlSmallInt, SqlUSmallInt,
     SqlWChar,
 };
 use super::sqlstate::{ERR_INVALID_CURSOR_STATE, ERR_INVALID_STRING_OR_BUFFER_LENGTH, post_diag};
-use super::txn::begin_transaction_if_manual;
+use super::txn::apply_statement_options;
 use super::util::{COLMETA_NULLABLE_FLAG, read_utf16};
 use crate::error::free_errors;
 use crate::handles::stmt::{
@@ -514,9 +512,39 @@ fn run_catalog(
     not_null_cols: &[usize],
     renames: &[(usize, &'static str)],
 ) -> SqlReturn {
+    let operation = match stmt.begin_operation() {
+        Ok(operation) => operation,
+        Err(rc) => return rc,
+    };
+    let rc = run_catalog_operation(
+        statement_handle,
+        name,
+        stmt,
+        proc,
+        catalog,
+        retry_on_error,
+        build_params,
+        not_null_cols,
+        renames,
+    );
+    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_catalog_operation(
+    statement_handle: SqlHandle,
+    name: &'static str,
+    stmt: &StmtHandle,
+    proc: &str,
+    catalog: &Arg,
+    retry_on_error: bool,
+    build_params: impl Fn(bool) -> (Vec<RpcParameter>, Option<Vec<RpcParameter>>),
+    not_null_cols: &[usize],
+    renames: &[(usize, &'static str)],
+) -> SqlReturn {
     let dbc = stmt.parent_dbc();
 
-    let query_timeout = {
+    let (query_timeout, cancel_handle) = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("{name}: stmt mutex poisoned");
             return SQL_ERROR;
@@ -527,6 +555,10 @@ fn run_catalog(
             post_diag(&mut stmt_state, ERR_INVALID_CURSOR_STATE);
             return SQL_ERROR;
         }
+        let cancel_handle = match stmt.new_execution_cancel() {
+            Ok(handle) => handle,
+            Err(rc) => return rc,
+        };
         // A new query invalidates prior metadata/context immediately, matching
         // SQLGetTypeInfo/SQLExecDirect: a later failure cannot expose stale
         // SQLNumResultCols/DescribeCol state.
@@ -537,7 +569,8 @@ fn run_catalog(
         stmt_state.prepared = None;
         stmt_state.clear_state(STMT_STATE_PREPARED);
         stmt_state.set_state(STMT_STATE_EXEC_STARTED);
-        stmt_state.query_timeout
+        mssql_tds::trace_context::activate_execution();
+        (stmt_state.query_timeout, cancel_handle)
     };
 
     let mut client = match claim_connection(dbc, stmt, statement_handle, name) {
@@ -555,45 +588,40 @@ fn run_catalog(
     // unlimited. Steps are charged against the *fixed* original budget using
     // *cumulative* elapsed time, so no step is double-charged and sub-second
     // remainders accumulate rather than being floored away independently.
-    flush_pending_unprepare(dbc, stmt, &mut client, name, query_timeout);
-
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
-
-    if let Err(e) = begin_transaction_if_manual(dbc, &mut client, name, query_timeout) {
+    if let Err(e) =
+        flush_pending_unprepare(dbc, stmt, &mut client, name, query_timeout, &cancel_handle)
+    {
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
+    if let Err(e) = apply_statement_options(
+        dbc,
+        stmt,
+        &mut client,
+        name,
+        budget,
+        started,
+        &cancel_handle,
+    ) {
+        return fail_with_tds(dbc, stmt, statement_handle, client, &e);
+    }
 
-    let (positional, named) = build_params(false);
-    let mut exec_result = dbc.runtime.block_on(client.execute_stored_procedure(
-        qualified_proc_name(catalog, proc),
-        Some(positional),
-        named,
-        ExecuteOptions::new().timeout_secs(query_timeout),
-    ));
+    let pending = super::ird::clear_for_send(stmt, &client);
+    let cache_database = catalog
+        .as_deref()
+        .filter(|database| !database.is_empty())
+        .map(unescape_search_pattern);
+    let mut exec_result = super::catalog_procedure::execute(
+        dbc,
+        &mut client,
+        proc,
+        cache_database.as_deref(),
+        || build_params(false),
+        |proc| qualified_proc_name(catalog, proc),
+        budget,
+        started,
+        &cancel_handle,
+    );
 
     if retry_on_error && matches!(exec_result, Err(TdsError::SqlServerError { .. })) {
         debug!(%proc, "{name}: qualified catalog call failed, retrying unqualified");
@@ -612,18 +640,19 @@ fn run_catalog(
         //
         // DIVERGES from msodbcsql, deliberately: its retry is a recursive
         // `DoDD` (`sqlcdd.cpp:1894`) whose re-entered `SQLExecDirectW` re-reads
-        // the *undeducted* `GetQueryTimeOut(lpstmt)`, so there the retry starts
-        // from a genuinely fresh budget and a two-attempt call can take a full
-        // 2x the configured timeout. Sharing the budget keeps the attribute's
-        // documented meaning — the caller's deadline for the call they made —
-        // rather than letting a driver-internal fallback double it. Tracked by
-        // mssql-rs#547.
+        // the *undeducted* `GetQueryTimeOut(lpstmt)`. Source predicts a fresh
+        // budget and up to 2x the configured timeout across both attempts;
+        // retail behavior has not been measured. Sharing the budget keeps the
+        // attribute's documented meaning — the caller's deadline for the
+        // call they made — rather than letting an internal fallback double it.
+        // Decision recorded in mssql-rs#547; registry entry 20 in
+        // `docs/parity-deviations.md` (reference behavior is source-only).
         //
         // The gate above, by contrast, MATCHES msodbcsql: only a server error
         // retries, never a timeout or transport failure, mirroring its
         // `wStdErr != IDS_S1_T00_1` check (`sqlcdd.cpp:1883`).
-        let retry_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-            Ok(remaining) => remaining,
+        match deduct_query_timeout(budget, started.elapsed()) {
+            Ok(_) => {}
             Err(()) => {
                 // The budget ran out before the fallback could run. Report the
                 // qualified attempt's own server error rather than `HYT00`:
@@ -632,22 +661,28 @@ fn run_catalog(
                 // error is otherwise dropped here along with the info messages
                 // discarded above. (msodbcsql cannot reach this state, since
                 // its retry never re-checks the budget — see mssql-rs#547.)
-                let original = exec_result.expect_err("matches! above proved this is an Err");
-                error!(%original, "{name}: query timeout expired before the unqualified retry");
-                return fail_with_tds(dbc, stmt, statement_handle, client, &original);
+                if let Err(original) = exec_result {
+                    error!(%original, "{name}: query timeout expired before the unqualified retry");
+                    return fail_with_tds(dbc, stmt, statement_handle, client, &original);
+                }
             }
-        };
-        let (retry_positional, retry_named) = build_params(true);
-        exec_result = dbc.runtime.block_on(client.execute_stored_procedure(
-            qualified_proc_name(&None, proc),
-            Some(retry_positional),
-            retry_named,
-            ExecuteOptions::new().timeout_secs(retry_timeout),
-        ));
+        }
+        exec_result = super::catalog_procedure::execute(
+            dbc,
+            &mut client,
+            proc,
+            None,
+            || build_params(true),
+            |proc| qualified_proc_name(&None, proc),
+            budget,
+            started,
+            &cancel_handle,
+        );
     }
 
     if let Err(e) = exec_result {
         error!(%e, "{name}: execution failed");
+        pending.restore_if_unsent(stmt, &client);
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
@@ -731,31 +766,35 @@ pub(crate) unsafe fn sql_tables_w(
     table_type: *const SqlWChar,
     name_length_4: SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?table_name,
-        name_length_3,
-        ?table_type,
-        name_length_4,
-        "SQLTablesW called"
-    );
-    crate::ffi_entry!("SQLTablesW", unsafe {
-        sql_tables_w_impl(
-            statement_handle,
-            catalog_name,
+    crate::ffi_entry!(
+        "SQLTablesW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            table_name,
+            ?table_name,
             name_length_3,
-            table_type,
+            ?table_type,
             name_length_4,
-        )
-    })
+            "SQLTablesW called"
+        ),
+        unsafe {
+            sql_tables_w_impl(
+                statement_handle,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                table_name,
+                name_length_3,
+                table_type,
+                name_length_4,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -880,31 +919,35 @@ pub(crate) unsafe fn sql_columns_w(
     column_name: *const SqlWChar,
     name_length_4: SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?table_name,
-        name_length_3,
-        ?column_name,
-        name_length_4,
-        "SQLColumnsW called"
-    );
-    crate::ffi_entry!("SQLColumnsW", unsafe {
-        sql_columns_w_impl(
-            statement_handle,
-            catalog_name,
+    crate::ffi_entry!(
+        "SQLColumnsW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            table_name,
+            ?table_name,
             name_length_3,
-            column_name,
+            ?column_name,
             name_length_4,
-        )
-    })
+            "SQLColumnsW called"
+        ),
+        unsafe {
+            sql_columns_w_impl(
+                statement_handle,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                table_name,
+                name_length_3,
+                column_name,
+                name_length_4,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1025,27 +1068,31 @@ pub(crate) unsafe fn sql_primary_keys_w(
     table_name: *const SqlWChar,
     name_length_3: SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?table_name,
-        name_length_3,
-        "SQLPrimaryKeysW called"
-    );
-    crate::ffi_entry!("SQLPrimaryKeysW", unsafe {
-        sql_primary_keys_w_impl(
-            statement_handle,
-            catalog_name,
+    crate::ffi_entry!(
+        "SQLPrimaryKeysW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            table_name,
+            ?table_name,
             name_length_3,
-        )
-    })
+            "SQLPrimaryKeysW called"
+        ),
+        unsafe {
+            sql_primary_keys_w_impl(
+                statement_handle,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                table_name,
+                name_length_3,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1154,39 +1201,43 @@ pub(crate) unsafe fn sql_foreign_keys_w(
     fk_table_name: *const SqlWChar,
     name_length_6: SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?pk_catalog_name,
-        name_length_1,
-        ?pk_schema_name,
-        name_length_2,
-        ?pk_table_name,
-        name_length_3,
-        ?fk_catalog_name,
-        name_length_4,
-        ?fk_schema_name,
-        name_length_5,
-        ?fk_table_name,
-        name_length_6,
-        "SQLForeignKeysW called"
-    );
-    crate::ffi_entry!("SQLForeignKeysW", unsafe {
-        sql_foreign_keys_w_impl(
-            statement_handle,
-            pk_catalog_name,
+    crate::ffi_entry!(
+        "SQLForeignKeysW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?pk_catalog_name,
             name_length_1,
-            pk_schema_name,
+            ?pk_schema_name,
             name_length_2,
-            pk_table_name,
+            ?pk_table_name,
             name_length_3,
-            fk_catalog_name,
+            ?fk_catalog_name,
             name_length_4,
-            fk_schema_name,
+            ?fk_schema_name,
             name_length_5,
-            fk_table_name,
+            ?fk_table_name,
             name_length_6,
-        )
-    })
+            "SQLForeignKeysW called"
+        ),
+        unsafe {
+            sql_foreign_keys_w_impl(
+                statement_handle,
+                pk_catalog_name,
+                name_length_1,
+                pk_schema_name,
+                name_length_2,
+                pk_table_name,
+                name_length_3,
+                fk_catalog_name,
+                name_length_4,
+                fk_schema_name,
+                name_length_5,
+                fk_table_name,
+                name_length_6,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1362,31 +1413,35 @@ pub(crate) unsafe fn sql_statistics_w(
     unique: SqlUSmallInt,
     reserved: SqlUSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?table_name,
-        name_length_3,
-        unique,
-        reserved,
-        "SQLStatisticsW called"
-    );
-    crate::ffi_entry!("SQLStatisticsW", unsafe {
-        sql_statistics_w_impl(
-            statement_handle,
-            catalog_name,
+    crate::ffi_entry!(
+        "SQLStatisticsW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            table_name,
+            ?table_name,
             name_length_3,
             unique,
             reserved,
-        )
-    })
+            "SQLStatisticsW called"
+        ),
+        unsafe {
+            sql_statistics_w_impl(
+                statement_handle,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                table_name,
+                name_length_3,
+                unique,
+                reserved,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1530,33 +1585,37 @@ pub(crate) unsafe fn sql_special_columns_w(
     scope: SqlUSmallInt,
     nullable: SqlUSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        identifier_type,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?table_name,
-        name_length_3,
-        scope,
-        nullable,
-        "SQLSpecialColumnsW called"
-    );
-    crate::ffi_entry!("SQLSpecialColumnsW", unsafe {
-        sql_special_columns_w_impl(
-            statement_handle,
+    crate::ffi_entry!(
+        "SQLSpecialColumnsW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
             identifier_type,
-            catalog_name,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            table_name,
+            ?table_name,
             name_length_3,
             scope,
             nullable,
-        )
-    })
+            "SQLSpecialColumnsW called"
+        ),
+        unsafe {
+            sql_special_columns_w_impl(
+                statement_handle,
+                identifier_type,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                table_name,
+                name_length_3,
+                scope,
+                nullable,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1718,27 +1777,31 @@ pub(crate) unsafe fn sql_procedures_w(
     proc_name: *const SqlWChar,
     name_length_3: SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?catalog_name,
-        name_length_1,
-        ?schema_name,
-        name_length_2,
-        ?proc_name,
-        name_length_3,
-        "SQLProceduresW called"
-    );
-    crate::ffi_entry!("SQLProceduresW", unsafe {
-        sql_procedures_w_impl(
-            statement_handle,
-            catalog_name,
+    crate::ffi_entry!(
+        "SQLProceduresW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?catalog_name,
             name_length_1,
-            schema_name,
+            ?schema_name,
             name_length_2,
-            proc_name,
+            ?proc_name,
             name_length_3,
-        )
-    })
+            "SQLProceduresW called"
+        ),
+        unsafe {
+            sql_procedures_w_impl(
+                statement_handle,
+                catalog_name,
+                name_length_1,
+                schema_name,
+                name_length_2,
+                proc_name,
+                name_length_3,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -1870,7 +1933,7 @@ mod tests {
     }
 
     /// `SQL_ATTR_QUERY_TIMEOUT` must also bound the implicit transaction begin
-    /// `begin_transaction_if_manual` sends before a catalog RPC when the
+    /// `apply_statement_options` sends before a catalog RPC when the
     /// connection is in manual-commit mode — AB#46385's AC2 makes the
     /// pre-execute steps a first-class requirement, and AC5 requires each
     /// covered entry point to be mutation-resistant.
@@ -1879,7 +1942,7 @@ mod tests {
     /// `ExecuteOptions` half and nothing else: reverting the pre-execute
     /// arguments back to `0` left the whole suite green. This delays only the
     /// server's answer to the Begin request, so it fails if the wiring into
-    /// `flush_pending_unprepare` / `begin_transaction_if_manual` regresses even
+    /// `flush_pending_unprepare` / `apply_statement_options` regresses even
     /// though the RPC step itself is untouched — mirroring
     /// `exec_direct_query_timeout_bounds_a_delayed_implicit_transaction_begin`.
     #[test]
@@ -1901,7 +1964,7 @@ mod tests {
             crate::test_support::connect_mock_server(dbc, "SELECT 1", QueryResponse::select_one());
         mock_server.set_tm_begin_delay(BEGIN_DELAY);
         // Manual-commit mode with no transaction open yet is what makes
-        // `begin_transaction_if_manual` send a real Begin request instead of
+        // `apply_statement_options` send a real Begin request instead of
         // returning immediately.
         dbc.inner.lock().unwrap().autocommit = false;
 

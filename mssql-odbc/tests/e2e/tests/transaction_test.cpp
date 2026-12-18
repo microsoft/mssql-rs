@@ -2,18 +2,20 @@
 // transaction_test.cpp  –  E2E tests for SQLEndTran, SQL_ATTR_AUTOCOMMIT and
 // SQL_ATTR_TXN_ISOLATION.
 //
-// Every assertion here must hold for msodbcsql 18 as well, because the same
+// Shared behavior is asserted on msodbcsql 18 as well, because the same
 // binary runs against both drivers under `run_e2e.ps1 -CompareWithMsodbcsql`.
-// Behaviour that is deliberately mssql-odbc-only is guarded with
-// SKIP_IF_COMPARING_MSODBCSQL().
+// Dedicated parity-registry cases assert each driver's measured behavior;
+// mssql-odbc-only cases use SKIP_IF_COMPARING_MSODBCSQL().
 //
 // Tests that require a live SQL Server are gated by ODBCTestConfig::HasConnection().
 
-#include "odbc_test_fixture.h"
+#include "odbc_concurrent_test.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <string>
+#include <thread>
 
 // SQL_TXN_SS_SNAPSHOT lives in msodbcsql.h, which these tests do not include.
 #ifndef SQL_TXN_SS_SNAPSHOT
@@ -96,10 +98,10 @@ protected:
                                  SQL_IS_UINTEGER);
     }
 
-    static SQLUINTEGER GetIsolation(SQLHDBC dbc) {
+    static SQLUINTEGER GetIsolation(SQLHDBC dbc, SQLINTEGER attribute = SQL_ATTR_TXN_ISOLATION) {
         SQLUINTEGER value = 0xDEAD;
         SQLRETURN rc =
-            SQLGetConnectAttr(dbc, SQL_ATTR_TXN_ISOLATION, &value, SQL_IS_UINTEGER, nullptr);
+            SQLGetConnectAttr(dbc, attribute, &value, SQL_IS_UINTEGER, nullptr);
         EXPECT_SQL_OK(rc, SQL_HANDLE_DBC, dbc);
         return value;
     }
@@ -577,6 +579,172 @@ TEST_F(TransactionLiveTest, IsolationIsAppliedOnTheServer) {
     ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
 }
 
+// Benefits-from-mock-tds: verify that isolation sends only its own batch, not cursor cleanup.
+ODBC_TEST_F(TransactionLiveTest, IsolationPreservesDiagnosticsAndExhaustedCursors) {
+    SQLHSTMT failed = AllocStmt();
+    SQLHSTMT failed2 = AllocStmt();
+    ASSERT_NE(nullptr, failed);
+    ASSERT_NE(nullptr, failed2);
+    const SQLINTEGER expected = 1000 * Worker() + 10 * Iteration() + 1;
+
+    for (SQLINTEGER attribute : {SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION}) {
+        SCOPED_TRACE(attribute);
+        for (SQLHSTMT handle : {failed, failed2}) {
+            ASSERT_EQ(SQL_ERROR, Run(handle, "SELECT * FROM this_table_does_not_exist_xyz"));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, handle, "42S02");
+        }
+        ASSERT_SQL_OK(Run(stmt_, "SELECT " + std::to_string(expected)), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER value = 0;
+        SQLLEN length = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), &length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(expected, value);
+        ASSERT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+
+        ASSERT_SQL_OK(SQLSetConnectAttr(
+                          dbc_, attribute,
+                          reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+                          SQL_IS_UINTEGER),
+                      SQL_HANDLE_DBC, dbc_);
+        for (SQLHSTMT handle : {failed, failed2}) {
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, handle, "42S02");
+        }
+        SQLSMALLINT columns = 0;
+        ASSERT_SQL_OK(SQLNumResultCols(stmt_, &columns), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(1, columns);
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(4, ServerIsolation());
+        ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
+    }
+}
+
+// Benefits-from-mock-tds: verify that the busy rejection sends no isolation batch.
+ODBC_TEST_F(TransactionLiveTest, IsolationRejectsBusyWireWithoutDiscardingRowsOrDiagnostics) {
+    SQLHSTMT failed = AllocStmt();
+    ASSERT_NE(nullptr, failed);
+    const SQLINTEGER first = 1000 * Worker() + 10 * Iteration() + 1;
+
+    for (SQLINTEGER attribute : {SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION}) {
+        SCOPED_TRACE(attribute);
+        ASSERT_EQ(SQL_ERROR, Run(failed, "SELECT * FROM this_table_does_not_exist_xyz"));
+        ASSERT_SQL_OK(
+            Run(stmt_, "SELECT " + std::to_string(first) + " UNION ALL SELECT " +
+                           std::to_string(first + 1) + " UNION ALL SELECT " +
+                           std::to_string(first + 2)),
+            SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+        EXPECT_SQL_ERROR(SQLSetConnectAttr(
+            dbc_, attribute,
+            reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+            SQL_IS_UINTEGER));
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY000");
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, failed, "42S02");
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER value = 0;
+        SQLLEN length = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), &length),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(first + 1, value);
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(2, ServerIsolation());
+
+        ASSERT_SQL_OK(SQLSetConnectAttr(
+                          dbc_, attribute,
+                          reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+                          SQL_IS_UINTEGER),
+                      SQL_HANDLE_DBC, dbc_);
+        EXPECT_EQ(4, ServerIsolation());
+        ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
+    }
+}
+
+// Parity registry entry 38: a rejected SET changes msodbcsql's getter, not the server.
+ODBC_TEST_F(TransactionLiveTest, IsolationGetterAfterBusyRejection) {
+    SQLTCHAR driver_version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, driver_version, sizeof(driver_version),
+                             nullptr), SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", ODBCTestUtils::ToNarrow(SqlTString(driver_version)));
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const SQLUINTEGER expected =
+        target && std::string(target) == "msodbcsql" ? SQL_TXN_SERIALIZABLE
+                                                    : SQL_TXN_READ_COMMITTED;
+    const SQLINTEGER first = 1000 * Worker() + 10 * Iteration() + 1;
+
+    for (SQLINTEGER attribute : {SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION}) {
+        SCOPED_TRACE(attribute);
+        for (const bool pending_result : {false, true}) {
+            SCOPED_TRACE(pending_result);
+            ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
+            const std::string sql =
+                "SELECT " + std::to_string(first) +
+                (pending_result ? "; SELECT " : " UNION ALL SELECT ") +
+                std::to_string(first + 1);
+            ASSERT_SQL_OK(Run(stmt_, sql), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            if (pending_result) {
+                ASSERT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+            }
+
+            EXPECT_SQL_ERROR(SQLSetConnectAttr(
+                dbc_, attribute,
+                reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+                SQL_IS_UINTEGER));
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY000");
+            for (SQLINTEGER getter : {SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION}) {
+                EXPECT_EQ(expected, GetIsolation(dbc_, getter)) << "getter " << getter;
+            }
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(2, ServerIsolation());
+
+            ASSERT_SQL_OK(SQLSetConnectAttr(
+                              dbc_, attribute,
+                              reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+                              SQL_IS_UINTEGER),
+                          SQL_HANDLE_DBC, dbc_);
+            EXPECT_EQ(4, ServerIsolation());
+            ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
+        }
+    }
+}
+
+// Benefits-from-mock-tds: verify that busy rejection leaves the next result on the wire.
+ODBC_TEST_F(TransactionLiveTest, IsolationRejectsPendingResultsAfterFirstResultIsExhausted) {
+    const SQLINTEGER first = 1000 * Worker() + 10 * Iteration() + 1;
+    for (SQLINTEGER attribute : {SQL_ATTR_TXN_ISOLATION, SQL_COPT_SS_TXN_ISOLATION}) {
+        SCOPED_TRACE(attribute);
+        ASSERT_SQL_OK(Run(stmt_, "SELECT " + std::to_string(first) + "; SELECT " +
+                                    std::to_string(first + 1)),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+
+        EXPECT_SQL_ERROR(SQLSetConnectAttr(
+            dbc_, attribute,
+            reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+            SQL_IS_UINTEGER));
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY000");
+        ASSERT_SQL_OK(SQLMoreResults(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER value = 0;
+        SQLLEN length = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, sizeof(value), &length),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(first + 1, value);
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(2, ServerIsolation());
+
+        ASSERT_SQL_OK(SQLSetConnectAttr(
+                          dbc_, attribute,
+                          reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(SQL_TXN_SERIALIZABLE)),
+                          SQL_IS_UINTEGER),
+                      SQL_HANDLE_DBC, dbc_);
+        EXPECT_EQ(4, ServerIsolation());
+        ASSERT_SQL_OK(SetIsolation(dbc_, SQL_TXN_READ_COMMITTED), SQL_HANDLE_DBC, dbc_);
+    }
+}
+
 // A server-side lock timeout is a statement error, not a client query timeout.
 // Execution must consume the ERROR/DONE response and return it instead of
 // waiting indefinitely for another token (AB#47771).
@@ -619,6 +787,7 @@ class BlockedSelectTest : public TransactionLiveTest {
         const std::string table = GlobalTempTable(suffix);
         Exec("CREATE TABLE " + table + "(id int PRIMARY KEY, value int)");
         Exec("INSERT INTO " + table + " VALUES (1, 0)");
+        EXPECT_EQ(0, Scalar("SELECT value FROM " + table + " WHERE id = 1"));
 
         ASSERT_SQL_OK(SetAutocommit(dbc_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, dbc_);
         Exec("UPDATE " + table + " SET value = 1 WHERE id = 1");
@@ -690,6 +859,44 @@ TEST_F(BlockedSelectTest, PreparedExecuteReturnsServerLockTimeout) {
         EXPECT_SQL_OK(prepare_rc, SQL_HANDLE_STMT, hstmt);
         return SQLExecute(hstmt);
     });
+}
+
+TEST_F(BlockedSelectTest, MoreResultsReturnsServerLockTimeout) {
+    SQLTCHAR driver_version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, driver_version, sizeof(driver_version),
+                             nullptr), SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", ODBCTestUtils::ToNarrow(SqlTString(driver_version)));
+
+    for (const bool prepared : {false, true}) {
+        for (const bool fetch_first : {false, true}) {
+            const std::string suffix = std::string("lock_timeout_more_") +
+                (prepared ? "prepared_" : "direct_") + (fetch_first ? "fetched" : "unread");
+            SCOPED_TRACE(suffix);
+            RunBlockedSelect(suffix, [prepared, fetch_first](SQLHSTMT hstmt,
+                                                            const std::string& table) {
+                SqlTString sql = ODBCTestUtils::ToSqlTStr(
+                    "SELECT 1; SELECT value FROM " + table + " WHERE id = 1");
+                SQLRETURN rc;
+                if (prepared) {
+                    rc = SQLPrepare(hstmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+                    EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, hstmt);
+                    if (!SQL_SUCCEEDED(rc)) return rc;
+                    rc = SQLExecute(hstmt);
+                } else {
+                    rc = SQLExecDirect(hstmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+                }
+                EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, hstmt);
+                if (!SQL_SUCCEEDED(rc)) return rc;
+                if (fetch_first) {
+                    rc = SQLFetch(hstmt);
+                    EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, hstmt);
+                    if (!SQL_SUCCEEDED(rc)) return rc;
+                    EXPECT_EQ(SQL_NO_DATA, SQLFetch(hstmt));
+                }
+                return SQLMoreResults(hstmt);
+            });
+        }
+    }
 }
 
 // The isolation level survives commit and rollback — it is a session setting.
@@ -921,4 +1128,342 @@ TEST_F(TransactionLiveTest, CursorBehaviorIsClose) {
                              sizeof(rollback_behavior), nullptr),
                   SQL_HANDLE_DBC, dbc_);
     EXPECT_EQ(SQL_CB_CLOSE, rollback_behavior);
+}
+
+// -------------------------------------------------------------------
+// SQL_COPT_SS_AUTOBEGINTXN: SQLEndTran begins the next transaction
+// -------------------------------------------------------------------
+
+#ifndef SQL_COPT_SS_AUTOBEGINTXN
+#define SQL_COPT_SS_AUTOBEGINTXN 1402
+#endif
+#ifndef SQL_COPT_SS_RESET_CONNECTION
+#define SQL_COPT_SS_RESET_CONNECTION 1246
+#endif
+
+// msodbcsql's SQLEndTran begins the next transaction while
+// SQL_COPT_SS_AUTOBEGINTXN is on, its default (sqlctran.cpp, CommitAbortTran).
+// The fixture's own connection observes a second, tested DBC through the DMVs
+// (needs VIEW SERVER STATE).
+//
+// Benefits-from-mock-tds: src/api/txn.rs pins the fBeginXact flag and the
+// absence of a separate BEGIN.
+class AutoBeginTxnTest : public TransactionLiveTest {
+protected:
+    void SetUp() override {
+        TransactionLiveTest::SetUp();
+        if (IsSkipped() || HasFatalFailure()) {
+            return;
+        }
+        ConnectTested();
+    }
+
+    void TearDown() override {
+        DisconnectTested();
+        TransactionLiveTest::TearDown();
+    }
+
+    void ConnectTested(const std::string& prefix = "") {
+        if (tested_ == SQL_NULL_HDBC) {
+            ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &tested_), SQL_HANDLE_ENV, env_);
+        }
+        // Prepended: the first occurrence of a keyword wins, so this overrides
+        // any value in the configured connection string.
+        SqlTString connstr = ODBCTestUtils::ToSqlTStr(prefix) + ODBCTestUtils::BuildConnectionString();
+        SQLTCHAR outStr[1024] = {};
+        SQLSMALLINT outLen = 0;
+        ASSERT_SQL_OK(SQLDriverConnect(tested_, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                                       static_cast<SQLSMALLINT>(connstr.size()), outStr,
+                                       static_cast<SQLSMALLINT>(sizeof(outStr) / sizeof(SQLTCHAR)),
+                                       &outLen, SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, tested_);
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, tested_, &tested_stmt_), SQL_HANDLE_DBC,
+                      tested_);
+        spid_ = Scalar(tested_stmt_, "SELECT @@SPID");
+    }
+
+    void DisconnectTested() {
+        if (tested_ == SQL_NULL_HDBC) {
+            return;
+        }
+        SQLEndTran(SQL_HANDLE_DBC, tested_, SQL_ROLLBACK);
+        SetAutocommit(tested_, SQL_AUTOCOMMIT_ON);
+        SQLDisconnect(tested_);
+        SQLFreeHandle(SQL_HANDLE_DBC, tested_);
+        tested_ = SQL_NULL_HDBC;
+        tested_stmt_ = SQL_NULL_HSTMT;
+    }
+
+    void TestedExec(const std::string& sql) {
+        ASSERT_SQL_OK(Run(tested_stmt_, sql), SQL_HANDLE_STMT, tested_stmt_);
+        SQLFreeStmt(tested_stmt_, SQL_CLOSE);
+    }
+
+    SQLRETURN EndTran(SQLSMALLINT completion) {
+        return SQLEndTran(SQL_HANDLE_DBC, tested_, completion);
+    }
+
+    static SQLRETURN SetAutoBegin(SQLHDBC dbc, SQLULEN value) {
+        return SQLSetConnectAttr(dbc, SQL_COPT_SS_AUTOBEGINTXN,
+                                 reinterpret_cast<SQLPOINTER>(value), SQL_IS_UINTEGER);
+    }
+
+    /// The tested session's transaction id, or 0 when it has none.
+    SQLBIGINT ObservedTransaction() {
+        const std::string sql =
+            "SELECT CAST(COALESCE(MAX(transaction_id), 0) AS bigint) "
+            "FROM sys.dm_tran_session_transactions WHERE session_id = " +
+            std::to_string(spid_);
+        SQLBIGINT value = -1;
+        SQLLEN indicator = 0;
+        EXPECT_SQL_OK(Run(stmt_, sql), SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SBIGINT, &value, sizeof(value), &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLCloseCursor(stmt_);
+        return value;
+    }
+
+    SQLINTEGER ObservedLocks() {
+        return Scalar(
+            "SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_type <> 'DATABASE' "
+            "AND request_session_id = " +
+            std::to_string(spid_));
+    }
+
+    SQLINTEGER ObservedIsolation() {
+        return Scalar(
+            "SELECT CAST(transaction_isolation_level AS int) FROM sys.dm_exec_sessions "
+            "WHERE session_id = " +
+            std::to_string(spid_));
+    }
+
+    /// KILLs the tested session and waits until its physical connection is
+    /// gone, matched by `connection_id` because SPIDs are reused.
+    void KillTested() {
+        const std::string spid = std::to_string(spid_);
+        std::string connection_id;
+        {
+            ASSERT_SQL_OK(Run(stmt_, "SELECT CONVERT(varchar(36), connection_id) FROM "
+                                     "sys.dm_exec_connections WHERE session_id = " +
+                                         spid),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+            SQLCHAR buf[64] = {};
+            SQLLEN indicator = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+            SQLCloseCursor(stmt_);
+            connection_id = reinterpret_cast<const char*>(buf);
+        }
+        ASSERT_EQ(36u, connection_id.size());
+        Exec("KILL " + spid);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        const std::string alive =
+            "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE connection_id = '" +
+            connection_id + "'";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (Scalar(alive) != 0) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "session survived KILL";
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        // Let the reset reach the client before its next pre-send liveness check.
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+
+    SQLHDBC tested_ = SQL_NULL_HDBC;
+    SQLHSTMT tested_stmt_ = SQL_NULL_HSTMT;
+    SQLINTEGER spid_ = 0;
+};
+
+// Commit and rollback both leave a new, empty transaction open, and the next
+// statement runs inside it. EndTran with no work since is a no-op that keeps it.
+TEST_F(AutoBeginTxnTest, EndTranBeginsTheNextTransaction) {
+    const std::string table = GlobalTempTable("autobegin");
+    Exec("CREATE TABLE " + table + "(i int)");
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    TestedExec("INSERT INTO " + table + " VALUES (1)");
+    const SQLBIGINT first = ObservedTransaction();
+    ASSERT_NE(0, first);
+
+    for (SQLSMALLINT completion : {SQL_COMMIT, SQL_ROLLBACK}) {
+        SCOPED_TRACE(completion == SQL_COMMIT ? "commit" : "rollback");
+        const SQLBIGINT before = ObservedTransaction();
+        ASSERT_SQL_OK(EndTran(completion), SQL_HANDLE_DBC, tested_);
+        const SQLBIGINT replacement = ObservedTransaction();
+        EXPECT_NE(0, replacement) << "the replacement transaction is open at once";
+        EXPECT_NE(before, replacement);
+        EXPECT_EQ(0, ObservedLocks()) << "the replacement holds nothing";
+
+        ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+        ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+        EXPECT_EQ(replacement, ObservedTransaction()) << "no work since, so no request";
+
+        TestedExec("INSERT INTO " + table + " VALUES (2)");
+        EXPECT_EQ(replacement, ObservedTransaction()) << "the statement ran in the replacement";
+    }
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, RowCountOf(table)) << "only the first insert was committed";
+}
+
+// A SELECT-only checkout followed by the pool's check-in rollback still ends
+// the transaction and begins another: every manual-commit execution counts as
+// work (CheckOptions, sqlccmd.cpp).
+TEST_F(AutoBeginTxnTest, SelectOnlyRollbackBeginsAReplacement) {
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    const SQLBIGINT before = ObservedTransaction();
+    ASSERT_NE(0, before);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    const SQLBIGINT after = ObservedTransaction();
+    EXPECT_NE(0, after);
+    EXPECT_NE(before, after);
+}
+
+// Off, SQLEndTran only ends the transaction; the next statement begins one.
+TEST_F(AutoBeginTxnTest, OffLeavesTheBeginToTheNextStatement) {
+    ASSERT_SQL_OK(SetAutoBegin(tested_, 0), SQL_HANDLE_DBC, tested_);
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(0, ObservedTransaction());
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    EXPECT_NE(0, ObservedTransaction());
+}
+
+// The attribute is unchecked and write-only on both drivers: any value is
+// accepted, nonzero means on, and the getter reports HY092.
+TEST_F(AutoBeginTxnTest, AcceptsAnyValueAndIsWriteOnly) {
+    ASSERT_SQL_OK(SetAutoBegin(tested_, 0), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(SQL_SUCCESS, SetAutoBegin(tested_, 7));
+    SQLUINTEGER value = 0;
+    EXPECT_SQL_ERROR(
+        SQLGetConnectAttr(tested_, SQL_COPT_SS_AUTOBEGINTXN, &value, SQL_IS_UINTEGER, nullptr));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, tested_, "HY092");
+
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    EXPECT_NE(0, ObservedTransaction());
+}
+
+// An explicitly set value outlives the connection, as msodbcsql's explicitly
+// set options do (ResetOptions, sqlcconn.cpp).
+TEST_F(AutoBeginTxnTest, SettingSurvivesReconnect) {
+    ASSERT_SQL_OK(SetAutoBegin(tested_, 0), SQL_HANDLE_DBC, tested_);
+    ASSERT_SQL_OK(SQLDisconnect(tested_), SQL_HANDLE_DBC, tested_);
+    ConnectTested();
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+#ifdef _WIN32
+    EXPECT_EQ(0, ObservedTransaction());
+#else
+    // unixODBC frees the driver's connection on SQLDisconnect (SQLConnect.c,
+    // __disconnect_part_three) and replays only attributes set before
+    // connecting, so the value set while connected is gone and the default
+    // (on) applies.
+    EXPECT_NE(0, ObservedTransaction());
+#endif
+}
+
+// The replacement holds no user work, so switching autocommit on rolls it back
+// without the 01000 a pending commit reports, and disconnect is allowed.
+TEST_F(AutoBeginTxnTest, ReplacementIsNotUserWork) {
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    ASSERT_NE(0, ObservedTransaction());
+    EXPECT_EQ(SQL_SUCCESS, SetAutocommit(tested_, SQL_AUTOCOMMIT_ON));
+    EXPECT_EQ(0, ObservedTransaction());
+
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    EXPECT_SQL_OK(SQLDisconnect(tested_), SQL_HANDLE_DBC, tested_);
+}
+
+// The level set after EndTran governs the next statement, which still runs in a
+// transaction. SNAPSHOT is excluded: it needs ALLOW_SNAPSHOT_ISOLATION.
+TEST_F(AutoBeginTxnTest, IsolationSetAfterEndTranAppliesToTheNextStatement) {
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    const struct {
+        SQLUINTEGER odbc;
+        SQLINTEGER server;
+    } levels[] = {{SQL_TXN_READ_UNCOMMITTED, 1},
+                  {SQL_TXN_READ_COMMITTED, 2},
+                  {SQL_TXN_REPEATABLE_READ, 3},
+                  {SQL_TXN_SERIALIZABLE, 4},
+                  {SQL_TXN_READ_COMMITTED, 2}};
+    for (const auto& level : levels) {
+        SCOPED_TRACE("level " + std::to_string(level.odbc));
+        EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+        ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+        ASSERT_SQL_OK(SetIsolation(tested_, level.odbc), SQL_HANDLE_DBC, tested_);
+        EXPECT_EQ(level.server, ObservedIsolation());
+        EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+        EXPECT_NE(0, ObservedTransaction());
+        EXPECT_EQ(level.server, ObservedIsolation());
+    }
+}
+
+// The server can end the replacement underneath the driver; the next statement
+// then begins another, so its work can still be rolled back.
+TEST_F(AutoBeginTxnTest, ReplacementEndedByTsqlIsReopened) {
+    const std::string table = GlobalTempTable("autobegin_tsql");
+    Exec("CREATE TABLE " + table + "(i int)");
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    TestedExec("ROLLBACK TRANSACTION");
+    EXPECT_EQ(0, ObservedTransaction());
+    TestedExec("INSERT INTO " + table + " VALUES (1)");
+    EXPECT_NE(0, ObservedTransaction());
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(0, RowCountOf(table));
+}
+
+// A pool reset after check-in discards the replacement; the next statement
+// begins a transaction for the new borrower.
+TEST_F(AutoBeginTxnTest, ResetAfterEndTranLeavesTheBorrowerInATransaction) {
+    const std::string table = GlobalTempTable("autobegin_reset");
+    Exec("CREATE TABLE " + table + "(i int)");
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    ASSERT_SQL_OK(SQLSetConnectAttr(tested_, SQL_COPT_SS_RESET_CONNECTION,
+                                    reinterpret_cast<SQLPOINTER>(static_cast<SQLULEN>(1)),
+                                    SQL_IS_UINTEGER),
+                  SQL_HANDLE_DBC, tested_);
+    TestedExec("INSERT INTO " + table + " VALUES (1)");
+    EXPECT_NE(0, ObservedTransaction());
+    ASSERT_SQL_OK(EndTran(SQL_ROLLBACK), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(0, RowCountOf(table));
+}
+
+// Idle connection resiliency does not reconnect a session holding a
+// transaction, and the replacement is one, so a session dropped after EndTran
+// is reported (08S01), as on msodbcsql. With the replacement off it recovers.
+TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranIsNotRecovered) {
+    DisconnectTested();
+    ConnectTested("ConnectRetryCount=1;ConnectRetryInterval=1;");
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    KillTested();
+    EXPECT_SQL_ERROR(Run(tested_stmt_, "SELECT 1"));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, tested_stmt_, "08S01");
+    SQLFreeStmt(tested_stmt_, SQL_CLOSE);
+}
+
+TEST_F(AutoBeginTxnTest, DroppedSessionAfterEndTranWithoutReplacementIsRecovered) {
+    DisconnectTested();
+    ConnectTested("ConnectRetryCount=1;ConnectRetryInterval=1;");
+    ASSERT_SQL_OK(SetAutoBegin(tested_, 0), SQL_HANDLE_DBC, tested_);
+    ASSERT_SQL_OK(SetAutocommit(tested_, SQL_AUTOCOMMIT_OFF), SQL_HANDLE_DBC, tested_);
+    EXPECT_EQ(1, Scalar(tested_stmt_, "SELECT 1"));
+    ASSERT_SQL_OK(EndTran(SQL_COMMIT), SQL_HANDLE_DBC, tested_);
+    KillTested();
+    EXPECT_SQL_OK(Run(tested_stmt_, "SELECT 1"), SQL_HANDLE_STMT, tested_stmt_);
+    SQLFreeStmt(tested_stmt_, SQL_CLOSE);
 }

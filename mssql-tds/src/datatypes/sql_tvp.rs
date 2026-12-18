@@ -6,14 +6,15 @@
 //! A TVP (TDS type `0xF3`) sends tabular data as a single, input-only RPC
 //! parameter. This module defines the Rust-side representation of a TVP:
 //! its three-part type name, per-column metadata, optional sort/unique
-//! hints, and the row data. Serialization into TDS wire format is added in
-//! a later phase.
+//! hints, and the row data. A TVP is passed as
+//! [`SqlType::Table`](crate::datatypes::sqltypes::SqlType::Table) in an RPC
+//! parameter, which serializes it to TDS wire format.
 //!
-//! The column type template reuses [`SqlType`] with `None` values (e.g.
+//! The column type template reuses [`SqlType`](crate::datatypes::sqltypes::SqlType) with `None` values (e.g.
 //! `SqlType::Int(None)` describes an `int` column), avoiding a parallel type
 //! hierarchy. For types whose metadata lives inside the value `Option`
 //! (`Decimal`, `Numeric`, `Time`, `DateTime2`, `DateTimeOffset`),
-//! [`TvpColumnDef`] carries explicit `precision`/`scale` overrides.
+//! [`TvpColumnDef`](crate::datatypes::sql_tvp::TvpColumnDef) carries explicit `precision`/`scale` overrides.
 
 use bitflags::bitflags;
 
@@ -178,6 +179,18 @@ impl TvpColumnDef {
     }
 
     fn validate(&self) -> TdsResult<()> {
+        // A UDT column's COLMETADATA carries MAX_BYTE_SIZE and the
+        // assembly-qualified name; `write_type_info` only emits the RPC
+        // parameter form, so accepting one here would write malformed TDS.
+        // `serialize_table` runs this before any column metadata, so the
+        // malformed bytes are never written - only the TVP type byte and name
+        // precede the check.
+        if matches!(self.column_type, SqlType::Udt(_, _)) {
+            return Err(Error::UsageError(
+                "UDT columns are not supported in table-valued parameters".to_string(),
+            ));
+        }
+
         if let Some((precision, scale)) = self.decimal_metadata() {
             validate_decimal_metadata(precision, scale)?;
         }
@@ -339,22 +352,15 @@ impl TvpTableData {
     /// and that each cell's [`SqlType`] variant matches its column's type
     /// template. Variant matching uses [`std::mem::discriminant`], so the
     /// inner value (including `None` vs `Some`) is not compared.
+    ///
+    /// `serialize_table` runs this before any column metadata or row bytes are
+    /// written, so a rejection here keeps all of those off the wire. It is not
+    /// a full preflight: the TVP type byte and three-part name precede it, so
+    /// a failure leaves those in the writer and, if they overflowed a packet,
+    /// already sent - the same partial-request shape `validate_parameters`
+    /// exists to avoid for scalar parameters.
     pub(crate) fn validate(&self) -> TdsResult<()> {
-        if self.columns.is_empty() {
-            return Err(Error::UsageError(
-                "TVP must have at least one column".to_string(),
-            ));
-        }
-        if self.columns.len() > MAX_TVP_COLUMNS {
-            return Err(Error::UsageError(format!(
-                "TVP has {} columns but SQL Server allows at most {MAX_TVP_COLUMNS}",
-                self.columns.len()
-            )));
-        }
-
-        for column in &self.columns {
-            column.validate()?;
-        }
+        validate_tvp_columns(&self.columns)?;
 
         for (row_idx, row) in self.rows.iter().enumerate() {
             if row.len() != self.columns.len() {
@@ -366,43 +372,82 @@ impl TvpTableData {
             }
 
             for (col_idx, (column, cell)) in self.columns.iter().zip(row.iter()).enumerate() {
-                if std::mem::discriminant(cell) != std::mem::discriminant(&column.column_type) {
-                    return Err(Error::UsageError(format!(
-                        "TVP row {row_idx} column {col_idx} type mismatch: cell is {cell:?} \
-                         but the column is declared as {:?}",
-                        column.column_type
-                    )));
-                }
-
-                let temporal_value = match cell {
-                    SqlType::Time(Some(value)) => Some(value),
-                    SqlType::DateTime2(Some(value)) => Some(&value.time),
-                    SqlType::DateTimeOffset(Some(value)) => Some(&value.datetime2.time),
-                    _ => None,
-                };
-                if let (Some(scale), Some(value)) = (column.temporal_scale(), temporal_value)
-                    && !temporal_value_fits_scale(value, scale)
-                {
-                    return Err(Error::UsageError(format!(
-                        "TVP row {row_idx} column {col_idx} value cannot be represented at \
-                         temporal scale {scale}"
-                    )));
-                }
-
-                if let Some((precision, scale)) = column.decimal_metadata()
-                    && let SqlType::Decimal(Some(value)) | SqlType::Numeric(Some(value)) = cell
-                {
-                    // Rescale a copy and discard it: this only pre-flights the
-                    // conversion that `write_tvp_rows` performs for real, so a
-                    // rejectable value fails before any bytes reach the wire.
-                    let mut value = *value;
-                    apply_decimal_metadata(&mut value, precision, scale)?;
-                }
+                validate_tvp_cell(column, cell, row_idx, col_idx)?;
             }
         }
 
         Ok(())
     }
+}
+
+/// Validates a table type's column metadata before any of it is written.
+pub(crate) fn validate_tvp_columns(columns: &[TvpColumnDef]) -> TdsResult<()> {
+    if columns.is_empty() {
+        return Err(Error::UsageError(
+            "TVP must have at least one column".to_string(),
+        ));
+    }
+    if columns.len() > MAX_TVP_COLUMNS {
+        return Err(Error::UsageError(format!(
+            "TVP has {} columns but SQL Server allows at most {MAX_TVP_COLUMNS}",
+            columns.len()
+        )));
+    }
+    columns.iter().try_for_each(TvpColumnDef::validate)
+}
+
+/// Checks one cell against its column with the rules row serialization later
+/// relies on, so a rejection happens before the cell's row reaches the wire.
+/// `row` and `column` are zero-based.
+pub(crate) fn validate_tvp_cell(
+    column: &TvpColumnDef,
+    cell: &SqlType,
+    row: usize,
+    column_index: usize,
+) -> TdsResult<()> {
+    let cell_result = (|| -> TdsResult<()> {
+        if std::mem::discriminant(cell) != std::mem::discriminant(&column.column_type) {
+            return Err(Error::UsageError(format!(
+                "TVP row {row} column {column_index} type mismatch: cell is {cell:?} \
+                 but the column is declared as {:?}",
+                column.column_type
+            )));
+        }
+
+        let temporal_value = match cell {
+            SqlType::Time(Some(value)) => Some(value),
+            SqlType::DateTime2(Some(value)) => Some(&value.time),
+            SqlType::DateTimeOffset(Some(value)) => Some(&value.datetime2.time),
+            _ => None,
+        };
+        if let (Some(scale), Some(value)) = (column.temporal_scale(), temporal_value)
+            && !temporal_value_fits_scale(value, scale)
+        {
+            return Err(Error::UsageError(format!(
+                "TVP row {row} column {column_index} value cannot be represented at \
+                 temporal scale {scale}"
+            )));
+        }
+
+        if let Some((precision, scale)) = column.decimal_metadata()
+            && let SqlType::Decimal(Some(value)) | SqlType::Numeric(Some(value)) = cell
+        {
+            // Preflight the same rescale that row serialization performs.
+            let mut value = *value;
+            apply_decimal_metadata(&mut value, precision, scale)?;
+        }
+        Ok(())
+    })();
+    cell_result.map_err(|error| error.with_tvp_cell_context(row, column_index))
+}
+
+/// Whether a column's values are PLP-framed, so one can be written as chunks
+/// of unknown total length.
+pub(crate) fn is_plp_tvp_column(column: &TvpColumnDef) -> bool {
+    matches!(
+        column.column_type,
+        SqlType::NVarcharMax(_) | SqlType::VarcharMax(_) | SqlType::VarBinaryMax(_)
+    )
 }
 
 /// Writes the three-part TVP type name (`db.schema.type`) as B_VARCHARs.
@@ -422,7 +467,9 @@ pub(crate) async fn write_tvp_type_name(
 /// Writes a TDS B_VARCHAR: a `u8` UTF-16 character count followed by the
 /// UTF-16LE-encoded characters. `None` or an empty string writes a single
 /// `0x00` length byte.
-async fn write_b_varchar(
+///
+/// Shared with the UDT parameter header, which names its type in the same form.
+pub(crate) async fn write_b_varchar(
     packet_writer: &mut PacketWriter<'_>,
     value: Option<&str>,
 ) -> TdsResult<()> {
@@ -431,7 +478,7 @@ async fn write_b_varchar(
             let char_count = s.encode_utf16().count();
             if char_count > u8::MAX as usize {
                 return Err(Error::UsageError(format!(
-                    "TVP name part is too long: {char_count} UTF-16 code units (max 255)"
+                    "type name part is too long: {char_count} UTF-16 code units (max 255)"
                 )));
             }
             packet_writer.write_byte_async(char_count as u8).await?;
@@ -466,10 +513,13 @@ pub(crate) async fn write_tvp_column_metadata(
 
     for column in columns {
         // Legacy LOB types are not permitted in table types.
-        if matches!(column.column_type, SqlType::Text(_) | SqlType::NText(_)) {
+        if matches!(
+            column.column_type,
+            SqlType::Text(_) | SqlType::NText(_) | SqlType::Image(_)
+        ) {
             return Err(Error::UsageError(
-                "Legacy LOB types (text/ntext) are not allowed as TVP columns; \
-                 use varchar(max)/nvarchar(max) instead"
+                "Legacy LOB types (text/ntext/image) are not allowed as TVP columns; \
+                 use varchar(max)/nvarchar(max)/varbinary(max) instead"
                     .to_string(),
             ));
         }
@@ -538,7 +588,7 @@ pub(crate) async fn write_tvp_rows(
     rows: &[Vec<SqlType>],
     db_collation: &SqlCollation,
 ) -> TdsResult<()> {
-    for row in rows {
+    for (row_index, row) in rows.iter().enumerate() {
         if row.len() != columns.len() {
             return Err(Error::UsageError(format!(
                 "TVP row has {} values but the table type has {} columns",
@@ -549,22 +599,49 @@ pub(crate) async fn write_tvp_rows(
 
         packet_writer.write_byte_async(TVP_ROW_TOKEN).await?;
 
-        for (column, cell) in columns.iter().zip(row.iter()) {
-            // Context from the column definition keeps the encoding aligned with
-            // the declared metadata; the value bytes come from the cell.
-            let (_, ctx) = column.column_type.to_column_value_and_context(db_collation);
-            let (mut value, _) = cell.to_column_value_and_context(db_collation);
+        for (column_index, (column, cell)) in columns.iter().zip(row.iter()).enumerate() {
             // Callers must have run `TvpTableData::validate` first: this can
             // reject a value after `TVP_ROW_TOKEN` and earlier cells are already
             // buffered, which would leave a half-written TVP on the wire.
-            apply_column_metadata(column, &mut value)?;
-            TdsValueSerializer::serialize_value(packet_writer, &value, &ctx).await?;
+            write_tvp_cell(packet_writer, column, cell, db_collation)
+                .await
+                .map_err(|source| source.with_tvp_cell_context(row_index, column_index))?;
         }
     }
 
     // End of the row set.
     packet_writer.write_byte_async(TVP_END_TOKEN).await?;
     Ok(())
+}
+
+/// Writes one cell's value bytes, without location context.
+///
+/// The [`TdsTypeContext`](crate::datatypes::tds_value_serializer::TdsTypeContext)
+/// comes from the column definition, so every row agrees with the column
+/// metadata; only `sql_variant` cells carry their own inner type metadata.
+pub(crate) async fn write_tvp_cell(
+    packet_writer: &mut PacketWriter<'_>,
+    column: &TvpColumnDef,
+    cell: &SqlType,
+    db_collation: &SqlCollation,
+) -> TdsResult<()> {
+    let (mut value, cell_ctx) = cell.to_column_value_and_context(db_collation);
+    let ctx = if matches!(column.column_type, SqlType::Variant(_)) {
+        cell_ctx
+    } else {
+        column
+            .column_type
+            .to_column_value_and_context(db_collation)
+            .1
+    };
+    apply_column_metadata(column, &mut value)?;
+    TdsValueSerializer::serialize_value_with_narrow_string_byte_limit(
+        packet_writer,
+        &value,
+        &ctx,
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -591,7 +668,7 @@ mod tests {
         let mut mock = MockNetworkWriter::new(4096);
         let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
         value
-            .serialize(&mut writer, &collation, None)
+            .serialize_with_narrow_string_byte_limit(&mut writer, &collation, None, None)
             .await
             .unwrap();
         writer.finalize().await.unwrap();
@@ -609,14 +686,179 @@ mod tests {
         mock.data[PacketWriter::PACKET_HEADER_SIZE..].to_vec()
     }
 
-    async fn row_bytes(columns: &[TvpColumnDef], rows: &[Vec<SqlType>]) -> Vec<u8> {
+    #[tokio::test]
+    async fn utf8_varchar_cell_fits_only_trailing_blanks_to_declared_byte_length() {
+        let column = TvpColumnDef::new(SqlType::Varchar(None, 3));
+        let row = vec![SqlType::Varchar(
+            Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
+                "€ ".to_string(),
+            )),
+            3,
+        )];
+        let collation = SqlCollation {
+            info: 0,
+            lcid_language_id: 0,
+            col_flags: 0x40,
+            sort_id: 0,
+        };
         let mut mock = MockNetworkWriter::new(4096);
         let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
-        write_tvp_rows(&mut writer, columns, rows, &default_collation())
+        write_tvp_rows(&mut writer, &[column], &[row], &collation)
             .await
             .unwrap();
         writer.finalize().await.unwrap();
-        mock.data[PacketWriter::PACKET_HEADER_SIZE..].to_vec()
+
+        assert_eq!(
+            &mock.data[PacketWriter::PACKET_HEADER_SIZE..],
+            &[TVP_ROW_TOKEN, 3, 0, 0xE2, 0x82, 0xAC, TVP_END_TOKEN]
+        );
+    }
+
+    #[tokio::test]
+    async fn tvp_cell_serialization_error_includes_zero_based_coordinates() {
+        let columns = [
+            TvpColumnDef::new(SqlType::Int(None)),
+            TvpColumnDef::new(SqlType::Varchar(None, 2)),
+        ];
+        let rows = [
+            vec![
+                SqlType::Int(Some(1)),
+                SqlType::Varchar(
+                    Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
+                        "ok".to_string(),
+                    )),
+                    2,
+                ),
+            ],
+            vec![
+                SqlType::Int(Some(2)),
+                SqlType::Varchar(
+                    Some(crate::datatypes::sql_string::SqlString::from_utf8_string(
+                        "too long".to_string(),
+                    )),
+                    2,
+                ),
+            ],
+        ];
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+
+        let error = write_tvp_rows(&mut writer, &columns, &rows, &default_collation())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::TvpCellSerialization {
+                row: 2,
+                column: 2,
+                source,
+                ..
+            } if matches!(*source, Error::EncodedValueTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn narrow_string_limit_discards_only_trailing_ascii_spaces() {
+        assert_eq!(
+            crate::datatypes::sql_string::fit_narrow_byte_limit("€ ".as_bytes(), 3).unwrap(),
+            "€".as_bytes()
+        );
+        assert!(crate::datatypes::sql_string::fit_narrow_byte_limit("€a".as_bytes(), 3).is_err());
+    }
+
+    async fn row_bytes_with_collation(
+        columns: &[TvpColumnDef],
+        rows: &[Vec<SqlType>],
+        collation: &SqlCollation,
+    ) -> TdsResult<Vec<u8>> {
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        write_tvp_rows(&mut writer, columns, rows, collation).await?;
+        writer.finalize().await.unwrap();
+        Ok(mock.data[PacketWriter::PACKET_HEADER_SIZE..].to_vec())
+    }
+
+    async fn row_bytes(columns: &[TvpColumnDef], rows: &[Vec<SqlType>]) -> Vec<u8> {
+        row_bytes_with_collation(columns, rows, &default_collation())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tvp_narrow_limit_is_applied_after_collation_encoding() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let mut string = crate::datatypes::sql_string::SqlString::new(
+            "éé".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        );
+        string.set_narrow_string_byte_limit(2);
+        let columns = [TvpColumnDef::new(SqlType::VarcharMax(None))];
+        let rows = [vec![SqlType::VarcharMax(Some(string))]];
+
+        let bytes = row_bytes_with_collation(&columns, &rows, &collation)
+            .await
+            .unwrap();
+        assert!(bytes.windows(2).any(|window| window == [0xE9, 0xE9]));
+    }
+
+    #[tokio::test]
+    async fn tvp_narrow_limit_preserves_padding_that_fits_after_encoding() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let mut string = crate::datatypes::sql_string::SqlString::new(
+            "€ ".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        );
+        string.set_narrow_string_byte_limit(3);
+        let columns = [TvpColumnDef::new(SqlType::VarcharMax(None))];
+        let rows = [vec![SqlType::VarcharMax(Some(string))]];
+
+        let bytes = row_bytes_with_collation(&columns, &rows, &collation)
+            .await
+            .unwrap();
+        assert!(bytes.windows(2).any(|window| window == [0x80, b' ']));
+    }
+
+    #[tokio::test]
+    async fn tvp_narrow_limit_rejects_encoded_overflow() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0x40,
+            sort_id: 0,
+        };
+        let mut string = crate::datatypes::sql_string::SqlString::new(
+            "é".as_bytes().to_vec(),
+            crate::datatypes::sql_string::EncodingType::Utf8,
+        );
+        string.set_narrow_string_byte_limit(1);
+        let columns = [TvpColumnDef::new(SqlType::VarcharMax(None))];
+        let rows = [vec![SqlType::VarcharMax(Some(string))]];
+
+        assert!(matches!(
+            row_bytes_with_collation(&columns, &rows, &collation).await,
+            Err(Error::TvpCellSerialization {
+                row: 1,
+                column: 1,
+                source,
+                ..
+            }) if matches!(
+                *source,
+                Error::EncodedValueTooLong {
+                    actual: 2,
+                    maximum: 1
+                }
+            )
+        ));
     }
 
     #[tokio::test]
@@ -667,6 +909,96 @@ mod tests {
             0x00,
         ];
         assert_eq!(bytes, expected);
+    }
+
+    #[tokio::test]
+    async fn variant_cell_uses_its_own_inner_size() {
+        let table = TvpTableData::new(
+            vec![TvpColumnDef::new(SqlType::Variant(Box::new(SqlType::Int(
+                None,
+            ))))],
+            vec![vec![SqlType::Variant(Box::new(SqlType::Varchar(
+                Some(crate::datatypes::sql_string::SqlString::new(
+                    b"hello".to_vec(),
+                    crate::datatypes::sql_string::EncodingType::Utf8,
+                )),
+                5,
+            )))]],
+        );
+        table.validate().unwrap();
+
+        let bytes = row_bytes(&table.columns, &table.rows).await;
+
+        assert_eq!(
+            bytes,
+            vec![
+                TVP_ROW_TOKEN,
+                14,
+                0,
+                0,
+                0,
+                0xA7,
+                7,
+                0,
+                0,
+                0,
+                0,
+                0,
+                5,
+                0,
+                b'h',
+                b'e',
+                b'l',
+                b'l',
+                b'o',
+                TVP_END_TOKEN,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn variant_cell_rejects_its_own_inner_overflow() {
+        let table = TvpTableData::new(
+            vec![TvpColumnDef::new(SqlType::Variant(Box::new(SqlType::Int(
+                None,
+            ))))],
+            vec![vec![SqlType::Variant(Box::new(SqlType::Varchar(
+                Some(crate::datatypes::sql_string::SqlString::new(
+                    b"hello".to_vec(),
+                    crate::datatypes::sql_string::EncodingType::Utf8,
+                )),
+                4,
+            )))]],
+        );
+        table.validate().unwrap();
+
+        let mut mock = MockNetworkWriter::new(4096);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        let error = write_tvp_rows(
+            &mut writer,
+            &table.columns,
+            &table.rows,
+            &default_collation(),
+        )
+        .await
+        .expect_err("the cell's varchar(4) declaration must reject five encoded bytes");
+
+        assert!(matches!(
+            error,
+            Error::TvpCellSerialization {
+                row: 1,
+                column: 1,
+                source,
+                ..
+            }
+                if matches!(
+                    *source,
+                    Error::EncodedValueTooLong {
+                        actual: 5,
+                        maximum: 4
+                    }
+                )
+        ));
     }
 
     #[tokio::test]
@@ -809,7 +1141,14 @@ mod tests {
             vec![TvpColumnDef::new(SqlType::Int(None))],
             vec![vec![SqlType::BigInt(Some(1))]],
         );
-        assert!(matches!(data.validate(), Err(Error::UsageError(_))));
+        assert!(matches!(
+            data.validate(),
+            Err(Error::TvpCellSerialization {
+                row: 1,
+                column: 1,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -819,6 +1158,21 @@ mod tests {
             vec![vec![SqlType::Int(Some(1))], vec![SqlType::Int(None)]],
         );
         assert!(data.validate().is_ok());
+    }
+
+    /// `write_type_info` emits only the RPC parameter form of a UDT, which
+    /// omits the MAX_BYTE_SIZE and assembly-qualified name a COLMETADATA UDT
+    /// column carries. Accepting one here would write malformed TDS.
+    #[test]
+    fn test_validate_rejects_a_udt_column() {
+        let data = TvpTableData::new(
+            vec![TvpColumnDef::new(SqlType::Udt(
+                crate::datatypes::sql_udt::UdtTypeName::new(None, None, "Point".to_string()),
+                None,
+            ))],
+            Vec::new(),
+        );
+        assert!(matches!(data.validate(), Err(Error::UsageError(_))));
     }
 
     #[test]
@@ -869,7 +1223,14 @@ mod tests {
             column.scale = Some(3);
             let data = TvpTableData::new(vec![column], vec![vec![value]]);
 
-            assert!(matches!(data.validate(), Err(Error::UsageError(_))));
+            assert!(matches!(
+                data.validate(),
+                Err(Error::TvpCellSerialization {
+                    row: 1,
+                    column: 1,
+                    ..
+                })
+            ));
         }
     }
 
@@ -884,7 +1245,14 @@ mod tests {
                 true, 9, 3, 123_456,
             )))]],
         );
-        assert!(matches!(data.validate(), Err(Error::UsageError(_))));
+        assert!(matches!(
+            data.validate(),
+            Err(Error::TvpCellSerialization {
+                row: 1,
+                column: 1,
+                ..
+            })
+        ));
 
         let mut column = TvpColumnDef::new(SqlType::Numeric(None));
         column.precision = Some(3);
@@ -895,7 +1263,14 @@ mod tests {
                 true, 5, 2, 12_345,
             )))]],
         );
-        assert!(matches!(data.validate(), Err(Error::UsageError(_))));
+        assert!(matches!(
+            data.validate(),
+            Err(Error::TvpCellSerialization {
+                row: 1,
+                column: 1,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1121,15 +1496,22 @@ mod tests {
         assert!(matches!(result, Err(Error::UsageError(_))));
     }
 
-    /// Legacy LOB types (`text`/`ntext`) are not valid TVP column types and are
+    /// Legacy LOB types (`text`/`ntext`/`image`) are not valid TVP column types and are
     /// rejected while writing column metadata.
     #[tokio::test]
     async fn test_write_tvp_column_metadata_lob_column_rejected() {
-        let columns = vec![TvpColumnDef::new(SqlType::Text(None))];
-        let mut mock = MockNetworkWriter::new(4096);
-        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
-        let result = write_tvp_column_metadata(&mut writer, &columns, &default_collation()).await;
-        assert!(matches!(result, Err(Error::UsageError(_))));
+        for value in [
+            SqlType::Text(None),
+            SqlType::NText(None),
+            SqlType::Image(None),
+        ] {
+            let columns = vec![TvpColumnDef::new(value)];
+            let mut mock = MockNetworkWriter::new(4096);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            let result =
+                write_tvp_column_metadata(&mut writer, &columns, &default_collation()).await;
+            assert!(matches!(result, Err(Error::UsageError(_))));
+        }
     }
 
     /// A row whose value count differs from the column count is rejected while

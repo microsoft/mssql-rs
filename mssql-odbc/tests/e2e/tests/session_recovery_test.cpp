@@ -11,9 +11,13 @@
 // `ConnectRetryCount` as a connection-string attribute is not required — the
 // driver already requests recovery via the default connect_retry_count = 1.
 
+#include "multithreaded_tests/lifecycle_support.h"
+#include "multithreaded_tests/tcp_pause_proxy.h"
 #include "odbc_test_fixture.h"
+#include "odbc_concurrent_test.h"
 
 #include <chrono>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -167,16 +171,9 @@ TEST_F(SessionRecoveryLiveTest, StaleHandleAfterReconnectIsInvalidatedAndReprepa
 // client back to the connection, so the next execute sees a dead socket and
 // recovers through the same check_and_reconnect path every other command uses.
 TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheWire) {
-    // Measured divergence. Against msodbcsql this scenario ends differently
-    // twice over: the failed call reports 08S01 where mssql-odbc reports
-    // HY000, and a fresh statement on the same connection keeps failing 08S01
-    // instead of reconnecting, where mssql-odbc reconnects.
-    //
-    // The first is error mapping -- mssql-odbc routes the whole exec path
-    // through fail_with_tds, which posts HY000 for every TDS error, so a lost
-    // socket is not distinguished from a server-side error. The second is
-    // recovery policy, where mssql-odbc is the more forgiving of the two.
-    // Neither is specific to data-at-execution, so both are out of scope here.
+    // Measured divergence: msodbcsql does not reconnect afterwards, so the
+    // fresh statement below keeps failing 08S01 there. That is recovery
+    // policy, not specific to data-at-execution.
     SKIP_IF_COMPARING_MSODBCSQL();
 
     const std::string kConnectTimeSql =
@@ -223,11 +220,10 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     }
     ASSERT_EQ(SQL_ERROR, rc);
 
-    // Both calls route an I/O failure through fail_with_tds, which posts
-    // SQLSTATE_HY000, so this holds whichever one failed. 22026 or HY010 would
-    // mean the driver rejected the call locally and the aborted-transport path
-    // this test exists for never ran.
-    EXPECT_EQ("HY000", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_));
+    // 08S01 holds whichever call failed. 22026 or HY010 would mean the driver
+    // rejected the call locally and the aborted-transport path this test
+    // exists for never ran.
+    EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_));
 
     // The sequence is over and the client is back on the connection. A fresh
     // statement must reconnect transparently rather than inheriting the dead
@@ -241,4 +237,131 @@ TEST_F(SessionRecoveryLiveTest, ConnectionRecoversAfterDataAtExecutionDiesOnTheW
     EXPECT_NE(original_connect_time, recovered_connect_time)
         << "expected a fresh physical login after the aborted streamed write";
     SQLFreeHandle(SQL_HANDLE_STMT, probe);
+}
+
+static void CheckRecoveryDiagnostics(SQLHENV env, const char* retries, const char* interval,
+                                     SQLULEN timeout, std::initializer_list<const char*> states) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (!config.HasSqlAuth() || config.HasConnStr() ||
+        config.Server().find('\\') != std::string::npos) {
+        GTEST_SKIP() << "Recovery relay requires a direct TCP ODBC_TEST_SERVER and SQL login";
+    }
+
+    TcpPauseProxy proxy(config.Server());
+    lifecycle::Connection victim(env);
+    std::string error;
+    const auto connection = lifecycle::ConnStrWith(
+        lifecycle::BaseConnStr(), {{"Server", "127.0.0.1," + std::to_string(proxy.Port())},
+                                   {"ConnectRetryCount", retries}, {"ConnectRetryInterval", interval}});
+    ASSERT_TRUE(victim.Open(connection, error)) << error;
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(victim.dbc(), SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, victim.dbc());
+    testing::Test::RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    ASSERT_TRUE(lifecycle::CheckToken(victim.stmt(), 42, error)) << error;
+    // A refused connect can take the full login timeout on retail.
+    ASSERT_SQL_OK(SQLSetConnectAttr(victim.dbc(), SQL_ATTR_LOGIN_TIMEOUT,
+                                    reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_DBC, victim.dbc());
+    const auto stmt = victim.stmt();
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, reinterpret_cast<SQLPOINTER>(timeout), 0),
+                  SQL_HANDLE_STMT, stmt);
+    proxy.BreakIdleConnection();
+
+    // Pass both idle probe windows (parity entry 55): 1 s after the last
+    // response here and 5 ms on msodbcsql. An earlier send tests plain I/O.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1250));
+    for (const char* call : {"first execute", "second execute"}) {
+        SCOPED_TRACE(call);
+        ASSERT_EQ(SQL_ERROR, lifecycle::ExecDirect(stmt, "SELECT 1"));
+        SCOPED_TRACE(ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt));
+        SQLTCHAR state[6] = {};
+        SQLINTEGER native = 0;
+        SQLSMALLINT record = 1;
+        for (const char* expected : states) {
+            ASSERT_SQL_OK(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native, nullptr,
+                                        0, nullptr),
+                          SQL_HANDLE_STMT, stmt);
+            EXPECT_EQ(expected, ODBCTestUtils::ToNarrow(SqlTString(state)));
+            EXPECT_EQ(0, native);
+            ++record;
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLGetDiagRec(SQL_HANDLE_STMT, stmt, record, state, &native,
+                                             nullptr, 0, nullptr));
+    }
+}
+
+// Benefits-from-mock-tds: count the recovery attempts independently of the
+// diagnostics. The relay refuses the connection before login.
+TEST_F(ODBCTest, ExhaustedRecoveryReportsLinkFailureThenIMC01) {
+    CheckRecoveryDiagnostics(env_, "1", "1", 15, {"08S01", "IMC01"});
+}
+
+// Benefits-from-mock-tds: verify that the second login never starts.
+TEST_F(ODBCTest, RecoveryQueryDeadlineReportsOnlyHYT00) {
+    CheckRecoveryDiagnostics(env_, "2", "10", 5, {"HYT00"});
+}
+
+// Without session recovery, the first execute after a KILL reads the reset
+// socket and the second finds the connection already known dead. Both are
+// 08S01, as on msodbcsql (AB#50903).
+ODBC_TEST_F(SessionRecoveryLiveTest, KilledSessionWithoutRecoveryReports08S01) {
+    struct Victim {
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        SQLHSTMT stmt = SQL_NULL_HSTMT;
+        bool connected = false;
+        ~Victim() {
+            if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+            if (connected) SQLDisconnect(dbc);
+            if (dbc != SQL_NULL_HDBC) SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+        }
+    } victim;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &victim.dbc), SQL_HANDLE_ENV, env_);
+    // A repeated keyword takes its first value, so this wins over any
+    // ConnectRetryCount in the configured connection string.
+    SqlTString connstr = ODBCTestUtils::ToSqlTStr("ConnectRetryCount=0;") +
+                         ODBCTestUtils::BuildConnectionString();
+    SQLTCHAR outStr[1024] = {};
+    SQLSMALLINT outLen = 0;
+    ASSERT_SQL_OK(
+        SQLDriverConnect(victim.dbc, nullptr, const_cast<SQLTCHAR*>(connstr.c_str()),
+                         static_cast<SQLSMALLINT>(connstr.size()), outStr,
+                         static_cast<SQLSMALLINT>(sizeof(outStr) / sizeof(SQLTCHAR)),
+                         &outLen, SQL_DRIVER_NOPROMPT),
+        SQL_HANDLE_DBC, victim.dbc);
+    victim.connected = true;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, victim.dbc, &victim.stmt), SQL_HANDLE_DBC,
+                  victim.dbc);
+
+    const std::string spid = GetStringScalar(victim.stmt, "SELECT @@SPID");
+    ASSERT_FALSE(spid.empty());
+    const std::string connect_time = GetStringScalar(
+        victim.stmt,
+        "SELECT CONVERT(varchar(30), connect_time, 121) "
+        "FROM sys.dm_exec_connections WHERE session_id = @@SPID");
+    ASSERT_FALSE(connect_time.empty());
+
+    ExecDirect("KILL " + spid);
+    SQLFreeStmt(stmt_, SQL_CLOSE);
+    // KILL returns before the session is gone. Wait for the server to drop
+    // this physical connection (SPIDs are reused, so match its connect_time).
+    const std::string remaining_sql =
+        "SELECT COUNT(*) FROM sys.dm_exec_connections WHERE session_id = " + spid +
+        " AND CONVERT(varchar(30), connect_time, 121) = '" + connect_time + "'";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::string remaining;
+    while ((remaining = GetStringScalar(stmt_, remaining_sql)) != "0" &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_EQ("0", remaining) << "the killed session's connection is still open";
+
+    const SqlTString select = ODBCTestUtils::ToSqlTStr("SELECT 1");
+    for (const char* call : {"first execute", "second execute"}) {
+        SCOPED_TRACE(call);
+        EXPECT_EQ(SQL_ERROR,
+                  SQLExecDirect(victim.stmt, const_cast<SQLTCHAR*>(select.c_str()), SQL_NTS));
+        EXPECT_EQ("08S01", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, victim.stmt));
+        SQLFreeStmt(victim.stmt, SQL_CLOSE);
+    }
 }

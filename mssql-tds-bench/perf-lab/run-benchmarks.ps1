@@ -236,8 +236,8 @@ try {
 # --- Toolchain ---
 # Reuse the repo's canonical rustup installer (the same script the real CI stages
 # use, shipped to the VM at .pipeline\scripts\) rather than a second, drifting
-# copy. It passes no --default-toolchain, so the repo's rust-toolchain.toml
-# (channel = "1.95") drives the version the benches build under, and it sets the
+# copy. It passes no --default-toolchain, so the channel in the repo's
+# rust-toolchain.toml drives the version the benches build under, and it sets the
 # cargo bin dir on the in-process PATH.
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host '>>> Installing Rust toolchain via .pipeline\scripts\InstallRustup.ps1...'
@@ -252,21 +252,16 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 
 # --- git (needed for the baseline worktree) ---
 # The Windows Server perf image (RUST-Win22-Sql25-1P) normally ships git, but
-# install it if absent: winget first, then Chocolatey as a fallback.
+# install it if absent using an already provisioned package manager.
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host '>>> git not found; installing...'
     if (Get-Command winget -ErrorAction SilentlyContinue) {
         winget install --id Git.Git -e --source winget `
             --accept-package-agreements --accept-source-agreements
-    } else {
-        if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-            Write-Host '>>> Installing Chocolatey...'
-            Set-ExecutionPolicy Bypass -Scope Process -Force
-            [System.Net.ServicePointManager]::SecurityProtocol = `
-                [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-            Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-        }
+    } elseif (Get-Command choco -ErrorAction SilentlyContinue) {
         choco install git -y --no-progress
+    } else {
+        throw 'git is missing; provision Git, winget, or Chocolatey in the perf image before running benchmarks'
     }
     # Refresh PATH so the freshly installed git resolves in this session.
     $env:PATH = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
@@ -422,38 +417,197 @@ function Invoke-Interleave {
 $CandidateSrc = Join-Path $RepoRoot 'mssql-tds'
 $StashedSrc   = Join-Path $RepoRoot '.mssql-tds-candidate'
 $BaselineTree = Join-Path ([System.IO.Path]::GetTempPath()) "perf-baseline-$([System.Guid]::NewGuid().ToString('N'))"
+
+# Windows PowerShell 5.1 (what the perf image ships) defaults Get-Content and Set-Content
+# to the active ANSI code page, which would transcode a manifest's non-ASCII characters
+# into bytes cargo cannot read as UTF-8. Manifests are always read and written as UTF-8
+# without a BOM, as the result files written further down already are.
+function Read-ManifestLines {
+    param([Parameter(Mandatory)][string] $Manifest)
+    [System.IO.File]::ReadAllLines($Manifest, [System.Text.Encoding]::UTF8)
+}
+
+function Write-ManifestLines {
+    param([Parameter(Mandatory)][string] $Manifest, [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Lines)
+    [System.IO.File]::WriteAllLines($Manifest, $Lines, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Read the [package] version from a Cargo manifest.
+function Get-PackageVersion {
+    param([Parameter(Mandatory)][string] $Manifest)
+    $inPkg = $false
+    foreach ($line in Read-ManifestLines $Manifest) {
+        if ($line -match '^\[') { $inPkg = $line -match '^\[package\]'; continue }
+        if ($inPkg -and $line -match '^version\s*=\s*"([^"]*)"') { return $Matches[1] }
+    }
+    return $null
+}
+
+# Rewrite the [package] version in a Cargo manifest.
+function Set-PackageVersion {
+    param([Parameter(Mandatory)][string] $Manifest, [Parameter(Mandatory)][string] $Version)
+    $inPkg = $false
+    $done  = $false
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
+        if ($line -match '^\[') { $inPkg = $line -match '^\[package\]'; $line; continue }
+        if ($inPkg -and -not $done -and $line -match '^version\s*=') { $done = $true; "version = `"$Version`""; continue }
+        $line
+    }
+    Write-ManifestLines $Manifest $lines
+}
+
+# Cargo resolves every workspace member, and every member's path dev-dependencies,
+# even for `cargo bench -p`. A current sibling crate (mssql-odbc, mssql-mock-tds, ...)
+# that requests an mssql-tds feature the pinned baseline lacks would fail the baseline
+# build. Both builds therefore see only the harness and mssql-tds. Dev-dependencies
+# never reach the bench binaries, so dropping them leaves the measured code unchanged.
+$WorkspaceManifest = Join-Path $RepoRoot 'Cargo.toml'
+$TdsManifest = Join-Path $CandidateSrc 'Cargo.toml'
+
+# Replace the [workspace] members array with the harness alone; Cargo adds mssql-tds as
+# its path dependency.
+function Set-WorkspaceMembers {
+    param([Parameter(Mandatory)][string] $Manifest)
+    $inWorkspace = $false
+    $skipping = $false
+    $replaced = 0
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
+        if ($skipping) { $skipping = $line -notmatch '\]'; continue }
+        if ($line -match '^\s*\[') { $inWorkspace = $line -match '^\[workspace\]\s*$' }
+        if ($inWorkspace -and $line -match '^members\s*=') {
+            'members = ["mssql-tds-bench"]'
+            $replaced++
+            $skipping = $line -notmatch '\]'
+            continue
+        }
+        $line
+    }
+    if ($replaced -ne 1) { throw "expected one [workspace] members array ($Manifest)" }
+    Write-ManifestLines $Manifest $lines
+}
+
+# Remove every [dev-dependencies] table, plain or target-specific.
+function Remove-DevDependencies {
+    param([Parameter(Mandatory)][string] $Manifest)
+    $skip = $false
+    $lines = foreach ($line in Read-ManifestLines $Manifest) {
+        if ($line -match '^\s*\[') { $skip = $line -match '^\[(target\..+\.)?dev-dependencies(\..+)?\]\s*$' }
+        if (-not $skip) { $line }
+    }
+    Write-ManifestLines $Manifest $lines
+}
+
+function Initialize-BenchWorkspace {
+    Set-WorkspaceMembers $WorkspaceManifest
+    Remove-DevDependencies $TdsManifest
+}
+
+# Byte-exact on-disk copies of the two manifests Initialize-BenchWorkspace rewrites, so
+# the originals stay recoverable even if restoring them fails or the process dies.
+function Backup-BenchManifests {
+    $dir = Join-Path ([System.IO.Path]::GetTempPath()) "perf-manifests-$([System.Guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    Copy-Item -LiteralPath $WorkspaceManifest -Destination (Join-Path $dir 'workspace.toml')
+    Copy-Item -LiteralPath $TdsManifest -Destination (Join-Path $dir 'mssql-tds.toml')
+    $dir
+}
+
+# Must follow Restore-CandidateSource so the candidate mssql-tds manifest is the one restored.
+# Attempts both manifests; on any failure keeps the backup and reports where it is.
+function Restore-BenchManifests {
+    param([Parameter(Mandatory)][string] $Backup)
+    $failed = @()
+    foreach ($pair in @(@('workspace.toml', $WorkspaceManifest), @('mssql-tds.toml', $TdsManifest))) {
+        try { Copy-Item -LiteralPath (Join-Path $Backup $pair[0]) -Destination $pair[1] -Force }
+        catch { $failed += $pair[1] }
+    }
+    if ($failed.Count -gt 0) {
+        throw "could not restore the perf manifests ($($failed -join ', ')); originals kept in $Backup."
+    }
+    Remove-Item -LiteralPath $Backup -Recurse -Force
+}
+
+# Stamp the candidate's version onto the baseline manifest. CARGO_PKG_VERSION is
+# compiled into the driver — DriverVersion::from_cargo_version() goes into the TDS login
+# packet and UserAgent::default().driver_version into the login metadata — so stamping
+# makes that compiled-in metadata IDENTICAL on both sides. That removes a difference
+# between the two builds rather than introducing one.
+function Sync-BaselineVersion {
+    $manifest = Join-Path $script:CandidateSrc 'Cargo.toml'
+    $cand = Get-PackageVersion (Join-Path $script:StashedSrc 'Cargo.toml')
+    $base = Get-PackageVersion $manifest
+    if (-not $cand -or -not $base) { throw 'could not read [package] version from the mssql-tds manifests.' }
+    if ($cand -ne $base) {
+        Write-Host ">>> Stamping candidate version $cand onto the baseline mssql-tds manifest (was $base)."
+        Set-PackageVersion $manifest $cand
+    }
+}
+
 function Set-BaselineSource {
     Move-Item $script:CandidateSrc $script:StashedSrc
     Copy-Item -Recurse (Join-Path $script:BaselineTree 'mssql-tds') $script:CandidateSrc
+    Sync-BaselineVersion
+    Remove-DevDependencies $TdsManifest
 }
+# Idempotent, and safe on every path that can reach the finally block. Both directories
+# are checked: a second call finds no stash, and a Copy-Item failure in Set-BaselineSource
+# leaves the stash present with no destination - where an unguarded Remove-Item would
+# throw ItemNotFoundException under ErrorActionPreference 'Stop' and strand the candidate
+# before Move-Item ever ran. (The bash side needs no such guard; rm -rf no-ops.)
 function Restore-CandidateSource {
-    Remove-Item -Recurse -Force $script:CandidateSrc
+    if (-not (Test-Path -LiteralPath $script:StashedSrc)) { return }
+    if (Test-Path -LiteralPath $script:CandidateSrc) { Remove-Item -Recurse -Force $script:CandidateSrc }
     Move-Item $script:StashedSrc $script:CandidateSrc
 }
 
-Write-Host '>>> Building candidate bench binaries (target/)...'
-Invoke-CompileBenches (Join-Path $RepoRoot 'target') 'candidate'
-$script:CandBins = Get-BenchBinaries (Join-Path $RepoRoot 'target')
-if ($script:CandBins.Count -eq 0) { throw 'no candidate bench binaries found' }
-
-Write-Host ">>> Adding baseline worktree for $BaselineCommit at $BaselineTree..."
-Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
-Write-Host '>>> Building baseline bench binaries (target-base/)...'
-Set-BaselineSource
-# finally, so a baseline compile failure cannot leave the checkout holding the
-# baseline source with the candidate stranded in the stash directory.
-try {
-    Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
-    $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base')
-} finally {
-    Restore-CandidateSource
-    git worktree remove --force $BaselineTree 2>&1 | Out-Null
+# A stash here means an earlier run died before restoring (only reachable outside the
+# lab, where the VM is rebuilt per run). Refuse rather than proceed: Move-Item moves
+# INTO an existing directory, so the live source would nest inside the stale stash and
+# the restore would then put the stale tree back without throwing - silent corruption.
+# Checked before anything is rewritten, so a refusal leaves nothing to clean up.
+function Confirm-NoStaleStash {
+    if (Test-Path -LiteralPath $StashedSrc) {
+        throw "$StashedSrc already exists - an earlier run did not finish restoring. Move the real mssql-tds source back out of it, remove it, then re-run."
+    }
 }
-if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
 
-# Warm-up once; interleaving keeps each candidate/baseline pair adjacent so one
-# warm-up is enough to prime SQL Server / the OS caches.
-Invoke-WarmupPass
+function Build-CandidateBenches {
+    Write-Host '>>> Building candidate bench binaries (target/)...'
+    Invoke-CompileBenches (Join-Path $RepoRoot 'target') 'candidate'
+    $script:CandBins = Get-BenchBinaries (Join-Path $RepoRoot 'target')
+    if ($script:CandBins.Count -eq 0) { throw 'no candidate bench binaries found' }
+}
+
+function Build-BaselineBenches {
+    Write-Host ">>> Adding baseline worktree for $BaselineCommit at $BaselineTree..."
+    Invoke-Native { git worktree add --detach $BaselineTree $BaselineCommit }
+    Write-Host '>>> Building baseline bench binaries (target-base/)...'
+    # Set-BaselineSource runs INSIDE the try: it is itself fallible (the version stamping
+    # can throw), and from the moment the source moves, any throw must still reach the
+    # finally. Restore-CandidateSource is a no-op until the stash exists.
+    try {
+        Set-BaselineSource
+        Invoke-CompileBenches (Join-Path $RepoRoot 'target-base') 'baseline'
+        $script:BaseBins = Get-BenchBinaries (Join-Path $RepoRoot 'target-base')
+    } finally {
+        Restore-CandidateSource
+        git worktree remove --force $BaselineTree 2>&1 | Out-Null
+    }
+    if ($script:BaseBins.Count -eq 0) { throw 'no baseline bench binaries found' }
+}
+
+Confirm-NoStaleStash
+$manifestBackup = Backup-BenchManifests
+try {
+    Initialize-BenchWorkspace
+    Build-CandidateBenches
+    Build-BaselineBenches
+    # Warm-up once; interleaving keeps each candidate/baseline pair adjacent so one
+    # warm-up is enough to prime SQL Server / the OS caches.
+    Invoke-WarmupPass
+} finally {
+    Restore-BenchManifests $manifestBackup
+}
 
 Write-Host '>>> Interleaving candidate/baseline per bench binary...'
 Write-CpuSample 'interleave-start'

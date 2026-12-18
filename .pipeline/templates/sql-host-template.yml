@@ -3,9 +3,8 @@
 # Defines a single x64 1ES "SQL host" job that boots a SQL Server docker
 # container, publishes its private-VNet endpoint to dependent test jobs via
 # a `sql-ready-<instanceId>` pipeline artifact, then blocks until those test
-# jobs publish their teardown sentinel artifacts (each named by the raw
-# sentinel name listed in expectedSentinels, e.g. Ubuntu24, build_arm), and
-# finally tears the container down in an always() step.
+# jobs finish and publish their teardown sentinels. A failed dependent job
+# also fails this job so a failed-jobs rerun brings the SQL host back.
 #
 # Why two-way artifact sentinels (and not ADO `dependsOn` + output vars):
 #   ADO will not start a `dependsOn`-linked job until the producer job
@@ -20,18 +19,23 @@
 # Caller contract:
 #   * The dependent test job must NOT add `dependsOn` on this job.
 #   * The dependent test job must call sql-host/poll-for-endpoint.sh with
-#     ARTIFACT_NAME='sql-ready-<instanceId>-$(System.StageAttempt)' before it
+#     ARTIFACT_NAME='sql-ready-<instanceId>-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)' before it
 #     tries to connect.
 #   * The dependent test job must publish a pipeline artifact whose name is
-#     '<sentinel>-$(System.StageAttempt)', where <sentinel> is listed in
-#     `expectedSentinels`, once it has finished using the SQL host (use
+#     '<sentinel>-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)', where <sentinel> is listed in
+#     `expectedConsumers`, once it has finished using the SQL host (use
 #     `condition: always()` so cancellations and failures still release the
 #     host). The `-$(System.StageAttempt)` suffix namespaces the rendezvous per
-#     stage attempt so reruns don't collide with or match prior attempts; this
-#     job appends the same suffix to `expectedSentinels` via SENTINEL_SUFFIX.
-#   * The SA password is derived deterministically from build context by
-#     sql-host/derive-sql-password.sh, so the same script must be invoked
-#     in the dependent test job to recompute the same value.
+#     stage attempt so reruns don't collide with or match prior attempts.
+#   * The stage must depend directly on successful InitializeValidation.
+#     Host and consumers map only its nonsecret SQL_CREDENTIAL_GENERATION,
+#     which isolates artifacts after reinitialization.
+#   * The dependent test job must set SENTINEL_ARTIFACT_NAME on the poll step
+#     to exactly the teardown artifact name it publishes. The poll script
+#     publishes an ephemeral RSA public key as `sql-key-<that name>`; this
+#     job's wait step encrypts its job-local sa password to that key and
+#     publishes `sql-cred-<that name>`. Fork PR builds receive no secret
+#     variables, so the password never crosses a job boundary as a variable.
 #
 # Cross-pool reachability assumption: the configured x64 pool and the ARM
 # pool that consumes the endpoint share a VNet, and the IP we publish is
@@ -40,9 +44,10 @@
 parameters:
   - name: instanceId
     type: string
-  - name: expectedSentinels
-    # Comma-separated list of pipeline-artifact names to wait for.
-    type: string
+  - name: expectedConsumers
+    # Each entry maps a teardown-sentinel base name to a stage-relative job
+    # timeline identifier. Matrix legs include their matrix key.
+    type: object
   - name: sqlImageTag
     type: string
     default: '2025-latest'
@@ -54,7 +59,12 @@ parameters:
     default: 'RUST-X64-WUS3'
   - name: poolImageOverride
     type: string
-    default: 'imageOverride -equals RUST-UBUSLIM'
+    default: 'imageOverride -equals RUST-AZL3'
+  - name: forceEncryption
+    # false matches the hosted macOS container, which runs without mssql.conf,
+    # so tests that expect login-only TLS behave the same over the VPN.
+    type: boolean
+    default: true
   - name: jobCondition
     # Job-level condition. Defaults to succeeded(); custom conditions must evaluate
     # to false when the pipeline is canceled so the SQL host does not remain running.
@@ -73,25 +83,23 @@ jobs:
       demands:
         - ${{ parameters.poolImageOverride }}
     variables:
+      SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
       INSTANCE_ID: ${{ parameters.instanceId }}
       SQL_IMAGE_TAG: ${{ parameters.sqlImageTag }}
-      EXPECTED_SENTINELS: ${{ parameters.expectedSentinels }}
+      EXPECTED_CONSUMERS: ${{ convertToJson(parameters.expectedConsumers) }}
       MAX_LIFETIME_MINUTES: ${{ parameters.maxLifetimeMinutes }}
     steps:
-      - bash: |
-          set -euo pipefail
-          bash .pipeline/scripts/sql-host/derive-sql-password.sh
-        displayName: 'Derive shared SQL_PASSWORD from build context'
-        workingDirectory: '$(Build.SourcesDirectory)'
-        env:
-          BUILD_BUILDID: $(Build.BuildId)
-          SYSTEM_COLLECTIONID: $(System.CollectionId)
+      # Job-local: consumers receive it only through the per-consumer key exchange
+      # in wait-for-teardown.sh.
+      - template: generate-sql-password-template.yml
+        parameters:
+          osType: Linux
 
       - task: DockerInstaller@0
         inputs:
           dockerVersion: '29.0.0'
 
-      - template: install-ubuntu-dependency.yaml
+      - template: install-host-dependency.yaml
         parameters:
           installAzCli: false
           installDocker: true
@@ -104,6 +112,7 @@ jobs:
         workingDirectory: '$(Build.SourcesDirectory)'
         env:
           SQL_PASSWORD: $(SQL_PASSWORD)
+          SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
           INSTANCE_ID: $(INSTANCE_ID)
           SQL_IMAGE_TAG: $(SQL_IMAGE_TAG)
           BUILD_ARTIFACTSTAGINGDIRECTORY: $(Build.ArtifactStagingDirectory)
@@ -116,6 +125,7 @@ jobs:
           # Use a non-standard port and let the published endpoint sentinel
           # propagate it to dependent test jobs.
           SQL_HOST_PORT: '14333'
+          SQL_FORCE_ENCRYPTION: ${{ iif(parameters.forceEncryption, 'true', 'false') }}
 
       - task: PublishPipelineArtifact@1
         displayName: 'Publish sql-ready sentinel (unblocks test jobs)'
@@ -125,24 +135,28 @@ jobs:
           # artifact name instead of colliding with the prior attempt's, and
           # the paired poll-for-endpoint reads this attempt's endpoint (not a
           # stale one). Consumers append the same $(System.StageAttempt).
-          artifact: 'sql-ready-$(INSTANCE_ID)-$(System.StageAttempt)'
+          artifact: 'sql-ready-$(INSTANCE_ID)-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
           publishLocation: 'pipeline'
 
       - script: |
           set -euo pipefail
           bash .pipeline/scripts/sql-host/wait-for-teardown.sh
-        displayName: 'Wait for test-completion sentinels'
+        displayName: 'Serve SQL credentials and monitor dependent jobs'
         workingDirectory: '$(Build.SourcesDirectory)'
         env:
-          EXPECTED_SENTINELS: $(EXPECTED_SENTINELS)
+          EXPECTED_CONSUMERS: $(EXPECTED_CONSUMERS)
           # Wait on this stage attempt's teardown sentinels (publishers suffix
           # their artifact names with the same value), so a rerun never matches
           # a previous attempt's leftover sentinels.
-          SENTINEL_SUFFIX: '-$(System.StageAttempt)'
+          SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          SQL_PASSWORD: $(SQL_PASSWORD)
+          AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
           BUILD_BUILDID: $(Build.BuildId)
           SYSTEM_COLLECTIONURI: $(System.CollectionUri)
           SYSTEM_TEAMPROJECT: $(System.TeamProject)
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
           MAX_LIFETIME_MINUTES: $(MAX_LIFETIME_MINUTES)
 
       - script: |

@@ -3,12 +3,13 @@
 
 use super::reader_writer::NetworkWriter;
 use crate::core::{CancelHandle, TdsResult};
-use crate::error::Error::TimeoutError;
+use crate::error::Error::{OperationCancelledError, TimeoutError};
 use crate::error::TimeoutErrorType;
 use crate::message::messages::{PacketStatusFlags, PacketType, ResetConnectionMode};
 use byteorder::{BigEndian, WriteBytesExt};
 use std::io::Cursor;
-use std::time::Instant;
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::event;
 
 /// Optimized batch write operations with manual overflow control.
@@ -97,18 +98,18 @@ pub struct PacketWriter<'a> {
     payload_cursor: Cursor<Vec<u8>>,
     packet_size: usize,
     is_first_packet: bool, // Note: Cannot just use packet_id because its value can rollover.
-    /// Set the instant a packet reaches the network. Distinct from
-    /// `is_first_packet`, which is cleared only after the write budget check and
-    /// the first-packet callback, so it still reads `true` on error paths where
-    /// the bytes are already gone.
-    any_packet_flushed: bool,
-    /// Whether the final packet of this message reached the network. Like
-    /// `any_packet_flushed`, set with the flush rather than after the checks that
+    /// A send was polled but has not completed successfully. Further writes
+    /// would append to a potentially partial packet or TLS record.
+    send_incomplete: bool,
+    send_attempted: bool,
+    /// Whether the final packet of this message reached the network. Set with
+    /// the flush rather than after the checks that
     /// follow it, so a budget expiry on the last packet cannot make a message the
     /// server holds in full look incomplete.
     message_complete: bool,
     start_time: Instant,
     max_timeout_sec: Option<u32>,
+    operation_deadline: Option<Instant>,
     cancel_handle: Option<CancelHandle>,
     /// Connection-reset request to set on the first packet of this message.
     /// Only honored for SQL Batch, RPC, and Transaction Manager messages.
@@ -119,6 +120,13 @@ pub struct PacketWriter<'a> {
     /// payload ended exactly on a packet boundary, leaving the buffer empty
     /// (issue #73).
     eom_pending: bool,
+    /// Whether any value written into this message lost a character to the
+    /// target collation's code page. Set by the narrow string serializers and
+    /// read by the send site once the message is built, so `mssql-odbc` can
+    /// report SQLSTATE `01000` under `SQL_COPT_SS_WARN_ON_CP_ERROR`. Carried
+    /// across [`PacketWriter::suspend`] so a data-at-execution message that
+    /// spans several calls does not forget a loss from an earlier one.
+    code_page_conversion_loss: bool,
 }
 
 /// Owned, detached state of an in-progress outgoing message, produced by
@@ -137,24 +145,48 @@ pub(crate) struct SuspendedMessage {
     payload_cursor: Cursor<Vec<u8>>,
     packet_size: usize,
     is_first_packet: bool,
-    any_packet_flushed: bool,
+    send_incomplete: bool,
+    send_attempted: bool,
     message_complete: bool,
     max_timeout_sec: Option<u32>,
     cancel_handle: Option<CancelHandle>,
     reset_mode: ResetConnectionMode,
     eom_pending: bool,
+    code_page_conversion_loss: bool,
 }
 
 impl SuspendedMessage {
-    /// `true` while no packet of this message has reached the network yet, so
-    /// the request can be abandoned locally without the server ever learning it
-    /// existed.
-    ///
-    /// Deliberately not `is_first_packet`: that is cleared only after the write
-    /// budget check and the first-packet callback, so a packet that landed and
-    /// then tripped either would still read as unsent.
+    pub(crate) fn check_cancellation(&self) -> TdsResult<()> {
+        if self.cancel_handle.as_ref().is_some_and(|handle| {
+            handle.has_settlement_budget() && handle.cancel_token.is_cancelled()
+        }) {
+            Err(OperationCancelledError("Request was cancelled".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn cancellation_deadline(&self) -> Option<tokio::time::Instant> {
+        self.cancel_handle
+            .as_ref()
+            .and_then(CancelHandle::configured_settlement_deadline)
+    }
+
+    /// A polled send may have written bytes even if cancellation prevented it
+    /// from completing. False proves the server never saw this message.
+    pub(crate) fn send_attempted(&self) -> bool {
+        self.send_attempted
+    }
+
+    /// An interrupted send may have written only part of a packet, even when
+    /// earlier packets completed. Neither IGNORE nor attention can repair it.
+    pub(crate) fn send_incomplete(&self) -> bool {
+        self.send_incomplete
+    }
+
+    /// No send was polled, so abandoning locally cannot strand server bytes.
     pub(crate) fn nothing_sent(&self) -> bool {
-        !self.any_packet_flushed
+        !self.send_attempted
     }
 
     /// `true` when the final packet reached the network, so the server holds the
@@ -190,6 +222,13 @@ impl SuspendedMessage {
         self.reset_mode
     }
 
+    /// Whether any value written into this message was written with a
+    /// substituted character. See
+    /// [`PacketWriter::note_code_page_conversion_loss`].
+    pub(crate) fn code_page_conversion_loss(&self) -> bool {
+        self.code_page_conversion_loss
+    }
+
     /// Discards an unsent message, returning any RESETCONNECTION request it was
     /// carrying to `network_writer`.
     ///
@@ -207,6 +246,10 @@ impl SuspendedMessage {
 }
 
 impl<'a> PacketWriter<'a> {
+    pub(crate) fn set_operation_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.operation_deadline = deadline.map(Instant::from_std);
+    }
+
     pub(crate) const PACKET_HEADER_SIZE: usize = 8;
 
     pub(crate) fn new(
@@ -245,14 +288,33 @@ impl<'a> PacketWriter<'a> {
             payload_cursor: buffer_cursor,
             packet_size,
             is_first_packet: true,
-            any_packet_flushed: false,
+            send_incomplete: false,
+            send_attempted: false,
             message_complete: false,
             start_time: Instant::now(),
             max_timeout_sec: effective_timeout,
+            operation_deadline: None,
             cancel_handle: cancel_handle.map(|handle| handle.child_handle()),
             reset_mode,
             eom_pending: false,
+            code_page_conversion_loss: false,
         }
+    }
+
+    /// Records that a value written into this message lost at least one
+    /// character to the target collation's code page.
+    ///
+    /// Sticky for the life of the message: one substituted character is enough
+    /// to warrant the diagnostic, and the send site reads the flag once, after
+    /// the whole message is built.
+    pub(crate) fn note_code_page_conversion_loss(&mut self) {
+        self.code_page_conversion_loss = true;
+    }
+
+    /// Whether any value in this message was written with a substituted
+    /// character. See [`Self::note_code_page_conversion_loss`].
+    pub(crate) fn code_page_conversion_loss(&self) -> bool {
+        self.code_page_conversion_loss
     }
 
     /// Detaches this writer's in-progress message state from the borrowed
@@ -272,20 +334,28 @@ impl<'a> PacketWriter<'a> {
     /// itself: [`resume`](Self::resume) always takes a fresh timestamp instead
     /// of restoring the suspended one (see its doc comment), so it is not
     /// carried in [`SuspendedMessage`].
-    pub(crate) fn suspend(self) -> SuspendedMessage {
+    pub(crate) fn suspend(mut self) -> SuspendedMessage {
+        self.take_message()
+    }
+
+    /// [`suspend`](Self::suspend) for a writer reachable only by reference.
+    /// Leaves the writer without a message; it must not be used again.
+    pub(crate) fn take_message(&mut self) -> SuspendedMessage {
         SuspendedMessage {
             packet_type: self.packet_type,
             max_payload_size: self.max_payload_size,
             packet_id: self.packet_id,
-            payload_cursor: self.payload_cursor,
+            payload_cursor: std::mem::take(&mut self.payload_cursor),
             packet_size: self.packet_size,
             is_first_packet: self.is_first_packet,
-            any_packet_flushed: self.any_packet_flushed,
+            send_incomplete: self.send_incomplete,
+            send_attempted: self.send_attempted,
             message_complete: self.message_complete,
             max_timeout_sec: self.max_timeout_sec,
-            cancel_handle: self.cancel_handle,
+            cancel_handle: self.cancel_handle.take(),
             reset_mode: self.reset_mode,
             eom_pending: self.eom_pending,
+            code_page_conversion_loss: self.code_page_conversion_loss,
         }
     }
 
@@ -309,13 +379,16 @@ impl<'a> PacketWriter<'a> {
             payload_cursor: state.payload_cursor,
             packet_size: state.packet_size,
             is_first_packet: state.is_first_packet,
-            any_packet_flushed: state.any_packet_flushed,
+            send_incomplete: state.send_incomplete,
+            send_attempted: state.send_attempted,
             message_complete: state.message_complete,
             start_time: Instant::now(),
             max_timeout_sec: state.max_timeout_sec,
+            operation_deadline: None,
             cancel_handle: state.cancel_handle,
             reset_mode: state.reset_mode,
             eom_pending: state.eom_pending,
+            code_page_conversion_loss: state.code_page_conversion_loss,
         }
     }
 
@@ -335,16 +408,40 @@ impl<'a> PacketWriter<'a> {
         self.populate_header_and_send(true, true).await
     }
 
+    /// Sends the message as one header-only packet, for a message type that
+    /// carries no data, such as ATTENTION (MS-TDS 2.2.3.1.1).
+    /// [`TdsPacketWriter::finalize`] sends nothing for a message without data.
+    pub(crate) async fn finalize_without_data(&mut self) -> TdsResult<()> {
+        debug_assert!(self.is_first_packet && self.position() == 0);
+        self.populate_header_and_send(true, false).await
+    }
+
     pub(crate) fn position(&self) -> i32 {
         (self.payload_cursor.position() - Self::PACKET_HEADER_SIZE as u64) as i32
     }
 
-    pub(crate) async fn write_fixed_bytes<const N: usize>(
-        &mut self,
-        bytes: &[u8; N],
-    ) -> TdsResult<()> {
+    /// Appends bytes the caller has proven end strictly before the packet
+    /// boundary (`has_space(len + 1)` for the whole run). Under that bound
+    /// every async writer would also have skipped its flush, so not awaiting
+    /// here cannot drop a send, cancellation check or EOM transition.
+    pub(crate) fn write_bytes_within_packet(&mut self, bytes: &[u8]) {
+        debug_assert!(self.has_space(bytes.len() + 1));
+        let _ = std::io::Write::write_all(&mut self.payload_cursor, bytes);
+    }
+
+    /// Discards what [`Self::write_bytes_within_packet`] appended since
+    /// `position`. Those writes cannot flush, so the buffer is the only state
+    /// they changed.
+    pub(crate) fn rewind_within_packet(&mut self, position: i32) {
+        debug_assert!((0..=self.position()).contains(&position));
+        let at = Self::PACKET_HEADER_SIZE + position as usize;
+        self.payload_cursor.get_mut().truncate(at);
+        self.payload_cursor.set_position(at as u64);
+    }
+
+    pub(crate) async fn write_fixed_bytes(&mut self, bytes: &[u8]) -> TdsResult<()> {
         // Keep exact-boundary sends on the ordinary overflow/cancellation path.
-        if self.has_space(N + 1) {
+        if self.has_space(bytes.len() + 1) {
             std::io::Write::write_all(&mut self.payload_cursor, bytes)?;
         } else {
             for &byte in bytes {
@@ -377,6 +474,44 @@ impl<'a> PacketWriter<'a> {
         Ok(())
     }
 
+    /// Records wire-visible accounting for a packet that has been sent or
+    /// atomically committed (MC-SMP 3.1.4.3). Shared between normal completion,
+    /// expiry/cancellation after commit, and drop reconciliation so every exit
+    /// leaves `PacketWriter` and `NetworkWriter` consistent.
+    fn account_committed_packet(
+        &mut self,
+        is_last_packet: bool,
+        is_ignore_packet: bool,
+        reset_mode: ResetConnectionMode,
+    ) {
+        self.send_attempted = true;
+        self.send_incomplete = false;
+        // Set before anything that can fail later: once these bytes are on the
+        // wire the server is mid-message, whatever the caller returns.
+        self.message_complete = is_last_packet && !is_ignore_packet;
+
+        // The header just written reached the wire, so any reset bit it carried
+        // is now the server's to acknowledge. An ignore packet asks the server
+        // to discard the message, so it is deliberately not recorded — treating
+        // it as carrying the reset could condemn a healthy session.
+        //
+        // Not recording is not enough on its own for a multi-packet message:
+        // packet #1 already recorded the dispatch, a later ignore packet does not
+        // undo it, and the server discards the whole message with the reset in
+        // it. Callers of `cancel_current_message` must hand the bit back —
+        // `TdsClient::rearm_withdrawn_reset` does so for both withdrawal paths.
+        if reset_mode != ResetConnectionMode::None && !is_ignore_packet {
+            self.network_writer.note_reset_dispatched();
+        }
+
+        self.is_first_packet = false;
+        self.packet_id = self.packet_id.wrapping_add(1);
+        // A non-final flush leaves the message unterminated; a final packet
+        // terminates it. `finalize` uses this to know whether it still needs to
+        // send a trailing EOM packet when the buffer ends empty.
+        self.eom_pending = !is_last_packet;
+    }
+
     /// Builds and sends a packet based on the current payload and the state of the message.
     ///
     /// # Arguments
@@ -385,12 +520,37 @@ impl<'a> PacketWriter<'a> {
     /// * `is_ignore_packet` - Flag indicating that the current message should be ignored by the
     ///   server. If this flag is set to true, the `is_last_packet` flag also must be set to true
     ///   as specified by the TDS protocol.
-    /// ```
     async fn populate_header_and_send(
         &mut self,
         is_last_packet: bool,
         is_ignore_packet: bool,
     ) -> TdsResult<()> {
+        struct AtomicSendGuard<'w, 'a> {
+            writer: &'w mut PacketWriter<'a>,
+            is_last_packet: bool,
+            is_ignore_packet: bool,
+            reset_mode: ResetConnectionMode,
+            saved_position: u64,
+            active: bool,
+        }
+
+        impl Drop for AtomicSendGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if self.writer.network_writer.take_last_send_committed() {
+                    self.writer.account_committed_packet(
+                        self.is_last_packet,
+                        self.is_ignore_packet,
+                        self.reset_mode,
+                    );
+                } else {
+                    self.writer.payload_cursor.set_position(self.saved_position);
+                }
+            }
+        }
+
         // If the ignore bit is set, it must be the end of the message per the protocol.
         assert!(is_last_packet || !is_ignore_packet);
 
@@ -426,48 +586,151 @@ impl<'a> PacketWriter<'a> {
             is_ignore_packet,
             reset_mode,
         );
-        let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
 
-        // Send the packet data. The write must complete fully — dropping a
-        // write future mid-flight leaves the TLS stream (especially SChannel
-        // on Windows) in an inconsistent internal state, which causes the
-        // next write to panic (issue #513). The timeout is checked *after*
-        // the write finishes so that the stream always remains in a clean
-        // state and attention packets can be sent safely on timeout.
-        let send_data_fut = CancelHandle::run_until_cancelled(
-            self.cancel_handle.as_ref(),
-            self.network_writer.send(data_slice),
-        );
-
-        send_data_fut.await?;
-
-        // Set before anything that can fail below: once these bytes are on the
-        // wire the server is mid-message, whatever this call returns.
-        self.any_packet_flushed = true;
-        self.message_complete = is_last_packet && !is_ignore_packet;
-
-        // The header just written reached the wire, so any reset bit it carried
-        // is now the server's to acknowledge. An ignore packet asks the server
-        // to discard the message, so it is deliberately not recorded — treating
-        // it as carrying the reset could condemn a healthy session.
-        //
-        // Not recording is not enough on its own for a multi-packet message:
-        // packet #1 already recorded the dispatch, a later ignore packet does not
-        // undo it, and the server discards the whole message with the reset in
-        // it. Callers of `cancel_current_message` must hand the bit back —
-        // `TdsClient::rearm_withdrawn_reset` does so for both withdrawal paths.
-        if reset_mode != ResetConnectionMode::None && !is_ignore_packet {
-            self.network_writer.note_reset_dispatched();
+        let handle = self.cancel_handle.as_ref();
+        if handle.is_some_and(|handle| handle.cancel_token.is_cancelled()) {
+            self.payload_cursor.set_position(saved_position);
+            return Err(OperationCancelledError("Request was cancelled".to_string()));
         }
-
-        // Check timeout after the write completes.
-        if let Some(max_timeout) = self.max_timeout_sec {
-            let elapsed = self.start_time.elapsed().as_secs();
-            if elapsed > max_timeout as u64 {
-                return Err(TimeoutError(TimeoutErrorType::String(
-                    "Timeout expired".to_string(),
-                )));
+        let deadline = self
+            .max_timeout_sec
+            .map(|seconds| self.start_time + Duration::from_secs(u64::from(seconds)));
+        let deadline = match (deadline, self.operation_deadline) {
+            (Some(write), Some(operation)) => Some(write.min(operation)),
+            (write, operation) => write.or(operation),
+        };
+        // The timer driver may not have observed expiry during synchronous work.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.payload_cursor.set_position(saved_position);
+            return Err(TimeoutError(TimeoutErrorType::String(
+                "Timeout expired".to_string(),
+            )));
+        }
+        // MC-SMP 3.1.4.3: the multiplexer writes a committed DATA frame whole, so
+        // a dropped send leaves the packet either fully committed or never sent.
+        let atomic = self.network_writer.atomic_packet_sends();
+        let elapsed = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
             }
+        };
+        let mut cancelled = false;
+        if atomic {
+            self.network_writer.begin_packet_send();
+            let mut guard = AtomicSendGuard {
+                writer: self,
+                is_last_packet,
+                is_ignore_packet,
+                reset_mode,
+                saved_position,
+                active: true,
+            };
+            let (outcome, local) = {
+                let writer = &mut *guard.writer;
+                let data_slice = &writer.payload_cursor.get_ref().as_slice()[..packet_length];
+                let handle = writer.cancel_handle.as_ref();
+                let send_data_fut = writer.network_writer.send(data_slice);
+                // Neither expiry nor cancellation waits for the packet: a committed
+                // frame goes out regardless, and an uncommitted one must not.
+                let sent = async {
+                    match handle {
+                        Some(handle) => {
+                            handle.cancel_token.run_until_cancelled(send_data_fut).await
+                        }
+                        None => Some(send_data_fut.await),
+                    }
+                };
+                // `local` marks this writer's own expiry or cancellation. A failure the
+                // send reports, such as the timeout an aborted driver gives every frame it
+                // still holds, means the packet may never be written.
+                tokio::select! {
+                    biased;
+                    () = elapsed => (Err(TimeoutError(TimeoutErrorType::String(
+                        "Timeout expired".to_string(),
+                    ))), true),
+                    sent = sent => match sent {
+                        Some(result) => (result, false),
+                        None => (
+                            Err(OperationCancelledError("Request was cancelled".to_string())),
+                            true,
+                        ),
+                    },
+                }
+            };
+            guard.active = false;
+            drop(guard);
+            let committed = self.network_writer.take_last_send_committed() || outcome.is_ok();
+            match outcome {
+                Ok(()) => {}
+                // Accounted below, where the expiry check reports it.
+                Err(TimeoutError(_)) if committed && local => {}
+                Err(OperationCancelledError(_)) if committed && local => cancelled = true,
+                Err(error) => {
+                    self.send_attempted |= committed;
+                    if !committed {
+                        self.payload_cursor.set_position(saved_position);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
+            let send_data_fut = async {
+                self.send_attempted = true;
+                self.send_incomplete = true;
+                self.network_writer.send(data_slice).await
+            };
+            if let Some(handle) = handle
+                && handle.has_settlement_budget()
+            {
+                tokio::pin!(send_data_fut);
+                tokio::select! {
+                    biased;
+                    () = elapsed => {
+                        // The write may have stopped inside a packet or TLS record.
+                        // Keep send_incomplete set so the caller retires the stream.
+                        return Err(TimeoutError(TimeoutErrorType::String(
+                            "Timeout expired".to_string(),
+                        )));
+                    }
+                    result = &mut send_data_fut => result?,
+                    () = handle.cancel_token.cancelled() => {
+                        cancelled = true;
+                        // Finish the same packet/TLS record within both deadlines.
+                        // On expiry send_incomplete stays set: no further write is safe.
+                        let cancellation_deadline =
+                            handle.settlement_deadline(std::time::Duration::ZERO);
+                        let completion_deadline = deadline
+                            .map_or(cancellation_deadline, |request| request.min(cancellation_deadline));
+                        tokio::time::timeout_at(
+                            completion_deadline,
+                            &mut send_data_fut,
+                        ).await.map_err(|_| OperationCancelledError(
+                            "Cancellation timed out completing the current packet".to_string(),
+                        ))??;
+                    }
+                }
+            } else if deadline.is_some() {
+                tokio::select! {
+                    biased;
+                    () = elapsed => return Err(TimeoutError(TimeoutErrorType::String(
+                        "Timeout expired".to_string(),
+                    ))),
+                    result = CancelHandle::run_until_cancelled(handle, send_data_fut) => result?,
+                }
+            } else {
+                CancelHandle::run_until_cancelled(handle, send_data_fut).await?;
+            }
+        }
+        let was_first_packet = self.is_first_packet;
+        self.account_committed_packet(is_last_packet, is_ignore_packet, reset_mode);
+
+        // A ready send wins the race; account for its bytes before reporting expiry.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(TimeoutError(TimeoutErrorType::String(
+                "Timeout expired".to_string(),
+            )));
         }
 
         event!(
@@ -476,6 +739,7 @@ impl<'a> PacketWriter<'a> {
             packet_length
         );
         use pretty_hex::PrettyHex;
+        let data_slice = &self.payload_cursor.get_ref().as_slice()[..packet_length];
         event!(
             tracing::Level::DEBUG,
             "Packet content: {:?}",
@@ -483,23 +747,17 @@ impl<'a> PacketWriter<'a> {
         );
 
         // Invoke the first-packet callback if needed.
-        if self.is_first_packet {
+        if was_first_packet {
             self.packet_type
                 .first_packet_callback(self.network_writer)
                 .await?;
-            self.is_first_packet = false;
         }
-
-        // Add the counter for the packet and increment by 1 for the next packet.
-        self.packet_id = self.packet_id.wrapping_add(1);
-
-        // A non-final flush leaves the message unterminated; a final packet
-        // terminates it. `finalize` uses this to know whether it still needs to
-        // send a trailing EOM packet when the buffer ends empty.
-        self.eom_pending = !is_last_packet;
 
         // Restore the cursor position.
         self.payload_cursor.set_position(saved_position);
+        if cancelled {
+            return Err(OperationCancelledError("Request was cancelled".to_string()));
+        }
         Ok(())
     }
 
@@ -610,8 +868,9 @@ impl TdsPacketWriter for PacketWriter<'_> {
     }
 
     async fn write_string_unicode_async(&mut self, value: &str) -> TdsResult<()> {
-        // Streaming UTF-16LE encoding: encodes and writes directly to buffer without intermediate Vec allocation
-        let mut utf16_iter = value.encode_utf16();
+        // A packet boundary may split a surrogate pair, or a code unit at an
+        // odd boundary.
+        let mut units = Utf16Units::new(value);
 
         loop {
             let packet_space_left = self.max_payload_size - self.position() as usize;
@@ -622,11 +881,12 @@ impl TdsPacketWriter for PacketWriter<'_> {
             if u16_units_available == 0 {
                 // Check if we have exactly 1 byte left - we can write the low byte of next u16
                 if packet_space_left == 1 {
-                    if let Some(u16_char) = utf16_iter.next() {
+                    if let Some(unit) = units.next_unit() {
+                        let [low, high] = unit.to_le_bytes();
                         // Write the low byte of the u16
-                        self.write_byte_async(u16_char as u8).await?;
+                        self.write_byte_async(low).await?;
                         // After flush, write the high byte
-                        self.write_byte_async((u16_char >> 8) as u8).await?;
+                        self.write_byte_async(high).await?;
                         continue;
                     } else {
                         // No more characters to write
@@ -640,26 +900,12 @@ impl TdsPacketWriter for PacketWriter<'_> {
                 continue;
             }
 
-            // Write as many u16 units as we can fit
-            let mut units_written = 0;
-            for _ in 0..u16_units_available {
-                if let Some(u16_char) = utf16_iter.next() {
-                    // Write u16 in little-endian directly to buffer
-                    self.write_u16_unchecked(u16_char);
-                    units_written += 1;
-                } else {
-                    // Finished writing all characters
-                    if units_written > 0 {
-                        // Check for overflow after batch write
-                        self.check_overflow().await?;
-                    }
-                    return Ok(());
-                }
-            }
-
-            // We filled the available space, check overflow and loop to flush
+            let units_written = units.write_le(&mut self.payload_cursor, u16_units_available);
             if units_written > 0 {
                 self.check_overflow().await?;
+            }
+            if units_written < u16_units_available {
+                return Ok(());
             }
         }
     }
@@ -741,6 +987,131 @@ impl TdsPacketWriterUnchecked for PacketWriter<'_> {
     }
 }
 
+/// A resumable UTF-16 encoder over `&str` that writes runs of units at once,
+/// widening ASCII spans without per-unit iteration. A supplementary character
+/// cut by the unit limit leaves its low surrogate pending for the next write.
+struct Utf16Units<'s> {
+    rest: &'s str,
+    pending_low: Option<u16>,
+}
+
+impl<'s> Utf16Units<'s> {
+    /// Units staged per buffer write; the stack buffer never outlives a sync call.
+    const STAGE_UNITS: usize = 256;
+    const ASCII_BLOCK: usize = 16;
+
+    fn new(value: &'s str) -> Self {
+        Self {
+            rest: value,
+            pending_low: None,
+        }
+    }
+
+    fn next_unit(&mut self) -> Option<u16> {
+        if let Some(low) = self.pending_low.take() {
+            return Some(low);
+        }
+        let ch = self.rest.chars().next()?;
+        self.rest = &self.rest[ch.len_utf8()..];
+        let mut buf = [0; 2];
+        let units = ch.encode_utf16(&mut buf);
+        self.pending_low = units.get(1).copied();
+        units.first().copied()
+    }
+
+    /// Writes up to `max_units` UTF-16LE units at the cursor and returns how
+    /// many were written; fewer than `max_units` means the text is exhausted.
+    fn write_le(&mut self, out: &mut Cursor<Vec<u8>>, max_units: usize) -> usize {
+        let mut stage = [0_u8; 2 * Self::STAGE_UNITS];
+        let mut written = 0;
+        while written < max_units {
+            let room = (max_units - written).min(Self::STAGE_UNITS);
+            let staged = self.stage_le(&mut stage[..2 * room]);
+            if staged == 0 {
+                break;
+            }
+            let _ = std::io::Write::write_all(out, &stage[..2 * staged]);
+            written += staged;
+            if staged < room {
+                break;
+            }
+        }
+        written
+    }
+
+    fn stage_le(&mut self, dst: &mut [u8]) -> usize {
+        let capacity = dst.len() / 2;
+        let mut staged = 0;
+        if capacity > 0
+            && let Some(low) = self.pending_low.take()
+        {
+            dst[..2].copy_from_slice(&low.to_le_bytes());
+            staged = 1;
+        }
+        while staged < capacity {
+            let bytes = self.rest.as_bytes();
+            let ascii = Self::ascii_prefix_len(&bytes[..bytes.len().min(capacity - staged)]);
+            for (unit, &byte) in dst[2 * staged..2 * (staged + ascii)]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&bytes[..ascii])
+            {
+                *unit = [byte, 0];
+            }
+            staged += ascii;
+            self.rest = &self.rest[ascii..];
+            if staged == capacity {
+                break;
+            }
+            let Some(ch) = self.rest.chars().next() else {
+                break;
+            };
+            self.rest = &self.rest[ch.len_utf8()..];
+            let mut units = [0; 2];
+            let units = ch.encode_utf16(&mut units);
+            dst[2 * staged..2 * staged + 2].copy_from_slice(&units[0].to_le_bytes());
+            staged += 1;
+            if let Some(&low) = units.get(1) {
+                if staged < capacity {
+                    dst[2 * staged..2 * staged + 2].copy_from_slice(&low.to_le_bytes());
+                    staged += 1;
+                } else {
+                    self.pending_low = Some(low);
+                }
+            }
+        }
+        staged
+    }
+
+    fn ascii_prefix_len(bytes: &[u8]) -> usize {
+        let mut len = 0;
+        while let Some(block) = bytes.get(len..len + Self::ASCII_BLOCK) {
+            if !block.is_ascii() {
+                break;
+            }
+            len += Self::ASCII_BLOCK;
+        }
+        len + bytes[len..]
+            .iter()
+            .take_while(|byte| byte.is_ascii())
+            .count()
+    }
+}
+
+/// Read-only access to the buffer the writer has accumulated, for tests that
+/// assert on serialized bytes without a server.
+///
+/// Gated on `test-util` as well as `test` so integration tests and downstream
+/// crates can reach it through [`crate::test_client_support`]; `io` is
+/// `pub(crate)`, so this stays crate-internal either way.
+#[cfg(any(test, feature = "test-util"))]
+impl PacketWriter<'_> {
+    pub(crate) fn get_payload(&self) -> Cursor<Vec<u8>> {
+        self.payload_cursor.clone()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::vec;
@@ -751,11 +1122,16 @@ pub(crate) mod tests {
     use async_trait::async_trait;
     use futures::executor::block_on;
 
-    // Expose copy of internal buffer in PacketWriter for tests in other modules.
-    impl PacketWriter<'_> {
-        pub(crate) fn get_payload(&self) -> Cursor<Vec<u8>> {
-            self.payload_cursor.clone()
-        }
+    /// How a [`MockNetworkWriter`] with atomic sends parks its `send`.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum CommitStall {
+        /// Never commits, like an `[MC-SMP]` send waiting for window credit.
+        BeforeCommit,
+        /// Commits, then waits, like an `[MC-SMP]` send flushing a committed frame.
+        AfterCommit,
+        /// Commits, then fails with the given error, as an `[MC-SMP]` driver that
+        /// aborted on another frame's deadline does every frame it still holds.
+        CommitThenFail(fn() -> crate::error::Error),
     }
 
     pub(crate) struct MockNetworkWriter {
@@ -763,6 +1139,13 @@ pub(crate) mod tests {
         pub(crate) data: Vec<u8>,
         pub(crate) reset_mode: ResetConnectionMode,
         pub(crate) reset_dispatched: bool,
+        blocking_send: Option<Duration>,
+        /// When `true` on a non-atomic writer, `send` parks pending to simulate
+        /// a byte-stream write cancelled mid-packet.
+        pend_non_atomic_send: bool,
+        /// `Some` makes sends atomic, as on an `[MC-SMP]` session.
+        atomic_stall: Option<CommitStall>,
+        committed: bool,
     }
 
     impl MockNetworkWriter {
@@ -772,6 +1155,24 @@ pub(crate) mod tests {
                 data: vec![],
                 reset_mode: ResetConnectionMode::None,
                 reset_dispatched: false,
+                blocking_send: None,
+                pend_non_atomic_send: false,
+                atomic_stall: None,
+                committed: false,
+            }
+        }
+
+        pub(crate) fn pending_non_atomic(size: u32) -> Self {
+            Self {
+                pend_non_atomic_send: true,
+                ..Self::new(size)
+            }
+        }
+
+        pub(crate) fn atomic(size: u32, stall: CommitStall) -> Self {
+            Self {
+                atomic_stall: Some(stall),
+                ..Self::new(size)
             }
         }
     }
@@ -780,9 +1181,37 @@ pub(crate) mod tests {
     impl NetworkWriter for MockNetworkWriter {
         #[allow(clippy::type_complexity, clippy::type_repetition_in_bounds)]
         async fn send(&mut self, _data: &[u8]) -> TdsResult<()> {
-            // No op
+            if let Some(stall) = self.atomic_stall {
+                if matches!(stall, CommitStall::BeforeCommit) {
+                    std::future::pending::<()>().await;
+                }
+                self.committed = true;
+                self.data.extend_from_slice(_data);
+                if let CommitStall::CommitThenFail(error) = stall {
+                    return Err(error());
+                }
+                std::future::pending::<()>().await;
+            }
+            if self.pend_non_atomic_send {
+                std::future::pending::<()>().await;
+            }
+            if let Some(duration) = self.blocking_send {
+                std::thread::sleep(duration);
+            }
             self.data.extend_from_slice(_data);
             Ok(())
+        }
+
+        fn atomic_packet_sends(&self) -> bool {
+            self.atomic_stall.is_some()
+        }
+
+        fn begin_packet_send(&mut self) {
+            self.committed = false;
+        }
+
+        fn take_last_send_committed(&mut self) -> bool {
+            std::mem::replace(&mut self.committed, false)
         }
 
         fn packet_size(&self) -> u32 {
@@ -790,7 +1219,7 @@ pub(crate) mod tests {
         }
 
         fn get_encryption_setting(&self) -> NegotiatedEncryptionSetting {
-            unimplemented!()
+            NegotiatedEncryptionSetting::NoEncryption
         }
 
         fn set_reset_mode(&mut self, mode: ResetConnectionMode) {
@@ -820,6 +1249,71 @@ pub(crate) mod tests {
         async fn disable_ssl(&mut self) -> TdsResult<()> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn send_attempt_survives_suspend_and_resume() {
+        let mut mock = MockNetworkWriter::new(512);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        block_on(writer.write_byte_async(0xAB)).unwrap();
+        let mut message = writer.suspend();
+        for _ in 0..2 {
+            assert!(!message.send_attempted());
+            assert!(!message.send_incomplete());
+            assert!(message.nothing_sent());
+            message = PacketWriter::resume(message, &mut mock).suspend();
+        }
+        let mut writer = PacketWriter::resume(message, &mut mock);
+        block_on(writer.finalize()).unwrap();
+        let mut message = writer.suspend();
+        for _ in 0..2 {
+            assert!(message.send_attempted());
+            assert!(!message.send_incomplete());
+            assert!(!message.nothing_sent());
+            message = PacketWriter::resume(message, &mut mock).suspend();
+        }
+        assert_eq!(mock.data.len(), 9);
+    }
+
+    /// The substitution verdict has to survive the suspend/resume cycle, and it
+    /// is the one message field with no observable effect on the bytes: a
+    /// data-at-execution message is suspended and resumed once per
+    /// `SQLPutData`, so dropping it from either half of the round trip would
+    /// silently forget a substitution made by an earlier chunk and the payload
+    /// would still look correct (AB#47598).
+    ///
+    /// Asserted across two cycles in both states, like
+    /// `send_attempt_survives_suspend_and_resume` above: once set it is sticky,
+    /// and a clean message must not acquire it.
+    #[test]
+    fn code_page_conversion_loss_survives_suspend_and_resume() {
+        let mut mock = MockNetworkWriter::new(512);
+
+        // A message that never substituted stays clean across the round trip.
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+        block_on(writer.write_byte_async(0xAB)).unwrap();
+        let mut message = writer.suspend();
+        for _ in 0..2 {
+            assert!(!message.code_page_conversion_loss());
+            message = PacketWriter::resume(message, &mut mock).suspend();
+        }
+
+        // Once noted, it rides every later suspend and resume.
+        let mut writer = PacketWriter::resume(message, &mut mock);
+        writer.note_code_page_conversion_loss();
+        assert!(writer.code_page_conversion_loss());
+        let mut message = writer.suspend();
+        for _ in 0..2 {
+            assert!(
+                message.code_page_conversion_loss(),
+                "a substitution from an earlier chunk must not be forgotten"
+            );
+            message = PacketWriter::resume(message, &mut mock).suspend();
+        }
+        assert!(
+            PacketWriter::resume(message, &mut mock).code_page_conversion_loss(),
+            "the resumed writer sees it too, not just the suspended state"
+        );
     }
 
     #[test]
@@ -1281,8 +1775,10 @@ pub(crate) mod tests {
         }
 
         let utf16_units = string_vec
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
             .collect::<Vec<u16>>();
 
         // get the utf18 value from string_vec
@@ -1492,8 +1988,10 @@ pub(crate) mod tests {
         let utf16_bytes = &buffer[8..18]; // "Hello" = 5 chars * 2 bytes = 10 bytes
 
         let utf16_units: Vec<u16> = utf16_bytes
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
             .collect();
 
         let decoded = String::from_utf16(&utf16_units).unwrap();
@@ -1540,8 +2038,10 @@ pub(crate) mod tests {
         }
 
         let utf16_units: Vec<u16> = string_vec
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes(chunk.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
             .collect();
 
         let decoded = String::from_utf16(&utf16_units).unwrap();
@@ -1738,56 +2238,740 @@ pub(crate) mod tests {
         assert_eq!(reassemble_payload(&mock.data), (0..16).collect::<Vec<u8>>());
     }
 
-    /// The budget is checked after the write, so `finalize`'s terminating packet
-    /// is on the wire before it can fail. Such a message needs cancelling, not
-    /// withdrawing: a second `EOM | IGNORE` would leave the server owing two
-    /// responses and the extra DONE for the next command.
-    #[test]
-    fn a_finalized_message_that_times_out_is_still_complete() {
-        let mut mock = MockNetworkWriter::new(16);
-        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, Some(1), None);
-        block_on(writer.write_async(&[0xABu8; 4])).unwrap();
-        writer.start_time = Instant::now() - std::time::Duration::from_secs(30);
+    #[tokio::test]
+    async fn expired_deadline_after_synchronous_work_does_not_send() {
+        for with_settlement in [false, true] {
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(3);
+            let mut mock = MockNetworkWriter::new(16);
+            let mut writer = PacketWriter::new(
+                PacketType::RpcRequest,
+                &mut mock,
+                Some(1),
+                with_settlement.then_some(&cancel),
+            );
+            writer.write_async(&[0xAB; 4]).await.unwrap();
+            // Keep the runtime's timer driver from observing expiry first.
+            std::thread::sleep(Duration::from_millis(1100));
 
-        let result = block_on(writer.finalize());
-        let message = writer.suspend();
-
-        assert!(result.is_err(), "the overrun budget must surface an error");
-        assert!(
-            mock.data[1] & (PacketStatusFlags::Eom as u8) != 0,
-            "the terminating packet reached the wire"
-        );
-        assert!(
-            message.message_complete(),
-            "a terminated message must not be withdrawn as if it were partial"
-        );
+            let result = writer.finalize().await;
+            let message = writer.suspend();
+            assert!(matches!(result, Err(TimeoutError(_))), "{result:?}");
+            assert!(message.nothing_sent());
+            assert!(!message.send_attempted());
+            assert!(!message.send_incomplete());
+            assert!(!message.message_complete());
+            assert!(mock.data.is_empty());
+        }
     }
 
-    /// The write budget is checked *after* the packet lands, so this error path
-    /// leaves bytes on the wire. `is_first_packet` is still `true` here - only
-    /// the flushed flag can tell the caller the server is mid-message, and
-    /// getting it wrong means the request is dropped instead of withdrawn.
-    #[test]
-    fn a_packet_that_lands_then_times_out_is_not_nothing_sent() {
+    #[tokio::test]
+    async fn completed_send_overrun_preserves_message_accounting() {
+        for (final_packet, with_settlement) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(3);
+            let mut mock = MockNetworkWriter::new(16);
+            mock.blocking_send = Some(Duration::from_millis(1100));
+            let mut writer = PacketWriter::new(
+                PacketType::RpcRequest,
+                &mut mock,
+                Some(1),
+                with_settlement.then_some(&cancel),
+            );
+            let result = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                writer.finalize().await
+            } else {
+                writer.write_async(&[0xAB; 9]).await
+            };
+            let message = writer.suspend();
+            assert!(matches!(result, Err(TimeoutError(_))), "{result:?}");
+            assert!(message.send_attempted());
+            assert!(!message.send_incomplete());
+            assert!(!message.nothing_sent());
+            assert_eq!(message.message_complete(), final_packet);
+            assert!(!mock.data.is_empty());
+            assert_eq!(
+                mock.data[1] & PacketStatusFlags::Eom as u8 != 0,
+                final_packet
+            );
+        }
+    }
+
+    /// An expired deadline must win before the final packet is sent, leaving no
+    /// partial message to withdraw.
+    #[tokio::test]
+    async fn an_expired_deadline_does_not_send_the_final_packet() {
         let mut mock = MockNetworkWriter::new(16);
         let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, Some(1), None);
+        writer.write_async(&[0xABu8; 4]).await.unwrap();
         writer.start_time = Instant::now() - std::time::Duration::from_secs(30);
 
-        let result = block_on(writer.write_async(&[0xABu8; 64]));
+        let result = writer.finalize().await;
         let message = writer.suspend();
 
         assert!(result.is_err(), "the overrun budget must surface an error");
         assert!(
-            !mock.data.is_empty(),
-            "the packet reached the wire before the budget was checked"
+            mock.data.is_empty(),
+            "the expired deadline must precede send"
+        );
+        assert!(!message.message_complete());
+        assert!(message.nothing_sent());
+    }
+
+    /// A ready write must not be polled after its deadline has expired.
+    #[tokio::test]
+    async fn an_expired_deadline_is_checked_before_polling_the_transport() {
+        let mut mock = MockNetworkWriter::new(16);
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, Some(1), None);
+        writer.start_time = Instant::now() - std::time::Duration::from_secs(30);
+
+        let result = writer.write_async(&[0xABu8; 64]).await;
+        let message = writer.suspend();
+
+        assert!(result.is_err(), "the overrun budget must surface an error");
+        assert!(
+            mock.data.is_empty(),
+            "the expired deadline must precede send"
         );
         assert!(
             message.is_first_packet,
             "the first-packet flag is still set on this path"
         );
-        assert!(
-            !message.nothing_sent(),
-            "a request the server has part of must be withdrawn, not discarded"
+        assert!(message.nothing_sent());
+    }
+
+    /// An `[MC-SMP]` packet is committed whole or not at all (MC-SMP 3.1.4.3), so
+    /// expiry and cancellation settle it from the commit record at once, even
+    /// with a cancellation budget, and never report a torn packet.
+    #[tokio::test(start_paused = true)]
+    async fn atomic_sends_settle_from_the_commit_record() {
+        for (stall, final_packet, cancelled) in [
+            (CommitStall::BeforeCommit, true, false),
+            (CommitStall::BeforeCommit, false, true),
+            (CommitStall::AfterCommit, false, false),
+            (CommitStall::AfterCommit, true, false),
+            (CommitStall::AfterCommit, true, true),
+        ] {
+            let mut cancel = CancelHandle::new();
+            cancel.set_cancel_timeout_secs(30);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            let mut writer =
+                PacketWriter::new(PacketType::RpcRequest, &mut mock, Some(1), Some(&cancel));
+            if cancelled {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    cancel.cancel();
+                });
+            }
+            let started = Instant::now();
+            let result = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                writer.finalize().await
+            } else {
+                writer.write_async(&[0xAB; 9]).await
+            };
+            let waited = started.elapsed();
+            let message = writer.suspend();
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            if cancelled {
+                assert!(
+                    matches!(result, Err(OperationCancelledError(_))),
+                    "{result:?}"
+                );
+                assert_eq!(waited, Duration::from_millis(100));
+            } else {
+                assert!(matches!(result, Err(TimeoutError(_))), "{result:?}");
+                assert_eq!(waited, Duration::from_secs(1));
+            }
+            assert!(!message.send_incomplete());
+            assert_eq!(message.nothing_sent(), !committed);
+            assert_eq!(message.message_complete(), committed && final_packet);
+            assert_eq!(message.is_first_packet, !committed);
+            assert_eq!(message.packet_id, if committed { 2 } else { 1 });
+            assert_eq!(message.eom_pending, committed && !final_packet);
+            let sent = match (committed, final_packet) {
+                (false, _) => 0,
+                (true, true) => 8 + 4,
+                (true, false) => 16,
+            };
+            assert_eq!(mock.data.len(), sent);
+        }
+    }
+
+    /// Dropping a pending atomic send future externally (e.g. via outer
+    /// `select!` or `timeout`) must still reconcile whether the underlying
+    /// transport committed the packet — including `message_complete`,
+    /// `is_first_packet`, `packet_id`, `eom_pending`, and reset-dispatch
+    /// accounting — whether the caller detaches with `take_message`/`suspend`
+    /// or drops the writer directly.
+    #[tokio::test]
+    async fn dropped_atomic_send_reconciles_committed_and_uncommitted_packets() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        // 1. First non-final packet via `write_async` (with RESETCONNECTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            poll_pending_then_drop(writer.write_async(&[0xAB; 9]));
+            let position_after_drop = writer.position();
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, committed, "{stall:?}");
+            assert_eq!(mock.take_reset_dispatched(), committed, "{stall:?}");
+            assert_eq!(mock.data.len(), if committed { 16 } else { 0 }, "{stall:?}");
+            if !committed {
+                assert_eq!(position_after_drop, 8, "{stall:?}");
+                message.abandon(&mut mock);
+                assert_eq!(mock.take_reset_mode(), ResetConnectionMode::Reset);
+            }
+        }
+
+        // 2. Single-packet EOM via `finalize` (with RESETCONNECTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut mock, None, None);
+            writer.write_async(&[0xCD; 4]).await.unwrap();
+            poll_pending_then_drop(writer.finalize());
+            let position_after_drop = writer.position();
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert!(!message.eom_pending, "{stall:?}");
+            assert_eq!(mock.take_reset_dispatched(), committed, "{stall:?}");
+            assert_eq!(mock.data.len(), if committed { 12 } else { 0 }, "{stall:?}");
+            if !committed {
+                assert_eq!(position_after_drop, 4, "{stall:?}");
+                message.abandon(&mut mock);
+                assert_eq!(mock.take_reset_mode(), ResetConnectionMode::Reset);
+            }
+        }
+
+        // 3. Multi-packet EOM via `finalize` after packet 1 already sent.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0xEF; 9]).await.unwrap();
+            let partial = writer.suspend();
+            assert!(mock.take_reset_dispatched());
+            assert_eq!(mock.data.len(), 16);
+
+            mock.atomic_stall = Some(stall);
+            let mut writer = PacketWriter::resume(partial, &mut mock);
+            poll_pending_then_drop(writer.finalize());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert!(!message.nothing_sent(), "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert!(!message.is_first_packet, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 3 } else { 2 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, !committed, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            assert_eq!(
+                mock.data.len(),
+                if committed { 16 + 9 } else { 16 },
+                "{stall:?}"
+            );
+        }
+
+        // 4. Header-only EOM via `finalize_without_data` (ATTENTION).
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(16, stall);
+            let mut writer = PacketWriter::new(PacketType::Attention, &mut mock, None, None);
+            poll_pending_then_drop(writer.finalize_without_data());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+            assert_eq!(message.is_first_packet, !committed, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 2 } else { 1 },
+                "{stall:?}"
+            );
+            assert!(!message.eom_pending, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            if committed {
+                assert_eq!(mock.data, crate::test_packet_support::ATTENTION_PACKET);
+            } else {
+                assert!(mock.data.is_empty());
+            }
+        }
+
+        // 5. EOM | IGNORE via `cancel_current_message` never marks message_complete
+        //    or reset_dispatched, even when dropped after commit.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0x11; 9]).await.unwrap();
+            let partial = writer.suspend();
+            assert!(mock.take_reset_dispatched());
+
+            mock.atomic_stall = Some(stall);
+            let mut writer = PacketWriter::resume(partial, &mut mock);
+            poll_pending_then_drop(writer.cancel_current_message());
+            let message = writer.suspend();
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert!(!message.nothing_sent(), "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+            assert!(!message.is_first_packet, "{stall:?}");
+            assert_eq!(
+                message.packet_id,
+                if committed { 3 } else { 2 },
+                "{stall:?}"
+            );
+            assert_eq!(message.eom_pending, !committed, "{stall:?}");
+            assert!(!mock.take_reset_dispatched(), "{stall:?}");
+            assert_eq!(
+                mock.data.len(),
+                if committed { 16 + 8 } else { 16 },
+                "{stall:?}"
+            );
+        }
+
+        // 6. Direct drop of `PacketWriter` (without calling `take_message` or
+        //    `suspend`) still reconciles reset dispatch and clears the commit flag.
+        let mut mock = MockNetworkWriter::atomic(16, CommitStall::AfterCommit);
+        mock.set_reset_mode(ResetConnectionMode::Reset);
+        {
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.write_async(&[0x22; 4]).await.unwrap();
+            poll_pending_then_drop(writer.finalize());
+        }
+        assert!(mock.take_reset_dispatched());
+        assert!(!mock.take_last_send_committed());
+        assert_eq!(mock.data.len(), 12);
+    }
+
+    /// Control for non-atomic byte-stream transports (`atomic_packet_sends() == false`):
+    /// dropping a pending send future mid-packet must still leave `send_incomplete()`
+    /// set so the caller retires the stream rather than attempting IGNORE or reuse.
+    #[tokio::test]
+    async fn dropped_non_atomic_send_marks_packet_incomplete() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        for final_packet in [false, true] {
+            let mut mock = MockNetworkWriter::pending_non_atomic(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                poll_pending_then_drop(writer.finalize());
+            } else {
+                poll_pending_then_drop(writer.write_async(&[0xAB; 9]));
+            }
+            let message = writer.take_message();
+            drop(writer);
+            assert!(message.send_incomplete(), "final_packet={final_packet}");
+            assert!(!message.nothing_sent(), "final_packet={final_packet}");
+            assert!(!message.message_complete(), "final_packet={final_packet}");
+            assert!(!mock.take_reset_dispatched(), "final_packet={final_packet}");
+        }
+    }
+
+    /// On a non-atomic byte stream, returning early before `send` because the
+    /// handle is already cancelled or the deadline has already expired must
+    /// restore `payload_cursor` to `saved_position` and send nothing.
+    #[tokio::test(start_paused = true)]
+    async fn non_atomic_pre_send_cancel_and_expiry_restore_cursor_position() {
+        for final_packet in [false, true] {
+            // 1. Pre-cancelled CancelHandle before send.
+            let cancel = CancelHandle::new();
+            let mut mock = MockNetworkWriter::new(16);
+            let mut writer =
+                PacketWriter::new(PacketType::SqlBatch, &mut mock, None, Some(&cancel));
+            let (result, expected_pos) = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                cancel.cancel();
+                (writer.finalize().await, 4)
+            } else {
+                cancel.cancel();
+                (writer.write_async(&[0xAB; 9]).await, 8)
+            };
+            assert!(
+                matches!(result, Err(OperationCancelledError(_))),
+                "cancel final={final_packet}: {result:?}"
+            );
+            assert_eq!(
+                writer.position(),
+                expected_pos,
+                "cancel final={final_packet}: payload cursor must be restored"
+            );
+            let message = writer.suspend();
+            assert!(mock.data.is_empty(), "cancel final={final_packet}");
+            assert!(message.nothing_sent(), "cancel final={final_packet}");
+
+            // 2. Already-expired deadline before send.
+            let mut mock = MockNetworkWriter::new(16);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, Some(1), None);
+            let (result, expected_pos) = if final_packet {
+                writer.write_async(&[0xCD; 4]).await.unwrap();
+                tokio::time::advance(Duration::from_secs(2)).await;
+                (writer.finalize().await, 4)
+            } else {
+                tokio::time::advance(Duration::from_secs(2)).await;
+                (writer.write_async(&[0xCD; 9]).await, 8)
+            };
+            assert!(
+                matches!(result, Err(TimeoutError(_))),
+                "expired final={final_packet}: {result:?}"
+            );
+            assert_eq!(
+                writer.position(),
+                expected_pos,
+                "expired final={final_packet}: payload cursor must be restored"
+            );
+            let message = writer.suspend();
+            assert!(mock.data.is_empty(), "expired final={final_packet}");
+            assert!(message.nothing_sent(), "expired final={final_packet}");
+        }
+    }
+
+    /// On a non-atomic byte stream, a synchronous send that finishes past the
+    /// deadline must still advance `is_first_packet`, `packet_id`, `eom_pending`,
+    /// and reset dispatch before returning `TimeoutError`, so a subsequent
+    /// `EOM | IGNORE` withdrawal continues the message with packet ID 2 and no
+    /// duplicate reset bit.
+    #[tokio::test]
+    async fn non_atomic_completed_send_past_deadline_advances_packet_accounting() {
+        for final_packet in [false, true] {
+            let mut mock = MockNetworkWriter::new(16);
+            mock.set_reset_mode(ResetConnectionMode::Reset);
+            mock.blocking_send = Some(Duration::from_millis(120));
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            writer.operation_deadline = Some(Instant::now() + Duration::from_millis(50));
+
+            let result = if final_packet {
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                writer.finalize().await
+            } else {
+                writer.write_async(&[0xAB; 9]).await
+            };
+            let message = writer.suspend();
+
+            assert!(
+                matches!(result, Err(TimeoutError(_))),
+                "final={final_packet}: {result:?}"
+            );
+            assert!(message.send_attempted(), "final={final_packet}");
+            assert!(!message.send_incomplete(), "final={final_packet}");
+            assert!(!message.nothing_sent(), "final={final_packet}");
+            assert_eq!(
+                message.message_complete(),
+                final_packet,
+                "final={final_packet}"
+            );
+            assert!(
+                !message.is_first_packet,
+                "final={final_packet}: committed packet must clear is_first_packet"
+            );
+            assert_eq!(
+                message.packet_id, 2,
+                "final={final_packet}: committed packet must advance packet_id"
+            );
+            assert_eq!(
+                message.eom_pending, !final_packet,
+                "final={final_packet}: eom_pending must reflect packet finality"
+            );
+            assert!(
+                mock.take_reset_dispatched(),
+                "final={final_packet}: committed first packet must record reset dispatch"
+            );
+
+            if !final_packet {
+                // Resuming the timed-out partial message to withdraw it (as
+                // `withdraw_sent_message` does) must emit EOM | IGNORE as packet 2
+                // without re-sending RESETCONNECTION.
+                mock.blocking_send = None;
+                let mut resumed = PacketWriter::resume(message, &mut mock);
+                resumed.cancel_current_message().await.unwrap();
+                assert_eq!(mock.data.len(), 16 + 8);
+                let ignore_header = &mock.data[16..24];
+                assert_eq!(
+                    ignore_header[1],
+                    PacketStatusFlags::Eom as u8 | PacketStatusFlags::Ignore as u8,
+                    "withdrawal packet must carry EOM | IGNORE without RESETCONNECTION"
+                );
+                assert_eq!(
+                    ignore_header[6], 2,
+                    "withdrawal packet must continue with packet_id 2"
+                );
+            }
+        }
+    }
+
+    /// A send that fails after committing its packet, as every frame an aborted
+    /// `[MC-SMP]` driver still holds does, reports that failure. Only this
+    /// writer's own expiry or cancellation leaves a committed packet for the
+    /// multiplexer to write whole.
+    #[tokio::test(start_paused = true)]
+    async fn an_atomic_send_failing_after_its_commit_is_not_taken_for_sent() {
+        fn driver_timeout() -> crate::error::Error {
+            TimeoutError(TimeoutErrorType::String(
+                "SMP physical write stalled past deadline".to_string(),
+            ))
+        }
+        fn foreign_cancellation() -> crate::error::Error {
+            OperationCancelledError("SMP send cancelled while flushing frame".to_string())
+        }
+        for failure in [driver_timeout as fn() -> _, foreign_cancellation] {
+            for (timeout, with_cancel) in [(None, false), (Some(30), false), (None, true)] {
+                let cancel = CancelHandle::new();
+                let mut mock = MockNetworkWriter::atomic(16, CommitStall::CommitThenFail(failure));
+                let mut writer = PacketWriter::new(
+                    PacketType::SqlBatch,
+                    &mut mock,
+                    timeout,
+                    with_cancel.then_some(&cancel),
+                );
+                writer.write_async(&[0xAB; 4]).await.unwrap();
+                let started = Instant::now();
+                let result = writer.finalize().await;
+                let case = format!("{:?}, timeout {timeout:?}, cancel {with_cancel}", failure());
+                assert_eq!(started.elapsed(), Duration::ZERO, "{case}");
+                assert_eq!(
+                    std::mem::discriminant(&result.unwrap_err()),
+                    std::mem::discriminant(&failure()),
+                    "{case}"
+                );
+                let message = writer.suspend();
+                assert!(!message.message_complete(), "{case}");
+                assert!(!message.nothing_sent(), "{case}: the frame was committed");
+            }
+        }
+    }
+
+    /// The per-unit encoder `write_string_unicode_async` replaced, kept as its
+    /// differential oracle.
+    async fn write_string_unicode_reference(
+        writer: &mut PacketWriter<'_>,
+        value: &str,
+    ) -> TdsResult<()> {
+        let mut utf16_iter = value.encode_utf16();
+        loop {
+            let packet_space_left = writer.max_payload_size - writer.position() as usize;
+            let u16_units_available = packet_space_left / 2;
+            if u16_units_available == 0 {
+                if packet_space_left == 1 {
+                    if let Some(u16_char) = utf16_iter.next() {
+                        writer.write_byte_async(u16_char as u8).await?;
+                        writer.write_byte_async((u16_char >> 8) as u8).await?;
+                        continue;
+                    } else {
+                        return Ok(());
+                    }
+                }
+                writer.populate_header_and_send(false, false).await?;
+                writer
+                    .payload_cursor
+                    .set_position(PacketWriter::PACKET_HEADER_SIZE as u64);
+                continue;
+            }
+            let mut units_written = 0;
+            for _ in 0..u16_units_available {
+                if let Some(u16_char) = utf16_iter.next() {
+                    writer.write_u16_unchecked(u16_char);
+                    units_written += 1;
+                } else {
+                    if units_written > 0 {
+                        writer.check_overflow().await?;
+                    }
+                    return Ok(());
+                }
+            }
+            if units_written > 0 {
+                writer.check_overflow().await?;
+            }
+        }
+    }
+
+    /// The packet count and buffered payload after the string, and the wire
+    /// bytes after `finalize`. Together they pin packet boundaries, including
+    /// an eager send on an exact fill.
+    fn encode_with(
+        packet_size: u32,
+        prefix: usize,
+        value: &str,
+        reference: bool,
+    ) -> (u8, usize, Vec<u8>, Vec<u8>) {
+        let mut mock = MockNetworkWriter::new(packet_size);
+        let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+        let filler: Vec<u8> = (0..prefix).map(|index| index as u8 | 0x80).collect();
+        block_on(writer.write_async(&filler)).unwrap();
+        if reference {
+            block_on(write_string_unicode_reference(&mut writer, value)).unwrap();
+        } else {
+            block_on(writer.write_string_unicode_async(value)).unwrap();
+        }
+        let packet_id = writer.packet_id;
+        let position = writer.payload_cursor.position() as usize;
+        let payload = writer.payload_cursor.get_ref();
+        let buffered = payload[..position.min(payload.len())].to_vec();
+        block_on(writer.finalize()).unwrap();
+        (packet_id, position, buffered, mock.data)
+    }
+
+    fn assert_encode_matches_reference(packet_size: u32, prefix: usize, value: &str) {
+        assert_eq!(
+            encode_with(packet_size, prefix, value, false),
+            encode_with(packet_size, prefix, value, true),
+            "packet {packet_size} prefix {prefix} value {value:?}"
         );
+    }
+
+    const ENCODE_PACKET_SIZES: [u32; 5] = [512, 513, 517, 4096, 16250];
+
+    fn encode_prefixes(packet_size: u32) -> Vec<usize> {
+        let max = packet_size as usize - PacketWriter::PACKET_HEADER_SIZE;
+        vec![0, 1, 2, 3, max - 3, max - 2, max - 1, max]
+    }
+
+    #[test]
+    fn bulk_utf16_encode_matches_per_unit_encode_for_ascii() {
+        for packet_size in ENCODE_PACKET_SIZES {
+            let max = packet_size as usize - PacketWriter::PACKET_HEADER_SIZE;
+            let mut lengths: Vec<usize> = (0..=40).collect();
+            for packets in 1..=4 {
+                let units = packets * max / 2;
+                lengths.extend(units.saturating_sub(3)..=units + 3);
+            }
+            lengths.extend([70_000, 16_384]);
+            for prefix in encode_prefixes(packet_size) {
+                for &len in &lengths {
+                    let value: String = (0..len).map(|i| (b'!' + (i % 90) as u8) as char).collect();
+                    assert_encode_matches_reference(packet_size, prefix, &value);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_utf16_encode_matches_per_unit_encode_at_every_boundary() {
+        for packet_size in ENCODE_PACKET_SIZES {
+            let max = packet_size as usize - PacketWriter::PACKET_HEADER_SIZE;
+            for prefix in [0, 1, 2, 3] {
+                let edge = (max - prefix) / 2;
+                let leads = (0..=40)
+                    .chain(250..=260)
+                    .chain(edge - 3..=edge + 3)
+                    .chain(edge + max / 2 - 3..=edge + max / 2 + 3);
+                for lead in leads {
+                    for special in [
+                        "😀",
+                        "é",
+                        "東",
+                        "\u{7f}",
+                        "\u{80}",
+                        "\u{ffff}",
+                        "\u{10ffff}",
+                    ] {
+                        let value = format!("{}{special}{}", "a".repeat(lead), "b".repeat(300));
+                        assert_encode_matches_reference(packet_size, prefix, &value);
+                        let value = format!("{}{special}", "a".repeat(lead));
+                        assert_encode_matches_reference(packet_size, prefix, &value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deterministic generator for randomized wire-equivalence tests.
+    pub(crate) struct SplitMix64(pub(crate) u64);
+
+    impl SplitMix64 {
+        pub(crate) fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        pub(crate) fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    #[test]
+    fn bulk_utf16_encode_matches_per_unit_encode_for_mixed_text() {
+        const ALPHABET: &[&str] = &["a", "\u{7f}", "\u{80}", "é", "東", "😀", "\u{10ffff}", "\0"];
+        let mut rng = SplitMix64(0x7574_6631_362D_7772);
+        for packet_size in ENCODE_PACKET_SIZES {
+            let max = packet_size as usize - PacketWriter::PACKET_HEADER_SIZE;
+            for _ in 0..400 {
+                let len = rng.below(3 * max);
+                let value: String = (0..len)
+                    .map(|_| match rng.below(4) {
+                        0 => ALPHABET[rng.below(ALPHABET.len())],
+                        _ => "x",
+                    })
+                    .collect();
+                let prefixes = encode_prefixes(packet_size);
+                let prefix = prefixes[rng.below(prefixes.len())];
+                assert_encode_matches_reference(packet_size, prefix, &value);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_string_flushes_a_full_packet_like_per_unit_encode() {
+        for packet_size in ENCODE_PACKET_SIZES {
+            let max = packet_size as usize - PacketWriter::PACKET_HEADER_SIZE;
+            for prefix in [max, max - 1] {
+                let (_, position, _, _) = encode_with(packet_size, prefix, "", false);
+                assert_eq!(position == PacketWriter::PACKET_HEADER_SIZE, prefix == max);
+                assert_encode_matches_reference(packet_size, prefix, "");
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_utf16_encode_does_not_grow_the_future() {
+        let mut mock = MockNetworkWriter::new(512);
+        let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+        let bulk = size_of_val(&writer.write_string_unicode_async("x"));
+        let reference = size_of_val(&write_string_unicode_reference(&mut writer, "x"));
+        assert!(bulk <= reference, "bulk {bulk} > reference {reference}");
     }
 }

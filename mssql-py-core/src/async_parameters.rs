@@ -1,15 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use mssql_tds::core::TdsResult;
+use mssql_tds::datatypes::sql_json::SqlJson;
+use mssql_tds::datatypes::sql_string::SqlString;
 use mssql_tds::datatypes::sql_tvp::{TvpColumnDef, TvpTableData, TvpTypeName};
 use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
 use mssql_tds::datatypes::sqltypes::SqlType;
+use mssql_tds::error::Error;
 use mssql_tds::message::parameters::rpc_parameters::{RpcParameter, StatusFlags};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
-use crate::types::{ParameterHint, null_sql_type, py_to_sql_type, py_to_sql_type_with_hint};
+use crate::async_tvp::{PyStreamingTableValuedParameter, StreamingTvp};
+use crate::json::JsonSnapshot;
+use crate::types::{ParameterHint, py_to_sql_type, py_to_sql_type_with_hint, tvp_column_sql_type};
 
 /// Comparable SQL declaration metadata used to decide whether a prepared
 /// statement can be reused with a new set of bound values.
@@ -54,6 +60,15 @@ pub(crate) enum ParameterMetadata {
         /// SQL schema containing the table type.
         schema: String,
         /// Unqualified table type name.
+        name: String,
+    },
+    /// A CLR user-defined type declaration identified by server type name.
+    Udt {
+        /// Database qualifying the type; `None` when the name is unqualified.
+        catalog: Option<String>,
+        /// Schema qualifying the type; `None` when the name is unqualified.
+        schema: Option<String>,
+        /// Unqualified UDT name.
         name: String,
     },
 }
@@ -124,6 +139,7 @@ fn sql_type_metadata(value: &SqlType) -> ParameterMetadata {
         },
         SqlType::Text(_) => ParameterMetadata::Scalar("text"),
         SqlType::NText(_) => ParameterMetadata::Scalar("ntext"),
+        SqlType::Image(_) => ParameterMetadata::Scalar("image"),
         SqlType::Json(_) => ParameterMetadata::Scalar("json"),
         SqlType::Xml(_) => ParameterMetadata::Scalar("xml"),
         SqlType::Uuid(_) => ParameterMetadata::Scalar("uniqueidentifier"),
@@ -137,6 +153,19 @@ fn sql_type_metadata(value: &SqlType) -> ParameterMetadata {
                 .schema_name
                 .clone()
                 .unwrap_or_else(|| "dbo".to_string()),
+            name: type_name.type_name.clone(),
+        },
+        // Absent parts stay absent, unlike the TVP arm above: the UDT
+        // declaration omits them too, so `Point` and `dbo.Point` are different
+        // declarations and must not share a prepared statement.
+        //
+        // Empty folds to absent because `format_udt_sql_name` filters empties
+        // before choosing its branch, so `Some("")` and `None` render the same
+        // declaration; keying them apart would miss the cache and re-prepare
+        // identical SQL.
+        SqlType::Udt(type_name, _) => ParameterMetadata::Udt {
+            catalog: type_name.db_name.clone().filter(|s| !s.is_empty()),
+            schema: type_name.schema_name.clone().filter(|s| !s.is_empty()),
             name: type_name.type_name.clone(),
         },
     }
@@ -220,7 +249,10 @@ impl PyTableValuedParameter {
 }
 
 /// Validates and normalizes a possibly schema-qualified TVP type name.
-fn parse_tvp_type_name(type_name: String, schema: Option<String>) -> PyResult<TvpTypeName> {
+pub(crate) fn parse_tvp_type_name(
+    type_name: String,
+    schema: Option<String>,
+) -> PyResult<TvpTypeName> {
     let parts = type_name.split('.').collect::<Vec<_>>();
     let (schema_name, type_name) = match (schema, parts.as_slice()) {
         (Some(schema), [type_name]) => (Some(schema), *type_name),
@@ -269,12 +301,10 @@ fn build_tvp_table(columns: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyRes
                 "TVP columns do not support UDT, TEXT, or NTEXT input types",
             ));
         }
-        let mut column = TvpColumnDef::new(
-            null_sql_type(*hint).map_err(|error| PyValueError::new_err(error.to_string()))?,
+        column_defs.push(
+            tvp_column_definition(*hint)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
         );
-        column.precision = hint.precision();
-        column.scale = hint.scale();
-        column_defs.push(column);
     }
 
     let mut converted_rows = Vec::new();
@@ -291,15 +321,116 @@ fn build_tvp_table(columns: &Bound<'_, PyAny>, rows: &Bound<'_, PyAny>) -> PyRes
         let converted = cells
             .iter()
             .zip(&hints)
-            .map(|(cell, hint)| {
-                py_to_sql_type_with_hint(cell, *hint)
-                    .map_err(|error| PyTypeError::new_err(error.to_string()))
+            .zip(&column_defs)
+            .enumerate()
+            .map(|(column_index, ((cell, hint), column))| {
+                let value = if cell.is_none() {
+                    Ok(column.column_type.clone())
+                } else {
+                    tvp_cell_sql_type(cell, *hint, &column.column_type)
+                }
+                .map_err(|error| PyTypeError::new_err(error.to_string()))?;
+                validate_tvp_cell_length(row_index, column_index, &column.column_type, &value)?;
+                validate_tvp_cell_temporal_scale(row_index, column_index, column, &value)?;
+                Ok(value)
             })
             .collect::<PyResult<Vec<_>>>()?;
         converted_rows.push(converted);
     }
 
     Ok(TvpTableData::new(column_defs, converted_rows))
+}
+
+pub(crate) fn tvp_cell_sql_type(
+    cell: &Bound<'_, PyAny>,
+    hint: ParameterHint,
+    column_type: &SqlType,
+) -> TdsResult<SqlType> {
+    let narrow_value = || {
+        cell.extract::<String>()
+            .map(SqlString::from_utf8_string)
+            .map_err(|error| {
+                Error::UsageError(format!("Failed to convert parameter to string: {error}"))
+            })
+    };
+
+    match column_type {
+        SqlType::Char(_, declared) => Ok(SqlType::Char(Some(narrow_value()?), *declared)),
+        SqlType::Varchar(_, declared) => Ok(SqlType::Varchar(Some(narrow_value()?), *declared)),
+        SqlType::VarcharMax(_) => Ok(SqlType::VarcharMax(Some(narrow_value()?))),
+        _ => py_to_sql_type_with_hint(cell, hint),
+    }
+}
+
+pub(crate) fn validate_tvp_cell_length(
+    row_index: usize,
+    column_index: usize,
+    column_type: &SqlType,
+    cell_type: &SqlType,
+) -> PyResult<()> {
+    let mismatch = match (column_type, cell_type) {
+        (SqlType::NChar(_, declared), SqlType::NChar(_, actual)) if actual > declared => {
+            Some(("NCHAR", u32::from(*declared), u32::from(*actual)))
+        }
+        (SqlType::NVarchar(_, declared), SqlType::NVarchar(_, actual)) if actual > declared => {
+            Some(("NVARCHAR", u32::from(*declared), u32::from(*actual)))
+        }
+        (SqlType::NVarchar(_, declared), SqlType::NVarcharMax(Some(value))) => Some((
+            "NVARCHAR",
+            u32::from(*declared),
+            value.to_utf8_string().encode_utf16().count() as u32,
+        )),
+        (SqlType::Binary(_, declared), SqlType::Binary(_, actual)) if actual > declared => {
+            Some(("BINARY", u32::from(*declared), u32::from(*actual)))
+        }
+        (SqlType::VarBinary(_, declared), SqlType::VarBinary(_, actual)) if actual > declared => {
+            Some(("VARBINARY", u32::from(*declared), u32::from(*actual)))
+        }
+        (SqlType::VarBinary(_, declared), SqlType::VarBinaryMax(Some(value))) => {
+            Some(("VARBINARY", u32::from(*declared), value.len() as u32))
+        }
+        _ => None,
+    };
+
+    if let Some((type_name, declared, actual)) = mismatch {
+        return Err(PyTypeError::new_err(format!(
+            "TVP row {row_index} column {column_index} value length {actual} exceeds declared {type_name}({declared}) capacity"
+        )));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_tvp_cell_temporal_scale(
+    row_index: usize,
+    column_index: usize,
+    column: &TvpColumnDef,
+    cell_type: &SqlType,
+) -> PyResult<()> {
+    let Some(scale) = column.scale else {
+        return Ok(());
+    };
+    let time_nanoseconds = match cell_type {
+        SqlType::Time(Some(value)) => value.time_nanoseconds,
+        SqlType::DateTime2(Some(value)) => value.time.time_nanoseconds,
+        SqlType::DateTimeOffset(Some(value)) => value.datetime2.time.time_nanoseconds,
+        _ => return Ok(()),
+    };
+    let scale_factor = 10_u64.pow(u32::from(7 - scale));
+    if !time_nanoseconds.is_multiple_of(scale_factor) {
+        return Err(PyTypeError::new_err(format!(
+            "TVP row {row_index} column {column_index} temporal value cannot be represented at scale {scale}"
+        )));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn tvp_column_definition(hint: ParameterHint) -> TdsResult<TvpColumnDef> {
+    let mut column = TvpColumnDef::new(tvp_column_sql_type(hint)?);
+    column.precision = hint.precision();
+    column.scale = hint.scale();
+    Ok(column)
 }
 
 /// Lexer state for [`rewrite_placeholders`].
@@ -355,25 +486,26 @@ pub(crate) fn bind_parameters(
     operation: String,
     parameters: &Bound<'_, PyTuple>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     if parameters.len() == 1 {
         let parameter = parameters.get_item(0)?;
         if let Ok(values) = parameter.cast::<PyDict>() {
-            return bind_named(operation, values, hints);
+            return bind_named(operation, values, hints, streams);
         }
         if let Ok(values) = parameter.cast::<PyTuple>() {
-            return bind_positional(operation, values.iter(), hints);
+            return bind_positional(operation, values.iter(), hints, streams);
         }
         if let Ok(values) = parameter.cast::<PyList>() {
-            return bind_positional(operation, values.iter(), hints);
+            return bind_positional(operation, values.iter(), hints, streams);
         }
         if parameter.get_type().name()? == "Row" {
             let values = parameter.try_iter()?.collect::<PyResult<Vec<_>>>()?;
-            return bind_positional(operation, values.into_iter(), hints);
+            return bind_positional(operation, values.into_iter(), hints, streams);
         }
     }
 
-    bind_positional(operation, parameters.iter(), hints)
+    bind_positional(operation, parameters.iter(), hints, streams)
 }
 
 /// Rewritten SQL and placeholder metadata reused for every ExecuteMany row.
@@ -504,6 +636,7 @@ fn bind_positional<'py>(
     operation: String,
     values: impl Iterator<Item = Bound<'py, PyAny>>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     let values = values.collect::<Vec<_>>();
     let (operation, names) = rewrite_placeholders(&operation, false)?;
@@ -520,10 +653,11 @@ fn bind_positional<'py>(
         .zip(values)
         .enumerate()
         .map(|(index, (placeholder, value))| {
-            rpc_parameter(
+            execute_parameter(
                 placeholder.rpc_name,
                 &value,
                 hints.and_then(|hints| hints.get(index)),
+                streams,
             )
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -536,6 +670,7 @@ fn bind_named(
     operation: String,
     values: &Bound<'_, PyDict>,
     hints: Option<&[ParameterHint]>,
+    streams: &mut Vec<StreamingTvp>,
 ) -> PyResult<(String, Vec<RpcParameter>, Vec<ParameterMetadata>)> {
     let (operation, names) = rewrite_placeholders(&operation, true)?;
     if names.is_empty() && !values.is_empty() {
@@ -556,10 +691,11 @@ fn bind_named(
             let value = values
                 .get_item(&source_name)?
                 .ok_or_else(|| PyKeyError::new_err(source_name.clone()))?;
-            rpc_parameter(
+            execute_parameter(
                 placeholder.rpc_name,
                 &value,
                 hints.and_then(|hints| hints.get(index)),
+                streams,
             )
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -579,6 +715,42 @@ fn validate_hint_count(hints: Option<&[ParameterHint]>, parameter_count: usize) 
     Ok(())
 }
 
+/// Binds streaming TVPs without consuming rows; delegates other parameter values.
+fn execute_parameter(
+    name: String,
+    value: &Bound<'_, PyAny>,
+    hint: Option<&ParameterHint>,
+    streams: &mut Vec<StreamingTvp>,
+) -> PyResult<(RpcParameter, ParameterMetadata)> {
+    if let Ok(tvp) = value.cast::<PyStreamingTableValuedParameter>() {
+        if hint.is_some() {
+            return Err(PyTypeError::new_err(
+                "setinputsizes hints cannot be applied to a TableValuedParameter",
+            ));
+        }
+        if streams.iter().any(|stream| stream.source.is(tvp)) {
+            return Err(PyTypeError::new_err(
+                "A streaming TableValuedParameter cannot be bound more than once in an execution",
+            ));
+        }
+        let declaration = tvp.get();
+        let metadata = sql_type_metadata(&SqlType::Table(declaration.type_name.clone(), None));
+        let parameter = RpcParameter::data_at_exec_table(
+            Some(name.clone()),
+            StatusFlags::NONE,
+            declaration.type_name.clone(),
+            declaration.wire_columns(),
+        );
+        streams.push(StreamingTvp {
+            name,
+            source: tvp.clone().unbind(),
+        });
+        Ok((parameter, metadata))
+    } else {
+        rpc_parameter(name, value, hint)
+    }
+}
+
 /// Converts one Python value into an RPC parameter and its declaration metadata.
 ///
 /// TVPs reject `setinputsizes()` hints and use the default-value status for a
@@ -588,11 +760,27 @@ fn rpc_parameter(
     value: &Bound<'_, PyAny>,
     hint: Option<&ParameterHint>,
 ) -> PyResult<(RpcParameter, ParameterMetadata)> {
+    if value.is_instance_of::<PyStreamingTableValuedParameter>() {
+        return Err(PyTypeError::new_err(
+            "Streaming TableValuedParameter is supported by execute, not executemany",
+        ));
+    }
     // TODO(mssql-tds): Expose general parameter description backed by
     // sp_describe_undeclared_parameters. The existing private path is specific
     // to Always Encrypted, so an unhinted Python None falls back to NVARCHAR(1).
     // TODO(performance): Benchmark representative scalar binding conversions.
-    let (value, status) = if let Ok(tvp) = value.extract::<PyRef<'_, PyTableValuedParameter>>() {
+    let (value, status) = if let Ok(snapshot) = value.cast::<JsonSnapshot>() {
+        if hint.is_some_and(|hint| !hint.supports_json_snapshot()) {
+            return Err(PyTypeError::new_err(
+                "_JsonSnapshot requires no input hint or SQL_JSON (244) with zero size and scale",
+            ));
+        }
+        // Each request owns its bytes independently of the reusable Python carrier.
+        (
+            SqlType::Json(Some(SqlJson::new(snapshot.get().text.as_bytes().to_vec()))),
+            StatusFlags::NONE,
+        )
+    } else if let Ok(tvp) = value.extract::<PyRef<'_, PyTableValuedParameter>>() {
         if hint.is_some() {
             return Err(PyTypeError::new_err(
                 "setinputsizes hints cannot be applied to a TableValuedParameter",
@@ -781,7 +969,336 @@ fn rewrite_placeholders(sql: &str, named: bool) -> PyResult<(String, Vec<Placeho
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_placeholders;
+    use super::{
+        ParameterBindingPlan, ParameterMetadata, bind_parameters, build_tvp_table,
+        rewrite_placeholders, rpc_parameter, sql_type_metadata, tvp_column_definition,
+    };
+    use crate::json::JsonSnapshot;
+    use crate::types::ParameterHint;
+    use mssql_tds::datatypes::sqltypes::SqlType;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyTuple};
+    use pyo3::{IntoPyObject, Python};
+
+    #[test]
+    fn json_snapshot_binding_preserves_text_and_owns_bytes_after_python_release() {
+        let texts = [
+            String::new(),
+            " {\"a\":1,\"a\":2,\"n\":null,\"s\":\"\u{1f600}\\u0000\"} \n".to_string(),
+            "null".to_string(),
+            "not valid JSON".to_string(),
+            format!("[\"{}\"]", "\u{1f600}".repeat(20_000)),
+        ];
+        for text in texts {
+            let parameters = Python::attach(|py| {
+                let snapshot = py.get_type::<JsonSnapshot>().call1((&text,)).unwrap();
+                let parameters = PyTuple::new(py, [&snapshot]).unwrap();
+                let (_, bound, metadata) =
+                    bind_parameters("SELECT ?".into(), &parameters, None, &mut Vec::new()).unwrap();
+                assert_eq!(metadata, [ParameterMetadata::Scalar("json")]);
+                bound
+            });
+            let SqlType::Json(Some(json)) = parameters[0].get_value().unwrap() else {
+                panic!("snapshot must bind native JSON");
+            };
+            assert_eq!(json.bytes, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn json_snapshot_binding_handles_named_positional_and_batch_rows() {
+        Python::attach(|py| {
+            let text = " [null, {\"a\": 1}] ";
+            let snapshot = py.get_type::<JsonSnapshot>().call1((text,)).unwrap();
+            let named = PyDict::new(py);
+            named.set_item("doc", &snapshot).unwrap();
+            let positional = PyList::new(py, [&snapshot, &snapshot]).unwrap();
+            for (sql, row, is_named) in [
+                ("SELECT %(doc)s, %(doc)s", named.as_any(), true),
+                ("SELECT ?, ?", positional.as_any(), false),
+            ] {
+                let arguments = PyTuple::new(py, [row]).unwrap();
+                let (_, parameters, metadata) =
+                    bind_parameters(sql.into(), &arguments, None, &mut Vec::new()).unwrap();
+                let plan = ParameterBindingPlan::new(sql, is_named).unwrap();
+                let (batch_parameters, batch_metadata) = plan.bind_row(row, None).unwrap();
+                assert_eq!(metadata, batch_metadata);
+                for parameter in parameters.iter().chain(&batch_parameters) {
+                    let SqlType::Json(Some(json)) = parameter.get_value().unwrap() else {
+                        panic!("snapshot must bind native JSON");
+                    };
+                    assert_eq!(json.bytes, text.as_bytes());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn json_snapshot_rejects_conflicting_hints_for_execute_and_batch() {
+        Python::attach(|py| {
+            let snapshot = py.get_type::<JsonSnapshot>().call1(("{}",)).unwrap();
+            let row = PyTuple::new(py, [&snapshot]).unwrap();
+            let plan = ParameterBindingPlan::new("SELECT ?", false).unwrap();
+            for (sql_type, size, scale) in [(12, 0, 0), (4, 0, 0), (244, 1, 0), (244, 0, 1)] {
+                let hints = [ParameterHint::new(sql_type, size, scale).unwrap()];
+                let error = bind_parameters("SELECT ?".into(), &row, Some(&hints), &mut Vec::new())
+                    .unwrap_err();
+                assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+                assert!(error.to_string().contains("zero size and scale"));
+                assert!(plan.bind_row(row.as_any(), Some(&hints)).is_err());
+            }
+            let hints = [ParameterHint::new(244, 0, 0).unwrap()];
+            bind_parameters("SELECT ?".into(), &row, Some(&hints), &mut Vec::new()).unwrap();
+            plan.bind_row(row.as_any(), Some(&hints)).unwrap();
+        });
+    }
+
+    #[test]
+    fn json_snapshot_preserves_existing_null_and_hinted_container_semantics() {
+        Python::attach(|py| {
+            let hint = ParameterHint::new(244, 0, 0).unwrap();
+            let none = py.None();
+            let (unhinted, _) = rpc_parameter("@p".into(), none.bind(py), None).unwrap();
+            assert_eq!(unhinted.get_value().unwrap(), &SqlType::NVarchar(None, 1));
+            let (hinted, _) = rpc_parameter("@p".into(), none.bind(py), Some(&hint)).unwrap();
+            assert_eq!(hinted.get_value().unwrap(), &SqlType::Json(None));
+            let document = PyDict::new(py);
+            document.set_item("n", py.None()).unwrap();
+            let list = PyList::new(py, [py.None()]).unwrap();
+            for (value, expected) in [
+                (document.as_any(), "{\"n\": null}"),
+                (list.as_any(), "[null]"),
+            ] {
+                let (parameter, _) = rpc_parameter("@p".into(), value, Some(&hint)).unwrap();
+                let SqlType::Json(Some(json)) = parameter.get_value().unwrap() else {
+                    panic!("hinted container must bind JSON");
+                };
+                assert_eq!(json.bytes, expected.as_bytes());
+            }
+        });
+    }
+
+    #[test]
+    fn image_metadata_retains_its_legacy_declaration() {
+        for value in [None, Some(vec![]), Some(vec![0, 0xff])] {
+            assert_eq!(
+                sql_type_metadata(&SqlType::Image(value)),
+                ParameterMetadata::Scalar("image")
+            );
+        }
+        assert_ne!(
+            sql_type_metadata(&SqlType::Image(None)),
+            sql_type_metadata(&SqlType::VarBinaryMax(None))
+        );
+    }
+
+    #[test]
+    fn tvp_column_definitions_preserve_numeric_and_temporal_metadata() {
+        let decimal = tvp_column_definition(ParameterHint::new(3, 12, 2).unwrap()).unwrap();
+        assert_eq!(decimal.column_type, SqlType::Decimal(None));
+        assert_eq!(decimal.precision, Some(12));
+        assert_eq!(decimal.scale, Some(2));
+
+        let numeric = tvp_column_definition(ParameterHint::new(2, 38, 10).unwrap()).unwrap();
+        assert_eq!(numeric.column_type, SqlType::Numeric(None));
+        assert_eq!(numeric.precision, Some(38));
+        assert_eq!(numeric.scale, Some(10));
+
+        for (sql_type, expected) in [
+            (92, SqlType::Time(None)),
+            (93, SqlType::DateTime2(None)),
+            (-155, SqlType::DateTimeOffset(None)),
+        ] {
+            let temporal =
+                tvp_column_definition(ParameterHint::new(sql_type, 0, 3).unwrap()).unwrap();
+            assert_eq!(temporal.column_type, expected);
+            assert_eq!(temporal.precision, None);
+            assert_eq!(temporal.scale, Some(3));
+        }
+    }
+
+    #[test]
+    fn tvp_null_cells_use_column_templates() {
+        Python::attach(|py| {
+            let columns = vec![(3, 12, 2), (92, 0, 3), (4, 0, 0)]
+                .into_pyobject(py)
+                .unwrap();
+            let rows = vec![vec![None::<i32>, None, None]]
+                .into_pyobject(py)
+                .unwrap();
+
+            let table = build_tvp_table(columns.as_any(), rows.as_any()).unwrap();
+
+            assert_eq!(table.rows[0][0], SqlType::Decimal(None));
+            assert_eq!(table.rows[0][1], SqlType::Time(None));
+            assert_eq!(table.rows[0][2], SqlType::Int(None));
+        });
+    }
+
+    #[test]
+    fn tvp_bounded_cells_accept_exact_declared_lengths() {
+        Python::attach(|py| {
+            let columns = vec![(12, 4, 0), (-9, 2, 0), (-3, 4, 0)]
+                .into_pyobject(py)
+                .unwrap();
+            let rows = pyo3::types::PyList::new(
+                py,
+                [pyo3::types::PyTuple::new(
+                    py,
+                    [
+                        "four".into_pyobject(py).unwrap().into_any(),
+                        "😀".into_pyobject(py).unwrap().into_any(),
+                        vec![1_u8, 2, 3, 4].into_pyobject(py).unwrap().into_any(),
+                    ],
+                )
+                .unwrap()],
+            )
+            .unwrap();
+
+            build_tvp_table(columns.as_any(), rows.as_any()).unwrap();
+        });
+    }
+
+    #[test]
+    fn tvp_unicode_and_binary_cells_report_declared_length_overruns() {
+        Python::attach(|py| {
+            let columns = vec![(-9, 2, 0)].into_pyobject(py).unwrap();
+            let rows = vec![vec!["abc"]].into_pyobject(py).unwrap();
+            let error = build_tvp_table(columns.as_any(), rows.as_any()).unwrap_err();
+
+            assert!(error.to_string().contains("TVP row 0 column 0"));
+            assert!(error.to_string().contains("NVARCHAR(2)"));
+
+            let columns = vec![(-3, 4, 0)].into_pyobject(py).unwrap();
+            let rows = vec![vec![vec![1_u8, 2, 3, 4, 5]]]
+                .into_pyobject(py)
+                .unwrap();
+            let error = build_tvp_table(columns.as_any(), rows.as_any()).unwrap_err();
+
+            assert!(error.to_string().contains("TVP row 0 column 0"));
+            assert!(error.to_string().contains("VARBINARY(4)"));
+        });
+    }
+
+    #[test]
+    fn tvp_unicode_and_binary_cells_report_max_promotion_as_length_overrun() {
+        Python::attach(|py| {
+            let columns = vec![(-9, 4_000, 0)].into_pyobject(py).unwrap();
+            let rows = vec![vec!["x".repeat(4_001)]].into_pyobject(py).unwrap();
+            let error = build_tvp_table(columns.as_any(), rows.as_any()).unwrap_err();
+
+            assert!(error.to_string().contains("TVP row 0 column 0"));
+            assert!(error.to_string().contains("NVARCHAR(4000)"));
+
+            let columns = vec![(-3, 8_000, 0)].into_pyobject(py).unwrap();
+            let rows = vec![vec![vec![0_u8; 8_001]]].into_pyobject(py).unwrap();
+            let error = build_tvp_table(columns.as_any(), rows.as_any()).unwrap_err();
+
+            assert!(error.to_string().contains("TVP row 0 column 0"));
+            assert!(error.to_string().contains("VARBINARY(8000)"));
+        });
+    }
+
+    #[test]
+    fn tvp_narrow_cells_preserve_column_templates_before_collation_encoding() {
+        Python::attach(|py| {
+            let columns = vec![(1, 1, 0), (12, 1, 0), (12, 8_000, 0), (12, 8_001, 0)]
+                .into_pyobject(py)
+                .unwrap();
+            let rows = vec![vec![
+                "é".to_string(),
+                "é".to_string(),
+                "é".repeat(4_001),
+                "é".to_string(),
+            ]]
+            .into_pyobject(py)
+            .unwrap();
+
+            let table = build_tvp_table(columns.as_any(), rows.as_any()).unwrap();
+
+            assert!(matches!(table.rows[0][0], SqlType::Char(Some(_), 1)));
+            assert!(matches!(table.rows[0][1], SqlType::Varchar(Some(_), 1)));
+            assert!(matches!(table.rows[0][2], SqlType::Varchar(Some(_), 8_000)));
+            assert!(matches!(table.rows[0][3], SqlType::VarcharMax(Some(_))));
+        });
+    }
+
+    #[test]
+    fn tvp_temporal_cells_require_values_representable_at_declared_scale() {
+        Python::attach(|py| {
+            let datetime = pyo3::types::PyModule::import(py, "datetime").unwrap();
+            let cases = [
+                (
+                    92,
+                    datetime
+                        .getattr("time")
+                        .unwrap()
+                        .call1((12, 34, 56, 123456))
+                        .unwrap(),
+                ),
+                (
+                    93,
+                    datetime
+                        .getattr("datetime")
+                        .unwrap()
+                        .call1((2024, 1, 2, 12, 34, 56, 123456))
+                        .unwrap(),
+                ),
+                (
+                    -155,
+                    datetime
+                        .getattr("datetime")
+                        .unwrap()
+                        .call1((
+                            2024,
+                            1,
+                            2,
+                            12,
+                            34,
+                            56,
+                            123456,
+                            datetime
+                                .getattr("timezone")
+                                .unwrap()
+                                .getattr("utc")
+                                .unwrap(),
+                        ))
+                        .unwrap(),
+                ),
+            ];
+
+            for (sql_type, value) in cases {
+                let columns = vec![(sql_type, 0, 3)].into_pyobject(py).unwrap();
+                let row = pyo3::types::PyTuple::new(py, [value]).unwrap();
+                let rows = pyo3::types::PyList::new(py, [row]).unwrap();
+
+                let error = build_tvp_table(columns.as_any(), rows.as_any()).unwrap_err();
+
+                assert!(error.to_string().contains("TVP row 0 column 0"));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("cannot be represented at scale 3")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn tvp_temporal_cells_accept_values_representable_at_declared_scale() {
+        Python::attach(|py| {
+            let datetime = pyo3::types::PyModule::import(py, "datetime").unwrap();
+            let value = datetime
+                .getattr("time")
+                .unwrap()
+                .call1((12, 34, 56, 123000))
+                .unwrap();
+            let columns = vec![(92, 0, 3)].into_pyobject(py).unwrap();
+            let row = pyo3::types::PyTuple::new(py, [value]).unwrap();
+            let rows = pyo3::types::PyList::new(py, [row]).unwrap();
+
+            build_tvp_table(columns.as_any(), rows.as_any()).unwrap();
+        });
+    }
 
     #[test]
     fn rewrites_only_executable_qmarks() {
@@ -1011,5 +1528,35 @@ mod tests {
 
         assert_eq!(sql, "SELECT @__mssql_py_0_1");
         assert_eq!(names[0].source_name.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn rewrites_markers_in_odbc_escape_looking_text() {
+        let sql = "SELECT {fn ABS(?)}, '{d ''2020-01-02''}', [q?mark], -- ?\n?";
+        let (sql, names) = rewrite_placeholders(sql, false).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT {fn ABS(@__mssql_py_0_1)}, '{d ''2020-01-02''}', [q?mark], -- ?\n@__mssql_py_0_2"
+        );
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn rewrite_placeholders_treats_canonical_odbc_extension_as_line_comment() {
+        // This uses the same input as the corresponding CodeScan test above.
+        // The behavior is intentionally different: CodeScan recognizes the
+        // canonical ODBC comment extension, while rewrite_placeholders sees
+        // the leading "--" and treats the entire first line as an ordinary
+        // SQL line comment. Consequently, only the marker after the newline
+        // is rewritten. (#561)
+        let sql = "--(* Vendor(Microsoft), Product(ODBC) x *)-- ?\n?";
+        let (sql, names) = rewrite_placeholders(sql, false).unwrap();
+
+        assert_eq!(
+            sql,
+            "--(* Vendor(Microsoft), Product(ODBC) x *)-- ?\n@__mssql_py_0_1"
+        );
+        assert_eq!(names.len(), 1);
     }
 }

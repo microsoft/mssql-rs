@@ -1,20 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Python bulk copy adapter for zero-copy TDS streaming.
+//! Python bulk copy adapter for streaming rows into TDS bulk load.
 //!
-//! This module provides adapters that bridge Python data to the zero-copy
-//! BulkLoadRow trait, enabling direct serialization to TDS packets without
-//! intermediate allocations.
+//! This module provides adapters that bridge Python data to the `BulkLoadRow`
+//! trait. Each row is materialized once into a temporary `Vec<ColumnValues>`
+//! inside a `Python::attach` scope and then written to the TDS packet; rows
+//! are not buffered at the batch level. The current caller,
+//! `Cursor::bulkcopy`, holds the GIL for the whole operation.
 
 use std::sync::Arc;
 
 use crate::types::py_to_column_value;
 use async_trait::async_trait;
+use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta, Timelike};
 use mssql_tds::connection::bulk_copy::{BulkLoadRow, ResolvedColumnMapping};
 use mssql_tds::core::TdsResult;
-use mssql_tds::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
-use mssql_tds::datatypes::column_values::ColumnValues;
+use mssql_tds::datatypes::bulk_copy_metadata::{
+    BulkCopyColumnMetadata, SqlDbType, VectorBulkInput,
+};
+use mssql_tds::datatypes::column_values::{ColumnValues, SqlDateTime2, SqlDateTimeOffset, SqlTime};
 use mssql_tds::datatypes::decoder::DecimalParts;
 use mssql_tds::datatypes::sql_json::SqlJson;
 use mssql_tds::datatypes::sql_vector::SqlVector;
@@ -28,6 +33,198 @@ use pyo3::types::{PyString, PyTuple};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::*;
 use tracing::instrument;
+
+fn parse_iso_time(value: &str) -> Option<NaiveTime> {
+    let (hour, minute, second, nanoseconds) = parse_iso_time_components(value)?;
+    NaiveTime::from_hms_nano_opt(hour, minute, second, nanoseconds)
+}
+
+fn parse_iso_time_components(value: &str) -> Option<(u32, u32, u32, u32)> {
+    if !value.is_ascii() {
+        return None;
+    }
+    let (mut clock, mut fraction) = value
+        .split_once(['.', ','])
+        .map_or((value, None), |(clock, fraction)| (clock, Some(fraction)));
+    // Python also accepts HHMMSSff and HH:MM:SS:f without a decimal separator.
+    if fraction.is_none() {
+        if clock.as_bytes().get(8) == Some(&b':') {
+            fraction = Some(&clock[9..]);
+            clock = &clock[..8];
+        } else if clock.len() >= 8 && !clock.contains(':') {
+            fraction = Some(&clock[6..]);
+            clock = &clock[..6];
+        }
+    }
+    let nanoseconds = match fraction {
+        Some(fraction)
+            if !fraction.is_empty()
+                && fraction.len() <= 7
+                && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32)
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    let (hour, minute, second) = if clock.contains(':') {
+        let mut parts = clock.split(':');
+        let hour = parts.next()?;
+        let minute = parts.next()?;
+        let second = parts.next().unwrap_or("00");
+        if parts.next().is_some() {
+            return None;
+        }
+        (hour, minute, second)
+    } else {
+        match clock.len() {
+            2 => (clock, "00", "00"),
+            4 => (&clock[..2], &clock[2..], "00"),
+            6 => (&clock[..2], &clock[2..4], &clock[4..]),
+            _ => return None,
+        }
+    };
+    let component = |part: &str| {
+        (part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    Some((
+        component(hour)?,
+        component(minute)?,
+        component(second)?,
+        nanoseconds,
+    ))
+}
+
+fn parse_bulk_datetime(value: &str, metadata: &BulkCopyColumnMetadata) -> TdsResult<ColumnValues> {
+    let invalid = || {
+        Error::UsageError(format!(
+            "Invalid ISO datetime '{value}' for column '{}': expected a valid date and time with at most seven fractional digits",
+            metadata.column_name
+        ))
+    };
+    let (date, time, zone) = parse_iso_datetime(value).ok_or_else(invalid)?;
+    if !(1..=9999).contains(&date.year()) {
+        return Err(invalid());
+    }
+
+    let offset = match zone {
+        "" | "Z" => 0,
+        _ if zone.starts_with(['+', '-']) => {
+            let (hour, minute, second, nanoseconds) =
+                parse_iso_time_components(&zone[1..]).ok_or_else(invalid)?;
+            // Unlike clock fields, Python offset fields carry into the next unit.
+            let seconds = i64::from(hour * 3600 + minute * 60 + second);
+            if seconds >= 24 * 3600 {
+                return Err(invalid());
+            }
+            if metadata.sql_type == SqlDbType::DateTimeOffset
+                && (seconds % 60 != 0 || nanoseconds != 0)
+            {
+                return Err(Error::UsageError(
+                    "DATETIMEOFFSET requires a whole-minute UTC offset".into(),
+                ));
+            }
+            if zone.starts_with('-') {
+                -seconds
+            } else {
+                seconds
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    let mut datetime = date.and_time(time);
+    if metadata.sql_type == SqlDbType::DateTimeOffset {
+        if !(-840 * 60..=840 * 60).contains(&offset) {
+            return Err(Error::UsageError(
+                "Timezone offset is outside the DATETIMEOFFSET range (-14:00 to +14:00)".into(),
+            ));
+        }
+        datetime = datetime
+            .checked_sub_signed(TimeDelta::seconds(offset))
+            .filter(|datetime| (1..=9999).contains(&datetime.year()))
+            .ok_or_else(invalid)?;
+    }
+    let datetime2 = SqlDateTime2 {
+        days: (datetime.num_days_from_ce() - 1) as u32,
+        time: SqlTime {
+            time_nanoseconds: u64::from(datetime.num_seconds_from_midnight()) * 10_000_000
+                + u64::from(datetime.nanosecond()) / 100,
+            scale: metadata.scale,
+        },
+    };
+    if metadata.sql_type == SqlDbType::DateTimeOffset {
+        Ok(ColumnValues::DateTimeOffset(SqlDateTimeOffset {
+            datetime2,
+            offset: (offset / 60) as i16,
+        }))
+    } else {
+        Ok(ColumnValues::DateTime2(datetime2))
+    }
+}
+
+fn parse_iso_datetime(value: &str) -> Option<(NaiveDate, NaiveTime, &str)> {
+    fn with_time((date, remainder): (NaiveDate, &str)) -> Option<(NaiveDate, NaiveTime, &str)> {
+        if remainder.is_empty() {
+            return Some((date, NaiveTime::MIN, ""));
+        }
+        let clock = &remainder[remainder.chars().next()?.len_utf8()..];
+        let offset_start = clock.find(['+', '-', 'Z']);
+        let (clock, zone) = offset_start.map_or((clock, ""), |index| clock.split_at(index));
+        Some((date, parse_iso_time(clock)?, zone))
+    }
+    let bytes = value.as_bytes();
+    let week_boundary = if bytes.get(4..6) == Some(b"-W") {
+        // Match CPython's boundary choice, not whichever date/time split parses first.
+        // In YYYY-Www-12..., '-' separates the clock unless position 10 is nonnumeric.
+        Some(
+            if bytes.get(8) == Some(&b'-') && !bytes.get(10).is_some_and(u8::is_ascii_digit) {
+                (10, "%G-W%V-%u", false)
+            } else {
+                (8, "%G-W%V", true)
+            },
+        )
+    } else if bytes.get(4) == Some(&b'W') {
+        let digit_end = 7 + bytes
+            .get(7..)?
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let boundary = if digit_end < 9 {
+            digit_end
+        } else if digit_end % 2 == 0 {
+            7
+        } else {
+            8
+        };
+        Some((
+            boundary,
+            if boundary == 7 { "%GW%V" } else { "%GW%V%u" },
+            boundary == 7,
+        ))
+    } else {
+        None
+    };
+    if let Some((boundary, format, monday)) = week_boundary {
+        let mut parsed = chrono::format::Parsed::new();
+        chrono::format::parse(
+            &mut parsed,
+            value.get(..boundary)?,
+            chrono::format::StrftimeItems::new(format),
+        )
+        .ok()?;
+        if monday {
+            parsed.set_weekday(chrono::Weekday::Mon).ok()?;
+        }
+        return with_time((parsed.to_naive_date().ok()?, value.get(boundary..)?));
+    }
+    ["%Y-%m-%d", "%Y%m%d"].iter().find_map(|format| {
+        NaiveDate::parse_and_remainder(value, format)
+            .ok()
+            .and_then(with_time)
+    })
+}
 
 /// Represents the source Python type for conversion mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +242,8 @@ enum SourcePythonType {
     Uuid,
     Dict,
     List,
+    Vector,
+    JsonSnapshot,
     Other,
 }
 
@@ -68,6 +267,8 @@ impl SourcePythonType {
             SourcePythonType::Dict
         } else if py_obj.is_instance_of::<pyo3::types::PyList>() {
             SourcePythonType::List
+        } else if py_obj.is_instance_of::<crate::vector::BulkCopyVector>() {
+            SourcePythonType::Vector
         } else if py_obj.is_instance_of::<PyDateTime>() {
             // Check for datetime before date, since datetime is a subclass of date
             SourcePythonType::DateTime
@@ -75,6 +276,8 @@ impl SourcePythonType {
             SourcePythonType::Date
         } else if py_obj.is_instance_of::<PyTime>() {
             SourcePythonType::Time
+        } else if py_obj.is_instance_of::<crate::json::BulkCopyJson>() {
+            SourcePythonType::JsonSnapshot
         } else {
             let py = py_obj.py();
             // Check for decimal.Decimal
@@ -98,11 +301,38 @@ impl SourcePythonType {
     }
 }
 
-/// Adapter that wraps a Python tuple for zero-copy bulk insert.
+/// Chooses a vector column's incoming bulk representation from a sample value.
 ///
-/// This struct implements the `BulkLoadRow` trait, allowing Python tuples
-/// to be serialized directly to TDS packets without allocating intermediate
-/// Vec<ColumnValues>. The GIL is acquired only when reading Python values.
+/// As in Microsoft.Data.SqlClient, the client never converts between vector
+/// base types: a typed vector is sent with its own base type, and JSON text for
+/// a FLOAT16 column is sent as UTF-8 text. SQL Server converts both to the
+/// destination column. Other values (NULL, lists, JSON for FLOAT32) keep the
+/// destination representation. Returns `None` when no change is needed.
+pub(crate) fn vector_bulk_input_for(
+    sample: &Bound<'_, PyAny>,
+    destination: &BulkCopyColumnMetadata,
+) -> TdsResult<Option<VectorBulkInput>> {
+    if destination.sql_type != SqlDbType::Vector || destination.is_encrypted {
+        return Ok(None);
+    }
+    let destination_base_type = VectorBaseType::try_from(destination.scale)?;
+    if let Ok(vector) = sample.extract::<PyRef<'_, crate::vector::BulkCopyVector>>() {
+        let base_type = vector.value.base_type();
+        return Ok(
+            (base_type != destination_base_type).then_some(VectorBulkInput::Native(base_type))
+        );
+    }
+    if destination_base_type == VectorBaseType::Float16 && sample.is_instance_of::<PyString>() {
+        return Ok(Some(VectorBulkInput::Utf8Json));
+    }
+    Ok(None)
+}
+
+/// Adapter that wraps a Python tuple for bulk insert.
+///
+/// This struct implements the `BulkLoadRow` trait. Each row's Python values
+/// are converted into one temporary `Vec<ColumnValues>` inside the adapter's
+/// `Python::attach` scope, then written to the packet after that scope ends.
 ///
 /// When destination metadata is provided, the adapter will attempt to perform
 /// type conversions (e.g., string to int) to match the target column types.
@@ -305,7 +535,7 @@ impl PythonRowAdapter {
                 Ok(Some(result))
             }
 
-            // Decimal → Decimal/Numeric: Validate precision/scale
+            // Decimal → Decimal/Numeric: Round to destination scale
             (SourcePythonType::Decimal, SqlDbType::Decimal | SqlDbType::Numeric) => {
                 let result = Self::coerce_decimal_to_decimal(py_obj, target_meta)?;
                 Ok(Some(result))
@@ -359,27 +589,13 @@ impl PythonRowAdapter {
                 Ok(Some(result))
             }
 
-            // String → DateTime2: Parse ISO format datetime string for DATETIME2
-            (SourcePythonType::String, SqlDbType::DateTime2) => {
-                let result = Self::coerce_string_to_datetime2(py_obj, target_meta)?;
+            (SourcePythonType::String, SqlDbType::DateTime2 | SqlDbType::DateTimeOffset) => {
+                let result = Self::coerce_string_to_temporal(py_obj, target_meta)?;
                 Ok(Some(result))
             }
 
-            // DateTime → DateTime2: Convert Python datetime to DATETIME2
-            (SourcePythonType::DateTime, SqlDbType::DateTime2) => {
-                let result = Self::coerce_datetime_to_datetime2(py_obj, target_meta)?;
-                Ok(Some(result))
-            }
-
-            // String → DateTimeOffset: Parse ISO format datetime string with timezone
-            (SourcePythonType::String, SqlDbType::DateTimeOffset) => {
-                let result = Self::coerce_string_to_datetimeoffset(py_obj, target_meta)?;
-                Ok(Some(result))
-            }
-
-            // DateTime → DateTimeOffset: Convert Python datetime to DATETIMEOFFSET
-            (SourcePythonType::DateTime, SqlDbType::DateTimeOffset) => {
-                let result = Self::coerce_datetime_to_datetimeoffset(py_obj, target_meta)?;
+            (SourcePythonType::DateTime, SqlDbType::DateTime2 | SqlDbType::DateTimeOffset) => {
+                let result = py_to_column_value(py_obj, Some(target_meta))?;
                 Ok(Some(result))
             }
 
@@ -417,6 +633,23 @@ impl PythonRowAdapter {
             (SourcePythonType::Int, SqlDbType::Real) => {
                 let result = Self::coerce_int_to_real(py_obj)?;
                 Ok(Some(result))
+            }
+
+            (SourcePythonType::JsonSnapshot, destination) => {
+                if destination != SqlDbType::Json {
+                    return Err(Error::UsageError(format!(
+                        "BulkCopyJson requires a JSON destination, not {destination:?}"
+                    )));
+                }
+                let snapshot = py_obj
+                    .extract::<PyRef<'_, crate::json::BulkCopyJson>>()
+                    .map_err(|e| Error::UsageError(format!("Invalid BulkCopyJson carrier: {e}")))?;
+                let text = snapshot.text.bind(py_obj.py()).to_str().map_err(|_| {
+                    Error::UsageError("BulkCopyJson snapshot must contain valid Unicode".into())
+                })?;
+                Ok(Some(ColumnValues::Json(SqlJson::new(
+                    text.as_bytes().to_vec(),
+                ))))
             }
 
             // String → JSON: Parse string as JSON (validate it's valid JSON)
@@ -503,6 +736,23 @@ impl PythonRowAdapter {
             (SourcePythonType::List, SqlDbType::Vector) => {
                 let result = Self::coerce_list_to_vector(py_obj, target_meta)?;
                 Ok(Some(result))
+            }
+            (SourcePythonType::Vector, SqlDbType::Vector) => {
+                let source = py_obj
+                    .extract::<PyRef<'_, crate::vector::BulkCopyVector>>()
+                    .map_err(|e| Error::UsageError(e.to_string()))?;
+                let base_type = VectorBaseType::try_from(target_meta.scale)?;
+                if source.value.base_type() != base_type
+                    || usize::from(source.value.dimension_count())
+                        != target_meta.vector_dimensions()?
+                {
+                    return Err(Error::UsageError(format!(
+                        "Vector dimensions or base_type do not match column '{}'; the column's \
+                         first non-NULL vector sets its base type for the whole bulk copy",
+                        target_meta.column_name
+                    )));
+                }
+                Ok(Some(ColumnValues::Vector(source.value.clone())))
             }
 
             // String → Vector: Parse JSON float array string to VECTOR
@@ -665,7 +915,7 @@ impl PythonRowAdapter {
             .map_err(|e| Error::UsageError(format!("Failed to extract string: {}", e)))?;
 
         let decimal_parts =
-            DecimalParts::from_string(&s, target_meta.precision, target_meta.scale)?;
+            DecimalParts::from_string_rounded(&s, target_meta.precision, target_meta.scale)?;
 
         if target_meta.sql_type == SqlDbType::Numeric {
             Ok(ColumnValues::Numeric(decimal_parts))
@@ -713,7 +963,7 @@ impl PythonRowAdapter {
     }
 
     /// Coerce a Python Decimal to a SQL Server DECIMAL/NUMERIC type.
-    /// Validates that the Python Decimal's precision and scale match the target.
+    /// Rounds to the target scale, then validates precision.
     fn coerce_decimal_to_decimal(
         py_obj: &Bound<'_, PyAny>,
         target_meta: &BulkCopyColumnMetadata,
@@ -723,7 +973,7 @@ impl PythonRowAdapter {
             && let Ok(s) = decimal_str.extract::<String>()
         {
             let decimal_parts =
-                DecimalParts::from_string(&s, target_meta.precision, target_meta.scale)?;
+                DecimalParts::from_string_rounded(&s, target_meta.precision, target_meta.scale)?;
 
             if target_meta.sql_type == SqlDbType::Numeric {
                 return Ok(ColumnValues::Numeric(decimal_parts));
@@ -1241,11 +1491,7 @@ impl PythonRowAdapter {
         ))
     }
 
-    /// Coerce a Python string to a SQL Server DATETIME2 value.
-    ///
-    /// Parses an ISO format datetime string (YYYY-MM-DD HH:MM:SS[.ffffff])
-    /// and converts to SqlDateTime2 format.
-    fn coerce_string_to_datetime2(
+    fn coerce_string_to_temporal(
         py_obj: &Bound<'_, PyAny>,
         target_meta: &BulkCopyColumnMetadata,
     ) -> TdsResult<ColumnValues> {
@@ -1257,96 +1503,7 @@ impl PythonRowAdapter {
             .to_str()
             .map_err(|e| Error::UsageError(format!("Failed to extract string: {}", e)))?;
 
-        // Use Python's datetime.datetime.fromisoformat() to parse ISO datetime string
-        let py = py_obj.py();
-        let datetime_module = py
-            .import("datetime")
-            .map_err(|e| Error::UsageError(format!("Failed to import datetime module: {}", e)))?;
-
-        let datetime_class = datetime_module
-            .getattr("datetime")
-            .map_err(|e| Error::UsageError(format!("Failed to get datetime class: {}", e)))?;
-
-        // Replace space with 'T' for ISO format compatibility if needed
-        let iso_str = s.replace(' ', "T");
-
-        let parsed_datetime = datetime_class
-            .call_method1("fromisoformat", (iso_str.as_str(),))
-            .map_err(|e| {
-                Error::UsageError(format!(
-                    "Invalid datetime format '{}'. Expected ISO format like '2024-01-15 09:30:00' or '2024-01-15T09:30:00': {}",
-                    s, e
-                ))
-            })?;
-
-        // Now convert the datetime object to ColumnValues using the metadata-aware conversion
-        crate::types::py_to_column_value(&parsed_datetime, Some(target_meta))
-    }
-
-    /// Coerce a Python datetime object to a SQL Server DATETIME2 value.
-    ///
-    /// This ensures Python datetime objects are properly converted to DATETIME2 format
-    /// when the target column is DATETIME2.
-    fn coerce_datetime_to_datetime2(
-        py_obj: &Bound<'_, PyAny>,
-        target_meta: &BulkCopyColumnMetadata,
-    ) -> TdsResult<ColumnValues> {
-        // Use the metadata-aware conversion to handle DATETIME2
-        crate::types::py_to_column_value(py_obj, Some(target_meta))
-    }
-
-    /// Coerce a Python string to a SQL Server DATETIMEOFFSET value.
-    ///
-    /// Parses ISO 8601 datetime strings with timezone offsets (e.g., "2024-01-15T09:30:45+00:00")
-    /// and converts them to DATETIMEOFFSET format.
-    fn coerce_string_to_datetimeoffset(
-        py_obj: &Bound<'_, PyAny>,
-        target_meta: &BulkCopyColumnMetadata,
-    ) -> TdsResult<ColumnValues> {
-        let py = py_obj.py();
-
-        // Cast to PyString and extract the string value
-        let py_str = py_obj
-            .cast::<PyString>()
-            .map_err(|e| Error::UsageError(format!("Failed to cast to string: {}", e)))?;
-
-        let datetime_str = py_str
-            .to_str()
-            .map_err(|e| Error::UsageError(format!("Failed to extract string: {}", e)))?;
-
-        // Import datetime module
-        let datetime_module = PyModule::import(py, "datetime")
-            .map_err(|e| Error::UsageError(format!("Failed to import datetime module: {}", e)))?;
-
-        let datetime_class = datetime_module
-            .getattr("datetime")
-            .map_err(|e| Error::UsageError(format!("Failed to get datetime class: {}", e)))?;
-
-        // Parse the ISO format datetime string with timezone
-        // Python's datetime.fromisoformat() handles ISO 8601 format with timezone offsets
-        let parsed_datetime = datetime_class
-            .call_method1("fromisoformat", (datetime_str,))
-            .map_err(|e| {
-                Error::UsageError(format!(
-                    "Failed to parse datetime string '{}' for DATETIMEOFFSET column '{}': {}. Expected ISO 8601 format with timezone (e.g., '2024-01-15T09:30:45+00:00')",
-                    datetime_str, target_meta.column_name, e
-                ))
-            })?;
-
-        // Now convert the datetime object to ColumnValues using the metadata-aware conversion
-        crate::types::py_to_column_value(&parsed_datetime, Some(target_meta))
-    }
-
-    /// Coerce a Python datetime object to a SQL Server DATETIMEOFFSET value.
-    ///
-    /// This ensures Python datetime objects (with or without timezone info) are properly
-    /// converted to DATETIMEOFFSET format when the target column is DATETIMEOFFSET.
-    fn coerce_datetime_to_datetimeoffset(
-        py_obj: &Bound<'_, PyAny>,
-        target_meta: &BulkCopyColumnMetadata,
-    ) -> TdsResult<ColumnValues> {
-        // Use the metadata-aware conversion to handle DATETIMEOFFSET
-        crate::types::py_to_column_value(py_obj, Some(target_meta))
+        parse_bulk_datetime(s, target_meta)
     }
 
     /// Coerce a Python float to a SQL Server FLOAT (f64).
@@ -1645,7 +1802,7 @@ impl PythonRowAdapter {
 
     /// Coerce a Python list to a SQL Server VECTOR value.
     ///
-    /// - Validates the target VECTOR base type is supported (Float32)
+    /// - Uses the destination VECTOR base type for storage conversion
     /// - Ensures the Python list length matches expected dimensions from metadata
     /// - Converts elements to f32, rejecting NaN/Infinity
     fn coerce_list_to_vector(
@@ -1679,38 +1836,46 @@ impl PythonRowAdapter {
             )));
         }
 
-        match base_type {
-            VectorBaseType::Float32 => {
-                // Convert elements to f32 with validation (reject NaN/Inf)
-                let mut values: Vec<f32> = Vec::with_capacity(seq_len);
-                for (idx, item) in py_list.iter().enumerate() {
-                    let as_f32 = item
-                        .extract::<f32>()
-                        .or_else(|_| item.extract::<i32>().map(|i| i as f32))
-                        .map_err(|e| {
-                            Error::UsageError(format!(
-                                "VECTOR element conversion error at index {} in column '{}': {}",
-                                idx, target_meta.column_name, e
-                            ))
-                        })?;
+        {
+            let mut values: Vec<f32> = Vec::with_capacity(seq_len);
+            for (idx, item) in py_list.iter().enumerate() {
+                if item.is_instance_of::<pyo3::types::PyBool>() {
+                    return Err(Error::UsageError(format!(
+                        "VECTOR element at index {idx} must be a real number, not bool"
+                    )));
+                }
+                let as_f32 = item
+                    .extract::<f32>()
+                    .or_else(|_| item.extract::<i32>().map(|i| i as f32))
+                    .map_err(|e| {
+                        Error::UsageError(format!(
+                            "VECTOR element conversion error at index {} in column '{}': {}",
+                            idx, target_meta.column_name, e
+                        ))
+                    })?;
 
-                    if !as_f32.is_finite() {
-                        return Err(Error::UsageError(format!(
-                            "VECTOR element at index {} in column '{}' is NaN or Infinity when converting to Float32",
-                            idx, target_meta.column_name
-                        )));
-                    }
-
-                    values.push(as_f32);
+                if !as_f32.is_finite() {
+                    return Err(Error::UsageError(format!(
+                        "VECTOR element at index {} in column '{}' is NaN or Infinity when converting to Float32",
+                        idx, target_meta.column_name
+                    )));
+                }
+                if base_type == VectorBaseType::Float16 && as_f32.abs() > 65504.0 {
+                    return Err(Error::UsageError(format!(
+                        "VECTOR element at index {} in column '{}' is outside the Float16 range",
+                        idx, target_meta.column_name
+                    )));
                 }
 
-                let vector = SqlVector::try_from_f32(values)?;
-                Ok(ColumnValues::Vector(vector))
+                values.push(as_f32);
             }
-            VectorBaseType::Float16 => Err(Error::UsageError(format!(
-                "Float16 VECTOR column '{}' is not supported in Python bulk copy yet",
-                target_meta.column_name
-            ))),
+
+            // Elements were validated above, so build the vector without a second pass.
+            let vector = match base_type {
+                VectorBaseType::Float32 => SqlVector::try_from_f32(values)?,
+                VectorBaseType::Float16 => SqlVector::try_from_f16(values)?,
+            };
+            Ok(ColumnValues::Vector(vector))
         }
     }
 
@@ -1796,7 +1961,8 @@ impl PythonRowAdapter {
                 Ok(ColumnValues::Vector(vector))
             }
             VectorBaseType::Float16 => Err(Error::UsageError(format!(
-                "Float16 VECTOR column '{}' is not supported in Python bulk copy JSON coercion",
+                "JSON text for float16 VECTOR column '{}' is sent to SQL Server as text only \
+                 when it is the column's first non-NULL value; use one representation per column",
                 target_meta.column_name
             ))),
         }
@@ -1899,20 +2065,18 @@ impl PythonRowAdapter {
 impl BulkLoadRow for PythonRowAdapter {
     /// Write this row's column values directly to the TDS packet writer.
     ///
-    /// This method acquires the GIL to read each Python value, converts it
-    /// to a ColumnValues variant, and writes it directly to the packet without
-    /// intermediate allocations.
+    /// This method attaches to Python to read each Python value, converts it
+    /// to a ColumnValues variant, and writes it directly to the packet.
     ///
     /// The implementation strategy:
-    /// 1. Acquire GIL and convert all Python values to Vec<ColumnValues>
-    /// 2. Release GIL
+    /// 1. Inside `Python::attach`, convert all Python values to Vec<ColumnValues>
+    /// 2. Leave the attach scope
     /// 3. Write each ColumnValues to packet asynchronously
     ///
-    /// Note: While this creates a temporary Vec, it's still more efficient than
-    /// the traditional BulkCopyRow approach because:
-    /// - We only allocate once per row (not per batch)
-    /// - The Vec is immediately consumed and dropped
-    /// - No intermediate buffering at the batch level
+    /// The temporary Vec is one allocation per row, consumed immediately, and
+    /// nothing is buffered at the batch level. Leaving the attach scope does not
+    /// release the GIL if the caller already holds it, as `Cursor::bulkcopy`
+    /// does.
     ///
     /// # Arguments
     ///
@@ -1932,7 +2096,66 @@ impl BulkLoadRow for PythonRowAdapter {
         column_index: &mut usize,
     ) -> TdsResult<()> {
         // Step 1: Acquire GIL and convert Python values to ColumnValues
-        let column_values: Vec<_> = Python::attach(|py| {
+        let column_values = Python::attach(|py| self.convert_row(py))?;
+
+        // Step 2: outside the attach scope, write values to packet asynchronously
+        write_row_values(&column_values, writer, column_index).await
+    }
+}
+
+async fn write_row_values(
+    column_values: &[ColumnValues],
+    writer: &mut StreamingBulkLoadWriter<'_>,
+    column_index: &mut usize,
+) -> TdsResult<()> {
+    for value in column_values {
+        writer.write_column_value(*column_index, value).await?;
+        *column_index += 1;
+    }
+    Ok(())
+}
+
+/// A bulk-copy row that is either converted while it is written, or was converted
+/// earlier (for example while looking ahead) so later changes to mutable Python
+/// objects in the row cannot change what is sent.
+pub enum PythonBulkRow {
+    Live(PythonRowAdapter),
+    Converted(std::sync::Mutex<Option<TdsResult<Vec<ColumnValues>>>>),
+}
+
+impl PythonBulkRow {
+    /// Convert `adapter` now, keeping any conversion error until the row is written.
+    pub fn converted(adapter: &PythonRowAdapter, py: Python<'_>) -> Self {
+        Self::Converted(std::sync::Mutex::new(Some(adapter.convert_row(py))))
+    }
+}
+
+#[async_trait]
+impl BulkLoadRow for PythonBulkRow {
+    async fn write_to_packet(
+        &self,
+        writer: &mut StreamingBulkLoadWriter<'_>,
+        column_index: &mut usize,
+    ) -> TdsResult<()> {
+        match self {
+            Self::Live(adapter) => adapter.write_to_packet(writer, column_index).await,
+            Self::Converted(values) => {
+                let values = values
+                    .lock()
+                    .map_err(|_| Error::UsageError("Buffered bulk copy row is poisoned".into()))?
+                    .take()
+                    .ok_or_else(|| {
+                        Error::UsageError("Buffered bulk copy row was already written".into())
+                    })??;
+                write_row_values(&values, writer, column_index).await
+            }
+        }
+    }
+}
+
+impl PythonRowAdapter {
+    fn convert_row(&self, py: Python<'_>) -> TdsResult<Vec<ColumnValues>> {
+        {
             let tuple = self.row.bind(py).cast::<PyTuple>().map_err(|e| {
                 tracing::error!("Failed to cast row to tuple: {}", e);
                 Error::UsageError(format!("Expected tuple, got: {}", e))
@@ -2006,14 +2229,712 @@ impl BulkLoadRow for PythonRowAdapter {
 
                 Ok::<Vec<_>, Error>(values)
             }
-        })?;
-
-        // Step 2: GIL is now released, write values to packet asynchronously
-        for value in column_values.iter() {
-            writer.write_column_value(*column_index, value).await?;
-            *column_index += 1;
         }
+    }
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector_metadata(dimensions: usize, base_type: VectorBaseType) -> BulkCopyColumnMetadata {
+        use mssql_tds::datatypes::bulk_copy_metadata::TypeLength;
+        let length = (mssql_tds::datatypes::sqldatatypes::VECTOR_HEADER_SIZE
+            + dimensions * base_type.element_size_bytes()) as i32;
+        BulkCopyColumnMetadata::new("embedding", SqlDbType::Vector, 0xF5)
+            .with_length(length, TypeLength::Variable(length))
+            .with_scale(base_type as u8)
+    }
+
+    fn vector_values(value: ColumnValues) -> (VectorBaseType, Vec<f32>) {
+        match value {
+            ColumnValues::Vector(vector) => (vector.base_type(), vector.as_f32().unwrap().to_vec()),
+            other => panic!("Expected a vector, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn typed_vector_must_match_declared_column_shape() {
+        use VectorBaseType::{Float16, Float32};
+        Python::attach(|py| {
+            for (base_type, other) in [(Float32, Float16), (Float16, Float32)] {
+                let typed = |values: Vec<f32>, base_type| {
+                    let value = crate::vector::make_vector(values, base_type).unwrap();
+                    Py::new(py, crate::vector::BulkCopyVector { value }).unwrap()
+                };
+                let meta = vector_metadata(3, base_type);
+                let matching = typed(vec![1.0, -2.5, 0.0], base_type);
+                let converted =
+                    PythonRowAdapter::convert_by_target_type(matching.bind(py).as_any(), &meta)
+                        .unwrap();
+                assert_eq!(vector_values(converted), (base_type, vec![1.0, -2.5, 0.0]));
+
+                for mismatch in [typed(vec![1.0, 2.0], base_type), typed(vec![1.0; 3], other)] {
+                    let error =
+                        PythonRowAdapter::convert_by_target_type(mismatch.bind(py).as_any(), &meta)
+                            .unwrap_err();
+                    assert!(
+                        matches!(&error, Error::UsageError(message)
+                            if message.contains("do not match column 'embedding'")),
+                        "{error}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn list_vector_rejects_bool_elements() {
+        Python::attach(|py| {
+            let meta = vector_metadata(3, VectorBaseType::Float32);
+            let numbers = pyo3::types::PyList::new(py, [1.0, 2.0, 3.0]).unwrap();
+            let converted =
+                PythonRowAdapter::convert_by_target_type(numbers.as_any(), &meta).unwrap();
+            assert_eq!(vector_values(converted).1, vec![1.0, 2.0, 3.0]);
+
+            let with_bool = py.eval(c"[1.0, True, 3.0]", None, None).unwrap();
+            let error = PythonRowAdapter::convert_by_target_type(&with_bool, &meta).unwrap_err();
+            assert!(
+                matches!(&error, Error::UsageError(message)
+                    if message.contains("index 1 must be a real number, not bool")),
+                "{error}"
+            );
+        });
+    }
+
+    #[test]
+    fn list_vector_checks_float16_range_in_one_pass() {
+        Python::attach(|py| {
+            let meta = vector_metadata(2, VectorBaseType::Float16);
+            let in_range = pyo3::types::PyList::new(py, [65504.0, -65504.0]).unwrap();
+            let converted =
+                PythonRowAdapter::convert_by_target_type(in_range.as_any(), &meta).unwrap();
+            assert_eq!(
+                vector_values(converted),
+                (VectorBaseType::Float16, vec![65504.0, -65504.0])
+            );
+            let too_large = pyo3::types::PyList::new(py, [1.0, 65505.0]).unwrap();
+            let error =
+                PythonRowAdapter::convert_by_target_type(too_large.as_any(), &meta).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("index 1 in column 'embedding' is outside the Float16 range"),
+                "{error}"
+            );
+        });
+    }
+
+    #[test]
+    fn converted_row_is_not_changed_by_later_python_mutation() {
+        Python::attach(|py| {
+            let values = pyo3::types::PyList::new(py, [1.0]).unwrap();
+            let row = PyTuple::new(py, [values.as_any(), py.None().bind(py)]).unwrap();
+            let metadata = Arc::new(vec![
+                vector_metadata(1, VectorBaseType::Float32),
+                vector_metadata(1, VectorBaseType::Float32),
+            ]);
+            let adapter =
+                PythonRowAdapter::with_metadata(row.into_any().unbind(), metadata, None, Some(2));
+            let PythonBulkRow::Converted(converted) = PythonBulkRow::converted(&adapter, py) else {
+                panic!("Expected a converted row");
+            };
+            values.set_item(0, 2.0).unwrap();
+            let mut converted = converted.into_inner().unwrap().unwrap().unwrap();
+            assert!(matches!(converted.pop(), Some(ColumnValues::Null)));
+            assert_eq!(vector_values(converted.pop().unwrap()).1, vec![1.0]);
+            // The live adapter reads the row when written, so it sees the mutation.
+            assert_eq!(
+                vector_values(adapter.convert_row(py).unwrap().swap_remove(0)).1,
+                vec![2.0]
+            );
+        });
+    }
+    #[test]
+    fn json_snapshot_preserves_text_without_parsing() {
+        Python::attach(|py| {
+            let meta =
+                BulkCopyColumnMetadata::new("doc", SqlDbType::Json, SqlDbType::Json.to_tds_type());
+            for text in [
+                " {\"x\":1,\"x\":2,\"n\":1.000} ",
+                "not JSON",
+                "",
+                "{\"x\":\"\u{1f600}\"}",
+            ] {
+                let snapshot = PyString::new(py, text);
+                let carrier = Py::new(
+                    py,
+                    crate::json::BulkCopyJson {
+                        text: snapshot.clone().unbind(),
+                    },
+                )
+                .unwrap();
+                assert!(carrier.borrow(py).text.bind(py).is(&snapshot));
+                for _ in 0..3 {
+                    let value =
+                        PythonRowAdapter::convert_by_target_type(carrier.bind(py).as_any(), &meta)
+                            .unwrap();
+                    assert_eq!(
+                        value,
+                        ColumnValues::Json(SqlJson::new(text.as_bytes().to_vec()))
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn json_snapshot_rejects_wrong_destination_and_invalid_unicode_when_mapped() {
+        Python::attach(|py| {
+            let text = py
+                .eval(pyo3::ffi::c_str!("'\\ud800'"), None, None)
+                .unwrap()
+                .cast_into::<PyString>()
+                .unwrap();
+            let carrier = Py::new(
+                py,
+                crate::json::BulkCopyJson {
+                    text: text.unbind(),
+                },
+            )
+            .unwrap();
+            for ty in [
+                SqlDbType::Int,
+                SqlDbType::NVarChar,
+                SqlDbType::Xml,
+                SqlDbType::Vector,
+                SqlDbType::Json,
+            ] {
+                let meta = BulkCopyColumnMetadata::new("doc", ty, ty.to_tds_type());
+                let error =
+                    PythonRowAdapter::convert_by_target_type(carrier.bind(py).as_any(), &meta)
+                        .unwrap_err();
+                assert!(error.to_string().contains(if ty == SqlDbType::Json {
+                    "valid Unicode"
+                } else {
+                    "requires a JSON destination"
+                }));
+            }
+        });
+    }
+
+    #[test]
+    fn json_snapshot_lookalike_is_not_a_carrier() {
+        Python::attach(|py| {
+            let lookalike = py
+                .eval(
+                    pyo3::ffi::c_str!(
+                        "type('BulkCopyJson', (), {'__module__': 'mssql_py_core', 'text': '{}'})()"
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let meta =
+                BulkCopyColumnMetadata::new("doc", SqlDbType::Json, SqlDbType::Json.to_tds_type());
+            assert!(matches!(
+                PythonRowAdapter::convert_by_target_type(&lookalike, &meta),
+                Err(Error::UsageError(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn legacy_json_coercions_are_unchanged() {
+        Python::attach(|py| {
+            let meta =
+                BulkCopyColumnMetadata::new("doc", SqlDbType::Json, SqlDbType::Json.to_tds_type());
+            let text = " {\"a\": 1,\"a\": 2} ";
+            assert_eq!(
+                PythonRowAdapter::convert_by_target_type(PyString::new(py, text).as_any(), &meta)
+                    .unwrap(),
+                ColumnValues::Json(SqlJson::new(text.as_bytes().to_vec()))
+            );
+            assert!(
+                PythonRowAdapter::convert_by_target_type(
+                    PyString::new(py, "not JSON").as_any(),
+                    &meta
+                )
+                .is_err()
+            );
+            for expression in [
+                pyo3::ffi::c_str!("{'a': 1}"),
+                pyo3::ffi::c_str!("[1, None]"),
+            ] {
+                let value = py.eval(expression, None, None).unwrap();
+                assert!(matches!(
+                    PythonRowAdapter::convert_by_target_type(&value, &meta).unwrap(),
+                    ColumnValues::Json(_)
+                ));
+            }
+        });
+    }
+
+    fn convert(value: &str, sql_type: SqlDbType, scale: u8) -> TdsResult<ColumnValues> {
+        let metadata = BulkCopyColumnMetadata::new("event_time", sql_type, sql_type.to_tds_type())
+            .with_scale(scale);
+        Python::attach(|py| {
+            PythonRowAdapter::convert_by_target_type(PyString::new(py, value).as_any(), &metadata)
+        })
+    }
+
+    fn assert_temporal_value(input: &str, days: i64, ticks: i64, offset: i64, scale: u8) {
+        for sql_type in [SqlDbType::DateTime2, SqlDbType::DateTimeOffset] {
+            let actual = convert(input, sql_type, scale);
+            if sql_type == SqlDbType::DateTimeOffset
+                && (offset % 60 != 0 || offset.abs() > 14 * 3600)
+            {
+                assert!(actual.is_err(), "{input}");
+                continue;
+            }
+            let (value, expected_ticks) = match actual
+                .unwrap_or_else(|error| panic!("{input}: {error}"))
+            {
+                ColumnValues::DateTime2(value) if sql_type == SqlDbType::DateTime2 => {
+                    (value, ticks)
+                }
+                ColumnValues::DateTimeOffset(value) if sql_type == SqlDbType::DateTimeOffset => {
+                    assert_eq!(i64::from(value.offset) * 60, offset, "{input}");
+                    (value.datetime2, ticks - offset * 10_000_000)
+                }
+                other => panic!("Unexpected value: {other:?}"),
+            };
+            assert_eq!(
+                i64::from(value.days),
+                days + expected_ticks.div_euclid(864_000_000_000),
+                "{input}"
+            );
+            assert_eq!(
+                value.time.time_nanoseconds as i64,
+                expected_ticks.rem_euclid(864_000_000_000),
+                "{input}"
+            );
+            assert_eq!(value.time.scale, scale, "{input}");
+        }
+    }
+
+    #[test]
+    fn datetime_strings_validate_calendar_dates() {
+        for year in [1, 4, 100, 400, 1900, 2000, 2024, 9999] {
+            for month in 1..=12 {
+                for day in 1..=31 {
+                    let value = format!("{year:04}-{month:02}-{day:02}T12:00:00.1234567");
+                    assert_eq!(
+                        parse_iso_datetime(&value).map(|(date, time, zone)| {
+                            assert_eq!(time.hour(), 12);
+                            assert_eq!(time.nanosecond(), 123_456_700);
+                            assert_eq!(zone, "");
+                            date
+                        }),
+                        NaiveDate::from_ymd_opt(year, month, day),
+                        "{value}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_week_dates_preserve_clock_and_fraction() {
+        for (input, ticks) in [
+            ("2024-W27-120000", 432_000_000_000),
+            ("2024-W27-120000.1234567", 432_001_234_567),
+            ("2024-W27-1T120000.1234567", 432_001_234_567),
+            ("2024W271T120000.1234567", 432_001_234_567),
+            ("2024W271120000.1234567", 432_001_234_567),
+            ("2024W27120000.1234567", 1_234_567),
+            ("2024W271112:00:00.1234567", 432_001_234_567),
+            ("2024-07-011120000.1234567", 432_001_234_567),
+        ] {
+            assert_temporal_value(input, 739_067, ticks, 0, 7);
+        }
+    }
+
+    #[test]
+    fn datetime_strings_preserve_legacy_fractional_forms() {
+        for (clock, fractional_ticks) in [
+            ("12000000", 0),
+            ("12000012", 1_200_000),
+            ("120000123", 1_230_000),
+            ("1200001234", 1_234_000),
+            ("12000012345", 1_234_500),
+            ("120000123456", 1_234_560),
+            ("1200001234567", 1_234_567),
+            ("1200000000001", 1),
+            ("1200009999999", 9_999_999),
+            ("12:00:00:00", 0),
+            ("12:00:00:1", 1_000_000),
+            ("12:00:00:12", 1_200_000),
+            ("12:00:00:123456", 1_234_560),
+            ("12:00:00:1234567", 1_234_567),
+            ("12:00:00:0000001", 1),
+            ("12:00:00:9999999", 9_999_999),
+        ] {
+            for (zone, offset) in [("", 0), ("Z", 0), ("+05:30", 330), ("-07:00", -420)] {
+                let input = format!("2024-07-01T{clock}{zone}");
+                assert_temporal_value(
+                    &input,
+                    739_067,
+                    432_000_000_000 + fractional_ticks,
+                    offset * 60,
+                    7,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn week_date_separators_match_python_datetime() {
+        Python::attach(|py| {
+            let datetime = py.import("datetime").unwrap().getattr("datetime").unwrap();
+            // Python 3.10 has no week-date support; fixed-value regressions still run there.
+            let supports_week_dates = datetime
+                .call_method1("fromisoformat", ("2024-W27",))
+                .is_ok();
+            let mut checked = 0;
+            for date in [
+                "2024-07-01",
+                "20240701",
+                "2024-W27",
+                "2024W27",
+                "2024-W27-1",
+                "2024W271",
+                "2020-W53-7",
+                "2020W537",
+            ] {
+                if date.contains('W') && !supports_week_dates {
+                    continue;
+                }
+                for separator in ["T", " ", "-", "+", ":", "Z", "x", "\u{20ac}"] {
+                    for hour in 0..24 {
+                        for (clock, has_fraction) in [
+                            (format!("{hour:02}"), false),
+                            (format!("{hour:02}34"), false),
+                            (format!("{hour:02}3456"), false),
+                            (format!("{hour:02}345612"), true),
+                            (format!("{hour:02}3456123456"), true),
+                            (format!("{hour:02}:34"), false),
+                            (format!("{hour:02}:34:56"), false),
+                            (format!("{hour:02}:34:56:1"), true),
+                            (format!("{hour:02}:34:56:123456"), true),
+                        ] {
+                            for fraction in ["", ".123456"] {
+                                if has_fraction && !fraction.is_empty() {
+                                    continue;
+                                }
+                                for zone in
+                                    ["", "Z", "+05:30", "-07:00", "+05300000", "-07:00:00:0"]
+                                {
+                                    let input = format!("{date}{separator}{clock}{fraction}{zone}");
+                                    let expected =
+                                        datetime.call_method1("fromisoformat", (&input,));
+                                    let Ok(expected) = &expected else {
+                                        // Older Python also rejects valid compact clocks and Z.
+                                        if supports_week_dates {
+                                            for sql_type in
+                                                [SqlDbType::DateTime2, SqlDbType::DateTimeOffset]
+                                            {
+                                                assert!(
+                                                    convert(&input, sql_type, 7).is_err(),
+                                                    "{input}"
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    };
+                                    let component = |name: &str| {
+                                        expected.getattr(name).unwrap().extract::<i64>().unwrap()
+                                    };
+                                    let days = expected
+                                        .call_method0("toordinal")
+                                        .unwrap()
+                                        .extract::<i64>()
+                                        .unwrap()
+                                        - 1;
+                                    let ticks = component("hour") * 36_000_000_000
+                                        + component("minute") * 600_000_000
+                                        + component("second") * 10_000_000
+                                        + component("microsecond") * 10;
+                                    let offset = expected.call_method0("utcoffset").unwrap();
+                                    let offset_seconds = if offset.is_none() {
+                                        0
+                                    } else {
+                                        offset
+                                            .call_method0("total_seconds")
+                                            .unwrap()
+                                            .extract::<f64>()
+                                            .unwrap() as i64
+                                    };
+                                    assert_temporal_value(&input, days, ticks, offset_seconds, 7);
+                                    checked += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                checked > 1_000,
+                "Compatibility comparisons must not be vacuous"
+            );
+        });
+    }
+
+    #[test]
+    fn datetime_strings_preserve_seven_fractional_digits() {
+        for (fraction, ticks) in [
+            ("", 0),
+            (".1", 1_000_000),
+            (".12", 1_200_000),
+            (".123", 1_230_000),
+            (".1234", 1_234_000),
+            (".12345", 1_234_500),
+            (".123456", 1_234_560),
+            (".1234567", 1_234_567),
+            (".0000001", 1),
+            (".9999999", 9_999_999),
+        ] {
+            for separator in [" ", "T"] {
+                for zone in ["", "Z", "+00:00"] {
+                    let input = format!("2024-07-01{separator}12:00:00{fraction}{zone}");
+                    for scale in 0..=7 {
+                        assert_temporal_value(&input, 739_067, 432_000_000_000 + ticks, 0, scale);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn datetimeoffset_strings_normalize_to_utc() {
+        for (input, days, ticks, offset) in [
+            (
+                "2024-07-01T12:00:00.1234567+05:30",
+                739_067,
+                234_001_234_567,
+                330,
+            ),
+            (
+                "2024-07-01T12:00:00.1234567-07:00",
+                739_067,
+                684_001_234_567,
+                -420,
+            ),
+            (
+                "2024-07-01T00:00:00.0000001+14:00",
+                739_066,
+                360_000_000_001,
+                840,
+            ),
+            (
+                "2024-07-01T23:59:59.9999999-14:00",
+                739_068,
+                503_999_999_999,
+                -840,
+            ),
+            ("0001-01-01T00:00:00Z", 0, 0, 0),
+            (
+                "9999-12-31T23:59:59.9999999Z",
+                3_652_058,
+                863_999_999_999,
+                0,
+            ),
+        ] {
+            let ColumnValues::DateTimeOffset(value) =
+                convert(input, SqlDbType::DateTimeOffset, 7).unwrap()
+            else {
+                panic!("Expected DATETIMEOFFSET");
+            };
+            assert_eq!(value.datetime2.days, days, "{input}");
+            assert_eq!(value.datetime2.time.time_nanoseconds, ticks, "{input}");
+            assert_eq!(value.offset, offset, "{input}");
+        }
+    }
+
+    #[test]
+    fn datetime2_strings_keep_local_time_and_iso_variants() {
+        for input in [
+            "2024-7-1T12:00:00.1234567",
+            "2024-07-01T12:00:00.1234567+05:30",
+            "2024-07-01T12:00:00.1234567-07:00",
+            "20240701T120000.1234567",
+            "2024-W27-1T12:00:00,1234567",
+            "2024W271T120000.1234567",
+            "2024-W27T12:00:00.1234567",
+            "2024-W27-12:00:00.1234567",
+            "2024W27T120000.1234567",
+            "2024-07-01T12:00:00.1234567+0530",
+            "2024-07-01T12:00:00.1234567-07",
+        ] {
+            let ColumnValues::DateTime2(value) = convert(input, SqlDbType::DateTime2, 7).unwrap()
+            else {
+                panic!("Expected DATETIME2");
+            };
+            assert_eq!(value.days, 739_067);
+            assert_eq!(value.time.time_nanoseconds, 432_001_234_567);
+        }
+        for (input, ticks) in [
+            ("2024-07-01", 0),
+            ("2024-W27", 0),
+            ("2024W27", 0),
+            ("2024-07-01T12", 432_000_000_000),
+            ("2024-07-01T12:30", 450_000_000_000),
+        ] {
+            let ColumnValues::DateTime2(value) = convert(input, SqlDbType::DateTime2, 7).unwrap()
+            else {
+                panic!("Expected DATETIME2");
+            };
+            assert_eq!(value.time.time_nanoseconds, ticks);
+        }
+    }
+
+    #[test]
+    fn datetime_strings_normalize_offset_components() {
+        for (zone, normalized) in [
+            ("+05:60", "+06:00"),
+            ("-05:60", "-06:00"),
+            ("+00:00:60", "+00:01"),
+            ("-00:00:60", "-00:01"),
+            ("+00:90", "+01:30"),
+            ("+0560", "+06:00"),
+            ("-000060", "-00:01"),
+            ("+13:59:60", "+14:00"),
+            ("-13:60", "-14:00"),
+        ] {
+            for sql_type in [SqlDbType::DateTime2, SqlDbType::DateTimeOffset] {
+                let input = format!("2024-07-01T00:00:00.1234567{zone}");
+                let expected = format!("2024-07-01T00:00:00.1234567{normalized}");
+                assert_eq!(
+                    convert(&input, sql_type, 7).unwrap(),
+                    convert(&expected, sql_type, 7).unwrap(),
+                    "{input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn offset_component_ranges_match_python_datetime() {
+        Python::attach(|py| {
+            let datetime = py.import("datetime").unwrap().getattr("datetime").unwrap();
+            for hour in [0, 5, 13, 14, 22, 23, 24, 99] {
+                for minute in [0, 59, 60, 90, 99] {
+                    for second in [0, 59, 60, 99] {
+                        for sign in ["+", "-"] {
+                            let input = format!(
+                                "2024-07-01T12:00:00.1234567{sign}{hour:02}:{minute:02}:{second:02}"
+                            );
+                            // Python 3.10 rejects seven digits; this oracle only supplies the offset.
+                            let reference = format!(
+                                "2024-07-01T12:00:00.123456{sign}{hour:02}:{minute:02}:{second:02}"
+                            );
+                            let expected = datetime.call_method1("fromisoformat", (&reference,));
+                            let Ok(expected) = &expected else {
+                                for sql_type in [SqlDbType::DateTime2, SqlDbType::DateTimeOffset] {
+                                    assert!(convert(&input, sql_type, 7).is_err(), "{input}");
+                                }
+                                continue;
+                            };
+                            let seconds = expected
+                                .call_method0("utcoffset")
+                                .unwrap()
+                                .call_method0("total_seconds")
+                                .unwrap()
+                                .extract::<f64>()
+                                .unwrap() as i64;
+                            assert_temporal_value(&input, 739_067, 432_001_234_567, seconds, 7);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn datetime2_strings_ignore_subminute_offsets() {
+        for offset in [
+            "+00:00:30",
+            "-00:00:30",
+            "+00:00:00.1",
+            "-00:00:30.1234567",
+            "+00000012",
+            "-0000301234567",
+            "+00:00:00:1",
+            "-00:00:30:1234567",
+            "+00:99:99",
+            "-00:00:60.1",
+        ] {
+            let input = format!("2024-07-01T00:00:00.1234567{offset}");
+            let ColumnValues::DateTime2(value) = convert(&input, SqlDbType::DateTime2, 7).unwrap()
+            else {
+                panic!("Expected DATETIME2");
+            };
+            assert_eq!(value.days, 739_067, "{input}");
+            assert_eq!(value.time.time_nanoseconds, 1_234_567, "{input}");
+            assert_eq!(value.time.scale, 7);
+            assert!(
+                convert(&input, SqlDbType::DateTimeOffset, 7).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn datetime_strings_reject_invalid_values() {
+        for sql_type in [SqlDbType::DateTime2, SqlDbType::DateTimeOffset] {
+            for input in [
+                "",
+                "2024-02-30T12:00:00",
+                "0000-01-01",
+                "10000-01-01",
+                "2024-07-01T24:00:00",
+                "2024-07-01T12:60:00",
+                "2024-07-01T12:00:60",
+                "2024-07-01T1",
+                "2024-07-01T123",
+                "2024-07-01T1200001",
+                "2024-07-01T12000012345678",
+                "2024-07-01T12000012.34",
+                "2024-07-01T120000x12",
+                "2024-07-01T12:00:00:",
+                "2024-07-01T12:00:00:12:34",
+                "2024-07-01T12:00:00:12.34",
+                "2024-07-01T12:00:00:12345678",
+                "2024-07-01T12:00:00.",
+                "2024-07-01T12:00:00.12345678",
+                "2024-07-01T12:00:00+24:00",
+                "2024-07-01T12:00:00+23:59:60",
+                "2024-07-01T12:00:00-23:60",
+                "2024-07-01T12:00:00+00:100",
+                "2024-07-01T12:00:00Z12",
+                "2024-07-01T1:00:00",
+                "2024-07-01T0\u{20ac}00",
+                "2024-07-\u{20ac}T12:00:00",
+                "\u{20ac}024-07-01T12:00:00",
+                "2024-W27-1120000",
+                "2024-W27-",
+                "2024-W27-8T120000",
+                "2024W278T120000",
+                "2024-W54-1T120000",
+                "2024-W27-\u{20ac}120000",
+            ] {
+                assert!(convert(input, sql_type, 7).is_err(), "{input}");
+            }
+        }
+        for input in [
+            "2024-07-01T12:00:00+14:01",
+            "2024-07-01T12:00:00-14:01",
+            "2024-07-01T12:00:00+13:60:60",
+            "2024-07-01T12:00:00-14:60",
+            "2024-07-01T12:00:00+00:00:30",
+            "2024-07-01T12:00:00+00:00:00.1",
+            "0001-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59.9999999-00:01",
+        ] {
+            assert!(
+                convert(input, SqlDbType::DateTimeOffset, 7).is_err(),
+                "{input}"
+            );
+        }
     }
 }

@@ -12,11 +12,6 @@ parameters:
   type: string
   default: 'RUST-X64-WUS3'
 
-- name: wheelArtifact
-  displayName: Name of the published wheel artifact
-  type: string
-  default: wheels_Linux_x64
-
 - name: wheelPattern
   displayName: Glob to find the .whl inside the artifact
   type: string
@@ -61,6 +56,11 @@ parameters:
   type: string
   default: d5c2ef7c-cb1b-4be6-b2bd-19ca351aed80
 
+# Trusted tenant for pooled managed identity; the server's authority must match.
+- name: tenantId
+  type: string
+  default: 72f988bf-86f1-41af-91ab-2d7cd011db47
+
 - name: sqlServer
   type: string
   default: mssqlrustlibtest.database.windows.net
@@ -70,25 +70,42 @@ parameters:
   type: string
   default: librarytest
 
+- name: poolImageOverride
+  type: string
+  default: 'imageOverride -equals RUST-AZL3'
+
 jobs:
 - job: PrivateLink_Smoke
   displayName: Private Link Smoke Test (ACI)
   pool:
     name: ${{ parameters.poolName }}
     demands:
-      - imageOverride -equals RUST-UBUSLIM
+      - ${{ parameters.poolImageOverride }}
+  variables:
+    # The Linux x64 producer and the guard's wheels_Linux_x64 prefix must change together.
+    wheelArtifactName: $[ stageDependencies.Build.Build_Linux.outputs['wheelArtifact_Linux_x64.artifactName'] ]
   timeoutInMinutes: 30
   steps:
   # --- Login ---
   - template: azure-cli-login-template.yml
 
   # --- Download wheel artifact from Build stage ---
+  - bash: |
+      set -euo pipefail
+      if [[ ! "$WHEEL_ARTIFACT_NAME" =~ ^wheels_Linux_x64_[0-9]+_[0-9]+$ ]]; then
+        echo "##vso[task.logissue type=error]Invalid or missing wheel artifact name: '$WHEEL_ARTIFACT_NAME'"
+        exit 1
+      fi
+    displayName: Validate wheel artifact name
+    env:
+      WHEEL_ARTIFACT_NAME: $(wheelArtifactName)
+
   - task: DownloadPipelineArtifact@2
     displayName: Download wheel artifact
     inputs:
       source: current
-      artifact: ${{ parameters.wheelArtifact }}
-      path: $(Pipeline.Workspace)/artifacts/${{ parameters.wheelArtifact }}
+      artifact: $(wheelArtifactName)
+      path: $(Pipeline.Workspace)/artifacts/wheels
 
   # --- Resolve tag ---
   - script: |
@@ -114,7 +131,7 @@ jobs:
 
         # Copy matching wheel
         shopt -s nullglob
-        wheels=( $(Pipeline.Workspace)/artifacts/${{ parameters.wheelArtifact }}/${{ parameters.wheelPattern }} )
+        wheels=( $(Pipeline.Workspace)/artifacts/wheels/${{ parameters.wheelPattern }} )
         if [ ${#wheels[@]} -eq 0 ]; then
           echo "##[error]No wheel matching '${{ parameters.wheelPattern }}' found"
           exit 1
@@ -191,6 +208,10 @@ jobs:
                     value: ${{ parameters.sqlServer }}
                   - name: SQL_DATABASE
                     value: ${{ parameters.sqlDatabase }}
+                  - name: AQE_ENTRA_TEST
+                    value: '1'
+                  - name: AZURE_TENANT_ID
+                    value: ${{ parameters.tenantId }}
         YAML
 
         az container create \

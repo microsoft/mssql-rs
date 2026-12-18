@@ -4,7 +4,7 @@
 //! TdsTransport trait provides an abstraction over the transport layer for TDS communication.
 //! This allows for different implementations (real network, mock for testing/fuzzing, etc.)
 
-use crate::core::TdsResult;
+use crate::core::{CancelHandle, TdsResult};
 use crate::io::reader_writer::NetworkWriter;
 use crate::io::token_stream::{ParserContext, TdsTokenStreamReader};
 use async_trait::async_trait;
@@ -36,6 +36,9 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     /// Close the transport connection.
     /// This should cleanly shut down any underlying network connections.
     async fn close_transport(&mut self) -> TdsResult<()>;
+
+    /// Drop the connection without a protocol or TLS shutdown.
+    fn abort_transport(&mut self);
 
     /// Send an attention packet and drain the response to its acknowledgment
     /// with a timeout.
@@ -102,6 +105,27 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
         false
     }
 
+    /// Whether the current response's final packet has been framed, so the
+    /// server will send nothing further for it.
+    fn response_fully_received(&self) -> bool {
+        false
+    }
+
+    /// Waits at most `wait` for the next token of the current response to be
+    /// buffered whole, reading none of it, and returns whether it is one
+    /// `wanted` accepts. The wait ending, or a cancellation, is not a failure
+    /// and interrupts nothing. A transport that cannot tell returns `true`, so
+    /// the caller reads on.
+    #[cfg_attr(not(any(test, feature = "test-util", fuzzing)), allow(dead_code))]
+    async fn wanted_token_within(
+        &mut self,
+        _wait: Duration,
+        _cancel_handle: Option<&CancelHandle>,
+        _wanted: fn(u8) -> bool,
+    ) -> TdsResult<bool> {
+        Ok(true)
+    }
+
     /// Marks the connection as known-dead so [`connection_known_dead`] reports
     /// `true` without touching the socket.
     ///
@@ -112,4 +136,17 @@ pub(crate) trait TdsTransport: TdsTokenStreamReader + Send + Sync + std::fmt::De
     ///
     /// [`connection_known_dead`]: TdsTransport::connection_known_dead
     fn mark_known_dead(&mut self) {}
+
+    /// When the end-of-message packet of the last complete server response was
+    /// read, or `None` while this transport is not recording it.
+    fn last_response_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Sets [`last_response_at`] to `at` and keeps it at the latest complete
+    /// response from then on. Off until called, so a client that never
+    /// consults it reads no clock per response.
+    ///
+    /// [`last_response_at`]: TdsTransport::last_response_at
+    fn restart_response_clock(&mut self, _at: std::time::Instant) {}
 }

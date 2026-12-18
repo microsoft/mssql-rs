@@ -10,23 +10,40 @@ mod arrow_bulkcopy;
 mod async_connection;
 mod async_cursor;
 mod async_description;
+mod async_entra_credentials;
+mod async_entra_token_factory;
 mod async_errors;
 mod async_execute;
 mod async_fetch;
+mod async_handle;
 mod async_parameters;
+mod async_pool;
+mod async_query_recovery;
 mod async_runtime;
 mod async_session;
 mod async_tracing;
+mod async_tvp;
 mod bulkcopy;
 mod connection;
+mod connection_key;
 mod cursor;
+mod json;
 mod odbc_auth;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Pool contracts include authentication and configuration seams beyond the SQL-password adapter"
+    )
+)]
+mod pool;
 mod python_entra_token_factory;
 mod python_logger_adapter;
 mod row_writer;
 mod tracing_init;
 mod types;
 mod utils;
+mod vector;
 
 pub use python_logger_adapter::{init_tracing_bridge, scoped_tracing_bridge};
 
@@ -39,6 +56,13 @@ pub(crate) static RAW_DRIVER_VERSION: OnceLock<String> = OnceLock::new();
 
 /// Module-level runtime details, set once by the host Python package.
 pub(crate) static RUNTIME_DETAILS: OnceLock<String> = OnceLock::new();
+
+/// Configure this native runtime before its first connection.
+#[pyfunction]
+fn set_default_multi_subnet_failover(enabled: bool) -> PyResult<()> {
+    mssql_tds::connection::multi_subnet_failover::set_default_multi_subnet_failover(enabled)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
 
 /// Returns the driver version, falling back to the mssql-tds crate version.
 pub(crate) fn get_driver_version() -> DriverVersion {
@@ -96,10 +120,20 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     m.add_class::<connection::PyCoreConnection>()?;
+    m.add_function(wrap_pyfunction!(set_default_multi_subnet_failover, m)?)?;
     m.add_class::<cursor::PyCoreCursor>()?;
+    m.add_class::<vector::BulkCopyVector>()?;
+    m.add_class::<json::BulkCopyJson>()?;
+    m.add_class::<json::JsonSnapshot>()?;
+    m.add("_ASYNC_JSON_SNAPSHOT_VERSION", 1)?;
     m.add_class::<async_connection::PyAsyncConnection>()?;
+    m.add_class::<async_pool::PyAsyncPool>()?;
+    m.add("_ASYNC_POOL_AUTH_VERSION", 2)?;
     m.add_class::<async_cursor::PyAsyncCursor>()?;
     m.add_class::<async_parameters::PyTableValuedParameter>()?;
+    m.add_class::<async_tvp::PyStreamingTableValuedParameter>()?;
+    m.add("_ASYNC_STREAMING_TVP_VERSION", 1)?;
+    m.add("_ASYNC_JSON_RESULT_VERSION", 1)?;
     async_errors::add_exceptions(m)?;
     // SQL Server-specific TDS type tokens accepted by setinputsizes().
     m.add("SQL_MONEY", 60)?;
@@ -118,14 +152,35 @@ fn mssql_py_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         python_entra_token_factory::invoke_entra_id_token_factory,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        async_entra_token_factory::_invoke_async_entra_id_token_factory,
+        m
+    )?)?;
     #[cfg(debug_assertions)]
     {
+        m.add_class::<pool::auth::RecoveryAuthHarness>()?;
+        m.add_function(wrap_pyfunction!(
+            async_execute::_arm_execute_publication_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_execute::_release_execute_publication_pause,
+            m
+        )?)?;
         m.add_function(wrap_pyfunction!(
             async_fetch::_arm_fetch_publication_pause,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(
             async_fetch::_release_fetch_publication_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_fetch::_arm_fetch_materialized_pause,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            async_fetch::_release_fetch_materialized_pause,
             m
         )?)?;
     }

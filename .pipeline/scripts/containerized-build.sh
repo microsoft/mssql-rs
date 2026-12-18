@@ -35,12 +35,19 @@ if [ "$BUILD_TYPE" = "Release" ] || [ "$BUILD_TYPE" = "Both" ]; then
   bash mssql-odbc/scripts/finalize-artifact.sh release
 fi
 
-# Archive nextest (used by later test stages)
-echo '==> Creating nextest archive...'
-cd mssql-tds
-cargo nextest archive --archive-file tdslib-nextest.tar.zst
-mv tdslib-nextest.tar.zst /workspace/
-cd ..
+# Compile fixtures need Cargo and build headers, which archive-only runners lack.
+if [ "$IS_PR_BUILD" != "true" ]; then
+  cargo nextest run --frozen --package mssql-rs --test data_api_compile --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
+fi
+
+# Only non-PR distro test stages consume the uninstrumented archive.
+if [ "$IS_PR_BUILD" != "true" ]; then
+  echo '==> Creating nextest archive...'
+  cd mssql-tds
+  cargo nextest archive --archive-file tdslib-nextest.tar.zst --package mssql-tds --package mssql-rs --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time
+  mv tdslib-nextest.tar.zst /workspace/
+  cd ..
+fi
 
 # Verify fuzz targets compile (PR builds only)
 if [ "$IS_PR_BUILD" = "true" ]; then

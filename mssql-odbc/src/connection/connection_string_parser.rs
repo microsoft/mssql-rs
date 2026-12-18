@@ -52,7 +52,6 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
     "network",
     "net",
     "mars_connection",
-    "failover_partner",
     "failoverpartnerspn",
     "autotranslate",
     "querylog_on",
@@ -66,7 +65,6 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
     "attachdbfilename",
     "clientcertificate",
     "columnencryption",
-    "transparentnetworkipresolution",
     "keystoreauthentication",
     "keystoreprincipalid",
     "keystoresecret",
@@ -74,7 +72,6 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
     "usefmtonly",
     "clientkey",
     "replication",
-    "longasmax",
     "getdataextensions",
     "retryexec",
     "concatnullyieldsnull",
@@ -91,6 +88,9 @@ const KNOWN_IGNORED_KEYS: &[&str] = &[
 
 // Valid attribute values
 const YES_NO: &[&str] = &["yes", "no"];
+// `TransparentNetworkIPResolution` alone uses Enabled/Disabled (msodbcsql
+// `IsAttrStrValid`, `KEY_TNIR`).
+const ENABLED_DISABLED: &[&str] = &["Enabled", "Disabled"];
 const ENCRYPT_VALUES: &[&str] = &["yes", "mandatory", "no", "optional", "strict"];
 const APPLICATION_INTENT_VALUES: &[&str] = &["ReadOnly", "ReadWrite"];
 // Shown in the diagnostic when a numeric attribute (PacketSize, ConnectRetryCount,
@@ -137,6 +137,8 @@ enum ConnAttrKey {
     App,
     ApplicationIntent,
     MultiSubnetFailover,
+    FailoverPartner,
+    TransparentNetworkIpResolution,
     ConnectRetryCount,
     ConnectRetryInterval,
     KeepAlive,
@@ -145,6 +147,8 @@ enum ConnAttrKey {
     PacketSize,
     HostNameInCert,
     ServerCertificate,
+    LongAsMax,
+    VectorTypeSupport,
     Count,
 }
 
@@ -207,6 +211,8 @@ pub(crate) struct ConnectionParams {
     pub(crate) application_name: Option<String>,
     pub(crate) application_intent: Option<String>,
     pub(crate) multi_subnet_failover: Option<bool>,
+    pub(crate) failover_partner: Option<String>,
+    pub(crate) transparent_network_ip_resolution: Option<bool>,
     pub(crate) connect_retry_count: Option<u32>,
     pub(crate) connect_retry_interval: Option<u32>,
     pub(crate) keep_alive: Option<u32>,
@@ -215,6 +221,8 @@ pub(crate) struct ConnectionParams {
     pub(crate) packet_size: Option<u32>,
     pub(crate) host_name_in_certificate: Option<String>,
     pub(crate) server_certificate: Option<String>,
+    pub(crate) long_as_max: Option<usize>,
+    pub(crate) vector_type_support: Option<mssql_tds::connection::client_context::VectorVersion>,
 }
 
 impl ConnectionParams {
@@ -266,6 +274,15 @@ impl ConnectionParams {
                 if multi_subnet_failover { "yes" } else { "no" }
             ));
         }
+        if let Some(partner) = &self.failover_partner {
+            parts.push(format!("Failover_Partner={}", quote_odbc_value(partner)));
+        }
+        if let Some(tnir) = self.transparent_network_ip_resolution {
+            parts.push(format!(
+                "TransparentNetworkIPResolution={}",
+                if tnir { "Enabled" } else { "Disabled" }
+            ));
+        }
         if let Some(connect_retry_count) = self.connect_retry_count {
             parts.push(format!("ConnectRetryCount={connect_retry_count}"));
         }
@@ -296,17 +313,34 @@ impl ConnectionParams {
                 quote_odbc_value(server_certificate)
             ));
         }
+        if let Some(long_as_max) = self.long_as_max {
+            parts.push(format!(
+                "LongAsMax={}",
+                if long_as_max == 1 { "yes" } else { "no" }
+            ));
+        }
+        if let Some(version) = self.vector_type_support {
+            use mssql_tds::connection::client_context::VectorVersion;
+            parts.push(format!(
+                "VectorTypeSupport={}",
+                match version {
+                    VectorVersion::Off => "off",
+                    VectorVersion::V1 => "v1",
+                    VectorVersion::V2 => "v2",
+                }
+            ));
+        }
 
         parts.join(";")
     }
 }
 
-/// Quote a free-form value for the redacted ODBC connection-string rendering used
-/// in diagnostic logs. Values containing a delimiter (`;`), brace, or `=` are
+/// Quote a free-form value for ODBC connection-string rendering.
+/// Values containing a delimiter (`;`), brace, or `=` are
 /// wrapped in braces with any inner `}` doubled — matching the parser's
 /// brace-quoting rules — so the logged string stays unambiguous. Ordinary values
 /// are returned unchanged.
-fn quote_odbc_value(value: &str) -> String {
+pub(crate) fn quote_odbc_value(value: &str) -> String {
     if value.contains([';', '{', '}', '=']) {
         format!("{{{}}}", value.replace('}', "}}"))
     } else {
@@ -330,6 +364,11 @@ impl fmt::Debug for ConnectionParams {
             .field("application_name", &self.application_name)
             .field("application_intent", &self.application_intent)
             .field("multi_subnet_failover", &self.multi_subnet_failover)
+            .field("failover_partner", &self.failover_partner)
+            .field(
+                "transparent_network_ip_resolution",
+                &self.transparent_network_ip_resolution,
+            )
             .field("connect_retry_count", &self.connect_retry_count)
             .field("connect_retry_interval", &self.connect_retry_interval)
             .field("keep_alive", &self.keep_alive)
@@ -338,6 +377,8 @@ impl fmt::Debug for ConnectionParams {
             .field("packet_size", &self.packet_size)
             .field("host_name_in_certificate", &self.host_name_in_certificate)
             .field("server_certificate", &self.server_certificate)
+            .field("long_as_max", &self.long_as_max)
+            .field("vector_type_support", &self.vector_type_support)
             .finish()
     }
 }
@@ -387,6 +428,12 @@ const MAPPED_KEYS: &[(&str, ConnAttrKey)] = &[
     ("app", ConnAttrKey::App),
     ("applicationintent", ConnAttrKey::ApplicationIntent),
     ("multisubnetfailover", ConnAttrKey::MultiSubnetFailover),
+    ("failover_partner", ConnAttrKey::FailoverPartner),
+    ("failoverpartner", ConnAttrKey::FailoverPartner),
+    (
+        "transparentnetworkipresolution",
+        ConnAttrKey::TransparentNetworkIpResolution,
+    ),
     ("connectretrycount", ConnAttrKey::ConnectRetryCount),
     ("connectretryinterval", ConnAttrKey::ConnectRetryInterval),
     ("keepalive", ConnAttrKey::KeepAlive),
@@ -395,6 +442,8 @@ const MAPPED_KEYS: &[(&str, ConnAttrKey)] = &[
     ("packetsize", ConnAttrKey::PacketSize),
     ("hostnameincertificate", ConnAttrKey::HostNameInCert),
     ("servercertificate", ConnAttrKey::ServerCertificate),
+    ("longasmax", ConnAttrKey::LongAsMax),
+    ("vectortypesupport", ConnAttrKey::VectorTypeSupport),
 ];
 
 fn classify_key(lower: &str) -> KeyClass {
@@ -463,6 +512,11 @@ fn assign_value(
             validate_attr(lower, value, YES_NO)?;
             params.multi_subnet_failover = Some(is_yes(value));
         }
+        ConnAttrKey::FailoverPartner => params.failover_partner = Some(value.to_string()),
+        ConnAttrKey::TransparentNetworkIpResolution => {
+            validate_attr(lower, value, ENABLED_DISABLED)?;
+            params.transparent_network_ip_resolution = Some(value.eq_ignore_ascii_case("enabled"));
+        }
         ConnAttrKey::ConnectRetryCount => {
             params.connect_retry_count = Some(parse_uint_in_range(
                 lower,
@@ -501,9 +555,32 @@ fn assign_value(
         ConnAttrKey::ServerCertificate => {
             params.server_certificate = Some(value.to_string());
         }
+        ConnAttrKey::LongAsMax => {
+            // Like msodbcsql's checkbox keyword, only "yes" enables the option.
+            params.long_as_max = Some(usize::from(is_yes(value)));
+        }
+        ConnAttrKey::VectorTypeSupport => {
+            validate_attr(lower, value, &["off", "v1", "v2"])?;
+            params.vector_type_support = vector_type_support(value);
+        }
         ConnAttrKey::Count => {}
     }
     Ok(())
+}
+
+pub(crate) fn vector_type_support(
+    value: &str,
+) -> Option<mssql_tds::connection::client_context::VectorVersion> {
+    use mssql_tds::connection::client_context::VectorVersion;
+    if value.eq_ignore_ascii_case("off") {
+        Some(VectorVersion::Off)
+    } else if value.eq_ignore_ascii_case("v1") {
+        Some(VectorVersion::V1)
+    } else if value.eq_ignore_ascii_case("v2") {
+        Some(VectorVersion::V2)
+    } else {
+        None
+    }
 }
 
 /// Parse an ODBC connection string into [`ConnectionParams`].
@@ -788,6 +865,64 @@ fn parse_uint_in_range(
 mod tests {
     use super::*;
     use crate::test_support::cs;
+
+    #[test]
+    fn vector_keyword_validates_case_insensitive_values_and_first_wins() {
+        use mssql_tds::connection::client_context::VectorVersion;
+        for (value, expected) in [
+            ("OFF", VectorVersion::Off),
+            ("V1", VectorVersion::V1),
+            ("v2", VectorVersion::V2),
+        ] {
+            let (params, warnings) = parse_connection_string(&cs(&format!(
+                "Server=h;vEcToRtYpEsUpPoRt={value};VectorTypeSupport=bad"
+            )))
+            .unwrap();
+            assert!(!warnings);
+            assert_eq!(params.vector_type_support, Some(expected));
+            let (roundtrip, warnings) =
+                parse_connection_string(&cs(&params.fmt_as_odbc_conn_str())).unwrap();
+            assert!(!warnings);
+            assert_eq!(roundtrip.vector_type_support, Some(expected));
+        }
+        for value in ["bad", "1", "v3"] {
+            assert!(
+                parse_connection_string(&cs(&format!("Server=h;VectorTypeSupport={value}")))
+                    .is_err()
+            );
+        }
+        assert!(
+            parse_connection_string(&cs("Server=h"))
+                .unwrap()
+                .0
+                .vector_type_support
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn long_as_max_is_case_insensitive_first_wins_and_only_yes_enables() {
+        for (text, expected) in [
+            ("Server=h", None),
+            ("Server=h;LongAsMax=Yes", Some(1)),
+            ("Server=h;lOnGaSmAx=yEs", Some(1)),
+            ("Server=h;LongAsMax=No", Some(0)),
+            ("Server=h;LongAsMax=bogus", Some(0)),
+            ("Server=h;LongAsMax=Yes;LongAsMax=No", Some(1)),
+        ] {
+            let (params, warning) = parse_connection_string(text).unwrap();
+            assert!(!warning, "{text}");
+            assert_eq!(params.long_as_max, expected, "{text}");
+            if let Some(value) = expected {
+                let rendered = params.fmt_as_odbc_conn_str();
+                assert!(rendered.contains(if value == 1 {
+                    "LongAsMax=yes"
+                } else {
+                    "LongAsMax=no"
+                }));
+            }
+        }
+    }
 
     #[test]
     fn basic_connection_string() {
@@ -1313,7 +1448,6 @@ mod tests {
             "AutoTranslate",
             "QuotedId",
             "ColumnEncryption",
-            "TransparentNetworkIPResolution",
             "OEMToANSI",
         ] {
             let s = format!("Server=h;{key}=whatever;UID=u;PWD=p");
@@ -1422,6 +1556,34 @@ mod tests {
         assert_eq!(err.key, "multisubnetfailover");
     }
 
+    /// msodbcsql accepts only Enabled/Disabled, in any case (`IsAttrStrValid`,
+    /// `KEY_TNIR`); an absent keyword leaves the default to the connection.
+    #[test]
+    fn transparent_network_ip_resolution_is_enabled_disabled() {
+        for (value, expected) in [
+            ("Enabled", true),
+            ("enabled", true),
+            ("Disabled", false),
+            ("DISABLED", false),
+        ] {
+            let s = format!("Server=h;TransparentNetworkIPResolution={value};UID=u");
+            let (p, warn) = parse_connection_string(&s).unwrap();
+            assert!(!warn, "{value}");
+            assert_eq!(
+                p.transparent_network_ip_resolution,
+                Some(expected),
+                "{value}"
+            );
+        }
+        let (p, _) = parse_connection_string("Server=h;UID=u").unwrap();
+        assert_eq!(p.transparent_network_ip_resolution, None);
+        for value in ["yes", "no", "on"] {
+            let s = format!("Server=h;TransparentNetworkIPResolution={value};UID=u");
+            let err = parse_connection_string(&s).unwrap_err();
+            assert_eq!(err.key, "transparentnetworkipresolution", "{value:?}");
+        }
+    }
+
     #[test]
     fn ip_address_preference_accepts_any_value() {
         for val in ["IPv4First", "ipv6first", "UsePlatformDefault"] {
@@ -1517,13 +1679,14 @@ mod tests {
     #[test]
     fn fmt_as_odbc_conn_str_includes_new_keys() {
         let (p, _) = parse_connection_string(
-            "Server=h;ApplicationIntent=ReadOnly;MultiSubnetFailover=yes;ConnectRetryCount=2;ConnectRetryInterval=10;KeepAlive=30;KeepAliveInterval=1;PacketSize=4096;IpAddressPreference=IPv4First;ServerSPN=svc;APP=MyApp;HostnameInCertificate=cn;ServerCertificate=/tmp/c.pem;UID=u",
+            "Server=h;ApplicationIntent=ReadOnly;MultiSubnetFailover=yes;TransparentNetworkIPResolution=Disabled;ConnectRetryCount=2;ConnectRetryInterval=10;KeepAlive=30;KeepAliveInterval=1;PacketSize=4096;IpAddressPreference=IPv4First;ServerSPN=svc;APP=MyApp;HostnameInCertificate=cn;ServerCertificate=/tmp/c.pem;UID=u",
         )
         .unwrap();
         let out = p.fmt_as_odbc_conn_str();
         for expected in [
             "ApplicationIntent=ReadOnly",
             "MultiSubnetFailover=yes",
+            "TransparentNetworkIPResolution=Disabled",
             "ConnectRetryCount=2",
             "ConnectRetryInterval=10",
             "KeepAlive=30",

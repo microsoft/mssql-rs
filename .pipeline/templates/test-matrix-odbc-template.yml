@@ -5,22 +5,48 @@
 # restores it to mssql-odbc/tests/e2e/build, brings up SQL Server on a shared
 # docker network, then reruns the prebuilt binaries in each distro container via
 # run_e2e.sh --skip-build (no rebuild). Mirrors test-matrix-template.yml.
+#
+# Each matrix row sets container and entry, and may set filterTests and
+# excludeTests (ctest -R and -E regexes) to run part of the suite, as the
+# stress pipeline's suite groups do. They are read from the environment, so a
+# row that leaves them out runs everything.
 
 parameters:
   matrix: {}
-  artifactName: 'Odbc_Linux_x64'
+  artifactName: '' # Runtime expression selecting the producer's artifact output.
   nameSuffix: ''
   poolName: 'RUST-X64-WUS3'
+  poolImageOverride: 'imageOverride -equals RUST-AZL3'
+  # run_e2e.sh --mt-profile (pr or weekly). A runtime macro such as
+  # $(odbcMtProfile) works: it is only expanded into the container's environment.
+  mtProfile: 'pr'
+  # ctest until-pass retries; the stress profiles ignore it.
+  retries: 3
+  # Rust driver tracing into the published OdbcDriverTraces_* artifact. Off by
+  # default: it changes timing (see odbc-stress-pipeline.yml).
+  driverTrace: false
+  driverTraceLevel: 'warn,mssqlodbc=debug'
+  # Sample agent CPU, memory and per-container load during the run into the
+  # OdbcLoad_* artifact (.pipeline/scripts/sample-load.sh).
+  collectLoad: false
+  jobDisplayName: 'ODBC e2e Linux amd64'
+  timeoutInMinutes: 60
+  # Append the matrix row (System.JobName) to the test run title, so rows that
+  # run different suite groups publish distinguishable runs.
+  testRunTitleWithRow: false
 
 jobs:
   - job: Test_Odbc_Matrix${{ parameters.nameSuffix }}
-    displayName: ODBC e2e Linux amd64
+    displayName: ${{ parameters.jobDisplayName }}
+    timeoutInMinutes: ${{ parameters.timeoutInMinutes }}
+    variables:
+      odbcArtifactName: ${{ parameters.artifactName }}
     strategy:
       matrix: ${{ parameters.matrix }}
     pool:
       name: ${{ parameters.poolName }}
       demands:
-        - imageOverride -equals RUST-UBUSLIM
+        - ${{ parameters.poolImageOverride }}
     steps:
       - template: generate-sql-password-template.yml
         parameters:
@@ -28,15 +54,10 @@ jobs:
       - task: DockerInstaller@0
         inputs:
           dockerVersion: '29.0.0'
-      - template: install-ubuntu-dependency.yaml
+      - template: install-host-dependency.yaml
         parameters:
           installAzCli: false
-      - task: DownloadPipelineArtifact@2
-        inputs:
-          buildType: 'current'
-          artifactName: ${{ parameters.artifactName }}
-          targetPath: '$(Pipeline.Workspace)/odbc-drop'
-        displayName: 'Download ODBC drop'
+      - template: download-odbc-drop-template.yml
       - script: |
           set -e
           echo "container=$(container) entry=$(entry)"
@@ -47,6 +68,12 @@ jobs:
           # (both jobs mount the repo at /workspace).
           rm -rf mssql-odbc/tests/e2e/build
           cp -r "$(Pipeline.Workspace)/odbc-drop/build" mssql-odbc/tests/e2e/build
+
+          if [ "${ODBC_COLLECT_LOAD:-}" = "true" ]; then
+            bash .pipeline/scripts/sample-load.sh "$(Build.ArtifactStagingDirectory)/odbc-load" &
+            sampler=$!
+            trap 'kill "$sampler" 2> /dev/null || true' EXIT
+          fi
 
           # SQL Server needs a cert to serve TLS; generate and mount one.
           scripts/generate_cert.sh
@@ -102,6 +129,16 @@ jobs:
             exit 1
           fi
 
+          trace_args=()
+          if [ "${ODBC_DRIVER_TRACE:-}" = "true" ]; then
+            trace_args=(-e "MSSQL_TDS_TRACE=true"
+                        -e "MSSQL_TDS_TRACE_DIR=/workspace/odbc-driver-traces")
+            if [ -n "${ODBC_DRIVER_TRACE_LEVEL:-}" ]; then
+              trace_args+=(-e "MSSQL_TDS_TRACE_LEVEL=$ODBC_DRIVER_TRACE_LEVEL")
+            fi
+            echo "Driver tracing on: MSSQL_TDS_TRACE_LEVEL=${ODBC_DRIVER_TRACE_LEVEL:-<driver default>}"
+          fi
+
           bash .pipeline/scripts/docker-cargo-run.sh --rm \
             -v "$PWD:/workspace" \
             -w /workspace \
@@ -109,8 +146,12 @@ jobs:
             -e "ODBC_TEST_UID=sa" \
             -e "ODBC_TEST_PWD=$(SQL_PASSWORD)" \
             -e "ODBC_TEST_TRUST_CERT=Yes" \
-            -e "ODBC_E2E_RETRIES=3" \
+            -e "ODBC_E2E_RETRIES=${{ parameters.retries }}" \
+            -e "ODBC_E2E_MT_PROFILE=${{ parameters.mtProfile }}" \
+            -e "ODBC_E2E_FILTER=${FILTERTESTS:-}" \
+            -e "ODBC_E2E_EXCLUDE=${EXCLUDETESTS:-}" \
             -e "RUST_BACKTRACE=full" \
+            "${trace_args[@]}" \
             --network testnet \
             $(container) /workspace/scripts/dockerentry/$(entry)
         workingDirectory: "$(Build.SourcesDirectory)"
@@ -120,10 +161,43 @@ jobs:
           SQL_PASSWORD: $(SQL_PASSWORD)
           CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
           CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
+          ${{ if eq(parameters.driverTrace, true) }}:
+            ODBC_DRIVER_TRACE: 'true'
+            ODBC_DRIVER_TRACE_LEVEL: ${{ parameters.driverTraceLevel }}
+          ${{ if eq(parameters.collectLoad, true) }}:
+            ODBC_COLLECT_LOAD: 'true'
       - task: PublishTestResults@2
         condition: succeededOrFailed()
         displayName: "Publish ODBC e2e results"
         inputs:
           testResultsFormat: "JUnit"
           testResultsFiles: $(Build.SourcesDirectory)/mssql-odbc/tests/e2e/build/junit-mssql-odbc.xml
-          testRunTitle: $(System.PhaseName)
+          ${{ if eq(parameters.testRunTitleWithRow, true) }}:
+            testRunTitle: $(System.PhaseName) $(System.JobName)
+          ${{ else }}:
+            testRunTitle: $(System.PhaseName)
+      - ${{ if eq(parameters.collectLoad, true) }}:
+        - task: PublishPipelineArtifact@1
+          displayName: Publish agent load samples
+          condition: always()
+          continueOnError: true
+          inputs:
+            targetPath: $(Build.ArtifactStagingDirectory)/odbc-load
+            artifact: OdbcLoad_Linux${{ parameters.nameSuffix }}_$(System.JobName)_$(System.JobAttempt)
+      - ${{ if eq(parameters.driverTrace, true) }}:
+        # The container writes the traces as root with mode 0600.
+        - script: |
+            if [ -d odbc-driver-traces ]; then
+              sudo chown -R "$(id -u):$(id -g)" odbc-driver-traces
+            fi
+          workingDirectory: "$(Build.SourcesDirectory)"
+          displayName: Make driver traces readable
+          condition: always()
+          continueOnError: true
+        - task: PublishPipelineArtifact@1
+          displayName: Publish driver traces
+          condition: always()
+          continueOnError: true
+          inputs:
+            targetPath: $(Build.SourcesDirectory)/odbc-driver-traces
+            artifact: OdbcDriverTraces_Linux${{ parameters.nameSuffix }}_$(System.JobName)_$(System.JobAttempt)

@@ -14,62 +14,16 @@
 //
 // Tests that require a live SQL Server are gated by ODBCTestConfig::HasConnection().
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
+#include "odbc_sql_server_types.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
-
-// SQL Server extension types, declared here rather than pulled from
-// msodbcsql.h for the reason datetime_types_test.cpp gives: this suite builds
-// on Linux and Windows, where that header lives in different places. Layout and
-// values copied from msodbcsql.h and cross-checked against the driver's own
-// definitions in api/odbc_types.rs; the static_asserts fail the build rather
-// than silently misread a buffer if either drifts.
-#ifndef SQL_C_SS_TIME2
-#define SQL_C_TYPES_EXTENDED 0x04000L
-#define SQL_C_SS_TIME2 (SQL_C_TYPES_EXTENDED + 0)
-#define SQL_C_SS_TIMESTAMPOFFSET (SQL_C_TYPES_EXTENDED + 1)
-
-typedef struct tagSS_TIME2_STRUCT {
-    SQLUSMALLINT hour;
-    SQLUSMALLINT minute;
-    SQLUSMALLINT second;
-    SQLUINTEGER fraction;
-} SQL_SS_TIME2_STRUCT;
-
-typedef struct tagSS_TIMESTAMPOFFSET_STRUCT {
-    SQLSMALLINT year;
-    SQLUSMALLINT month;
-    SQLUSMALLINT day;
-    SQLUSMALLINT hour;
-    SQLUSMALLINT minute;
-    SQLUSMALLINT second;
-    SQLUINTEGER fraction;
-    SQLSMALLINT timezone_hour;
-    SQLSMALLINT timezone_minute;
-} SQL_SS_TIMESTAMPOFFSET_STRUCT;
-#endif
-
-#ifndef SQL_SS_VARIANT
-#define SQL_SS_VARIANT (-150)
-#endif
-#ifndef SQL_SS_XML
-#define SQL_SS_XML (-152)
-#endif
-#ifndef SQL_SS_TIME2
-#define SQL_SS_TIME2 (-154)
-#endif
-#ifndef SQL_SS_TIMESTAMPOFFSET
-#define SQL_SS_TIMESTAMPOFFSET (-155)
-#endif
-
-static_assert(sizeof(SQL_SS_TIME2_STRUCT) == 12,
-              "SQL_SS_TIME2_STRUCT layout does not match the msodbcsql ABI");
-static_assert(sizeof(SQL_SS_TIMESTAMPOFFSET_STRUCT) == 20,
-              "SQL_SS_TIMESTAMPOFFSET_STRUCT layout does not match the msodbcsql ABI");
 
 class CrossConversionLiveTest : public ODBCTest {
 protected:
@@ -156,7 +110,8 @@ protected:
 // integer buffer arrives declared as the character type the application asked
 // for. SQL_VARIANT_PROPERTY reports what the server actually received, which the
 // round-tripped digits alone cannot show.
-TEST_F(CrossConversionLiveTest, IntegerParamDeclaresTheCharacterParameterType) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, IntegerParamDeclaresTheCharacterParameterType,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT sql_type;
         const char* base_type;
@@ -183,7 +138,8 @@ TEST_F(CrossConversionLiveTest, IntegerParamDeclaresTheCharacterParameterType) {
 
 // Base 10, no padding, and a sign only when negative - the shape _ltoa_s and
 // BigintToChar produce in msodbcsql's ConvertToChar (sqlccnvt.cpp:1634).
-TEST_F(CrossConversionLiveTest, IntegerParamFormatsBaseTen) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, IntegerParamFormatsBaseTen,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLBIGINT value;
         const char* expected;
@@ -212,7 +168,8 @@ TEST_F(CrossConversionLiveTest, IntegerParamFormatsBaseTen) {
 
 // SQL_C_UBIGINT is read unsigned, so a value past i64::MAX formats as itself
 // rather than wrapping negative.
-TEST_F(CrossConversionLiveTest, UnsignedBigintParamFormatsUnsigned) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, UnsignedBigintParamFormatsUnsigned,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     SQLUBIGINT value = 18446744073709551615ULL;
     SQLLEN ind = 0;
@@ -238,7 +195,8 @@ TEST_F(CrossConversionLiveTest, UnsignedBigintParamFormatsUnsigned) {
 // `stMaxLen = (*pstMaxLen >= stLen) ? *pstMaxLen : stLen`, widens the
 // declaration to fit, which matches none of the three. Only the assert
 // reproduces.
-TEST_F(CrossConversionLiveTest, IntegerParamTooWideForColumnSizeIs22001) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, IntegerParamTooWideForColumnSizeIs22001,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     for (SQLSMALLINT sql_type : {SQL_VARCHAR, SQL_WVARCHAR, SQL_CHAR, SQL_WCHAR}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -256,7 +214,8 @@ TEST_F(CrossConversionLiveTest, IntegerParamTooWideForColumnSizeIs22001) {
 // The sign counts against the declared length like any other character. Skipped
 // on the compare leg for the same reason as IntegerParamTooWideForColumnSizeIs22001:
 // retail msodbcsql silently truncates instead, turning -123 into "-12".
-TEST_F(CrossConversionLiveTest, NegativeSignCountsAgainstColumnSize) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, NegativeSignCountsAgainstColumnSize,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     SQLINTEGER value = -123;
@@ -271,7 +230,8 @@ TEST_F(CrossConversionLiveTest, NegativeSignCountsAgainstColumnSize) {
 // The other half of the sign rule, split out because both drivers agree on it:
 // one more character of room and the same value fits. Kept on the compare leg -
 // only the over-long case diverges.
-TEST_F(CrossConversionLiveTest, NegativeSignFitsWhenColumnSizeAllowsIt) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, NegativeSignFitsWhenColumnSizeAllowsIt,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     SQLINTEGER value = -123;
     SQLLEN ind = 0;
@@ -286,7 +246,8 @@ TEST_F(CrossConversionLiveTest, NegativeSignFitsWhenColumnSizeAllowsIt) {
 // ---------------------------------------------------------------------------
 
 // The integer ParameterType names the wire type here too.
-TEST_F(CrossConversionLiveTest, CharParamDeclaresTheIntegerParameterType) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamDeclaresTheIntegerParameterType,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT sql_type;
         const char* base_type;
@@ -312,7 +273,8 @@ TEST_F(CrossConversionLiveTest, CharParamDeclaresTheIntegerParameterType) {
 
 // A leading sign is accepted and blanks are padding on both ends, matching
 // msodbcsql's CharToBigint (sqlccnvt.cpp:7758).
-TEST_F(CrossConversionLiveTest, CharParamParsesIntegerLiteral) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamParsesIntegerLiteral,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* text;
         const char* expected;
@@ -340,7 +302,8 @@ TEST_F(CrossConversionLiveTest, CharParamParsesIntegerLiteral) {
 // Dropping a fraction on the way to the server is an error, not the 01S07
 // warning the fetch direction reports: msodbcsql's ParamToSQLType rewrites the
 // truncation to IDS_22_001 for any non-2.x application (sqlcfunc.cpp:3348).
-TEST_F(CrossConversionLiveTest, CharParamDroppedFractionIs22001) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamDroppedFractionIs22001,
+                  odbc_concurrency::kAllModes) {
     for (const char* text : {"12.7", "-0.5", "0.001"}) {
         for (SQLSMALLINT c_type : {SQL_C_CHAR, SQL_C_WCHAR}) {
             ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -355,7 +318,8 @@ TEST_F(CrossConversionLiveTest, CharParamDroppedFractionIs22001) {
 // Only a non-zero dropped digit is truncation - msodbcsql flags the same way,
 // `if (c != '0') Error = CVT_FRACT_TRUNC` (sqlccnvt.cpp:7823) - so a fraction
 // that loses nothing converts cleanly.
-TEST_F(CrossConversionLiveTest, CharParamZeroFractionConverts) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamZeroFractionConverts,
+                  odbc_concurrency::kAllModes) {
     for (const char* text : {"12.", "12.0", "12.000"}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(BindText(SQL_C_CHAR, text, SQL_INTEGER), SQL_HANDLE_STMT, stmt_);
@@ -366,7 +330,8 @@ TEST_F(CrossConversionLiveTest, CharParamZeroFractionConverts) {
 
 // A magnitude the target cannot hold is 22003, including a negative into
 // tinyint, the one unsigned SQL Server integer.
-TEST_F(CrossConversionLiveTest, CharParamOutOfRangeIs22003) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamOutOfRangeIs22003,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT sql_type;
         const char* text;
@@ -391,9 +356,37 @@ TEST_F(CrossConversionLiveTest, CharParamOutOfRangeIs22003) {
     }
 }
 
+ODBC_TEST_F_MODES(CrossConversionLiveTest, ExponentUnderflowFollowsPlatformAndNumericTarget,
+                  odbc_concurrency::kAllModes) {
+    for (SQLSMALLINT c_type : {SQL_C_CHAR, SQL_C_WCHAR}) {
+        for (SQLSMALLINT sql_type : {SQL_INTEGER, SQL_DECIMAL}) {
+            ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
+            for (const char* text : {"1e-999", "-1e-999"}) {
+                SCOPED_TRACE(::testing::Message() << c_type << " -> " << sql_type << ": " << text);
+                ASSERT_SQL_OK(BindText(c_type, text, sql_type, 10), SQL_HANDLE_STMT, stmt_);
+#ifdef _WIN32
+                // Integer conversion uses CharToDouble; decimal uses stringtonumeric.
+                if (sql_type == SQL_INTEGER) {
+                    EXPECT_EQ("0", ExecuteAndReadBack());
+                } else
+#endif
+                {
+                    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+                    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22003");
+                }
+                ResetParams();
+            }
+            ASSERT_SQL_OK(BindText(c_type, "1", sql_type, 10), SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ("1", ExecuteAndReadBack());
+            ResetParams();
+        }
+    }
+}
+
 // Overflow outranks a dropped fraction: the narrowing runs before msodbcsql's
 // fraction rewrite can fire, so a value that does both reports 22003.
-TEST_F(CrossConversionLiveTest, CharParamOverflowOutranksFraction) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamOverflowOutranksFraction,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindText(SQL_C_CHAR, "999.5", SQL_TINYINT), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
@@ -402,7 +395,8 @@ TEST_F(CrossConversionLiveTest, CharParamOverflowOutranksFraction) {
 
 // ColumnSize describes a character declaration, so it has no say over an
 // integer target - the value is bounded by the target's range instead.
-TEST_F(CrossConversionLiveTest, ColumnSizeDoesNotBoundAnIntegerTarget) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, ColumnSizeDoesNotBoundAnIntegerTarget,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindText(SQL_C_CHAR, "1234567", SQL_INTEGER, 1), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("1234567", ExecuteAndReadBack());
@@ -411,7 +405,8 @@ TEST_F(CrossConversionLiveTest, ColumnSizeDoesNotBoundAnIntegerTarget) {
 // A numeric literal reaches the parser through the same indicator rules as any
 // other character buffer, SQL_NTS included - which is how an application most
 // often binds one.
-TEST_F(CrossConversionLiveTest, CharParamAcceptsNtsIndicator) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamAcceptsNtsIndicator,
+                  odbc_concurrency::kAllModes) {
     for (SQLSMALLINT c_type : {SQL_C_CHAR, SQL_C_WCHAR}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         std::vector<SQLCHAR> narrow = {'-', '4', '2', '\0'};
@@ -432,7 +427,8 @@ TEST_F(CrossConversionLiveTest, CharParamAcceptsNtsIndicator) {
 // still binds the invariant spelling: CharToBigint accepts ASCII digits and a
 // leading sign only, so a grouped or comma-decimal literal is rejected however
 // the thread locale is set.
-TEST_F(CrossConversionLiveTest, LocaleFormattedNumbersAreRejected) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, LocaleFormattedNumbersAreRejected,
+                  odbc_concurrency::kAllModes) {
     // A non-breaking space is padding to no one: msodbcsql trims ' ' alone.
     for (const char* text : {"1,234", "1,5", "1 234", "1.234,5", "\xc2\xa0" "12"}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -452,7 +448,8 @@ TEST_F(CrossConversionLiveTest, LocaleFormattedNumbersAreRejected) {
 // this cannot see. A byte-level mock would assert the RPC carries varchar(max)
 // rather than a varchar(n) wide enough to hold 20 digits; today only the round
 // trip is observable, so a wrong-but-wide declaration would still pass.
-TEST_F(CrossConversionLiveTest, IntegerParamReachesMaxWhenColumnSizeIsUnbounded) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, IntegerParamReachesMaxWhenColumnSizeIsUnbounded,
+                  odbc_concurrency::kAllModes) {
     for (SQLSMALLINT sql_type : {SQL_VARCHAR, SQL_WVARCHAR}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         SQLBIGINT value = -9223372036854775807LL - 1;
@@ -469,7 +466,8 @@ TEST_F(CrossConversionLiveTest, IntegerParamReachesMaxWhenColumnSizeIsUnbounded)
 
 // Scientific notation is accepted, matching msodbcsql's split to CharToDouble
 // once it spots an e/E (sqlccnvt.cpp:5088).
-TEST_F(CrossConversionLiveTest, CharParamAcceptsScientificNotation) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamAcceptsScientificNotation,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* text;
         const char* expected;
@@ -489,7 +487,8 @@ TEST_F(CrossConversionLiveTest, CharParamAcceptsScientificNotation) {
 // std_error branch of SQL_DIAG_SQLSTATE (sqlcerr.cpp:990) and resolves through
 // the driver-generated-error map (cli_common/src/clntcomn.cpp:1015,
 // IDS_22_005 -> L"2200522018"); a 3.x application takes the second half.
-TEST_F(CrossConversionLiveTest, CharParamInvalidLiteralIs22018) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CharParamInvalidLiteralIs22018,
+                  odbc_concurrency::kAllModes) {
     // Only blanks are padding, so other whitespace and interior blanks are
     // invalid rather than trimmed. The empty buffer runs first deliberately: it
     // is the case whose bound pointer would be null if BindText did not reserve.
@@ -519,7 +518,8 @@ TEST_F(CrossConversionLiveTest, CharParamInvalidLiteralIs22018) {
 // nothing, and a wide source reaches that parser through an extra transcode the
 // narrow one skips; which of the two produces the different exit is not
 // established, so the mechanism here is unverified and only the state is.
-TEST_F(CrossConversionLiveTest, BlankOnlyWideLiteralIs22018) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, BlankOnlyWideLiteralIs22018,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -533,7 +533,8 @@ TEST_F(CrossConversionLiveTest, BlankOnlyWideLiteralIs22018) {
 // fraction is reported rather than rounded away. The fetch direction shares that
 // parser and is asserted by WideDecimalColumnKeepsPrecisionForADoubleTarget in
 // get_data_test.cpp.
-TEST_F(CrossConversionLiveTest, WideDecimalLiteralReportsTruncation) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, WideDecimalLiteralReportsTruncation,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindText(SQL_C_CHAR, "1.234567890123456789012345678901234567890",
                            SQL_INTEGER),
@@ -561,7 +562,8 @@ TEST_F(CrossConversionLiveTest, WideDecimalLiteralReportsTruncation) {
 // (An earlier comment here claimed msodbcsql rejects this with HY019 -- its
 // ValidatePutDataLength does have an IsFixedSqlType arm that raises IDS_HY_019,
 // but SQL_INTEGER does not reach it at runtime. Probed rather than inferred.)
-TEST_F(CrossConversionLiveTest, CrossFamilyDataAtExecutionConvertsToInteger) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, CrossFamilyDataAtExecutionConvertsToInteger,
+                  odbc_concurrency::kAllModes) {
     for (SQLSMALLINT c_type : {SQL_C_CHAR, SQL_C_WCHAR}) {
         ASSERT_SQL_OK(Prepare("SELECT ? + 1"), SQL_HANDLE_STMT, stmt_);
 
@@ -595,7 +597,8 @@ TEST_F(CrossConversionLiveTest, CrossFamilyDataAtExecutionConvertsToInteger) {
 
 // Binary stays outside the character/integer composition, so neither direction
 // gains a binary pairing.
-TEST_F(CrossConversionLiveTest, BinaryPairingsStayRejectedAtBind) {
+ODBC_TEST_F_MODES(CrossConversionLiveTest, BinaryPairingsStayRejectedAtBind,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     SQLINTEGER value = 1;
@@ -761,7 +764,8 @@ const char* ScalarConversionLiveTest::kBaseTypeQuery =
 
 // Every scalar row declares the type the application named, not one derived
 // from the C buffer. Before AB#47500 each of these was HYC00 at bind.
-TEST_F(ScalarConversionLiveTest, ScalarParamsDeclareTheParameterType) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ScalarParamsDeclareTheParameterType,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare(kBaseTypeQuery), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_BIT, SQL_BIT, static_cast<SQLCHAR>(1)), SQL_HANDLE_STMT,
                   stmt_);
@@ -816,7 +820,7 @@ TEST_F(ScalarConversionLiveTest, ScalarParamsDeclareTheParameterType) {
     ResetParams();
 }
 
-TEST_F(ScalarConversionLiveTest, BitParamRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, BitParamRoundTrips, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(4), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_BIT, SQL_BIT, static_cast<SQLCHAR>(1)), SQL_HANDLE_STMT,
                   stmt_);
@@ -833,7 +837,7 @@ TEST_F(ScalarConversionLiveTest, BitParamRoundTrips) {
 // (sqlccnvt.cpp:5057), so it never rejects a value outside 0/1 - anything
 // non-zero reaches `bit` as 1. Asserted on both drivers rather than skipped,
 // because this is the parity claim.
-TEST_F(ScalarConversionLiveTest, ANonZeroBitByteIsOne) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ANonZeroBitByteIsOne, odbc_concurrency::kAllModes) {
     for (SQLCHAR byte : {static_cast<SQLCHAR>(2), static_cast<SQLCHAR>(0xFF)}) {
         ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(4), ?)"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(BindFixed(SQL_C_BIT, SQL_BIT, byte), SQL_HANDLE_STMT, stmt_);
@@ -842,7 +846,7 @@ TEST_F(ScalarConversionLiveTest, ANonZeroBitByteIsOne) {
     }
 }
 
-TEST_F(ScalarConversionLiveTest, FloatParamsRoundTrip) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, FloatParamsRoundTrip, odbc_concurrency::kAllModes) {
     EXPECT_EQ("1.5", [&] {
         EXPECT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
         EXPECT_SQL_OK(BindFixed(SQL_C_DOUBLE, SQL_DOUBLE, 1.5), SQL_HANDLE_STMT, stmt_);
@@ -864,7 +868,8 @@ TEST_F(ScalarConversionLiveTest, FloatParamsRoundTrip) {
 // (sqlccnvt.cpp:5327) and FLT_MAX promotes to one, so `+INF > FLT_MAX` holds
 // and the check fires before the narrowing cast. A NaN compares false against
 // all four bounds and passes.
-TEST_F(ScalarConversionLiveTest, ADoubleOutsideTheRealRangeIs22003) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ADoubleOutsideTheRealRangeIs22003,
+                  odbc_concurrency::kAllModes) {
     const double inf = std::numeric_limits<double>::infinity();
     for (double v : {1e39, -1e39, 1e-40, -1e-40, inf, -inf}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -883,7 +888,8 @@ TEST_F(ScalarConversionLiveTest, ADoubleOutsideTheRealRangeIs22003) {
     EXPECT_NE(SQL_ERROR, SQLExecute(stmt_));
 }
 
-TEST_F(ScalarConversionLiveTest, GuidParamKeepsItsFieldLayout) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, GuidParamKeepsItsFieldLayout,
+                  odbc_concurrency::kAllModes) {
     SQLGUID guid = {0x01234567,
                     0x89AB,
                     0xCDEF,
@@ -902,7 +908,8 @@ TEST_F(ScalarConversionLiveTest, GuidParamKeepsItsFieldLayout) {
 // SQL_GUID to SQL_C_CHAR and reads this SQLGUID buffer as text, while this
 // driver follows the ODBC 3.x table to SQL_C_GUID -- registered deviation 2
 // (AB#47365), which this test is what makes observable.
-TEST_F(ScalarConversionLiveTest, DefaultCTypeGuidRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DefaultCTypeGuidRoundTrips,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     SQLGUID guid = {0x01234567,
@@ -915,7 +922,8 @@ TEST_F(ScalarConversionLiveTest, DefaultCTypeGuidRoundTrips) {
 }
 
 // The declared scale reaches the server, and the value is rescaled to it.
-TEST_F(ScalarConversionLiveTest, DecimalParamUsesTheDeclaredPrecisionAndScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DecimalParamUsesTheDeclaredPrecisionAndScale,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, "1.5", 10, 3), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("1.500", ExecuteAndReadBack());
@@ -926,10 +934,12 @@ TEST_F(ScalarConversionLiveTest, DecimalParamUsesTheDeclaredPrecisionAndScale) {
     EXPECT_EQ("-12.34", ExecuteAndReadBack());
 }
 
-// Digits past the declared scale are dropped when zero and are 22001 when not -
-// `if (c != '0') Error = CVT_FRACT_TRUNC` (sqlccnvt.cpp:7823), rewritten to
-// IDS_22_001 inbound (sqlcfunc.cpp:3348).
-TEST_F(ScalarConversionLiveTest, DecimalFractionPastTheScaleIsDroppedOnlyWhenZero) {
+// stringtonumeric strips fractional zeros through FindSigNumber
+// (sqlccnvt.cpp:8389, :7995-8008), then flags excess scale (:8433-8437).
+// ParamToSQLType maps that warning to 22001 for ODBC 3.x character input
+// (sqlcfunc.cpp:3350-3370). Measured on Linux Driver 18.6.2.1 (18.06.0002).
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DecimalFractionPastTheScaleIsDroppedOnlyWhenZero,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, "1.50", 5, 1), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("1.5", ExecuteAndReadBack());
@@ -941,14 +951,16 @@ TEST_F(ScalarConversionLiveTest, DecimalFractionPastTheScaleIsDroppedOnlyWhenZer
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22001");
 }
 
-TEST_F(ScalarConversionLiveTest, DecimalPastItsDeclaredPrecisionIs22003) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DecimalPastItsDeclaredPrecisionIs22003,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, "1000", 3, 0), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22003");
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructUsesApdPrecisionAndScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructUsesApdPrecisionAndScale,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 8, 3, 5, 2, true, 12345), SQL_HANDLE_STMT,
                   stmt_);
@@ -961,14 +973,16 @@ TEST_F(ScalarConversionLiveTest, NumericStructUsesApdPrecisionAndScale) {
     EXPECT_EQ("-123.450", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructNegativeApdScaleMultipliesTheMagnitude) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructNegativeApdScaleMultipliesTheMagnitude,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 6, 0, 5, -1, true, 123), SQL_HANDLE_STMT,
                   stmt_);
     EXPECT_EQ("1230", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructMatchingMetadataKeepsEmbeddedMetadata) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructMatchingMetadataKeepsEmbeddedMetadata,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 5, 2, 5, 2, true, 12345), SQL_HANDLE_STMT,
                   stmt_);
@@ -978,7 +992,9 @@ TEST_F(ScalarConversionLiveTest, NumericStructMatchingMetadataKeepsEmbeddedMetad
 
 // The default APD metadata (38, 0) matches this target and preserves the
 // struct's embedded metadata before SQL Server converts the value to scale 0.
-TEST_F(ScalarConversionLiveTest, NumericStructWithoutDescriptorFieldWritesUsesDefaultApdScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest,
+                  NumericStructWithoutDescriptorFieldWritesUsesDefaultApdScale,
+                  odbc_concurrency::kAllModes) {
     SQL_NUMERIC_STRUCT value = {};
     value.precision = 5;
     value.scale = 3;
@@ -992,6 +1008,89 @@ TEST_F(ScalarConversionLiveTest, NumericStructWithoutDescriptorFieldWritesUsesDe
                                    storage_, 0, nullptr),
                   SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("12", ExecuteAndReadBack());
+}
+
+// The fast path forwards the struct's own scale, so SQL Server rounds rather
+// than the driver truncating. Measured on Windows Driver 18.6.2.1: 13.
+// Benefits-from-mock-tds: capture the RPC and assert the decimal TYPE_INFO
+// carries (3, 1) and the payload 125; today only the server's rounding shows.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructOnTheDefaultFastPathIsRoundedByTheServer,
+                  odbc_concurrency::kAllModes) {
+    SQL_NUMERIC_STRUCT value = {};
+    value.precision = 3;
+    value.scale = 1;
+    value.sign = 1;
+    std::uint64_t magnitude = 125;
+    std::memcpy(value.val, &magnitude, sizeof(magnitude));
+    std::memcpy(storage_, &value, sizeof(value));
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_NUMERIC, SQL_DECIMAL, 38, 0,
+                                   storage_, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("13", ExecuteAndReadBack());
+}
+
+// Off the fast path the default APD scale 0 describes val[], not the struct's
+// own scale 3. Measured on Windows Driver 18.6.2.1: 12345.00.
+// Benefits-from-mock-tds: capture the RPC and assert TYPE_INFO (10, 2) with
+// payload 1234500, pinning that val[] was read at APD scale 0.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructOffTheFastPathIgnoresTheEmbeddedScale,
+                  odbc_concurrency::kAllModes) {
+    SQL_NUMERIC_STRUCT value = {};
+    value.precision = 5;
+    value.scale = 3;
+    value.sign = 1;
+    std::uint64_t magnitude = 12345;
+    std::memcpy(value.val, &magnitude, sizeof(magnitude));
+    std::memcpy(storage_, &value, sizeof(value));
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_NUMERIC, SQL_DECIMAL, 10, 2,
+                                   storage_, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("12345.00", ExecuteAndReadBack());
+}
+
+// Off the fast path msodbcsql writes the APD precision/scale into the
+// application's struct (sqlcfunc.cpp:3165-3176). Aligning the APD with the IPD
+// afterwards takes the fast path, which forwards the written-back (38, 0), so
+// val[] is sent as 12345 rather than the original 12.345. Measured on Windows
+// Driver 18.6.2.1: (38, 0) after the first execute, then 12345.00 again.
+// Benefits-from-mock-tds: capture both RPCs and assert TYPE_INFO (10, 2) with
+// payload 1234500 on the first, then the fast path forwarding (38, 0) with
+// payload 12345 on the second.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructOffTheFastPathReceivesTheApdMetadata,
+                  odbc_concurrency::kAllModes) {
+    SQL_NUMERIC_STRUCT value = {};
+    value.precision = 5;
+    value.scale = 3;
+    value.sign = 1;
+    std::uint64_t magnitude = 12345;
+    std::memcpy(value.val, &magnitude, sizeof(magnitude));
+    std::memcpy(storage_, &value, sizeof(value));
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_NUMERIC, SQL_DECIMAL, 10, 2,
+                                   storage_, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("12345.00", ExecuteAndReadBack());
+    std::memcpy(&value, storage_, sizeof(value));
+    EXPECT_EQ(38, value.precision);
+    EXPECT_EQ(0, value.scale);
+
+    SQLHDESC apd = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttrW(stmt_, SQL_ATTR_APP_PARAM_DESC, &apd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetDescFieldW(apd, 1, SQL_DESC_PRECISION,
+                                   reinterpret_cast<SQLPOINTER>(static_cast<SQLLEN>(10)), 0),
+                  SQL_HANDLE_DESC, apd);
+    ASSERT_SQL_OK(SQLSetDescFieldW(apd, 1, SQL_DESC_SCALE,
+                                   reinterpret_cast<SQLPOINTER>(static_cast<SQLLEN>(2)), 0),
+                  SQL_HANDLE_DESC, apd);
+    ASSERT_SQL_OK(SQLSetDescFieldW(apd, 1, SQL_DESC_DATA_PTR, storage_, 0), SQL_HANDLE_DESC,
+                  apd);
+    EXPECT_EQ("12345.00", ExecuteAndReadBack());
 }
 
 // A rebind (same ordinal, same statement, no intervening SQL_RESET_PARAMS)
@@ -1009,7 +1108,8 @@ TEST_F(ScalarConversionLiveTest, NumericStructWithoutDescriptorFieldWritesUsesDe
 // embedded metadata. The second bind embeds a deliberately wrong
 // precision/scale (15, 9) in the struct itself, which the correct slow path
 // must ignore in favor of the freshly-reset APD scale (0).
-TEST_F(ScalarConversionLiveTest, NumericRebindDoesNotInheritAPreviousBindsStaleApdScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericRebindDoesNotInheritAPreviousBindsStaleApdScale,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumericRaw(SQL_DECIMAL, 10, 2, 10, 2, 1, 12345, 0, 10, 2),
                   SQL_HANDLE_STMT, stmt_);
@@ -1028,7 +1128,8 @@ TEST_F(ScalarConversionLiveTest, NumericRebindDoesNotInheritAPreviousBindsStaleA
     EXPECT_EQ("100.00", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructPrecision38Boundaries) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructPrecision38Boundaries,
+                  odbc_concurrency::kAllModes) {
     constexpr std::uint64_t kMaxLow = 0x098A223FFFFFFFFF;
     constexpr std::uint64_t kMaxHigh = 0x4B3B4CA85A86C47A;
     constexpr std::uint64_t kOverflowLow = 0x098A224000000000;
@@ -1047,21 +1148,24 @@ TEST_F(ScalarConversionLiveTest, NumericStructPrecision38Boundaries) {
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructAnyNonzeroSignIsPositive) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructAnyNonzeroSignIsPositive,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumericRaw(SQL_DECIMAL, 8, 3, 5, 2, 2, 12345, 0),
                   SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("123.450", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructSignedZeroAtMaximumScaleIsZero) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructSignedZeroAtMaximumScaleIsZero,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumericRaw(SQL_DECIMAL, 38, 38, 38, 38, 0, 0, 0, 38, 38),
                   SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("0.00000000000000000000000000000000000000", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructDropsOnlyFractionalDigits) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructDropsOnlyFractionalDigits,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 5, 1, 5, 3, true, 1500), SQL_HANDLE_STMT,
                   stmt_);
@@ -1077,7 +1181,9 @@ TEST_F(ScalarConversionLiveTest, NumericStructDropsOnlyFractionalDigits) {
     EXPECT_EQ("1.5", GetColumnChar());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructTruncatedNegativeFractionBecomesPositiveZero) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest,
+                  NumericStructTruncatedNegativeFractionBecomesPositiveZero,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 5, 1, 2, 2, false, 4), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLExecute(stmt_));
@@ -1086,7 +1192,8 @@ TEST_F(ScalarConversionLiveTest, NumericStructTruncatedNegativeFractionBecomesPo
     EXPECT_EQ("0.0", GetColumnChar());
 }
 
-TEST_F(ScalarConversionLiveTest, NumericStructPastTargetPrecisionIs22003) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, NumericStructPastTargetPrecisionIs22003,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNumeric(SQL_DECIMAL, 3, 0, 4, 0, true, 1000), SQL_HANDLE_STMT,
                   stmt_);
@@ -1094,7 +1201,8 @@ TEST_F(ScalarConversionLiveTest, NumericStructPastTargetPrecisionIs22003) {
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22003");
 }
 
-TEST_F(ScalarConversionLiveTest, UnparseableDecimalLiteralIs22018) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, UnparseableDecimalLiteralIs22018,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, "abc", 10, 2), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
@@ -1104,7 +1212,8 @@ TEST_F(ScalarConversionLiveTest, UnparseableDecimalLiteralIs22018) {
 // Every other decimal case binds SQL_C_CHAR, so this is the only end-to-end
 // cover for the wide arm of decimal_from_text - the two C types must reach the
 // same value and the same rescale.
-TEST_F(ScalarConversionLiveTest, AWideLiteralReachesTheDecimalTarget) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, AWideLiteralReachesTheDecimalTarget,
+                  odbc_concurrency::kAllModes) {
     std::vector<SQLWCHAR> wide;
     for (char c : std::string("-1.50")) {
         wide.push_back(static_cast<SQLWCHAR>(c));
@@ -1117,17 +1226,24 @@ TEST_F(ScalarConversionLiveTest, AWideLiteralReachesTheDecimalTarget) {
     EXPECT_EQ("-1.5", ExecuteAndReadBack());
 }
 
-// An exponent literal has no exact scaled form, so decimal_from_text routes it
-// through the f64 approximation rather than the integer rescale. Untested until
-// now, and the one decimal arm whose msodbcsql equivalent is unconfirmed - the
-// CharToDouble citation was verified for an integer target, not a decimal one.
-TEST_F(ScalarConversionLiveTest, AnExponentLiteralReachesTheDecimalTarget) {
-    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
-    ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, "1.5e2", 10, 2), SQL_HANDLE_STMT, stmt_);
-    EXPECT_EQ("150.00", ExecuteAndReadBack());
+// Rust uses an f64 approximation here; msodbcsql uses stringtonumeric
+// (sqlccnvt.cpp:7101). These samples compare outcomes, not the parsing mechanism.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, AnExponentLiteralReachesTheDecimalTarget,
+                  odbc_concurrency::kAllModes) {
+    struct Case {
+        const char* text;
+        const char* expected;
+    };
+    for (const auto& c : {Case{"1.5e2", "150.00"}, Case{"1.005e2", "100.50"}}) {
+        SCOPED_TRACE(c.text);
+        ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?)"), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(BindNarrow(SQL_DECIMAL, c.text, 10, 2), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(c.expected, ExecuteAndReadBack());
+        ResetParams();
+    }
 }
 
-TEST_F(ScalarConversionLiveTest, DateParamRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DateParamRoundTrips, odbc_concurrency::kAllModes) {
     SQL_DATE_STRUCT date = {2024, 2, 29};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 23)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_TYPE_DATE, SQL_TYPE_DATE, date), SQL_HANDLE_STMT, stmt_);
@@ -1144,7 +1260,8 @@ TEST_F(ScalarConversionLiveTest, DateParamRoundTrips) {
 
 // A character buffer declares the type the application named, exactly as the
 // struct rows above do - the literal chooses the value, never the declaration.
-TEST_F(ScalarConversionLiveTest, CharParamDeclaresTheTemporalParameterType) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharParamDeclaresTheTemporalParameterType,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT sql_type;
         const char* text;
@@ -1166,7 +1283,8 @@ TEST_F(ScalarConversionLiveTest, CharParamDeclaresTheTemporalParameterType) {
 // The exact shape mssql-python sends: isoformat text with microsecond
 // precision, ColumnSize 16 and DecimalDigits 6. The declaration is still at
 // maximum scale, so seven digits come back.
-TEST_F(ScalarConversionLiveTest, CharTimeLiteralRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharTimeLiteralRoundTrips,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIME, "12:34:56.000000", 16, 6), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("12:34:56.0000000", ExecuteAndReadBack());
@@ -1179,13 +1297,15 @@ TEST_F(ScalarConversionLiveTest, CharTimeLiteralRoundTrips) {
 
 // The wide arm of datetime_from_text. Every other case here binds SQL_C_CHAR,
 // so without this the UTF-16 decode is unexercised end to end.
-TEST_F(ScalarConversionLiveTest, WideCharTimeLiteralRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, WideCharTimeLiteralRoundTrips,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindWide(SQL_TYPE_TIME, "12:34:56.000000", 16, 6), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("12:34:56.0000000", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, CharDateLiteralRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharDateLiteralRoundTrips,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 23)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_DATE, "2024-02-29"), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("2024-02-29", ExecuteAndReadBack());
@@ -1193,7 +1313,8 @@ TEST_F(ScalarConversionLiveTest, CharDateLiteralRoundTrips) {
 
 // The space separator is the form msodbcsql and this driver agree on, so it
 // runs on both legs of the parity run.
-TEST_F(ScalarConversionLiveTest, CharTimestampLiteralRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharTimestampLiteralRoundTrips,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 121)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIMESTAMP, "2024-05-20 12:34:56.123", 0, 3),
                   SQL_HANDLE_STMT, stmt_);
@@ -1206,8 +1327,9 @@ TEST_F(ScalarConversionLiveTest, CharTimestampLiteralRoundTrips) {
 //
 // Pre-existing and deliberate: the parser is shared with fetch, and the same
 // permissiveness covers `HH:MM` without seconds and unpadded fields like
-// `2023-6-5`. Narrowing it is AB#47246, not this PR.
-TEST_F(ScalarConversionLiveTest, CharTimestampAcceptsTheIsoSeparator) {
+// `2023-6-5`. AB#47246 preserves these existing accepted forms.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharTimestampAcceptsTheIsoSeparator,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 121)"), SQL_HANDLE_STMT, stmt_);
@@ -1218,7 +1340,8 @@ TEST_F(ScalarConversionLiveTest, CharTimestampAcceptsTheIsoSeparator) {
 
 // The offset has to survive as an offset rather than being folded into the
 // wall clock and lost. Both drivers agree when the literal states one.
-TEST_F(ScalarConversionLiveTest, CharDatetimeoffsetLiteralKeepsItsOffset) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharDatetimeoffsetLiteralKeepsItsOffset,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?, 121)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_SS_TIMESTAMPOFFSET, "2024-05-20 12:34:56+05:30", 0, 0),
                   SQL_HANDLE_STMT, stmt_);
@@ -1235,7 +1358,8 @@ TEST_F(ScalarConversionLiveTest, CharDatetimeoffsetLiteralKeepsItsOffset) {
 // leg, which is why it is skipped there rather than left to fail for anyone
 // not sitting in UTC - CI is, which is how the divergence stayed hidden.
 // Tracked in AB#48006.
-TEST_F(ScalarConversionLiveTest, CharDatetimeoffsetLiteralWithoutAnOffsetDefaultsToUtc) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharDatetimeoffsetLiteralWithoutAnOffsetDefaultsToUtc,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), ?, 121)"), SQL_HANDLE_STMT, stmt_);
@@ -1245,13 +1369,112 @@ TEST_F(ScalarConversionLiveTest, CharDatetimeoffsetLiteralWithoutAnOffsetDefault
 }
 
 // A date-only literal supplies midnight rather than failing for want of a time.
-TEST_F(ScalarConversionLiveTest, CharDateOnlyLiteralFillsATimestampAtMidnight) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, CharDateOnlyLiteralFillsATimestampAtMidnight,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 121)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIMESTAMP, "2024-05-20"), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("2024-05-20 00:00:00.0000000", ExecuteAndReadBack());
 }
 
-TEST_F(ScalarConversionLiveTest, UnparseableTemporalLiteralIs22018) {
+// Benefits-from-mock-tds: capture temporal TYPE_INFO and encoded payloads
+// for narrow/wide parameters rather than only server-rendered values.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, OdbcTemporalLiteralsRoundTrip,
+                  odbc_concurrency::kAllModes) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    struct Case {
+        SQLSMALLINT sql_type;
+        const char* literal;
+        const char* expected;
+    };
+    for (const Case& value : {
+             Case{SQL_TYPE_DATE, "2024/05/20", "2024-05-20"},
+             Case{SQL_TYPE_DATE, "2000/02/29", "2000-02-29"},
+             Case{SQL_TYPE_DATE, "{d '2024-05-20'}", "2024-05-20"},
+             Case{SQL_TYPE_DATE, "{D'2024-05-20'}", "2024-05-20"},
+             Case{SQL_TYPE_DATE, "{ d ' 2024 - 05 - 20 ' }", "2024-05-20"},
+             Case{SQL_TYPE_TIME, "{t '12:34:56'}", "12:34:56.0000000"},
+             Case{SQL_SS_TIME2, "{T'12:34:56'}", "12:34:56.0000000"},
+             Case{SQL_TYPE_TIME, "{ t ' 12 : 34 : 56 ' }", "12:34:56.0000000"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20 12:34:56.1234567'}",
+                  "2024-05-20 12:34:56.1234567"},
+             Case{SQL_TYPE_TIMESTAMP, "{Ts '2024-05-20\t12:34:56'}",
+                  "2024-05-20 12:34:56.0000000"},
+               Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20 12:34:56.'}",
+                   "2024-05-20 12:34:56.0000000"},
+               Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20 12:34:56 . 001 '}",
+                   "2024-05-20 12:34:56.0010000"},
+               Case{SQL_SS_TIMESTAMPOFFSET, "{ts '2024-05-20 12:34:56.1234567'}",
+                   "2024-05-20 12:34:56.1234567"},
+             Case{SQL_TYPE_TIMESTAMP, "{d '2024-05-20'}", "2024-05-20 00:00:00.0000000"},
+             Case{SQL_TYPE_TIMESTAMP, "2024/05/20", "2024-05-20 00:00:00.0000000"},
+         }) {
+        for (bool wide : {false, true}) {
+            SCOPED_TRACE(value.literal);
+            SCOPED_TRACE(wide);
+            ASSERT_SQL_OK(Prepare(value.sql_type == SQL_SS_TIMESTAMPOFFSET
+                                      ? "SELECT CONVERT(VARCHAR(64), CAST(? AS DATETIME2), 121)"
+                                      : "SELECT CONVERT(VARCHAR(64), ?, 121)"),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(wide ? BindWide(value.sql_type, value.literal, 0, 7)
+                               : BindNarrow(value.sql_type, value.literal, 0, 7),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(value.expected, ExecuteAndReadBack());
+            ResetParams();
+        }
+    }
+}
+
+// Benefits-from-mock-tds: verify malformed literals are rejected before
+// any temporal parameter payload is sent, not just the returned SQLSTATE.
+ODBC_TEST_F(ScalarConversionLiveTest, MalformedOdbcTemporalLiteralsAre22018) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    struct Case {
+        SQLSMALLINT sql_type;
+        const char* literal;
+    };
+    for (const Case& value : {
+             Case{SQL_TYPE_DATE, "2024/05-20"},
+             Case{SQL_TYPE_DATE, "2024/5/20"},
+             Case{SQL_TYPE_DATE, "2024/05/20 12:34:56"},
+             Case{SQL_TYPE_DATE, "2023/02/29"},
+             Case{SQL_TYPE_DATE, "{d '2024/05/20'}"},
+             Case{SQL_TYPE_DATE, "{d '2024-05-20 12:34:56'}"},
+             Case{SQL_TYPE_TIME, "{t '2024-05-20'}"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20'}"},
+             Case{SQL_TYPE_DATE, "{d '2024-5-20'}"},
+             Case{SQL_TYPE_TIME, "{t '12:34'}"},
+             Case{SQL_TYPE_TIME, "{t '12:34:56.1'}"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20T12:34:56'}"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20 12:34:56+05:30'}"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-20 12:34:56.1234567890'}"},
+             Case{SQL_TYPE_DATE, "{d '2024-05-20'} junk"},
+             Case{SQL_TYPE_TIMESTAMP, "{ts '2024-05-2012:34:56'}"},
+             Case{SQL_TYPE_DATE, "{d '2024-05-20'"},
+             Case{SQL_TYPE_DATE, "{d '2023-02-29'}"},
+             Case{SQL_TYPE_TIME, "{t '24:00:00'}"},
+         }) {
+        for (bool wide : {false, true}) {
+            SCOPED_TRACE(value.literal);
+            SCOPED_TRACE(wide);
+            ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(wide ? BindWide(value.sql_type, value.literal, 0, 7)
+                               : BindNarrow(value.sql_type, value.literal, 0, 7),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22018");
+            ResetParams();
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, UnparseableTemporalLiteralIs22018,
+                  odbc_concurrency::kAllModes) {
     for (const char* text : {"abc", "25:00:00", "2023-02-31", "2024-05-20 12:60:00"}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIME, text), SQL_HANDLE_STMT, stmt_);
@@ -1263,7 +1486,8 @@ TEST_F(ScalarConversionLiveTest, UnparseableTemporalLiteralIs22018) {
 
 // The wide arm's error path. Every other failure case binds SQL_C_CHAR, so
 // without this only the success side of the UTF-16 decode is covered.
-TEST_F(ScalarConversionLiveTest, WideCharUnparseableTemporalLiteralIs22018) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, WideCharUnparseableTemporalLiteralIs22018,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindWide(SQL_TYPE_TIME, "not a time"), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
@@ -1274,7 +1498,8 @@ TEST_F(ScalarConversionLiveTest, WideCharUnparseableTemporalLiteralIs22018) {
 // malformed struct: 22018. msodbcsql's `CVT_CAST_ERROR` is `IDS_22_005`
 // (`sqlcprot.h:956`), and its own regression table expects 22018 for
 // `1999-11-11` bound to a `time` target (`KatmaiDatetimeODBC.cpp`).
-TEST_F(ScalarConversionLiveTest, ADateOnlyLiteralAgainstATimeTargetIs22018) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ADateOnlyLiteralAgainstATimeTargetIs22018,
+                  odbc_concurrency::kAllModes) {
     for (SQLSMALLINT sql_type : {SQL_TYPE_TIME, SQL_SS_TIME2}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(BindNarrow(sql_type, "2024-05-20", 0, 7), SQL_HANDLE_STMT, stmt_);
@@ -1287,7 +1512,8 @@ TEST_F(ScalarConversionLiveTest, ADateOnlyLiteralAgainstATimeTargetIs22018) {
 // msodbcsql fills the *current local date* and succeeds here (`ParseDateTime`,
 // `sqlccnvt.cpp:4776-4798`); that needs a platform-specific local-date helper.
 // AB#47247.
-TEST_F(ScalarConversionLiveTest, ATimeOnlyLiteralAgainstATimestampTargetIs22018) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ATimeOnlyLiteralAgainstATimestampTargetIs22018,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     for (SQLSMALLINT sql_type : {SQL_TYPE_TIMESTAMP, SQL_SS_TIMESTAMPOFFSET}) {
@@ -1306,7 +1532,8 @@ TEST_F(ScalarConversionLiveTest, ATimeOnlyLiteralAgainstATimestampTargetIs22018)
 // `1:01:01` and `18:01:0` are excluded: that table expects 22018 and this
 // driver accepts them - the unpadded-field permissiveness pinned by the
 // `the_permissive_shapes_stay_accepted` unit test.
-TEST_F(ScalarConversionLiveTest, MsodbcsqlBadTimeLiteralsAreRejectedAlike) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, MsodbcsqlBadTimeLiteralsAreRejectedAlike,
+                  odbc_concurrency::kAllModes) {
     for (const char* text : {"www:a9:3e",
                              "-11:01:21",
                              "24:00:00",
@@ -1328,7 +1555,8 @@ TEST_F(ScalarConversionLiveTest, MsodbcsqlBadTimeLiteralsAreRejectedAlike) {
 }
 
 // The same table's 22008 rows: a fraction the declared scale cannot carry.
-TEST_F(ScalarConversionLiveTest, MsodbcsqlOverPreciseTimeLiteralsAre22008) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, MsodbcsqlOverPreciseTimeLiteralsAre22008,
+                  odbc_concurrency::kAllModes) {
     for (const char* text : {"23:59:59.222", "23:59:59.0000001", "01:01:01.1"}) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIME, text, 8, 0), SQL_HANDLE_STMT, stmt_);
@@ -1342,7 +1570,8 @@ TEST_F(ScalarConversionLiveTest, MsodbcsqlOverPreciseTimeLiteralsAre22008) {
 // silently. Pinned because the asymmetry with the `date` target, which reports
 // 22008 for a non-zero time, reads like a bug. Parity: msodbcsql's
 // SQL_TIME2_MAPPED arm has no date check (`sqlccnvt.cpp:4482-4497`).
-TEST_F(ScalarConversionLiveTest, ACharTimestampLiteralIntoATimeTargetDropsTheDate) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ACharTimestampLiteralIntoATimeTargetDropsTheDate,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIME, "2024-05-20 12:34:56", 16, 7), SQL_HANDLE_STMT,
                   stmt_);
@@ -1354,7 +1583,8 @@ TEST_F(ScalarConversionLiveTest, ACharTimestampLiteralIntoATimeTargetDropsTheDat
 // (`sqlccnvt.cpp:4820-4849`), calling ConvertOffsetToUTC on the TOSERVER
 // direction. Keeping the local wall clock would send a different instant than
 // the caller wrote, with no diagnostic.
-TEST_F(ScalarConversionLiveTest, AValidOffsetIsFoldedToUtcForNonOffsetTargets) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, AValidOffsetIsFoldedToUtcForNonOffsetTargets,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 121)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIMESTAMP, "2024-05-20 12:34:56+05:30", 0, 7),
                   SQL_HANDLE_STMT, stmt_);
@@ -1378,7 +1608,8 @@ TEST_F(ScalarConversionLiveTest, AValidOffsetIsFoldedToUtcForNonOffsetTargets) {
 
 // The fold crosses a date boundary, which the discarded-offset reading could
 // never produce.
-TEST_F(ScalarConversionLiveTest, FoldingAnOffsetCanCrossADateBoundary) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, FoldingAnOffsetCanCrossADateBoundary,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 121)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_TIMESTAMP, "2024-05-20 01:00:00+05:30", 0, 7),
                   SQL_HANDLE_STMT, stmt_);
@@ -1406,7 +1637,8 @@ TEST_F(ScalarConversionLiveTest, FoldingAnOffsetCanCrossADateBoundary) {
 // The fold runs *before* the target's own rules, so an offset that moves a
 // midnight literal off midnight leaves a time the `date` target cannot carry.
 // The zero-offset case shows the fold, not the literal, is responsible.
-TEST_F(ScalarConversionLiveTest, FoldingAnOffsetCanMakeADateTargetOverflow) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, FoldingAnOffsetCanMakeADateTargetOverflow,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_DATE, "2024-05-20 00:00:00+05:30"), SQL_HANDLE_STMT,
                   stmt_);
@@ -1435,7 +1667,8 @@ TEST_F(ScalarConversionLiveTest, FoldingAnOffsetCanMakeADateTargetOverflow) {
 //
 // This covers only *invalid* offsets. A **valid** offset is folded into the
 // value instead - see AValidOffsetIsFoldedToUtcForNonOffsetTargets.
-TEST_F(ScalarConversionLiveTest, AnOutOfRangeOffsetLiteralIs22018ForEveryTarget) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, AnOutOfRangeOffsetLiteralIs22018ForEveryTarget,
+                  odbc_concurrency::kAllModes) {
     for (SQLSMALLINT sql_type : {SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_SS_TIME2,
                                  SQL_TYPE_TIMESTAMP, SQL_SS_TIMESTAMPOFFSET}) {
         for (const char* text : {"2024-05-20 00:00:00+14:30", "2024-05-20 00:00:00+15:00"}) {
@@ -1456,7 +1689,8 @@ TEST_F(ScalarConversionLiveTest, AnOutOfRangeOffsetLiteralIs22018ForEveryTarget)
 
 // A parsed literal is still bound by the target's own rules: the date target
 // drops nothing silently, and DecimalDigits still bounds the fraction.
-TEST_F(ScalarConversionLiveTest, ACharLiteralStillObeysTheTargetRules) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ACharLiteralStillObeysTheTargetRules,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_TYPE_DATE, "2024-05-20 12:00:00"), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
@@ -1478,7 +1712,8 @@ TEST_F(ScalarConversionLiveTest, ACharLiteralStillObeysTheTargetRules) {
 // The failure mssql-python actually hit: several parameters in one statement,
 // with the temporal one bound as text. A per-parameter test cannot catch a
 // binding that only fails alongside others.
-TEST_F(ScalarConversionLiveTest, ATemporalTextParamBindsAlongsideOtherParameters) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ATemporalTextParamBindsAlongsideOtherParameters,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), CONCAT(CONVERT(VARCHAR(16), ?), '|', "
                           "CONVERT(VARCHAR(32), ?), '|', CONVERT(VARCHAR(16), ?)))"),
                   SQL_HANDLE_STMT, stmt_);
@@ -1508,7 +1743,7 @@ TEST_F(ScalarConversionLiveTest, ATemporalTextParamBindsAlongsideOtherParameters
 // ValidateDateStruct (sqlccnvt.cpp:8821) answers CVT_DT_ERROR = IDS_22_007_00.
 // The month-length and leap-year arms are the ones plain day arithmetic would
 // silently roll over into the next month.
-TEST_F(ScalarConversionLiveTest, ImpossibleDateIs22007) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ImpossibleDateIs22007, odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT year;
         SQLUSMALLINT month;
@@ -1530,7 +1765,7 @@ TEST_F(ScalarConversionLiveTest, ImpossibleDateIs22007) {
 
 // ValidateTimeStruct (sqlccnvt.cpp:8844) bounds each component separately and
 // answers CVT_TM_ERROR = IDS_22_007_01. 60 seconds is rejected: no leap second.
-TEST_F(ScalarConversionLiveTest, ImpossibleTimeIs22007) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ImpossibleTimeIs22007, odbc_concurrency::kAllModes) {
     struct Case {
         SQLUSMALLINT hour;
         SQLUSMALLINT minute;
@@ -1555,7 +1790,8 @@ TEST_F(ScalarConversionLiveTest, ImpossibleTimeIs22007) {
 // Measured: TemporalParamsDeclareTheScaleFromDecimalDigits shows msodbcsql
 // reports SQL_DESC_SCALE 7 under every ColumnSize and DecimalDigits. This test
 // asserted three digits and was skipped on the compare leg until that ran.
-TEST_F(ScalarConversionLiveTest, TimeParamIsDeclaredAtMaximumScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, TimeParamIsDeclaredAtMaximumScale,
+                  odbc_concurrency::kAllModes) {
     SQL_SS_TIME2_STRUCT t2 = {13, 45, 30, 123000000};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_SS_TIME2, SQL_SS_TIME2, t2, 0, 3), SQL_HANDLE_STMT, stmt_);
@@ -1566,7 +1802,8 @@ TEST_F(ScalarConversionLiveTest, TimeParamIsDeclaredAtMaximumScale) {
 // no fraction field at all, so the maximum-scale declaration renders zeros -
 // which is the part a unit test cannot see, since it is the declaration and not
 // the struct that decides the rendering.
-TEST_F(ScalarConversionLiveTest, PlainTimeStructRoundTripsThroughItsDeclaration) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, PlainTimeStructRoundTripsThroughItsDeclaration,
+                  odbc_concurrency::kAllModes) {
     SQL_TIME_STRUCT t = {13, 45, 30};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_TYPE_TIME, SQL_TYPE_TIME, t), SQL_HANDLE_STMT, stmt_);
@@ -1580,7 +1817,8 @@ TEST_F(ScalarConversionLiveTest, PlainTimeStructRoundTripsThroughItsDeclaration)
 // what :00 and :30 cannot exercise, and its UTC-normalised instant lands
 // exactly on the minimum rather than one past it - where an off-by-one in the
 // range check would show.
-TEST_F(ScalarConversionLiveTest, TemporalBoundaryValuesRoundTrip) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, TemporalBoundaryValuesRoundTrip,
+                  odbc_concurrency::kAllModes) {
     SQL_SS_TIME2_STRUCT t2 = {23, 59, 59, 999999900};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_SS_TIME2, SQL_SS_TIME2, t2, 0, 7), SQL_HANDLE_STMT, stmt_);
@@ -1622,7 +1860,8 @@ TEST_F(ScalarConversionLiveTest, TemporalBoundaryValuesRoundTrip) {
 //
 // Not established: whether any binding reaches :3350 with a temporal fSqlType by
 // another route. It would answer 22001 there.
-TEST_F(ScalarConversionLiveTest, ADroppedFractionIsAlways22008) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ADroppedFractionIsAlways22008,
+                  odbc_concurrency::kAllModes) {
     SQL_TIMESTAMP_STRUCT ts = {2024, 6, 15, 1, 2, 3, 123400000};
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_TYPE_TIMESTAMP, SQL_TYPE_TIMESTAMP, ts, 0, 3),
@@ -1660,7 +1899,7 @@ TEST_F(ScalarConversionLiveTest, ADroppedFractionIsAlways22008) {
 // at bind with HYC00 and never reaches the truncation. msodbcsql accepts the
 // pairing and answers 22008, which is what the converter is already written to
 // return - so this only needs the matrix row, not a behaviour change.
-TEST_F(ScalarConversionLiveTest, ATimestampWithATimeCannotBecomeADate) {
+ODBC_TEST_F(ScalarConversionLiveTest, ATimestampWithATimeCannotBecomeADate) {
     GTEST_SKIP() << "SQL_C_TYPE_TIMESTAMP -> SQL_TYPE_DATE is not bindable yet - AB#47790";
 
     SQL_TIMESTAMP_STRUCT ts = {2024, 6, 15, 12, 0, 0, 0};
@@ -1694,7 +1933,8 @@ TEST_F(ScalarConversionLiveTest, ATimestampWithATimeCannotBecomeADate) {
 // The NULL rows are the half that is *not* yet measured: typed_null shares
 // datetime_metadata, so it declares 7 here too, but no msodbcsql measurement
 // covers a NULL temporal parameter. A failure on those rows is the answer.
-TEST_F(ScalarConversionLiveTest, TemporalParamsAreDeclaredAtMaximumScale) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, TemporalParamsAreDeclaredAtMaximumScale,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT c_type;
         SQLSMALLINT sql_type;
@@ -1752,7 +1992,7 @@ TEST_F(ScalarConversionLiveTest, TemporalParamsAreDeclaredAtMaximumScale) {
     }
 }
 
-TEST_F(ScalarConversionLiveTest, TimestampParamRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, TimestampParamRoundTrips, odbc_concurrency::kAllModes) {
     SQL_TIMESTAMP_STRUCT ts = {2024, 6, 15, 12, 30, 45, 0};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?, 120)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindFixed(SQL_C_TYPE_TIMESTAMP, SQL_TYPE_TIMESTAMP, ts, 0, 0),
@@ -1762,7 +2002,8 @@ TEST_F(ScalarConversionLiveTest, TimestampParamRoundTrips) {
 
 // The struct is local wall clock and the wire is UTC, so 12:30 at +05:30 must
 // reach the server as 07:00Z carrying a +05:30 offset.
-TEST_F(ScalarConversionLiveTest, TimestampOffsetIsSentAsUtc) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, TimestampOffsetIsSentAsUtc,
+                  odbc_concurrency::kAllModes) {
     SQL_SS_TIMESTAMPOFFSET_STRUCT dto = {2024, 6, 15, 12, 30, 0, 0, 5, 30};
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), CAST(? AS DATETIMEOFFSET(0)), 121)"),
                   SQL_HANDLE_STMT, stmt_);
@@ -1774,7 +2015,8 @@ TEST_F(ScalarConversionLiveTest, TimestampOffsetIsSentAsUtc) {
 // IsValidTimezoneOffsetValue (dataconv.cpp:118) rejects components that disagree
 // in sign even when the total is legal, and bounds the total at +/-14:00.
 // Checking only the total would accept +5h -30m as +04:30.
-TEST_F(ScalarConversionLiveTest, InvalidTimezoneOffsetIs22007) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, InvalidTimezoneOffsetIs22007,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT tz_hour;
         SQLSMALLINT tz_minute;
@@ -1793,11 +2035,49 @@ TEST_F(ScalarConversionLiveTest, InvalidTimezoneOffsetIs22007) {
     }
 }
 
-TEST_F(ScalarConversionLiveTest, XmlParamRoundTrips) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, XmlParamRoundTrips, odbc_concurrency::kAllModes) {
     std::string xml = "<root><a>1</a></root>";
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(128), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_SS_XML, xml), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(xml, ExecuteAndReadBack());
+}
+
+// Benefits-from-mock-tds: assert XML TYPE_INFO followed by an unknown-length
+// PLP opener and incrementally emitted chunks; the final length alone cannot
+// distinguish streaming from whole-value buffering.
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, LargeXmlStreamsThroughDataAtExecution,
+                  odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    std::string xml = "<root>";
+    const std::string element = "<v>abcdefghij</v>";
+    for (int i = 0; i < 10000; ++i) {
+        xml += element;
+    }
+    xml += "</root>";
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), LEN(CONVERT(NVARCHAR(MAX), ?)))"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR token = 0;
+    SQLLEN indicator = SQL_LEN_DATA_AT_EXEC(static_cast<SQLLEN>(xml.size()));
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_SS_XML,
+                                   static_cast<SQLULEN>(xml.size()), 0, &token, 0, &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+
+    SQLPOINTER returned = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    constexpr size_t kChunkSize = 4093;
+    for (size_t offset = 0; offset < xml.size(); offset += kChunkSize) {
+        const size_t length = (std::min)(kChunkSize, xml.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, xml.data() + offset, static_cast<SQLLEN>(length)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_SQL_OK(SQLParamData(stmt_, &returned), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(std::to_string(xml.size()), GetColumnChar());
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
 // sql_variant wraps the inner declaration rather than declaring itself, so the
@@ -1807,7 +2087,8 @@ TEST_F(ScalarConversionLiveTest, XmlParamRoundTrips) {
 // inner base type and byte length from SqlString's own encoding instead of
 // assuming every string is NVARCHAR/UTF-16 (AB#47800). msodbcsql passes both
 // assertions too.
-TEST_F(ScalarConversionLiveTest, VariantParamWrapsItsInnerType) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, VariantParamWrapsItsInnerType,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare(kBaseTypeQuery), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_SS_VARIANT, "hello", 8), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("varchar", ExecuteAndReadBack());
@@ -1822,7 +2103,8 @@ TEST_F(ScalarConversionLiveTest, VariantParamWrapsItsInnerType) {
 // as "unstated" and declared at the non-max ceiling instead of meaning max the
 // way it does for a plain varchar. Narrow counterpart to
 // AWideVariantIsNeverAMaxType (AB#47800).
-TEST_F(ScalarConversionLiveTest, VariantWithNoColumnSizeIsNotAMaxType) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, VariantWithNoColumnSizeIsNotAMaxType,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?)"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(BindNarrow(SQL_SS_VARIANT, "hello"), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("hello", ExecuteAndReadBack());
@@ -1835,7 +2117,8 @@ TEST_F(ScalarConversionLiveTest, VariantWithNoColumnSizeIsNotAMaxType) {
 // ColumnSize 0 means "unstated" here, and anything past the wide ceiling is
 // clamped to it. Measured on retail 18.6.2.1 at representative sizes through
 // 100000: none lands on a max inner type.
-TEST_F(ScalarConversionLiveTest, AWideVariantIsNeverAMaxType) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, AWideVariantIsNeverAMaxType,
+                  odbc_concurrency::kAllModes) {
     for (SQLULEN size : {SQLULEN{0}, SQLULEN{3000}, SQLULEN{5000}, SQLULEN{8000}, SQLULEN{8001},
                          SQLULEN{100000}}) {
         ASSERT_SQL_OK(Prepare(kBaseTypeQuery), SQL_HANDLE_STMT, stmt_);
@@ -1851,7 +2134,8 @@ TEST_F(ScalarConversionLiveTest, AWideVariantIsNeverAMaxType) {
 // The same magnitude from SQL_C_DOUBLE is 22003
 // (`ADoubleOutsideTheRealRangeIs22003`), so the underflow rule keys off the
 // source width rather than the value.
-TEST_F(ScalarConversionLiveTest, ASubnormalSurvivesAFloatRoundTrip) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ASubnormalSurvivesAFloatRoundTrip,
+                  odbc_concurrency::kAllModes) {
     const float kSubnormal = 1e-40f;
     ASSERT_TRUE(kSubnormal != 0.0f && kSubnormal < (std::numeric_limits<float>::min)());
 
@@ -1878,7 +2162,8 @@ TEST_F(ScalarConversionLiveTest, ASubnormalSurvivesAFloatRoundTrip) {
 // carries no base type through SQL_VARIANT_PROPERTY, but `SELECT ? AS v` still
 // takes the parameter's declared type for its output column, so SQLColAttribute
 // reports what the server was told.
-TEST_F(ScalarConversionLiveTest, DefaultCTypeNullBindsAndExecutes) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, DefaultCTypeNullBindsAndExecutes,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT sql_type;
         SQLULEN column_size;
@@ -1927,7 +2212,8 @@ TEST_F(ScalarConversionLiveTest, DefaultCTypeNullBindsAndExecutes) {
 // round-trip test for each type, so only the missing indicator differs.
 // NullIndicatorPointerMeansNullTerminated covers the character half, where
 // SQL_NTS does mean something.
-TEST_F(ScalarConversionLiveTest, ScalarParamsBindWithoutAnIndicatorPointer) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ScalarParamsBindWithoutAnIndicatorPointer,
+                  odbc_concurrency::kAllModes) {
     auto bind = [&](SQLSMALLINT c_type, SQLSMALLINT sql_type, void* buf, SQLLEN buf_len,
                     SQLSMALLINT scale) {
         return SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, c_type, sql_type, 0, scale, buf,
@@ -2000,7 +2286,8 @@ TEST_F(ScalarConversionLiveTest, ScalarParamsBindWithoutAnIndicatorPointer) {
 // zero length - the SQLPutData NULL/0 convention (sqlccmd.cpp:4497). Every
 // other shape answers HY090. Measured on retail 18.6.2.1; sqlcfunc.cpp:2549
 // reads as though any null buffer is NULL, which ADO build 172202 falsified.
-TEST_F(ScalarConversionLiveTest, ANullValueBufferFollowsTheZeroLengthRule) {
+ODBC_TEST_F_MODES(ScalarConversionLiveTest, ANullValueBufferFollowsTheZeroLengthRule,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT c;
         SQLSMALLINT s;
@@ -2031,5 +2318,1152 @@ TEST_F(ScalarConversionLiveTest, ANullValueBufferFollowsTheZeroLengthRule) {
             EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY090");
         }
         ResetParams();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended SQL Server parameter types: sql_variant from a binary buffer
+// ---------------------------------------------------------------------------
+
+class ExtendedTypeLiveTest : public ODBCTest {
+protected:
+    void SetUp() override {
+        ODBCTest::SetUp();
+        if (!ODBCTestConfig::Instance().HasConnection()) {
+            FAIL() << "No connection configured - set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
+        }
+        Connect();
+    }
+
+    SQLRETURN Prepare(const std::string& sql) {
+        SqlTString s = ODBCTestUtils::ToSqlTStr(sql);
+        return SQLPrepare(stmt_, const_cast<SQLTCHAR*>(s.c_str()), SQL_NTS);
+    }
+
+    std::string GetColumnChar(SQLUSMALLINT col = 1) {
+        SQLCHAR buf[512] = {0};
+        SQLLEN ind = 0;
+        SQLRETURN rc = SQLGetData(stmt_, col, SQL_C_CHAR, buf, sizeof(buf), &ind);
+        EXPECT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+        if (ind == SQL_NULL_DATA) {
+            return std::string();
+        }
+        return std::string(reinterpret_cast<const char*>(buf));
+    }
+
+    std::string ExecuteAndReadBack() {
+        EXPECT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        std::string v = GetColumnChar();
+        EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        return v;
+    }
+
+    SQLLEN indicator_ = 0;
+};
+
+// msodbcsql picks a variant's inner type from the C type alone (CTypeToSqlType,
+// sqlcprot.h), so a binary buffer arrives as varbinary rather than as the
+// character default. The round-tripped bytes alone cannot show that.
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, BinaryParamDeclaresVarbinaryInsideSqlVariant,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CAST(SQL_VARIANT_PROPERTY(?, 'BaseType') AS VARCHAR(32))"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR payload[] = {0xDE, 0xAD, 0xBE, 0xEF};
+    indicator_ = sizeof(payload);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT,
+                                   sizeof(payload), 0, payload, sizeof(payload), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("varbinary", ExecuteAndReadBack());
+}
+
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, BinaryParamRoundTripsThroughSqlVariant,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), CAST(? AS VARBINARY(8)), 2)"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR payload[] = {0x01, 0x02, 0xFF};
+    indicator_ = sizeof(payload);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT,
+                                   sizeof(payload), 0, payload, sizeof(payload), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("0102FF", ExecuteAndReadBack());
+}
+
+// sql_variant cannot hold a max type (server error 529), so the payload has to
+// be refused somewhere. Both drivers refuse it; they differ in where.
+//
+// Measured against msodbcsql 18.6.2.1 (`SQL_DRIVER_VER` `18.06.0002`) on SQL
+// Server 2022, localhost, 2026-09-25: msodbcsql sends the oversized value and
+// surfaces the server's refusal as `42000`. This driver declares the inner
+// varbinary at its non-max ceiling (`variant_column_size`, which predates
+// binary variants and already governed the character ones) and refuses at
+// execute with `22001`, saving the round trip. Both legs are asserted so the
+// reference stays measured. Registered as deviation 21 in
+// `mssql-odbc/docs/parity-deviations.md`.
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, BinaryVariantPayloadPastTheCeilingIsRefused,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS VARBINARY(8000))"), SQL_HANDLE_STMT, stmt_);
+    std::vector<SQLCHAR> payload(8001, 0xAB);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT, 0,
+                                   0, payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool comparing_msodbcsql = target && std::string(target) == "msodbcsql";
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, comparing_msodbcsql ? "42000" : "22001");
+}
+
+// ---------------------------------------------------------------------------
+// CLR user-defined types
+// ---------------------------------------------------------------------------
+
+#ifndef SQL_SS_UDT
+#define SQL_SS_UDT (-151)
+#endif
+#ifndef SQL_CA_SS_UDT_CATALOG_NAME
+#define SQL_CA_SS_UDT_CATALOG_NAME (1218)
+#endif
+#ifndef SQL_CA_SS_UDT_SCHEMA_NAME
+#define SQL_CA_SS_UDT_SCHEMA_NAME (1219)
+#endif
+#ifndef SQL_CA_SS_UDT_TYPE_NAME
+#define SQL_CA_SS_UDT_TYPE_NAME (1220)
+#endif
+
+// `hierarchyid` is a system CLR type, so these cases need no assembly
+// registration or CLR-enabled database.
+class UdtParamLiveTest : public ODBCTest {
+protected:
+    void SetUp() override {
+        ODBCTest::SetUp();
+        if (!ODBCTestConfig::Instance().HasConnection()) {
+            FAIL() << "No connection configured - set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
+        }
+        Connect();
+    }
+
+    SQLRETURN Prepare(const std::string& sql) {
+        SqlTString s = ODBCTestUtils::ToSqlTStr(sql);
+        return SQLPrepare(stmt_, const_cast<SQLTCHAR*>(s.c_str()), SQL_NTS);
+    }
+
+    // Sets the UDT identity on the IPD. That is one of two sources for the
+    // type name; the other is SQLDescribeParam's `suggested_user_type_*`
+    // columns, which the tests below exercise separately.
+    SQLRETURN SetUdtName(const std::string& type_name, const std::string& schema = "",
+                         SQLSMALLINT record = 1) {
+        SQLHDESC ipd = nullptr;
+        SQLRETURN rc = SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr);
+        if (!SQL_SUCCEEDED(rc)) {
+            return rc;
+        }
+        if (!schema.empty()) {
+            SqlTString s = ODBCTestUtils::ToSqlTStr(schema);
+            rc = SQLSetDescField(ipd, record, SQL_CA_SS_UDT_SCHEMA_NAME,
+                                 const_cast<SQLTCHAR*>(s.c_str()), SQL_NTS);
+            if (!SQL_SUCCEEDED(rc)) {
+                return rc;
+            }
+        }
+        SqlTString t = ODBCTestUtils::ToSqlTStr(type_name);
+        return SQLSetDescField(ipd, record, SQL_CA_SS_UDT_TYPE_NAME,
+                               const_cast<SQLTCHAR*>(t.c_str()), SQL_NTS);
+    }
+
+    std::string ExecuteAndReadBack() {
+        EXPECT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        return ReadBack();
+    }
+
+    // The read half, for a case that ran the statement some other way.
+    std::string ReadBack() {
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLCHAR buf[512] = {0};
+        SQLLEN ind = 0;
+        EXPECT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
+                      stmt_);
+        std::string v = (ind == SQL_NULL_DATA) ? std::string()
+                                               : std::string(reinterpret_cast<const char*>(buf));
+        EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        return v;
+    }
+
+    // The serialized form of hierarchyid '/1/', obtained from the server so the
+    // test does not hard-code an undocumented encoding.
+    std::vector<SQLCHAR> SerializedHierarchyId(const std::string& path) {
+        SqlTString sql = ODBCTestUtils::ToSqlTStr(
+            "SELECT CAST(hierarchyid::Parse('" + path + "') AS VARBINARY(892))");
+        EXPECT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLCHAR buf[892] = {0};
+        SQLLEN ind = 0;
+        EXPECT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_BINARY, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
+                      stmt_);
+        EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        return std::vector<SQLCHAR>(buf, buf + (ind > 0 ? ind : 0));
+    }
+
+    std::vector<SQLCHAR> SerializedSpatial(const std::string& type_name, const std::string& wkt,
+                                           int srid) {
+        SqlTString sql = ODBCTestUtils::ToSqlTStr(
+            "SELECT CAST(" + type_name + "::STGeomFromText('" + wkt + "', " +
+            std::to_string(srid) + ") AS VARBINARY(MAX))");
+        EXPECT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLCHAR buf[4096] = {0};
+        SQLLEN ind = 0;
+        SQLRETURN rc = SQLGetData(stmt_, 1, SQL_C_BINARY, buf, sizeof(buf), &ind);
+        EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+        EXPECT_TRUE(ind >= 0 || ind == SQL_NO_TOTAL);
+        std::vector<SQLCHAR> value;
+        // Unknown-length PLP has no count-derived guard; 1,000,000 calls caps
+        // this test at roughly 4 GiB without constraining a valid spatial value.
+        constexpr int kUnknownTotalMaxCalls = 1000000;
+        const int max_calls =
+            ind > 0 ? static_cast<int>(ind / static_cast<SQLLEN>(sizeof(buf))) + 2
+                    : kUnknownTotalMaxCalls;
+        int calls = 0;
+        while (rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO) {
+            if (++calls > max_calls) {
+                ADD_FAILURE() << "chunked spatial read did not terminate";
+                break;
+            }
+            if (ind < 0 && ind != SQL_NO_TOTAL) {
+                ADD_FAILURE() << "chunked spatial read returned an invalid indicator";
+                break;
+            }
+            if (rc == SQL_SUCCESS && ind == SQL_NO_TOTAL) {
+                ADD_FAILURE() << "final spatial chunk returned no byte count";
+                break;
+            }
+            const SQLLEN chunk = (rc == SQL_SUCCESS) ? ind : static_cast<SQLLEN>(sizeof(buf));
+            if (chunk > static_cast<SQLLEN>(sizeof(buf))) {
+                ADD_FAILURE() << "final spatial chunk overruns the buffer";
+                break;
+            }
+            value.insert(value.end(), buf, buf + chunk);
+            if (rc == SQL_SUCCESS) {
+                break;
+            }
+            rc = SQLGetData(stmt_, 1, SQL_C_BINARY, buf, sizeof(buf), &ind);
+            EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+            EXPECT_TRUE(ind >= 0 || ind == SQL_NO_TOTAL);
+        }
+        EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        return value;
+    }
+
+    std::vector<SQLCHAR> SerializedGeometry(const std::string& wkt) {
+        return SerializedSpatial("geometry", wkt, 0);
+    }
+
+    std::vector<SQLCHAR> SerializedGeography(const std::string& wkt) {
+        return SerializedSpatial("geography", wkt, 4326);
+    }
+
+    SQLLEN indicator_ = 0;
+};
+
+// The payload is the type's own serialized form, so a round trip through a UDT
+// parameter must return the same node it was given.
+//
+// Benefits-from-mock-tds: the round trip proves the value survived, but not
+// that the TYPE_INFO carried the three B_VARCHAR name parts in the order
+// `CRPCPolicy::WriteUDTHeader` emits them, nor that the body was PLP-framed.
+// Those byte-level facts are pinned by the mssql-tds unit tests: the name
+// block by `datatypes::sql_udt::tests`, and the type byte, name block and PLP
+// framing together by `sqltypes::variant_tests::
+// a_udt_parameter_is_framed_as_plp_after_its_name_block`.
+ODBC_TEST_F_MODES(UdtParamLiveTest, BinaryPayloadRoundTripsThroughAUdtParameter,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/1/", ExecuteAndReadBack());
+}
+
+// A NULL UDT still declares its type, so the server can resolve the parameter
+// even with no payload.
+ODBC_TEST_F_MODES(UdtParamLiveTest, ANullUdtParameterIsAccepted, odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CASE WHEN ? IS NULL THEN 'null' ELSE 'notnull' END"),
+                  SQL_HANDLE_STMT, stmt_);
+    indicator_ = SQL_NULL_DATA;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   nullptr, 0, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("null", ExecuteAndReadBack());
+}
+
+// With no name on the IPD the parameter cannot be declared, so it must fail
+// rather than reach the server malformed. msodbcsql refuses the same binding
+// at execute (`sqlccmd.cpp:9977` -> IDS_S1_000_95), so this asserts on both
+// legs rather than skipping. Neither driver consults the server here:
+// msodbcsql fills the name only from SQLDescribeParam/auto-IPD
+// (`AutoFillIPD`), never at execute.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AUdtParameterWithoutATypeNameFails,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+    // Asserted as the application sees it: without this the diagnostic could
+    // regress to any other SQLSTATE and the test would still pass.
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY000");
+}
+
+// A bounded ColumnSize bounds the payload. msodbcsql raises 22001 when
+// `cbData > min(cbColDef, SQL_PREC_UDT)` (`sqlcfunc.cpp:2681-2696`); the check
+// is skipped entirely when ColumnSize is SQL_SS_LENGTH_UNLIMITED, so the same
+// payload binds there.
+//
+// Unlike the varbinary arm above it in the reference, the UDT arm does not
+// call CheckTrailingZeros, so a zero-padded overflow is refused rather than
+// trimmed. The third phase below asserts that on both legs, because it is the
+// half most likely to drift and the one this PR reads against the reference's
+// neighbouring arm rather than the arm itself.
+//
+// EVIDENCE: source reading only. The reference leg's `22001` is not recorded
+// against a `SQL_DRIVER_VER` and tested build anywhere, and the PR's
+// Validation table predates this case. Asserting it unconditionally is
+// deliberate rather than an oversight: PR validation runs this suite under
+// `--compare-with-msodbcsql`, so a wrong expectation fails the reference leg
+// instead of shipping. What would close it is a `--compare-with-msodbcsql` run
+// on this head with the driver version, server and date recorded here, the way
+// `BinaryVariantPayloadPastTheCeilingIsRefused` does. If that run shows
+// msodbcsql answering something other than `22001`, this is a measured
+// divergence needing the `ODBC_TEST_TARGET` split and a registry entry, not a
+// changed expectation.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AUdtPayloadPastABoundedColumnSizeIsRefused,
+                  odbc_concurrency::kAllModes) {
+    // A multi-level path: a single-level hierarchyid serializes to one byte,
+    // and `ColumnSize = 0` is SQL_SS_LENGTH_UNLIMITED, so there would be no
+    // bounded value below it to test with.
+    const char* kPath = "/1/2/3/4/5/6/7/8/9/10/";
+    std::vector<SQLCHAR> payload = SerializedHierarchyId(kPath);
+    ASSERT_FALSE(payload.empty());
+    ASSERT_GT(payload.size(), 1u) << "need a payload with a bounded size below it";
+
+    // One byte short of the payload: bounded, so the payload no longer fits.
+    const SQLULEN too_small = static_cast<SQLULEN>(payload.size() - 1);
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, too_small,
+                                   0, payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22001");
+
+    // The same payload with SQL_SS_LENGTH_UNLIMITED is accepted and round
+    // trips, so the rejection above is the ceiling and not the binding.
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(kPath, ExecuteAndReadBack());
+
+    // A zero-only overflow is refused too. This is the case that diverges from
+    // the reference's neighbouring varbinary arm, which calls
+    // CheckTrailingZeros and trims - so it is the least certain reading here
+    // and the one most worth checking on the reference leg rather than only in
+    // a unit test.
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    std::vector<SQLCHAR> zero_padded = payload;
+    zero_padded.push_back(0x00);
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(zero_padded.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT,
+                                   static_cast<SQLULEN>(payload.size()), 0, zero_padded.data(),
+                                   indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22001");
+}
+
+// The ColumnSize ceiling. msodbcsql's CheckSqlPrecScale rejects
+// `> SQL_PREC_UDT` (8000) with HY104 (`sqlcdesc.cpp:11790`), reached from
+// SQLBindParameter via `CheckSqlPrecScale<TRUE>` (`sqlcdesc.cpp:3038`); this
+// driver's `parameter_column_size_is_valid` has the matching arm. 0 is
+// `SQL_SS_LENGTH_UNLIMITED`, the documented way to bind a UDT larger than the
+// ceiling, so it must stay accepted.
+//
+// The 8000 edge is load-bearing: mssql-python's documented
+// `setinputsizes([(SQL_SS_UDT, 8000, 0)])` sits exactly on it. Literals rather
+// than a driver constant, so the assertion cannot move with the code.
+//
+// EVIDENCE: source reading only, on the same terms as the bounded-payload case
+// above - the `HY104` expected of the reference leg is not recorded against a
+// `SQL_DRIVER_VER` and tested build, and the same `--compare-with-msodbcsql`
+// run would close both.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AUdtColumnSizePastTheCeilingIsRefusedAtBind,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/2/");
+    ASSERT_FALSE(payload.empty());
+    indicator_ = static_cast<SQLLEN>(payload.size());
+
+    struct Case {
+        SQLULEN column_size;
+        bool accepted;
+    };
+    for (const Case& c : {Case{0, true}, Case{8000, true}, Case{8001, false}}) {
+        ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+        SQLRETURN rc =
+            SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, c.column_size, 0,
+                             payload.data(), indicator_, &indicator_);
+        if (c.accepted) {
+            EXPECT_TRUE(SQL_SUCCEEDED(rc)) << "ColumnSize " << c.column_size << " should bind";
+        } else {
+            EXPECT_EQ(SQL_ERROR, rc) << "ColumnSize " << c.column_size << " should be refused";
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY104");
+        }
+        EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// A name the driver auto-filled belongs to the SQL it was described from, not
+// to the binding. Re-preparing different text and binding without describing
+// again must therefore fail exactly as if no describe had ever run - silently
+// reusing the previous statement's identity would send the wrong type. The
+// bind is what makes this reachable: it marks the record explicitly bound,
+// which stops the self-healing describe path from ever correcting it.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AnAutoFilledNameDoesNotSurviveARePrepare,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    SQLSMALLINT described_type = 0, decimal_digits = 0, nullable = 0;
+    SQLULEN column_size = 0;
+    ASSERT_SQL_OK(
+        SQLDescribeParam(stmt_, 1, &described_type, &column_size, &decimal_digits, &nullable),
+        SQL_HANDLE_STMT, stmt_);
+
+    // Different text, same ordinal, no second describe.
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString() + 'x'"), SQL_HANDLE_STMT,
+                  stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+}
+
+// The other half of the same rule: a name the *application* set is a property
+// of the binding, so it must survive a re-prepare untouched.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AnApplicationSuppliedNameSurvivesARePrepare,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString() + 'x'"), SQL_HANDLE_STMT,
+                  stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/1/x", ExecuteAndReadBack());
+}
+
+// `SQLExecDirect` also supersedes the SQL, but unlike a re-prepare it keeps an
+// auto-filled identity: measured against msodbcsql 18.6.2.1 (`SQL_DRIVER_VER`
+// `18.06.0002`) on SQL Server 2022, 2026-09-25, the execute below succeeds
+// there, so this driver matches rather than diverging. The identity is only
+// right while the new text's parameter is the same type - when it is not, the
+// payload fails to deserialize server-side rather than being silently
+// misread. Asserted on both legs so the reference stays measured.
+ODBC_TEST_F_MODES(UdtParamLiveTest, SQLExecDirectReusesAnAutoFilledName,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    SQLSMALLINT described_type = 0, decimal_digits = 0, nullable = 0;
+    SQLULEN column_size = 0;
+    ASSERT_SQL_OK(
+        SQLDescribeParam(stmt_, 1, &described_type, &column_size, &decimal_digits, &nullable),
+        SQL_HANDLE_STMT, stmt_);
+
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+
+    SqlTString sql =
+        ODBCTestUtils::ToSqlTStr(std::string("SELECT CAST(? AS hierarchyid).ToString() + 'x'"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/1/x", ReadBack());
+}
+
+// The companion to the test above: describing the parameter first supplies the
+// identity the application omitted, so the same binding succeeds. msodbcsql
+// fills the IPD from sp_describe_undeclared_parameters' suggested_user_type_*
+// columns whenever the caller is SQLDescribeParam - `GetIPDRec`
+// (`sqlcdesc.cpp:7877`) runs `AutoFillIPD` for `fSQLDESCRIBEPARAM` without
+// requiring SQL_ATTR_ENABLE_AUTO_IPD - and `refine_ipd` does the same here.
+//
+// Describe must precede the bind: an explicitly bound record is left alone by
+// both drivers (msodbcsql's AutoFillIPD requires no parameters bound yet).
+ODBC_TEST_F_MODES(UdtParamLiveTest, DescribeParamSuppliesAUdtNameTheApplicationOmitted,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/5/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT described_type = 0, decimal_digits = 0, nullable = 0;
+    SQLULEN column_size = 0;
+    ASSERT_SQL_OK(
+        SQLDescribeParam(stmt_, 1, &described_type, &column_size, &decimal_digits, &nullable),
+        SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_SS_UDT, described_type);
+
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    // Deliberately no SetUdtName: the name can only have come from the server.
+    EXPECT_EQ("/5/", ExecuteAndReadBack());
+}
+
+// The sequence mssql-python's `PreResolveUdtTypes` runs
+// (microsoft/mssql-python#818): reset the bindings, describe every SQL_SS_UDT
+// marker so the IPD picks up the identity, then bind and execute.
+//
+// The reset is what makes this work on statement reuse. An IPD record left over
+// from an earlier bind reads as explicitly bound, and `refine_ipd` leaves those
+// alone - matching msodbcsql's AutoFillIPD, which requires no parameters bound
+// yet. SQLFreeStmt(SQL_RESET_PARAMS) truncates the IPD so the describe below
+// lands on a fresh record.
+ODBC_TEST_F_MODES(UdtParamLiveTest, ResetThenDescribeRecoversTheUdtNameOnStatementReuse,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/7/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+
+    // An earlier bind, as a reused statement would already carry.
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT described_type = 0, decimal_digits = 0, nullable = 0;
+    SQLULEN column_size = 0;
+    ASSERT_SQL_OK(
+        SQLDescribeParam(stmt_, 1, &described_type, &column_size, &decimal_digits, &nullable),
+        SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_SS_UDT, described_type);
+
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/7/", ExecuteAndReadBack());
+}
+
+// The second and later cycles of the sequence above, which is where
+// mssql-python actually spends its time: once one describe has succeeded the
+// parameter metadata is cached, and `SQLFreeStmt(SQL_RESET_PARAMS)` truncates
+// the IPD without clearing that cache. The cache-served describe therefore has
+// to replay the UDT identity too - dropping it left the record with no type
+// name and failed the execute on every run after the first.
+ODBC_TEST_F_MODES(UdtParamLiveTest, ASecondResetDescribeCycleKeepsTheUdtNameFromTheCache,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/9/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT described_type = 0, decimal_digits = 0, nullable = 0;
+    SQLULEN column_size = 0;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        SCOPED_TRACE("cycle " + std::to_string(cycle));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(
+            SQLDescribeParam(stmt_, 1, &described_type, &column_size, &decimal_digits, &nullable),
+            SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_SS_UDT, described_type);
+
+        indicator_ = static_cast<SQLLEN>(payload.size());
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                       payload.data(), indicator_, &indicator_),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ("/9/", ExecuteAndReadBack());
+    }
+}
+
+// A schema-qualified name resolves the same system type, exercising the
+// optional part of the header.
+ODBC_TEST_F_MODES(UdtParamLiveTest, ASchemaQualifiedUdtNameResolves, odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/2/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid", "sys"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/2/", ExecuteAndReadBack());
+}
+
+// Two UDT parameters in one statement, each with its own identity. msodbcsql
+// sets SQL_CA_SS_UDT_TYPE_NAME per IPD record (TCLargeUDT.cpp variation_10), so
+// the names must not be shared between ordinals.
+//
+// The two ordinals use *different* types on purpose: with `hierarchyid` on
+// both, a driver that reused parameter 1's name for parameter 2 would still
+// pass. `geometry` has a different serialized form, so sending it under the
+// wrong type name fails at the server.
+ODBC_TEST_F_MODES(UdtParamLiveTest, EachUdtParameterCarriesItsOwnName,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> first = SerializedHierarchyId("/1/");
+    std::vector<SQLCHAR> second = SerializedGeometry("POINT (3 4)");
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(second.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"
+                          " + '|' + CAST(? AS geometry).STAsText()"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLLEN firstLen = static_cast<SQLLEN>(first.size());
+    SQLLEN secondLen = static_cast<SQLLEN>(second.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   first.data(), firstLen, &firstLen),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   second.data(), secondLen, &secondLen),
+                  SQL_HANDLE_STMT, stmt_);
+
+    SQLHDESC ipd = nullptr;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    SqlTString firstName = ODBCTestUtils::ToSqlTStr(std::string("hierarchyid"));
+    SqlTString secondName = ODBCTestUtils::ToSqlTStr(std::string("geometry"));
+    ASSERT_SQL_OK(SQLSetDescField(ipd, 1, SQL_CA_SS_UDT_TYPE_NAME,
+                                  const_cast<SQLTCHAR*>(firstName.c_str()), SQL_NTS),
+                  SQL_HANDLE_DESC, ipd);
+    ASSERT_SQL_OK(SQLSetDescField(ipd, 2, SQL_CA_SS_UDT_TYPE_NAME,
+                                  const_cast<SQLTCHAR*>(secondName.c_str()), SQL_NTS),
+                  SQL_HANDLE_DESC, ipd);
+    EXPECT_EQ("/1/|POINT (3 4)", ExecuteAndReadBack());
+}
+
+// A UDT parameter used as a predicate rather than an inserted value, which is
+// how TCLargeUDT.cpp variation_10 exercises it.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AUdtParameterWorksInAWhereClause, odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT COUNT(*) FROM (VALUES (hierarchyid::Parse('/1/')),"
+                          " (hierarchyid::Parse('/2/'))) AS t(h) WHERE t.h = ?"),
+                  SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("1", ExecuteAndReadBack());
+}
+
+// Benefits-from-mock-tds: assert the UDT identity precedes an unknown-length
+// PLP opener and that each one-byte SQLPutData call becomes its own chunk.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AUdtParameterCanBeSuppliedAtExecution,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/3/");
+    ASSERT_FALSE(payload.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    SQLPOINTER token = reinterpret_cast<SQLPOINTER>(1);
+    indicator_ = SQL_LEN_DATA_AT_EXEC(static_cast<SQLLEN>(payload.size()));
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   token, 0, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+
+    SQLPOINTER returned = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    for (SQLCHAR& byte : payload) {
+        ASSERT_SQL_OK(SQLPutData(stmt_, &byte, 1), SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_SQL_OK(SQLParamData(stmt_, &returned), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    SQLCHAR buf[64] = {0};
+    SQLLEN ind = 0;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
+                  stmt_);
+    EXPECT_STREQ("/3/", reinterpret_cast<const char*>(buf));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+ODBC_TEST_F_MODES(UdtParamLiveTest, DataAtExecutionOverflowingColumnSizeIsRejected,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/1/2/3/4/");
+    ASSERT_GT(payload.size(), 1u);
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    SQLCHAR token = 0;
+    indicator_ = SQL_DATA_AT_EXEC;
+    const SQLULEN too_small = static_cast<SQLULEN>(payload.size() - 1);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, too_small,
+                                   0, &token, 0, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER returned = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    EXPECT_EQ(SQL_ERROR,
+              SQLPutData(stmt_, payload.data(), static_cast<SQLLEN>(payload.size())));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22001");
+}
+
+// Benefits-from-mock-tds: assert the materialized hierarchyid stays ahead of
+// the streamed spatial values and each ordinal's UDT TYPE_INFO carries its own name.
+ODBC_TEST_F_MODES(UdtParamLiveTest, MaterializedAndStreamedUdtParametersKeepTheirOwnNames,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> hierarchyid = SerializedHierarchyId("/1/");
+    std::vector<SQLCHAR> geometry = SerializedGeometry("POINT (3 4)");
+    std::vector<SQLCHAR> geography = SerializedGeography("POINT (-122.349 47.651)");
+    ASSERT_FALSE(hierarchyid.empty());
+    ASSERT_FALSE(geometry.empty());
+    ASSERT_FALSE(geography.empty());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"
+                          " + '|' + CAST(? AS geometry).STAsText()"
+                          " + '|' + CAST(? AS geography).STAsText()"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLLEN hierarchyidLen = static_cast<SQLLEN>(hierarchyid.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   hierarchyid.data(), hierarchyidLen, &hierarchyidLen),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR geometryToken = 0;
+    SQLLEN geometryInd = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   &geometryToken, 0, &geometryInd),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR geographyToken = 0;
+    SQLLEN geographyInd = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 3, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   &geographyToken, 0, &geographyInd),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid", "", 1), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("geometry", "", 2), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("geography", "", 3), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER returned = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    EXPECT_EQ(&geometryToken, returned);
+    ASSERT_SQL_OK(SQLPutData(stmt_, geometry.data(), static_cast<SQLLEN>(geometry.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    EXPECT_EQ(&geographyToken, returned);
+    ASSERT_SQL_OK(SQLPutData(stmt_, geography.data(), static_cast<SQLLEN>(geography.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &returned), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/1/|POINT (3 4)|POINT (-122.349 47.651)", ReadBack());
+}
+
+// Benefits-from-mock-tds: assert the large geometry payload is emitted as
+// successive PLP chunks rather than accumulated and serialized as one value.
+ODBC_TEST_F_MODES(UdtParamLiveTest, LargeUdtStreamsThroughDataAtExecution,
+                  odbc_concurrency::kAllModes) {
+    std::string wkt = "LINESTRING(";
+    for (int i = 0; i < 1000; ++i) {
+        if (i != 0) {
+            wkt += ",";
+        }
+        wkt += std::to_string(i) + " " + std::to_string(i % 7);
+    }
+    wkt += ")";
+    std::vector<SQLCHAR> payload = SerializedGeometry(wkt);
+    ASSERT_GT(payload.size(), 8000u);
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), CAST(? AS geometry).STNumPoints())"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLPOINTER token = reinterpret_cast<SQLPOINTER>(1);
+    indicator_ = SQL_LEN_DATA_AT_EXEC(static_cast<SQLLEN>(payload.size()));
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   token, 0, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("geometry"), SQL_HANDLE_STMT, stmt_);
+
+    SQLPOINTER returned = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &returned));
+    constexpr size_t kChunkSize = 4093;
+    for (size_t offset = 0; offset < payload.size(); offset += kChunkSize) {
+        const size_t length = (std::min)(kChunkSize, payload.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset, static_cast<SQLLEN>(length)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+    ASSERT_SQL_OK(SQLParamData(stmt_, &returned), SQL_HANDLE_STMT, stmt_);
+
+    EXPECT_EQ("1000", ReadBack());
+}
+
+// A scalar C type cannot reach a UDT: fValidConversion admits only the three
+// buffer C types. msodbcsql answers 07006 (TCLargeUDT.cpp
+// negative_variation_1); this driver answers HYC00 because its conversion
+// matrix is still an implementation-progress list. The flip is P9f (AB#48249),
+// so this asserts rejection without pinning the state on the msodbcsql leg.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AScalarCTypeAgainstAUdtIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER value = 7;
+    indicator_ = sizeof(value);
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_SS_UDT, 0,
+                                          0, &value, 0, &indicator_));
+}
+
+// The payload is opaque to the driver, so bytes that are not a valid instance
+// of the named type must be refused by the server rather than silently
+// accepted or mangled on the way out.
+ODBC_TEST_F_MODES(UdtParamLiveTest, AMalformedUdtPayloadIsRejectedByTheServer,
+                  odbc_concurrency::kAllModes) {
+    SQLCHAR garbage[] = {0xFF, 0xFE, 0xFD, 0xFC};
+    indicator_ = sizeof(garbage);
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS hierarchyid).ToString()"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   garbage, indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLExecute(stmt_));
+}
+
+// A UDT parameter round-trips through a real column, not just an expression,
+// which is the shape msodbcsql's insert variations use.
+ODBC_TEST_F(UdtParamLiveTest, AUdtParameterInsertsIntoAColumn) {
+    SqlTString drop = ODBCTestUtils::ToSqlTStr(
+        std::string("IF OBJECT_ID('tempdb..#udt_param') IS NOT NULL DROP TABLE #udt_param"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(drop.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SqlTString create =
+        ODBCTestUtils::ToSqlTStr(std::string("CREATE TABLE #udt_param(h hierarchyid)"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/4/");
+    ASSERT_FALSE(payload.empty());
+    ASSERT_SQL_OK(Prepare("INSERT INTO #udt_param(h) VALUES (?)"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Prepare("SELECT h.ToString() FROM #udt_param"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/4/", ExecuteAndReadBack());
+}
+
+// A UDT supplied to a stored procedure, the shape msodbcsql covers in
+// TCLargeUDT.cpp variation_11 (insert_via_sp). This is a different RPC than the
+// sp_executesql path every other case here takes: the procedure is invoked by
+// name with its own parameter list, so the server already knows the declared
+// type and the driver's @params declaration is never consulted. That makes it
+// the one case where a wrong declaration would go unnoticed - and the one that
+// still needs the TYPE_INFO name to be right.
+ODBC_TEST_F(UdtParamLiveTest, AUdtParameterReachesAStoredProcedure) {
+    SqlTString drop = ODBCTestUtils::ToSqlTStr(
+        std::string("IF OBJECT_ID('tempdb..#udt_proc') IS NOT NULL DROP PROCEDURE #udt_proc"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(drop.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SqlTString create = ODBCTestUtils::ToSqlTStr(
+        std::string("CREATE PROCEDURE #udt_proc @h hierarchyid AS SELECT @h.ToString()"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload = SerializedHierarchyId("/6/");
+    ASSERT_FALSE(payload.empty());
+    ASSERT_SQL_OK(Prepare("{call #udt_proc(?)}"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = static_cast<SQLLEN>(payload.size());
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   payload.data(), indicator_, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("/6/", ExecuteAndReadBack());
+}
+
+// The output direction of the same binding. This PR made it reachable for the
+// first time - before it, SQLBindParameter rejected SQL_SS_UDT with HYC00 for
+// want of a conversion-matrix row, so no direction was bindable. msodbcsql
+// applies no direction gate to SQL_UDT_MAPPED (CheckParamBindInfo checks only
+// that a type name is present, sqlccmd.cpp:9977), so accepting it is parity;
+// what needed pinning is the write-back leg, which had never run against a
+// returned UDT.
+ODBC_TEST_F(UdtParamLiveTest, AUdtOutputParameterIsWrittenBack) {
+    SqlTString drop = ODBCTestUtils::ToSqlTStr(std::string(
+        "IF OBJECT_ID('tempdb..#udt_out') IS NOT NULL DROP PROCEDURE #udt_out"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(drop.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SqlTString create = ODBCTestUtils::ToSqlTStr(
+        std::string("CREATE PROCEDURE #udt_out @h hierarchyid OUTPUT AS "
+                    "SET @h = hierarchyid::Parse('/7/')"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+
+    // The same value the server will return, obtained independently.
+    std::vector<SQLCHAR> expected = SerializedHierarchyId("/7/");
+    ASSERT_FALSE(expected.empty());
+
+    SQLCHAR buffer[892] = {0};
+    ASSERT_SQL_OK(Prepare("{call #udt_out(?)}"), SQL_HANDLE_STMT, stmt_);
+    indicator_ = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_BINARY, SQL_SS_UDT, 0, 0,
+                                   buffer, sizeof(buffer), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetUdtName("hierarchyid"), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+    // Output parameters are only delivered once the result stream is drained.
+    while (SQLMoreResults(stmt_) == SQL_SUCCESS) {
+    }
+
+    ASSERT_EQ(indicator_, static_cast<SQLLEN>(expected.size()));
+    EXPECT_EQ(std::vector<SQLCHAR>(buffer, buffer + indicator_), expected);
+}
+
+// msodbcsql derives a variant's inner type from the C type alone
+// (CTypeToSqlType, sqlcprot.h). Its own suites bind several C types against
+// SQL_SS_VARIANT and check what the server received; these are the pairings
+// this driver currently supports.
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, VariantBaseTypeFollowsTheCTypeNotTheValue,
+                  odbc_concurrency::kAllModes) {
+    struct Case {
+        SQLSMALLINT c_type;
+        const char* base_type;
+    };
+    const Case cases[] = {
+        {SQL_C_CHAR, "varchar"},
+        {SQL_C_WCHAR, "nvarchar"},
+        {SQL_C_BINARY, "varbinary"},
+    };
+    for (const Case& c : cases) {
+        ASSERT_SQL_OK(Prepare("SELECT CAST(SQL_VARIANT_PROPERTY(?, 'BaseType') AS VARCHAR(32))"),
+                      SQL_HANDLE_STMT, stmt_);
+        // One ASCII byte is a valid payload for all three, and stays one
+        // character wide once widened for SQL_C_WCHAR.
+        SQLWCHAR wide[] = {'A', 0};
+        SQLCHAR narrow[] = {'A'};
+        void* data = (c.c_type == SQL_C_WCHAR) ? static_cast<void*>(wide)
+                                               : static_cast<void*>(narrow);
+        indicator_ = (c.c_type == SQL_C_WCHAR) ? static_cast<SQLLEN>(sizeof(SQLWCHAR))
+                                               : 1;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, c.c_type, SQL_SS_VARIANT, 8, 0,
+                                       data, indicator_, &indicator_),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(c.base_type, ExecuteAndReadBack()) << "c type " << c.c_type;
+        EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// An explicit ColumnSize is honoured rather than always landing on the
+// non-max ceiling: msodbcsql binds binary variants with a stated size (16 for
+// a SQL_SS_TIME2_STRUCT in its datetime suite).
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, BinaryVariantHonoursAnExplicitColumnSize,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(64), CAST(? AS VARBINARY(64)), 2)"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR payload[] = {0xAA, 0xBB, 0xCC, 0xDD};
+    indicator_ = sizeof(payload);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT, 16, 0,
+                                   payload, sizeof(payload), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("AABBCCDD", ExecuteAndReadBack());
+}
+
+// A zero-length binary variant is a present value, not NULL.
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, AnEmptyBinaryVariantIsNotNull,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CASE WHEN ? IS NULL THEN 'null' ELSE 'notnull' END"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR payload[] = {0x00};
+    indicator_ = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT, 8, 0,
+                                   payload, sizeof(payload), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("notnull", ExecuteAndReadBack());
+}
+
+// A NULL binary variant still binds: the variant carries no payload and the
+// server sees SQL NULL.
+ODBC_TEST_F_MODES(ExtendedTypeLiveTest, ANullBinaryVariantIsAccepted, odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CASE WHEN ? IS NULL THEN 'null' ELSE 'notnull' END"),
+                  SQL_HANDLE_STMT, stmt_);
+    indicator_ = SQL_NULL_DATA;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT, 8, 0,
+                                   nullptr, 0, &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("null", ExecuteAndReadBack());
+}
+
+// A binary variant round-trips through a real sql_variant column, preserving
+// both the bytes and the base type the driver declared.
+ODBC_TEST_F(ExtendedTypeLiveTest, BinaryVariantRoundTripsThroughASqlVariantColumn) {
+    SqlTString drop = ODBCTestUtils::ToSqlTStr(
+        std::string("IF OBJECT_ID('tempdb..#variant_param') IS NOT NULL DROP TABLE #variant_param"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(drop.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SqlTString create =
+        ODBCTestUtils::ToSqlTStr(std::string("CREATE TABLE #variant_param(v SQL_VARIANT)"));
+    ASSERT_SQL_OK(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(create.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Prepare("INSERT INTO #variant_param(v) VALUES (?)"), SQL_HANDLE_STMT, stmt_);
+    SQLCHAR payload[] = {0x10, 0x20, 0x30};
+    indicator_ = sizeof(payload);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_SS_VARIANT,
+                                   sizeof(payload), 0, payload, sizeof(payload), &indicator_),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), CAST(v AS VARBINARY(32)), 2)"
+                          " + '|' + CAST(SQL_VARIANT_PROPERTY(v, 'BaseType') AS VARCHAR(32))"
+                          " FROM #variant_param"),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("102030|varbinary", ExecuteAndReadBack());
+}
+
+// Conversion-matrix cells msodbcsql performs and this driver has not
+// implemented yet. All eight were measured against msodbcsql18: every one
+// binds, and all but TIMESTAMP->TYPE_DATE also execute (that one binds and then
+// fails at execute with 22008, because dropping a non-zero time is an error,
+// not a truncation).
+//
+// msodbcsql accepts them at SQLBindParameter (`sqlcdesc.cpp:3031`), which folds
+// the 3.x concise C/SQL ids to their 2.x and *_MAPPED forms first (`:2975-2983`)
+// - so these pairings only reach `IsValidSQLConversion` under internal ids, not
+// the public ones named here. That function's switch subtracts exclusions and
+// then defers to `fValidConversion` (`sqlcprot.h:2625`), which is what actually
+// admits them: `SQL_C_BINARY`'s row is ALLCONVERSION (`sqlcmisc.cpp:495`,
+// `:588`) and the temporal C rows are DATETIMECONVERSION (`:518-526`, `:599-601`
+// for the 2.x forms, `:626-627` for the SS ones), whose bits cover every SQL
+// target below. Clearing the switch is therefore not sufficient on its own -
+// `SQL_C_GUID -> SQL_TYPE_TIME` passes it and is still refused, because
+// GUIDCONVERSION carries no SQL_TIME bit.
+//
+// This driver refuses all of them at bind with HYC00. That is the documented
+// reading of this matrix - it records what is implemented, not what is legal -
+// and AB#48249 is where the remaining cells get implemented or flipped to
+// 07006, the state msodbcsql already answers here (`IDS_07_006`,
+// `sqlcdesc.cpp:3033`). Pinning the refusal means that work has to update this
+// test deliberately rather than silently.
+//
+// Selection rule, so this is not read as exhaustive: one cell per distinct
+// bitmap row reached by a C type this driver already binds, plus the SS_TIME2
+// mirrors of the SS_TIMESTAMPOFFSET pair, which share a row and are the ones
+// most likely to drift when AB#48249 lands.
+//
+// EVIDENCE: the source reading above, plus a direct measurement of all eight
+// cells against retail msodbcsql18 18.6.2.1 (`SQL_DRIVER_VER` 18.06.0002) - the
+// build `msodbcsqlVersion` pins - on 2026-09-29, the six original cells, and
+// 2026-09-30, the two SS_TIME2 mirrors. A 3.8 application is required: the
+// Driver Manager refuses the SS-extended C types with HY003 under SQL_OV_ODBC3,
+// so a probe that declares only 3.x measures the DM, not the driver.
+// SKIP_IF_COMPARING_MSODBCSQL() means the reference leg never re-measures this
+// block, so AB#48249 should re-measure against the build it targets rather than
+// inherit a one-off observation.
+ODBC_TEST_F_MODES(CrossConversionLiveTest, UnimplementedMatrixCellsAreRefusedAtBind,
+                  odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    struct Cell {
+        const char* name;
+        SQLSMALLINT c_type;
+        SQLSMALLINT sql_type;
+        // The target's own ColumnSize/DecimalDigits, not the source buffer's, so
+        // a cell that AB#48249 flips to success does not then fail HY104 and
+        // read as a broken flip rather than a stale fixture.
+        SQLULEN size;
+        SQLSMALLINT scale;
+    };
+    const Cell cells[] = {
+        {"BINARY->SS_XML", SQL_C_BINARY, SQL_SS_XML, 0, 0},
+        {"TIMESTAMP->TYPE_TIME", SQL_C_TYPE_TIMESTAMP, SQL_TYPE_TIME, 16, 7},
+        {"TIMESTAMP->TYPE_DATE", SQL_C_TYPE_TIMESTAMP, SQL_TYPE_DATE, 10, 0},
+        {"DATE->TYPE_TIMESTAMP", SQL_C_TYPE_DATE, SQL_TYPE_TIMESTAMP, 23, 3},
+        {"TSOFFSET->TYPE_TIMESTAMP", SQL_C_SS_TIMESTAMPOFFSET, SQL_TYPE_TIMESTAMP, 23, 3},
+        {"TSOFFSET->SS_TIME2", SQL_C_SS_TIMESTAMPOFFSET, SQL_SS_TIME2, 16, 7},
+        {"SS_TIME2->TYPE_TIMESTAMP", SQL_C_SS_TIME2, SQL_TYPE_TIMESTAMP, 23, 3},
+        {"SS_TIME2->SS_TIMESTAMPOFFSET", SQL_C_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, 34, 7},
+    };
+
+    SQL_TIMESTAMP_STRUCT ts = {2024, 5, 6, 7, 8, 9, 0};
+    SQL_DATE_STRUCT dt = {2024, 5, 6};
+    SQL_SS_TIMESTAMPOFFSET_STRUCT tso = {2024, 5, 6, 7, 8, 9, 0, 0, 0};
+    SQL_SS_TIME2_STRUCT t2 = {7, 8, 9, 0};
+    unsigned char xml[] = {0x3C, 0x00, 0x61, 0x00, 0x2F, 0x00, 0x3E, 0x00};
+
+    for (const Cell& cell : cells) {
+        ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
+
+        void* data = nullptr;
+        SQLLEN ind = 0;
+        switch (cell.c_type) {
+            case SQL_C_BINARY:
+                data = xml;
+                ind = sizeof(xml);
+                break;
+            case SQL_C_TYPE_TIMESTAMP:
+                data = &ts;
+                ind = sizeof(ts);
+                break;
+            case SQL_C_TYPE_DATE:
+                data = &dt;
+                ind = sizeof(dt);
+                break;
+            case SQL_C_SS_TIME2:
+                data = &t2;
+                ind = sizeof(t2);
+                break;
+            case SQL_C_SS_TIMESTAMPOFFSET:
+                data = &tso;
+                ind = sizeof(tso);
+                break;
+            default:
+                FAIL() << "no buffer wired for " << cell.name;
+        }
+
+        EXPECT_EQ(SQL_ERROR, SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, cell.c_type,
+                                              cell.sql_type, cell.size, cell.scale, data, ind,
+                                              &ind))
+            << cell.name;
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HYC00") << cell.name;
+        EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
     }
 }

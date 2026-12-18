@@ -173,11 +173,11 @@ impl ParsedDataSource {
     /// # Protocol Detection Logic
     ///
     /// 1. Searches for the first colon (`:`) delimiter in the normalized string
-    /// 2. Checks if the string is an IPv6 address by detecting:
-    ///    - Double colon (`::`) patterns
-    ///    - Multiple colons (more than one)
-    /// 3. If not IPv6, validates the prefix against known protocols
-    /// 4. Stores the protocol in `result.protocol_name` if valid
+    /// 2. Validates the text before it against the known protocols. None of
+    ///    them is hexadecimal, so none can be an IPv6 group: an IPv6 address
+    ///    is never taken for a prefix, and a prefixed one (`tcp:::1`) keeps
+    ///    its prefix
+    /// 3. Stores the protocol in `result.protocol_name` if valid
     ///
     /// # Supported Protocols
     ///
@@ -213,8 +213,13 @@ impl ParsedDataSource {
     ///
     /// // IPv6 with port
     /// // Input: "2001:db8::1,1433"
-    /// // Extracts: nothing (multiple colons = IPv6)
+    /// // Extracts: nothing (2001 is not a protocol)
     /// // Returns: ("2001:db8::1,1433", "2001:db8::1,1433")
+    ///
+    /// // Prefixed IPv6
+    /// // Input: "tcp:::1"
+    /// // Extracts: protocol_name = "tcp"
+    /// // Returns: ("::1", "::1")
     ///
     /// // No protocol specified
     /// // Input: "myserver\instance"
@@ -233,22 +238,16 @@ impl ParsedDataSource {
     ) -> TdsResult<(&'a str, &'a str)> {
         // Look for colon delimiter in normalized string
         if let Some(colon_pos) = normalized.find(':') {
-            // Check if this is IPv6 address (multiple colons)
-            let before_colon = &normalized[..colon_pos];
-
-            // IPv6 addresses contain :: or multiple colons
-            let is_ipv6 = normalized.contains("::") || normalized.matches(':').count() > 1;
-
-            if !is_ipv6 && !before_colon.is_empty() {
-                // Valid protocol prefix
-                let protocol = before_colon.trim();
-                if matches!(protocol, "tcp" | "np" | "lpc" | "admin") {
-                    result.protocol_name = protocol.to_string();
-                    return Ok((
-                        normalized[colon_pos + 1..].trim_start(),
-                        original[colon_pos + 1..].trim_start(),
-                    ));
-                }
+            // Only a known protocol is a prefix. None is hexadecimal, so an
+            // IPv6 address's first group (`fe80`, or empty in `::1`) never
+            // matches, and `tcp:::1` is TCP to `::1`.
+            let protocol = normalized[..colon_pos].trim();
+            if matches!(protocol, "tcp" | "np" | "lpc" | "admin") {
+                result.protocol_name = protocol.to_string();
+                return Ok((
+                    normalized[colon_pos + 1..].trim_start(),
+                    original[colon_pos + 1..].trim_start(),
+                ));
             }
         }
 
@@ -290,23 +289,29 @@ impl ParsedDataSource {
 
         // Parse instance from pipe path
         let pipe_path = &after_slashes[server_end..];
+        // Windows pipe names are case-insensitive (`\PIPE\`, `MSSQL$`); the
+        // names are taken from `pipe_path`, at the same (ASCII) offsets.
+        let lower = pipe_path.to_ascii_lowercase();
 
         // Standard default instance: \pipe\sql\query
-        if pipe_path == "\\pipe\\sql\\query" {
+        if lower == "\\pipe\\sql\\query" {
             result.instance_name = String::new(); // default instance
             result.standard_instance_name = true;
         }
         // Standard named instance: \pipe\MSSQL$instance\sql\query
-        else if pipe_path.starts_with("\\pipe\\mssql$") && pipe_path.ends_with("\\sql\\query") {
+        else if lower.starts_with("\\pipe\\mssql$")
+            && lower.ends_with("\\sql\\query")
+            && lower.len() > "\\pipe\\mssql$\\sql\\query".len()
+        {
             let start = "\\pipe\\mssql$".len();
             let end = pipe_path.len() - "\\sql\\query".len();
             result.instance_name = pipe_path[start..end].to_string();
             result.standard_instance_name = true;
         }
         // Non-standard pipe
-        else if let Some(custom_path) = pipe_path.strip_prefix("\\pipe\\") {
+        else if lower.starts_with("\\pipe\\") {
             // Use "pipe<rest_of_path>" format
-            result.instance_name = format!("pipe{}", custom_path);
+            result.instance_name = format!("pipe{}", &pipe_path["\\pipe\\".len()..]);
             result.standard_instance_name = false;
         } else {
             return Err(Error::ProtocolError(format!(
@@ -444,12 +449,14 @@ impl ParsedDataSource {
             || Self::is_computer_name(normalized_server);
 
         if is_local {
-            // For TCP, admin, and SSRP-bound connections, keep "localhost" as-is.
+            // MSF selects TCP later in validate_protocol. Preserve loopback
+            // here just as for explicit TCP, admin, and SSRP-bound connections.
             // This preserves TLS certificate hostname validation and loopback
             // detection for SSPI (empty-SPN NTLM fallback).
             // Named Pipes and Shared Memory may need the actual computer name.
             if result.protocol_name == "admin"
                 || result.protocol_name == "tcp"
+                || result.parallel_connect
                 || !result.instance_name.is_empty()
             {
                 result.server_name = "localhost".to_string();
@@ -493,7 +500,7 @@ impl ParsedDataSource {
         #[cfg(windows)]
         if result.protocol_name == "lpc" {
             let is_local = result.original_server_name == "."
-                || result.original_server_name == "(local)"
+                || result.original_server_name.eq_ignore_ascii_case("(local)")
                 || result
                     .original_server_name
                     .eq_ignore_ascii_case("localhost")
@@ -611,7 +618,7 @@ impl ParsedDataSource {
     }
 
     /// Get the local computer name
-    fn get_computer_name() -> Option<String> {
+    pub(crate) fn get_computer_name() -> Option<String> {
         hostname::get()
             .ok()
             .and_then(|name| name.into_string().ok())
@@ -634,7 +641,7 @@ impl ParsedDataSource {
     /// Check if this represents a local connection
     pub fn is_local(&self) -> bool {
         self.original_server_name == "."
-            || self.original_server_name == "(local)"
+            || self.original_server_name.eq_ignore_ascii_case("(local)")
             || self.original_server_name.eq_ignore_ascii_case("localhost")
             || self.original_server_name == "127.0.0.1"
             || self.original_server_name == "::1"
@@ -681,16 +688,23 @@ impl ParsedDataSource {
     /// - `tcp:server\instance` (no port) → SSRP is required
     /// - `tcp:server,port\instance` → SSRP is NOT required (instance is ignored per MDAC behavior)
     /// - `server\instance` (no protocol) → SSRP is required
+    /// - `lpc:server\instance` → SSRP is NOT required (Shared Memory opens the
+    ///   instance's endpoint by name)
+    /// - `admin:server\instance` → SSRP's DAC request is required, for the
+    ///   instance's dedicated administrator connection port
     pub fn needs_ssrp(&self) -> bool {
         // SSRP is needed if:
         // 1. Instance name is specified, AND
-        // 2. No explicit port is provided (protocol_parameter is empty or not a valid port)
+        // 2. No explicit port is provided (protocol_parameter is empty or not a valid port), AND
+        // 3. The protocol is not Shared Memory
         //
         // Note: Even with tcp: or np: prefix, if no port/pipe is given, SSRP is
         // required to resolve the instance. The protocol prefix acts as a filter
         // on which resolved endpoint to use (TCP only, NP only, or both).
         // This matches ODBC/SNI behavior.
-        !self.instance_name.is_empty() && self.protocol_parameter.is_empty()
+        !self.instance_name.is_empty()
+            && self.protocol_parameter.is_empty()
+            && self.protocol_name != "lpc"
     }
 
     /// Generate the connection action chain for this data source
@@ -757,6 +771,15 @@ impl ParsedDataSource {
 
         // Step 3: Handle SSRP query if needed
         if self.needs_ssrp() {
+            // A named instance's dedicated administrator connection: its port
+            // comes from SQL Server Browser's DAC request alone, never the
+            // instance's own port (SNI open.cpp, SSRP::GetAdminPort).
+            if self.protocol_name == "admin" {
+                builder.add_dac_port_query(&self.server_name, &self.instance_name);
+                builder.add_connect_tcp_from_slot(&self.server_name, ResultSlot::ResolvedDacPort);
+                return builder.build();
+            }
+
             // For local connections with no protocol prefix, try Shared Memory
             // before SSRP. SM doesn't need instance resolution — it uses the
             // instance name directly. If SM succeeds the executor skips SSRP.
@@ -779,14 +802,13 @@ impl ParsedDataSource {
             // SSRP response — only the requested protocol's info is used.
             match self.protocol_name.as_str() {
                 "np" => {
-                    // np: prefix — attempt Named Pipe from SSRP result, then
-                    // fall back to the standard pipe path if SQL Browser didn't
-                    // return a named-pipe endpoint.
+                    // np: prefix — the pipe SQL Server Browser listed, alone.
+                    // SNI never falls back to the instance's standard pipe: an
+                    // answer that lists no pipe leaves no protocol to try
+                    // ("Server doesn't support requested protocol", open.cpp),
+                    // and a listed pipe that does not open ends the attempt.
                     #[cfg(windows)]
-                    {
-                        builder.add_connect_named_pipe_from_slot(ResultSlot::ResolvedPipePath);
-                        builder.add_connect_named_pipe(&self.default_pipe_path());
-                    }
+                    builder.add_connect_named_pipe_from_slot(ResultSlot::ResolvedPipePath);
                 }
                 "tcp" | "" => {
                     // tcp: prefix or no prefix — attempt TCP from SSRP result
@@ -799,7 +821,8 @@ impl ParsedDataSource {
                     }
                 }
                 _ => {
-                    // Other protocols (lpc, admin) don't use SSRP this way
+                    // No other protocol gets here: admin asks above, and
+                    // lpc needs no SSRP (see needs_ssrp)
                     builder.add_connect_tcp_from_slot(&self.server_name, ResultSlot::ResolvedPort);
                 }
             }
@@ -1049,6 +1072,59 @@ mod tests {
         assert_eq!(parsed.server_name, "::1");
     }
 
+    /// Pipe names are case-insensitive on Windows, as the client opens them.
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_path_is_matched_whatever_its_case() {
+        let parsed = ParsedDataSource::parse("\\\\.\\PIPE\\SQL\\QUERY", false).unwrap();
+        assert_eq!(parsed.protocol_name, "np");
+        assert!(parsed.standard_instance_name);
+        assert_eq!(parsed.instance_name, "");
+        assert_eq!(parsed.protocol_parameter, "\\\\.\\PIPE\\SQL\\QUERY");
+
+        let parsed =
+            ParsedDataSource::parse("np:\\\\db01\\Pipe\\MSSQL$Sql2022\\SQL\\Query", false).unwrap();
+        assert!(parsed.standard_instance_name);
+        assert_eq!(parsed.instance_name, "Sql2022");
+
+        let parsed = ParsedDataSource::parse("\\\\db01\\PIPE\\Custom", false).unwrap();
+        assert!(!parsed.standard_instance_name);
+        assert_eq!(parsed.instance_name, "pipeCustom");
+
+        assert!(ParsedDataSource::parse("\\\\db01\\PIPEX\\sql\\query", false).is_err());
+    }
+
+    #[test]
+    fn a_prefixed_ipv6_address_keeps_its_prefix() {
+        let parsed = ParsedDataSource::parse("tcp:::1", false).unwrap();
+        assert_eq!(parsed.protocol_name, "tcp");
+        assert_eq!(parsed.server_name, "::1");
+
+        let parsed = ParsedDataSource::parse("tcp:fe80::1,1433", false).unwrap();
+        assert_eq!(parsed.protocol_name, "tcp");
+        assert_eq!(parsed.server_name, "fe80::1");
+        assert_eq!(parsed.protocol_parameter, "1433");
+
+        let parsed = ParsedDataSource::parse("fe80::1,1433", false).unwrap();
+        assert_eq!(parsed.protocol_name, "tcp");
+        assert_eq!(parsed.server_name, "fe80::1");
+
+        let parsed = ParsedDataSource::parse("admin:fe80::1", false).unwrap();
+        assert_eq!(parsed.protocol_name, "admin");
+        assert_eq!(parsed.server_name, "fe80::1");
+    }
+
+    /// `np:` with an unbracketed IPv6 address and an instance, as SNI parses
+    /// it: the instance's pipe is then opened on that address as given.
+    #[test]
+    #[cfg(windows)]
+    fn an_np_prefixed_ipv6_named_instance_keeps_its_address() {
+        let parsed = ParsedDataSource::parse(r"np:2001:db8::1\INST", false).unwrap();
+        assert_eq!(parsed.protocol_name, "np");
+        assert_eq!(parsed.server_name, "2001:db8::1");
+        assert_eq!(parsed.instance_name, "INST");
+    }
+
     #[test]
     fn test_reserved_instance_name() {
         // "MSSQLSERVER" is reserved
@@ -1259,16 +1335,15 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_action_chain_np_prefix_with_instance() {
-        // np: prefix with instance name does SSRP but only tries Named Pipe.
-        // A fallback ConnectNamedPipe with the default pipe path is added in
-        // case SQL Browser doesn't return a named-pipe endpoint.
+        // np: prefix with instance name does SSRP and tries only the pipe SQL
+        // Browser listed: no fallback to the instance's standard pipe, as SNI.
         let parsed = ParsedDataSource::parse("np:localhost\\mssqlserver01", false).unwrap();
         assert!(parsed.needs_ssrp());
 
         let chain = parsed.to_connection_actions(15000);
 
-        // CheckCache -> QuerySsrp -> UpdateCache -> ConnectNamedPipeFromSlot -> ConnectNamedPipe
-        assert_eq!(chain.len(), 5);
+        // CheckCache -> QuerySsrp -> UpdateCache -> ConnectNamedPipeFromSlot
+        assert_eq!(chain.len(), 4);
         let actions = chain.actions();
 
         use crate::connection::connection_actions::ConnectionAction;
@@ -1278,10 +1353,6 @@ mod tests {
         assert!(matches!(
             actions[3],
             ConnectionAction::ConnectNamedPipeFromSlot { .. }
-        ));
-        assert!(matches!(
-            actions[4],
-            ConnectionAction::ConnectNamedPipe { .. }
         ));
 
         let metadata = chain.metadata();
@@ -1413,6 +1484,29 @@ mod tests {
         assert!(matches!(
             actions[1],
             ConnectionAction::ConnectSharedMemory { .. }
+        ));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_lpc_named_instance_does_not_need_ssrp() {
+        let parsed = ParsedDataSource::parse("lpc:.\\SQLEXPRESS", false).unwrap();
+        assert_eq!(parsed.instance_name, "SQLEXPRESS");
+        assert!(!parsed.needs_ssrp());
+
+        let chain = parsed.to_connection_actions(15000);
+        use crate::connection::connection_actions::ConnectionAction;
+        assert!(
+            !chain.actions().iter().any(|a| matches!(
+                a,
+                ConnectionAction::QuerySsrp { .. } | ConnectionAction::ConnectTcpFromSlot { .. }
+            )),
+            "lpc: with an instance must not fall back to SQL Browser and TCP"
+        );
+        assert!(matches!(
+            chain.actions().last(),
+            Some(ConnectionAction::ConnectSharedMemory { instance_name, .. })
+                if instance_name == "SQLEXPRESS"
         ));
     }
 
@@ -1553,7 +1647,49 @@ mod tests {
     #[test]
     fn parallel_connect_incompatible_protocols() {
         assert!(ParsedDataSource::parse("np:\\\\srv\\pipe\\sql\\query", true).is_err());
+        assert!(ParsedDataSource::parse("np:localhost", true).is_err());
+        assert!(ParsedDataSource::parse("lpc:localhost", true).is_err());
         assert!(ParsedDataSource::parse("admin:myserver", true).is_err());
+    }
+
+    #[test]
+    fn parallel_connect_preserves_local_aliases_as_loopback_tcp() {
+        for alias in [
+            "localhost",
+            "LOCALHOST",
+            ".",
+            "(local)",
+            "(Local)",
+            "(LOCAL)",
+        ] {
+            let parsed = ParsedDataSource::parse(alias, true).unwrap();
+            assert_eq!(parsed.protocol_name, "tcp", "{alias}");
+            assert_eq!(parsed.server_name, "localhost", "{alias}");
+            assert_eq!(parsed.original_server_name, alias, "{alias}");
+        }
+    }
+
+    #[test]
+    fn local_alias_detection_is_case_insensitive() {
+        for alias in ["(local)", "(Local)", "(LOCAL)", "(lOcAl)"] {
+            for parallel in [false, true] {
+                let parsed = ParsedDataSource::parse(alias, parallel).unwrap();
+                assert!(parsed.is_local(), "{alias}, parallel={parallel}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_case_local_transports_stay_local() {
+        for alias in ["(local)", "(Local)", "(LOCAL)", "(lOcAl)"] {
+            let pipe = ParsedDataSource::parse(&format!("np:{alias}"), false).unwrap();
+            assert_eq!(pipe.default_pipe_path(), r"\\.\pipe\sql\query");
+            let shared = ParsedDataSource::parse(&format!("lpc:{alias}"), false).unwrap();
+            assert!(shared.is_local());
+            assert_eq!(shared.get_protocol_type(), ProtocolType::SharedMemory);
+        }
+        assert!(ParsedDataSource::parse("lpc:remote.invalid", false).is_err());
     }
 
     #[test]
@@ -1597,42 +1733,60 @@ mod tests {
     #[cfg(windows)]
     fn pipe_server_remote_returns_server_name() {
         // Exercises the else branch of pipe_server() via default_pipe_path()
-        // where the server is remote (not local).
-        let parsed = ParsedDataSource::parse("np:remoteserver\\MYINST", false).unwrap();
+        // where the server is remote (not local): a default instance's
+        // standard pipe, which np: without a pipe path opens.
+        let parsed = ParsedDataSource::parse("np:remoteserver", false).unwrap();
         let chain = parsed.to_connection_actions(15000);
 
         use crate::connection::connection_actions::ConnectionAction;
         let has_remote_pipe = chain.actions().iter().any(|a| match a {
             ConnectionAction::ConnectNamedPipe { pipe_path, .. } => {
-                pipe_path.contains("remoteserver")
+                pipe_path == r"\\remoteserver\pipe\sql\query"
             }
             _ => false,
         });
         assert!(
             has_remote_pipe,
-            "Expected fallback pipe path with remote server name"
+            "Expected the standard pipe with the remote server name: {:?}",
+            chain.actions()
         );
     }
 
+    /// A named instance's dedicated administrator connection asks SQL Server
+    /// Browser for its DAC port and connects to that port alone: never the
+    /// instance's own port, and never through the instance cache.
     #[test]
-    fn ssrp_wildcard_protocol_arm() {
-        // Exercises the `_ =>` match arm in the SSRP protocol section of
-        // to_connection_actions. The "admin" protocol with a named instance
-        // (no port) requires SSRP and falls through to the wildcard arm.
+    fn an_admin_named_instance_connects_to_the_dac_port_alone() {
         let parsed = ParsedDataSource::parse("admin:myserver\\INST", false).unwrap();
         assert!(parsed.needs_ssrp());
+        assert!(!parsed.can_use_cache);
 
         let chain = parsed.to_connection_actions(15000);
-        use crate::connection::connection_actions::ConnectionAction;
-
+        use crate::connection::connection_actions::{ConnectionAction, SsrpRequest};
         assert!(chain.requires_ssrp());
-        let has_tcp_from_slot = chain
-            .actions()
-            .iter()
-            .any(|a| matches!(a, ConnectionAction::ConnectTcpFromSlot { .. }));
-        assert!(
-            has_tcp_from_slot,
-            "Wildcard SSRP arm should add ConnectTcpFromSlot"
+        assert!(!chain.uses_cache());
+        assert_eq!(chain.default_instance_dac_host(), None);
+        assert_eq!(
+            chain.actions(),
+            [
+                ConnectionAction::QuerySsrp {
+                    server: "myserver".to_string(),
+                    instance: "INST".to_string(),
+                    result_slot: ResultSlot::ResolvedDacPort,
+                    request: SsrpRequest::DacPort,
+                },
+                ConnectionAction::ConnectTcpFromSlot {
+                    host: "myserver".to_string(),
+                    port_slot: ResultSlot::ResolvedDacPort,
+                    timeout_ms: 15000,
+                },
+            ]
         );
+
+        // A default instance's DAC starts on port 1434.
+        let parsed = ParsedDataSource::parse("admin:myserver", false).unwrap();
+        let chain = parsed.to_connection_actions(15000);
+        assert!(!chain.requires_ssrp());
+        assert_eq!(chain.default_instance_dac_host(), Some("myserver"));
     }
 }

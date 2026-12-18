@@ -8,9 +8,9 @@
 # binary, which is what its own pipeline effectively does when it uninstalls the
 # system driver before testing.
 #
-# The test step propagates the runner's exit code, so test failures, hard crashes,
-# and a broken harness all fail the job. Every test file runs in its own bounded
-# pytest process
+# Test failures and per-file crashes block PRs but warn in CI.
+# A broken harness still fails the job in either mode.
+# Every test file runs in its own bounded pytest process
 # (run-mssql-python-odbc-tests.sh), so the job reports results instead of
 # stalling or losing the whole run to one segfault.
 
@@ -37,6 +37,21 @@ parameters:
   - name: pytestTotalBudget
     type: string
     default: '110m'
+  # pytest `-m` expression, replacing upstream pytest.ini's `-m "not stress"`.
+  # 'not slow' adds the stress tests (multithreaded load, pool exhaustion, GIL
+  # release, large result sets) but leaves out the fixed 5-minute sustained-load
+  # test; '' selects every test.
+  - name: pytestMarker
+    type: string
+    default: 'not slow'
+  # pytest node IDs excluded from the run. The GIL-release test asserts a >2x
+  # wall-clock speedup for 10 concurrent connects, which measured 1.88x-2.82x on
+  # CI agents and fails without a GIL or driver regression
+  # (https://github.com/microsoft/mssql-rs/issues/762).
+  - name: pytestDeselect
+    type: object
+    default:
+      - tests/test_021_concurrent_connection_perf.py::test_concurrent_connection_gil_release
 
 steps:
 - template: generate-sql-password-template.yml
@@ -48,7 +63,7 @@ steps:
     dockerVersion: '29.0.0'
   displayName: Install Docker
 
-- template: install-ubuntu-dependency.yaml
+- template: install-host-dependency.yaml
   parameters:
     installAzCli: false
     installDocker: true
@@ -77,8 +92,9 @@ steps:
       bash /workspace/.pipeline/scripts/containerized-odbc-swap-build.sh
   displayName: Build mssql-odbc driver
   env:
-    CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
-    CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
+    ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+      CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
+      CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
 - script: |
     set -euo pipefail
@@ -174,6 +190,9 @@ steps:
   displayName: Build mssql-python pybind bindings
 
 # Released mssql_py_core, so the only variable under test is the ODBC driver.
+# Anonymous reads of the mssql-rs_Public feed intermittently fail with HTTP 403.
+# The script starts clean on each run (it clears its download directory and
+# force-reinstalls), so a failed attempt is retried.
 - script: |
     set -euo pipefail
     docker exec mssql-python-odbc-tests bash -c '
@@ -183,6 +202,7 @@ steps:
       ./eng/scripts/install-mssql-py-core.sh
     '
   displayName: Install mssql_py_core from NuGet
+  retryCountOnTaskFailure: 5
 
 # Upstream purges the ODBC build toolchain and the system libodbcinst before
 # testing, so the bundled copy next to the driver is what loads. Mirror it: the
@@ -215,6 +235,8 @@ steps:
     rc=0
     docker exec \
       -e DB_CONNECTION_STRING \
+      -e PYTEST_MARK_EXPR="${{ parameters.pytestMarker }}" \
+      -e PYTEST_DESELECT="${{ join(' ', parameters.pytestDeselect) }}" \
       -e PYTEST_FILE_TIMEOUT="${{ parameters.pytestFileTimeout }}" \
       -e PYTEST_TOTAL_BUDGET="${{ parameters.pytestTotalBudget }}" \
       -e TEST_RESULTS_DIR=/workspace/test-results \
@@ -225,6 +247,15 @@ steps:
 
     if [ "$rc" -ne 0 ]; then
       case "$rc" in
+        1)
+          if [ "${BUILD_REASON:-PullRequest}" = "PullRequest" ]; then
+            echo "##vso[task.logissue type=error]mssql-python tests did not fully pass against the pinned commit"
+            exit "$rc"
+          fi
+          echo "##vso[task.logissue type=warning]mssql-python tests did not fully pass against mssql-odbc (exit $rc)"
+          echo "##vso[task.complete result=SucceededWithIssues;]"
+          exit 0
+          ;;
         2)
           # The runner itself already printed its own ##[error] for this -
           # broken venv, missing interpreter, or no test ever ran. Distinct

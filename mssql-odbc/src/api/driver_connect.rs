@@ -24,10 +24,13 @@ use crate::handles::dbc::{
 };
 use crate::handles::{HandleType, handle_from_raw};
 
-use mssql_tds::connection::client_context::{ClientContext, DriverVersion, IPAddressPreference};
+use mssql_tds::connection::client_context::{
+    ClientContext, DriverVersion, IPAddressPreference, VectorVersion,
+};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
 use mssql_tds::message::login_options::ApplicationIntent;
+use mssql_tds::token::data_classification::DataClassificationVersion;
 use std::{path::PathBuf, sync::OnceLock};
 
 use super::util::read_utf16;
@@ -56,28 +59,32 @@ pub(crate) unsafe fn sql_driver_connect_w(
     string_length_2_ptr: *mut SqlSmallInt,
     driver_completion: SqlUSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?connection_handle,
-        ?in_connection_string,
-        string_length_1,
-        ?out_connection_string,
-        buffer_length,
-        ?string_length_2_ptr,
-        driver_completion,
-        "SQLDriverConnectW called",
-    );
-
-    crate::ffi_entry!("SQLDriverConnectW", unsafe {
-        sql_driver_connect_w_impl(
-            connection_handle,
-            in_connection_string,
+    crate::ffi_entry!(
+        "SQLDriverConnectW",
+        connection_handle,
+        debug!(
+            ?connection_handle,
+            window_handle = ?_window_handle,
+            ?in_connection_string,
             string_length_1,
-            out_connection_string,
+            ?out_connection_string,
             buffer_length,
-            string_length_2_ptr,
+            ?string_length_2_ptr,
             driver_completion,
-        )
-    })
+            "SQLDriverConnectW called",
+        ),
+        unsafe {
+            sql_driver_connect_w_impl(
+                connection_handle,
+                in_connection_string,
+                string_length_1,
+                out_connection_string,
+                buffer_length,
+                string_length_2_ptr,
+                driver_completion,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -145,6 +152,9 @@ pub(crate) fn sql_driver_connect_w_safe(
         return SQL_ERROR;
     };
 
+    if state.connection_state == ConnectionState::Disconnected {
+        dbc.trace.clear();
+    }
     free_errors(&mut state);
 
     // Only SQL_DRIVER_NOPROMPT is supported (no UI prompting).
@@ -165,14 +175,13 @@ pub(crate) fn sql_driver_connect_w_safe(
     );
 
     // Transition to Connecting state under lock - prevents concurrent connect race.
-    // 08002 (already connected) is DM-enforced, so we debug_assert only.
-    debug_assert_ne!(
-        state.connection_state,
-        ConnectionState::Connected,
-        "SQLDriverConnectW: DM should reject connect on already-connected handle (08002)"
-    );
+    // Without a Driver Manager's 08002 check a second connect lands here; fail
+    // it without touching the live connection.
     if state.connection_state != ConnectionState::Disconnected {
-        error!("SQLDriverConnectW: connection attempt already in progress");
+        error!(
+            state = ?state.connection_state,
+            "SQLDriverConnectW: connection already open or in progress"
+        );
         post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
         return SQL_ERROR;
     }
@@ -196,16 +205,19 @@ pub(crate) fn sql_driver_connect_w_safe(
 
     // Autocommit and isolation level set before connecting had no session to
     // apply to; push them now. Needs the DBC lock and network I/O, so it runs
-    // only once the connect path has released the lock. A failure downgrades the
-    // connect to SQL_SUCCESS_WITH_INFO rather than failing it: the session is
-    // usable, but the application must be able to see that its requested
-    // settings did not take effect.
+    // only once the connect path has released the lock. A settings failure
+    // downgrades the connect to SQL_SUCCESS_WITH_INFO only while the session
+    // remains usable. A retired or concurrently disconnected session fails it.
     drop(state);
-    if apply_post_connect_txn_settings(dbc) == SQL_SUCCESS_WITH_INFO {
-        return SQL_SUCCESS_WITH_INFO;
-    }
+    combine_connect_results(result, apply_post_connect_txn_settings(dbc))
+}
 
-    result
+fn combine_connect_results(connect_result: SqlReturn, settings_result: SqlReturn) -> SqlReturn {
+    match settings_result {
+        SQL_ERROR => SQL_ERROR,
+        SQL_SUCCESS_WITH_INFO => SQL_SUCCESS_WITH_INFO,
+        _ => connect_result,
+    }
 }
 
 /// Lets the `SQL_COPT_SS_*` attribute forms win over the connection-string
@@ -229,6 +241,17 @@ fn apply_vendor_overrides(params: &mut ConnectionParams, overrides: &VendorConnO
     }
     if let Some(integrated) = overrides.integrated_security {
         params.trusted_connection = Some(integrated != 0);
+    }
+    if let Some(multi_subnet_failover) = overrides.multi_subnet_failover {
+        params.multi_subnet_failover = Some(multi_subnet_failover != 0);
+    }
+    if let Some(long_as_max) = overrides.long_as_max {
+        params.long_as_max = Some(long_as_max);
+    }
+    // ResolveFromPreconnAttrs (connecthelper.hpp:309) gives explicit OFF the
+    // same precedence as V1/V2, rather than treating it as an absent override.
+    if let Some(version) = overrides.vector_type_support {
+        params.vector_type_support = Some(version);
     }
 }
 
@@ -257,6 +280,7 @@ fn encryption_setting(encrypt: Option<&str>) -> EncryptionSetting {
 fn effective_vendor_settings(
     params: &ConnectionParams,
     connection_is_encrypted: bool,
+    multi_subnet_failover: bool,
 ) -> VendorConnOverrides {
     let mode = encryption_setting(params.encrypt.as_deref());
     let encrypt = match (mode, connection_is_encrypted) {
@@ -269,7 +293,16 @@ fn effective_vendor_settings(
         encrypt: Some(encrypt as u32),
         trust_server_certificate: Some(u32::from(trust)),
         integrated_security: Some(u32::from(params.trusted_connection.unwrap_or(false))),
+        multi_subnet_failover: Some(u32::from(multi_subnet_failover)),
+        long_as_max: Some(params.long_as_max.unwrap_or(0)),
+        vector_type_support: Some(params.vector_type_support.unwrap_or(VectorVersion::Off)),
     }
+}
+
+/// Maps the stored `SQL_COPT_SS_DATACLASSIFICATION_VERSION` (already validated
+/// to `1..=2` by the setter) to the LOGIN7 request.
+fn requested_data_classification_version(version: u8) -> Option<DataClassificationVersion> {
+    DataClassificationVersion::try_from(version).ok()
 }
 
 fn initial_database(database_keyword: &str, current_catalog: Option<&str>) -> String {
@@ -318,6 +351,12 @@ fn parse_odbc_driver_version() -> DriverVersion {
 fn configure_driver_identity(context: &mut ClientContext) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
+    // Counted from the last response, as SqlClient's `CheckConnectionWindow`
+    // (5 ms) and JDBC (15 s) do; msodbcsql probes at most every 5 ms instead.
+    // 1 s per PR #947 review: idle disconnects never come that soon. ODBC
+    // recovers on the next request after one fails on a connection closed in
+    // the window (parity registry entry 55).
+    context.liveness_check_interval = std::time::Duration::from_secs(1);
     context
         .user_agent
         .set_library_name(ODBC_USER_AGENT_LIBRARY_NAME.to_string());
@@ -351,6 +390,12 @@ fn do_connect(
             return SQL_ERROR;
         }
     };
+
+    if params.transparent_network_ip_resolution == Some(true) {
+        error!("SQLDriverConnectW: TNIR is not supported; use MultiSubnetFailover");
+        post_diag(state, super::sqlstate::ERR_TNIR_NOT_SUPPORTED);
+        return SQL_ERROR;
+    }
 
     // Pre-connect vendor attributes override the matching keyword, which is the
     // reverse of the `Database=` / `SQL_ATTR_CURRENT_CATALOG` ranking applied
@@ -396,12 +441,12 @@ fn do_connect(
     // Build ClientContext. T1 wired SQL password, integrated (SSPI/GSSAPI), and
     // pre-acquired access tokens; T2 added Entra service principal (secret) and
     // managed identity; T3 adds interactive sign-in (Windows only, matching
-    // msodbcsql) — all via a token factory. Methods that still need token
-    // acquisition (AD password, device code, workload identity, default
-    // credential, AD integrated) are rejected with HYC00 until a later tier.
-    // Off Windows an interactive request is reported as AD integrated, the same
-    // method msodbcsql falls through to there.
+    // msodbcsql); T4 adds AD integrated — all via a token factory. Methods that
+    // still need token acquisition (AD password, device code, workload
+    // identity, default credential) are rejected with HYC00. Off Windows an
+    // interactive request resolves to AD integrated, as it does in msodbcsql.
     let mut context = ClientContext::default();
+    context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
     configure_driver_identity(&mut context);
     // The connection string wins over a pre-connect
     // `SQLSetConnectAttr(SQL_ATTR_CURRENT_CATALOG)`: msodbcsql overwrites the
@@ -415,29 +460,20 @@ fn do_connect(
     if let Some(secs) = state.login_timeout {
         context.login_timeout = Some(secs);
     }
+    context.requested_data_classification_version =
+        requested_data_classification_version(state.data_classification_version);
 
-    if let Err(unsupported) = configure_auth(&mut context, resolved, &params.server) {
-        let UnsupportedAuth {
-            requested,
-            resolved,
-        } = &unsupported;
+    if let Err(UnsupportedAuth(method)) = configure_auth(&mut context, resolved, &params.server) {
         error!(
-            ?requested,
-            ?resolved,
+            ?method,
             "SQLDriverConnectW: authentication method not implemented"
         );
-        // Name the keyword the application actually supplied. Where the
-        // platform maps it to another method, say so rather than reporting a
-        // method the connection string never mentioned.
-        let message = if requested == resolved {
-            format!("Authentication method {requested:?} is not yet supported")
-        } else {
-            format!(
-                "Authentication method {requested:?} resolves to {resolved:?} on this platform, \
-                 which is not yet supported"
-            )
-        };
-        post_sql_error(state, SQLSTATE_HYC00, 0, message);
+        post_sql_error(
+            state,
+            SQLSTATE_HYC00,
+            0,
+            format!("Authentication method {method:?} is not yet supported"),
+        );
         return SQL_ERROR;
     }
 
@@ -473,6 +509,10 @@ fn do_connect(
             return SQL_ERROR;
         }
     };
+    debug!(
+        json_version = ?client.negotiated_json_version(),
+        "SQLDriverConnectW: JSON feature negotiation completed"
+    );
     let info_messages = client.take_info_messages();
 
     // Write output connection string
@@ -494,9 +534,25 @@ fn do_connect(
     // Publish resolved values only after the connection succeeds. Explicit
     // attribute overrides remain separate so a reusable DBC does not feed a
     // previous connection string back into its next connection attempt.
-    state.effective_vendor_settings =
-        Some(effective_vendor_settings(&params, client.is_encrypted()));
+    let Some(network_policy) = client.multi_subnet_failover_policy() else {
+        error!("SQLDriverConnectW: connected client has no resolved network policy");
+        post_sql_error(
+            state,
+            super::sqlstate::SQLSTATE_HY000,
+            0,
+            "Missing connection network policy",
+        );
+        return SQL_ERROR;
+    };
+    state.effective_vendor_settings = Some(effective_vendor_settings(
+        &params,
+        client.is_encrypted(),
+        network_policy.enabled,
+    ));
+    dbc.publish_data_classification_version(client.negotiated_data_classification_version());
+    dbc.publish_vector_version(client.negotiated_vector_version());
     state.identity = ConnectionIdentity {
+        client_connection_id: Some(std::sync::Arc::clone(&dbc.trace)),
         data_source_name: params.dsn.clone(),
         // The server names itself in the INFO tokens it sends at login; the host
         // the caller dialled is only a fallback for a server that sent none.
@@ -505,8 +561,23 @@ fn do_connect(
             .filter(|name| !name.is_empty())
             .unwrap_or(params.server.as_str())
             .to_string(),
-        user_name: params.uid.clone(),
     };
+    // Belt-and-braces: `sql_disconnect_safe` already clears these, and the DM
+    // rejects a connect on a still-connected handle with `08002`, so no
+    // reachable path arrives here with an entry. Kept because this block is
+    // where the new session is published, and deliberately *not* pinned by a
+    // test — removing it changes no observable behavior, so any test for it
+    // would have to write the field by hand and would pin nothing.
+    state.database_user_name = None;
+    state.database_read_only = None;
+    state.alias_types = None;
+    // Bumped on every successful connect, and read by `publish_lookup` to tell
+    // whether the session a lookup queried is still the one on the handle. The
+    // other half of that check, `connection_state != Connected`, is false in
+    // exactly the case this counter exists for — a reconnect that has already
+    // completed — so this is what distinguishes the sessions. Pinned by
+    // `connect_advances_the_session_generation_and_clears_the_database_user`.
+    state.session_generation = state.session_generation.wrapping_add(1);
     // Published here (not right after resolving it above) for the same
     // failed-connect reason as the other fields in this block: kept separate
     // from `state.packet_size` (the app-set attribute/default) so a
@@ -528,7 +599,9 @@ fn do_connect(
         configured_retry.1,
         client.is_session_recovery_enabled(),
     ));
-    state.client = Some(client);
+    state.server_version = client.server_version();
+    state.wire.install(client);
+    state.applied_max_length = Some(0);
     state.connection_state = ConnectionState::Connected;
     debug!("SQLDriverConnectW: connected successfully");
 
@@ -563,6 +636,8 @@ pub(super) const MAX_PACKET_SIZE: u32 = 32768;
 /// (matching msodbcsql). Kept separate from `do_connect` so the mapping is
 /// unit-testable without a live server.
 fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParams) {
+    // ODBC defaults OFF; other mssql-tds consumers retain the core V2 default.
+    context.vector_version = params.vector_type_support.unwrap_or(VectorVersion::Off);
     context.encryption_options.host_name_in_cert = params.host_name_in_certificate.clone();
     context.encryption_options.server_certificate =
         params.server_certificate.as_deref().map(PathBuf::from);
@@ -581,7 +656,10 @@ fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParam
         };
     }
     if let Some(multi_subnet_failover) = params.multi_subnet_failover {
-        context.multi_subnet_failover = multi_subnet_failover;
+        context.multi_subnet_failover = Some(multi_subnet_failover);
+    }
+    if let Some(partner) = &params.failover_partner {
+        context.failover_partner.clone_from(partner);
     }
     if let Some(count) = params.connect_retry_count {
         context.connect_retry_count = count;
@@ -656,6 +734,19 @@ mod tests {
     use crate::test_support::{TestHandles, cs};
 
     #[test]
+    fn stale_post_connect_session_overrides_login_success() {
+        assert_eq!(combine_connect_results(SQL_SUCCESS, SQL_ERROR), SQL_ERROR);
+        assert_eq!(
+            combine_connect_results(SQL_SUCCESS, SQL_SUCCESS_WITH_INFO),
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(
+            combine_connect_results(SQL_SUCCESS_WITH_INFO, SQL_SUCCESS),
+            SQL_SUCCESS_WITH_INFO
+        );
+    }
+
+    #[test]
     fn initial_database_uses_keyword_then_attribute_then_login_default() {
         assert_eq!(
             initial_database("keyword_db", Some("attribute_db")),
@@ -691,6 +782,10 @@ mod tests {
         assert_eq!(
             context.user_agent.driver_version,
             ODBC_DRIVER_VERSION_STRING
+        );
+        assert_eq!(
+            context.liveness_check_interval,
+            std::time::Duration::from_secs(1)
         );
     }
 
@@ -756,9 +851,12 @@ mod tests {
         let user_agent = user_agent.expect("mock server should capture the Login7 user agent");
         let parts: Vec<&str> = user_agent.split('|').collect();
 
-        assert_eq!(parts.first(), Some(&"1"));
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts[0], "2");
         assert_eq!(parts.get(1), Some(&ODBC_USER_AGENT_LIBRARY_NAME));
         assert_eq!(parts.get(2), Some(&ODBC_DRIVER_VERSION_STRING));
+        assert_eq!(parts[7], "0");
+        assert_eq!(parts[8], "0");
 
         let _ = shutdown_tx.send(());
         let _ = server_runtime
@@ -786,7 +884,7 @@ mod tests {
             let (mut params, _) = parse_connection_string(&cs("Server=h;UID=u;<PW>=p")).unwrap();
             params.encrypt = keyword.map(str::to_string);
             assert_eq!(
-                effective_vendor_settings(&params, connection_is_encrypted).encrypt,
+                effective_vendor_settings(&params, connection_is_encrypted, true).encrypt,
                 Some(code),
                 "keyword {keyword:?}"
             );
@@ -795,7 +893,10 @@ mod tests {
 
     #[test]
     fn vendor_overrides_displace_the_matching_keyword() {
-        let base = cs("Server=h;UID=u;<PW>=p;Encrypt=no;TrustServerCertificate=yes");
+        let base = cs(
+            "Server=h;UID=u;<PW>=p;Encrypt=no;TrustServerCertificate=yes;\
+             MultiSubnetFailover=yes;TransparentNetworkIPResolution=Disabled",
+        );
         let (params, _) = parse_connection_string(&base).unwrap();
 
         // Nothing set: the connection string is left exactly as parsed.
@@ -807,6 +908,8 @@ mod tests {
             params.trust_server_certificate
         );
         assert_eq!(untouched.trusted_connection, params.trusted_connection);
+        assert_eq!(untouched.multi_subnet_failover, Some(true));
+        assert_eq!(untouched.transparent_network_ip_resolution, Some(false));
 
         // Each attribute wins over the keyword it duplicates.
         let mut overridden = params.clone();
@@ -816,11 +919,156 @@ mod tests {
                 encrypt: Some(2),
                 trust_server_certificate: Some(0),
                 integrated_security: Some(1),
+                multi_subnet_failover: Some(0),
+                long_as_max: None,
+                vector_type_support: None,
             },
         );
         assert_eq!(overridden.encrypt.as_deref(), Some("strict"));
         assert!(!overridden.trust_server_certificate);
         assert_eq!(overridden.trusted_connection, Some(true));
+        assert_eq!(overridden.multi_subnet_failover, Some(false));
+        assert_eq!(overridden.transparent_network_ip_resolution, Some(false));
+    }
+
+    #[test]
+    fn tnir_keyword_on_and_invalid_values_have_distinct_diagnostics() {
+        for (value, expected_state) in [("Enabled", "HYC00"), ("invalid", "HY024")] {
+            let handles = TestHandles::with_env_dbc();
+            let input: Vec<u16> = format!("Server=host;TransparentNetworkIPResolution={value}")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let result = unsafe {
+                crate::api::exports::SQLDriverConnectW(
+                    handles.dbc,
+                    std::ptr::null_mut(),
+                    input.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert_eq!(result, SQL_ERROR);
+            assert_eq!(unsafe { diag_sqlstate(handles.dbc, 1) }, expected_state);
+        }
+    }
+
+    #[test]
+    fn msf_getter_tracks_connected_policy_without_leaking_keywords_to_reconnects() {
+        use crate::api::exports::{
+            SQLDisconnect, SQLDriverConnectW, SQLGetConnectAttrW, SQLSetConnectAttrW,
+        };
+        use crate::api::odbc_types::{
+            SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_TNIR, SqlPointer,
+        };
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (address, shutdown, server_task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let address = server.local_addr();
+            let (shutdown, receiver) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move { server.run_with_shutdown(receiver).await });
+            (address, shutdown, task)
+        });
+        let server = format!("Server=tcp:{},{};", address.ip(), address.port());
+        let address_override = format!(
+            "Server=localhost;Address={},{};",
+            address.ip(),
+            address.port(),
+        );
+        for (keyword, attribute, effective) in [
+            ("", None, 1),
+            ("MultiSubnetFailover=No;", None, 0),
+            ("MultiSubnetFailover=Yes;", Some(0), 0),
+            ("MultiSubnetFailover=No;", Some(1), 1),
+            ("TransparentNetworkIPResolution=Disabled;", None, 1),
+            ("Failover_Partner=mirror;", None, 0),
+            ("FailoverPartner=mirror;", None, 0),
+        ] {
+            let handles = TestHandles::with_env_dbc();
+            if let Some(value) = attribute {
+                assert_eq!(
+                    unsafe {
+                        SQLSetConnectAttrW(
+                            handles.dbc,
+                            SQL_COPT_SS_MULTISUBNET_FAILOVER,
+                            value as SqlPointer,
+                            0,
+                        )
+                    },
+                    SQL_SUCCESS,
+                );
+            }
+            for (endpoint, options, expected) in [
+                (&server, keyword, effective),
+                (&address_override, "", attribute.unwrap_or(1)),
+            ] {
+                let input: Vec<u16> = cs(&format!(
+                    "{endpoint}UID=sa;<PW>=unused;Encrypt=no;TrustServerCertificate=yes;{options}",
+                ))
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+                let result = unsafe {
+                    SQLDriverConnectW(
+                        handles.dbc,
+                        std::ptr::null_mut(),
+                        input.as_ptr(),
+                        SQL_NTS,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        SQL_DRIVER_NOPROMPT,
+                    )
+                };
+                assert!(
+                    matches!(result, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+                    "{options}: {result}"
+                );
+                for (attr, expected) in [
+                    (SQL_COPT_SS_MULTISUBNET_FAILOVER, expected),
+                    (SQL_COPT_SS_TNIR, 0),
+                ] {
+                    let mut value = u32::MAX;
+                    let mut length = -1;
+                    assert_eq!(
+                        unsafe {
+                            SQLGetConnectAttrW(
+                                handles.dbc,
+                                attr,
+                                (&mut value as *mut u32).cast(),
+                                4,
+                                &mut length,
+                            )
+                        },
+                        SQL_SUCCESS,
+                    );
+                    assert_eq!(value, expected as u32, "{options}");
+                    assert_eq!(length, 4);
+                }
+                assert_eq!(unsafe { SQLDisconnect(handles.dbc) }, SQL_SUCCESS);
+                let mut value = u32::MAX;
+                assert_eq!(
+                    unsafe {
+                        SQLGetConnectAttrW(
+                            handles.dbc,
+                            SQL_COPT_SS_MULTISUBNET_FAILOVER,
+                            (&mut value as *mut u32).cast(),
+                            4,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS,
+                );
+                assert_eq!(value, attribute.unwrap_or(1) as u32);
+            }
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(server_task).unwrap().unwrap();
     }
 
     #[test]
@@ -830,13 +1078,124 @@ mod tests {
         let (params, _) =
             parse_connection_string(&cs("Server=h;Trusted_Connection=yes;Encrypt=no")).unwrap();
         assert_eq!(
-            effective_vendor_settings(&params, false),
+            effective_vendor_settings(&params, false, true),
             VendorConnOverrides {
                 encrypt: Some(0),
                 trust_server_certificate: Some(0),
                 integrated_security: Some(1),
+                multi_subnet_failover: Some(1),
+                long_as_max: Some(0),
+                vector_type_support: Some(VectorVersion::Off),
             }
         );
+
+        let (params, _) = parse_connection_string(&cs(
+            "Server=h;MultiSubnetFailover=yes;TransparentNetworkIPResolution=Disabled",
+        ))
+        .unwrap();
+        let settings = effective_vendor_settings(&params, false, false);
+        // The captured policy, not the original keyword, controls the getter.
+        assert_eq!(settings.multi_subnet_failover, Some(0));
+    }
+
+    #[test]
+    fn msf_mapping_preserves_unspecified_and_explicit_false() {
+        let mut context = ClientContext::default();
+        assert_eq!(context.multi_subnet_failover, None);
+
+        let (params, _) = parse_connection_string(&cs(
+            "Server=h;MultiSubnetFailover=no;TransparentNetworkIPResolution=Disabled",
+        ))
+        .unwrap();
+        apply_connection_params(&mut context, &params);
+        assert_eq!(context.multi_subnet_failover, Some(false));
+
+        let (params, _) = parse_connection_string(&cs("Server=h")).unwrap();
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &params);
+        assert_eq!(context.multi_subnet_failover, None);
+    }
+
+    #[test]
+    fn long_as_max_attribute_overrides_keyword_and_preserves_raw_value() {
+        for keyword in ["", ";LongAsMax=No", ";LongAsMax=Yes"] {
+            for raw in [0, 1, 2, usize::MAX] {
+                let (mut params, _) =
+                    parse_connection_string(&format!("Server=h{keyword}")).unwrap();
+                apply_vendor_overrides(
+                    &mut params,
+                    &VendorConnOverrides {
+                        long_as_max: Some(raw),
+                        ..VendorConnOverrides::default()
+                    },
+                );
+                assert_eq!(params.long_as_max, Some(raw));
+                assert_eq!(
+                    effective_vendor_settings(&params, false, false).long_as_max,
+                    Some(raw)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vector_option_defaults_off_and_attribute_overrides_keyword() {
+        assert_eq!(ClientContext::default().vector_version, VectorVersion::V2);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &ConnectionParams::default());
+        assert_eq!(context.vector_version, VectorVersion::Off);
+
+        for keyword in [
+            "",
+            ";VectorTypeSupport=off",
+            ";VectorTypeSupport=v1",
+            ";VectorTypeSupport=v2",
+        ] {
+            let (params, _) = parse_connection_string(&cs(&format!("Server=h{keyword}"))).unwrap();
+            for version in [VectorVersion::Off, VectorVersion::V1, VectorVersion::V2] {
+                let mut params = params.clone();
+                apply_vendor_overrides(
+                    &mut params,
+                    &VendorConnOverrides {
+                        vector_type_support: Some(version),
+                        ..Default::default()
+                    },
+                );
+                apply_connection_params(&mut context, &params);
+                assert_eq!(context.vector_version, version);
+                assert_eq!(
+                    effective_vendor_settings(&params, false, false).vector_type_support,
+                    Some(version)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vector_invalid_keyword_fails_connect_before_network_io() {
+        let handles = TestHandles::with_env_dbc();
+        let input: Vec<u16> = cs("Server=host;VectorTypeSupport=bad")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            sql_driver_connect_w(
+                handles.dbc,
+                std::ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY024);
+        assert_eq!(state.connection_state, ConnectionState::Disconnected);
+        assert_eq!(state.vendor_overrides.vector_type_support, None);
     }
 
     /// The trust flag reports the effective certificate policy, not the
@@ -857,7 +1216,7 @@ mod tests {
             let (params, _) =
                 parse_connection_string(&cs(&format!("Server=h;UID=u;<PW>=p;{keywords}"))).unwrap();
             assert_eq!(
-                effective_vendor_settings(&params, connection_is_encrypted)
+                effective_vendor_settings(&params, connection_is_encrypted, true)
                     .trust_server_certificate,
                 Some(expected),
                 "{keywords}, encrypted={connection_is_encrypted}"
@@ -917,6 +1276,37 @@ mod tests {
             )
         };
         assert_eq!(ret, SQL_INVALID_HANDLE);
+    }
+
+    /// The losing call of two racing connects on one DBC, when no Driver
+    /// Manager turns it away first: it fails, and the winner's connection
+    /// survives (no panic under the DBC lock, which would poison it).
+    #[test]
+    fn connect_on_connected_dbc_fails_without_poisoning_it() {
+        let h = TestHandles::with_env_dbc();
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let conn_str: Vec<u16> = cs("Server=host;UID=u;<PW>=p")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let ret = unsafe {
+            sql_driver_connect_w(
+                h.dbc,
+                std::ptr::null_mut(),
+                conn_str.as_ptr(),
+                SQL_NTS,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(ret, SQL_ERROR);
+        assert_eq!(unsafe { diag_sqlstate(h.dbc, 1) }, "HY010");
+        let state = dbc.inner.lock().expect("DBC mutex must not be poisoned");
+        assert_eq!(state.connection_state, ConnectionState::Connected);
     }
 
     #[test]
@@ -1272,7 +1662,7 @@ mod tests {
             ctx.ipaddress_preference,
             IPAddressPreference::IPv6First
         ));
-        assert!(ctx.multi_subnet_failover);
+        assert_eq!(ctx.multi_subnet_failover, Some(true));
         assert_eq!(ctx.server_spn.as_deref(), Some("MSSQLSvc/host:1433"));
     }
 
@@ -1436,8 +1826,8 @@ mod tests {
             .inner
             .lock()
             .unwrap()
-            .client
-            .as_ref()
+            .wire
+            .client()
             .expect("connected")
             .packet_size();
         assert_eq!(
@@ -1798,5 +2188,349 @@ mod tests {
         let _ = shutdown_tx.send(());
         let _ = server_runtime
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
+    }
+
+    /// A successful connect must advance `session_generation` and clear the
+    /// cached database principal.
+    ///
+    /// `do_connect` is the only producer of `session_generation` in the crate;
+    /// everything else reads it. `publish_lookup` compares it to decide whether
+    /// the session it queried is still the one on the handle, and without the
+    /// bump that comparison can never fire from a real connect — leaving only
+    /// the `connection_state != Connected` half of the condition, which is
+    /// false in exactly the case the counter exists for: a reconnect that has
+    /// already completed, so the handle is `Connected` again on a *different*
+    /// session.
+    ///
+    /// Driven through a real connect rather than by writing the field, so the
+    /// producer is pinned and not just the comparison.
+    #[test]
+    fn connect_advances_the_session_generation_and_clears_the_database_user() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::handles::dbc::{CachedDatabaseReadOnly, CachedDatabaseUserName};
+        use mssql_mock_tds::MockTdsServer;
+        use std::time::Duration;
+
+        let server_runtime =
+            tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (server_addr, shutdown_tx, server_handle) = server_runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .expect("failed to start mock server");
+            let addr = server.local_addr();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                let _ = server.run_with_shutdown(rx).await;
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (addr, tx, handle)
+        });
+
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let conn_str: Vec<u16> = cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
+             TrustServerCertificate=yes",
+            server_addr.ip(),
+            server_addr.port()
+        ))
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+        let connect = || {
+            let ret = unsafe {
+                sql_driver_connect_w(
+                    h.dbc,
+                    std::ptr::null_mut(),
+                    conn_str.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(
+                matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+                "connect failed: {ret}"
+            );
+        };
+
+        connect();
+        let first = dbc.inner.lock().unwrap().session_generation;
+
+        // Stand in for a lookup having cached this session's principal, and
+        // replace the session underneath it.
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.database_user_name = Some(CachedDatabaseUserName {
+                catalog: "master".to_string(),
+                database_change_count: 0,
+                value: "first_session_user".to_string(),
+            });
+            state.database_read_only = Some(Box::new(CachedDatabaseReadOnly {
+                catalog: "master".to_string(),
+                database_change_count: 0,
+                read_only: true,
+            }));
+        }
+        assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        assert!(dbc.inner.lock().unwrap().database_read_only.is_none());
+        dbc.inner.lock().unwrap().database_read_only = Some(Box::new(CachedDatabaseReadOnly {
+            catalog: "master".to_string(),
+            database_change_count: 0,
+            read_only: true,
+        }));
+        connect();
+
+        let state = dbc.inner.lock().unwrap();
+        assert_ne!(
+            state.session_generation, first,
+            "a lookup in flight across this reconnect must be able to tell the sessions apart"
+        );
+        assert!(
+            state.database_user_name.is_none(),
+            "the new session's principal is unrelated to the old one's"
+        );
+        assert!(state.database_read_only.is_none());
+        drop(state);
+
+        let _ = shutdown_tx.send(());
+        let _ = server_runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
+    }
+
+    fn connect_to_json_mock(h: &TestHandles, addr: std::net::SocketAddr) -> SqlReturn {
+        let conn_str: Vec<u16> = cs(&format!(
+            "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
+             TrustServerCertificate=yes;ConnectRetryCount=0",
+            addr.ip(),
+            addr.port()
+        ))
+        .encode_utf16()
+        .collect();
+        unsafe {
+            crate::api::exports::SQLDriverConnectW(
+                h.dbc,
+                std::ptr::null_mut(),
+                conn_str.as_ptr(),
+                SqlSmallInt::try_from(conn_str.len()).unwrap(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        }
+    }
+
+    #[test]
+    fn json_feature_is_negotiated_again_on_each_odbc_connect() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::odbc_types::{SQL_OV_ODBC3, SQL_OV_ODBC3_80};
+        use mssql_mock_tds::MockTdsServer;
+        use mssql_mock_tds::protocol::FEATURE_EXT_JSON;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (addr, registry, store, shutdown, task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr();
+            let registry = server.query_registry();
+            let store = server.connection_store();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(server.run_with_shutdown(rx));
+            (addr, registry, store, tx, task)
+        });
+
+        for odbc_version in [SQL_OV_ODBC3, SQL_OV_ODBC3_80] {
+            let h = TestHandles::with_env_dbc_version(odbc_version);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let other = TestHandles::with_env_dbc_version(odbc_version);
+            let other_dbc = unsafe { handle_from_raw::<DbcHandle>(other.dbc) };
+            runtime.block_on(async { registry.lock().await.set_json_ack(Some(vec![1])) });
+            let ret = connect_to_json_mock(&other, addr);
+            assert!(matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{ret}");
+            for (ack, expected) in [
+                (Some(vec![1]), Some(1)),
+                (None, None),
+                (Some(vec![1]), Some(1)),
+                (Some(vec![0]), None),
+            ] {
+                runtime.block_on(async { registry.lock().await.set_json_ack(ack) });
+                let ret = connect_to_json_mock(&h, addr);
+                assert!(matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{ret}");
+                assert_eq!(
+                    dbc.inner
+                        .lock()
+                        .unwrap()
+                        .wire
+                        .client()
+                        .unwrap()
+                        .negotiated_json_version(),
+                    expected
+                );
+                runtime.block_on(async {
+                    let store = store.lock().await;
+                    let login = store.all().values().last().unwrap();
+                    assert_eq!(
+                        login
+                            .requested_feature_ids
+                            .iter()
+                            .filter(|id| **id == FEATURE_EXT_JSON)
+                            .count(),
+                        1
+                    );
+                });
+                assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+                assert!(dbc.inner.lock().unwrap().wire.client().is_none());
+                assert_eq!(
+                    other_dbc
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .wire
+                        .client()
+                        .unwrap()
+                        .negotiated_json_version(),
+                    Some(1),
+                    "another connection's login must not change this session"
+                );
+            }
+            assert_eq!(unsafe { sql_disconnect(other.dbc) }, SQL_SUCCESS);
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(task).unwrap().unwrap();
+    }
+
+    #[test]
+    fn malformed_json_ack_fails_odbc_login_without_poisoning_reconnect() {
+        use crate::api::disconnect::sql_disconnect;
+        use mssql_mock_tds::MockTdsServer;
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (addr, registry, shutdown, task) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+            let addr = server.local_addr();
+            let registry = server.query_registry();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(server.run_with_shutdown(rx));
+            (addr, registry, tx, task)
+        });
+        let h = TestHandles::with_env_dbc();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        for payload in [vec![], vec![2], vec![0x80], vec![255], vec![1, 0]] {
+            runtime.block_on(async { registry.lock().await.set_json_ack(Some(payload)) });
+            assert_eq!(connect_to_json_mock(&h, addr), SQL_ERROR);
+            {
+                let state = dbc.inner.lock().unwrap();
+                assert_eq!(state.connection_state, ConnectionState::Disconnected);
+                assert!(state.wire.client().is_none());
+                let diag = state.diag_records.last().unwrap();
+                assert_eq!(diag.sql_state, SQLSTATE_08001);
+                assert!(diag.message.contains("JSON"), "{}", diag.message);
+            }
+            runtime.block_on(async { registry.lock().await.set_json_ack(Some(vec![1])) });
+            let ret = connect_to_json_mock(&h, addr);
+            assert!(matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{ret}");
+            assert_eq!(
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .client()
+                    .unwrap()
+                    .negotiated_json_version(),
+                Some(1)
+            );
+            assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        }
+        shutdown.send(()).unwrap();
+        runtime.block_on(task).unwrap().unwrap();
+    }
+
+    #[test]
+    fn json_feature_uses_the_redirect_targets_acknowledgement() {
+        use crate::api::disconnect::sql_disconnect;
+        use mssql_mock_tds::{MockTdsServer, RedirectionConfig};
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for enhanced in [false, true] {
+            let (addr, registry, shutdowns, tasks) = runtime.block_on(async {
+                let target = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let target_addr = target.local_addr();
+                let registry = target.query_registry();
+                let redirection = if enhanced {
+                    RedirectionConfig::enhanced("127.0.0.1", target_addr.port(), "master")
+                } else {
+                    RedirectionConfig::new("127.0.0.1", target_addr.port())
+                };
+                let gateway =
+                    MockTdsServer::new_with_redirection_config("127.0.0.1:0", redirection)
+                        .await
+                        .unwrap();
+                let addr = gateway.local_addr();
+                let (target_tx, target_rx) = tokio::sync::oneshot::channel();
+                let (gateway_tx, gateway_rx) = tokio::sync::oneshot::channel();
+                let tasks = [
+                    tokio::spawn(target.run_with_shutdown(target_rx)),
+                    tokio::spawn(gateway.run_with_shutdown(gateway_rx)),
+                ];
+                (addr, registry, [target_tx, gateway_tx], tasks)
+            });
+            let h = TestHandles::with_env_dbc();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            for (ack, expected) in [
+                (Some(vec![1]), Some(1)),
+                (None, None),
+                (Some(vec![0]), None),
+            ] {
+                runtime.block_on(async { registry.lock().await.set_json_ack(ack) });
+                let ret = connect_to_json_mock(&h, addr);
+                assert!(matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{ret}");
+                assert_eq!(
+                    dbc.inner
+                        .lock()
+                        .unwrap()
+                        .wire
+                        .client()
+                        .unwrap()
+                        .negotiated_json_version(),
+                    expected
+                );
+                assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+            }
+            for payload in [vec![], vec![2], vec![0x80], vec![1, 1]] {
+                runtime.block_on(async { registry.lock().await.set_json_ack(Some(payload)) });
+                assert_eq!(connect_to_json_mock(&h, addr), SQL_ERROR);
+                {
+                    let state = dbc.inner.lock().unwrap();
+                    assert_eq!(state.connection_state, ConnectionState::Disconnected);
+                    assert!(state.wire.client().is_none());
+                    let diag = state.diag_records.last().unwrap();
+                    assert_eq!(diag.sql_state, SQLSTATE_08001);
+                    assert!(diag.message.contains("JSON"), "{}", diag.message);
+                }
+                runtime.block_on(async { registry.lock().await.set_json_ack(Some(vec![1])) });
+                let ret = connect_to_json_mock(&h, addr);
+                assert!(matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{ret}");
+                assert_eq!(
+                    dbc.inner
+                        .lock()
+                        .unwrap()
+                        .wire
+                        .client()
+                        .unwrap()
+                        .negotiated_json_version(),
+                    Some(1)
+                );
+                assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+            }
+            for shutdown in shutdowns {
+                shutdown.send(()).unwrap();
+            }
+            for task in tasks {
+                runtime.block_on(task).unwrap().unwrap();
+            }
+        }
     }
 }

@@ -1,6 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! File and stderr trace sinks for the ODBC driver.
+//!
+//! Rotation is bounded, but **nothing is ever deleted**: there is no retention
+//! policy, no file cap and no age-based cleanup. A cleanup pass scanning the
+//! trace directory cannot tell its own files from those of another process
+//! writing to the same directory, so it risks destroying diagnostics belonging
+//! to a concurrently running or longer-lived instance — exactly when they
+//! matter most. Rotation therefore bounds only the size of an individual file,
+//! so each one stays openable, searchable and attachable to a bug report.
+//! Total output is bounded by the operator, who owns reclaiming the space; see
+//! the tracing section of `mssql-odbc/docs/driver-guide.md` (AB#48091).
+
 use chrono::Utc;
 use std::ffi::OsString;
 use std::fmt;
@@ -19,9 +31,12 @@ static TRACE_FILE_WRITER: Mutex<Option<Weak<TraceFileWriter>>> = Mutex::new(None
 const ENV_TRACE: &str = "MSSQL_TDS_TRACE";
 const ENV_TRACE_LEVEL: &str = "MSSQL_TDS_TRACE_LEVEL";
 const ENV_TRACE_DIR: &str = "MSSQL_TDS_TRACE_DIR";
+const ENV_TRACE_MAX_FILE_SIZE_MB: &str = "MSSQL_TDS_TRACE_MAX_FILE_SIZE_MB";
 const DEFAULT_TRACE_LEVEL: &str = "warn";
 const LOG_FILE_PREFIX: &str = "mssql_tds_trace";
 const MAX_FILENAME_ATTEMPTS: u32 = 100;
+const DEFAULT_MAX_FILE_SIZE_MB: u64 = 100;
+const MAX_FILE_SIZE_MB: u64 = 1024;
 
 struct LogFormatter;
 
@@ -50,49 +65,122 @@ where
             metadata.level(),
             metadata.target()
         )?;
+        let correlation = mssql_tds::trace_context::snapshot();
+        if let Some(dbc) = correlation.dbc {
+            write!(writer, "dbc={dbc} ")?;
+        }
+        if let Some(cid) = correlation.cid {
+            let mut buffer = uuid::Uuid::encode_buffer();
+            write!(
+                writer,
+                "cid={} ",
+                cid.hyphenated().encode_upper(&mut buffer)
+            )?;
+        } else {
+            write!(writer, "cid=- ")?;
+        }
+        if let Some(stmt) = correlation.stmt {
+            write!(writer, "stmt={stmt} ")?;
+        }
+        if let Some(exec) = correlation.exec {
+            write!(writer, "exec={exec} ")?;
+        }
         ctx.field_format().format_fields(writer.by_ref(), event)?;
         writeln!(writer)
     }
 }
 
 struct TraceFileWriter {
-    path: PathBuf,
-    file: Mutex<Option<std::fs::File>>,
+    state: Mutex<TraceFileState>,
+    max_file_size: u64,
     #[cfg(test)]
     open_count: std::sync::atomic::AtomicU32,
+}
+
+struct TraceFileState {
+    base_path: PathBuf,
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    bytes_written: u64,
+    next_rotation: u32,
+}
+
+impl TraceFileState {
+    /// Adds `written` to the rollover counter, saturating.
+    ///
+    /// `usize` is never wider than `u64` on a supported target, so the
+    /// `u64::MAX` arm is unreachable today. Taking the checked conversion
+    /// anyway keeps the counter from under-counting — and so from skipping a
+    /// rollover — rather than silently truncating if that ever stops holding.
+    fn record_written(&mut self, written: usize) {
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+    }
 }
 
 #[derive(Clone)]
 struct SharedTraceFileWriter(Arc<TraceFileWriter>);
 
 impl TraceFileWriter {
-    fn new(path: PathBuf, file: std::fs::File) -> Self {
+    fn new(path: PathBuf, file: std::fs::File, max_file_size: u64) -> Self {
         Self {
-            path,
-            file: Mutex::new(Some(file)),
+            state: Mutex::new(TraceFileState {
+                base_path: path.clone(),
+                path,
+                file: Some(file),
+                bytes_written: 0,
+                next_rotation: 1,
+            }),
+            max_file_size,
             #[cfg(test)]
             open_count: std::sync::atomic::AtomicU32::new(1),
         }
     }
 
-    fn file(&self) -> MutexGuard<'_, Option<std::fs::File>> {
-        self.file
+    fn state(&self) -> MutexGuard<'_, TraceFileState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn close(&self) {
-        self.file().take();
+        self.state().file.take();
+    }
+
+    fn rotate_if_needed(&self, state: &mut TraceFileState) {
+        if state.bytes_written < self.max_file_size {
+            return;
+        }
+
+        match reserve_rotated_trace_file(&state.base_path, &mut state.next_rotation) {
+            Ok((path, file)) => {
+                state.file = Some(file);
+                state.path = path;
+                state.bytes_written = 0;
+            }
+            Err(error) => {
+                report(format_args!(
+                    "[mssql-odbc] ERROR: could not rotate trace file {:?}: {error}. Continuing in the current file.",
+                    state.path
+                ));
+                // Retry at most once per `max_file_size` bytes. Leaving the counter
+                // at or above the threshold would make every later event re-attempt
+                // rotation, turning a persistent failure (full or read-only volume)
+                // into a burst of failed file-creation syscalls per trace write.
+                state.bytes_written = 0;
+            }
+        }
     }
 }
 
 enum TraceWriter<'writer> {
     Cached {
-        file: MutexGuard<'writer, Option<std::fs::File>>,
+        state: MutexGuard<'writer, TraceFileState>,
     },
     Transient {
         file: std::fs::File,
-        _guard: MutexGuard<'writer, Option<std::fs::File>>,
+        state: MutexGuard<'writer, TraceFileState>,
     },
     Sink(io::Sink),
 }
@@ -100,18 +188,28 @@ enum TraceWriter<'writer> {
 impl Write for TraceWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Cached { file } => file
-                .as_mut()
-                .ok_or_else(|| io::Error::other("trace file is closed"))?
-                .write(buf),
-            Self::Transient { file, .. } => file.write(buf),
+            Self::Cached { state } => {
+                let written = state
+                    .file
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("trace file is closed"))?
+                    .write(buf)?;
+                state.record_written(written);
+                Ok(written)
+            }
+            Self::Transient { file, state } => {
+                let written = file.write(buf)?;
+                state.record_written(written);
+                Ok(written)
+            }
             Self::Sink(sink) => sink.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Cached { file } => file
+            Self::Cached { state } => state
+                .file
                 .as_mut()
                 .ok_or_else(|| io::Error::other("trace file is closed"))?
                 .flush(),
@@ -129,54 +227,53 @@ impl<'writer> MakeWriter<'writer> for SharedTraceFileWriter {
             return TraceWriter::Sink(io::sink());
         }
 
-        let file = self.0.file();
+        let state = self.0.state();
         let has_live_env = crate::handles::live_env_count() != 0;
-        self.make_writer_for_env_state(file, has_live_env)
+        self.make_writer_for_env_state(state, has_live_env)
     }
 }
 
 impl SharedTraceFileWriter {
     fn make_writer_for_env_state<'writer>(
         &'writer self,
-        mut cached_file: MutexGuard<'writer, Option<std::fs::File>>,
+        mut state: MutexGuard<'writer, TraceFileState>,
         has_live_env: bool,
     ) -> TraceWriter<'writer> {
+        self.0.rotate_if_needed(&mut state);
+
         if !has_live_env {
-            return match OpenOptions::new().append(true).open(&self.0.path) {
-                Ok(file) => TraceWriter::Transient {
-                    file,
-                    _guard: cached_file,
-                },
+            state.file.take();
+            return match OpenOptions::new().append(true).open(&state.path) {
+                Ok(file) => TraceWriter::Transient { file, state },
                 Err(error) => {
                     report(format_args!(
                         "[mssql-odbc] ERROR: could not reopen trace file {:?}: {error}",
-                        self.0.path
+                        state.path
                     ));
                     TraceWriter::Sink(io::sink())
                 }
             };
         }
 
-        if cached_file.is_none() {
-            match OpenOptions::new().append(true).open(&self.0.path) {
+        if state.file.is_none() {
+            match OpenOptions::new().append(true).open(&state.path) {
                 Ok(reopened) => {
-                    *cached_file = Some(reopened);
+                    state.file = Some(reopened);
                     #[cfg(test)]
                     self.0
                         .open_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 Err(error) => {
-                    drop(cached_file);
                     report(format_args!(
                         "[mssql-odbc] ERROR: could not reopen trace file {:?}: {error}",
-                        self.0.path
+                        state.path
                     ));
                     return TraceWriter::Sink(io::sink());
                 }
             }
         }
-        TraceWriter::Cached { file: cached_file }
+        TraceWriter::Cached { state }
     }
 }
 
@@ -217,8 +314,94 @@ pub(crate) fn init_tracing() {
 
         if let Err(error) = result {
             report(format_args!("[mssql-odbc] ERROR: {error}"));
+        } else {
+            mssql_tds::trace_context::enable();
         }
     });
+}
+
+pub(crate) fn starts_execution(api: &str) -> bool {
+    matches!(
+        api,
+        "SQLExecute"
+            | "SQLExecDirectW"
+            | "SQLDescribeParam"
+            | "SQLTablesW"
+            | "SQLColumnsW"
+            | "SQLPrimaryKeysW"
+            | "SQLForeignKeysW"
+            | "SQLStatisticsW"
+            | "SQLSpecialColumnsW"
+            | "SQLProceduresW"
+            | "SQLGetTypeInfoW"
+    )
+}
+
+fn continues_execution(api: &str) -> bool {
+    matches!(
+        api,
+        "SQLFetch"
+            | "SQLFetchScroll"
+            | "SQLGetData"
+            | "SQLMoreResults"
+            | "SQLRowCount"
+            | "SQLNumResultCols"
+            | "SQLDescribeColW"
+            | "SQLColAttributeW"
+            | "SQLParamData"
+            | "SQLPutData"
+            | "SQLCloseCursor"
+            | "SQLFreeStmt(SQL_CLOSE)"
+    )
+}
+
+/// The registry check permits stale/null handles on diagnostics and free paths
+/// without dereferencing them. Live handles remain subject to the API's
+/// existing lifetime contract. No handle lock is acquired for correlation.
+///
+/// # Safety
+/// A live `handle` and its parent must remain allocated through this call.
+pub(crate) unsafe fn context_for(
+    handle: crate::api::odbc_types::SqlHandle,
+    api: &str,
+) -> mssql_tds::trace_context::Context {
+    use crate::handles::{DbcHandle, DescHandle, HandleType, StmtHandle, handle_from_raw};
+    use mssql_tds::trace_context::Context;
+
+    match crate::handles::live_type(handle) {
+        Some(HandleType::Dbc) => {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handle) };
+            let context = Context::connection(Arc::clone(&dbc.trace));
+            if matches!(api, "SQLConnectW" | "SQLDriverConnectW") {
+                context.pending_connection()
+            } else {
+                context
+            }
+        }
+        Some(HandleType::Stmt) => {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handle) };
+            let context = Context::connection(Arc::clone(&stmt.parent_dbc().trace));
+            match &stmt.trace {
+                Some(trace) => {
+                    let context = context.statement(Arc::clone(trace), starts_execution(api));
+                    if !starts_execution(api) && !continues_execution(api) {
+                        // SQLCancel binds its target under the cancellation
+                        // lock. Other non-continuations never inherit exec.
+                        context.without_execution()
+                    } else {
+                        context
+                    }
+                }
+                None => context,
+            }
+        }
+        Some(HandleType::Desc) => {
+            let desc = unsafe { handle_from_raw::<DescHandle>(handle) };
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(desc.parent_dbc) };
+            Context::connection(Arc::clone(&dbc.trace))
+        }
+        _ => Context::default(),
+    }
 }
 
 fn trace_filter() -> EnvFilter {
@@ -247,11 +430,21 @@ fn init_file_tracing(dir: OsString) -> Result<(), String> {
     }
 
     let dir = prepare_trace_directory(PathBuf::from(dir))?;
+    let max_file_size_mb = bounded_env_u64(
+        ENV_TRACE_MAX_FILE_SIZE_MB,
+        DEFAULT_MAX_FILE_SIZE_MB,
+        1,
+        MAX_FILE_SIZE_MB,
+    );
 
     let timestamp = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
     let (log_path, file) = reserve_trace_file(&dir, &timestamp, std::process::id())
         .map_err(|error| format!("could not create a trace file in {dir:?}: {error}"))?;
-    let writer = Arc::new(TraceFileWriter::new(log_path.clone(), file));
+    let writer = Arc::new(TraceFileWriter::new(
+        log_path.clone(),
+        file,
+        max_file_size_mb * 1024 * 1024,
+    ));
 
     let init_result = tracing_subscriber::fmt()
         .with_env_filter(trace_filter())
@@ -270,6 +463,38 @@ fn init_file_tracing(dir: OsString) -> Result<(), String> {
 
     report(format_args!("[mssql-odbc] Tracing to {log_path:?}"));
     Ok(())
+}
+
+/// Validates an operator-supplied bound, falling back to `default` for
+/// anything unparseable or outside `min..=max`.
+///
+/// Split out of [`bounded_env_u64`] so the validation can be tested without
+/// mutating the process environment: `set_var` is unsound while any other
+/// thread may touch the environment, and the test harness runs tests
+/// concurrently with others in this crate that read environment variables.
+fn bounded_value(name: &str, value: &str, default: u64, min: u64, max: u64) -> u64 {
+    match value.parse::<u64>() {
+        Ok(parsed) if (min..=max).contains(&parsed) => parsed,
+        _ => {
+            report(format_args!(
+                "[mssql-odbc] ERROR: Invalid {name} value '{value}'; expected an integer from {min} through {max}. Falling back to {default}."
+            ));
+            default
+        }
+    }
+}
+
+fn bounded_env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(value) => bounded_value(name, &value, default, min, max),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(error) => {
+            report(format_args!(
+                "[mssql-odbc] ERROR: Could not read {name}: {error}. Falling back to {default}."
+            ));
+            default
+        }
+    }
 }
 
 fn prepare_trace_directory(dir: PathBuf) -> Result<PathBuf, String> {
@@ -322,6 +547,54 @@ fn reserve_trace_file(
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "could not allocate a unique trace filename",
+    ))
+}
+
+fn reserve_rotated_trace_file(
+    current_path: &Path,
+    next_rotation: &mut u32,
+) -> io::Result<(PathBuf, std::fs::File)> {
+    let directory = current_path
+        .parent()
+        .ok_or_else(|| io::Error::other("trace path has no parent directory"))?;
+    let stem = current_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| io::Error::other("trace filename is not valid UTF-8"))?;
+
+    for _ in 0..MAX_FILENAME_ATTEMPTS {
+        let path = directory.join(format!("{stem}.{}.log", *next_rotation));
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        match options.open(&path) {
+            Ok(file) => {
+                // The suffix is now taken by a real file.
+                *next_rotation = next_rotation.saturating_add(1);
+                return Ok((path, file));
+            }
+            // Something else already holds this suffix, so skip it for good.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                *next_rotation = next_rotation.saturating_add(1);
+                continue;
+            }
+            // Nothing was created, so the suffix must stay available. Burning
+            // it on a transient failure would leave a gap in the sequence once
+            // the volume recovers, and a missing number reads as a deleted
+            // file — which this driver never does.
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique rotated trace filename",
     ))
 }
 
@@ -478,15 +751,15 @@ mod tests {
     fn trace_file_writer_reuses_the_handle_until_closed() {
         let dir = test_directory("writer");
         let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
-        let writer = Arc::new(TraceFileWriter::new(path.clone(), file));
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, u64::MAX));
         let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
 
         make_writer
-            .make_writer_for_env_state(writer.file(), true)
+            .make_writer_for_env_state(writer.state(), true)
             .write_all(b"first\n")
             .unwrap();
         make_writer
-            .make_writer_for_env_state(writer.file(), true)
+            .make_writer_for_env_state(writer.state(), true)
             .write_all(b"second\n")
             .unwrap();
 
@@ -498,7 +771,7 @@ mod tests {
         std::fs::rename(&moved_path, &path).unwrap();
 
         make_writer
-            .make_writer_for_env_state(writer.file(), true)
+            .make_writer_for_env_state(writer.state(), true)
             .write_all(b"third\n")
             .unwrap();
         assert_eq!(writer.open_count.load(Ordering::Relaxed), 2);
@@ -515,15 +788,66 @@ mod tests {
     fn trace_file_writer_does_not_cache_without_an_environment() {
         let dir = test_directory("transient-writer");
         let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
-        let writer = Arc::new(TraceFileWriter::new(path.clone(), file));
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, u64::MAX));
         writer.close();
         let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
 
         make_writer
-            .make_writer_for_env_state(writer.file(), false)
+            .make_writer_for_env_state(writer.state(), false)
             .write_all(b"first\n")
             .unwrap();
-        assert!(writer.file().is_none());
+        assert!(writer.state().file.is_none());
+
+        remove_dir_all(dir).unwrap();
+    }
+
+    /// The no-ENV path writes through a handle reopened per event rather than
+    /// the cached one, and it has to keep the same rollover accounting. The
+    /// test above pins only that nothing is cached, with a `u64::MAX`
+    /// threshold, so dropping `record_written` from `TraceWriter::Transient`
+    /// leaves it green — and a process with no live environment would then
+    /// write one unbounded file, which is the failure AB#48091 exists to
+    /// remove.
+    #[test]
+    fn rotation_follows_the_writer_without_an_environment_too() {
+        let dir = test_directory("transient-rotation");
+        let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, 5));
+        let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
+        writer.close();
+
+        let write = |payload: &[u8]| {
+            make_writer
+                .make_writer_for_env_state(writer.state(), false)
+                .write_all(payload)
+                .unwrap();
+        };
+        let rotated = path.with_file_name(format!(
+            "{}.1.log",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+
+        write(b"first");
+        assert_eq!(
+            writer.state().bytes_written,
+            5,
+            "the no-ENV path must advance the rollover counter like the cached one"
+        );
+
+        write(b"second"); // crosses the 5-byte limit, so this event rolls over
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "second");
+
+        // A failed reservation must leave this path writing to the current
+        // file and must not consume the number, exactly as the cached path does.
+        writer.state().base_path = dir.join("absent").join("mssql_tds_trace.log");
+        write(b"third");
+        assert_eq!(
+            writer.state().next_rotation,
+            2,
+            "a transient failure must not burn a rollover number"
+        );
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "secondthird");
 
         remove_dir_all(dir).unwrap();
     }
@@ -532,15 +856,15 @@ mod tests {
     fn trace_file_writer_recovers_a_poisoned_lock() {
         let dir = test_directory("poison");
         let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
-        let writer = Arc::new(TraceFileWriter::new(path.clone(), file));
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, u64::MAX));
         let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
         let _ = std::panic::catch_unwind(|| {
-            let _guard = writer.file.lock().unwrap();
+            let _guard = writer.state.lock().unwrap();
             panic!("poison the trace serialization lock");
         });
 
         make_writer
-            .make_writer_for_env_state(writer.file(), true)
+            .make_writer_for_env_state(writer.state(), true)
             .write_all(b"after poison\n")
             .unwrap();
 
@@ -553,17 +877,206 @@ mod tests {
     fn event_writer_serializes_close_until_it_is_dropped() {
         let dir = test_directory("close-serialization");
         let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
-        let writer = Arc::new(TraceFileWriter::new(path, file));
+        let writer = Arc::new(TraceFileWriter::new(path, file, u64::MAX));
         let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
-        let event_writer = make_writer.make_writer_for_env_state(writer.file(), true);
+        let event_writer = make_writer.make_writer_for_env_state(writer.state(), true);
 
         assert!(matches!(
-            writer.file.try_lock(),
+            writer.state.try_lock(),
             Err(std::sync::TryLockError::WouldBlock)
         ));
         drop(event_writer);
         writer.close();
-        assert!(writer.file().is_none());
+        assert!(writer.state().file.is_none());
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trace_file_writer_rotates_between_events_and_keeps_every_file() {
+        let dir = test_directory("rotation");
+        let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, 5));
+        let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
+        let rotation = |index: u32| {
+            path.with_file_name(format!(
+                "{}.{index}.log",
+                path.file_stem().unwrap().to_string_lossy()
+            ))
+        };
+
+        // The 5-byte threshold is reached by each write, so the next event rolls
+        // over. An event is never split across two files.
+        for payload in [
+            b"first".as_slice(),
+            b"second".as_slice(),
+            b"third".as_slice(),
+        ] {
+            make_writer
+                .make_writer_for_env_state(writer.state(), true)
+                .write_all(payload)
+                .unwrap();
+        }
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(rotation(1)).unwrap(), "second");
+        assert_eq!(std::fs::read_to_string(rotation(2)).unwrap(), "third");
+
+        writer.close();
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rotation_never_removes_an_earlier_trace_file() {
+        let dir = test_directory("no-deletion");
+        let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
+        let writer = Arc::new(TraceFileWriter::new(path, file, 1));
+        let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
+
+        // A one-byte threshold rolls over on every event after the first.
+        for _ in 0..12 {
+            make_writer
+                .make_writer_for_env_state(writer.state(), true)
+                .write_all(b"x")
+                .unwrap();
+        }
+        writer.close();
+
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            12,
+            "the driver must retain every rotated trace file"
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    /// The rollover-failure arm: a full or read-only volume must not stop the
+    /// driver writing, and must not re-attempt rotation on every later event.
+    #[test]
+    fn a_failed_rollover_keeps_writing_and_retries_once_per_limit() {
+        let dir = test_directory("rotation-failure");
+        let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
+        let writer = Arc::new(TraceFileWriter::new(path.clone(), file, 8));
+        let make_writer = SharedTraceFileWriter(Arc::clone(&writer));
+
+        // Point rollover at a directory that does not exist, so reserving the
+        // next file fails the way an unwritable volume would.
+        writer.state().base_path = dir.join("absent").join("mssql_tds_trace.log");
+
+        let write = |payload: &[u8]| {
+            make_writer
+                .make_writer_for_env_state(writer.state(), true)
+                .write_all(payload)
+                .unwrap();
+        };
+
+        write(b"aaaaaaaa"); // reaches the 8-byte limit
+        assert_eq!(writer.state().bytes_written, 8);
+
+        write(b"bb"); // crosses it: one failed rollover attempt, then 2 bytes
+        assert_eq!(
+            writer.state().bytes_written,
+            2,
+            "a failed rollover must still reset the counter"
+        );
+
+        write(b"cc"); // still under the limit: must not retry
+        assert_eq!(
+            writer.state().bytes_written,
+            4,
+            "rollover must be retried at most once per max_file_size, not per event"
+        );
+
+        // Reaching the limit again must produce a *second* attempt: a
+        // regression that gave up permanently after the first failure would
+        // otherwise pass everything above.
+        write(b"dddd"); // 4 + 4 = 8; the check runs before the write, so no attempt yet
+        assert_eq!(writer.state().bytes_written, 8);
+
+        write(b"e"); // crosses again: second attempt, fails, counter resets
+        assert_eq!(
+            writer.state().bytes_written,
+            1,
+            "rotation must be attempted again once the limit is reached a second time"
+        );
+
+        // A failed create must not consume the suffix: nothing was written to
+        // `.1.log`, so a later recovery has to reuse it rather than skip to
+        // `.2.log` and leave a gap that reads as a deleted file.
+        assert_eq!(
+            writer.state().next_rotation,
+            1,
+            "a transient failure must not burn a rollover number"
+        );
+
+        // Writing continued in the original file and nothing new was created.
+        writer.close();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "aaaaaaaabbccdddde");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        remove_dir_all(dir).unwrap();
+    }
+
+    /// Once the volume recovers, rollover must resume at the number the failed
+    /// attempt did not consume, so the sequence stays contiguous.
+    #[test]
+    fn a_recovered_rollover_reuses_the_number_the_failure_left_free() {
+        let dir = test_directory("rotation-recovery");
+        let (path, file) = reserve_trace_file(&dir, "20260910123456789", 42).unwrap();
+        let mut next_rotation = 1;
+        let absent = dir.join("absent").join("mssql_tds_trace.log");
+
+        // Fails: the parent directory does not exist.
+        assert!(reserve_rotated_trace_file(&absent, &mut next_rotation).is_err());
+        assert_eq!(next_rotation, 1, "a failed create must not take the number");
+
+        // The same counter now yields `.1.log` against a usable directory.
+        let (recovered, _handle) = reserve_rotated_trace_file(&path, &mut next_rotation).unwrap();
+        assert_eq!(
+            recovered.file_name().unwrap(),
+            format!("{}.1.log", path.file_stem().unwrap().to_string_lossy()).as_str()
+        );
+        assert_eq!(next_rotation, 2);
+
+        drop(file);
+        remove_dir_all(dir).unwrap();
+    }
+
+    /// `MSSQL_TDS_TRACE_MAX_FILE_SIZE_MB` is operator-supplied, so every
+    /// rejected shape must fall back to the default rather than propagate.
+    ///
+    /// Exercises [`bounded_value`] rather than [`bounded_env_u64`]: setting an
+    /// environment variable is unsound while sibling tests may be reading one
+    /// concurrently, so the validation is tested where it is pure.
+    #[test]
+    fn bounded_value_rejects_out_of_range_and_malformed_values() {
+        const NAME: &str = "MSSQL_TDS_TRACE_MAX_FILE_SIZE_MB";
+        const DEFAULT: u64 = 100;
+
+        let bounded = |value: &str| bounded_value(NAME, value, DEFAULT, 1, 1024);
+
+        for rejected in ["0", "1025", "abc", "", "-1", "12.5", "99999999999999999999"] {
+            assert_eq!(bounded(rejected), DEFAULT, "{rejected:?} should fall back");
+        }
+
+        for (accepted, expected) in [("1", 1), ("512", 512), ("1024", 1024)] {
+            assert_eq!(bounded(accepted), expected, "{accepted:?} is in range");
+        }
+    }
+
+    #[test]
+    fn an_unrelated_file_in_the_trace_directory_is_left_alone() {
+        // Init-time behaviour is covered end-to-end in
+        // `tests/e2e/tests/trace_rotation_test.cpp`, which loads the real driver.
+        // Asserting it here would require installing a global tracing subscriber,
+        // which would redirect every later test in this binary.
+        let dir = test_directory("no-cleanup");
+        let bystander = dir.join("mssql_tds_trace_from_another_process.log");
+        std::fs::write(&bystander, b"keep").unwrap();
+
+        let resolved = prepare_trace_directory(dir.clone()).unwrap();
+        let (_path, file) = reserve_trace_file(&resolved, "20260910123456789", 42).unwrap();
+        drop(file);
+
+        assert_eq!(std::fs::read_to_string(&bystander).unwrap(), "keep");
         remove_dir_all(dir).unwrap();
     }
 
@@ -601,6 +1114,670 @@ mod tests {
         assert!(fields[4].contains("operation_id=42"));
         assert!(!output.contains("sql_command"));
         assert!(!output.contains("SECRET_SQL_LITERAL"));
+    }
+
+    fn capture_correlation(work: impl FnOnce()) -> String {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&output);
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || TestWriter(Arc::clone(&sink)))
+                .event_format(LogFormatter),
+        );
+        mssql_tds::trace_context::enable();
+        tracing::subscriber::with_default(subscriber, work);
+        String::from_utf8(output.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn new_disconnected_connect_validation_clears_the_previous_attempt_guid() {
+        use crate::api::odbc_types::{
+            SQL_DRIVER_PROMPT, SQL_ERROR, SQL_HANDLE_DBC, SQL_NTS, SQL_SUCCESS,
+        };
+        use crate::api::{SQLDriverConnectW, SQLGetDiagRecW};
+        use crate::handles::dbc::ConnectionState;
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::TestHandles;
+        use mssql_tds::trace_context;
+
+        for state in [
+            ConnectionState::Disconnected,
+            ConnectionState::Connecting,
+            ConnectionState::Connected,
+        ] {
+            let id = uuid::Uuid::new_v4();
+            let expected = if state == ConnectionState::Disconnected {
+                None
+            } else {
+                Some(id)
+            };
+            let output = capture_correlation(|| {
+                let h = TestHandles::with_env_dbc();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.trace.begin_attempt(id);
+                dbc.inner.lock().unwrap().connection_state = state;
+                assert_eq!(
+                    unsafe {
+                        SQLDriverConnectW(
+                            h.dbc,
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            SQL_NTS,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            SQL_DRIVER_PROMPT,
+                        )
+                    },
+                    SQL_ERROR
+                );
+                assert_eq!(dbc.inner.lock().unwrap().connection_state, state);
+                let mut sqlstate = [0_u16; 6];
+                assert_eq!(
+                    unsafe {
+                        SQLGetDiagRecW(
+                            SQL_HANDLE_DBC,
+                            h.dbc,
+                            1,
+                            sqlstate.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(String::from_utf16(&sqlstate[..5]).unwrap(), "HY110");
+                let _scope = unsafe { context_for(h.dbc, "SQLGetDiagRecW") }.enter();
+                assert_eq!(trace_context::snapshot().cid, expected);
+            });
+            let cid = expected.map_or_else(
+                || "cid=- ".to_string(),
+                |id| format!("cid={} ", id.to_string().to_uppercase()),
+            );
+            let lines: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains("SQLGetDiagRecW"))
+                .collect();
+            assert!(!lines.is_empty());
+            assert!(lines.iter().all(|line| line.contains(&cid)));
+        }
+    }
+
+    #[test]
+    fn descriptor_reads_correlate_to_the_owning_connection_not_the_ambient_statement() {
+        use crate::api::SQLGetDescFieldW;
+        use crate::api::odbc_types::{SQL_DESC_COUNT, SQL_SUCCESS, SqlSmallInt};
+        use crate::handles::{DbcHandle, handle_from_raw};
+        use crate::test_support::TestHandles;
+        use mssql_tds::trace_context::{self, Snapshot};
+
+        trace_context::enable();
+        let mut h = TestHandles::with_env_dbc_stmt();
+        let explicit = h.alloc_explicit_desc();
+        let mut other = TestHandles::with_env_dbc();
+        let other_descriptor = other.alloc_explicit_desc();
+        for handle in [h.dbc, other.dbc] {
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handle) };
+            dbc.trace.establish(uuid::Uuid::new_v4());
+        }
+
+        for (descriptor, owner) in [
+            (h.ard(), h.dbc),
+            (h.apd(), h.dbc),
+            (h.ird(), h.dbc),
+            (h.ipd(), h.dbc),
+            (explicit, h.dbc),
+            (other_descriptor, other.dbc),
+        ] {
+            let expected = {
+                let _owner = unsafe { context_for(owner, "SQLGetConnectAttrW") }.enter();
+                trace_context::snapshot()
+            };
+            assert!(expected.dbc.is_some());
+            assert!(expected.cid.is_some());
+            assert_eq!(expected.stmt, None);
+            assert_eq!(expected.exec, None);
+
+            let output = capture_correlation(|| {
+                let _ambient = unsafe { context_for(h.stmt, "SQLExecute") }.enter();
+                let ambient = trace_context::snapshot();
+                assert!(ambient.stmt.is_some());
+                assert!(ambient.exec.is_some());
+                {
+                    let _descriptor =
+                        unsafe { context_for(descriptor, "SQLGetDescFieldW") }.enter();
+                    assert_eq!(trace_context::snapshot(), expected);
+                }
+                let mut count: SqlSmallInt = -1;
+                assert_eq!(
+                    unsafe {
+                        SQLGetDescFieldW(
+                            descriptor,
+                            0,
+                            SqlSmallInt::try_from(SQL_DESC_COUNT).unwrap(),
+                            (&mut count as *mut SqlSmallInt).cast(),
+                            0,
+                            std::ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(count, 0);
+                assert_eq!(trace_context::snapshot(), ambient);
+            });
+            let lines: Vec<_> = output.lines().collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLGetDescFieldW called"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLGetDescFieldW returning"))
+            );
+            for line in lines {
+                assert!(line.contains(&format!("dbc={} ", expected.dbc.unwrap())));
+                assert!(line.contains(&format!(
+                    "cid={} ",
+                    expected.cid.unwrap().to_string().to_uppercase()
+                )));
+                assert!(!line.contains("stmt="));
+                assert!(!line.contains("exec="));
+            }
+            assert_eq!(trace_context::snapshot(), Snapshot::default());
+        }
+    }
+
+    #[test]
+    fn describe_parameter_rpcs_start_executions_but_cached_reads_do_not_activate_them() {
+        use crate::api::SQLDescribeParam;
+        use crate::api::odbc_types::{SQL_ERROR, SQL_INTEGER, SQL_NULLABLE, SQL_SUCCESS};
+        use crate::handles::stmt::{ParameterDescription, PreparedPlan};
+        use crate::handles::{DbcHandle, StmtHandle, handle_from_raw};
+        use crate::test_support::TestHandles;
+        use mssql_tds::connection::tds_client::PreparedStatement;
+        use mssql_tds::test_client_support::{done_no_more, sql_error, tds_client_from_tokens};
+
+        let id = uuid::Uuid::new_v4();
+        let output = capture_correlation(|| {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            dbc.trace.establish(id);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().prepared = Some(PreparedPlan {
+                stmt: PreparedStatement::new("SELECT @P1".to_string()),
+                marker_count: 1,
+                original_sql: "SELECT ?".to_string(),
+            });
+            let describe = |parameter| unsafe {
+                SQLDescribeParam(
+                    h.stmt,
+                    parameter,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            for execution in 1..=2 {
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(tds_client_from_tokens(vec![
+                        sql_error(11529, 16, "no metadata could be determined"),
+                        done_no_more(),
+                    ]));
+                assert_eq!(describe(1), SQL_ERROR);
+                let _scope = unsafe { context_for(h.stmt, "SQLRowCount") }.enter();
+                assert_eq!(mssql_tds::trace_context::snapshot().exec, Some(execution));
+            }
+            stmt.inner
+                .lock()
+                .unwrap()
+                .parameter_metadata
+                .push(ParameterDescription {
+                    data_type: SQL_INTEGER,
+                    parameter_size: 10,
+                    decimal_digits: 0,
+                    nullable: SQL_NULLABLE,
+                });
+            assert_eq!(describe(1), SQL_SUCCESS);
+            assert_eq!(describe(0), SQL_ERROR);
+            let _scope = unsafe { context_for(h.stmt, "SQLRowCount") }.enter();
+            assert_eq!(mssql_tds::trace_context::snapshot().exec, Some(2));
+        });
+        let cid = format!("cid={} ", id.to_string().to_uppercase());
+        for execution in 1..=2 {
+            let execution = format!("exec={execution} ");
+            let lines: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains(&execution))
+                .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLDescribeParam called"))
+            );
+            assert!(lines.iter().any(|line| line.contains(", mssql_tds::")));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLDescribeParam: metadata RPC failed"))
+            );
+            assert!(
+                lines.iter().any(|line| line.contains(", DEBUG, ")
+                    && line.contains("SQLDescribeParam returning"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.contains(&cid) && line.contains("stmt="))
+            );
+        }
+    }
+
+    #[test]
+    fn cross_thread_cancel_keeps_the_interrupted_execution_correlation() {
+        use crate::api::odbc_types::{SQL_ERROR, SQL_NTS, SQL_SUCCESS, SqlHandle};
+        use crate::api::{SQLCancel, SQLExecDirectW};
+        use crate::handles::{DbcHandle, StmtHandle, handle_from_raw};
+        use crate::test_support::{TestHandles, connect_mock_server};
+        use mssql_mock_tds::QueryResponse;
+        use std::time::{Duration, Instant};
+
+        let id = uuid::Uuid::new_v4();
+        let output = capture_correlation(|| {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let _server = connect_mock_server(
+                dbc,
+                "SELECT 1",
+                QueryResponse::select_one().with_delay(Duration::from_secs(8)),
+            );
+            dbc.trace.establish(id);
+            dbc.set_connection_timeout(1);
+            let raw = h.stmt as usize;
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        let sql: Vec<u16> = "SELECT 1".encode_utf16().chain([0]).collect();
+                        unsafe { SQLExecDirectW(raw as SqlHandle, sql.as_ptr(), SQL_NTS.into()) }
+                    })
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while dbc.inner.lock().unwrap().wire.client().is_some() && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(dbc.inner.lock().unwrap().wire.client().is_none());
+                assert_eq!(unsafe { SQLCancel(h.stmt) }, SQL_SUCCESS);
+                assert_eq!(worker.join().unwrap(), SQL_ERROR);
+            });
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_eq!(
+                stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                *b"HY008"
+            );
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+        });
+        for api in ["SQLExecDirectW", "SQLCancel"] {
+            let lines: Vec<_> = output.lines().filter(|line| line.contains(api)).collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("{api} called")))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("{api} returning")))
+            );
+            for line in lines {
+                assert!(line.contains(&format!("cid={} ", id.to_string().to_uppercase())));
+                assert!(line.contains("stmt="));
+                if line.contains("SQLCancel called") {
+                    assert!(!line.contains("exec="));
+                } else {
+                    assert!(line.contains("exec=1 "));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_before_token_publication_targets_the_reserved_execution() {
+        use crate::api::SQLCancel;
+        use crate::api::odbc_types::{SQL_SUCCESS, SqlHandle};
+        use crate::handles::{DbcHandle, StmtHandle, handle_from_raw};
+        use crate::test_support::TestHandles;
+        use mssql_tds::connection::tds_client::ExecuteOptions;
+        use mssql_tds::error::Error as TdsError;
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens};
+        use mssql_tds::trace_context;
+        use std::time::{Duration, Instant};
+
+        for previous_execution in [false, true] {
+            let id = uuid::Uuid::new_v4();
+            let expected_execution = if previous_execution { 2 } else { 1 };
+            let output = capture_correlation(|| {
+                let h = TestHandles::with_env_dbc_stmt();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.trace.establish(id);
+                if previous_execution {
+                    let _previous = unsafe { context_for(h.stmt, "SQLExecute") }.enter();
+                    trace_context::activate_execution();
+                }
+
+                let _execution = unsafe { context_for(h.stmt, "SQLExecute") }.enter();
+                let operation = stmt.begin_operation().unwrap();
+                assert_eq!(trace_context::snapshot().exec, Some(expected_execution));
+                let raw = h.stmt as usize;
+                let dispatch = tracing::dispatcher::get_default(Clone::clone);
+                std::thread::scope(|scope| {
+                    let (done, completed) = std::sync::mpsc::channel();
+                    let cancel = scope.spawn(move || {
+                        tracing::dispatcher::with_default(&dispatch, || {
+                            let rc = unsafe { SQLCancel(raw as SqlHandle) };
+                            assert_eq!(trace_context::snapshot(), Default::default());
+                            done.send(rc).unwrap();
+                        });
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !stmt.cancellation_state_for_test().1 {
+                        assert!(Instant::now() < deadline, "SQLCancel never signalled");
+                        std::thread::yield_now();
+                    }
+                    let token = stmt.new_execution_cancel().unwrap();
+                    let mut client = tds_client_from_tokens(vec![done_no_more()]);
+                    let result = dbc.runtime.block_on(
+                        client
+                            .execute("SELECT 1".to_string(), ExecuteOptions::new().cancel(&token)),
+                    );
+                    assert!(matches!(result, Err(TdsError::OperationCancelledError(_))));
+                    // No accepted execution has been published yet.
+                    {
+                        let _continuation = unsafe { context_for(h.stmt, "SQLRowCount") }.enter();
+                        assert_eq!(
+                            trace_context::snapshot().exec,
+                            previous_execution.then_some(1)
+                        );
+                    }
+                    trace_context::activate_execution();
+                    assert!(completed.try_recv().is_err());
+                    drop(operation);
+                    assert_eq!(
+                        completed.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        SQL_SUCCESS
+                    );
+                    cancel.join().unwrap();
+                });
+                assert_eq!(trace_context::snapshot().exec, Some(expected_execution));
+            });
+            let lines: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains("SQLCancel"))
+                .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLCancel: target settled"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLCancel returning"))
+            );
+            for line in lines {
+                assert!(line.contains(&format!("cid={} ", id.to_string().to_uppercase())));
+                assert!(line.contains("stmt="));
+                if line.contains("SQLCancel called") {
+                    assert!(!line.contains("exec="));
+                } else {
+                    assert!(
+                        line.contains(&format!("exec={expected_execution} ")),
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exported_execution_and_tds_events_share_correlation() {
+        assert_exported_execution_correlation(false);
+    }
+
+    #[test]
+    fn exported_prepared_execution_and_continuations_share_correlation() {
+        assert_exported_execution_correlation(true);
+    }
+
+    fn assert_exported_execution_correlation(prepared: bool) {
+        use crate::api::odbc_types::{
+            SQL_C_LONG, SQL_ERROR, SQL_INTEGER, SQL_NTS, SQL_PARAM_INPUT, SQL_SUCCESS,
+        };
+        use crate::api::{
+            SQLBindParameter, SQLExecDirectW, SQLExecute, SQLNumResultCols, SQLPrepareW,
+            SQLRowCount, SQLSetStmtAttrW,
+        };
+        use crate::handles::{DbcHandle, StmtHandle, handle_from_raw};
+        use crate::test_support::TestHandles;
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            done_no_more, done_proc_no_more, int_columns, return_value, tds_client_from_tokens,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let id = uuid::Uuid::new_v4();
+        let api = if prepared {
+            "SQLExecute"
+        } else {
+            "SQLExecDirectW"
+        };
+        let output = capture_correlation(|| {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            dbc.trace.establish(id);
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().chain([0]).collect();
+            let mut responses = Vec::new();
+            if prepared {
+                assert_eq!(
+                    unsafe { SQLPrepareW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+                    SQL_SUCCESS
+                );
+                responses.push(return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@handle".to_string(),
+                    value: ColumnValues::Int(27),
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }));
+            }
+            responses.extend(if prepared {
+                [done_proc_no_more(), done_proc_no_more()]
+            } else {
+                [done_no_more(), done_no_more()]
+            });
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(responses));
+            for execution in 1..=2 {
+                assert_eq!(
+                    unsafe {
+                        if prepared {
+                            SQLExecute(h.stmt)
+                        } else {
+                            SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into())
+                        }
+                    },
+                    SQL_SUCCESS
+                );
+                let mut rows = 0;
+                assert_eq!(unsafe { SQLRowCount(h.stmt, &mut rows) }, SQL_SUCCESS);
+                let context = unsafe { context_for(h.stmt, "SQLRowCount") };
+                let _scope = context.enter();
+                assert_eq!(mssql_tds::trace_context::snapshot().exec, Some(execution));
+            }
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert!(stmt.trace.is_some());
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+            let _diagnostic = unsafe { context_for(h.stmt, "SQLGetDiagRecW") }.enter();
+            let snapshot = mssql_tds::trace_context::snapshot();
+            assert_eq!(snapshot.cid, Some(id));
+            assert!(snapshot.stmt.is_some());
+            assert_eq!(snapshot.exec, None);
+            drop(_diagnostic);
+
+            let invalid: Vec<u16> = "{call}".encode_utf16().chain([0]).collect();
+            assert_eq!(
+                unsafe { SQLPrepareW(h.stmt, invalid.as_ptr(), SQL_NTS.into()) },
+                SQL_ERROR
+            );
+            let mut columns = -1;
+            assert_eq!(
+                unsafe { SQLNumResultCols(h.stmt, &mut columns) },
+                SQL_SUCCESS
+            );
+            assert_eq!(columns, 0);
+            {
+                let _scope = unsafe { context_for(h.stmt, "SQLNumResultCols") }.enter();
+                assert_eq!(mssql_tds::trace_context::snapshot().exec, Some(2));
+            }
+
+            let next: Vec<u16> = "SELECT ?".encode_utf16().chain([0]).collect();
+            assert_eq!(
+                unsafe { SQLPrepareW(h.stmt, next.as_ptr(), SQL_NTS.into()) },
+                SQL_SUCCESS
+            );
+            for api in ["SQLNumResultCols", "SQLDescribeColW", "SQLColAttributeW"] {
+                let _scope = unsafe { context_for(h.stmt, api) }.enter();
+                let snapshot = mssql_tds::trace_context::snapshot();
+                assert_eq!(snapshot.cid, Some(id));
+                assert!(snapshot.stmt.is_some());
+                assert_eq!(snapshot.exec, None);
+            }
+            let metadata = capture_correlation(|| {
+                assert_eq!(unsafe { SQLNumResultCols(h.stmt, &mut columns) }, SQL_ERROR);
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records[0].sql_state, *b"HY010");
+            });
+            let lines: Vec<_> = metadata.lines().collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLNumResultCols called"))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("SQLNumResultCols returning"))
+            );
+            assert!(lines.iter().all(|line| {
+                line.contains(&format!("cid={} ", id.to_string().to_uppercase()))
+                    && line.contains("stmt=")
+                    && !line.contains("exec=")
+            }));
+            let mut value = 7_i32;
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_LONG,
+                        SQL_INTEGER,
+                        10,
+                        0,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { SQLSetStmtAttrW(h.stmt, -999, std::ptr::null_mut(), 0) },
+                SQL_ERROR
+            );
+        });
+        let expected_id = format!("cid={} ", id.to_string().to_uppercase());
+        for api in ["SQLPrepareW", "SQLBindParameter", "SQLSetStmtAttrW"] {
+            let lines: Vec<_> = output.lines().filter(|line| line.contains(api)).collect();
+            assert!(!lines.is_empty());
+            assert!(lines.iter().all(|line| {
+                line.contains(&expected_id) && line.contains("stmt=") && !line.contains("exec=")
+            }));
+        }
+        for execution in 1..=2 {
+            let execution = format!("exec={execution} ");
+            let lines: Vec<_> = output
+                .lines()
+                .filter(|line| line.contains(&execution))
+                .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("{api} called")))
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("{api} returning")))
+            );
+            assert!(lines.iter().any(|line| line.contains("SQLRowCount called")));
+            assert!(lines.iter().any(|line| line.contains(", mssql_tds::")));
+            assert!(
+                lines
+                    .iter()
+                    .all(|line| line.contains(&expected_id) && line.contains("stmt="))
+            );
+        }
+    }
+
+    #[test]
+    fn panic_free_and_invalid_handle_logs_keep_safe_context() {
+        use crate::api::odbc_types::SQL_ERROR;
+        use crate::test_support::TestHandles;
+
+        let id = uuid::Uuid::new_v4();
+        let output = capture_correlation(|| {
+            let mut h = TestHandles::with_env_dbc_stmt();
+            let dbc =
+                unsafe { crate::handles::handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            dbc.trace.establish(id);
+            let ret = crate::ffi_entry!(
+                "CorrelationPanic",
+                h.stmt,
+                tracing::debug!("panic entry"),
+                panic!("test panic")
+            );
+            assert_eq!(ret, SQL_ERROR);
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+            let extra = h.alloc_extra_stmt();
+            h.free_extra_stmt(extra);
+            let _invalid = unsafe { context_for(extra, "SQLFreeHandle") }.enter();
+            assert_eq!(mssql_tds::trace_context::snapshot(), Default::default());
+        });
+        for marker in [
+            "CorrelationPanic: panic caught",
+            "CorrelationPanic returning",
+            "Handle freed",
+        ] {
+            assert!(output.lines().any(|line| line.contains(marker)
+                && line.contains(&format!("cid={} ", id.to_string().to_uppercase()))));
+        }
     }
 
     #[cfg(unix)]

@@ -13,13 +13,16 @@
 
 use tracing::error;
 
+use mssql_tds::connection::tds_client::TdsClient;
 use mssql_tds::query::metadata::ColumnMetadata;
 
 use crate::api::col_attribute::{desc_length, octet_length, precision};
 use crate::api::describe_col::{decimal_digits, odbc_sql_type};
 use crate::api::odbc_types::{SQL_NO_NULLS, SQL_NULLABLE, SqlSmallInt, SqlULen};
 use crate::api::set_desc_field::datetime_interval_code_for;
-use crate::handles::desc::DescRecord;
+use crate::api::sqlstate::{DiagMsg, ERR_FUNCTION_SEQUENCE};
+use crate::handles::desc::{DataClassification, DescRecord};
+use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED, StmtState};
 use crate::handles::{DescHandle, StmtHandle, handle_from_raw};
 
 /// Rewrites `stmt`'s IRD to describe `metadata`, growing or shrinking its
@@ -49,7 +52,11 @@ use crate::handles::{DescHandle, StmtHandle, handle_from_raw};
 /// inconsistency this driver did not have when the IRD was permanently
 /// empty. The caller posts a diagnostic against the statement and fails the
 /// call outright.
-pub(super) fn populate_ird(stmt: &StmtHandle, metadata: &[ColumnMetadata]) -> Result<(), ()> {
+pub(super) fn populate_ird(
+    stmt: &StmtHandle,
+    metadata: &[ColumnMetadata],
+    data_classification: Option<Box<[u8]>>,
+) -> Result<(), ()> {
     let desc = unsafe { handle_from_raw::<DescHandle>(stmt.ird) };
     let Ok(mut desc_state) = desc.inner.lock() else {
         error!("populating IRD: mutex poisoned");
@@ -62,13 +69,121 @@ pub(super) fn populate_ird(stmt: &StmtHandle, metadata: &[ColumnMetadata]) -> Re
             *record = ird_record_from_metadata(meta);
         }
     }
+    desc_state.data_classification = data_classification.map(DataClassification::new);
     Ok(())
+}
+
+/// The diagnostic `SQLNumResultCols`, `SQLDescribeCol` and `SQLColAttribute`
+/// post for a statement without an execution context. msodbcsql's IRD readers
+/// report `unprepared` for a statement that is neither prepared nor on a result
+/// (`GetIRDField`, which `SQLNumResultCols` and `SQLColAttributeW` call,
+/// `sqlcdesc.cpp:6074-6084`; `GetIRDRec` and its `SQLDescribeColW` caller,
+/// `sqlcdesc.cpp:7661-7665`, `5526-5531`), including after a close or idle
+/// `SQLCancel` (measured directly on 18.6.2.1). Neither remaining case is
+/// `HY010` in msodbcsql, but this driver does not implement them yet, so both
+/// keep it:
+/// - A prepared statement is answered from cached or server-described
+///   metadata, or as a result without columns (AB#52131).
+/// - A call made while another thread executes the statement waits on
+///   `csStmt` and describes the new result (AB#52134). Driver Managers
+///   serialize same-handle calls, so only a directly loaded driver sees this.
+pub(super) fn missing_result_diag(stmt_state: &StmtState, unprepared: DiagMsg) -> DiagMsg {
+    if stmt_state.has_state(STMT_STATE_PREPARED | STMT_STATE_EXEC_STARTED) {
+        ERR_FUNCTION_SEQUENCE
+    } else {
+        unprepared
+    }
+}
+
+/// Drops the IRD's `SQL_CA_SS_DATA_CLASSIFICATION` once its result set is gone:
+/// when the request that runs a statement is sent, at batch end, and when a
+/// statement that is not prepared closes its cursor. Matches where msodbcsql
+/// clears it (`ClearColinfo`, `sqlcfunc.cpp:641`), measured on 18.07.0001: a
+/// call that sends nothing, such as one refused as busy, keeps it. Call without
+/// the STMT lock held. A poisoned IRD is left alone: `SQLGetDescField` already
+/// fails on it.
+pub(super) fn clear_ird_classification(stmt: &StmtHandle) {
+    take_ird_classification(stmt);
+}
+
+/// Identifies the classification `stmt` reports now, for
+/// [`clear_ird_classification_unless`]. Call without the STMT lock held.
+pub(super) fn ird_classification_id(stmt: &StmtHandle) -> Option<u64> {
+    let desc = unsafe { handle_from_raw::<DescHandle>(stmt.ird) };
+    desc.inner
+        .lock()
+        .ok()
+        .and_then(|desc_state| desc_state.data_classification.as_ref().map(|c| c.id))
+}
+
+/// [`clear_ird_classification`] unless `stmt` still reports a classification
+/// `spared` names, rather than one a later execute replaced it with.
+pub(super) fn clear_ird_classification_unless(stmt: &StmtHandle, spared: &[u64]) {
+    let desc = unsafe { handle_from_raw::<DescHandle>(stmt.ird) };
+    if let Ok(mut desc_state) = desc.inner.lock()
+        && let Some(classification) = &desc_state.data_classification
+        && !spared.contains(&classification.id)
+    {
+        desc_state.data_classification = None;
+    }
+}
+
+fn take_ird_classification(stmt: &StmtHandle) -> Option<DataClassification> {
+    let desc = unsafe { handle_from_raw::<DescHandle>(stmt.ird) };
+    desc.inner
+        .lock()
+        .ok()
+        .and_then(|mut desc_state| desc_state.data_classification.take())
+}
+
+/// The classification taken off the IRD just before the request that runs its
+/// statement, held until that request is known to have been sent.
+pub(super) struct PendingClassification {
+    payload: Option<DataClassification>,
+    requests_admitted: u64,
+}
+
+/// [`clear_ird_classification`] for the moment the request that runs `stmt`
+/// is handed to `client`. Call without the STMT lock held.
+pub(super) fn clear_for_send(stmt: &StmtHandle, client: &TdsClient) -> PendingClassification {
+    PendingClassification {
+        requests_admitted: client.requests_admitted(),
+        payload: take_ird_classification(stmt),
+    }
+}
+
+impl PendingClassification {
+    /// Puts the classification back after a request that failed without
+    /// reaching the server: mssql-tds rejected it while checking or recovering
+    /// the connection, so it never admitted the request. msodbcsql likewise
+    /// fails `GetBatchCtxOrRecover` before it reaches `ClearColinfo`
+    /// (`sqlccmd.cpp:1870`, `sqlccmd.cpp:2893`).
+    pub(super) fn restore_if_unsent(self, stmt: &StmtHandle, client: &TdsClient) {
+        if client.requests_admitted() == self.requests_admitted {
+            self.restore(stmt);
+        }
+    }
+
+    /// Puts the classification back after a call that sent nothing.
+    pub(super) fn restore(self, stmt: &StmtHandle) {
+        let Some(payload) = self.payload else {
+            return;
+        };
+        let desc = unsafe { handle_from_raw::<DescHandle>(stmt.ird) };
+        if let Ok(mut desc_state) = desc.inner.lock()
+            && desc_state.data_classification.is_none()
+        {
+            desc_state.data_classification = Some(payload);
+        }
+    }
 }
 
 fn ird_record_from_metadata(meta: &ColumnMetadata) -> DescRecord {
     let concise_type = odbc_sql_type(meta);
     DescRecord {
         concise_type,
+        udt_names: None,
+        udt_name_claimed: Default::default(),
         datetime_interval_code: datetime_interval_code_for(concise_type),
         length: SqlULen::try_from(desc_length(meta)).unwrap_or(0),
         octet_length: octet_length(meta),
@@ -85,10 +200,11 @@ fn ird_record_from_metadata(meta: &ColumnMetadata) -> DescRecord {
         indicator_ptr: std::ptr::null_mut(),
         octet_length_ptr: std::ptr::null_mut(),
         data_bound: false,
-        // APD-only flag; meaningless on an IRD record.
-        precision_scale_explicit: false,
         // IPD-only flag; meaningless on an IRD record.
         explicitly_bound: false,
+        vector_dimension: crate::conversion::vector::metadata_dimensions(meta)
+            .and_then(|dimensions| u16::try_from(dimensions).ok())
+            .unwrap_or(0),
     }
 }
 
@@ -111,7 +227,12 @@ mod tests {
     fn populate_ird_writes_records_consistent_with_describe_col() {
         let h = TestHandles::with_env_dbc_stmt();
         let metadata = int_columns(2);
-        populate_ird(unsafe { handle_from_raw::<StmtHandle>(h.stmt) }, &metadata).unwrap();
+        populate_ird(
+            unsafe { handle_from_raw::<StmtHandle>(h.stmt) },
+            &metadata,
+            None,
+        )
+        .unwrap();
 
         let records = ird_records(&h);
         assert_eq!(records.len(), 2);
@@ -129,10 +250,10 @@ mod tests {
     fn populate_ird_shrinks_to_a_narrower_later_result_set() {
         let h = TestHandles::with_env_dbc_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        populate_ird(stmt, &int_columns(3)).unwrap();
+        populate_ird(stmt, &int_columns(3), None).unwrap();
         assert_eq!(ird_records(&h).len(), 3);
 
-        populate_ird(stmt, &int_columns(1)).unwrap();
+        populate_ird(stmt, &int_columns(1), None).unwrap();
         assert_eq!(ird_records(&h).len(), 1);
     }
 
@@ -143,11 +264,160 @@ mod tests {
     fn populate_ird_with_empty_metadata_empties_the_ird() {
         let h = TestHandles::with_env_dbc_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        populate_ird(stmt, &int_columns(2)).unwrap();
+        populate_ird(stmt, &int_columns(2), None).unwrap();
         assert_eq!(ird_records(&h).len(), 2);
 
-        populate_ird(stmt, &[]).unwrap();
+        populate_ird(stmt, &[], None).unwrap();
         assert!(ird_records(&h).is_empty());
+    }
+
+    #[test]
+    fn json_metadata_agrees_across_column_and_descriptor_entrypoints() {
+        use crate::api::exports::{SQLColAttributeW, SQLDescribeColW, SQLGetDescFieldW};
+        use crate::api::odbc_types::*;
+        use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
+        use mssql_tds::datatypes::sqldatatypes::{TdsDataType, TypeInfo};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut metadata = int_columns(1);
+        metadata[0].data_type = TdsDataType::Json;
+        metadata[0].type_info = TypeInfo::partial_len(TdsDataType::Json, 0, None).unwrap();
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_EXEC_CONTEXT);
+            state.column_metadata = metadata.clone();
+        }
+        populate_ird(stmt, &metadata, None).unwrap();
+        let (mut ty, mut size, mut scale) = (0, 99, -1);
+        assert_eq!(
+            unsafe {
+                SQLDescribeColW(
+                    h.stmt,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut ty,
+                    &mut size,
+                    &mut scale,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!((ty, size, scale), (SQL_SS_JSON, 0, 0));
+        for (field, expected) in [
+            (SQL_DESC_TYPE, SqlLen::from(SQL_SS_JSON)),
+            (SQL_DESC_CONCISE_TYPE, SqlLen::from(SQL_SS_JSON)),
+            (SQL_DESC_LENGTH, 0),
+            (SQL_DESC_OCTET_LENGTH, 0),
+            (SQL_DESC_DISPLAY_SIZE, 0),
+            (SQL_DESC_PRECISION, 0),
+            (SQL_DESC_SCALE, 0),
+            (SQL_DESC_SEARCHABLE, 0),
+            (SQL_DESC_CASE_SENSITIVE, 0),
+        ] {
+            let mut actual = -99;
+            assert_eq!(
+                unsafe {
+                    SQLColAttributeW(
+                        h.stmt,
+                        1,
+                        field,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut actual,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(actual, expected, "field {field}");
+        }
+        for (field, expected) in [
+            (SQL_DESC_CONCISE_TYPE, SQL_SS_JSON),
+            (SQL_DESC_TYPE, SQL_SS_JSON),
+            (SQL_DESC_SEARCHABLE, 0),
+        ] {
+            let mut actual: SqlSmallInt = -99;
+            let mut length: SqlInteger = -99;
+            assert_eq!(
+                unsafe {
+                    SQLGetDescFieldW(
+                        h.ird(),
+                        1,
+                        SqlSmallInt::try_from(field).unwrap(),
+                        (&raw mut actual).cast(),
+                        0,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(length, 2, "field {field}");
+        }
+        let mut case_sensitive: SqlInteger = -99;
+        let mut length: SqlInteger = -99;
+        assert_eq!(
+            unsafe {
+                SQLGetDescFieldW(
+                    h.ird(),
+                    1,
+                    SqlSmallInt::try_from(SQL_DESC_CASE_SENSITIVE).unwrap(),
+                    (&raw mut case_sensitive).cast(),
+                    0,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!((case_sensitive, length), (0, 4));
+        let mut display_size: SqlLen = -99;
+        length = -99;
+        assert_eq!(
+            unsafe {
+                SQLGetDescFieldW(
+                    h.ird(),
+                    1,
+                    SqlSmallInt::try_from(SQL_DESC_DISPLAY_SIZE).unwrap(),
+                    (&raw mut display_size).cast(),
+                    0,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(display_size, 0);
+        assert_eq!(length, SqlInteger::try_from(size_of::<SqlLen>()).unwrap());
+        for (field, expected) in [
+            (SQL_DESC_TYPE_NAME, "json"),
+            (SQL_DESC_LITERAL_PREFIX, "'"),
+            (SQL_DESC_LITERAL_SUFFIX, "'"),
+        ] {
+            let mut text = [0u16; 16];
+            let mut len = 0;
+            assert_eq!(
+                unsafe {
+                    SQLGetDescFieldW(
+                        h.ird(),
+                        1,
+                        SqlSmallInt::try_from(field).unwrap(),
+                        text.as_mut_ptr().cast(),
+                        32,
+                        &mut len,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                String::from_utf16(&text[..usize::try_from(len).unwrap() / 2]).unwrap(),
+                expected
+            );
+        }
+        populate_ird(stmt, &int_columns(1), None).unwrap();
+        assert_eq!(ird_records(&h)[0].concise_type, SQL_INTEGER);
     }
 
     /// Panics while holding the IRD lock, leaving the mutex poisoned.
@@ -168,6 +438,6 @@ mod tests {
         let h = TestHandles::with_env_dbc_stmt();
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         poison_ird(h.ird());
-        assert!(populate_ird(stmt, &int_columns(1)).is_err());
+        assert!(populate_ird(stmt, &int_columns(1), None).is_err());
     }
 }

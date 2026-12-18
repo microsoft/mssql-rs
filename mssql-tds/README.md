@@ -1,54 +1,39 @@
+<!--
+Rendered as the mssql-tds README on crates.io via `readme` in Cargo.toml.
+Changes appear with the next crate release. Keep content user-facing and links
+absolute. The docs.rs API reference is generated from Rust source separately.
+-->
+
 # mssql-tds
 
-Async Rust implementation of the TDS (Tabular Data Stream) protocol for SQL Server
-and Azure SQL Database.
-
-## What it does
-
-Low-level TDS client handling connection negotiation (prelogin, TLS, login7),
-query execution, result set streaming, bulk copy, RPC calls, and transaction
-management. Built on Tokio.
-
-## SQL string decoding
-
-`SqlString::decode` and `to_utf8_string` use the encoding supplied by TDS metadata,
-not a byte-order mark (BOM) inferred from the value. Leading BOM-shaped bytes are
-data: UTF-16LE `FF FE` remains U+FEFF, `FE FF` remains U+FFFE without switching to
-big-endian decoding, and Windows-1252 `EF BB BF` remains U+00EF U+00BB U+00BF.
-
-This behavior also applies to decoded column strings in the `mssql-js` row writer
-and the `mssql-py-core` cursor, not just ODBC. Applications using those bindings
-can therefore receive leading characters that were previously stripped or decoded
-under the wrong encoding. Malformed-sequence handling is unchanged; preserving
-raw unpaired UTF-16 units in ODBC `SQL_C_WCHAR` buffers is a separate behavior.
-
-## Feature flags
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `integrated-auth` | **yes** | Enables both `sspi` and `gssapi` |
-| `sspi` | via `integrated-auth` | Windows SSPI (Kerberos/NTLM) |
-| `gssapi` | via `integrated-auth` | Unix GSSAPI (Kerberos) via runtime `dlopen` |
-
-Disable the default to drop platform-specific auth dependencies:
-
-```toml
-mssql-tds = { version = "0.1", default-features = false }
-```
+Low-level, async TDS client for SQL Server and Azure SQL Database, built on
+Tokio. Supports query and result-set streaming, RPC, bulk copy, transactions,
+TLS, and integrated authentication.
 
 ## Quick start
 
+These examples target version 0.4. If that version is not yet available on
+crates.io, [use a source checkout](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/client-guide.md#using-a-source-checkout)
+instead of the registry dependency below.
+
+```toml
+[dependencies]
+mssql-tds = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Set `DB_USER` and `DB_PASSWORD` for your SQL Server, then:
+
 ```rust,no_run
 use mssql_tds::connection::client_context::ClientContext;
-use mssql_tds::connection::tds_client::ResultSetClient;
+use mssql_tds::connection::tds_client::ResultSet;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
-use mssql_tds::core::TdsResult;
 
 #[tokio::main]
-async fn main() -> TdsResult<()> {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = ClientContext::default();
-    context.user_name = std::env::var("DB_USER").unwrap_or("<user>".into());
-    context.password = std::env::var("DB_PASSWORD").unwrap_or("<password>".into());
+    context.user_name = std::env::var("DB_USER")?;
+    context.password = std::env::var("DB_PASSWORD")?;
     context.database = "master".into();
 
     let provider = TdsConnectionProvider {};
@@ -56,20 +41,82 @@ async fn main() -> TdsResult<()> {
         .create_client(context, "tcp:localhost,1433", None)
         .await?;
 
-    client
-        .execute("SELECT 1 AS value".into(), None, None)
-        .await?;
-
-    if let Some(rs) = client.get_current_resultset() {
-        while let Some(row) = rs.next_row().await? {
+    client.execute("SELECT 1 AS value".into(), ()).await?;
+    if client.on_rows() {
+        while let Some(row) = client.next_row().await? {
             println!("{row:?}");
         }
     }
-
     client.close_query().await?;
     Ok(())
 }
 ```
+
+By default, connections use Strict encryption (TDS 8.0), which requires a
+TDS-8-capable server and a trusted certificate matching the hostname.
+For servers that require TDS 7.4, set
+`context.encryption_options.mode = mssql_tds::core::EncryptionSetting::On`
+before connecting; certificate validation remains enabled.
+
+`execute` accepts `()` for defaults or `ExecuteOptions` for timeout,
+cancellation, and other per-command settings. Use `advance()` for subsequent
+results in a batch. See the [API reference](https://docs.rs/mssql-tds).
+
+For a streaming PLP column, `read_active_plp_chunk` and
+`try_read_active_plp_chunk` take an initialized byte slice. Their `_into`
+variants append to a `tokio::io::ReadBuf`, which can wrap uninitialized
+storage. `PlpChunk::read` counts only the bytes added by this call.
+
+`command_is_busy()` includes unfinished streamed parameter writes, unlike
+`has_open_batch()`. Draining results with `close_query()` does not complete such
+a write; finish its parameters or cancel it before issuing another command.
+
+Idle session recovery uses `connect_retry_count` as the total attempt limit
+(`0` disables it); interrupted commands are never replayed. A replacement
+login that fails validation permanently disables recovery on that client. See
+[recovery behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md#idle-session-recovery)
+for eligibility, error handling, timeouts and pool maintenance.
+
+Low-level pool implementers use `TdsClient::initialize_session` for the fixed
+isolation SET and complete response drain without reconnecting. It does not
+expose a recovery switch or change recovery for later application commands.
+
+## Feature flags
+
+| Feature | Default | Purpose |
+|---|---|---|
+| `integrated-auth` | On | Enables `sspi` (Windows) and `gssapi` (Unix Kerberos). |
+| `tls-schannel-direct-on-windows` | On | Enables `tls-schannel-direct` for Windows Schannel TLS. |
+| `tls-network-framework-on-macos` | On | Enables `tls-network-framework` for macOS Strict TCP connections. |
+| `azure-authentication` | Off | Ready-made Azure authentication token factories (service principal, managed identity, integrated, and interactive on Windows) in `security::azure_authentication`. |
+
+Set `default-features = false` to omit integrated authentication and use
+`native-tls` on all platforms. Individual auth and TLS features can be enabled
+separately. Linux builds require OpenSSL development libraries; Unix integrated
+authentication loads GSSAPI at runtime.
+
+`azure-authentication` adds the Azure SDK and its dependencies, so it is opt-in.
+Enabling it registers nothing and starts no authentication: the application
+picks a factory for each connection and inserts it into
+`ClientContext::auth_method_map`. See the
+[`azure_authentication` module source and docs](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/src/security/azure_authentication/mod.rs)
+for an example. You can still
+supply your own `EntraIdTokenFactory` instead.
+
+The default Network.framework feature requires a macOS deployment target of
+10.15 or later. For x86_64 macOS builds, set `MACOSX_DEPLOYMENT_TARGET=10.15`
+(or later) for the entire build; lower targets fail at build time.
+Apple Silicon's default deployment target already meets this requirement.
+Disabling `tls-network-framework` removes this added minimum.
+
+## Documentation
+
+- [API reference](https://docs.rs/mssql-tds) for public types and methods.
+- [Client guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/client-guide.md)
+  for request timeouts, response cleanup, vectors, and LOB parameters.
+- [Connection and decoding behavior](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/connection-behavior.md)
+  for connection policy, TLS, macOS connection disposal,
+  DNS caching, encoding, and runtime details.
 
 ## License
 

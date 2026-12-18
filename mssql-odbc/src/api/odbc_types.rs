@@ -65,6 +65,35 @@ pub const SQL_COPT_SS_ACCESS_TOKEN: SqlInteger = 1256;
 pub const SQL_COPT_SS_INTEGRATED_SECURITY: SqlInteger = 1203;
 pub const SQL_COPT_SS_ENCRYPT: SqlInteger = 1223;
 pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
+pub const SQL_COPT_SS_MULTISUBNET_FAILOVER: SqlInteger = 1248;
+pub const SQL_COPT_SS_TNIR: SqlInteger = 1249;
+
+/// Physical client connection GUID string. Get-only; requires a connection.
+pub const SQL_COPT_SS_CLIENT_CONNECTION_ID: SqlInteger = 1233;
+
+/// `SQL_COPT_SS_WARN_ON_CP_ERROR` (`SQL_COPT_SS_BASE_EX + 3`). Takes
+/// [`SQL_WARN_NO`] / [`SQL_WARN_YES`]; see
+/// [`DbcState::warn_on_cp_error`](crate::handles::dbc::DbcState::warn_on_cp_error).
+pub const SQL_COPT_SS_WARN_ON_CP_ERROR: SqlInteger = 1243;
+
+/// `SQL_COPT_SS_DATACLASSIFICATION_VERSION` (`SQL_COPT_SS_BASE_ADD + 0`): the
+/// Data Classification version requested in LOGIN7.
+pub const SQL_COPT_SS_DATACLASSIFICATION_VERSION: SqlInteger = 1400;
+/// msodbcsql `DATACLASSIFICATION_VERSION_DEFAULT` (`tds/FeatureExtension.h`).
+pub const DATACLASSIFICATION_VERSION_DEFAULT: u8 = 1;
+/// msodbcsql `DATACLASSIFICATION_VERSION_MAX`: version 2 adds sensitivity rank.
+pub const DATACLASSIFICATION_VERSION_MAX: u8 = 2;
+
+pub const SQL_COPT_SS_AUTOBEGINTXN: SqlInteger = 1402;
+pub const SQL_COPT_SS_LONGASMAX: SqlInteger = 1403;
+pub const SQL_COPT_SS_GETDATA_EXTENSIONS: SqlInteger = 1404;
+pub const SQL_XL_OFF: usize = 0;
+pub const SQL_XL_ON: usize = 1;
+
+/// `SQL_COPT_SS_WARN_ON_CP_ERROR` values, as msodbcsql spells them.
+pub const SQL_WARN_NO: u64 = 0;
+/// See [`SQL_WARN_NO`].
+pub const SQL_WARN_YES: u64 = 1;
 
 // Read-only, post-connect views of the ConnectRetryCount / ConnectRetryInterval
 // keywords (msodbcsql.h: SQL_COPT_SS_BASE+34 / +35).
@@ -114,6 +143,7 @@ pub const SQL_CD_FALSE: u32 = 0;
 
 // `SQL_ATTR_ACCESS_MODE` values.
 pub const SQL_MODE_READ_WRITE: u32 = 0;
+pub const SQL_MODE_READ_ONLY: u32 = 1;
 
 // `SQL_ATTR_AUTOCOMMIT` values. The ODBC-mandated default is `SQL_AUTOCOMMIT_ON`
 // (msodbcsql `sqlcfunc.cpp:3462`); manual-commit is opt-in per connection.
@@ -242,6 +272,7 @@ pub const SQL_DRIVER_VER: SqlUSmallInt = 7;
 pub const SQL_FETCH_DIRECTION: SqlUSmallInt = 8;
 pub const SQL_ODBC_API_CONFORMANCE: SqlUSmallInt = 9;
 pub const SQL_ODBC_VER: SqlUSmallInt = 10;
+pub const SQL_ODBC_SAG_CLI_CONFORMANCE: SqlUSmallInt = 12;
 pub const SQL_SERVER_NAME: SqlUSmallInt = 13;
 pub const SQL_SEARCH_PATTERN_ESCAPE: SqlUSmallInt = 14;
 pub const SQL_ODBC_SQL_CONFORMANCE: SqlUSmallInt = 15;
@@ -346,6 +377,92 @@ pub const SQL_CATALOG_NAME: SqlUSmallInt = 10003;
 pub const SQL_MAX_IDENTIFIER_LEN: SqlUSmallInt = 10005;
 pub const SQL_ASYNC_MODE: SqlUSmallInt = 10021;
 
+// AB#47996: remaining ODBC 3.x SQLGetInfo information types.
+pub const SQL_ROW_UPDATES: SqlUSmallInt = 11;
+pub const SQL_MAX_CURSOR_NAME_LEN: SqlUSmallInt = 31;
+pub const SQL_MAX_PROCEDURE_NAME_LEN: SqlUSmallInt = 33;
+pub const SQL_CONVERT_BIGINT: SqlUSmallInt = 53;
+pub const SQL_CONVERT_BINARY: SqlUSmallInt = 54;
+pub const SQL_CONVERT_BIT: SqlUSmallInt = 55;
+pub const SQL_CONVERT_CHAR: SqlUSmallInt = 56;
+pub const SQL_CONVERT_DATE: SqlUSmallInt = 57;
+pub const SQL_CONVERT_DECIMAL: SqlUSmallInt = 58;
+pub const SQL_CONVERT_DOUBLE: SqlUSmallInt = 59;
+pub const SQL_CONVERT_FLOAT: SqlUSmallInt = 60;
+pub const SQL_CONVERT_INTEGER: SqlUSmallInt = 61;
+pub const SQL_CONVERT_LONGVARCHAR: SqlUSmallInt = 62;
+pub const SQL_CONVERT_NUMERIC: SqlUSmallInt = 63;
+pub const SQL_CONVERT_REAL: SqlUSmallInt = 64;
+pub const SQL_CONVERT_SMALLINT: SqlUSmallInt = 65;
+pub const SQL_CONVERT_TIME: SqlUSmallInt = 66;
+pub const SQL_CONVERT_TIMESTAMP: SqlUSmallInt = 67;
+pub const SQL_CONVERT_TINYINT: SqlUSmallInt = 68;
+pub const SQL_CONVERT_VARBINARY: SqlUSmallInt = 69;
+pub const SQL_CONVERT_VARCHAR: SqlUSmallInt = 70;
+pub const SQL_CONVERT_LONGVARBINARY: SqlUSmallInt = 71;
+pub const SQL_INTEGRITY: SqlUSmallInt = 73;
+pub const SQL_NON_NULLABLE_COLUMNS: SqlUSmallInt = 75;
+pub const SQL_LOCK_TYPES: SqlUSmallInt = 78;
+pub const SQL_POS_OPERATIONS: SqlUSmallInt = 79;
+pub const SQL_FILE_USAGE: SqlUSmallInt = 84;
+pub const SQL_MAX_INDEX_SIZE: SqlUSmallInt = 102;
+pub const SQL_MAX_ROW_SIZE_INCLUDES_LONG: SqlUSmallInt = 103;
+pub const SQL_CATALOG_LOCATION: SqlUSmallInt = 114;
+pub const SQL_ACTIVE_ENVIRONMENTS: SqlUSmallInt = 116;
+pub const SQL_ALTER_DOMAIN: SqlUSmallInt = 117;
+pub const SQL_DATETIME_LITERALS: SqlUSmallInt = 119;
+pub const SQL_CONVERT_INTERVAL_DAY_TIME: SqlUSmallInt = 123;
+pub const SQL_CONVERT_INTERVAL_YEAR_MONTH: SqlUSmallInt = 124;
+pub const SQL_CREATE_CHARACTER_SET: SqlUSmallInt = 128;
+pub const SQL_CREATE_COLLATION: SqlUSmallInt = 129;
+pub const SQL_CREATE_DOMAIN: SqlUSmallInt = 130;
+pub const SQL_CREATE_SCHEMA: SqlUSmallInt = 131;
+pub const SQL_CREATE_TABLE: SqlUSmallInt = 132;
+pub const SQL_CREATE_TRANSLATION: SqlUSmallInt = 133;
+pub const SQL_DROP_ASSERTION: SqlUSmallInt = 136;
+pub const SQL_DROP_CHARACTER_SET: SqlUSmallInt = 137;
+pub const SQL_DROP_COLLATION: SqlUSmallInt = 138;
+pub const SQL_DROP_DOMAIN: SqlUSmallInt = 139;
+pub const SQL_DROP_SCHEMA: SqlUSmallInt = 140;
+pub const SQL_DROP_TABLE: SqlUSmallInt = 141;
+pub const SQL_DROP_TRANSLATION: SqlUSmallInt = 142;
+pub const SQL_DROP_VIEW: SqlUSmallInt = 143;
+pub const SQL_INDEX_KEYWORDS: SqlUSmallInt = 148;
+pub const SQL_INFO_SCHEMA_VIEWS: SqlUSmallInt = 149;
+pub const SQL_ODBC_INTERFACE_CONFORMANCE: SqlUSmallInt = 152;
+pub const SQL_STANDARD_CLI_CONFORMANCE: SqlUSmallInt = 166;
+pub const SQL_AGGREGATE_FUNCTIONS: SqlUSmallInt = 169;
+pub const SQL_INSERT_STATEMENT: SqlUSmallInt = 172;
+pub const SQL_CONVERT_GUID: SqlUSmallInt = 173;
+pub const SQL_COLLATION_SEQ: SqlUSmallInt = 10004;
+pub const SQL_MAX_ASYNC_CONCURRENT_STATEMENTS: SqlUSmallInt = 10022;
+// Wide conversion targets, `SQL_CREATE_VIEW`, and the SQL-92 capability masks
+// complete the ODBC 3.x conversion/supported-SQL surface (msodbcsql answers all
+// of these in `SQLGetInfoTable`).
+pub const SQL_CONVERT_WCHAR: SqlUSmallInt = 122;
+pub const SQL_CONVERT_WLONGVARCHAR: SqlUSmallInt = 125;
+pub const SQL_CONVERT_WVARCHAR: SqlUSmallInt = 126;
+pub const SQL_CREATE_VIEW: SqlUSmallInt = 134;
+pub const SQL_SQL92_DATETIME_FUNCTIONS: SqlUSmallInt = 155;
+pub const SQL_SQL92_FOREIGN_KEY_DELETE_RULE: SqlUSmallInt = 156;
+pub const SQL_SQL92_FOREIGN_KEY_UPDATE_RULE: SqlUSmallInt = 157;
+pub const SQL_SQL92_GRANT: SqlUSmallInt = 158;
+pub const SQL_SQL92_NUMERIC_VALUE_FUNCTIONS: SqlUSmallInt = 159;
+pub const SQL_SQL92_PREDICATES: SqlUSmallInt = 160;
+pub const SQL_SQL92_RELATIONAL_JOIN_OPERATORS: SqlUSmallInt = 161;
+pub const SQL_SQL92_REVOKE: SqlUSmallInt = 162;
+pub const SQL_SQL92_ROW_VALUE_CONSTRUCTOR: SqlUSmallInt = 163;
+pub const SQL_SQL92_STRING_FUNCTIONS: SqlUSmallInt = 164;
+pub const SQL_SQL92_VALUE_EXPRESSIONS: SqlUSmallInt = 165;
+// Driver-Manager-owned information types: the DM answers these before the call
+// reaches the driver, so the driver core returns HY096 as a backstop.
+pub const SQL_DRIVER_HDBC: SqlUSmallInt = 3;
+pub const SQL_DRIVER_HENV: SqlUSmallInt = 4;
+pub const SQL_DRIVER_HSTMT: SqlUSmallInt = 5;
+pub const SQL_DRIVER_HLIB: SqlUSmallInt = 76;
+pub const SQL_DRIVER_HDESC: SqlUSmallInt = 135;
+pub const SQL_DRIVER_AWARE_POOLING_SUPPORTED: SqlUSmallInt = 10024;
+
 // SQLGetInfo return values.
 pub const SQL_AM_NONE: u32 = 0;
 pub const SQL_BRC_EXPLICIT: u32 = 0x0000_0002;
@@ -390,6 +507,7 @@ pub const SQL_U_UNION_ALL: u32 = 0x0000_0002;
 pub const SQL_FD_FETCH_NEXT: u32 = 0x0000_0001;
 pub const SQL_SCCO_READ_ONLY: u32 = 0x0000_0001;
 pub const SQL_OAC_LEVEL2: u16 = 0x0002;
+pub const SQL_OSCC_NOT_COMPLIANT: u16 = 0x0000;
 pub const SQL_OSC_CORE: u16 = 0x0001;
 pub const SQL_CB_CLOSE: u16 = 1;
 /// `SQL_SQL_CONFORMANCE`: entry-level SQL-92, matching msodbcsql18.
@@ -429,6 +547,16 @@ pub const SQL_TXN_ISOLATION_OPTION_SPT: u32 = SQL_TXN_READ_UNCOMMITTED
     | SQL_TXN_SS_SNAPSHOT;
 pub const SQL_GD_ANY_COLUMN: u32 = 0x00000001;
 pub const SQL_GD_ANY_ORDER: u32 = 0x00000002;
+pub const SQL_GD_BLOCK: u32 = 0x00000004;
+pub const SQL_GD_BOUND: u32 = 0x00000008;
+pub const SQL_GD_OUTPUT_PARAMS: u32 = 0x00000010;
+/// `SQL_GETDATA_EXTENSIONS`: none of the extensions is implemented (AB#49810).
+/// `SQLGetData` reads only unbound columns, in increasing order and after every
+/// bound column, and only with a one-row rowset; `SQLBindParameter` refuses
+/// streamed output parameters. Set a bit only together with the behavior it
+/// names: `get_data.rs`'s `getdata_extensions_*` tests and `bind_param.rs`'s
+/// `streamed_output_directions_are_refused` pin each refusal.
+pub const SQL_GETDATA_EXTENSIONS_SUPPORTED: u32 = 0;
 pub const SQL_ASYNC_DBC_NOT_CAPABLE: u32 = 0x00000000;
 pub const SQL_ASYNC_NOTIFICATION_NOT_CAPABLE: u32 = 0x00000000;
 /// `SQL_PARAM_ARRAY_ROW_COUNTS`: one rolled-up `SQLRowCount` for the whole
@@ -477,15 +605,16 @@ pub const SQL_GUID: SqlSmallInt = -11;
 pub const SQL_SS_TIME2: SqlSmallInt = -154;
 pub const SQL_SS_TIMESTAMPOFFSET: SqlSmallInt = -155;
 
-/// Header of the `SQL_SS_VECTOR` client buffer that precedes the element array.
-///
-/// Only its size participates in the `ParameterSize` <-> dimension conversion,
-/// so the fields are never read directly.
+pub const SQL_COPT_SS_VECTOR_TYPE_SUPPORT: SqlInteger = 1405;
+pub const SQL_CA_SS_VECTOR_DIMENSION: SqlUSmallInt = 1239;
+
+/// msodbcsql's SQL_SS_VECTOR_STRUCT; both base types use float32 application data.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SqlSsVectorLayout {
-    pub(crate) dimensions: u32,
-    pub(crate) base_type: u8,
-    pub(crate) reserved: [u8; 3],
+    pub(crate) dimensions: SqlSmallInt,
+    pub(crate) base_type: SqlInteger,
+    pub(crate) data: *mut f32,
 }
 
 /// Client-side element width of a `SQL_SS_VECTOR` buffer.
@@ -581,6 +710,9 @@ pub const SQL_SS_UDT: SqlSmallInt = -151;
 pub const SQL_SS_XML: SqlSmallInt = -152;
 pub const SQL_SS_TABLE: SqlSmallInt = -153;
 pub const SQL_SS_VECTOR: SqlSmallInt = -156;
+pub const SQL_SS_JSON: SqlSmallInt = -157;
+pub const SQL_DESC_LITERAL_PREFIX: SqlUSmallInt = 27;
+pub const SQL_DESC_LITERAL_SUFFIX: SqlUSmallInt = 28;
 
 /// Start of the driver-specific SQL type id range (`odbc/sqlsrv.h`). It is -80,
 /// not -150: the SS ids above sit well below it, so msodbcsql maps the ones it
@@ -628,6 +760,9 @@ pub const SQL_C_SS_VECTOR: SqlSmallInt = SQL_C_TYPES_EXTENDED + 2; // 0x4002
 // The 13 ODBC 3.x interval C types occupy a contiguous range, 101..=113, and the
 // matching `SQL_INTERVAL_*` SQL types share those values.
 pub const SQL_C_INTERVAL_YEAR: SqlSmallInt = 101;
+pub const SQL_C_INTERVAL_SECOND: SqlSmallInt = 106;
+pub const SQL_C_INTERVAL_DAY_TO_SECOND: SqlSmallInt = 110;
+pub const SQL_C_INTERVAL_HOUR_TO_SECOND: SqlSmallInt = 112;
 pub const SQL_C_INTERVAL_MINUTE_TO_SECOND: SqlSmallInt = 113;
 // The interval SQL types share the C type values above.
 pub const SQL_INTERVAL_YEAR: SqlSmallInt = 101;
@@ -639,6 +774,15 @@ pub const SQL_CA_SS_UDT_CATALOG_NAME: SqlUSmallInt = 1218;
 pub const SQL_CA_SS_UDT_SCHEMA_NAME: SqlUSmallInt = 1219;
 pub const SQL_CA_SS_UDT_TYPE_NAME: SqlUSmallInt = 1220;
 pub const SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME: SqlUSmallInt = 1221;
+// Table-valued-parameter (and generic user-type) name descriptor fields. A TVP
+// carries its three-part catalog/schema/type name in these, distinct from the
+// UDT-specific trio above; both resolve to the same server type identity.
+pub const SQL_CA_SS_CATALOG_NAME: SqlUSmallInt = 1225;
+pub const SQL_CA_SS_SCHEMA_NAME: SqlUSmallInt = 1226;
+pub const SQL_CA_SS_TYPE_NAME: SqlUSmallInt = 1227;
+// IRD header fields (`RecNumber = 0`), not SQLColAttribute fields.
+pub const SQL_CA_SS_DATA_CLASSIFICATION: SqlUSmallInt = 1237;
+pub const SQL_CA_SS_DATA_CLASSIFICATION_VERSION: SqlUSmallInt = 1238;
 
 // ---- SQLColAttribute field identifiers --------------------------------------
 // The low-numbered ids are the ODBC 3.x descriptor fields that double as the
@@ -652,6 +796,7 @@ pub const SQL_DESC_AUTO_UNIQUE_VALUE: SqlUSmallInt = 11;
 pub const SQL_DESC_CASE_SENSITIVE: SqlUSmallInt = 12;
 pub const SQL_DESC_SEARCHABLE: SqlUSmallInt = 13;
 pub const SQL_DESC_TYPE_NAME: SqlUSmallInt = 14;
+pub const SQL_DESC_LOCAL_TYPE_NAME: SqlUSmallInt = 29;
 pub const SQL_DESC_TABLE_NAME: SqlUSmallInt = 15;
 pub const SQL_DESC_SCHEMA_NAME: SqlUSmallInt = 16;
 pub const SQL_DESC_CATALOG_NAME: SqlUSmallInt = 17;
@@ -774,10 +919,8 @@ pub const SQL_INSENSITIVE: SqlULen = 1;
 pub const SQL_SC_UNIQUE: SqlULen = 2;
 /// `SQL_ATTR_RETRIEVE_DATA` default: data is retrieved on fetch.
 pub const SQL_RD_ON: SqlULen = 1;
-/// Value msodbcsql substitutes for any non-zero `SQL_ATTR_MAX_LENGTH` request,
-/// reporting `01S02`. The cap is cosmetic on both drivers: a value longer than
-/// this is still returned whole.
-pub const MSODBCSQL_MAX_LENGTH: SqlULen = 8000;
+/// Smallest nonzero `SQL_ATTR_MAX_LENGTH` accepted by msodbcsql.
+pub const MIN_TEXT_SIZE: SqlULen = 8000;
 /// Largest `SQL_ATTR_QUERY_TIMEOUT` msodbcsql accepts; larger requests are
 /// clamped to it and reported with `01S02` (`MAX_QUERY_TIMEOUT`,
 /// msodbcsql `sqlcmisc.cpp:3988`).

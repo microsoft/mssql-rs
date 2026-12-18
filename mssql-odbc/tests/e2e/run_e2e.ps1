@@ -15,6 +15,37 @@
 # Requires: Administrator privileges (writes to HKLM).
 # Usage: .\run_e2e.ps1 [-Release] [-Retries N] [-Coverage] [-CoverageOutput PATH]
 #                      [-CompareWithMsodbcsql] [-MsodbcsqlDll PATH]
+#                      [-FilterTests REGEX] [-MtProfile pr|weekly]
+#                      [-MtDumpDir PATH]
+#                      [-BuildJobs N] [-TestJobs N]
+#                      [-BuildOnly -OutDir PATH | -SkipBuild]
+#
+# -BuildJobs bounds parallel C++ build processes (default: 1).
+# -TestJobs bounds parallel CTest entries per driver leg (default: 1).
+# The driver legs remain sequential; CTest enforces shared-resource exclusions.
+# -BuildOnly -OutDir PATH stages a relocatable build/ drop without running tests
+# or registering drivers. Download its contents into this directory and run
+# -SkipBuild to reuse the driver and tests without Cargo or a C++ compiler.
+#
+# -MtProfile selects how the ODBC_TEST_F concurrent variants run (ctest
+# registers them as a separate <name>_mt entry per converted executable), as in
+# run_e2e.sh --mt-profile:
+#   pr       (default) every ctest entry except those labelled mt_weekly;
+#            concurrent variants in /SharedDbc only, at the harness default of
+#            2 threads x 1 iteration. The other modes cost more PR time than
+#            they catch at that size.
+#   weekly   only the <name>_mt entries, 16 x 25, every mode; the only profile
+#            that runs mt_weekly entries.
+# weekly ignores -Retries (an intermittent failure is what it looks for) and
+# leaves evidence in -MtDumpDir (default build\mt-dumps): a minidump from
+# the watchdog for a hang, and from the test process itself for a crash or
+# abort(). Crashes end the process there because the profile sets
+# GTEST_CATCH_EXCEPTIONS=0. With
+# -CompareWithMsodbcsql the msodbcsql leg runs at 2 x 1: it checks that the tests
+# suit the modes, not msodbcsql's thread safety. Unlike on unixODBC, /SharedStmt
+# stays in: the Windows Driver Manager serializes diagnostic calls with the
+# others on a handle. Already-set MSSQL_ODBC_MT_THREADS, MSSQL_ODBC_MT_ITERS and
+# MSSQL_ODBC_MT_SKIP_MODES ("none" skips nothing) override a profile.
 #
 # -Retries N reruns each failing test up to N extra times (ctest
 # --repeat until-pass:N+1). A test that passes on any attempt counts as a
@@ -57,13 +88,43 @@ param(
     [string]$CoverageOutput = "",
     [switch]$CompareWithMsodbcsql,
     [string]$MsodbcsqlDll = "",
+    [string]$FilterTests = "",
     # Optional ctest name-exclusion regex (ctest -E). Empty by default: the Windows
     # driver gaps tracked in AB#46973 (get_type_info_test, driver_connect_test) are
     # fixed, so the full suite runs on Windows. Pass -ExcludeTests '<regex>' to skip.
-    [string]$ExcludeTests = ''
+    [string]$ExcludeTests = '',
+    [ValidateSet('pr', 'weekly')]
+    [string]$MtProfile = 'pr',
+    [string]$MtDumpDir = '',
+    [ValidateRange(1, 64)]
+    [int]$BuildJobs = 1,
+    [ValidateRange(1, 64)]
+    [int]$TestJobs = 1,
+    [switch]$BuildOnly,
+    [string]$OutDir = '',
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($BuildOnly -and $PSVersionTable.PSVersion.Major -lt 7) {
+    throw "-BuildOnly requires PowerShell 7 or later; run this script with pwsh."
+}
+if ($BuildOnly -and $Release) {
+    throw "-BuildOnly cannot be combined with -Release; prebuilt drops require a debug driver with symbols."
+}
+if ($BuildOnly -and ($SkipBuild -or $Coverage -or $CompareWithMsodbcsql)) {
+    throw "-BuildOnly cannot be combined with -SkipBuild, -Coverage, or -CompareWithMsodbcsql."
+}
+if ($BuildOnly -ne [bool]$OutDir) {
+    throw "-BuildOnly and -OutDir must be supplied together."
+}
+if ($SkipBuild -and $Coverage) {
+    throw "-SkipBuild cannot be combined with -Coverage; coverage requires an instrumented build."
+}
+if ($SkipBuild -and $Release) {
+    throw "-SkipBuild cannot be combined with -Release; the prebuilt drop determines the driver build."
+}
 
 $ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $OdbcCrateDir = Resolve-Path (Join-Path $ScriptDir "..\..")
@@ -293,9 +354,88 @@ function Restore-Registration {
     $script:Registered = $false
 }
 
+# ---------------------------------------------------------------------------
+# -MtProfile (see the header). Environment set here is restored on exit, like
+# the registry, so a dot-sourced or repeated run starts clean.
+# ---------------------------------------------------------------------------
+$script:MtStress = $MtProfile -ne 'pr'
+$script:MtEnvNames = @('MSSQL_ODBC_MT_THREADS', 'MSSQL_ODBC_MT_ITERS', 'MSSQL_ODBC_MT_SKIP_MODES',
+                       'MSSQL_ODBC_MT_DUMP_DIR', 'GTEST_CATCH_EXCEPTIONS')
+$script:MtSavedEnv = @{}
+$script:MsLegEnv = @{}
+
+function Set-MtProfile {
+    foreach ($name in $script:MtEnvNames) {
+        $script:MtSavedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    if (-not $script:MtStress -and -not $env:MSSQL_ODBC_MT_SKIP_MODES) {
+        $env:MSSQL_ODBC_MT_SKIP_MODES = 'CrossThread,SharedEnv,SharedStmt'
+    }
+    if ($script:MtStress) {
+        if (-not $env:MSSQL_ODBC_MT_THREADS) { $env:MSSQL_ODBC_MT_THREADS = '16' }
+        if (-not $env:MSSQL_ODBC_MT_ITERS) { $env:MSSQL_ODBC_MT_ITERS = '25' }
+        if (-not $script:MtDumpDir) { $script:MtDumpDir = Join-Path $ScriptDir 'build\mt-dumps' }
+        New-Item -ItemType Directory -Force -Path $script:MtDumpDir | Out-Null
+        $script:MtDumpDir = (Resolve-Path $script:MtDumpDir).Path
+        $env:MSSQL_ODBC_MT_DUMP_DIR = $script:MtDumpDir
+        # A crash ends the process (instead of becoming a test failure) and leaves
+        # a minidump in MSSQL_ODBC_MT_DUMP_DIR; see odbc_concurrent_test.h.
+        $env:GTEST_CATCH_EXCEPTIONS = '0'
+        $script:MsLegEnv = @{ MSSQL_ODBC_MT_THREADS = '2'; MSSQL_ODBC_MT_ITERS = '1' }
+        if ($Retries -gt 0) {
+            Write-Host "-MtProfile $MtProfile ignores -Retries ${Retries}: an intermittent failure is the signal."
+            $script:Retries = 0
+        }
+    }
+    $threadsShown = if ($env:MSSQL_ODBC_MT_THREADS) { $env:MSSQL_ODBC_MT_THREADS } else { '2' }
+    $itersShown = if ($env:MSSQL_ODBC_MT_ITERS) { $env:MSSQL_ODBC_MT_ITERS } else { '1' }
+    Write-Host "MT profile: $MtProfile (threads=$threadsShown iterations=$itersShown skip_modes='$($env:MSSQL_ODBC_MT_SKIP_MODES)')"
+    if ($script:MtStress) { Write-Host "MT dumps: $($script:MtDumpDir)" }
+}
+
+function Restore-MtProfile {
+    foreach ($name in $script:MtSavedEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $script:MtSavedEnv[$name], 'Process')
+    }
+}
+
+# A minidump names no binaries, so once the agent is gone it cannot be read
+# without the exact builds that produced it. When a stress run left dumps, copy
+# the Rust driver and every executable an <name>_mt entry runs, each with its
+# PDB, into <dump dir>\symbols (msodbcsql's symbols come from the public symbol
+# server).
+function Save-MtSymbols([string]$DriverDll) {
+    if (-not $script:MtStress -or -not (Test-Path $script:MtDumpDir)) { return }
+    if (-not (Get-ChildItem -Path $script:MtDumpDir -Filter '*.dmp' -File -ErrorAction SilentlyContinue)) { return }
+    $symbols = Join-Path $script:MtDumpDir 'symbols'
+    New-Item -ItemType Directory -Force -Path $symbols | Out-Null
+    $binaries = @()
+    if ($DriverDll) { $binaries += $DriverDll }
+    $buildDir = Join-Path $ScriptDir 'build'
+    if (Test-Path $buildDir) {
+        Push-Location $buildDir
+        try {
+            # Take each executable from its CTest command: several entries can
+            # share one binary whose name differs from the test name.
+            $tests = (ctest --show-only=json-v1 -L mt -C Debug 2>$null | Out-String | ConvertFrom-Json).tests
+        } finally {
+            Pop-Location
+        }
+        $binaries += @($tests | Where-Object { $_.command } | ForEach-Object { $_.command[0] }) |
+            Select-Object -Unique
+    }
+    foreach ($binary in $binaries) {
+        foreach ($file in @($binary, [IO.Path]::ChangeExtension($binary, '.pdb'))) {
+            if (Test-Path $file) { Copy-Item -Path $file -Destination $symbols -Force }
+        }
+    }
+    Write-Host "MT dumps: copied $((Get-ChildItem $symbols -File).Count) binaries and PDBs to $symbols"
+}
+
 # Run the (already-built) ctest suite, writing JUnit XML to $JunitName inside
-# the build dir. Returns ctest's exit code without aborting the script.
-function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName, [string]$RustDriverDll) {
+# the build dir. $LegEnv holds environment for this leg only. Returns ctest's
+# exit code without aborting the script.
+function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName, [string]$RustDriverDll, [hashtable]$LegEnv = @{}) {
     Write-Host ""
     Write-Host "=== Running e2e tests against $Label ==="
     Write-Host "ODBC_TEST_DRIVER=$DriverName"
@@ -303,8 +443,34 @@ function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName
     $prevTarget = $env:ODBC_TEST_TARGET
     $prevDriver = $env:ODBC_TEST_DRIVER
     $prevDll = $env:MSSQL_ODBC_DLL
+    $prevLegEnv = @{}
+    foreach ($name in $LegEnv.Keys) {
+        $prevLegEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, $LegEnv[$name], 'Process')
+    }
+    if ($LegEnv.Count -gt 0) {
+        Write-Host "Leg environment: $(($LegEnv.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')"
+    }
     try {
-        $ctestArgs = @('--output-on-failure', '-C', 'Debug', '--output-junit', $JunitName)
+        $ctestArgs = @('--output-on-failure', '-C', 'Debug', '--parallel', "$TestJobs",
+                       '--output-junit', $JunitName)
+        if ($env:ODBC_E2E_FULL_TEST_OUTPUT -eq '1') {
+            $ctestArgs += @('--test-output-size-passed', '0')
+        }
+        if ($script:MtStress) {
+            # The watchdog ends a hung phase after MSSQL_ODBC_MT_TIMEOUT_SECONDS;
+            # this only bounds an entry whose many phases all progress slowly.
+            $ctestArgs += @('-L', 'mt', '--timeout', '10800')
+            # Set-MtProfile created it, but a dump directory inside build\ is gone
+            # if Remove-IncompatibleCMakeBuildTree deleted the tree since.
+            New-Item -ItemType Directory -Force -Path $script:MtDumpDir | Out-Null
+        }
+        if ($MtProfile -ne 'weekly') {
+            $ctestArgs += @('-LE', 'mt_weekly')
+        }
+        if ($FilterTests) {
+            $ctestArgs += @('-R', $FilterTests)
+        }
         if ($Retries -gt 0) {
             $ctestArgs += @('--repeat', "until-pass:$($Retries + 1)")
         }
@@ -318,13 +484,17 @@ function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName
         # ODBC_TEST_DRIVER selects the driver by name in the connection string.
         $env:ODBC_TEST_TARGET = $Label
         $env:ODBC_TEST_DRIVER = $DriverName
-        # dll_unload_stress_test loads the driver directly with LoadLibrary to
-        # exercise free-then-unload (AB#47831), so it needs a path rather than a
-        # registered name and skips without one. Set only for the Rust leg: the
-        # runtime whose teardown it guards is ours, so pointing it at the
-        # reference driver would test nothing. Skipping on the msodbcsql leg is
-        # parity-neutral — parity_report.py classifies a SKIP on either side as
-        # "skipped (not compared)".
+        # dll_unload_stress_test and trace_rotation_test load the driver directly
+        # with LoadLibrary — the former to exercise free-then-unload (AB#47831),
+        # the latter because the file trace sink reads its configuration once per
+        # driver load (AB#48091). Both need a path rather than a registered name
+        # and skip without one. Set only for the Rust leg: the runtime teardown
+        # and the MSSQL_TDS_TRACE_* configuration are both specific to this
+        # driver, so there is nothing for the harness to point at on the
+        # reference leg. Both link a skip-aware main that exits 77 on a
+        # fully-skipped run, so ctest records a skip and parity_report.py
+        # classifies the pair as "skipped (not compared)" rather than scoring an
+        # uncompared test as PASS/PASS.
         $env:MSSQL_ODBC_DLL = $RustDriverDll
         if ($RustDriverDll) {
             Write-Host "MSSQL_ODBC_DLL=$RustDriverDll"
@@ -337,6 +507,9 @@ function Invoke-CtestRun([string]$Label, [string]$JunitName, [string]$DriverName
         $env:ODBC_TEST_TARGET = $prevTarget
         $env:ODBC_TEST_DRIVER = $prevDriver
         $env:MSSQL_ODBC_DLL = $prevDll
+        foreach ($name in $prevLegEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $prevLegEnv[$name], 'Process')
+        }
         Pop-Location
     }
 }
@@ -534,7 +707,6 @@ function Initialize-DevSqlEnv {
     if (-not $reachable) { return }
 
     $env:ODBC_TEST_SERVER = 'localhost'
-    if (-not $env:ODBC_TEST_UID) { $env:ODBC_TEST_UID = 'sa' }
     if (-not $env:ODBC_TEST_TRUST_CERT) { $env:ODBC_TEST_TRUST_CERT = 'Yes' }
 
     if (-not $env:ODBC_TEST_PWD) {
@@ -553,7 +725,13 @@ function Initialize-DevSqlEnv {
     }
 
     if ($env:ODBC_TEST_PWD) {
+        # Default the SQL login only once a password exists; a UID without one
+        # makes the fixture attempt SQL auth with an empty password.
+        if (-not $env:ODBC_TEST_UID) { $env:ODBC_TEST_UID = 'sa' }
         Write-Host "Auto-detected dev SQL Server at localhost:1433 ($($env:ODBC_TEST_UID) login)"
+    } elseif ($env:ODBC_TEST_UID) {
+        Write-Host "Warning: SQL Server detected on localhost:1433 but no password found for ODBC_TEST_UID=$($env:ODBC_TEST_UID)."
+        Write-Host "  Set SQL_PASSWORD or ODBC_TEST_PWD, or unset ODBC_TEST_UID to use integrated auth."
     } else {
         # Without a password the fixture falls back to Trusted_Connection, which
         # is a valid local setup — warn rather than fail.
@@ -614,7 +792,49 @@ function Remove-IncompatibleCMakeBuildTree([string]$BuildDir) {
     }
 }
 
+function Export-PrebuiltTests([string]$DriverPath, [string]$Destination) {
+    $buildDir = Join-Path $ScriptDir "build"
+    $destinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+    if (Test-Path $destinationPath) {
+        throw "Prebuilt output directory already exists: $destinationPath"
+    }
+    if (-not (Test-Path (Join-Path $buildDir "CTestTestfile.cmake") -PathType Leaf)) {
+        throw "CTest registration not found in $buildDir"
+    }
+
+    $drop = Join-Path $destinationPath "build"
+    New-Item -ItemType Directory -Path $drop -Force | Out-Null
+    $binaries = Join-Path $drop "Debug"
+    New-Item -ItemType Directory -Path $binaries | Out-Null
+    Get-ChildItem (Join-Path $buildDir "Debug") -File |
+        Where-Object Extension -In @('.exe', '.dll', '.pdb') |
+        Copy-Item -Destination $binaries
+    Copy-Item $DriverPath (Join-Path $drop "Debug\mssqlodbc.dll")
+    $driverPdb = [IO.Path]::ChangeExtension($DriverPath, '.pdb')
+    if (-not (Test-Path $driverPdb -PathType Leaf)) {
+        throw "Driver symbols not found: $driverPdb"
+    }
+    Copy-Item $driverPdb (Join-Path $drop "Debug\mssqlodbc.pdb")
+
+    # Keep CMake's generated filters and properties, but resolve binary paths at
+    # CTest load time. Do not ship the machine-specific cache or build system.
+    $buildPrefix = $buildDir.Replace('\', '/') + '/'
+    foreach ($testfile in Get-ChildItem $buildDir -Filter CTestTestfile.cmake -Recurse -File) {
+        $relative = [IO.Path]::GetRelativePath($buildDir, $testfile.FullName)
+        $target = Join-Path $drop $relative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        $content = [IO.File]::ReadAllText($testfile.FullName)
+        $content = $content.Replace($buildPrefix, '${ODBC_E2E_BUILD_DIR}/', [StringComparison]::OrdinalIgnoreCase)
+        $root = [IO.Path]::GetRelativePath((Split-Path -Parent $target), $drop).Replace('\', '/')
+        $content = 'set(ODBC_E2E_BUILD_DIR "${CMAKE_CURRENT_LIST_DIR}/' +
+            $root + '")' + "`n" + $content
+        [IO.File]::WriteAllText($target, $content)
+    }
+    Write-Host "Staged prebuilt driver, tests, and symbols in $destinationPath"
+}
+
 try {
+    if (-not $BuildOnly) { Set-MtProfile }
     if ($Retries -gt 0) {
         Write-Host "Retries enabled: each failing test reruns up to $Retries time(s)."
     }
@@ -623,21 +843,35 @@ try {
         Enable-CoverageInstrumentation
     }
 
-    Initialize-DevSqlEnv
+    if (-not $BuildOnly) { Initialize-DevSqlEnv }
 
-    Write-Host "=== Building mssql-odbc ($BuildType) ==="
-    Push-Location $OdbcCrateDir
-    try {
-        if ($Release) {
-            Invoke-Checked "cargo build --release" { cargo build --release }
-        } else {
-            Invoke-Checked "cargo build" { cargo build }
+    if ($SkipBuild) {
+        $DriverPath = Join-Path $ScriptDir "build\Debug\mssqlodbc.dll"
+        foreach ($file in @($DriverPath, (Join-Path $ScriptDir "build\CTestTestfile.cmake"))) {
+            if (-not (Test-Path $file -PathType Leaf)) {
+                throw "Prebuilt artifact file not found: $file"
+            }
         }
-    } finally {
-        Pop-Location
+        $DriverPath = (Resolve-Path $DriverPath).Path
+        Write-Host "=== Reusing prebuilt driver and e2e tests (-SkipBuild) ==="
+    } else {
+        Write-Host "=== Building mssql-odbc ($BuildType) ==="
+        Push-Location $OdbcCrateDir
+        try {
+            if ($Release) {
+                Invoke-Checked "cargo build --release --features e2e-test-client-code-page" {
+                    cargo build --release --features e2e-test-client-code-page
+                }
+            } else {
+                Invoke-Checked "cargo build --features e2e-test-client-code-page" {
+                    cargo build --features e2e-test-client-code-page
+                }
+            }
+        } finally {
+            Pop-Location
+        }
+        $DriverPath = & (Join-Path $OdbcCrateDir "scripts\finalize-artifact.ps1") -BuildProfile $BuildType
     }
-
-    $DriverPath = & (Join-Path $OdbcCrateDir "scripts\finalize-artifact.ps1") -BuildProfile $BuildType
     Write-Host "Rust driver: $DriverPath"
 
     if ($Coverage) {
@@ -650,7 +884,7 @@ try {
 
     # Snapshot our own registration (if a Rust driver is already installed under
     # the same name) so it can be restored on exit.
-    Save-OriginalRegistration
+    if (-not $BuildOnly) { Save-OriginalRegistration }
 
     # Resolve the reference driver for comparison mode from its own registration.
     $RefDriverPath = $null
@@ -679,26 +913,33 @@ try {
         Write-Host "Reference driver (msodbcsql): $RefDriverPath"
     }
 
-    Write-Host ""
-    Write-Host "=== Configuring e2e tests (CMake) ==="
     Initialize-CMake
-    Remove-IncompatibleCMakeBuildTree (Join-Path $ScriptDir "build")
-    Push-Location $ScriptDir
-    try {
+    if (-not $SkipBuild) {
+        Write-Host ""
+        Write-Host "=== Configuring e2e tests (CMake) ==="
+        Remove-IncompatibleCMakeBuildTree (Join-Path $ScriptDir "build")
+        Push-Location $ScriptDir
         try {
-            Invoke-Checked "CMake configure" {
-                cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DODBC_E2E_FORCE_UNICODE=ON
-            }
+            try {
+                Invoke-Checked "CMake configure" {
+                    cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DODBC_E2E_FORCE_UNICODE=ON
+                }
 
-            Write-Host ""
-            Write-Host "=== Building e2e tests ==="
-            Invoke-Checked "CMake build" { cmake --build build --config Debug }
-        } catch {
-            Write-FailureDiagnostics "CMake configure/build failed"
-            throw
+                Write-Host ""
+                Write-Host "=== Building e2e tests ($BuildJobs parallel jobs) ==="
+                Invoke-Checked "CMake build" { cmake --build build --config Debug --parallel $BuildJobs }
+            } catch {
+                Write-FailureDiagnostics "CMake configure/build failed"
+                throw
+            }
+        } finally {
+            Pop-Location
         }
-    } finally {
-        Pop-Location
+    }
+
+    if ($BuildOnly) {
+        Export-PrebuiltTests $DriverPath $OutDir
+        return
     }
 
     $BuildDir  = Join-Path $ScriptDir "build"
@@ -738,7 +979,7 @@ try {
     if ($MsodbcsqlDll) {
         Set-MsodbcsqlOverride $RefDriverPath
     }
-    $MsExit = Invoke-CtestRun "msodbcsql" "junit-msodbcsql.xml" $MsodbcsqlName
+    $MsExit = Invoke-CtestRun "msodbcsql" "junit-msodbcsql.xml" $MsodbcsqlName "" $script:MsLegEnv
     Assert-TestsExecuted $MsJunit "msodbcsql"
 
     $parity = Write-ParityReport $RustJunit $MsJunit
@@ -757,5 +998,10 @@ try {
     Write-Host "=== Both runs passed with full parity ==="
 }
 finally {
-    Restore-Registration
+    if (-not $BuildOnly) {
+        # Best effort: a failure here must not skip restoring the registry.
+        try { Save-MtSymbols $DriverPath } catch { Write-Warning "Could not save MT symbols: $_" }
+        Restore-MtProfile
+        Restore-Registration
+    }
 }

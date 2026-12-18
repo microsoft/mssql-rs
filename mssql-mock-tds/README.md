@@ -1,311 +1,313 @@
-# Mock TDS Server
+<!--
+Rendered as the mssql-mock-tds README on crates.io (auto-detected by Cargo).
+Changes appear with the next crate release. Keep content user-facing and links
+absolute. The docs.rs API reference is generated from Rust source separately.
+-->
 
-A mock TDS (Tabular Data Stream) server implementation for testing TDS clients without requiring an actual SQL Server instance. This crate provides both a library and a CLI.
+# mssql-mock-tds
 
-## Overview
-
-This crate provides a lightweight mock server that implements enough of the TDS protocol to test client connectivity, authentication, and query execution. It's designed specifically for testing the `mssql-tds` client implementation with configurable query responses.
+A mock TDS server, available as a Rust library and CLI, for testing SQL Server
+clients without a SQL Server instance. Returns configured TDS responses; it does
+not execute SQL or validate database semantics. Use only in test environments,
+not as a database or authentication service.
 
 ## Features
 
-- ✅ **PreLogin negotiation** - Handles PreLogin packets and signals encryption support
-- ✅ **TLS encryption (TDS 7.4)** - Supports optional TLS with wrapped TDS packets
-- ✅ **Strict TLS (TDS 8.0)** - Supports strict TLS mode where TLS starts immediately
-- ✅ **Login7 authentication** - Accepts login requests and sends LoginAck responses
-- ✅ **Packet size negotiation** - Properly negotiates packet size via EnvChange tokens
-- ✅ **Database collation** - Returns collation information via EnvChange tokens
-- ✅ **Database context** - Signals database name via EnvChange tokens
-- ✅ **Flexible query execution** - Register custom queries with their expected responses
-- ✅ **Multiple data types** - Support for TinyInt, SmallInt, Int, BigInt
-- ✅ **NULL values** - Properly serializes NULL values in result sets
-- ✅ **Result set parsing** - Correctly formats ColMetadata and Row tokens
-- ✅ **Multiple queries** - Can handle multiple sequential queries on same connection
-- ✅ **Connection reuse** - Supports multiple connections sequentially
-- ❌ **String data types** - VARCHAR, NVARCHAR not yet supported
+- **Connection setup:** PreLogin and Login7, with database, collation, and
+  4096-byte packet-size ENVCHANGE responses.
+- **TLS:** TLS 1.2 for PreLogin-wrapped TDS 7.4; strict TDS 8.0 uses the
+  host's supported TLS versions. SQL Server requires
+  [TDS 8.0 for TLS 1.3](https://learn.microsoft.com/en-us/sql/relational-databases/security/networking/tls-1-3).
+- **Authentication testing:** username/password and FedAuth login flows,
+  including received-token inspection; credentials are not validated.
+- **Custom results:** register query responses with column metadata and rows.
+- **Data types:** `tinyint`, `smallint`, `int`, `bigint`, `nvarchar`, and chunked
+  `nvarchar(max)`, `varchar(max)`, and `varbinary(max)` values, including NULLs.
+- **Fault injection:** response delays, informational messages, errors, and
+  raw data-classification tokens through the library API.
+- **Redirection:** plain and enhanced login routing through the library API.
+- **Test lifecycle:** concurrent connections, connection inspection, and
+  shutdown signalling.
 
-## CLI Usage
+## CLI
 
-The crate includes a CLI for running the mock server standalone:
-
-```bash
-# Start without TLS
-cargo run -p mssql-mock-tds -- --port 1433
-
-# Start with optional TLS (TDS 7.4 mode)
-cargo run -p mssql-mock-tds -- --port 1433 --tls-mode optional \
-    --cert path/to/cert.pem --key path/to/key.pem
-
-# Start with strict TLS (TDS 8.0 mode)
-cargo run -p mssql-mock-tds -- --port 1433 --tls-mode strict \
-    --cert path/to/cert.pem --key path/to/key.pem
-
-# Use PKCS#12 file instead of PEM
-cargo run -p mssql-mock-tds -- --port 1433 --tls-mode optional \
-    --pfx path/to/identity.pfx --pfx-password mypassword
-
-# Enable verbose logging
-cargo run -p mssql-mock-tds -- --port 1433 -vv
+```sh
+cargo install mssql-mock-tds --locked
+mssql-mock-tds --port 1433
 ```
 
-### CLI Options
+The default listener is `127.0.0.1:1433`, without TLS. For TLS, supply a
+certificate and key:
 
-| Option | Description | Default |
-|--------|-------------|---------|
-| `-H, --host` | Host address to bind to | `127.0.0.1` |
-| `-p, --port` | Port to listen on | `1433` |
-| `-m, --tls-mode` | TLS mode: `none`, `optional`, `strict` | `none` |
-| `-c, --cert` | Path to PEM certificate file | - |
-| `-k, --key` | Path to PEM private key file | - |
-| `--pfx` | Path to PKCS#12 (.pfx) identity file | - |
-| `--pfx-password` | Password for PKCS#12 file | `""` |
-| `-v, --verbose` | Enable verbose logging (repeat for more) | - |
-
-## Library Usage
-
-### Starting the Mock Server
-
-```rust
-use mssql_mock_tds::MockTdsServer;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create server on a random port
-    let server = MockTdsServer::new("127.0.0.1:0").await?;
-    let addr = server.local_addr();
-    
-    println!("Mock server listening on {}", addr);
-    
-    // Run server (blocks until shutdown)
-    server.run().await?;
-    
-    Ok(())
-}
+```sh
+mssql-mock-tds --tls-mode optional --cert cert.pem --key key.pem
 ```
 
-### Running with Shutdown Signal
+Use `--tls-mode strict` for TDS 8.0, or `--pfx identity.pfx` and
+`--pfx-password` instead of PEM files. Windows requires PKCS#12 (`--pfx`).
+Run `mssql-mock-tds --help` for all options.
 
-```rust
-use mssql_mock_tds::MockTdsServer;
-use tokio::sync::oneshot;
+### CLI options
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let server = MockTdsServer::new("127.0.0.1:1434").await?;
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    
-    // Spawn server task
-    let server_handle = tokio::spawn(async move {
-        server.run_with_shutdown(shutdown_rx).await
-    });
-    
-    // Do some work...
-    // ...
-    
-    // Shutdown server
-    let _ = shutdown_tx.send(());
-    server_handle.await??;
-    
-    Ok(())
-}
+| Option | Purpose | Default |
+|---|---|---|
+| `-H, --host <HOST>` | Listener address | `127.0.0.1` |
+| `-p, --port <PORT>` | Listener port; `0` selects an available port | `1433` |
+| `-m, --tls-mode <TLS_MODE>` | `none`, `optional` (TDS 7.4), or `strict` (TDS 8.0) | `none` |
+| `-c, --cert <CERT>` | PEM certificate; requires `--key`, non-Windows only | Unset |
+| `-k, --key <KEY>` | PEM private key; requires `--cert`, non-Windows only | Unset |
+| `--pfx <PFX>` | PKCS#12 identity instead of PEM files; takes precedence if both are supplied | Unset |
+| `--pfx-password <PFX_PASSWORD>` | PKCS#12 password | Empty string |
+| `--redirect-host <REDIRECT_HOST>` | Login redirection target (without TLS only) | Unset |
+| `--redirect-port <REDIRECT_PORT>` | Target port when `--redirect-host` is set | `1433` |
+| `-v, --verbose...` | `-v` for debug logging, `-vv` for trace | Info |
+| `-h, --help` | Show help | - |
+
+TLS modes require either `--pfx` or both `--cert` and `--key`. The CLI ignores
+redirection options in TLS modes. `RUST_LOG`, when set to a valid filter,
+overrides the verbosity flags.
+
+## Library
+
+These examples target version 0.4 of both the mock and TDS client. If that version
+is not yet available on crates.io,
+[use a source checkout](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/docs/client-guide.md#using-a-source-checkout)
+instead of registry dependencies.
+
+Add these dependencies:
+
+```toml
+[dependencies]
+mssql-mock-tds = "0.4"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-### Configuring Custom Query Responses
+### Custom query responses
 
-The mock server allows you to register custom query responses with specific column definitions and row data:
+Bind an ephemeral port and register a response before starting the server:
 
-```rust
+```rust,no_run
 use mssql_mock_tds::{
-    MockTdsServer, QueryResponse, ColumnDefinition, Row, ColumnValue, SqlDataType
+    ColumnDefinition, ColumnValue, MockTdsServer, QueryResponse, Row, SqlDataType,
 };
 
-#[tokio::test]
-async fn test_custom_query() -> Result<(), Box<dyn std::error::Error>> {
-    // Start mock server
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockTdsServer::new("127.0.0.1:0").await?;
-    let server_addr = server.local_addr();
-    
-    // Register a custom query response
-    let registry = server.query_registry();
-    {
-        let mut reg = registry.lock().await;
-        reg.register(
-            "SELECT CAST(1 AS BIGINT), 2, 3",
-            QueryResponse::new(
-                vec![
-                    ColumnDefinition::new("col1", SqlDataType::BigInt),
-                    ColumnDefinition::new("col2", SqlDataType::Int),
-                    ColumnDefinition::new("col3", SqlDataType::Int),
-                ],
-                vec![Row::new(vec![
-                    ColumnValue::BigInt(1),
-                    ColumnValue::Int(2),
-                    ColumnValue::Int(3),
-                ])],
-            ),
-        );
-    }
-    
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        server.run_with_shutdown(shutdown_rx).await
-    });
-    
-    // Connect and execute the custom query
-    let provider = TdsConnectionProvider {};
-    let mut client = provider.create_client(context, None).await?;
-    
-    client.execute("SELECT CAST(1 AS BIGINT), 2, 3".to_string(), None, None).await?;
-    // ... process results ...
-    
-    let _ = shutdown_tx.send(());
+    server.query_registry().lock().await.register(
+        "SELECT id FROM example",
+        QueryResponse::new(
+            vec![ColumnDefinition::new("id", SqlDataType::Int)],
+            vec![Row::new(vec![ColumnValue::Int(42)])],
+        ),
+    );
+    println!("Connect your test client to {}", server.local_addr());
+    server.run().await?;
     Ok(())
 }
 ```
 
-### Supported Data Types
+The registry includes `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3` by default.
+Registering the same query again replaces its response.
 
-The mock server currently supports the following SQL data types:
+Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
+or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses.
+`TM_BEGIN_COMPLETION_DELAY_KEY` sends a BEGIN's transaction `ENVCHANGE` at once
+and holds back its DONE, so a timeout or cancellation lands after the
+transaction began. `TM_COMMIT_ERROR_KEY` makes a commit fail with error 3902,
+and the `info_tokens` of a response registered under `TM_INFO_KEY` precede
+every transaction response. `ATTENTION_DELAY_KEY`
+delays cancellation acknowledgements, including those interrupting a delayed
+query, so tests can exercise unresponsive-peer cleanup.
 
-- `SqlDataType::TinyInt` - 1 byte integer (0-255)
-- `SqlDataType::SmallInt` - 2 byte integer
-- `SqlDataType::Int` - 4 byte integer
-- `SqlDataType::BigInt` - 8 byte integer
+### Supported data types
 
-You can also use `ColumnValue::Null` to represent NULL values in result sets.
+| SQL type | `SqlDataType` | `ColumnValue` payload |
+|---|---|---|
+| Integer types | `TinyInt`, `SmallInt`, `Int`, `BigInt` | Corresponding variant with `u8`, `i16`, `i32`, or `i64` |
+| `nvarchar` | `NVarChar` | `NVarChar(String)` |
+| `nvarchar(max)` | `NVarCharMax` | `NVarCharMax(Vec<Vec<u16>>)`; raw UTF-16 chunks |
+| `varchar(max)` | `VarCharMax` | `VarCharMax(Vec<Vec<u8>>)`; bytes in the column's collation |
+| `varbinary(max)` | `VarBinaryMax` | `VarBinaryMax(Vec<Vec<u8>>)`; opaque bytes |
 
-### Testing with TdsClient
+Use `ColumnValue::Null` for integer NULLs and `NVarCharMaxNull` for
+`nvarchar(max)` NULLs. Other string/binary NULL variants are not exposed.
+Match row values to column definitions; the mock serializes fixtures rather
+than validating their schema. PLP chunks must be nonempty; an empty chunk list
+represents an empty value.
 
-```rust
+### Testing with TdsClient and controlled shutdown
+
+`QueryRegistry::set_json_ack(Some(vec![1]))` enables the JSON login
+acknowledgement for subsequent connections. `None` (the default) omits it;
+`Some(vec![0])` declines support. Other payloads can exercise invalid
+acknowledgements. The mock sends this only when LOGIN7 requested JSON.
+
+For this example, also add `mssql-tds = "0.4"` under `[dev-dependencies]` and
+place the test in your project's `tests/` directory. It uses the default
+`SELECT 1` response and an unencrypted loopback connection:
+
+```rust,no_run
 use mssql_mock_tds::MockTdsServer;
-use mssql_tds::connection::client_context::{ClientContext, TransportContext};
+use mssql_tds::connection::client_context::ClientContext;
+use mssql_tds::connection::tds_client::ResultSet;
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
-use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+use mssql_tds::core::EncryptionSetting;
+use tokio::sync::oneshot;
 
 #[tokio::test]
-async fn test_connectivity() -> Result<(), Box<dyn std::error::Error>> {
-    // Start mock server
+async fn query_mock_server() -> Result<(), Box<dyn std::error::Error>> {
     let server = MockTdsServer::new("127.0.0.1:0").await?;
-    let server_addr = server.local_addr();
-    
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        server.run_with_shutdown(shutdown_rx).await
-    });
-    
-    // Create client context
-    let context = ClientContext {
-        transport_context: TransportContext::Tcp {
-            host: server_addr.ip().to_string(),
-            port: server_addr.port(),
-        },
-        user_name: "sa".to_string(),
-        password: "password".to_string(),
-        database: "master".to_string(),
-        encryption_options: EncryptionOptions {
-            mode: EncryptionSetting::PreferOff,
-            trust_server_certificate: true,
-            host_name_in_cert: None,
-        },
-        ..Default::default()
-    };
-    
-    // Connect to mock server
-    let provider = TdsConnectionProvider {};
-    let mut client = provider.create_client(context, None).await?;
-    
-    // Execute query
-    client.execute("SELECT 1".to_string(), None, None).await?;
-    client.close_query().await?;
-    
-    // Cleanup
-    let _ = shutdown_tx.send(());
-    
+    let addr = server.local_addr();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+    let result: mssql_tds::core::TdsResult<()> = async {
+        let mut context = ClientContext::default();
+        context.user_name = "test-user".into();
+        context.password = "test-only".into();
+        context.encryption_options.mode = EncryptionSetting::PreferOff;
+
+        let provider = TdsConnectionProvider {};
+        let datasource = format!("tcp:{},{}", addr.ip(), addr.port());
+        let mut client = provider.create_client(context, &datasource, None).await?;
+        client.execute("SELECT 1".into(), ()).await?;
+        assert!(client.on_rows());
+        assert!(client.next_row().await?.is_some());
+        assert!(client.next_row().await?.is_none());
+        client.close_query().await?;
+        client.close_connection().await?;
+        Ok(())
+    }
+    .await;
+
+    shutdown_tx
+        .send(())
+        .map_err(|_| "mock server stopped early")?;
+    task.await??;
+    result?;
     Ok(())
 }
 ```
 
-## Architecture
+The listener is bound before spawning, so no startup sleep is needed.
+`run_with_shutdown` stops accepting connections; it does not join existing
+connection tasks. Close test clients before signalling shutdown.
 
-### Protocol Module (`protocol.rs`)
+Connection snapshots are available through `connection_store()` during login
+and request processing, not just at teardown. For close-after-query tests, wait
+for `ConnectionStore::is_transport_closed(conn_id)` before issuing the operation
+that should trigger recovery. This flag is published after the handler has
+released its transport; a received-request count alone does not establish closure.
 
-Handles TDS protocol packet parsing and generation:
-- Packet header parsing
-- Token generation (LoginAck, EnvChange, Done, ColMetadata, Row)
-- SQL batch parsing
-- PreLogin response building
-- Generic query result builder
+### TLS in library tests
 
-### Query Response Module (`query_response.rs`)
+Load a PKCS#12 identity on any supported platform, then choose the TLS constructor:
 
-Defines the data structures for configurable query responses:
-- `SqlDataType` - Supported SQL data types
-- `ColumnValue` - Values that can be serialized in a row
-- `ColumnDefinition` - Column metadata (name and type)
-- `Row` - A single row of data
-- `QueryResponse` - Complete result set definition
-- `QueryRegistry` - Manages query-to-response mappings
+```rust,no_run
+use mssql_mock_tds::{MockTdsServer, load_identity_from_file};
 
-### Server Module (`server.rs`)
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let password = std::env::var("TEST_PFX_PASSWORD")?;
+    let identity = load_identity_from_file("identity.pfx", &password)?;
+    let server = MockTdsServer::new_with_strict_tls("127.0.0.1:1433", identity).await?;
+    server.run().await?;
+    Ok(())
+}
+```
 
-Implements the mock server logic:
-- TCP connection handling
-- Packet routing and response generation
-- Connection state management
-- Query registry lookup for custom responses
-- Graceful shutdown support
+For TDS 7.4, use `new_with_tls(addr, Some(identity))`; passing `None` disables
+TLS. Non-Windows tests can also use `create_test_identity(cert_pem, key_pem)`.
+Configure the client to trust the test certificate and validate its hostname;
+do not carry test-only trust bypasses into production.
 
-## Current Limitations
+### Delays and injected errors
 
-1. **No SSL/TLS Support**: The server signals encryption as "NOT_SUPPORTED" during PreLogin
-2. **Limited Data Types**: Only integer types (TinyInt, SmallInt, Int, BigInt) currently supported
-3. **No Transaction Support**: Transaction commands are acknowledged but not enforced
-4. **No Stored Procedures**: RPC calls are acknowledged but not executed
-5. **Case Insensitive Queries**: Query matching is case-insensitive and exact match only
+Register a delayed error to exercise client timeout or error handling:
 
-## Test Status
+```rust,no_run
+use mssql_mock_tds::{MockTdsServer, QueryResponse, TerminalError};
+use std::time::Duration;
 
-✅ **All Tests Passing (6/6):**
-- `test_connect_to_mock_server` - Basic connectivity test
-- `test_execute_select_one` - Query execution with result parsing
-- `test_execute_multiple_queries` - Multiple query execution
-- `test_connection_reuse` - Connection pooling behavior
-- `test_custom_query_response` - Custom queries with multiple data types
-- `test_query_with_nulls` - NULL value handling
+async fn configure(server: &MockTdsServer) {
+    server.query_registry().lock().await.register(
+        "SELECT blocked",
+        QueryResponse::error_only(TerminalError::new(1222, 16, "Lock request timed out."))
+            .with_delay(Duration::from_millis(250)),
+    );
+}
+```
 
-## Known Issues
+Use `with_info_tokens` for messages before rows, `with_leading_error` for an
+error followed by a result set, and `register_with_trailing_info` for messages
+after rows. `LOGIN_DELAY_KEY`, `RPC_DELAY_KEY`, and `TM_BEGIN_DELAY_KEY` delay
+login, unmatched RPCs, and transaction-begin replies respectively.
 
-None currently! All basic functionality is working.
+`register_with_data_classification` and `register_result_sets` (with
+`ResultSetResponse`) send raw DATACLASSIFICATION token bytes after a result
+set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
+how Login7's Data Classification request is acknowledged; with
+`set_session_recovery` and `close_connection_after`, tests can drive session
+recovery. A request carrying `RESETCONNECTION` on SQL batch, RPC, or
+transaction-manager requests is acknowledged with its `ENVCHANGE` (type 18)
+before its response tokens (including delayed transaction-begin replies) by
+default; call `set_reset_connection_ack(false)` to model a server that omits
+the acknowledgement. `set_database_change` and `set_language_change` prefix a
+SQL batch's answer with a Database or Language `ENVCHANGE` whether or not the
+batch is registered; `set_update_count` answers a SQL batch with a final
+`DONE_COUNT` reporting updated rows while still honoring any delay on an empty
+registered response, env changes, and `close_connection_after` (rejecting
+registered responses that carry columns, rows, info tokens, errors, or metadata).
+Registering a query clears its per-query settings,
+so call these setters after `register`.
+
+## Current limitations
+
+| Area | Behavior |
+|---|---|
+| SQL execution | No SQL engine or persistent data. Batch matching is case-insensitive and exact after parsing; no regex or wildcard matching. |
+| Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
+| RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
+| Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
+| Session reset | `RESETCONNECTION` acknowledgement models the protocol response only; no session state is actually reset. |
+| Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
+| Packet sizes | Responses are fragmented across the advertised 4096-byte TDS packets, including when prepending `RESETCONNECTION` or `ENVCHANGE` tokens. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Authentication | Login flows and token inspection are test aids, not credential verification. |
+| TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 
 ## Development
 
-To run the mock server tests:
+From the repository root:
 
-```bash
-# Run all tests
-cargo test --package mssql-tds --test test_mock_server
-
-# Run a specific test
-cargo test --package mssql-tds --test test_mock_server test_connect_to_mock_server -- --nocapture
-
-# Run with single thread to see output sequentially
-cargo test --package mssql-tds --test test_mock_server -- --test-threads=1 --nocapture
+```sh
+cargo nextest run --frozen -p mssql-mock-tds --lib
+cargo nextest run --frozen -p mssql-tds --test test_mock_server
 ```
 
-## Future Enhancements
+TLS tests in this integration target and `test_mock_server_tls` require
+[test certificates](https://github.com/microsoft/mssql-rs/blob/main/mssql-tds/tests/test_certificates/README.md).
+No live SQL Server is needed for the mock-server tests.
 
-- [ ] Support SSL/TLS encryption
-- [ ] Add string data types (VARCHAR, NVARCHAR, TEXT)
-- [ ] Add date/time data types (DATETIME, DATE, TIME)
-- [ ] Add decimal/numeric types
-- [ ] Add transaction support
-- [ ] Support parameterized queries
-- [ ] Add stored procedure execution
-- [ ] Implement result set cursor navigation
-- [ ] Add error injection for testing error handling
-- [ ] Support multiple concurrent connections
-- [ ] Pattern-based query matching (regex or wildcards)
+| Module | Responsibility |
+|---|---|
+| `server` | Connections, login flows, routing, and lifecycle |
+| `protocol` | TDS packets and token encoding/decoding |
+| `query_response` | Typed fixtures, query registry, and injection controls |
+| `tls_helper`, `tds_tls_wrapper` | Certificate loading and TDS-wrapped TLS |
+
+## Future enhancements
+
+Potential extensions, not a committed release roadmap:
+
+- Additional SQL types and NULL encodings, including decimal and date/time.
+- SQL-aware query matching and general RPC parameter decoding.
+- Transaction and cursor simulation beyond protocol acknowledgements.
+- TLS-enabled redirection.
+
+See the [API reference](https://docs.rs/mssql-mock-tds) for response types,
+TLS constructors, and test controls.
 
 ## License
 
-Copyright (c) Microsoft Corporation.
-Licensed under the MIT License.
+MIT

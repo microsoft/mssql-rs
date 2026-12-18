@@ -55,6 +55,9 @@ struct Config {
     std::string packet_size_keyword;
     std::string scenario;
     std::string write_mode;
+    /// Operations per `latency`, `params`, `lobwrite`, and `cursorfetch` sample;
+    /// 0 keeps the catalog size.
+    std::size_t calls_override = 0;
 
     /// Read and validate the cross-platform perf-lab environment contract.
     static Config from_environment();
@@ -86,6 +89,10 @@ enum class TableShape {
     /// `sql_variant` columns, which require the zero-length `SQL_C_BINARY` probe
     /// plus `SQLColAttribute(SQL_CA_SS_VARIANT_TYPE)` before any value is read.
     sql_variant,
+    /// `NVARCHAR(MAX)` and `VARBINARY(MAX)` bound into buffers that hold the
+    /// longest value. Most values are a few KB and a few span packets, so this
+    /// measures bound PLP delivery, not truncation.
+    bound_lob,
 };
 
 /// How a workload consumes its result set.
@@ -138,16 +145,101 @@ struct WorkloadSpec {
 };
 
 /// Number of distinct tables the admin executable creates.
-inline constexpr std::size_t kTableCount = 8;
+inline constexpr std::size_t kTableCount = 9;
 
 /// Number of measured workloads in the catalog.
-inline constexpr std::size_t kWorkloadCount = 13;
+inline constexpr std::size_t kWorkloadCount = 14;
 
 /// Return the fixed table catalog used by setup, cleanup, and validation.
 const std::array<TableSpec, kTableCount>& tables();
 
 /// Return the fixed workload catalog used by validation and measurement.
 const std::array<WorkloadSpec, kWorkloadCount>& workloads();
+
+/// A small unprepared call whose cost is per-call driver overhead rather than
+/// payload: `SQLExecDirectW` of `SELECT 1`, `SQLFetch`, `SQLCloseCursor`.
+///
+/// A sample is a fixed batch of complete call cycles on one held connection, so
+/// microsecond-scale differences accumulate into a wall time the comparator's
+/// ratios can resolve.
+struct LatencySpec {
+    const char* benchmark_name;
+    /// Statement length in UTF-16 units. 0 sends plain `SELECT 1`; a larger value
+    /// pads it with a trailing block comment to exactly this length.
+    std::size_t text_chars;
+    std::size_t calls_per_sample;
+};
+
+inline constexpr std::size_t kLatencyWorkloadCount = 2;
+
+/// Return the fixed small-call latency catalog (scenario `latency`).
+const std::array<LatencySpec, kLatencyWorkloadCount>& latency_workloads();
+
+/// `mssql-python` `performance/` workloads replayed as ODBC call sequences.
+enum class PyCursorWorkload {
+    /// `query_scalar`: `SELECT CAST(? AS INT)` with a new `int` per call.
+    query_scalar,
+    /// `param_count_int_N`: N `int` markers in one `VALUES` aggregate.
+    param_count_int,
+    /// `param_count_nvarchar_100`: 20-character ASCII `str` markers.
+    param_count_nvarchar,
+    /// `param_types_mixed_10`: ten Python types bound and selected back.
+    param_types_mixed,
+    /// `insert_lob_varbinary_*`: one `bytes` value streamed with `SQLPutData`.
+    insert_lob_varbinary,
+    /// `insert_lob_nvarchar_*`: one ASCII `str` value streamed with `SQLPutData`.
+    insert_lob_nvarchar,
+    /// `fetchmany_mixed_1000_batch100`.
+    fetchmany_mixed,
+};
+
+/// One `mssql-python` benchmark workload and the ODBC calls its sample repeats.
+struct PyCursorSpec {
+    const char* benchmark_name;
+    /// `params`, `lobwrite`, or `cursorfetch`.
+    const char* scenario;
+    /// The `mssql-python` `performance/` workload this replays.
+    const char* python_name;
+    PyCursorWorkload kind;
+    /// Parameter count, or streamed payload bytes for the LOB inserts.
+    std::size_t size;
+    /// `cursor.execute` (plus fetch) operations per sample.
+    std::size_t operations_per_sample;
+};
+
+inline constexpr std::size_t kPyCursorWorkloadCount = 8;
+
+/// Return the fixed `params`/`lobwrite`/`cursorfetch` catalog.
+const std::array<PyCursorSpec, kPyCursorWorkloadCount>& py_cursor_workloads();
+
+/// One SQLAlchemy 2.1 (`mssql+mssqlpython`) or Django (`mssql-django`,
+/// `python_driver="mssql_python"`) operation, as the ODBC calls mssql-python 1.18
+/// makes for it.
+enum class OrmWorkload {
+    /// Pool checkout, `SELECT 1` scalar, reset-on-return rollback on a
+    /// manual-commit connection.
+    sqlalchemy_checkout_select1,
+    /// `Model.objects.get(pk=...)` on an autocommit connection: prepare per
+    /// execute and the release of the prepared handle on cursor close.
+    django_get_by_pk,
+    /// `mssql_python.connect()` and `close()` with `pooling(enabled=False)`, on a
+    /// new connection handle.
+    connect_close,
+};
+
+struct OrmSpec {
+    const char* benchmark_name;
+    /// `orm` or `connect`.
+    const char* scenario;
+    OrmWorkload kind;
+    /// Framework operations per sample.
+    std::size_t operations_per_sample;
+};
+
+inline constexpr std::size_t kOrmWorkloadCount = 3;
+
+/// Return the fixed `orm`/`connect` catalog.
+const std::array<OrmSpec, kOrmWorkloadCount>& orm_workloads();
 
 /// Owns one ODBC handle chain so every workload uses the same connection lifecycle.
 class OdbcSession {
@@ -158,6 +250,12 @@ public:
 
     OdbcSession(const OdbcSession&) = delete;
     OdbcSession& operator=(const OdbcSession&) = delete;
+
+    /// Environment handle for runners that allocate their own connections.
+    SQLHENV environment() const;
+
+    /// Connection handle for runners that allocate and free their own statements.
+    SQLHDBC connection() const;
 
     /// Expose the statement only to the runner that controls its complete lifecycle.
     SQLHSTMT statement() const;
@@ -222,6 +320,9 @@ struct RetrievalMetrics {
     double fetch_seconds = 0.0;
     /// Number of SQLExecute calls used to submit a write workload.
     std::uint64_t execute_calls = 0;
+    /// Operations in a `LatencyRunner` or `PyCursorRunner` sample, which record no
+    /// phase timestamps; zero for every other workload.
+    std::uint64_t calls = 0;
 };
 
 /// Drives one workload and validates that the timed work stays correct.
@@ -264,6 +365,123 @@ public:
 
     const char* name() const;
     void preflight();
+    RetrievalMetrics execute();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Scenario filter value for the `mssql-python`-shaped executemany workloads.
+inline constexpr char kExecuteManyScenario[] = "pywrite";
+
+/// Column sets of the `pywrite` scenario.
+enum class ExecuteManyShape {
+    /// SMALLINT id, ASCII name, naive datetime.
+    c3,
+    /// Three integer widths, three ASCII strings, two datetimes, two Decimals.
+    c10,
+};
+
+/// Replays one `mssql-python` `Cursor.executemany` call on a 1,000-row batch.
+///
+/// The existing `write` workload binds INT/NVARCHAR/BIGINT, which is not what
+/// `mssql-python` sends: its Python-side type detection narrows integers to the
+/// smallest fitting type and binds ASCII `str` and money-range `Decimal` as
+/// `SQL_C_CHAR`/`SQL_VARCHAR`. This scenario ignores `ODBC_BENCH_WRITE_MODE`, so
+/// every leg, including the pinned baseline, runs the same parameter-array call
+/// sequence.
+class ExecuteManyWriteRunner {
+public:
+    ExecuteManyWriteRunner(OdbcSession& session, ExecuteManyShape shape);
+    ~ExecuteManyWriteRunner();
+
+    ExecuteManyWriteRunner(const ExecuteManyWriteRunner&) = delete;
+    ExecuteManyWriteRunner& operator=(const ExecuteManyWriteRunner&) = delete;
+
+    const char* name() const;
+    void preflight();
+    RetrievalMetrics execute();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Runs one small-call latency workload on its own statement handle.
+///
+/// Statement text goes through the W entry points on every platform, matching
+/// `mssql-python`, even where the rest of the harness is built narrow (Linux).
+class LatencyRunner {
+public:
+    /// `calls_override` replaces the catalog batch size when non-zero.
+    LatencyRunner(OdbcSession& session, const LatencySpec& spec,
+                  std::size_t calls_override);
+    ~LatencyRunner();
+
+    LatencyRunner(const LatencyRunner&) = delete;
+    LatencyRunner& operator=(const LatencyRunner&) = delete;
+
+    const char* name() const;
+
+    /// Check the result shape once, then run an untimed, validated warm-up batch.
+    void preflight();
+
+    /// Time one batch; every call still checks its fetched value.
+    RetrievalMetrics execute();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Replays `mssql-python` `Cursor.execute`/`fetchone`/`fetchmany` on one
+/// statement handle with the ODBC calls, entry points, and binding rules of
+/// `cursor.py` and `ddbc_bindings.cpp`. Python-side conversion is not measured.
+class PyCursorRunner {
+public:
+    /// `operations_override` replaces the catalog sample size when non-zero.
+    PyCursorRunner(OdbcSession& session, const PyCursorSpec& spec,
+                   std::size_t operations_override);
+    ~PyCursorRunner();
+
+    PyCursorRunner(const PyCursorRunner&) = delete;
+    PyCursorRunner& operator=(const PyCursorRunner&) = delete;
+
+    const char* name() const;
+
+    /// Create the workload's temporary table, if any, then run validated warm-up
+    /// operations.
+    void preflight();
+
+    /// Time one sample of `operations_per_sample` validated operations.
+    RetrievalMetrics execute();
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+/// Replays SQLAlchemy and Django operations as mssql-python issues them: a new
+/// statement handle per `cursor()`, prepare per parameterized execute, rowset
+/// `fetchmany`, and the transaction end of the framework.
+class OrmRunner {
+public:
+    /// `config` supplies the operation override and, for `connect_close`, the
+    /// connection string.
+    OrmRunner(OdbcSession& session, const OrmSpec& spec, const Config& config);
+    ~OrmRunner();
+
+    OrmRunner(const OrmRunner&) = delete;
+    OrmRunner& operator=(const OrmRunner&) = delete;
+
+    const char* name() const;
+
+    /// Create the workload's temporary table, if any, then run validated warm-up
+    /// operations.
+    void preflight();
+
+    /// Time one sample of `operations_per_sample` validated operations.
     RetrievalMetrics execute();
 
 private:

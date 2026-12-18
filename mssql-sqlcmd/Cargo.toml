@@ -1,0 +1,56 @@
+[package]
+name = "mssql-sqlcmd"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+publish = false
+description = "sqlcmd components in Rust, linked into native sqlcmd through a C ABI"
+
+[lib]
+# `staticlib` is what native sqlcmd links; `rlib` lets the crate's own tests
+# and other workspace crates use it as an ordinary dependency.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1.43"
+uuid = { version = "1.19.0", features = ["v4"] }
+
+[build-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_Threading"] }
+
+[lints]
+workspace = true
+
+# diagnostics: connects with mssql-tds and times its connect stages from the
+# spans it opens. mssql-tds is 64-bit only, so 32-bit builds (win-x86) leave
+# diagnostics out; mssql_sqlcmd_diagnostics_run reports it as unsupported there.
+[target.'cfg(target_pointer_width = "64")'.dependencies]
+# The token factory diagnose registers with mssql-tds for Microsoft Entra
+# authentication (-G).
+async-trait = "0.1.89"
+mssql-tds = { path = "../mssql-tds" }
+tokio = { version = "1.48.0", features = ["rt", "time", "macros", "sync"] }
+tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
+unicode-width = "0.2"
+
+# diagnostics tests: a TDS server that answers a Microsoft Entra login.
+[target.'cfg(target_pointer_width = "64")'.dev-dependencies]
+mssql-mock-tds = { path = "../mssql-mock-tds" }
+
+# diagnostics: the client's operating-system version and, off Windows, the
+# user's Kerberos credentials cache, read with the Kerberos library loaded at
+# run time.
+[target.'cfg(all(target_pointer_width = "64", unix))'.dependencies]
+libc = "0.2"
+
+# diagnostics: the client's operating-system version and its logon session's
+# Kerberos tickets (LSA).
+[target.'cfg(all(target_pointer_width = "64", windows))'.dependencies]
+windows-sys = { version = "0.59", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security_Authentication_Identity", "Win32_System_SystemInformation"] }

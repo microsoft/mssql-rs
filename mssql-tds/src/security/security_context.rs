@@ -143,6 +143,32 @@ impl IntegratedAuthConfig {
         self.is_loopback = is_loopback;
         self
     }
+
+    /// The package the built-in context asks for in a TDS login: on Windows
+    /// the configured one, by its SSPI name; elsewhere GSSAPI's Kerberos,
+    /// whatever is configured.
+    pub(crate) fn requested_package(&self) -> &'static str {
+        if cfg!(windows) {
+            self.security_package.display_name()
+        } else {
+            "Kerberos"
+        }
+    }
+}
+
+/// What a security context reports about its negotiation, for connection
+/// diagnostics. It never holds key material.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Negotiation {
+    /// The package the context negotiated, as the platform names it
+    /// (`Kerberos`, `NTLM`), once the platform reports one.
+    pub package: Option<String>,
+    /// Whether the platform reports the negotiation complete. While it is
+    /// not, [`package`](Self::package) is the one being tried.
+    pub complete: bool,
+    /// Whether the context gave up its SPN and retried without one, which
+    /// lets Negotiate fall back to NTLM (Windows, loopback connections only).
+    pub retried_without_spn: bool,
 }
 
 /// Abstract trait for platform-specific security contexts.
@@ -211,6 +237,48 @@ pub trait SecurityContext: Send + Sync {
 
     /// Returns the SPN (Service Principal Name) being used.
     fn spn(&self) -> &str;
+
+    /// The service name as the platform's security library receives it. Differs
+    /// from [`spn`](Self::spn) where the library takes another form, such as
+    /// GSSAPI's `service@host`.
+    fn imported_name(&self) -> &str {
+        self.spn()
+    }
+
+    /// What the context has negotiated so far. A context that cannot tell
+    /// reports nothing.
+    fn negotiation(&self) -> Negotiation {
+        Negotiation::default()
+    }
+}
+
+/// Replaces the built-in SSPI/GSSAPI [`SecurityContext`] for integrated auth,
+/// e.g. NTLM on Unix via the `sspi` crate. Like `SspiContextProvider` in
+/// Microsoft.Data.SqlClient.
+///
+/// Called once per login, after TLS. `config.channel_bindings` holds the TLS
+/// channel binding token only when the TLS engine exposes one (today only
+/// Windows Schannel-direct); elsewhere it is `None`.
+pub trait SecurityContextProvider: Send + Sync {
+    /// Creates a context for one login to `server:port`.
+    fn create_context(
+        &self,
+        config: &IntegratedAuthConfig,
+        server: &str,
+        port: u16,
+    ) -> Result<Box<dyn SecurityContext>, super::SecurityError>;
+
+    /// The security package a context this provider makes for `config` asks
+    /// for, as its [`SecurityContext::package_name`] would name it. The login
+    /// records it before the context is made, so connection diagnostics still
+    /// show it when the context cannot be made. The default, `None`, records
+    /// none until a context is made: a provider need not use the built-in
+    /// context's package. Called just before
+    /// [`create_context`](Self::create_context), on the same thread, which is
+    /// not the async runtime's: like it, it may block.
+    fn requested_package(&self, _config: &IntegratedAuthConfig) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

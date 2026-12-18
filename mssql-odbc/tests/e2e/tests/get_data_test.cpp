@@ -8,17 +8,37 @@
 //
 // Tests that require a live SQL Server are gated by ODBCTestConfig::HasConnection().
 
+#include "odbc_concurrent_test.h"
+#include "odbc_sql_server_types.h"
 #include "odbc_test_fixture.h"
 #include "utf16_test_data.h"
 #include "cp1252_test_data.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
+#ifdef __linux__
+#include <langinfo.h>
+#endif
 
 namespace {
+
+#ifdef _WIN32
+constexpr unsigned kStreamingGetDataModes = odbc_concurrency::kAllModes;
+#else
+// These two SharedStmt cases hit the unixODBC diagnostic-list race fixed by
+// https://github.com/lurcher/unixODBC/pull/244. Re-enable SharedStmt once either
+// (1) a fixed release reaches all supported OS package channels (long-term), or
+// (2) the mssql-odbc pipelines build/use latest unixODBC code containing the fix.
+constexpr unsigned kStreamingGetDataModes =
+    odbc_concurrency::kAllModes & ~odbc_concurrency::kSharedStmt;
+#endif
 
 // Builds `token` repeated `count` times.
 std::string RepeatToken(const std::string& token, size_t count) {
@@ -30,6 +50,108 @@ std::string RepeatToken(const std::string& token, size_t count) {
     return out;
 }
 
+size_t CharChunkWrittenLength(const SQLCHAR* buf, size_t capacity, SQLRETURN rc, SQLLEN ind) {
+    // The final indicator counts payload bytes, including embedded NULs.
+    if (rc == SQL_SUCCESS && ind >= 0 && static_cast<size_t>(ind) < capacity) {
+        return static_cast<size_t>(ind) + 1;
+    }
+    size_t written = capacity;
+    while (written != 0 && buf[written - 1] == 0xCC) --written;
+    return written;
+}
+
+// Repeats 'pattern' until 'total' units are produced.
+template <typename Unit>
+std::vector<Unit> RepeatUnits(std::initializer_list<Unit> pattern, size_t total) {
+    std::vector<Unit> out;
+    out.reserve(total);
+    while (out.size() < total) {
+        for (Unit unit : pattern) {
+            if (out.size() == total) {
+                break;
+            }
+            out.push_back(unit);
+        }
+    }
+    return out;
+}
+
+// Streams 'column' through a buffer of 'buffer_units' target units and checks
+// that every truncated chunk is full, as SQLGetData specifies: BufferLength
+// minus the terminator for character data, all of BufferLength for binary data
+// ('terminated' false). A short chunk loses no data, but it costs callers extra
+// round trips and breaks those that advance by a full chunk per call.
+// 'expected' is the whole value in target units; the indicator must count down
+// the bytes still available before each call, or be SQL_NO_TOTAL. Binary chunk
+// lengths come from 'expected', never from scanning, since zero is valid data.
+// A byte limit exposes only part of the aligned storage to SQLGetData and
+// checks that all bytes after the terminator retain their sentinel value.
+template <typename Unit>
+void ExpectEveryTruncatedChunkFull(SQLHSTMT stmt, SQLUSMALLINT column, SQLSMALLINT c_type,
+                                   const std::vector<Unit>& expected, size_t buffer_units,
+                                   bool terminated = true, std::optional<size_t> byte_limit = {}) {
+    const size_t storage_bytes = buffer_units * sizeof(Unit);
+    const size_t read_bytes = byte_limit.value_or(storage_bytes);
+    ASSERT_LE(read_bytes, storage_bytes);
+    ASSERT_GT(read_bytes / sizeof(Unit), terminated ? 1u : 0u);
+    const size_t payload_units = read_bytes / sizeof(Unit) - (terminated ? 1 : 0);
+    std::vector<Unit> buffer(buffer_units);
+    size_t consumed = 0;
+    for (int call = 0; consumed < expected.size(); ++call) {
+        ASSERT_LT(call, 1000) << "stream did not terminate";
+        SCOPED_TRACE("call " + std::to_string(call) + " at unit " + std::to_string(consumed));
+        std::memset(buffer.data(), 0x5A, storage_bytes);
+        SQLLEN indicator = -1;
+        const SQLRETURN rc =
+            SQLGetData(stmt, column, c_type, buffer.data(),
+                       static_cast<SQLLEN>(read_bytes), &indicator);
+        const size_t remaining = expected.size() - consumed;
+        const size_t expected_payload = (std::min)(remaining, payload_units);
+        if (remaining > payload_units) {
+            ASSERT_EQ(SQL_SUCCESS_WITH_INFO, rc)
+                << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt, "01004");
+        } else {
+            ASSERT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+        }
+        SQLINTEGER diagnostic_count = -1;
+        ASSERT_SQL_OK(SQLGetDiagField(SQL_HANDLE_STMT, stmt, 0, SQL_DIAG_NUMBER,
+                                      &diagnostic_count, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt);
+        EXPECT_EQ(remaining > payload_units ? 1 : 0, diagnostic_count);
+        // SQLGetData allows SQL_NO_TOTAL when a converting driver cannot
+        // cheaply know the converted length; msodbcsql reports it for
+        // CP1252 -> SQL_C_WCHAR. Any other value must count down exactly.
+        if (indicator != SQL_NO_TOTAL) {
+            EXPECT_EQ(static_cast<SQLLEN>(remaining * sizeof(Unit)), indicator);
+        }
+        if (!terminated) {
+            EXPECT_TRUE(std::equal(buffer.begin(), buffer.begin() + expected_payload,
+                                   expected.begin() + static_cast<std::ptrdiff_t>(consumed)))
+                << "chunk content";
+            consumed += expected_payload;
+            continue;
+        }
+        const size_t length = static_cast<size_t>(
+            std::find(buffer.begin(), buffer.end(), static_cast<Unit>(0)) - buffer.begin());
+        ASSERT_EQ(expected_payload, length) << "units before the terminator";
+        EXPECT_TRUE(std::equal(buffer.begin(), buffer.begin() + length,
+                               expected.begin() + static_cast<std::ptrdiff_t>(consumed)))
+            << "chunk content";
+        if (byte_limit) {
+            const auto* bytes = reinterpret_cast<const unsigned char*>(buffer.data());
+            for (size_t i = (length + 1) * sizeof(Unit); i < storage_bytes; ++i) {
+                EXPECT_EQ(0x5A, bytes[i]) << "byte " << i;
+            }
+        }
+        consumed += length;
+    }
+    SQLLEN indicator = -1;
+    EXPECT_EQ(SQL_NO_DATA,
+              SQLGetData(stmt, column, c_type, buffer.data(),
+                         static_cast<SQLLEN>(read_bytes), &indicator));
+}
+
 // Streams one SQL_C_CHAR column across as many SQLGetData calls as it takes,
 // using a small buffer. Returns the fully assembled value. Sets `*final_ind`
 // to the indicator reported on the final (SQL_SUCCESS) call when provided.
@@ -37,8 +159,9 @@ std::string ReadCharDataInChunks(SQLHSTMT stmt, SQLUSMALLINT col, size_t buf_siz
                                  SQLLEN* final_ind = nullptr) {
     std::string value;
     std::vector<SQLCHAR> buf(buf_size, 0);
+    size_t calls = 0;
     while (true) {
-        std::fill(buf.begin(), buf.end(), 0);
+        std::fill(buf.begin(), buf.end(), 0xCC);
         SQLLEN ind = 0;
         SQLRETURN rc = SQLGetData(stmt, col, SQL_C_CHAR, buf.data(),
                                   static_cast<SQLLEN>(buf.size()), &ind);
@@ -47,11 +170,20 @@ std::string ReadCharDataInChunks(SQLHSTMT stmt, SQLUSMALLINT col, size_t buf_siz
         if (rc != SQL_SUCCESS && rc != SQL_SUCCESS_WITH_INFO) {
             break;
         }
-        value.append(reinterpret_cast<const char*>(buf.data()));
+        const size_t written = CharChunkWrittenLength(buf.data(), buf.size(), rc, ind);
+        if (written == 0 || buf[written - 1] != 0) {
+            ADD_FAILURE() << "SQLGetData did not write a terminator";
+            break;
+        }
+        value.append(reinterpret_cast<const char*>(buf.data()), written - 1);
         if (rc == SQL_SUCCESS) {
             if (final_ind != nullptr) {
                 *final_ind = ind;
             }
+            break;
+        }
+        if (++calls >= 100000) {
+            ADD_FAILURE() << "SQLGetData did not finish within the chunk limit";
             break;
         }
     }
@@ -247,15 +379,6 @@ protected:
         return SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(s.c_str()), SQL_NTS);
     }
 
-    // The native `json` type is not on every supported target. Probe rather
-    // than parse a version string, so the check reflects what the server will
-    // actually accept.
-    bool ServerSupportsNativeJson() {
-        const bool ok = SQL_SUCCEEDED(ExecDirect("SELECT CAST(N'{}' AS JSON)"));
-        SQLCloseCursor(stmt_);
-        return ok;
-    }
-
     // Read one column as a narrow string via a single SQLGetData call.
     std::string GetChar(SQLUSMALLINT col, SQLRETURN* rc_out = nullptr,
                         SQLLEN* ind_out = nullptr) {
@@ -275,11 +398,370 @@ protected:
     }
 };
 
+// Benefits-from-mock-tds: supply exact regular/PLP varchar and nvarchar
+// metadata and payloads without relying on SQL Server casts.
+ODBC_TEST_F_MODES(GetDataLiveTest, OdbcTemporalLiteralsFromCharacterColumns,
+                  odbc_concurrency::kAllModes) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    for (const std::string type : {"varchar(64)", "nvarchar(64)", "varchar(max)", "nvarchar(max)"}) {
+        for (bool bound : {false, true}) {
+            SCOPED_TRACE(type);
+            SCOPED_TRACE(bound);
+            ASSERT_SQL_OK(ExecDirect(
+                "SELECT CAST('2024/05/20' AS " + type + "), "
+                "CAST('{d ''2024-05-20''}' AS " + type + "), "
+                "CAST('{t ''12:34:56''}' AS " + type + "), "
+                "CAST('{ts ''2024-05-20 12:34:56.123456789''}' AS " + type + ")"),
+                SQL_HANDLE_STMT, stmt_);
+            SQL_DATE_STRUCT slash_date = {}, escape_date = {};
+            SQL_TIME_STRUCT time = {};
+            SQL_TIMESTAMP_STRUCT timestamp = {};
+            SQLLEN lengths[4] = {};
+            const SQLSMALLINT targets[] = {
+                SQL_C_TYPE_DATE, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP};
+            SQLPOINTER buffers[] = {&slash_date, &escape_date, &time, &timestamp};
+            const SQLLEN sizes[] = {
+                sizeof(slash_date), sizeof(escape_date), sizeof(time), sizeof(timestamp)};
+            if (bound) {
+                for (SQLUSMALLINT column = 1; column <= 4; ++column) {
+                    ASSERT_SQL_OK(SQLBindCol(stmt_, column, targets[column - 1], buffers[column - 1],
+                                            sizes[column - 1], &lengths[column - 1]),
+                                  SQL_HANDLE_STMT, stmt_);
+                }
+            }
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            if (!bound) {
+                for (SQLUSMALLINT column = 1; column <= 4; ++column) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, column, targets[column - 1],
+                                                     buffers[column - 1], sizes[column - 1],
+                                                     &lengths[column - 1]));
+                }
+            }
+            for (const auto& date : {slash_date, escape_date}) {
+                EXPECT_EQ(2024, date.year);
+                EXPECT_EQ(5, date.month);
+                EXPECT_EQ(20, date.day);
+            }
+            EXPECT_EQ(12, time.hour);
+            EXPECT_EQ(34, time.minute);
+            EXPECT_EQ(56, time.second);
+            EXPECT_EQ(2024, timestamp.year);
+            EXPECT_EQ(5, timestamp.month);
+            EXPECT_EQ(20, timestamp.day);
+            EXPECT_EQ(12, timestamp.hour);
+            EXPECT_EQ(34, timestamp.minute);
+            EXPECT_EQ(56, timestamp.second);
+            EXPECT_EQ(123456789u, timestamp.fraction);
+            for (size_t column = 0; column < 4; ++column) {
+                EXPECT_EQ(sizes[column], lengths[column]);
+            }
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedConversions, odbc_concurrency::kAllModes) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        SCOPED_TRACE(type);
+        ASSERT_SQL_OK(ExecDirect(
+            "SELECT CAST('42' AS " + std::string(type) + "), CAST('12.5' AS " + type +
+            "), CAST('2026-09-22' AS " + type +
+            "), CAST('2026-09-22 13:14:15.123' AS " + type + "), 99"),
+            SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        SQLLEN indicator = -99;
+        SQLINTEGER integer = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &integer, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(42, integer);
+        EXPECT_EQ(sizeof(integer), indicator);
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_SLONG, &integer, 0, &indicator));
+        SQLDOUBLE floating = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_DOUBLE, &floating, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(12.5, floating);
+        EXPECT_EQ(sizeof(floating), indicator);
+        SQL_DATE_STRUCT date = {};
+        ASSERT_SQL_OK(SQLGetData(stmt_, 3, SQL_C_TYPE_DATE, &date, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(2026, date.year);
+        EXPECT_EQ(9, date.month);
+        EXPECT_EQ(22, date.day);
+        EXPECT_EQ(sizeof(date), indicator);
+        SQL_TIMESTAMP_STRUCT timestamp = {};
+        ASSERT_SQL_OK(SQLGetData(stmt_, 4, SQL_C_TYPE_TIMESTAMP, &timestamp, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(2026, timestamp.year);
+        EXPECT_EQ(9, timestamp.month);
+        EXPECT_EQ(22, timestamp.day);
+        EXPECT_EQ(13, timestamp.hour);
+        EXPECT_EQ(14, timestamp.minute);
+        EXPECT_EQ(15, timestamp.second);
+        EXPECT_EQ(123000000u, timestamp.fraction);
+        EXPECT_EQ(sizeof(timestamp), indicator);
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 5, SQL_C_SLONG, &integer, 0, &indicator));
+        EXPECT_EQ(99, integer);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedDiagnosticsAndFollowingRows,
+                  odbc_concurrency::kAllModes) {
+    struct Case {
+        const char* literal;
+        SQLRETURN result;
+        const char* state;
+        SQLINTEGER value;
+    };
+    const Case cases[] = {
+        {"42.5", SQL_SUCCESS_WITH_INFO, "01S07", 42},
+        {"42.000", SQL_SUCCESS, "", 42},
+        {"not-a-number", SQL_ERROR, "22018", -99},
+        {"2147483648", SQL_ERROR, "22003", -99},
+    };
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        for (const auto& test : cases) {
+            SCOPED_TRACE(type);
+            SCOPED_TRACE(test.literal);
+            ASSERT_SQL_OK(ExecDirect(
+                "SELECT CAST('" + std::string(test.literal) + "' AS " + type +
+                "), 99 UNION ALL SELECT CAST('7' AS " + type + "), 100"),
+                SQL_HANDLE_STMT, stmt_);
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            SQLINTEGER value = -99;
+            SQLLEN indicator = -99;
+            EXPECT_EQ(test.result, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ(test.state, StmtDiagState());
+            if (test.result != SQL_ERROR) {
+                EXPECT_EQ(test.value, value);
+                EXPECT_EQ(sizeof(value), indicator);
+            }
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ(99, value);
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ(7, value);
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ(100, value);
+            EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+            ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+        }
+    }
+}
+
+// Not /SharedDbc: every busy error restarts this long, many-statement body, so with
+// eight workers on one connection the Debug driver starved at 8 x 20 (the release
+// driver and msodbcsql finish it).
+ODBC_TEST_F(GetDataLiveTest, EmptyTextTypedConversionsLeaveOutputUntouched) {
+    for (const char* type : {"varchar(max)", "nvarchar(max)", "varchar(32)", "nvarchar(32)"}) {
+        for (SQLSMALLINT target : {SQL_C_SLONG, SQL_C_SBIGINT, SQL_C_UBIGINT, SQL_C_SSHORT,
+                                  SQL_C_USHORT, SQL_C_STINYINT, SQL_C_UTINYINT, SQL_C_BIT,
+                                  SQL_C_FLOAT, SQL_C_DOUBLE, SQL_C_GUID, SQL_C_TYPE_DATE,
+                                  SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP}) {
+            for (bool bound : {false, true}) {
+                SCOPED_TRACE(type);
+                SCOPED_TRACE(target);
+                SCOPED_TRACE(bound);
+                ASSERT_SQL_OK(ExecDirect("SELECT CAST('' AS " + std::string(type) + "), 99"),
+                              SQL_HANDLE_STMT, stmt_);
+                std::vector<SQLCHAR> bytes(32, 0xCC);
+                const auto expected = bytes;
+                SQLLEN indicator = -99;
+                if (bound) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, target, bytes.data(), 0, &indicator));
+                }
+                const bool temporal = target == SQL_C_TYPE_DATE || target == SQL_C_TYPE_TIME ||
+                                      target == SQL_C_TYPE_TIMESTAMP;
+                SQLRETURN result = SQLFetch(stmt_);
+                if (!bound) {
+                    ASSERT_EQ(SQL_SUCCESS, result);
+                    result = SQLGetData(stmt_, 1, target, bytes.data(), 0, &indicator);
+                }
+                EXPECT_EQ(temporal ? SQL_ERROR : SQL_SUCCESS, result);
+                EXPECT_EQ(temporal ? "22018" : "", StmtDiagState());
+                EXPECT_EQ(expected, bytes);
+                if (!temporal) {
+                    EXPECT_EQ(0, indicator);
+                }
+                ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+                ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
+            }
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedNullsAndChunkBoundaries, odbc_concurrency::kAllModes) {
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        SCOPED_TRACE(type);
+        ASSERT_SQL_OK(ExecDirect("SELECT CAST(NULL AS " + std::string(type) + "), 99"),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        SQLINTEGER value = -99;
+        SQLLEN indicator = -99;
+        EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(SQL_NULL_DATA, indicator);
+        EXPECT_EQ(-99, value);
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+
+        for (int length : {255, 256, 257, 511}) {
+            SCOPED_TRACE(length);
+            ASSERT_SQL_OK(ExecDirect(
+                "SELECT REPLICATE(CAST('0' AS " + std::string(type) + "), " +
+                std::to_string(length - 1) + ") + '1', 99"), SQL_HANDLE_STMT, stmt_);
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ("", StmtDiagState());
+            EXPECT_EQ(1, value);
+            EXPECT_EQ(sizeof(value), indicator);
+            EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+            EXPECT_EQ(99, value);
+            ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedAfterCharacterProbeOrRead, odbc_concurrency::kAllModes) {
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            for (bool probe : {false, true}) {
+                SCOPED_TRACE(type);
+                SCOPED_TRACE(target);
+                SCOPED_TRACE(probe);
+                ASSERT_SQL_OK(ExecDirect("SELECT CAST('142' AS " + std::string(type) + "), 99"),
+                              SQL_HANDLE_STMT, stmt_);
+                ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+                SQLCHAR buffer[4] = {};
+                SQLLEN indicator = -99;
+                const SQLLEN size = target == SQL_C_CHAR ? 1 : sizeof(SQLWCHAR);
+                EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(
+                    stmt_, 1, target, buffer, probe ? size : 2 * size, &indicator));
+                SQLINTEGER value = -99;
+                EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+                EXPECT_EQ(probe ? 142 : 42, value);
+                EXPECT_EQ(sizeof(value), indicator);
+                EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+                EXPECT_EQ(99, value);
+                ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+            }
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedAfterConsumingOversizedCharacterPrefix,
+                  odbc_concurrency::kAllModes) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    for (bool unicode : {false, true}) {
+        const std::string type = unicode ? "nvarchar(max)" : "varchar(max)";
+        SCOPED_TRACE(type);
+        constexpr size_t prefixLength = 1048577;
+        ASSERT_SQL_OK(ExecDirect(
+            "SELECT REPLICATE(CAST('x' AS " + type + "), " +
+            std::to_string(prefixLength) + ") + '42', 99"),
+            SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        const size_t unitSize = unicode ? sizeof(SQLWCHAR) : sizeof(SQLCHAR);
+        std::vector<SQLCHAR> prefix((prefixLength + 1) * unitSize, 0xCC);
+        SQLLEN indicator = -99;
+        ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+                  SQLGetData(stmt_, 1, unicode ? SQL_C_WCHAR : SQL_C_CHAR,
+                             prefix.data(), static_cast<SQLLEN>(prefix.size()), &indicator));
+        EXPECT_EQ("01004", StmtDiagState());
+        SQLINTEGER value = -99;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(42, value);
+        EXPECT_EQ(sizeof(value), indicator);
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(99, value);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedOversizedValueIsRefusedAndDrained,
+                  odbc_concurrency::kAllModes) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool reference = target && std::string(target) == "msodbcsql";
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        SCOPED_TRACE(type);
+        ASSERT_SQL_OK(ExecDirect(
+            "SELECT REPLICATE(CAST('0' AS " + std::string(type) + "), 1048576) + '1', 99"),
+            SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        SQLINTEGER value = -99;
+        SQLLEN indicator = -99;
+        EXPECT_EQ(reference ? SQL_SUCCESS_WITH_INFO : SQL_ERROR,
+                  SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(reference ? "01004" : "HYC00", StmtDiagState());
+        EXPECT_EQ(reference ? 0 : -99, value);
+        EXPECT_EQ(reference ? static_cast<SQLLEN>(sizeof(value)) : -99, indicator);
+        EXPECT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(99, value);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
+// Benefits-from-mock-tds: typed_plp_drained_errors_release_the_connection also
+// checks the internal busy claim, which a Driver Manager test cannot inspect.
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTypedOversizedOnlyColumnReleasesConnection,
+                  odbc_concurrency::kAllModes) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool reference = target && std::string(target) == "msodbcsql";
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+    for (const char* type : {"varchar(max)", "nvarchar(max)"}) {
+        SCOPED_TRACE(type);
+        ASSERT_SQL_OK(ExecDirect(
+            "SELECT REPLICATE(CAST('0' AS " + std::string(type) + "), 1048576) + '1'"),
+            SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        SQLINTEGER value = -99;
+        SQLLEN indicator = -99;
+        EXPECT_EQ(reference ? SQL_SUCCESS_WITH_INFO : SQL_ERROR,
+                  SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(reference ? "01004" : "HYC00", StmtDiagState());
+        EXPECT_EQ(reference ? 0 : -99, value);
+        EXPECT_EQ(reference ? static_cast<SQLLEN>(sizeof(value)) : -99, indicator);
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_SLONG, &value, 0, &indicator));
+
+        SQLHSTMT next = AllocStmt();
+        ASSERT_NE(nullptr, next);
+        auto query = ODBCTestUtils::ToSqlTStr("SELECT 7");
+        ASSERT_SQL_OK(SQLExecDirect(next, const_cast<SQLTCHAR*>(query.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, next);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(next));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(next, 1, SQL_C_SLONG, &value, 0, &indicator));
+        EXPECT_EQ(7, value);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(next));
+        FreeStmt(next);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
 class GetDataUtf16Test : public GetDataLiveTest {
 protected:
     void SetUp() override {
         ASSERT_NO_FATAL_FAILURE(GetDataLiveTest::SetUp());
-        if (IsSkipped()) {
+        // Not IsSkipped(): concurrent modes run SetUp on workers, where it reads
+        // the shared TestResult unlocked and misses the worker's captured skip.
+        if (!ODBCTestConfig::Instance().HasConnection()) {
             return;
         }
         SQLCHAR version[32] = {};
@@ -362,10 +844,14 @@ protected:
                         "); SELECT " + shape.projection + " FROM @t"));
                     std::vector<SQLCHAR> bytes(65, 0xCC);
                     auto expected = bytes;
+                    const auto native = target == SQL_C_CHAR
+                        ? ODBCTestUtils::Utf8ToNativeClient(
+                              std::string(test.utf8.begin(), test.utf8.end()))
+                        : std::string{};
                     const SQLLEN length = target == SQL_C_CHAR
-                        ? static_cast<SQLLEN>(test.utf8.size()) : sizeof(SQLWCHAR);
+                        ? static_cast<SQLLEN>(native.size()) : sizeof(SQLWCHAR);
                     if (target == SQL_C_CHAR) {
-                        std::copy(test.utf8.begin(), test.utf8.end(), expected.begin());
+                        std::copy(native.begin(), native.end(), expected.begin());
                         expected[length] = 0;
                     } else {
                         const SQLWCHAR units[] = {test.wide, 0};
@@ -394,6 +880,8 @@ protected:
     }
 
     void CheckIssue627EuroIndicator(bool bound) {
+        const auto native = ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC");
+        const std::vector<SQLCHAR> euro(native.begin(), native.end());
         for (const char* type : {"varchar(1)", "varchar(max)"}) {
             SCOPED_TRACE(type);
             for (const char* projection : {"v", "v,1,2,3,4,5,6,7"}) {
@@ -415,16 +903,16 @@ protected:
                         ASSERT_EQ(SQL_SUCCESS, rc);
                         rc = SQLGetData(stmt_, 1, SQL_C_CHAR, bytes.data(), capacity, &indicator);
                     }
-                    const bool truncated = capacity < 4;
+                    const size_t delivered = (std::min)(euro.size(), static_cast<size_t>(capacity - 1));
+                    const bool truncated = delivered < euro.size();
                     EXPECT_EQ(truncated ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS, rc);
                     EXPECT_EQ(truncated ? "01004" : "", StmtDiagState());
-                    EXPECT_EQ(3, indicator);
+                    EXPECT_EQ(static_cast<SQLLEN>(euro.size()), indicator);
                     EXPECT_EQ(0xCC, bytes.back());
-                    const std::vector<SQLCHAR> euro = {0xE2, 0x82, 0xAC};
                     if (!bound || !truncated) {
                         auto expected = std::vector<SQLCHAR>(capacity + 1, 0xCC);
-                        std::copy_n(euro.begin(), capacity - 1, expected.begin());
-                        expected[capacity - 1] = 0;
+                        std::copy_n(euro.begin(), delivered, expected.begin());
+                        expected[delivered] = 0;
                         EXPECT_EQ(expected, bytes);
                     } else {
                         // Bound truncation intentionally keeps whole characters in
@@ -437,7 +925,7 @@ protected:
                         EXPECT_EQ(SQL_SUCCESS, SQLGetData(
                             stmt_, 1, SQL_C_CHAR, bytes.data(), 4, &indicator));
                         EXPECT_EQ("", StmtDiagState());
-                        const SQLLEN remaining = 4 - capacity;
+                        const SQLLEN remaining = static_cast<SQLLEN>(euro.size() - delivered);
                         EXPECT_EQ(remaining, indicator);
                         auto expected = std::vector<SQLCHAR>(5, 0xCC);
                         std::copy(euro.begin() + capacity - 1, euro.end(), expected.begin());
@@ -512,12 +1000,11 @@ protected:
     }
 };
 
-TEST_F(GetDataUtf16Test, Issue627SqlSortIdControlsCharDecoding) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F(GetDataUtf16Test, Issue627SqlSortIdControlsCharDecoding) {
     CheckIssue627Collation(SQL_C_CHAR);
 }
 
-TEST_F(GetDataUtf16Test, Issue627SqlSortIdControlsWcharDecoding) {
+ODBC_TEST_F(GetDataUtf16Test, Issue627SqlSortIdControlsWcharDecoding) {
     CheckIssue627Collation(SQL_C_WCHAR);
 }
 
@@ -525,17 +1012,17 @@ TEST_F(GetDataUtf16Test, Issue627SqlSortIdControlsWcharDecoding) {
 // 18.6.2.1-1 (SQL_DRIVER_VER 18.06.0002), Linux C.UTF-8, fails the CHAR/WCHAR
 // payload assertions for these cases. Rust exceeds that coverage by using the
 // server's CodePage; the common sort-ID matrix above still runs on both legs.
-TEST_F(GetDataUtf16Test, Issue627SqlServerExtendedSortIdsCharDecoding) {
+ODBC_TEST_F(GetDataUtf16Test, Issue627SqlServerExtendedSortIdsCharDecoding) {
     SKIP_IF_COMPARING_MSODBCSQL();
     CheckIssue627Collation(SQL_C_CHAR, true);
 }
 
-TEST_F(GetDataUtf16Test, Issue627SqlServerExtendedSortIdsWcharDecoding) {
+ODBC_TEST_F(GetDataUtf16Test, Issue627SqlServerExtendedSortIdsWcharDecoding) {
     SKIP_IF_COMPARING_MSODBCSQL();
     CheckIssue627Collation(SQL_C_WCHAR, true);
 }
 
-TEST_F(GetDataUtf16Test, Issue627FittingMaxCharReadCompletesImmediately) {
+ODBC_TEST_F(GetDataUtf16Test, Issue627FittingMaxCharReadCompletesImmediately) {
     struct Case {
         const char* type;
         const char* hex;
@@ -580,18 +1067,227 @@ TEST_F(GetDataUtf16Test, Issue627FittingMaxCharReadCompletesImmediately) {
     }
 }
 
-TEST_F(GetDataUtf16Test, Issue627CharGetDataIndicatorIncludesExpansion) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+TEST(NativeClientEncodingTest, ConvertsValidUtf8AndPreservesEmbeddedNul) {
+    EXPECT_EQ("", ODBCTestUtils::Utf8ToNativeClient(""));
+    const bool utf32 = ODBCTestUtils::Utf8ToNativeClient("A") == std::string("A\0\0\0", 4);
+    EXPECT_EQ(utf32 ? std::string("A\0\0\0S\0\0\0C\0\0\0I\0\0\0I\0\0\0", 20) : "ASCII",
+              ODBCTestUtils::Utf8ToNativeClient("ASCII"));
+    EXPECT_EQ(utf32 ? std::string("A\0\0\0\0\0\0\0B\0\0\0", 12) : std::string("A\0B", 3),
+              ODBCTestUtils::Utf8ToNativeClient(std::string("A\0B", 3)));
+    EXPECT_THROW(ODBCTestUtils::Utf8ToNativeClient("\xC3"), std::runtime_error);
+    EXPECT_THROW(ODBCTestUtils::Utf8ToNativeClient("\xED\xA0\x80"), std::runtime_error);
+#ifdef _WIN32
+    if (GetACP() == 1252) {
+        EXPECT_EQ(std::string("caf\xE9 \x80"),
+                  ODBCTestUtils::Utf8ToNativeClient("caf\xC3\xA9 \xE2\x82\xAC"));
+    }
+#endif
+}
+
+TEST(NativeClientEncodingTest, ChunkLengthExcludesInitializedPaddingButPreservesNuls) {
+    const std::vector<SQLCHAR> padded = {'A', 0, 'B', 0, 0, 0, 0, 0};
+    EXPECT_EQ(4u, CharChunkWrittenLength(padded.data(), padded.size(), SQL_SUCCESS, 3));
+    const std::vector<SQLCHAR> utf32 = {'A', 0, 0, 0, 0, 0xCC, 0xCC};
+    EXPECT_EQ(5u, CharChunkWrittenLength(utf32.data(), utf32.size(), SQL_SUCCESS, 4));
+    EXPECT_EQ(5u, CharChunkWrittenLength(utf32.data(), utf32.size(), SQL_SUCCESS_WITH_INFO, SQL_NO_TOTAL));
+    EXPECT_EQ(5u, CharChunkWrittenLength(utf32.data(), utf32.size(), SQL_SUCCESS_WITH_INFO, 40));
+    const SQLCHAR guarded_zero[] = {0xCC, 0, 0, 0xCC};
+    EXPECT_EQ(2u, CharChunkWrittenLength(guarded_zero + 1, 2, SQL_SUCCESS_WITH_INFO, SQL_NO_TOTAL));
+    EXPECT_EQ(2u, CharChunkWrittenLength(guarded_zero + 1, 2, SQL_SUCCESS, 1));
+}
+
+// AB#47564: the bytes a narrow client (including mssql-python) receives are
+// native client bytes, independent of the server/column collation. No opt-in.
+ODBC_TEST_F(GetDataUtf16Test, NativeClientCharDefaultsAcrossCollationsAndChunks) {
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("caf\xC3\xA9 \xE2\x82\xAC \xC3\xB1");
+    ASSERT_FALSE(expected.empty());
+#ifdef _WIN32
+    RecordProperty("client_acp", static_cast<int>(GetACP()));
+    if (GetACP() == 1252) {
+        EXPECT_EQ(std::string("caf\xE9 \x80 \xF1"), expected);
+    }
+#endif
+    for (const char* type : {"varchar(64)", "varchar(max)", "nvarchar(64)", "nvarchar(max)"}) {
+        for (const char* collation : {"SQL_Latin1_General_CP1_CI_AS",
+                                     "Latin1_General_100_CI_AS_SC_UTF8"}) {
+            for (const size_t capacity : {size_t{2}, size_t{3}, size_t{7}, expected.size() + 1}) {
+                SCOPED_TRACE(::testing::Message() << type << " " << collation << " capacity=" << capacity);
+                ASSERT_EQ(SQL_SUCCESS, ExecDirect(
+                    "SELECT CAST((N'caf' + NCHAR(0xE9) + N' ' + NCHAR(0x20AC) + N' ' + NCHAR(0xF1)) "
+                    "COLLATE " + std::string(collation) + " AS " + type + "), 42"));
+                ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+
+                // Terminator-only probes must not consume the value.
+                SQLCHAR probe[] = {0xCC, 0xCC, 0xCC};
+                SQLLEN indicator = -99;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+                              SQLGetData(stmt_, 1, SQL_C_CHAR, probe + 1, 1, &indicator));
+                    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+                    EXPECT_TRUE(indicator > 0 || indicator == SQL_NO_TOTAL);
+                    EXPECT_EQ(0, probe[1]);
+                    EXPECT_EQ(0xCC, probe[0]);
+                    EXPECT_EQ(0xCC, probe[2]);
+                }
+
+                std::string actual;
+                bool complete = false;
+                for (size_t call = 0; call <= expected.size(); ++call) {
+                    std::vector<SQLCHAR> bytes(capacity + 2, 0xCC);
+                    const SQLRETURN rc = SQLGetData(
+                        stmt_, 1, SQL_C_CHAR, bytes.data() + 1,
+                        static_cast<SQLLEN>(capacity), &indicator);
+                    ASSERT_TRUE(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO)
+                        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+                    const size_t written = CharChunkWrittenLength(
+                        bytes.data() + 1, capacity, rc, indicator);
+                    ASSERT_GT(written, 0u) << "missing terminator";
+                    ASSERT_EQ(0, bytes[written]) << "missing terminator";
+                    const size_t delivered = written - 1;
+                    EXPECT_EQ(0xCC, bytes.front());
+                    EXPECT_EQ(0xCC, bytes.back());
+                    actual.append(reinterpret_cast<const char*>(bytes.data() + 1), delivered);
+                    if (rc == SQL_SUCCESS) {
+                        EXPECT_EQ(static_cast<SQLLEN>(delivered), indicator);
+                        EXPECT_EQ("", StmtDiagState());
+                        complete = true;
+                        break;
+                    }
+                    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+                    EXPECT_TRUE(indicator == SQL_NO_TOTAL || indicator >= static_cast<SQLLEN>(delivered));
+                    ASSERT_GT(delivered, 0u) << "tiny buffer made no forward progress";
+                    ASSERT_LE(actual.size(), expected.size());
+                }
+                ASSERT_TRUE(complete) << "bounded chunk loop did not finish";
+                EXPECT_EQ(expected, actual);
+                SQLCHAR exhausted[2] = {0xCC, 0xCC};
+                EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_CHAR,
+                                                 exhausted, sizeof(exhausted), &indicator));
+                EXPECT_EQ(0xCC, exhausted[0]);
+                SQLINTEGER following = -1;
+                ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG,
+                                                  &following, sizeof(following), &indicator));
+                EXPECT_EQ(42, following);
+                EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+                ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+            }
+        }
+    }
+}
+
+// Measured with native Windows DLL 18.6.1.1 (FileVersion 2018.0186.0001.01):
+// fitting lossy reads stay SQL_SUCCESS even with WARN_ON_CP_ERROR enabled.
+// sqlcdata.h:1210-1217 bypasses the wError block that posts loss at 1311-1312.
+ODBC_TEST_F(GetDataUtf16Test, NativeClientCharLossFitsWithoutWarning) {
+#ifdef _WIN32
+    RecordProperty("client_acp", static_cast<int>(GetACP()));
+#endif
+    bool substituted = false;
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xF0\x9F\x98\x80", &substituted);
+    if (!substituted) {
+        GTEST_SKIP() << "native client encoding represents the test character without loss";
+    }
+    SQLUINTEGER setting = 99;
+    ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                                             &setting, sizeof(setting), nullptr));
+    ASSERT_EQ(0u, setting);
+    for (const bool warn : {false, true, false}) {
+        // First iteration deliberately uses the untouched connection default.
+        if (setting != static_cast<SQLUINTEGER>(warn)) {
+            ASSERT_EQ(SQL_SUCCESS, SQLSetConnectAttr(
+                dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(warn)), 0));
+        }
+        ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                                                 &setting, sizeof(setting), nullptr));
+        ASSERT_EQ(static_cast<SQLUINTEGER>(warn), setting);
+        for (const char* type : {"nvarchar(32)", "nvarchar(max)", "varchar(32)", "varchar(max)"}) {
+            SCOPED_TRACE(::testing::Message() << type << " warn=" << warn);
+            ASSERT_EQ(SQL_SUCCESS, ExecDirect(
+                "SELECT CAST((NCHAR(0xD83D) + NCHAR(0xDE00)) COLLATE "
+                "Latin1_General_100_CI_AS_SC_UTF8 AS " + std::string(type) + "), N'ok'"));
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            SQLCHAR output[32] = {};
+            SQLLEN indicator = -99;
+            EXPECT_EQ(SQL_SUCCESS,
+                      SQLGetData(stmt_, 1, SQL_C_CHAR, output, sizeof(output), &indicator));
+            EXPECT_EQ("", StmtDiagState());
+            EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(output), expected.size()));
+            EXPECT_EQ(static_cast<SQLLEN>(expected.size()), indicator);
+            SQLWCHAR following[3] = {};
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_WCHAR,
+                                              following, sizeof(following), &indicator));
+            EXPECT_EQ('o', following[0]);
+            EXPECT_EQ('k', following[1]);
+            EXPECT_EQ(0, following[2]);
+            EXPECT_EQ("", StmtDiagState());
+            ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+        }
+    }
+}
+
+// With native Windows ACP substitution the emoji is "??". A two-byte buffer
+// delivers one byte plus NUL, entering InternalGetColData's wError branch.
+ODBC_TEST_F(GetDataUtf16Test, NativeClientCharLossTruncationHonorsWarningFlag) {
+#ifdef _WIN32
+    RecordProperty("client_acp", static_cast<int>(GetACP()));
+#endif
+    bool substituted = false;
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xF0\x9F\x98\x80", &substituted);
+    if (!substituted || expected.size() < 2) {
+        GTEST_SKIP() << "requires lossy native output spanning at least two bytes";
+    }
+    for (const bool warn : {false, true}) {
+        ASSERT_EQ(SQL_SUCCESS, SQLSetConnectAttr(
+            dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+            reinterpret_cast<SQLPOINTER>(static_cast<uintptr_t>(warn)), 0));
+        SQLUINTEGER setting = 99;
+        ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                                                 &setting, sizeof(setting), nullptr));
+        ASSERT_EQ(static_cast<SQLUINTEGER>(warn), setting);
+        for (const char* type : {"nvarchar(32)", "nvarchar(max)", "varchar(32)", "varchar(max)"}) {
+            SCOPED_TRACE(::testing::Message() << type << " warn=" << warn);
+            ASSERT_EQ(SQL_SUCCESS, ExecDirect(
+                "SELECT CAST((NCHAR(0xD83D) + NCHAR(0xDE00)) COLLATE "
+                "Latin1_General_100_CI_AS_SC_UTF8 AS " + std::string(type) + "), 42"));
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            SQLCHAR output[] = {0xCC, 0xCC, 0xCC, 0xCC};
+            SQLLEN indicator = -99;
+            ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+                      SQLGetData(stmt_, 1, SQL_C_CHAR, output + 1, 2, &indicator));
+            EXPECT_TRUE(ODBCTestUtils::HasDiagState(SQL_HANDLE_STMT, stmt_, "01004"));
+            EXPECT_EQ(warn, ODBCTestUtils::HasDiagState(SQL_HANDLE_STMT, stmt_, "01000"));
+            EXPECT_EQ(static_cast<SQLCHAR>(expected[0]), output[1]);
+            EXPECT_EQ(0, output[2]);
+            EXPECT_EQ(0xCC, output[0]);
+            EXPECT_EQ(0xCC, output[3]);
+            EXPECT_TRUE(indicator == SQL_NO_TOTAL || indicator >= 2);
+
+            SQLCHAR rest[32] = {};
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_CHAR, rest, sizeof(rest), &indicator));
+            EXPECT_EQ("", StmtDiagState());
+            EXPECT_EQ(expected.substr(1), std::string(reinterpret_cast<const char*>(rest), expected.size() - 1));
+            EXPECT_EQ(static_cast<SQLLEN>(expected.size() - 1), indicator);
+            EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_CHAR, rest, sizeof(rest), &indicator));
+            SQLINTEGER following = -1;
+            ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG,
+                                              &following, sizeof(following), &indicator));
+            EXPECT_EQ(42, following);
+            ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+        }
+    }
+}
+
+ODBC_TEST_F(GetDataUtf16Test, Issue627CharGetDataIndicatorIncludesExpansion) {
     CheckIssue627EuroIndicator(false);
 }
 
-TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorIncludesExpansion) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorIncludesExpansion) {
     CheckIssue627EuroIndicator(true);
 }
 
-TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorRetainsUnreadWire) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorRetainsUnreadWire) {
+    const auto euro = ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC");
     ASSERT_EQ(SQL_SUCCESS, ExecDirect(
         "SET NOCOUNT ON; DECLARE @t TABLE(v varchar(max) "
         "COLLATE SQL_Latin1_General_CP1_CI_AS); INSERT @t VALUES(0x80); "
@@ -603,8 +1299,14 @@ TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorRetainsUnreadWire) {
     EXPECT_EQ("01004", StmtDiagState());
     // Conversion read sizes differ, but both must account for expansion and
     // retain the unread source contribution while discarding the truncated tail.
-    EXPECT_GT(indicator, 20000);
-    EXPECT_LT(indicator, 20064) << "the discarded tail must not be fully converted";
+    if (euro.size() > 1) {
+        EXPECT_GT(indicator, 20000);
+        EXPECT_LT(indicator, 20064) << "the discarded tail must not be fully converted";
+    } else {
+        EXPECT_EQ(20000, indicator);
+        EXPECT_EQ(static_cast<SQLCHAR>(euro[0]), bytes[0]);
+        EXPECT_EQ(0, bytes[1]);
+    }
     EXPECT_EQ(0xCC, bytes[2]);
     SQLINTEGER following = 0;
     ASSERT_EQ(SQL_SUCCESS, SQLGetData(
@@ -614,15 +1316,15 @@ TEST_F(GetDataUtf16Test, Issue627BoundCharIndicatorRetainsUnreadWire) {
     ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
 }
 
-TEST_F(GetDataUtf16Test, Cp1252VarcharPreservesBomShapedBytes) {
+ODBC_TEST_F(GetDataUtf16Test, Cp1252VarcharPreservesBomShapedBytes) {
     CheckVarcharBomCollation(false);
 }
 
-TEST_F(GetDataUtf16Test, Utf8VarcharPreservesBomAndHighBytes) {
+ODBC_TEST_F(GetDataUtf16Test, Utf8VarcharPreservesBomAndHighBytes) {
     CheckVarcharBomCollation(true);
 }
 
-TEST_F(GetDataUtf16Test, Cp1252MaterializedRoutesFitExactCapacity) {
+ODBC_TEST_F(GetDataUtf16Test, Cp1252MaterializedRoutesFitExactCapacity) {
     const auto& values = Cp1252TestData::Values();
     ASSERT_FALSE(values.empty());
     const auto& exhaustive = values.front().bytes;
@@ -694,7 +1396,7 @@ TEST_F(GetDataUtf16Test, Cp1252MaterializedRoutesFitExactCapacity) {
     }
 }
 
-TEST_F(GetDataUtf16Test, NonCp1252MaterializedHealthyControls) {
+ODBC_TEST_F(GetDataUtf16Test, NonCp1252MaterializedHealthyControls) {
     struct Control {
         const char* collation;
         SQLINTEGER codepage;
@@ -745,7 +1447,7 @@ TEST_F(GetDataUtf16Test, NonCp1252MaterializedHealthyControls) {
     }
 }
 
-TEST_F(GetDataUtf16Test, Cp1252WideOutputParameterFitsExactCapacity) {
+ODBC_TEST_F(GetDataUtf16Test, Cp1252WideOutputParameterFitsExactCapacity) {
     for (const auto& value : Cp1252TestData::Values()) {
         SCOPED_TRACE(value.name);
         ASSERT_EQ(SQL_SUCCESS,
@@ -791,7 +1493,7 @@ TEST_F(GetDataUtf16Test, Cp1252WideOutputParameterFitsExactCapacity) {
     }
 }
 
-TEST_F(GetDataUtf16Test, Cp1252NullEmptyThenValueReusesDestination) {
+ODBC_TEST_F(GetDataUtf16Test, Cp1252NullEmptyThenValueReusesDestination) {
     const std::vector<SQLWCHAR> expected = {0x20AC, 0, 0x2019, 0};
     for (bool bound : {false, true}) {
         SCOPED_TRACE(bound);
@@ -817,6 +1519,8 @@ TEST_F(GetDataUtf16Test, Cp1252NullEmptyThenValueReusesDestination) {
                 Cp1252TestData::CheckBytes(buffer, 1, 10, expected);
             } else if (row == 1) {
                 Cp1252TestData::CheckBytes(buffer, 1, 10, {});
+            } else {
+                EXPECT_EQ(std::vector<unsigned char>(buffer.size(), 0xCC), buffer);
             }
             if (!bound) {
                 EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_WCHAR,
@@ -830,7 +1534,7 @@ TEST_F(GetDataUtf16Test, Cp1252NullEmptyThenValueReusesDestination) {
 }
 
 // #604: compare code units, not decoded strings or NUL-terminated lengths.
-TEST_F(GetDataUtf16Test, RawUnitsBesideNvarcharMax) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, RawUnitsBesideNvarcharMax, odbc_concurrency::kAllModes) {
     static_assert(sizeof(SQLWCHAR) == 2);
     constexpr SQLWCHAR sentinel = 0xCCCC;
     for (const auto& value : Utf16TestData::Values()) {
@@ -873,7 +1577,8 @@ TEST_F(GetDataUtf16Test, RawUnitsBesideNvarcharMax) {
 }
 
 // Eight bounded columns select the complete-buffered SQLGetData entry route.
-TEST_F(GetDataUtf16Test, RawUnitsThroughCompleteBufferedRows) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, RawUnitsThroughCompleteBufferedRows,
+                  odbc_concurrency::kAllModes) {
     for (const auto& value : Utf16TestData::Values()) {
         SCOPED_TRACE(value.name);
         for (const char* type : {"nvarchar(32)", "nchar(8)"}) {
@@ -917,7 +1622,7 @@ TEST_F(GetDataUtf16Test, RawUnitsThroughCompleteBufferedRows) {
 
 // Benefits-from-mock-tds: inspect RETURNVALUE token bytes independently of the
 // server's binary-to-nvarchar conversion; this checks their public delivery.
-TEST_F(GetDataUtf16Test, RawUnitsInWideOutputParameter) {
+ODBC_TEST_F(GetDataUtf16Test, RawUnitsInWideOutputParameter) {
     for (const auto& value : Utf16TestData::Values()) {
         SCOPED_TRACE(value.name);
         ASSERT_EQ(SQL_SUCCESS, ExecDirect(
@@ -960,7 +1665,7 @@ TEST_F(GetDataUtf16Test, RawUnitsInWideOutputParameter) {
     }
 }
 
-TEST_F(GetDataUtf16Test, NullThenRawUnitsReuseDestination) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, NullThenRawUnitsReuseDestination, odbc_concurrency::kAllModes) {
     for (bool bound : {false, true}) {
         SCOPED_TRACE(bound);
         for (const char* type : {"nvarchar(32)", "nchar(4)", "nvarchar(max)"}) {
@@ -986,7 +1691,10 @@ TEST_F(GetDataUtf16Test, NullThenRawUnitsReuseDestination) {
                 EXPECT_EQ(row == 0 ? SQL_NULL_DATA : 8, indicator);
                 EXPECT_EQ(0xCCCC, buffer[0]);
                 EXPECT_EQ(0xCCCC, buffer[6]);
-                if (row != 0) {
+                if (row == 0) {
+                    EXPECT_TRUE(std::all_of(std::begin(buffer), std::end(buffer),
+                                           [](SQLWCHAR unit) { return unit == 0xCCCC; }));
+                } else {
                     const SQLWCHAR expected[] = {0x0041, 0xD800, 0, 0x0042, 0};
                     EXPECT_TRUE(std::equal(std::begin(expected), std::end(expected), buffer + 1));
                 }
@@ -998,7 +1706,8 @@ TEST_F(GetDataUtf16Test, NullThenRawUnitsReuseDestination) {
     }
 }
 
-TEST_F(GetDataUtf16Test, BoundedRawUnitsAcrossRepeatedReads) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, BoundedRawUnitsAcrossRepeatedReads,
+                  odbc_concurrency::kAllModes) {
     const std::vector<SQLWCHAR> expected = {
         0xD800, 0x0041, 0xDC00, 0x0042, 0xFEFF, 0xFFFE,
         0, 0x0043, 0xD83D, 0xDE00, 0, 0};
@@ -1049,7 +1758,8 @@ TEST_F(GetDataUtf16Test, BoundedRawUnitsAcrossRepeatedReads) {
 
 // The application read boundary is fixed here; SQL Server chooses the wire's
 // PLP chunk layout, which needs a mock TDS server to control independently.
-TEST_F(GetDataUtf16Test, RawNvarcharMaxCrossesEightKiBReadBoundary) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, RawNvarcharMaxCrossesEightKiBReadBoundary,
+                  odbc_concurrency::kAllModes) {
     std::vector<SQLWCHAR> expected(4095, 0x0041);
     const std::vector<SQLWCHAR> tail = {
         0xD83D, 0xDE00, 0xD800, 0x0042, 0xDC00, 0xFEFF, 0xFFFE, 0, 0x0043, 0};
@@ -1092,21 +1802,27 @@ TEST_F(GetDataUtf16Test, RawNvarcharMaxCrossesEightKiBReadBoundary) {
 }
 
 // SQLGetData without a positioned row (no SQLFetch yet) fails with 24000.
-TEST_F(GetDataLiveTest, NoCurrentRow) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NoCurrentRow, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT 1 AS c1"), SQL_HANDLE_STMT, stmt_);
-
-    SQLCHAR buf[16] = {0};
-    SQLLEN ind = 0;
-    SQLRETURN rc = SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind);
-    EXPECT_EQ(SQL_ERROR, rc);
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "24000");
+    {
+        // unixODBC posts this 24000 itself; see FreshStatementIsASequenceError.
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        SQLCHAR buf[16] = {0};
+        SQLLEN ind = 0;
+        SQLRETURN rc = SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind);
+        EXPECT_EQ(SQL_ERROR, rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "24000");
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+    }
 
     SQLCloseCursor(stmt_);
 }
 
 // Column-wise retrieval: request columns in ascending order; intervening
 // columns are drained transparently.
-TEST_F(GetDataLiveTest, ColumnWiseAscending) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ColumnWiseAscending, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT CAST(1 AS INT) AS c1, "
                       "CAST('two' AS VARCHAR(10)) AS c2, "
@@ -1129,6 +1845,177 @@ TEST_F(GetDataLiveTest, ColumnWiseAscending) {
 
     EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
     SQLCloseCursor(stmt_);
+}
+
+// AB#49810: SQL_GETDATA_EXTENSIONS. Each test below pins one SQL_GD_* extension
+// this driver does not implement, which is why it reports an empty mask
+// (get_info_test.cpp, GetDataExtensionsDescribeThisDriver). msodbcsql
+// implements SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER and SQL_GD_BOUND only behind
+// SQL_COPT_SS_GETDATA_EXTENSIONS, which defaults off (sqlcinfo.cpp:784-800,
+// sqlcconn.cpp:5780-5781), so by default it refuses the same calls. Where the
+// two drivers refuse with different results, the test skips the msodbcsql run
+// until AB#51614 aligns them (capability ledger in docs/sql-get-info-plan.md).
+namespace {
+constexpr const char* kGetDataExtensionsQuery =
+    "SELECT CAST(10 AS INT) AS c1, CAST(20 AS INT) AS c2, CAST(30 AS INT) AS c3 "
+    "UNION ALL SELECT 11, 21, 31";
+
+struct SlongRead {
+    SQLRETURN rc;
+    SQLINTEGER value;
+    SQLLEN indicator;
+};
+
+// SQLGetData of one column as SQL_C_SLONG into sentinel-filled outputs.
+SlongRead ReadSlong(SQLHSTMT stmt, SQLUSMALLINT column) {
+    SlongRead read{SQL_SUCCESS, -1, -99};
+    read.rc = SQLGetData(stmt, column, SQL_C_SLONG, &read.value, 0, &read.indicator);
+    return read;
+}
+}  // namespace
+
+// No SQL_GD_ANY_ORDER: unbound columns are read in increasing order.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAnEarlierColumnIsRejected,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SlongRead read = ReadSlong(stmt_, 2);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, read.value);
+
+    read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    SQLCloseCursor(stmt_);
+}
+
+// No SQL_GD_ANY_COLUMN: an unbound column before the last bound one is refused;
+// one after it is still read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAColumnBeforeABoundOneIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER bound = -1;
+    SQLLEN boundIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_SLONG, &bound, 0, &boundIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, bound);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 3);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(30, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// No SQL_GD_BOUND: SQLGetData does not return a bound column before the last
+// bound one; both drivers refuse it with 07009. The next unbound column is still
+// read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAnEarlierBoundColumnIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SQLINTEGER first = -1;
+    SQLINTEGER second = -1;
+    SQLLEN firstIndicator = -99;
+    SQLLEN secondIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &first, 0, &firstIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_SLONG, &second, 0, &secondIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(10, first);
+    EXPECT_EQ(20, second);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 3);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(30, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// The last bound column is not returned either. This driver reports
+// SQL_NO_DATA, as for a column SQLGetData already finished; msodbcsql reports
+// 07009, so the msodbcsql run is skipped until AB#51614 aligns them. The next
+// unbound column is still read.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsTheLastBoundColumnIsNotReturned,
+                  odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    SQLINTEGER bound = -1;
+    SQLLEN boundIndicator = -99;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &bound, 0, &boundIndicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(10, bound);
+
+    SlongRead read = ReadSlong(stmt_, 1);
+    EXPECT_EQ(SQL_NO_DATA, read.rc);
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    read = ReadSlong(stmt_, 2);
+    EXPECT_SQL_OK(read.rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(20, read.value);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+}
+
+// No SQL_GD_BLOCK: SQLGetData needs a one-row rowset on a forward-only cursor.
+// This driver reports 24000; msodbcsql reports HY109 (sqlcdata.cpp:275-281),
+// so the msodbcsql run is skipped until AB#51614 aligns them.
+ODBC_TEST_F_MODES(GetDataLiveTest, GetDataExtensionsAMultiRowRowsetIsRejected,
+                  odbc_concurrency::kAllModes) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    SQLINTEGER bound[2] = {-1, -1};
+    SQLLEN boundIndicators[2] = {-99, -99};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(2), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, bound, 0, boundIndicators),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(ExecDirect(kGetDataExtensionsQuery), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(2u, fetched);
+    EXPECT_EQ(10, bound[0]);
+    EXPECT_EQ(11, bound[1]);
+
+    const SlongRead read = ReadSlong(stmt_, 2);
+    EXPECT_EQ(SQL_ERROR, read.rc);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "24000");
+    EXPECT_EQ(-1, read.value);
+    EXPECT_EQ(-99, read.indicator);
+
+    SQLCloseCursor(stmt_);
+    EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, nullptr, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(1), 0),
+                  SQL_HANDLE_STMT, stmt_);
 }
 
 // Re-requesting a column strictly earlier than the last one retrieved is
@@ -1155,7 +2042,8 @@ TEST_F(GetDataLiveTest, ColumnWiseAscending) {
 // *partially* consumed column must instead resume from where it stopped -- that
 // truncation-recovery path is covered by NonPlpChunkedReadAccumulatesFullValue,
 // not here.
-TEST_F(GetDataLiveTest, BackwardColumnRejectedRereadIsNoData) {
+ODBC_TEST_F_MODES(GetDataLiveTest, BackwardColumnRejectedRereadIsNoData,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT CAST(10 AS INT) AS c1, "
@@ -1191,8 +2079,10 @@ TEST_F(GetDataLiveTest, BackwardColumnRejectedRereadIsNoData) {
 // text target, but bypasses it for binary (sqlcdata.h, InternalGetColData).
 // Windows 18.06.0002 instead emits CP1252 0x80, leaving no converted carry;
 // Linux 18.06.0002 emits 0xE2 and holds 0x82,0xAC for the next text target.
-TEST_F(GetDataUtf16Test, PlpTargetSwitchFromConvertedChar) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchFromConvertedChar, odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "requires a UTF-8 client encoding to create converted carry";
+    }
     for (const bool narrow : {false, true}) {
         for (const bool with_tail : {false, true}) {
             for (const SQLSMALLINT target : {SQL_C_WCHAR, SQL_C_BINARY}) {
@@ -1250,8 +2140,11 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchFromConvertedChar) {
     }
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchFromOddNarrowCarry) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchFromOddNarrowCarry,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC\xC3\xA9") != "\xE2\x82\xAC\xC3\xA9") {
+        GTEST_SKIP() << "requires a UTF-8 client encoding to create odd converted carry";
+    }
     const char* target = std::getenv("ODBC_TEST_TARGET");
     const bool reference = target != nullptr && std::strcmp(target, "msodbcsql") == 0;
     for (const size_t offset : {2, 3}) {
@@ -1299,7 +2192,8 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchFromOddNarrowCarry) {
     }
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchFromWcharDoesNotOverread) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchFromWcharDoesNotOverread,
+                  odbc_concurrency::kAllModes) {
     for (const SQLSMALLINT target : {SQL_C_CHAR, SQL_C_BINARY}) {
         ASSERT_SQL_OK(ExecDirect("SELECT CAST('ABCDE' AS varchar(max)), 42"),
                       SQL_HANDLE_STMT, stmt_);
@@ -1320,8 +2214,11 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchFromWcharDoesNotOverread) {
     }
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchBinaryBypassesButRetainsTextCarry) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchBinaryBypassesButRetainsTextCarry,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "requires a UTF-8 client encoding to create converted carry";
+    }
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(NCHAR(0x20AC) + N'ABCD' AS nvarchar(max)), 42"),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1351,8 +2248,11 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchBinaryBypassesButRetainsTextCarry) {
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchWcharProbeReportsWireLength) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchWcharProbeReportsWireLength,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "requires a UTF-8 client encoding to create converted carry";
+    }
     for (const SQLLEN capacity : {4, 8}) {
         ASSERT_SQL_OK(ExecDirect("SELECT CAST(NCHAR(0x20AC) AS nvarchar(max)), 42"),
                       SQL_HANDLE_STMT, stmt_);
@@ -1395,7 +2295,8 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchWcharProbeReportsWireLength) {
 
 // A probe leaves the UTF-8 sequence intact. A consuming binary read does not:
 // retail 18.6.2.1 resumes at the next byte and replaces both orphaned continuations.
-TEST_F(GetDataUtf16Test, PlpTargetSwitchAfterBinaryProbeOrPartialCharacter) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchAfterBinaryProbeOrPartialCharacter,
+                  odbc_concurrency::kAllModes) {
     for (const SQLLEN binary_size : {0, 1}) {
         ASSERT_SQL_OK(
             ExecDirect("SELECT CAST(NCHAR(0x20AC) + N'ABCD' "
@@ -1424,48 +2325,60 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchAfterBinaryProbeOrPartialCharacter) {
     }
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchCompletesSurrogateAfterPriorOutput) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchCompletesSurrogateAfterPriorOutput,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST(N'A' + NCHAR(0xD83D) + NCHAR(0xDE00) AS nvarchar(max)), 42"),
         SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-    SQLCHAR output[8] = {};
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("A\xF0\x9F\x98\x80");
+    std::vector<SQLCHAR> output(expected.size() + 1, 0xCC);
     SQLLEN ind = 0;
-    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_CHAR, output, sizeof(output), &ind));
-    EXPECT_EQ(5, ind);
-    const SQLCHAR expected[] = {'A', 0xF0, 0x9F, 0x98, 0x80, 0};
-    EXPECT_EQ(0, std::memcmp(output, expected, sizeof(expected)));
+    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_CHAR, output.data(),
+                                      static_cast<SQLLEN>(output.size()), &ind));
+    EXPECT_EQ(static_cast<SQLLEN>(expected.size()), ind);
+    EXPECT_EQ(0, std::memcmp(output.data(), expected.c_str(), expected.size() + 1));
     EXPECT_EQ(SQL_NO_DATA,
-              SQLGetData(stmt_, 1, SQL_C_BINARY, output, sizeof(output), &ind));
+              SQLGetData(stmt_, 1, SQL_C_BINARY, output.data(),
+                         static_cast<SQLLEN>(output.size()), &ind));
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchCompletesDbcsAfterPriorOutput) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchCompletesDbcsAfterPriorOutput,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("A") != "A") {
+        GTEST_SKIP() << "requires an ASCII-compatible client encoding to combine converted text and wire bytes";
+    }
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("A\xCE\xB1" "BBBBBBBB");
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST((N'A' + NCHAR(0x03B1) + REPLICATE(N'B', 8)) "
                    "COLLATE Chinese_PRC_CI_AS AS varchar(max)), 42"),
         SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
-    SQLCHAR first[7] = {};
+    SQLCHAR first[7];
+    std::fill(std::begin(first), std::end(first), 0xCC);
     SQLLEN ind = 0;
     ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
               SQLGetData(stmt_, 1, SQL_C_CHAR, first, sizeof(first), &ind));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
-    EXPECT_EQ(11, ind);
-    std::string delivered(reinterpret_cast<const char*>(first));
-    SQLCHAR rest[32] = {};
+    EXPECT_EQ(static_cast<SQLLEN>(expected.size()), ind);
+    size_t written = sizeof(first);
+    while (written != 0 && first[written - 1] == 0xCC) --written;
+    ASSERT_GT(written, 0u);
+    ASSERT_EQ(0, first[written - 1]);
+    std::string delivered(reinterpret_cast<const char*>(first), written - 1);
+    SQLCHAR rest[64] = {};
     ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_BINARY, rest, sizeof(rest), &ind));
     ASSERT_GE(ind, 0);
     ASSERT_LE(ind, static_cast<SQLLEN>(sizeof(rest)));
     delivered.append(reinterpret_cast<const char*>(rest), static_cast<size_t>(ind));
-    EXPECT_EQ(std::string("A\xCE\xB1") + std::string(8, 'B'), delivered);
+    EXPECT_EQ(expected, delivered);
     EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_BINARY, rest, sizeof(rest), &ind));
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(GetDataUtf16Test, PlpTargetSwitchCompletesWideningAfterPriorOutput) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpTargetSwitchCompletesWideningAfterPriorOutput,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST((N'A' + NCHAR(0xD83D) + NCHAR(0xDE00) + N'BC') "
                    "COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar(max)), 42"),
@@ -1489,7 +2402,8 @@ TEST_F(GetDataUtf16Test, PlpTargetSwitchCompletesWideningAfterPriorOutput) {
     ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(GetDataUtf16Test, PlpWideningFillsRemainingCapacityWithoutOverreading) {
+ODBC_TEST_F_MODES(GetDataUtf16Test, PlpWideningFillsRemainingCapacityWithoutOverreading,
+                  odbc_concurrency::kAllModes) {
     for (const std::string tail : {"", "BC"}) {
         SCOPED_TRACE(tail);
         ASSERT_SQL_OK(
@@ -1521,7 +2435,39 @@ TEST_F(GetDataUtf16Test, PlpWideningFillsRemainingCapacityWithoutOverreading) {
     }
 }
 
-TEST_F(GetDataLiveTest, PlpVarcharMaxStreamed) {
+// msodbcsql's GetChunkBytes (Parse.cpp) copies only the remaining payload;
+// InternalGetColData (sqlcdata.h) appends a terminator only for text.
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpShortFinalReadPreservesBufferTail,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(N'ABC' AS nvarchar(max)), "
+                             "CAST(0x414243 AS varbinary(max)), CAST('ABC' AS varchar(max))"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLUSMALLINT column = 0;
+    for (SQLSMALLINT target : {SQL_C_WCHAR, SQL_C_BINARY, SQL_C_CHAR}) {
+        SCOPED_TRACE(target);
+        ++column;
+        const size_t width = target == SQL_C_WCHAR ? sizeof(SQLWCHAR) : 1;
+        const size_t terminator = target == SQL_C_BINARY ? 0 : width;
+        SQLLEN indicator = -1;
+        SQLCHAR output[16];
+        ASSERT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, column, target, output,
+                                                    2 * width + terminator, &indicator));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+        std::memset(output, 0xCC, sizeof(output));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, column, target, output, sizeof(output), &indicator));
+        EXPECT_EQ(static_cast<SQLLEN>(width), indicator);
+        SQLCHAR expected[sizeof(output)];
+        std::memset(expected, 0xCC, sizeof(expected));
+        std::memset(expected, 0, width + terminator);
+        expected[0] = 'C';
+        EXPECT_EQ(0, std::memcmp(expected, output, sizeof(output)));
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, column, target, output, sizeof(output), &indicator));
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpVarcharMaxStreamed, odbc_concurrency::kAllModes) {
     const int kTotal = 9000;
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT REPLICATE(CAST('A' AS VARCHAR(MAX)), 9000) AS c1"),
@@ -1554,8 +2500,63 @@ TEST_F(GetDataLiveTest, PlpVarcharMaxStreamed) {
     SQLCloseCursor(stmt_);
 }
 
+ODBC_TEST_F_MODES(GetDataUtf16Test, NullSourcesPreserveCharacterBuffers,
+                  odbc_concurrency::kAllModes) {
+    for (const char* type : {"INT", "VARCHAR(8)", "NVARCHAR(8)",
+                             "VARCHAR(MAX)", "NVARCHAR(MAX)"}) {
+        SCOPED_TRACE(type);
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            SCOPED_TRACE(target);
+            for (bool bound : {false, true}) {
+                SCOPED_TRACE(bound);
+                std::vector<unsigned char> buffer(32, 0x7E);
+                SQLLEN indicator = -99;
+                if (bound) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, target, buffer.data(),
+                                                     buffer.size(), &indicator));
+                }
+                ASSERT_EQ(SQL_SUCCESS, ExecDirect("SELECT CAST(NULL AS " +
+                    std::string(type) + "), 1, 2, 3, 4, 5, 6, 7"));
+                ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+                if (!bound) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, target, buffer.data(),
+                                                     buffer.size(), &indicator));
+                }
+                EXPECT_EQ(SQL_NULL_DATA, indicator);
+                EXPECT_EQ(std::vector<unsigned char>(buffer.size(), 0x7E), buffer);
+                EXPECT_EQ("", StmtDiagState());
+                ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+                ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
+            }
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(GetDataUtf16Test, NullAfterBufferedPrefixPreservesWideBuffer,
+                  odbc_concurrency::kAllModes) {
+    for (SQLLEN capacity : {0, 1, 2, 3, 32}) {
+        SCOPED_TRACE(capacity);
+        ASSERT_EQ(SQL_SUCCESS, ExecDirect("SELECT 1, CAST(NULL AS NVARCHAR(MAX)), 42"));
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        std::vector<unsigned char> buffer(32, 0x7E);
+        SQLLEN indicator = -99;
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_WCHAR, buffer.data(),
+                                         capacity, &indicator));
+        EXPECT_EQ(SQL_NULL_DATA, indicator);
+        EXPECT_EQ(std::vector<unsigned char>(buffer.size(), 0x7E), buffer);
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 2, SQL_C_WCHAR, buffer.data(),
+                                         capacity, &indicator));
+        EXPECT_EQ(std::vector<unsigned char>(buffer.size(), 0x7E), buffer);
+        SQLINTEGER next = 0;
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 3, SQL_C_SLONG, &next,
+                                         sizeof(next), &indicator));
+        EXPECT_EQ(42, next);
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
 // A NULL value reports SQL_NULL_DATA in the indicator with SQL_SUCCESS.
-TEST_F(GetDataLiveTest, NullColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NullColumn, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(NULL AS VARCHAR(10)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -1577,7 +2578,8 @@ TEST_F(GetDataLiveTest, NullColumn) {
 // the exact regression reported: mssql-python fetches SQL_INTEGER columns via
 // SQL_C_SLONG with a null indicator and relies on the ODBC-mandated error to
 // detect NULL, falling back to None only when SQLGetData fails.
-TEST_F(GetDataLiveTest, NullColumnWithoutIndicatorReturns22002) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NullColumnWithoutIndicatorReturns22002,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT NULL"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
 
@@ -1594,7 +2596,8 @@ TEST_F(GetDataLiveTest, NullColumnWithoutIndicatorReturns22002) {
 // the distinct SQL_PLP_NULL wire marker and RowWriter::write_null, not the
 // fixed/var-length NULL length prefix NullColumn above exercises. Both paths
 // must converge on the identical SQLGetData guard.
-TEST_F(GetDataLiveTest, PlpNullColumnWithoutIndicatorReturns22002) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpNullColumnWithoutIndicatorReturns22002,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(NULL AS VARCHAR(MAX)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1614,7 +2617,7 @@ TEST_F(GetDataLiveTest, PlpNullColumnWithoutIndicatorReturns22002) {
 // A scalar column followed by a PLP column: the scalar is delivered in one shot,
 // then the PLP value streams to completion. Exercises the scalar→PLP transition
 // within a single row.
-TEST_F(GetDataLiveTest, MixedPlpAndNonPlpColumns) {
+ODBC_TEST_F_MODES(GetDataLiveTest, MixedPlpAndNonPlpColumns, odbc_concurrency::kAllModes) {
     const std::string expected_plp = RepeatToken("x", 128);
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT CAST(42 AS INT) AS c1, "
@@ -1637,7 +2640,7 @@ TEST_F(GetDataLiveTest, MixedPlpAndNonPlpColumns) {
 
 // Requesting a later column skips an intervening PLP column: the driver drains
 // the unread VARCHAR(MAX) in the middle while advancing to column 3.
-TEST_F(GetDataLiveTest, SkipsPlpMiddleColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, SkipsPlpMiddleColumn, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT CAST('first' AS VARCHAR(10)) AS c1, "
                       "CAST(REPLICATE(CAST('y' AS VARCHAR(MAX)), 64) AS VARCHAR(MAX)) AS c2, "
@@ -1662,7 +2665,8 @@ TEST_F(GetDataLiveTest, SkipsPlpMiddleColumn) {
 
 // Two PLP columns in the same row, both streamed: read column 2 (VARCHAR(MAX))
 // to completion, skip the PLP column 3, then stream column 4 (VARCHAR(MAX)).
-TEST_F(GetDataLiveTest, TwoPlpColumnsStreamedWithSkippedPlpBetween) {
+ODBC_TEST_F_MODES(GetDataLiveTest, TwoPlpColumnsStreamedWithSkippedPlpBetween,
+                  odbc_concurrency::kAllModes) {
     const std::string expected_c2 = RepeatToken("ab", 500);   // 1000 bytes
     const std::string expected_c4 = RepeatToken("wxyz", 300);  // 1200 bytes
     ASSERT_SQL_OK(ExecDirect(
@@ -1683,7 +2687,7 @@ TEST_F(GetDataLiveTest, TwoPlpColumnsStreamedWithSkippedPlpBetween) {
 }
 
 // Multiple rows: loop SQLFetch and read scalar columns on each row.
-TEST_F(GetDataLiveTest, MultiRowScalarColumns) {
+ODBC_TEST_F_MODES(GetDataLiveTest, MultiRowScalarColumns, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT n, CAST(n * 10 AS INT) AS m FROM (VALUES (1), (2), (3)) AS v(n) "
                       "ORDER BY n"),
@@ -1705,7 +2709,7 @@ TEST_F(GetDataLiveTest, MultiRowScalarColumns) {
 }
 
 // Multiple rows each carrying a PLP column, streamed to completion on every row.
-TEST_F(GetDataLiveTest, MultiRowPlpStreamedPerRow) {
+ODBC_TEST_F_MODES(GetDataLiveTest, MultiRowPlpStreamedPerRow, odbc_concurrency::kAllModes) {
     const std::string expected_r1 = RepeatToken("row1", 250);  // 1000 bytes
     const std::string expected_r2 = RepeatToken("row2", 300);  // 1200 bytes
     ASSERT_SQL_OK(ExecDirect(
@@ -1732,7 +2736,8 @@ TEST_F(GetDataLiveTest, MultiRowPlpStreamedPerRow) {
 
 // Advancing to the next row while the current row still has an in-progress PLP
 // stream: SQLFetch must drain the unfinished PLP value and position on row 2.
-TEST_F(GetDataLiveTest, FetchDrainsPartiallyReadPlpFromPriorRow) {
+ODBC_TEST_F_MODES(GetDataLiveTest, FetchDrainsPartiallyReadPlpFromPriorRow,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT 1 AS n, REPLICATE(CAST('aaaa' AS VARCHAR(MAX)), 500) AS c "
                       "UNION ALL "
@@ -1757,8 +2762,165 @@ TEST_F(GetDataLiveTest, FetchDrainsPartiallyReadPlpFromPriorRow) {
     SQLCloseCursor(stmt_);
 }
 
+// Benefits-from-mock-tds: assert the separate SET batch occurs only when the
+// effective setting changes. The live test measures the bytes SQL Server returns.
+ODBC_TEST_F(GetDataLiveTest, MaxLengthCapsPlpBeforeBufferConversion) {
+    ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+              SQLSetStmtAttr(stmt_, SQL_ATTR_MAX_LENGTH, reinterpret_cast<SQLPOINTER>(100), 0));
+    EXPECT_EQ("01S02", StmtDiagState());
+    struct Case {
+        const char* expression;
+        SQLSMALLINT target;
+        SQLLEN terminator;
+        SQLLEN bytes;
+    };
+    const Case cases[] = {
+        {"REPLICATE(CAST('a' AS varchar(max)),9000)", SQL_C_CHAR, 1, 8000},
+        {"REPLICATE(CAST(N'a' AS nvarchar(max)),9000)", SQL_C_WCHAR, sizeof(SQLWCHAR), 8000},
+        {"CONVERT(varbinary(max),REPLICATE(CAST('a' AS varchar(max)),9000))", SQL_C_BINARY, 0, 8000},
+        // The next UTF-8 character needs three bytes; only one is left under TEXTSIZE.
+        {"CAST((REPLICATE(CAST(N'a' AS nvarchar(max)),7999)+NCHAR(8364)) "
+         "COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar(max))", SQL_C_BINARY, 0, 7999},
+    };
+    for (const auto& c : cases) {
+        std::vector<SQLCHAR> expected(c.bytes, 'a');
+        if (c.target == SQL_C_WCHAR) {
+            const SQLWCHAR unit = 'a';
+            for (size_t i = 0; i < expected.size(); i += sizeof(unit)) {
+                std::memcpy(expected.data() + i, &unit, sizeof(unit));
+            }
+        }
+        for (const bool bound : {false, true}) {
+            for (const SQLLEN size : {c.bytes + c.terminator, SQLLEN{4096}}) {
+                SCOPED_TRACE(::testing::Message() << c.expression << " bound=" << bound
+                                                  << " buffer bytes=" << size);
+                ASSERT_SQL_OK(ExecDirect(std::string("SELECT ") + c.expression), SQL_HANDLE_STMT, stmt_);
+                std::vector<SQLCHAR> buffer(size, 0xCC);
+                SQLLEN length = -1;
+                if (bound) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, c.target, buffer.data(), size, &length));
+                } else {
+                    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+                }
+                const auto rc = bound ? SQLFetch(stmt_)
+                                      : SQLGetData(stmt_, 1, c.target, buffer.data(), size, &length);
+                const SQLLEN copied = (std::min)(c.bytes, size - c.terminator);
+                ASSERT_EQ(copied == c.bytes ? SQL_SUCCESS : SQL_SUCCESS_WITH_INFO, rc);
+                EXPECT_EQ(copied == c.bytes ? "" : "01004", StmtDiagState());
+                EXPECT_EQ(c.bytes, length);
+                EXPECT_TRUE(std::equal(expected.begin(), expected.begin() + copied, buffer.begin()));
+                if (!bound && copied < c.bytes) {
+                    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, c.target, buffer.data(), size, &length));
+                    EXPECT_EQ(c.bytes - copied, length);
+                    EXPECT_TRUE(std::equal(expected.begin() + copied, expected.end(), buffer.begin()));
+                    EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, c.target, buffer.data(), size, &length));
+                }
+                ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+            }
+        }
+    }
+}
+
+ODBC_TEST_F(GetDataLiveTest, MaxLengthFollowsExecutingStatement) {
+    auto expect_textsize = [](SQLHSTMT stmt, SQLINTEGER expected) {
+        auto sql = ODBCTestUtils::ToSqlTStr("SELECT @@TEXTSIZE");
+        ASSERT_SQL_OK(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS), SQL_HANDLE_STMT, stmt);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt));
+        SQLINTEGER size = 0;
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt, 1, SQL_C_SLONG, &size, sizeof(size), nullptr));
+        EXPECT_EQ(expected, size);
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt));
+    };
+    ASSERT_EQ(SQL_SUCCESS, SQLSetConnectAttr(dbc_, SQL_ATTR_MAX_LENGTH, reinterpret_cast<SQLPOINTER>(9001), 0));
+    SQLHSTMT other = AllocStmt();
+    ASSERT_NE(nullptr, other);
+    expect_textsize(stmt_, 9001);
+    expect_textsize(other, 9001);
+    ASSERT_EQ(SQL_SUCCESS, SQLSetStmtAttr(stmt_, SQL_ATTR_MAX_LENGTH, nullptr, 0));
+    expect_textsize(stmt_, -1);
+    expect_textsize(other, 9001);
+    ASSERT_EQ(SQL_SUCCESS, SQLSetConnectAttr(dbc_, SQL_ATTR_MAX_LENGTH, reinterpret_cast<SQLPOINTER>(8001), 0));
+    expect_textsize(stmt_, 8001);
+    ASSERT_EQ(SQL_SUCCESS, SQLSetConnectAttr(dbc_, SQL_ATTR_MAX_LENGTH, nullptr, 0));
+    expect_textsize(other, -1);
+    FreeStmt(other);
+}
+
+// Closing the cursor mid-PLP discards the rest of the value, so the connection
+// takes the next query and the statement re-executes.
+// Benefits-from-mock-tds: show whether the close drained the remaining PLP
+// chunks or sent an attention, which the results cannot reveal.
+ODBC_TEST_F_MODES(GetDataLiveTest, PartialPlpReadThenCloseReleasesConnection,
+                  odbc_concurrency::kAllModes) {
+    constexpr SQLLEN kTotal = 20000;
+    const std::string sql = "SELECT REPLICATE(CAST('a' AS varchar(max)), 20000), 7";
+    for (const bool close_cursor : {true, false}) {
+        SCOPED_TRACE(close_cursor ? "SQLCloseCursor" : "SQLFreeStmt(SQL_CLOSE)");
+        ASSERT_SQL_OK(ExecDirect(sql), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        std::vector<SQLCHAR> buffer(kTotal + 1);
+        SQLLEN indicator = -99;
+        ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+                  SQLGetData(stmt_, 1, SQL_C_CHAR, buffer.data(), 101, &indicator));
+        EXPECT_EQ("01004", StmtDiagState());
+        EXPECT_EQ(kTotal, indicator);
+        ASSERT_EQ(SQL_SUCCESS, close_cursor ? SQLCloseCursor(stmt_) : SQLFreeStmt(stmt_, SQL_CLOSE));
+
+        SQLHSTMT next = AllocStmt();
+        ASSERT_NE(nullptr, next);
+        auto query = ODBCTestUtils::ToSqlTStr("SELECT 8");
+        ASSERT_SQL_OK(SQLExecDirect(next, const_cast<SQLTCHAR*>(query.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, next);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(next));
+        SQLINTEGER value = -1;
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(next, 1, SQL_C_SLONG, &value, 0, nullptr));
+        EXPECT_EQ(8, value);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(next));
+        FreeStmt(next);
+
+        ASSERT_SQL_OK(ExecDirect(sql), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, SQL_C_CHAR, buffer.data(),
+                                          static_cast<SQLLEN>(buffer.size()), &indicator));
+        EXPECT_EQ(kTotal, indicator);
+        EXPECT_EQ(std::string(kTotal, 'a'), reinterpret_cast<const char*>(buffer.data()));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &value, 0, nullptr));
+        EXPECT_EQ(7, value);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+    }
+}
+
+// SQLMoreResults mid-PLP discards the rest of the value and the unread row, then
+// moves to the batch's next result set.
+// Benefits-from-mock-tds: show that the skipped PLP chunks and row were read off
+// the wire rather than cancelled, which the results cannot reveal.
+ODBC_TEST_F_MODES(GetDataLiveTest, PartialPlpReadThenMoreResultsReachesNextResult,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST('a' AS varchar(max)), 20000) "
+                             "UNION ALL SELECT 'unread'; SELECT 'next'"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+    SQLCHAR prefix[101] = {};
+    SQLLEN indicator = -99;
+    ASSERT_EQ(SQL_SUCCESS_WITH_INFO,
+              SQLGetData(stmt_, 1, SQL_C_CHAR, prefix, sizeof(prefix), &indicator));
+    EXPECT_EQ("01004", StmtDiagState());
+    EXPECT_EQ(20000, indicator);
+
+    ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+    EXPECT_EQ("", StmtDiagState());
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+    SQLRETURN rc = SQL_ERROR;
+    EXPECT_EQ("next", GetChar(1, &rc));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+}
+
 // Requesting a column past the end of the row returns SQLSTATE 07009.
-TEST_F(GetDataLiveTest, ColumnBeyondEndReturns07009) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ColumnBeyondEndReturns07009, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(123 AS INT) AS c1"), SQL_HANDLE_STMT, stmt_);
 
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1773,7 +2935,7 @@ TEST_F(GetDataLiveTest, ColumnBeyondEndReturns07009) {
 }
 
 // An empty VARCHAR(MAX) reports a 0-length indicator with SQL_SUCCESS.
-TEST_F(GetDataLiveTest, EmptyVarcharMaxChar) {
+ODBC_TEST_F_MODES(GetDataLiveTest, EmptyVarcharMaxChar, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('' AS VARCHAR(MAX)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -1789,7 +2951,7 @@ TEST_F(GetDataLiveTest, EmptyVarcharMaxChar) {
 }
 
 // An empty NVARCHAR(MAX) read as SQL_C_WCHAR reports a 0-length indicator.
-TEST_F(GetDataLiveTest, EmptyNvarcharMaxWchar) {
+ODBC_TEST_F_MODES(GetDataLiveTest, EmptyNvarcharMaxWchar, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(N'' AS NVARCHAR(MAX)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -1804,9 +2966,123 @@ TEST_F(GetDataLiveTest, EmptyNvarcharMaxWchar) {
     SQLCloseCursor(stmt_);
 }
 
+// A zero-length value is not NULL: SQLGetData succeeds with indicator 0 and
+// writes only the terminator. Covers the types with no dedicated empty-value
+// test; VARBINARY(n), VARBINARY(MAX), VARCHAR(MAX), and NVARCHAR(MAX) have their
+// own tests above, and IMAGE is in binary_fetch_test.cpp.
+// Benefits-from-mock-tds: send each type's zero-length encoding (PLP length 0
+// with its terminator, non-PLP length 0) directly, not via SQL Server casts.
+ODBC_TEST_F_MODES(GetDataLiveTest, EmptyValuesAreZeroLengthNotNull, odbc_concurrency::kAllModes) {
+    struct Column {
+        const char* expression;
+        SQLSMALLINT c_type;
+    };
+    const Column columns[] = {
+        {"CAST('' AS VARCHAR(10))", SQL_C_CHAR},
+        {"CAST(N'' AS NVARCHAR(10))", SQL_C_WCHAR},
+        {"CAST('' AS TEXT)", SQL_C_CHAR},
+        {"CAST(N'' AS NTEXT)", SQL_C_WCHAR},
+        {"CAST(N'' AS XML)", SQL_C_WCHAR},
+    };
+    std::string sql = "SELECT ";
+    for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); ++i) {
+        sql += (i == 0 ? "" : ", ") + std::string(columns[i].expression);
+    }
+    ASSERT_SQL_OK(ExecDirect(sql), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLUSMALLINT ordinal = 1;
+    for (const Column& column : columns) {
+        SCOPED_TRACE(column.expression);
+        alignas(8) SQLCHAR buffer[32];
+        std::memset(buffer, 0x5A, sizeof(buffer));
+        SQLLEN indicator = -99;
+        const SQLRETURN rc =
+            SQLGetData(stmt_, ordinal++, column.c_type, buffer, sizeof(buffer), &indicator);
+        EXPECT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(0, indicator);
+        if (column.c_type == SQL_C_CHAR) {
+            EXPECT_EQ(0, buffer[0]) << "terminator";
+        } else if (column.c_type == SQL_C_WCHAR) {
+            SQLWCHAR first = 1;
+            std::memcpy(&first, buffer, sizeof(first));
+            EXPECT_EQ(0, first) << "terminator";
+        }
+    }
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    SQLCloseCursor(stmt_);
+}
+
+// A NULL reads as SQL_SUCCESS with SQL_NULL_DATA through its natural C target.
+// Covers the types with no dedicated NULL test; INT, DATETIME2, SQL_VARIANT,
+// VARCHAR(n), VARCHAR(MAX), NVARCHAR(MAX), VARBINARY(n), VARBINARY(MAX), and
+// IMAGE are tested elsewhere. The spec requires only the indicator; the target
+// buffer is also checked to be untouched except for SQL_C_NUMERIC, which
+// msodbcsql 18 writes on NULL (measured).
+// Benefits-from-mock-tds: send each type's NULL encoding (PLP NULL, 0xFFFF
+// short-length NULL, legacy LOB without a text pointer) directly.
+ODBC_TEST_F_MODES(GetDataLiveTest, NullReportsNullDataAcrossTypedTargets,
+                  odbc_concurrency::kAllModes) {
+    struct Column {
+        const char* sql_type;
+        SQLSMALLINT c_type;
+    };
+    const Column columns[] = {
+        {"BIT", SQL_C_BIT},
+        {"TINYINT", SQL_C_UTINYINT},
+        {"SMALLINT", SQL_C_SSHORT},
+        {"BIGINT", SQL_C_SBIGINT},
+        {"REAL", SQL_C_FLOAT},
+        {"FLOAT", SQL_C_DOUBLE},
+        {"DECIMAL(18,4)", SQL_C_NUMERIC},
+        {"NUMERIC(10,2)", SQL_C_CHAR},
+        {"MONEY", SQL_C_CHAR},
+        {"SMALLMONEY", SQL_C_DOUBLE},
+        {"DATE", SQL_C_TYPE_DATE},
+        {"TIME(7)", SQL_C_SS_TIME2},
+        {"DATETIME", SQL_C_TYPE_TIMESTAMP},
+        {"SMALLDATETIME", SQL_C_TYPE_TIMESTAMP},
+        {"DATETIMEOFFSET(7)", SQL_C_SS_TIMESTAMPOFFSET},
+        {"UNIQUEIDENTIFIER", SQL_C_GUID},
+        {"CHAR(10)", SQL_C_CHAR},
+        {"NCHAR(10)", SQL_C_WCHAR},
+        {"NVARCHAR(10)", SQL_C_WCHAR},
+        {"BINARY(10)", SQL_C_BINARY},
+        {"TEXT", SQL_C_CHAR},
+        {"NTEXT", SQL_C_WCHAR},
+        {"XML", SQL_C_WCHAR},
+    };
+    std::string sql = "SELECT ";
+    for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); ++i) {
+        sql += (i == 0 ? "CAST(NULL AS " : ", CAST(NULL AS ") + std::string(columns[i].sql_type) +
+               ")";
+    }
+    ASSERT_SQL_OK(ExecDirect(sql), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLUSMALLINT ordinal = 1;
+    for (const Column& column : columns) {
+        SCOPED_TRACE(column.sql_type);
+        alignas(8) SQLCHAR buffer[64];
+        std::memset(buffer, 0x5A, sizeof(buffer));
+        SQLLEN indicator = -99;
+        const SQLRETURN rc =
+            SQLGetData(stmt_, ordinal++, column.c_type, buffer, sizeof(buffer), &indicator);
+        EXPECT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(SQL_NULL_DATA, indicator);
+        if (column.c_type != SQL_C_NUMERIC) {
+            EXPECT_TRUE(std::all_of(std::begin(buffer), std::end(buffer),
+                                    [](SQLCHAR b) { return b == 0x5A; }))
+                << "target buffer was written";
+        }
+    }
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    SQLCloseCursor(stmt_);
+}
+
 // A tiny caller buffer forces many continuation calls; the reassembled value
 // must equal the full payload and at least one call reports truncation.
-TEST_F(GetDataLiveTest, PlpTinyBufferManyCalls) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpTinyBufferManyCalls, odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("abc", 200);  // 600 bytes
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT REPLICATE(CAST('abc' AS VARCHAR(MAX)), 200) AS c1"),
@@ -1845,7 +3121,7 @@ TEST_F(GetDataLiveTest, PlpTinyBufferManyCalls) {
 // `kTotal - bytes_consumed_by_prior_calls` for both the truncated
 // (SQL_SUCCESS_WITH_INFO) chunks and the final (SQL_SUCCESS) chunk. This matches
 // the reference msodbcsql driver, so the assertion runs on both legs.
-TEST_F(GetDataLiveTest, PlpKnownLengthIndicatorCountsDown) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpKnownLengthIndicatorCountsDown, odbc_concurrency::kAllModes) {
     const int kTotal = 20000;
     ASSERT_SQL_OK(ExecDirect(
                       "SELECT REPLICATE(CAST('A' AS VARCHAR(MAX)), 20000) AS c1"),
@@ -1883,8 +3159,251 @@ TEST_F(GetDataLiveTest, PlpKnownLengthIndicatorCountsDown) {
     SQLCloseCursor(stmt_);
 }
 
+// Every truncated SQL_C_CHAR chunk of an ASCII VARCHAR(MAX) fills the buffer:
+// 2038 bytes plus the terminator in a 2039-byte buffer, matching msodbcsql. The
+// PLP refill once reserved room / 3, returning 679 bytes per chunk.
+// Benefits-from-mock-tds: place the PLP chunk boundaries at and around the
+// buffer boundary; SQL Server picks them, so this cannot steer them.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxAsciiFillsEveryTruncatedCharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST('A' AS VARCHAR(MAX)), 24000) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(stmt_, 1, SQL_C_CHAR,
+                                           std::vector<SQLCHAR>(24000, 'A'), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// A truncated SQL_C_CHAR chunk fills the buffer even when that splits a UTF-8
+// character: SQLGetData truncates "to BufferLength less the length of a
+// null-termination character", with no exception for character boundaries, and
+// the rest of the character opens the next chunk. Measured, not assumed:
+// msodbcsql 18 in a process whose ANSI code page is UTF-8 returns these exact
+// bytes for all three sources below. Both drivers deliver SQL_C_CHAR in the
+// client encoding, so this needs a UTF-8 client; in single-byte code pages such
+// as CP1252 nothing can split.
+// Benefits-from-mock-tds: supply the exact collation bytes and end a PLP chunk
+// inside the euro sign; SQL Server decides both here.
+ODBC_TEST_F_MODES(GetDataLiveTest, CharChunksSplitAUtf8CharacterToFillBuffer,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "requires a UTF-8 client encoding to split a character";
+    }
+    const char* const sources[] = {
+        "SELECT REPLICATE(CAST(N'aaaaa' + NCHAR(0x20AC) "
+        "COLLATE Latin1_General_100_CI_AS AS VARCHAR(MAX)), 1000)",
+        "SELECT CAST(REPLICATE(N'aaaaa' + NCHAR(0x20AC), 10) "
+        "COLLATE Latin1_General_100_CI_AS AS VARCHAR(100))",
+        "SELECT REPLICATE(CAST(N'aaaaa' + NCHAR(0x20AC) AS NVARCHAR(MAX)), 1000)",
+    };
+    const std::string expected[] = {"aaaaa\xE2\x82", "\xAC" "aaaaa\xE2", "\x82\xAC" "aaaaa"};
+    for (const char* source : sources) {
+        SCOPED_TRACE(source);
+        ASSERT_SQL_OK(ExecDirect(source), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        for (const std::string& chunk : expected) {
+            SCOPED_TRACE(chunk);
+            SQLCHAR buffer[8] = {};
+            SQLLEN indicator = -1;
+            const SQLRETURN rc =
+                SQLGetData(stmt_, 1, SQL_C_CHAR, buffer, sizeof(buffer), &indicator);
+            ASSERT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+            EXPECT_EQ(chunk, reinterpret_cast<const char*>(buffer));
+        }
+        SQLCloseCursor(stmt_);
+    }
+}
+
+// The non-PLP narrow paths. VARCHAR(n) arrives materialized rather than
+// streamed, and TEXT is the legacy LOB stream. ASCII, for the reason given on
+// NvarcharMaxAsciiFillsEveryTruncatedCharBuffer below.
+// Benefits-from-mock-tds: split the value across TDS packets at the buffer
+// boundary; the negotiated packet size decides the split here.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharFillsEveryTruncatedCharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(REPLICATE('A', 8000) AS VARCHAR(8000)) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(stmt_, 1, SQL_C_CHAR,
+                                           std::vector<SQLCHAR>(8000, 'A'), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// Benefits-from-mock-tds: split the legacy LOB value across TDS packets at the
+// buffer boundary; the negotiated packet size decides the split here.
+ODBC_TEST_F_MODES(GetDataLiveTest, TextFillsEveryTruncatedCharBuffer, odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(
+        ExecDirect("SELECT CAST(REPLICATE(CAST('A' AS VARCHAR(MAX)), 24000) AS TEXT) AS c1"),
+        SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(stmt_, 1, SQL_C_CHAR,
+                                           std::vector<SQLCHAR>(24000, 'A'), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// Binary data has no terminator, so every truncated chunk must fill all of
+// BufferLength. The pattern includes 0x00 and the helper's 0x5A sentinel, so
+// neither a zero scan nor an untouched buffer could pass by accident.
+// REPLICATE converts a binary argument to varchar, so the outer cast is what
+// makes the column varbinary(max) rather than a character value read as bytes.
+// Benefits-from-mock-tds: place the PLP chunk boundaries at and around the
+// buffer boundary; SQL Server picks them, so this cannot steer them.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarbinaryMaxFillsEveryTruncatedBinaryBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(
+        ExecDirect("SELECT CAST(REPLICATE(CAST(0x00FF5A01 AS VARBINARY(MAX)), 6000) "
+                   "AS VARBINARY(MAX)) AS c1"),
+        SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(
+        stmt_, 1, SQL_C_BINARY, RepeatUnits<SQLCHAR>({0x00, 0xFF, 0x5A, 0x01}, 24000), 2039,
+        /*terminated=*/false);
+    SQLCloseCursor(stmt_);
+}
+
+// Exact fit: the value divides evenly into full chunks, so the last chunk is
+// exactly payload-sized. That is where truncation flips to SQL_SUCCESS and a
+// terminator off-by-one would surface; every case above ends on a short chunk.
+// 24000 = 12 x 2000: 2000 characters plus the terminator in a 2001-byte buffer,
+// or 2000 bytes in a 2000-byte binary buffer.
+// Benefits-from-mock-tds: end the final PLP chunk exactly at the last buffer
+// boundary, so the terminator chunk arrives as a separate read.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxExactFitFinalCharChunkSucceeds,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST('A' AS VARCHAR(MAX)), 24000) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(stmt_, 1, SQL_C_CHAR,
+                                           std::vector<SQLCHAR>(24000, 'A'), 2001);
+    SQLCloseCursor(stmt_);
+}
+
+// Benefits-from-mock-tds: end the final PLP chunk exactly at the last buffer
+// boundary, so the terminator chunk arrives as a separate read.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarbinaryMaxExactFitFinalBinaryChunkSucceeds,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(
+        ExecDirect("SELECT CAST(REPLICATE(CAST(0x00FF5A01 AS VARBINARY(MAX)), 6000) "
+                   "AS VARBINARY(MAX)) AS c1"),
+        SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(
+        stmt_, 1, SQL_C_BINARY, RepeatUnits<SQLCHAR>({0x00, 0xFF, 0x5A, 0x01}, 24000), 2000,
+        /*terminated=*/false);
+    SQLCloseCursor(stmt_);
+}
+
+// Benefits-from-mock-tds: split the value across TDS packets at the buffer
+// boundary; the negotiated packet size decides the split here.
+ODBC_TEST_F_MODES(GetDataLiveTest, BinaryFillsEveryTruncatedBinaryBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(REPLICATE(CAST(0x00FF5A01 AS VARBINARY(MAX)), 2000) "
+                             "AS BINARY(8000)) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(
+        stmt_, 1, SQL_C_BINARY, RepeatUnits<SQLCHAR>({0x00, 0xFF, 0x5A, 0x01}, 8000), 1021,
+        /*terminated=*/false);
+    SQLCloseCursor(stmt_);
+}
+
+// The wide paths of the same contract. Each source and target pair has its own
+// conversion, so each could reserve worst-case room per unit the way the narrow
+// PLP path once did. Values mix ASCII, Latin-1 (U+00E9), and CJK (U+4E2D) units.
+
+// UTF-16 to UTF-16, streamed as PLP.
+// Benefits-from-mock-tds: end a PLP chunk on an odd byte, inside a UTF-16 code
+// unit; SQL Server sends whole units, so this cannot.
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxFillsEveryTruncatedWcharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT LEFT(REPLICATE(CAST(N'a' + NCHAR(233) + NCHAR(20013) "
+                             "AS NVARCHAR(MAX)), 8000), 24000) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLWCHAR>(
+        stmt_, 1, SQL_C_WCHAR, RepeatUnits<SQLWCHAR>({'a', 0x00E9, 0x4E2D}, 24000), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// A CP1252 VARCHAR(MAX) widened to UTF-16.
+// Benefits-from-mock-tds: place the PLP chunk boundaries at and around the
+// buffer boundary; SQL Server picks them, so this cannot steer them.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxCp1252FillsEveryTruncatedWcharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST(N'a' + NCHAR(233) "
+                             "COLLATE Latin1_General_100_CI_AS AS VARCHAR(MAX)), 12000) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLWCHAR>(stmt_, 1, SQL_C_WCHAR,
+                                            RepeatUnits<SQLWCHAR>({'a', 0x00E9}, 24000), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// An NVARCHAR(MAX) narrowed to SQL_C_CHAR. ASCII only: SQL_C_CHAR uses the
+// client encoding (AB#47564), and ASCII is identical in every encoding this
+// suite runs under, while still exposing worst-case reservation per unit.
+// Benefits-from-mock-tds: end a PLP chunk on an odd byte, inside a UTF-16 code
+// unit; SQL Server sends whole units, so this cannot.
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxAsciiFillsEveryTruncatedCharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST(N'A' AS NVARCHAR(MAX)), 24000) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLCHAR>(stmt_, 1, SQL_C_CHAR,
+                                           std::vector<SQLCHAR>(24000, 'A'), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// A non-PLP NVARCHAR(4000), which arrives materialized rather than streamed.
+// Benefits-from-mock-tds: split the value across TDS packets inside a UTF-16
+// code unit; the negotiated packet size decides the split here.
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharFillsEveryTruncatedWcharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(REPLICATE(N'a' + NCHAR(233) + NCHAR(20013), 1333) "
+                             "+ N'a' AS NVARCHAR(4000)) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLWCHAR>(
+        stmt_, 1, SQL_C_WCHAR, RepeatUnits<SQLWCHAR>({'a', 0x00E9, 0x4E2D}, 4000), 1021);
+    SQLCloseCursor(stmt_);
+}
+
+// NTEXT, the legacy LOB stream.
+// Benefits-from-mock-tds: split the legacy LOB value across TDS packets inside
+// a UTF-16 code unit; the negotiated packet size decides the split here.
+ODBC_TEST_F_MODES(GetDataLiveTest, NtextFillsEveryTruncatedWcharBuffer,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(LEFT(REPLICATE(CAST(N'a' + NCHAR(233) + NCHAR(20013) "
+                             "AS NVARCHAR(MAX)), 8000), 24000) AS NTEXT) AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    ExpectEveryTruncatedChunkFull<SQLWCHAR>(
+        stmt_, 1, SQL_C_WCHAR, RepeatUnits<SQLWCHAR>({'a', 0x00E9, 0x4E2D}, 24000), 2039);
+    SQLCloseCursor(stmt_);
+}
+
+// XML, which the server sends as a UTF-16 PLP stream.
+// Benefits-from-mock-tds: end a PLP chunk on an odd byte, inside a UTF-16 code
+// unit; SQL Server sends whole units, so this cannot.
+ODBC_TEST_F_MODES(GetDataLiveTest, XmlFillsEveryTruncatedWcharBuffer, odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(N'<r>' + LEFT(REPLICATE(CAST(N'a' + NCHAR(233) + "
+                             "NCHAR(20013) AS NVARCHAR(MAX)), 8000), 23993) + N'</r>' AS XML) "
+                             "AS c1"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    std::vector<SQLWCHAR> expected = {'<', 'r', '>'};
+    const std::vector<SQLWCHAR> body = RepeatUnits<SQLWCHAR>({'a', 0x00E9, 0x4E2D}, 23993);
+    expected.insert(expected.end(), body.begin(), body.end());
+    for (SQLWCHAR unit : {'<', '/', 'r', '>'}) {
+        expected.push_back(unit);
+    }
+    ExpectEveryTruncatedChunkFull<SQLWCHAR>(stmt_, 1, SQL_C_WCHAR, expected, 2039);
+    SQLCloseCursor(stmt_);
+}
+
 // NVARCHAR(MAX) delivered as SQL_C_WCHAR round-trips the UTF-16 content.
-TEST_F(GetDataLiveTest, NvarcharMaxWideRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxWideRoundTrip, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(N'wide chars' AS NVARCHAR(MAX)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -1910,7 +3429,8 @@ TEST_F(GetDataLiveTest, NvarcharMaxWideRoundTrip) {
 //
 // msodbcsql consumes the column after the failed conversion and returns
 // SQL_NO_DATA from the follow-up call.
-TEST_F(GetDataLiveTest, InvalidCharacterForNumericTargetIs22018ThenValueReadable) {
+ODBC_TEST_F_MODES(GetDataLiveTest, InvalidCharacterForNumericTargetIs22018ThenValueReadable,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('hello' AS VARCHAR(20)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
@@ -1937,7 +3457,8 @@ TEST_F(GetDataLiveTest, InvalidCharacterForNumericTargetIs22018ThenValueReadable
 // in the "Known divergences from msodbcsql" table in
 // docs/typed-columnar-fetch-plan.md. Retarget this test at another unimplemented
 // C type when that gap closes, rather than deleting the coverage.
-TEST_F(GetDataLiveTest, UnsupportedCTypeReturnsHyc00ThenValueReadable) {
+ODBC_TEST_F_MODES(GetDataLiveTest, UnsupportedCTypeReturnsHyc00ThenValueReadable,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('hello' AS VARCHAR(20)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
@@ -1961,7 +3482,8 @@ TEST_F(GetDataLiveTest, UnsupportedCTypeReturnsHyc00ThenValueReadable) {
 // Jumping to a later column while a PLP stream is still open is incorrect usage
 // per the ODBC spec. The driver must clear the stale stream, drain the partially
 // read column, and return the later column's value rather than corrupt the row.
-TEST_F(GetDataLiveTest, PartialPlpReadThenJumpToLaterColumnClearsStaleStream) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PartialPlpReadThenJumpToLaterColumnClearsStaleStream,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST('abc' AS VARCHAR(MAX)), 200) AS c1, "
                    "CAST(42 AS INT) AS c2"),
@@ -1986,12 +3508,7 @@ TEST_F(GetDataLiveTest, PartialPlpReadThenJumpToLaterColumnClearsStaleStream) {
     SQLCloseCursor(stmt_);
 }
 
-// A PLP (streamed max-type) column requested with a non-character C type is
-// rejected with HYC00 before any stream state is created. The reference
-// msodbcsql driver implements numeric conversions from character data, so the
-// HYC00 assertion is mssql-odbc-specific — skip it on the msodbcsql leg.
-TEST_F(GetDataLiveTest, PlpColumnUnsupportedCTypeReturnsHyc00) {
-    SKIP_IF_COMPARING_MSODBCSQL();
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpColumnToShortTarget, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('123' AS VARCHAR(MAX)) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -2000,8 +3517,10 @@ TEST_F(GetDataLiveTest, PlpColumnUnsupportedCTypeReturnsHyc00) {
     SQLSMALLINT sbuf = 0;
     SQLLEN ind = 0;
     SQLRETURN rc = SQLGetData(stmt_, 1, SQL_C_SSHORT, &sbuf, 0, &ind);
-    EXPECT_EQ(SQL_ERROR, rc);
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HYC00");
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(123, sbuf);
+    EXPECT_EQ(sizeof(sbuf), ind);
+    EXPECT_EQ("", StmtDiagState());
 
     SQLCloseCursor(stmt_);
 }
@@ -2017,7 +3536,7 @@ TEST_F(GetDataLiveTest, PlpColumnUnsupportedCTypeReturnsHyc00) {
 // readable, so the app can re-call with a right-sized buffer. BufferLength 1
 // (room for the terminator only) is the portable probe form: the Windows Driver
 // Manager rejects a NULL pointer and a 0 length for character C types.
-TEST_F(GetDataLiveTest, NonPlpProbeThenFetchReturnsValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NonPlpProbeThenFetchReturnsValue, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST(REPLICATE('0123456789', 10) AS VARCHAR(100)) AS c1"),
         SQL_HANDLE_STMT, stmt_);
@@ -2045,7 +3564,8 @@ TEST_F(GetDataLiveTest, NonPlpProbeThenFetchReturnsValue) {
 
 // A non-PLP character column larger than the caller's buffer must be delivered
 // across repeated calls, exactly as a PLP column is.
-TEST_F(GetDataLiveTest, NonPlpChunkedReadAccumulatesFullValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NonPlpChunkedReadAccumulatesFullValue,
+                  odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("0123456789", 100);  // 1000 bytes
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST(REPLICATE('0123456789', 100) AS VARCHAR(1000)) AS c1"),
@@ -2066,7 +3586,8 @@ TEST_F(GetDataLiveTest, NonPlpChunkedReadAccumulatesFullValue) {
 // ===================================================================
 
 // Control: nvarchar(max) delivered as SQL_C_WCHAR in small chunks round-trips.
-TEST_F(GetDataLiveTest, NvarcharMaxToWcharChunkedRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxToWcharChunkedRoundTrip,
+                  odbc_concurrency::kAllModes) {
     const std::string ascii = RepeatToken("0123456789", 300);  // 3000 chars
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'0123456789' AS NVARCHAR(MAX)), 300) AS c1"),
@@ -2098,11 +3619,12 @@ TEST_F(GetDataLiveTest, NvarcharMaxToWcharChunkedRoundTrip) {
     SQLCloseCursor(stmt_);
 }
 
-// nvarchar(max) delivered as SQL_C_CHAR (UTF-8) in small chunks must reassemble
-// byte-for-byte. ASCII content keeps UTF-16 -> UTF-8 1:1 so any framing error
+// nvarchar(max) delivered as SQL_C_CHAR in small chunks must reassemble
+// byte-for-byte. ASCII content keeps the output one byte per unit so a framing error
 // surfaces as a shifted or dropped byte. Buffer size 1024 is the one the
 // reviewer used to pin the original defect (first mismatch at byte 511).
-TEST_F(GetDataLiveTest, NvarcharMaxToCharChunkedAsciiRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxToCharChunkedAsciiRoundTrip,
+                  odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("0123456789", 300);  // 3000 bytes
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'0123456789' AS NVARCHAR(MAX)), 300) AS c1"),
@@ -2121,17 +3643,12 @@ TEST_F(GetDataLiveTest, NvarcharMaxToCharChunkedAsciiRoundTrip) {
 // chunk, so a high surrogate is left without its low half at the boundary; the
 // driver must carry it to the next chunk rather than emit U+FFFD.
 //
-// This asserts mssql-odbc-specific behavior and is skipped on the msodbcsql
-// comparison leg: mssql-odbc delivers SQL_C_CHAR as UTF-8 (the emoji round-trips
-// as F0 9F 98 80), whereas msodbcsql on Windows converts SQL_C_CHAR to the
-// client's ANSI codepage, where U+1F600 has no representation and best-fits to
-// '?'. On Linux msodbcsql also delivers UTF-8, so the two agree there; the
-// divergence is Windows-only. This is the same intentional UTF-8-vs-ANSI
-// SQL_C_CHAR difference already documented for other tests in this file.
-TEST_F(GetDataLiveTest, NvarcharMaxToCharChunkedAstralRoundTrip) {
-    SKIP_IF_COMPARING_MSODBCSQL();
+// Native output may substitute an astral character; splitting the surrogate
+// must not change the result compared with converting the complete value.
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxToCharChunkedAstralRoundTrip,
+                  odbc_concurrency::kAllModes) {
     const std::string emoji = "\xF0\x9F\x98\x80";       // U+1F600, 4 UTF-8 bytes
-    const std::string expected = RepeatToken(emoji, 500);  // 2000 bytes
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient(RepeatToken(emoji, 500));
     ASSERT_SQL_OK(
         ExecDirect(
             "SELECT REPLICATE(NCHAR(0xD83D) + NCHAR(0xDE00), 500) AS c1"),
@@ -2147,15 +3664,14 @@ TEST_F(GetDataLiveTest, NvarcharMaxToCharChunkedAstralRoundTrip) {
 // bytes than its input-only expansion budget. A 7-byte buffer leaves 6 payload
 // bytes: the second read transcodes U+10437 plus U+4F60 to 7 bytes.
 //
-// The msodbcsql leg is skipped: on Windows it best-fits U+10437 into the client
-// ANSI codepage (which has no representation for it), so a byte-for-byte
-// comparison against our UTF-8 output cannot hold.
+// Native output uses the platform's substitution when it cannot represent the
+// characters; a UTF-8 client still exercises the seven-byte expansion.
 //
 // Benefits-from-mock-tds: force the exact PLP wire chunks and assert that the
 // final UTF-8 tail remains pending after the wire is exhausted.
-TEST_F(GetDataLiveTest, NvarcharMaxToCharSurrogateStraddleRetainsUtf8Tail) {
-    SKIP_IF_COMPARING_MSODBCSQL();
-    const std::string expected = "A\xF0\x90\x90\xB7\xE4\xBD\xA0";
+ODBC_TEST_F_MODES(GetDataLiveTest, NvarcharMaxToCharSurrogateStraddleRetainsUtf8Tail,
+                  odbc_concurrency::kAllModes) {
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("A\xF0\x90\x90\xB7\xE4\xBD\xA0");
     ASSERT_SQL_OK(
         ExecDirect(
             "SELECT CAST(N'A' + NCHAR(0xD801) + NCHAR(0xDC37) + NCHAR(0x4F60) AS NVARCHAR(MAX)) "
@@ -2181,7 +3697,8 @@ TEST_F(GetDataLiveTest, NvarcharMaxToCharSurrogateStraddleRetainsUtf8Tail) {
 // boundary.
 //
 // Runs on both legs: msodbcsql answers the probe the same way.
-TEST_F(GetDataLiveTest, PlpLengthProbeBufferReportsLengthAndKeepsValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpLengthProbeBufferReportsLengthAndKeepsValue,
+                  odbc_concurrency::kAllModes) {
     // Spelled as NCHAR() rather than a UTF-8 literal: ExecDirect widens the
     // narrow SQL text byte by byte, so a multi-byte literal would reach the
     // server as one character per UTF-8 byte.
@@ -2215,7 +3732,7 @@ TEST_F(GetDataLiveTest, PlpLengthProbeBufferReportsLengthAndKeepsValue) {
 //
 // ASCII content keeps the wire bytes 1:1 with code units, so a framing error
 // shows up as a shifted or dropped character rather than a decode artifact.
-TEST_F(GetDataLiveTest, VarcharMaxToWcharChunkedRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxToWcharChunkedRoundTrip, odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("0123456789", 3000);  // 30000 chars
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST('0123456789' AS VARCHAR(MAX)), 3000) AS c1"),
@@ -2231,24 +3748,17 @@ TEST_F(GetDataLiveTest, VarcharMaxToWcharChunkedRoundTrip) {
 // test_varchar_cp1252_lob_with_collation received raw CP1252 bytes and its
 // strict UTF-8 decode fell back to returning `bytes`.
 //
-// SQL_C_CHAR output is UTF-8, so a CP1252 varchar(max) must be decoded through
-// the column's collation on the way out. CP1252 is single-byte, so a verbatim
-// copy delivers the correct character *count* with the wrong bytes -- which is
-// how the defect stayed hidden. Asserting the UTF-8 spelling is what catches it.
-//
-// Not skipped on Linux/macOS: both drivers deliver UTF-8 for SQL_C_CHAR there
-// and this case passed on both legs of build 173873, which is the parity claim
-// this PR rests on. Skipped only on Windows, where msodbcsql uses the client
-// ANSI code page instead (AB#47564).
-TEST_F(GetDataLiveTest, VarcharMaxCp1252ToCharChunkedRoundTrip) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
-    // UTF-8 spelling of "café René señor Müller Größe naïve " -- what a caller
-    // asking for SQL_C_CHAR must receive.
+// Decode the column's CP1252 collation, then encode to the native client.
+// A C/UTF-8 Unix client sees UTF-8; Windows sees its ACP, not the server's
+// code page. No connection option is needed for either default (AB#47564).
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxCp1252ToCharChunkedRoundTrip,
+                  odbc_concurrency::kAllModes) {
+    // UTF-8 spelling of the source text; the expected buffer is native-encoded.
     const std::string token = "caf\xC3\xA9 Ren\xC3\xA9 se\xC3\xB1or M\xC3\xBCller "
                               "Gr\xC3\xB6\xC3\x9F"
                               "e na\xC3\xAF"
                               "ve ";
-    const std::string expected = RepeatToken(token, 250);
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient(RepeatToken(token, 250));
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'caf' + NCHAR(0xE9) + N' Ren' + NCHAR(0xE9) "
                    "+ N' se' + NCHAR(0xF1) + N'or M' + NCHAR(0xFC) + N'ller "
@@ -2259,7 +3769,6 @@ TEST_F(GetDataLiveTest, VarcharMaxCp1252ToCharChunkedRoundTrip) {
 
     const std::string got = ReadCharDataInChunks(stmt_, 1, 61);
     EXPECT_EQ(expected, got);
-    EXPECT_GT(got.size(), 250u * 35u) << "UTF-8 must be longer than the CP1252 wire bytes";
 
     SQLCloseCursor(stmt_);
 }
@@ -2280,11 +3789,12 @@ TEST_F(GetDataLiveTest, VarcharMaxCp1252ToCharChunkedRoundTrip) {
 // "bc" where "abc" belongs). So the divergence is chunk-boundary handling in
 // msodbcsql, not the '?' best-fit its SQL_C_WCHAR twin documents -- a different
 // mechanism, and this driver is on the correct side of it.
-TEST_F(GetDataLiveTest, VarcharMaxDbcsToCharSplitsCharacterAcrossChunks) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxDbcsToCharSplitsCharacterAcrossChunks,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"
                               "abc";  // 你好世界abc
-    const std::string expected = RepeatToken(token, 400);
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient(RepeatToken(token, 400));
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(NCHAR(0x4F60) + NCHAR(0x597D) + NCHAR(0x4E16) "
                    "+ NCHAR(0x754C) + N'abc' "
@@ -2301,7 +3811,8 @@ TEST_F(GetDataLiveTest, VarcharMaxDbcsToCharSplitsCharacterAcrossChunks) {
 // in one call and in many must produce the same value. A buffer of 7 is the
 // tightest interesting size -- decoding expands, so the driver's read has to be
 // sized down from the caller's capacity or output overruns every call.
-TEST_F(GetDataLiveTest, VarcharMaxCp1252ToCharChunkSizeDoesNotChangeValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxCp1252ToCharChunkSizeDoesNotChangeValue,
+                  odbc_concurrency::kAllModes) {
     const char* kQuery =
         "SELECT REPLICATE(CAST(N'caf' + NCHAR(0xE9) + N' Gr' + NCHAR(0xF6) + NCHAR(0xDF) "
         "+ N'e na' + NCHAR(0xEF) + N've ' "
@@ -2323,16 +3834,13 @@ TEST_F(GetDataLiveTest, VarcharMaxCp1252ToCharChunkSizeDoesNotChangeValue) {
     EXPECT_FALSE(one_shot.empty());
 }
 
-// A UTF-8 collation is already in the target encoding, so it must stay on the
-// verbatim path and NOT be decoded a second time. Double-converting would
-// mangle every non-ASCII character.
-TEST_F(GetDataLiveTest, VarcharMaxUtf8CollationToCharIsNotDoubleConverted) {
-    // Windows-only skip: msodbcsql re-encodes the UTF-8 wire bytes into the
-    // client ANSI code page there (AB#47564). Measured as agreeing on Linux.
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+// A UTF-8 collation is already native only on UTF-8 clients. Other clients
+// transcode once; interpreting the wire as a legacy code page produces mojibake.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxUtf8CollationToCharIsNotDoubleConverted,
+                  odbc_concurrency::kAllModes) {
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD"
                               "caf\xC3\xA9\xF0\x9F\x98\x80";  // 你好café😀
-    const std::string expected = RepeatToken(token, 300);
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient(RepeatToken(token, 300));
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(NCHAR(0x4F60) + NCHAR(0x597D) + N'caf' "
                    "+ NCHAR(0xE9) + NCHAR(0xD83D) + NCHAR(0xDE00) "
@@ -2348,14 +3856,10 @@ TEST_F(GetDataLiveTest, VarcharMaxUtf8CollationToCharIsNotDoubleConverted) {
 // A stream opened by a SQL_C_BINARY read must still convert when a later call
 // asks for SQL_C_CHAR. Keying the decoder on the first call's target type left
 // `narrow_decoder` unset here, and the SQL_C_CHAR continuation then fell through
-// to the verbatim copy — handing back the raw CP1252 bytes this PR exists to
-// eliminate. The encoding is a property of the column, so readiness must not
-// depend on call history.
-TEST_F(GetDataLiveTest, VarcharMaxBinaryFirstStillConvertsOnLaterCharRead) {
-    // Windows-only skip: the assertion is that the value comes back as UTF-8,
-    // which msodbcsql does not do on Windows (AB#47564). Measured as agreeing
-    // on Linux, where it exercises the same decoder-lifetime path.
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+// to a verbatim copy even when the client and source encodings differ.
+// Conversion readiness must not depend on call history.
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxBinaryFirstStillConvertsOnLaterCharRead,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'caf' + NCHAR(0xE9) + N' ' "
                    "COLLATE SQL_Latin1_General_CP1_CI_AS AS VARCHAR(MAX)), 400) AS c1"),
@@ -2367,12 +3871,9 @@ TEST_F(GetDataLiveTest, VarcharMaxBinaryFirstStillConvertsOnLaterCharRead) {
     SQLLEN ind = 0;
     SQLGetData(stmt_, 1, SQL_C_BINARY, nullptr, 0, &ind);
 
-    // The same column, now as text: must be UTF-8, not raw CP1252.
+    // The same column, now as native text.
     const std::string got = ReadCharDataInChunks(stmt_, 1, 64);
-    EXPECT_NE(std::string::npos, got.find("caf\xC3\xA9"))
-        << "SQL_C_CHAR after a binary probe must still decode through the collation";
-    EXPECT_EQ(std::string::npos, got.find('\xE9'))
-        << "a raw CP1252 byte means the conversion was skipped";
+    EXPECT_EQ(ODBCTestUtils::Utf8ToNativeClient(RepeatToken("caf\xC3\xA9 ", 400)), got);
 
     SQLCloseCursor(stmt_);
 }
@@ -2381,7 +3882,8 @@ TEST_F(GetDataLiveTest, VarcharMaxBinaryFirstStillConvertsOnLaterCharRead) {
 // CP1252 value must come back as the original characters and not as raw bytes
 // zero-extended into code units. A 26-byte buffer delivers 12 characters per
 // call, so the value is reassembled over hundreds of continuations.
-TEST_F(GetDataLiveTest, VarcharMaxCp1252ToWcharChunkedRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxCp1252ToWcharChunkedRoundTrip,
+                  odbc_concurrency::kAllModes) {
     // UTF-8 spelling of "café René Größe naïve " — the expected decoded value.
     const std::string token = "caf\xC3\xA9 Ren\xC3\xA9 Gr\xC3\xB6\xC3\x9F"
                               "e na\xC3\xAF"
@@ -2416,7 +3918,8 @@ TEST_F(GetDataLiveTest, VarcharMaxCp1252ToWcharChunkedRoundTrip) {
 // "????????abc..." -- silent data loss. Asserting the round-trip on that leg
 // would only re-report a divergence this driver is deliberately on the right
 // side of.
-TEST_F(GetDataLiveTest, VarcharMaxDbcsToWcharSplitsCharacterAcrossChunks) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxDbcsToWcharSplitsCharacterAcrossChunks,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"
                               "abc";  // 你好世界abc
@@ -2436,7 +3939,8 @@ TEST_F(GetDataLiveTest, VarcharMaxDbcsToWcharSplitsCharacterAcrossChunks) {
 // A UTF-8 collation puts 1-4 byte sequences on the wire for the same column
 // type, and an astral character has to survive both the UTF-8 chunk boundary
 // and the surrogate-pair encode on the way out.
-TEST_F(GetDataLiveTest, VarcharMaxUtf8CollationToWcharChunkedRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxUtf8CollationToWcharChunkedRoundTrip,
+                  odbc_concurrency::kAllModes) {
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD"
                               "caf\xC3\xA9\xF0\x9F\x98\x80";  // 你好café😀
     const std::string expected = RepeatToken(token, 300);
@@ -2454,7 +3958,8 @@ TEST_F(GetDataLiveTest, VarcharMaxUtf8CollationToWcharChunkedRoundTrip) {
 
 // Chunking must be invisible to the caller: the same column read in one call
 // and in many must produce the same value.
-TEST_F(GetDataLiveTest, VarcharMaxToWcharChunkSizeDoesNotChangeValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxToWcharChunkSizeDoesNotChangeValue,
+                  odbc_concurrency::kAllModes) {
     const char* kQuery =
         "SELECT REPLICATE(CAST(N'caf' + NCHAR(0xE9) + N' Ren' + NCHAR(0xE9) "
         "+ N' Gr' + NCHAR(0xF6) + NCHAR(0xDF) + N'e na' + NCHAR(0xEF) + N've ' "
@@ -2483,7 +3988,8 @@ TEST_F(GetDataLiveTest, VarcharMaxToWcharChunkSizeDoesNotChangeValue) {
 // `encoding_rs::GBK` returns OutputFull having consumed nothing — so the DBCS
 // case below is the one that actually pins the behaviour; the ASCII case is here
 // to separate "one character per call" from "multi-byte character handling".
-TEST_F(GetDataLiveTest, VarcharMaxToWcharSingleCharacterBuffer) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxToWcharSingleCharacterBuffer,
+                  odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("0123456789", 20);  // 200 chars
     ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST('0123456789' AS VARCHAR(MAX)), 20) AS c1"),
                   SQL_HANDLE_STMT, stmt_);
@@ -2501,7 +4007,8 @@ TEST_F(GetDataLiveTest, VarcharMaxToWcharSingleCharacterBuffer) {
 // Skipped on the msodbcsql leg for the same reason as
 // VarcharMaxDbcsToWcharSplitsCharacterAcrossChunks: msodbcsql on Linux best-fits
 // the CJK characters to '?' rather than decoding the column's GBK collation.
-TEST_F(GetDataLiveTest, VarcharMaxDbcsToWcharSingleCharacterBuffer) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxDbcsToWcharSingleCharacterBuffer,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"
                               "abc";  // 你好世界abc
@@ -2527,7 +4034,7 @@ TEST_F(GetDataLiveTest, VarcharMaxDbcsToWcharSingleCharacterBuffer) {
 //
 // Non-ASCII and a small buffer are both deliberate: they force multi-byte
 // sequences to straddle chunk boundaries on the no-collation path.
-TEST_F(GetDataLiveTest, JsonToWcharChunkedRoundTrip) {
+ODBC_TEST_F_MODES(GetDataLiveTest, JsonToWcharChunkedRoundTrip, odbc_concurrency::kAllModes) {
     if (!ServerSupportsNativeJson()) {
         GTEST_SKIP() << "server has no native json type";
     }
@@ -2547,7 +4054,8 @@ TEST_F(GetDataLiveTest, JsonToWcharChunkedRoundTrip) {
 
 // The same json value through a length probe: ColumnSize is 0 for json exactly
 // as it is for a MAX column, so mssql-python sends the same 2-byte buffer here.
-TEST_F(GetDataLiveTest, JsonLengthProbeReportsTruncationAndKeepsValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, JsonLengthProbeReportsTruncationAndKeepsValue,
+                  odbc_concurrency::kAllModes) {
     if (!ServerSupportsNativeJson()) {
         GTEST_SKIP() << "server has no native json type";
     }
@@ -2578,7 +4086,8 @@ TEST_F(GetDataLiveTest, JsonLengthProbeReportsTruncationAndKeepsValue) {
 // chunking is in code units, and the UTF-16 passthrough path splits on the same
 // rule -- so it is the assembled value, not the chunk boundaries, that has to
 // round-trip.
-TEST_F(GetDataLiveTest, VarcharMaxAstralToWcharSurrogatePairBuffer) {
+ODBC_TEST_F_MODES(GetDataLiveTest, VarcharMaxAstralToWcharSurrogatePairBuffer,
+                  odbc_concurrency::kAllModes) {
     const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD"
                               "caf\xC3\xA9\xF0\x9F\x98\x80";  // 你好café😀
     const std::string expected = RepeatToken(token, 60);
@@ -2614,7 +4123,8 @@ TEST_F(GetDataLiveTest, VarcharMaxAstralToWcharSurrogatePairBuffer) {
 // Benefits-from-mock-tds: assert that alternate calls drain the UTF-8 tail
 // without consuming more wire data, and that the final call reports the
 // delivered byte count rather than SQL_NO_TOTAL.
-TEST_F(GetDataLiveTest, PlpSubMinimalBufferDrainsWithoutLossAndProbeIsAnswered) {
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpSubMinimalBufferDrainsWithoutLossAndProbeIsAnswered,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'abcd' AS NVARCHAR(MAX)), 50) AS c1"),
         SQL_HANDLE_STMT, stmt_);
@@ -2650,6 +4160,27 @@ TEST_F(GetDataLiveTest, PlpSubMinimalBufferDrainsWithoutLossAndProbeIsAnswered) 
     SQLCloseCursor(stmt_);
 }
 
+ODBC_TEST_F_MODES(GetDataLiveTest, WcharOddByteBuffersPreserveWholeUnits,
+                  odbc_concurrency::kAllModes) {
+    std::string expected = WorkerToken("odd");
+    // Leave a short final chunk for the 2- and 3-unit payload capacities.
+    while (expected.size() % 6 != 5) expected.push_back('x');
+    const std::vector<SQLWCHAR> expected_units(expected.begin(), expected.end());
+    for (const std::string type : {"varchar(64)", "nvarchar(64)", "varchar(max)", "nvarchar(max)"}) {
+        SCOPED_TRACE(type);
+        for (size_t buffer_bytes : {5u, 7u, 9u}) {
+            SCOPED_TRACE(buffer_bytes);
+            ASSERT_SQL_OK(ExecDirect("SELECT CAST('" + expected + "' AS " + type + ")"),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+            ExpectEveryTruncatedChunkFull(stmt_, 1, SQL_C_WCHAR, expected_units,
+                                          /*buffer_units=*/5, /*terminated=*/true, buffer_bytes);
+            SQLCloseCursor(stmt_);
+        }
+    }
+}
+
 // The same boundary on the widening path (varchar(max) -> SQL_C_WCHAR), where
 // the read is sized from output code units rather than byte capacity.
 //
@@ -2657,7 +4188,8 @@ TEST_F(GetDataLiveTest, PlpSubMinimalBufferDrainsWithoutLossAndProbeIsAnswered) 
 // hold even the terminator, and 3 bytes has a spare byte that no whole code
 // unit fits in -- neither can make progress, so both are HY090 rather than a
 // truncation an application would retry forever.
-TEST_F(GetDataLiveTest, WidenedPlpRejectsBuffersThatCannotHoldACodeUnit) {
+ODBC_TEST_F_MODES(GetDataLiveTest, WidenedPlpRejectsBuffersThatCannotHoldACodeUnit,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     for (SQLLEN len : {SQLLEN{1}, SQLLEN{3}}) {
         ASSERT_SQL_OK(
@@ -2698,7 +4230,8 @@ TEST_F(GetDataLiveTest, WidenedPlpRejectsBuffersThatCannotHoldACodeUnit) {
 // whether the column is delivered from the captured value or from an open PLP
 // stream. Before this was hoisted ahead of the dispatch, the PLP path reached
 // its own compatibility gate first and reported HYC00 instead.
-TEST_F(GetDataLiveTest, InvalidTargetTypeOnPlpStreamReportsHy003) {
+ODBC_TEST_F_MODES(GetDataLiveTest, InvalidTargetTypeOnPlpStreamReportsHy003,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST('abc' AS VARCHAR(MAX)), 200) AS c1"),
         SQL_HANDLE_STMT, stmt_);
@@ -2712,8 +4245,15 @@ TEST_F(GetDataLiveTest, InvalidTargetTypeOnPlpStreamReportsHy003) {
 
     SQLCHAR out[16] = {0};
     SQLLEN ind2 = 0;
-    EXPECT_EQ(SQL_ERROR, SQLGetData(stmt_, 1, 9999, out, sizeof(out), &ind2));
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY003");
+    {
+        // unixODBC posts this HY003 itself; see FreshStatementIsASequenceError.
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        EXPECT_EQ(SQL_ERROR, SQLGetData(stmt_, 1, 9999, out, sizeof(out), &ind2));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY003");
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+    }
 
     SQLCloseCursor(stmt_);
 }
@@ -2733,7 +4273,8 @@ TEST_F(GetDataLiveTest, InvalidTargetTypeOnPlpStreamReportsHy003) {
 
 // tests/test_004_cursor.py::test_emoji_round_trip -- NVARCHAR(MAX) holding
 // short strings with astral characters, ZWJ sequences and combining marks.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnNvarcharMaxEmoji) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnNvarcharMaxEmoji,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* sql_literal;
         const char* expected_utf8;
@@ -2774,7 +4315,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnNvarcharMaxEmoji) {
 
 // tests/test_015_pyformat_parameters.py::test_unicode_single_param -- a bound
 // parameter echoed straight back, so the result column has no declared width.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnBoundParameterEcho) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnBoundParameterEcho,
+                  odbc_concurrency::kAllModes) {
     // "Hello " + U+4E16 U+754C + " " + U+1F30D
     const std::string expected = "Hello \xE4\xB8\x96\xE7\x95\x8C \xF0\x9F\x8C\x8D";
     const std::vector<SQLWCHAR> param = {'H',    'e',    'l',    'l',    'o',   ' ',
@@ -2796,7 +4338,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnBoundParameterEcho) {
 // ::test_geometry_as_text -- STAsText() converts the UDT server-side, so the
 // column is nvarchar with no declared width. The UDT itself never crosses the
 // wire, which is why these are in scope even though UDT fetch is not.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnSpatialAsText) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnSpatialAsText,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT geography::STGeomFromText('POINT(-122.34900 47.65100)', 4326)"
                    ".STAsText() AS wkt"),
@@ -2824,7 +4367,7 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnSpatialAsText) {
 // through CAST(... AS NVARCHAR(MAX)). The isclass test reads cursor.description
 // for many columns but still has to fetchall() at the end, which is where it
 // died.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnXmlColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnXmlColumn, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('<r/>' AS XML) AS x"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ("<r/>", FetchLikeDescribeColClient(stmt_, 1));
@@ -2841,7 +4384,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnXmlColumn) {
 
 // The same client shape over a value far larger than one chunk, so the probe is
 // followed by a real multi-call stream rather than a single follow-up read.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnLargeNvarcharMax) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnLargeNvarcharMax,
+                  odbc_concurrency::kAllModes) {
     const std::string expected = RepeatToken("0123456789", 3000);  // 30000 chars
     ASSERT_SQL_OK(
         ExecDirect("SELECT REPLICATE(CAST(N'0123456789' AS NVARCHAR(MAX)), 3000) AS c1"),
@@ -2861,7 +4405,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnLargeNvarcharMax) {
 // A sized column takes the other branch: the computed buffer has real room, so
 // the value arrives in one call with SQL_SUCCESS. This is why the bug never
 // showed up on ordinary columns.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnSizedColumnIsSingleCall) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnSizedColumnIsSingleCall,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST(N'Hello ' + NCHAR(0xD83D) + NCHAR(0xDE04) AS NVARCHAR(50)) AS c"),
         SQL_HANDLE_STMT, stmt_);
@@ -2881,7 +4426,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnSizedColumnIsSingleCall) {
 // of the varbinary(max) test. A NULL MAX column must report SQL_NULL_DATA on the
 // probe rather than failing. The non-NULL delivery leg is covered by the binary
 // delivery tests below.
-TEST_F(GetDataLiveTest, DescribeColSizedFetchOnNullMaxColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DescribeColSizedFetchOnNullMaxColumn,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(NULL AS NVARCHAR(MAX)) AS c1"), SQL_HANDLE_STMT,
                   stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -2903,7 +4449,8 @@ TEST_F(GetDataLiveTest, DescribeColSizedFetchOnNullMaxColumn) {
 //
 // The nonzero buffer is the point of this test: with a zero-length buffer the
 // read is admitted as a length probe and the NULL gate is never consulted.
-TEST_F(GetDataLiveTest, NullVarbinaryMaxToBinaryTargetReportsNull) {
+ODBC_TEST_F_MODES(GetDataLiveTest, NullVarbinaryMaxToBinaryTargetReportsNull,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(NULL AS VARBINARY(MAX)) AS c1"), SQL_HANDLE_STMT,
                   stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -2934,7 +4481,8 @@ TEST_F(GetDataLiveTest, NullVarbinaryMaxToBinaryTargetReportsNull) {
 //
 // This only asserts the probe contract; delivering the bytes on the retry is
 // AB#47239.
-TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationWhenBytesRemain) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationWhenBytesRemain,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('asdfghjkl' AS BINARY(9)) AS c1"), SQL_HANDLE_STMT,
                   stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -2957,7 +4505,8 @@ TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationWhenBytesRemain) {
 // value the column is consumed -- a repeat reports SQL_NO_DATA. Measured
 // identically on msodbcsql 18.6.2.1 (SQL_SUCCESS with indicator 0 and no
 // diagnostic, then SQL_NO_DATA).
-TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyValueSucceedsAndConsumesColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyValueSucceedsAndConsumesColumn,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('' AS VARBINARY(8)) AS c1"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
 
@@ -2989,7 +4538,8 @@ TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyValueSucceedsAndConsumesColu
 // the driver buffer the inline prefix; the `binary(9)` is the column that
 // crashed. It is read without ever binding a column, exactly as mssql-python
 // does.
-TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationOnBufferedRow) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationOnBufferedRow,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('asdfghjkl' AS BINARY(9)) AS c1,"
                              " CAST(N'hey' AS NVARCHAR(MAX)) AS c2"),
                   SQL_HANDLE_STMT, stmt_);
@@ -3011,7 +4561,8 @@ TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeReportsTruncationOnBufferedRow) {
 
 // The empty-value half of the buffered path: nothing remains, so the probe is a
 // plain success and the column is consumed.
-TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyBufferedValueConsumesColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyBufferedValueConsumesColumn,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('' AS VARBINARY(8)) AS c1,"
                              " CAST(N'hey' AS NVARCHAR(MAX)) AS c2"),
                   SQL_HANDLE_STMT, stmt_);
@@ -3060,7 +4611,8 @@ TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnEmptyBufferedValueConsumesColumn)
 // against msodbcsql 18.6.2.1 (`SQL_DRIVER_VER` `18.06.0002`) each query below
 // answers `SQL_ERROR` with `22003`, so the comparison leg genuinely fails rather
 // than the macro papering over an untested guess.
-TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnFixedSourceTypesReportsTruncation) {
+ODBC_TEST_F_MODES(GetDataLiveTest, ZeroLengthBinaryProbeOnFixedSourceTypesReportsTruncation,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     struct Case {
@@ -3115,7 +4667,8 @@ TEST_F(GetDataLiveTest, ZeroLengthBinaryProbeOnFixedSourceTypesReportsTruncation
 //
 // Deliberately mirrors `GetDataVar`'s zero-length-probe-then-grow-and-retry loop
 // rather than doing one clean sized read, because the crash lived in that loop.
-TEST_F(GetDataLiveTest, BinaryColumnBesideALobStaysWithinItsBuffer) {
+ODBC_TEST_F_MODES(GetDataLiveTest, BinaryColumnBesideALobStaysWithinItsBuffer,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(0x010203040506070809 AS BINARY(9)) AS b,"
                              " CAST(N'hey' AS NVARCHAR(MAX)) AS lob"),
                   SQL_HANDLE_STMT, stmt_);
@@ -3167,7 +4720,7 @@ TEST_F(GetDataLiveTest, BinaryColumnBesideALobStaysWithinItsBuffer) {
 
 // An integer column delivered to its natural fixed-width C target, rather than
 // being rendered as text.
-TEST_F(GetDataLiveTest, IntColumnToSlongTarget) {
+ODBC_TEST_F_MODES(GetDataLiveTest, IntColumnToSlongTarget, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(-2000000 AS INT) AS c1"), SQL_HANDLE_STMT,
                   stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -3185,7 +4738,8 @@ TEST_F(GetDataLiveTest, IntColumnToSlongTarget) {
 // DATETIME2(7) into SQL_C_TYPE_TIMESTAMP. The fractional field is the guard
 // against a units mismatch in the wire value (it is carried in 100 ns ticks, not
 // nanoseconds), which no unit test that builds SqlTime by hand can catch.
-TEST_F(GetDataLiveTest, Datetime2ToTimestampTargetKeepsFraction) {
+ODBC_TEST_F_MODES(GetDataLiveTest, Datetime2ToTimestampTargetKeepsFraction,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST('2023-06-15 12:34:56.1234567' AS DATETIME2(7)) AS c1"),
         SQL_HANDLE_STMT, stmt_);
@@ -3216,7 +4770,8 @@ TEST_F(GetDataLiveTest, Datetime2ToTimestampTargetKeepsFraction) {
 // comes from the target side, which cannot be closed by adding a source
 // conversion. msodbcsql supports this target, so the assertion is
 // mssql-odbc-specific.
-TEST_F(GetDataLiveTest, UnsupportedTargetHyc00PreservesValue) {
+ODBC_TEST_F_MODES(GetDataLiveTest, UnsupportedTargetHyc00PreservesValue,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(1 AS INT) AS c1"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -3243,7 +4798,7 @@ TEST_F(GetDataLiveTest, UnsupportedTargetHyc00PreservesValue) {
 // data whose length is authoritative, but the parser is the one msodbcsql uses
 // in both directions - CharToBigint's loop stops at the NUL whichever way the
 // data moves (sqlccnvt.cpp:7800) - so "1\0 2" reads as 1 rather than 22018.
-TEST_F(GetDataLiveTest, EmbeddedNulEndsANumericColumn) {
+ODBC_TEST_F_MODES(GetDataLiveTest, EmbeddedNulEndsANumericColumn, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(CHAR(49) + CHAR(0) + CHAR(50) AS VARCHAR(8))"),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -3263,7 +4818,8 @@ TEST_F(GetDataLiveTest, EmbeddedNulEndsANumericColumn) {
 // dropped-fraction flag (param_conversions_test.cpp,
 // WideDecimalLiteralReportsTruncation); routing that reduction to a double would
 // yield about 1.1 here.
-TEST_F(GetDataLiveTest, WideDecimalColumnKeepsPrecisionForADoubleTarget) {
+ODBC_TEST_F_MODES(GetDataLiveTest, WideDecimalColumnKeepsPrecisionForADoubleTarget,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST('1.234567890123456789012345678901234567890'"
                              " AS VARCHAR(64))"),
                   SQL_HANDLE_STMT, stmt_);
@@ -3288,7 +4844,8 @@ TEST_F(GetDataLiveTest, WideDecimalColumnKeepsPrecisionForADoubleTarget) {
 // Deliberately uses the two types both drivers resolve identically — int to
 // SQL_C_SLONG and narrow varchar to SQL_C_CHAR — so this runs on the msodbcsql
 // leg too and compares. The deviating types are covered separately below.
-TEST_F(GetDataLiveTest, DefaultTargetResolvesFromTheColumnType) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetResolvesFromTheColumnType,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(4242 AS INT), CAST('hello' AS VARCHAR(16))"),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -3319,7 +4876,8 @@ TEST_F(GetDataLiveTest, DefaultTargetResolvesFromTheColumnType) {
 //
 // Skipped on the reference leg by construction: asserting a deviation is the
 // point, so comparing it would always report a divergence.
-TEST_F(GetDataLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST(N'one' AS NVARCHAR(8)), "
@@ -3364,7 +4922,8 @@ TEST_F(GetDataLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets) {
 //
 // msodbcsql resolves to SQL_C_CHAR and truncates inside BufferLength, so this
 // asserts a deviation and does not run on the reference leg.
-TEST_F(GetDataLiveTest, DefaultTargetTooNarrowForItsFixedTargetIsRefused) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetTooNarrowForItsFixedTargetIsRefused,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ASSERT_SQL_OK(
         ExecDirect("SELECT CAST('01020304-0506-0708-090A-0B0C0D0E0F10' AS UNIQUEIDENTIFIER)"),
@@ -3393,7 +4952,8 @@ TEST_F(GetDataLiveTest, DefaultTargetTooNarrowForItsFixedTargetIsRefused) {
 // A varbinary column resolves to SQL_C_BINARY, and the resolved target now
 // delivers the bytes (AB#47239) -- both through the zero-length probe and a
 // real read. msodbcsql answers identically, so this runs on both legs.
-TEST_F(GetDataLiveTest, DefaultTargetOnABinaryColumnDeliversTheBytes) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetOnABinaryColumnDeliversTheBytes,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(0x4142434445464748 AS VARBINARY(8))"),
                   SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -3428,7 +4988,8 @@ TEST_F(GetDataLiveTest, DefaultTargetOnABinaryColumnDeliversTheBytes) {
 //
 // NULL is deliberately not covered here: it never enters the streaming path
 // (see NullVarbinaryMaxToBinaryTargetReportsNull).
-TEST_F(GetDataLiveTest, DefaultTargetOnABinaryMaxColumnDeliversTheBytes) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetOnABinaryMaxColumnDeliversTheBytes,
+                  odbc_concurrency::kAllModes) {
     const char* kQuery = "SELECT CAST(0x4142434445464748 AS VARBINARY(MAX))";
 
     // Resolved from SQL_C_DEFAULT.
@@ -3474,7 +5035,8 @@ TEST_F(GetDataLiveTest, DefaultTargetOnABinaryMaxColumnDeliversTheBytes) {
 // it at any size, which PlpColumnUnsupportedCTypeReturnsHyc00 above demonstrates
 // on a three-byte value: it answers HYC00 from the stream's target gate rather
 // than converting the text the way a captured value would.
-TEST_F(GetDataLiveTest, DefaultTargetStreamsAVarcharMaxAcrossChunks) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetStreamsAVarcharMaxAcrossChunks,
+                  kStreamingGetDataModes) {
     const size_t kTotal = 9000;
     ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST('A' AS VARCHAR(MAX)), 9000)"),
                   SQL_HANDLE_STMT, stmt_);
@@ -3499,13 +5061,258 @@ TEST_F(GetDataLiveTest, DefaultTargetStreamsAVarcharMaxAcrossChunks) {
     SQLCloseCursor(stmt_);
 }
 
+// Every value is derived from the run, so under the concurrent modes a result
+// delivered to another worker's connection or statement fails here instead of
+// matching an identical constant. Covers a fixed-width, narrow, wide, binary,
+// and multi-chunk PLP read on one row.
+// Benefits-from-mock-tds: delay one connection's response so concurrent reads
+// interleave by construction rather than by scheduling.
+ODBC_TEST_F_MODES(GetDataLiveTest, RunUniqueValuesSurviveEveryRetrievalPath,
+                  kStreamingGetDataModes) {
+    const SQLINTEGER id = Worker() * 100000 + Iteration();
+    const std::string token = WorkerToken("getdata");
+    const size_t kMaxChars = 9000;
+    std::string expected_max;
+    while (expected_max.size() < kMaxChars) {
+        expected_max += token + "|";
+    }
+    expected_max.resize(kMaxChars);
+
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(" + std::to_string(id) + " AS INT), "
+                             "CAST('" + token + "' AS VARCHAR(64)), "
+                             "CAST(N'" + token + "' AS NVARCHAR(64)), "
+                             "CAST('" + token + "' AS VARBINARY(64)), "
+                             "LEFT(REPLICATE(CAST('" + token + "|' AS VARCHAR(MAX)), " +
+                             std::to_string(kMaxChars / (token.size() + 1) + 1) + "), " +
+                             std::to_string(kMaxChars) + ")"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLINTEGER actual_id = -1;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &actual_id, 0, nullptr), SQL_HANDLE_STMT,
+                  stmt_);
+    EXPECT_EQ(id, actual_id);
+
+    EXPECT_EQ(token, GetChar(2));
+
+    SQLWCHAR wide[64] = {};
+    SQLLEN wide_ind = -99;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 3, SQL_C_WCHAR, wide, sizeof(wide), &wide_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(static_cast<SQLLEN>(token.size() * sizeof(SQLWCHAR)), wide_ind);
+    for (size_t i = 0; i < token.size(); ++i) {
+        EXPECT_EQ(static_cast<SQLWCHAR>(token[i]), wide[i]) << "unit " << i;
+    }
+
+    SQLCHAR bytes[64] = {};
+    SQLLEN bytes_ind = -99;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 4, SQL_C_BINARY, bytes, sizeof(bytes), &bytes_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(static_cast<SQLLEN>(token.size()), bytes_ind);
+    EXPECT_EQ(0, std::memcmp(bytes, token.data(), token.size()));
+
+    std::string assembled;
+    SQLCHAR chunk[1024];
+    SQLLEN chunk_ind = 0;
+    SQLRETURN rc;
+    int calls = 0;
+    do {
+        rc = SQLGetData(stmt_, 5, SQL_C_CHAR, chunk, sizeof(chunk), &chunk_ind);
+        ASSERT_TRUE(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO)
+            << "rc=" << rc << " " << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        assembled += reinterpret_cast<const char*>(chunk);
+        ASSERT_LT(++calls, 1000) << "PLP stream did not terminate";
+    } while (rc == SQL_SUCCESS_WITH_INFO);
+    EXPECT_GT(calls, 1) << "the value must span more than one call";
+    EXPECT_EQ(expected_max, assembled);
+
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// One row with a column of every scalar SQL Server type, each derived from the
+// run and read through SQLGetData into its natural C type, so under the
+// concurrent modes a value delivered to another worker's statement fails on
+// whichever type carries it. CLR UDTs (geography, geometry, hierarchyid), json,
+// and vector are left out: they have no run-derived literal that every
+// supported server and both drivers decode the same way.
+ODBC_TEST_F_MODES(GetDataLiveTest, RunUniqueTypedRowCoversEveryFetchableType,
+                  odbc_concurrency::kAllModes) {
+    // Unique per worker for 1000 iterations. The narrow types get k reduced into
+    // range, so any MSSQL_ODBC_MT_THREADS stays valid; 2^31 - 1 is prime, so the
+    // INT value stays distinct for distinct k.
+    const int k = 1 + Worker() * 1000 + Iteration() % 1000;
+    const std::string ks = std::to_string(k);
+    const int small_int = k % 32768;
+    const SQLINTEGER scaled = static_cast<SQLINTEGER>(k * 100003LL % 2147483647);
+    const int small_money = k % 200000;
+    const std::string token = WorkerToken("typed");
+    // smalldatetime ends in 2079.
+    const int year = 2000 + k % 70, month = 1 + k % 12, day = 1 + k % 28;
+    const int hour = k % 24, minute = k % 60, second = (k / 60) % 60;
+    char guid[40];
+    std::snprintf(guid, sizeof(guid), "%08X-1234-5678-9ABC-DEF012345678",
+                  static_cast<unsigned>(k));
+    const std::string ymd =
+        std::to_string(year) + ", " + std::to_string(month) + ", " + std::to_string(day);
+    const std::string hm = std::to_string(hour) + ", " + std::to_string(minute);
+    const std::string hms = hm + ", " + std::to_string(second);
+    const std::string q = "'" + token + "'";
+    const std::string nq = "N'" + token + "'";
+    ASSERT_SQL_OK(
+        ExecDirect("SELECT CAST(" + ks + " % 2 AS BIT), CAST(" + ks + " % 256 AS TINYINT), "
+                   "CAST(" + std::to_string(small_int) + " AS SMALLINT), CAST(" +
+                   std::to_string(scaled) + " AS INT), "
+                   "CAST(" + ks + " AS BIGINT) * CAST(10000000019 AS BIGINT), "
+                   "CAST(" + ks + ".25 AS DECIMAL(19,4)), CAST(" + ks + ".25 AS NUMERIC(38,10)), "
+                   "CAST(" + ks + ".5 AS MONEY), CAST(" + std::to_string(small_money) +
+                   ".75 AS SMALLMONEY), "
+                   "CAST(" + ks + ".5 AS REAL), CAST(" + ks + " * 1.5 AS FLOAT), "
+                   "DATEFROMPARTS(" + ymd + "), TIMEFROMPARTS(" + hms + ", 0, 0), "
+                   "DATETIMEFROMPARTS(" + ymd + ", " + hms + ", 0), "
+                   "DATETIME2FROMPARTS(" + ymd + ", " + hms + ", " + ks + ", 7), "
+                   "SMALLDATETIMEFROMPARTS(" + ymd + ", " + hm + "), "
+                   "DATETIMEOFFSETFROMPARTS(" + ymd + ", " + hms + ", " + ks + ", " +
+                   std::to_string(k % 14) + ", 30, 7), "
+                   "CAST('" + guid + "' AS UNIQUEIDENTIFIER), "
+                   "CAST(" + q + " AS CHAR(32)), CAST(" + q + " AS VARCHAR(64)), "
+                   "CAST(" + nq + " AS NCHAR(32)), CAST(" + nq + " AS NVARCHAR(64)), "
+                   "CAST(" + q + " AS VARCHAR(MAX)), CAST(" + nq + " AS NVARCHAR(MAX)), "
+                   "CAST(" + q + " AS BINARY(32)), CAST(" + q + " AS VARBINARY(64)), "
+                   "CAST(" + q + " AS VARBINARY(MAX)), CAST(" + q + " AS TEXT), "
+                   "CAST(" + nq + " AS NTEXT), CAST(CAST(" + q + " AS VARBINARY(MAX)) AS IMAGE), "
+                   "CAST('<t>" + token + "</t>' AS XML), "
+                   "CAST(CAST(" + q + " AS VARCHAR(64)) AS SQL_VARIANT)"),
+        SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLUSMALLINT col = 0;
+    SQLLEN ind = 0;
+    auto get = [&](SQLSMALLINT type, void* out, SQLLEN size) {
+        ++col;
+        ind = -99;
+        const SQLRETURN rc = SQLGetData(stmt_, col, type, out, size, &ind);
+        EXPECT_EQ(SQL_SUCCESS, rc) << "column " << col << ": "
+                                   << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+    };
+    auto text = [&]() {
+        SQLCHAR buf[128] = {};
+        get(SQL_C_CHAR, buf, sizeof(buf));
+        return std::string(reinterpret_cast<const char*>(buf));
+    };
+    auto wide = [&]() {
+        SQLWCHAR buf[128] = {};
+        get(SQL_C_WCHAR, buf, sizeof(buf));
+        std::string ascii;
+        for (SQLLEN i = 0; i < ind / static_cast<SQLLEN>(sizeof(SQLWCHAR)); ++i) {
+            ascii += static_cast<char>(buf[i]);
+        }
+        return ascii;
+    };
+    auto bytes = [&]() {
+        SQLCHAR buf[128] = {};
+        get(SQL_C_BINARY, buf, sizeof(buf));
+        return std::string(reinterpret_cast<const char*>(buf), ind > 0 ? ind : 0);
+    };
+    const std::string padded = token + std::string(32 - token.size(), ' ');
+
+    SQLCHAR bit = 9, tiny = 0;
+    get(SQL_C_BIT, &bit, 0);
+    EXPECT_EQ(k % 2, bit);
+    get(SQL_C_UTINYINT, &tiny, 0);
+    EXPECT_EQ(k % 256, tiny);
+    SQLSMALLINT smallint_value = 0;
+    get(SQL_C_SSHORT, &smallint_value, 0);
+    EXPECT_EQ(small_int, smallint_value);
+    SQLINTEGER integer = 0;
+    get(SQL_C_SLONG, &integer, 0);
+    EXPECT_EQ(scaled, integer);
+    SQLBIGINT big = 0;
+    get(SQL_C_SBIGINT, &big, 0);
+    EXPECT_EQ(k * 10000000019LL, big);
+    double number = 0;
+    get(SQL_C_DOUBLE, &number, 0);
+    EXPECT_EQ(k + 0.25, number) << "decimal";
+    EXPECT_EQ(ks + ".2500000000", text()) << "numeric";
+    get(SQL_C_DOUBLE, &number, 0);
+    EXPECT_EQ(k + 0.5, number) << "money";
+    get(SQL_C_DOUBLE, &number, 0);
+    EXPECT_EQ(small_money + 0.75, number) << "smallmoney";
+    float single = 0;
+    get(SQL_C_FLOAT, &single, 0);
+    EXPECT_EQ(k + 0.5f, single) << "real";
+    get(SQL_C_DOUBLE, &number, 0);
+    EXPECT_EQ(k * 1.5, number) << "float";
+
+    SQL_DATE_STRUCT date = {};
+    get(SQL_C_TYPE_DATE, &date, 0);
+    EXPECT_EQ(year, date.year);
+    EXPECT_EQ(month, date.month);
+    EXPECT_EQ(day, date.day);
+    SQL_TIME_STRUCT time = {};
+    get(SQL_C_TYPE_TIME, &time, 0);
+    EXPECT_EQ(hour, time.hour);
+    EXPECT_EQ(minute, time.minute);
+    EXPECT_EQ(second, time.second);
+    auto expect_stamp = [&](SQLUSMALLINT expected_second, SQLUINTEGER fraction,
+                            const char* type) {
+        SQL_TIMESTAMP_STRUCT stamp = {};
+        get(SQL_C_TYPE_TIMESTAMP, &stamp, 0);
+        EXPECT_EQ(year, stamp.year) << type;
+        EXPECT_EQ(month, stamp.month) << type;
+        EXPECT_EQ(day, stamp.day) << type;
+        EXPECT_EQ(hour, stamp.hour) << type;
+        EXPECT_EQ(minute, stamp.minute) << type;
+        EXPECT_EQ(expected_second, stamp.second) << type;
+        EXPECT_EQ(fraction, stamp.fraction) << type;
+    };
+    expect_stamp(second, 0, "datetime");
+    expect_stamp(second, static_cast<SQLUINTEGER>(k) * 100, "datetime2");
+    expect_stamp(0, 0, "smalldatetime");
+    SQL_SS_TIMESTAMPOFFSET_STRUCT offset = {};
+    get(SQL_C_SS_TIMESTAMPOFFSET, &offset, sizeof(offset));
+    EXPECT_EQ(year, offset.year);
+    EXPECT_EQ(day, offset.day);
+    EXPECT_EQ(second, offset.second);
+    EXPECT_EQ(static_cast<SQLUINTEGER>(k) * 100, offset.fraction);
+    EXPECT_EQ(k % 14, offset.timezone_hour);
+    EXPECT_EQ(30, offset.timezone_minute);
+    SQLGUID uuid = {};
+    get(SQL_C_GUID, &uuid, 0);
+    EXPECT_EQ(static_cast<unsigned>(k), uuid.Data1);
+    EXPECT_EQ(0x1234, uuid.Data2);
+    EXPECT_EQ(0x5678, uuid.Data3);
+    const unsigned char data4[8] = {0x9A, 0xBC, 0xDE, 0xF0, 0x12, 0x34, 0x56, 0x78};
+    EXPECT_EQ(0, std::memcmp(data4, uuid.Data4, sizeof(data4)));
+
+    EXPECT_EQ(padded, text()) << "char";
+    EXPECT_EQ(token, text()) << "varchar";
+    EXPECT_EQ(padded, wide()) << "nchar";
+    EXPECT_EQ(token, wide()) << "nvarchar";
+    EXPECT_EQ(token, text()) << "varchar(max)";
+    EXPECT_EQ(token, wide()) << "nvarchar(max)";
+    EXPECT_EQ(token + std::string(32 - token.size(), '\0'), bytes()) << "binary";
+    EXPECT_EQ(token, bytes()) << "varbinary";
+    EXPECT_EQ(token, bytes()) << "varbinary(max)";
+    EXPECT_EQ(token, text()) << "text";
+    EXPECT_EQ(token, wide()) << "ntext";
+    EXPECT_EQ(token, bytes()) << "image";
+    EXPECT_EQ("<t>" + token + "</t>", wide()) << "xml";
+    EXPECT_EQ(token, text()) << "sql_variant";
+    EXPECT_EQ(32, col);
+
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    SQLCloseCursor(stmt_);
+}
+
 // The wide half of the same streaming path: an NVARCHAR(MAX) resolves to
 // SQL_C_WCHAR and is delivered as UTF-16 across chunks, which also exercises
 // the per-stream decoder that widening builds once at stream start. That
 // resolution is the registered deviation — msodbcsql resolves the wide types to
 // its ANSI SQL_C_CHAR — so this does not run on the reference leg. See the
 // preceding test for why any max column reaches the streaming path here.
-TEST_F(GetDataLiveTest, DefaultTargetStreamsAnNvarcharMaxAsWideChunks) {
+ODBC_TEST_F_MODES(GetDataLiveTest, DefaultTargetStreamsAnNvarcharMaxAsWideChunks,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     const size_t kTotal = 9000;
     ASSERT_SQL_OK(ExecDirect("SELECT REPLICATE(CAST(N'A' AS NVARCHAR(MAX)), 9000)"),
@@ -3537,7 +5344,8 @@ TEST_F(GetDataLiveTest, DefaultTargetStreamsAnNvarcharMaxAsWideChunks) {
 // unskipped on the msodbcsql parity leg, so retail is what pins the answer: a
 // `float` column at 1e-40 read into a `SQL_C_FLOAT` buffer is 22003 there too,
 // not a silent subnormal write.
-TEST_F(GetDataLiveTest, FloatTargetRejectsUnderflowAsWellAsOverflow) {
+ODBC_TEST_F_MODES(GetDataLiveTest, FloatTargetRejectsUnderflowAsWellAsOverflow,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* literal;
         const char* what;
@@ -3579,3 +5387,85 @@ TEST_F(GetDataLiveTest, FloatTargetRejectsUnderflowAsWellAsOverflow) {
 
     SQLCloseCursor(stmt_);
 }
+
+class NumericExponentLiveTest
+    : public ODBCTest,
+      public ::testing::WithParamInterface<std::tuple<SQLULEN, bool, bool>> {
+protected:
+    void SetUp() override {
+        ODBCTest::SetUp();
+        if (!ODBCTestConfig::Instance().HasConnection()) {
+            GTEST_SKIP() << "No connection configured";
+        }
+        ASSERT_SQL_OK(SQLSetEnvAttr(env_, SQL_ATTR_ODBC_VERSION,
+                                    reinterpret_cast<SQLPOINTER>(std::get<0>(GetParam())), 0),
+                      SQL_HANDLE_ENV, env_);
+        Connect();
+    }
+};
+
+TEST_P(NumericExponentLiveTest, UnderflowFollowsPlatformAndNextRowRecovers) {
+    const auto [version, wide, bound] = GetParam();
+    SCOPED_TRACE(::testing::Message() << "ODBC " << version << " wide=" << wide
+                                     << " bound=" << bound);
+    struct Case {
+        const char* literal;
+        const char* state;
+        double value;
+    };
+    // CharToDouble uses Windows OLE Automation, which accepts underflow as zero.
+#ifdef _WIN32
+    const char* underflow_state = "";
+#else
+    const char* underflow_state = "22003";
+#endif
+    for (const Case& c : {Case{"1e-999", underflow_state, 0},
+                          Case{"-1e-999", underflow_state, -0.0},
+                          Case{"1e-400", underflow_state, 0},
+                          Case{"1e400", "22003", 0},
+                          Case{"1e-", "22018", 0},
+                          Case{"0e-999", "", 0},
+                          Case{"-0E-999", "", -0.0},
+                          Case{"0e2", "", 0},
+                          Case{"2.2250738585072014e-308", "", 2.2250738585072014e-308}}) {
+        SCOPED_TRACE(c.literal);
+        const std::string sql = std::string("SELECT CAST(v AS ") +
+            (wide ? "nvarchar" : "varchar") + "(128)) FROM (VALUES (1, '" +
+            c.literal + "'), (2, '1')) AS src(ord, v) ORDER BY ord";
+        ASSERT_NO_FATAL_FAILURE(ExecDirect(sql));
+        double value = 9;
+        SQLLEN indicator = -999;
+        if (bound) {
+            ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_DOUBLE, &value, sizeof(value), &indicator),
+                          SQL_HANDLE_STMT, stmt_);
+        }
+        for (int row = 0; row < 2; ++row) {
+            SQLRETURN rc = SQLFetch(stmt_);
+            if (!bound) {
+                ASSERT_EQ(SQL_SUCCESS, rc);
+                rc = SQLGetData(stmt_, 1, SQL_C_DOUBLE, &value, sizeof(value), &indicator);
+            }
+            if (row == 0 && c.state[0]) {
+                EXPECT_EQ(SQL_ERROR, rc);
+                EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, c.state);
+                EXPECT_EQ(9, value);
+            } else {
+                EXPECT_EQ(SQL_SUCCESS, rc);
+                EXPECT_EQ("", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_));
+                EXPECT_DOUBLE_EQ(row == 0 ? c.value : 1, value);
+                if (row == 0 && c.value == 0.0) {
+                    EXPECT_EQ(std::signbit(c.value), std::signbit(value));
+                }
+                EXPECT_EQ(static_cast<SQLLEN>(sizeof(value)), indicator);
+            }
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllPaths, NumericExponentLiveTest,
+    ::testing::Combine(::testing::Values(SQLULEN{SQL_OV_ODBC3}, SQLULEN{SQL_OV_ODBC3_80}),
+                       ::testing::Bool(), ::testing::Bool()));

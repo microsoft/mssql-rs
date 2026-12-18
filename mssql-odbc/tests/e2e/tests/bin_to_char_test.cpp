@@ -10,8 +10,10 @@
 // pair, so a 4-byte buffer takes "01" and not "010". That is why these tests check
 // several buffer sizes rather than one.
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
 
+#include <array>
 #include <cstring>
 #include <string>
 
@@ -23,6 +25,10 @@ protected:
             FAIL() << "No connection configured – set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
         }
         Connect();
+        SQLCHAR version[32] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        RecordProperty("driver_version", reinterpret_cast<const char*>(version));
     }
     SQLRETURN ExecDirect(const std::string& sql) {
         SqlTString s = ODBCTestUtils::ToSqlTStr(sql);
@@ -53,7 +59,7 @@ protected:
 // Non-PLP: binary(n), varbinary(n), image.
 // ---------------------------------------------------------------------------
 
-TEST_F(BinToCharLiveTest, FixedBinaryRendersUpperCaseHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, FixedBinaryRendersUpperCaseHex, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x0102AB AS BINARY(3))");
 
     SQLRETURN rc;
@@ -66,7 +72,7 @@ TEST_F(BinToCharLiveTest, FixedBinaryRendersUpperCaseHex) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, VarbinaryRendersUpperCaseHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, VarbinaryRendersUpperCaseHex, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0xDEADBEEF AS VARBINARY(8))");
 
     SQLRETURN rc;
@@ -79,7 +85,7 @@ TEST_F(BinToCharLiveTest, VarbinaryRendersUpperCaseHex) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, EmptyBinaryRendersEmptyString) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, EmptyBinaryRendersEmptyString, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x AS VARBINARY(8))");
 
     SQLRETURN rc;
@@ -95,7 +101,8 @@ TEST_F(BinToCharLiveTest, EmptyBinaryRendersEmptyString) {
 // The pair-atomicity rule, across every interesting buffer size. A buffer of n
 // bytes holds floor((n-1)/2)*2 characters: one is reserved for the terminator and
 // the remainder rounds down to a whole number of bytes.
-TEST_F(BinToCharLiveTest, HexNeverSplitsAByteAcrossTheBufferEdge) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, HexNeverSplitsAByteAcrossTheBufferEdge,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLLEN bufLen;
         const char* expected;
@@ -118,7 +125,8 @@ TEST_F(BinToCharLiveTest, HexNeverSplitsAByteAcrossTheBufferEdge) {
     }
 }
 
-TEST_F(BinToCharLiveTest, ChunkedHexReportsADecreasingRemainder) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, ChunkedHexReportsADecreasingRemainder,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x0102AB40 AS BINARY(4))");
 
     const char* expected[] = {"01", "02", "AB", "40"};
@@ -140,7 +148,8 @@ TEST_F(BinToCharLiveTest, ChunkedHexReportsADecreasingRemainder) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, NonPlpZeroLengthHexProbePreservesBufferAndValue) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, NonPlpZeroLengthHexProbePreservesBufferAndValue,
+                  odbc_concurrency::kAllModes) {
     const auto check = [&](auto& buf, SQLSMALLINT target) {
         for (const char* source : {"BINARY(3)", "VARBINARY(8)"}) {
             SCOPED_TRACE(::testing::Message() << source << ", target " << target);
@@ -172,7 +181,7 @@ TEST_F(BinToCharLiveTest, NonPlpZeroLengthHexProbePreservesBufferAndValue) {
     ASSERT_NO_FATAL_FAILURE(check(wide, SQL_C_WCHAR));
 }
 
-TEST_F(BinToCharLiveTest, WideTargetRendersTheSameHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, WideTargetRendersTheSameHex, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x0102AB AS BINARY(3))");
 
     SQLWCHAR wbuf[64];
@@ -188,7 +197,7 @@ TEST_F(BinToCharLiveTest, WideTargetRendersTheSameHex) {
 }
 
 // Pair atomicity on the wide target, where the capacity is in code units.
-TEST_F(BinToCharLiveTest, WideTargetAlsoKeepsBytesWhole) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, WideTargetAlsoKeepsBytesWhole, odbc_concurrency::kAllModes) {
     struct Case {
         SQLLEN bufBytes;
         const char* expected;
@@ -215,7 +224,7 @@ TEST_F(BinToCharLiveTest, WideTargetAlsoKeepsBytesWhole) {
 // PLP: varbinary(max) and the UDT types, which stream rather than materialize.
 // ---------------------------------------------------------------------------
 
-TEST_F(BinToCharLiveTest, VarbinaryMaxRendersHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, VarbinaryMaxRendersHex, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x4142 AS VARBINARY(MAX))");
 
     SQLRETURN rc;
@@ -228,7 +237,8 @@ TEST_F(BinToCharLiveTest, VarbinaryMaxRendersHex) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, EmptyVarbinaryMaxRendersEmptyString) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, EmptyVarbinaryMaxRendersEmptyString,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x AS VARBINARY(MAX))");
 
     SQLRETURN rc;
@@ -241,7 +251,7 @@ TEST_F(BinToCharLiveTest, EmptyVarbinaryMaxRendersEmptyString) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, NullVarbinaryMaxReportsNull) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, NullVarbinaryMaxReportsNull, odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(NULL AS VARBINARY(MAX))");
 
     char buf[16];
@@ -250,13 +260,58 @@ TEST_F(BinToCharLiveTest, NullVarbinaryMaxReportsNull) {
     ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
                   stmt_);
     EXPECT_EQ(SQL_NULL_DATA, ind);
-    // No comparison skip: only the shared NULL indicator is asserted.
-    // The pre-existing NULL terminator difference is tracked in #555;
-    // buffer-content parity belongs with that fix, not hex conversion.
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, StreamedHexChunksWithADecreasingRemainder) {
+// #555: msodbcsql18 18.6.2.1-1 (SQL_DRIVER_VER 18.06.0002), Linux/unixODBC,
+// leaves NULL destinations untouched, including bound columns and zero-length reads.
+ODBC_TEST_F_MODES(BinToCharLiveTest, NullBinaryPreservesCharacterBuffers,
+                  odbc_concurrency::kAllModes) {
+    for (const char* type : {"BINARY(3)", "VARBINARY(8)", "VARBINARY(MAX)"}) {
+        SCOPED_TRACE(type);
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            SCOPED_TRACE(target);
+            for (bool bound : {false, true}) {
+                SCOPED_TRACE(bound);
+                for (SQLLEN capacity : {0, 1, 2, 3, 32}) {
+                    SCOPED_TRACE(capacity);
+                    std::array<unsigned char, 32> buffer;
+                    buffer.fill(0x7E);
+                    const auto untouched = buffer;
+                    SQLLEN indicator = -99;
+                    if (bound) {
+                        ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, target, buffer.data(),
+                                                         capacity, &indicator));
+                    }
+                    ASSERT_EQ(SQL_SUCCESS, ExecDirect(
+                        "SELECT CAST(NULL AS " + std::string(type) + "), 42"));
+                    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+                    if (!bound) {
+                        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 1, target, buffer.data(),
+                                                         capacity, &indicator));
+                    }
+                    EXPECT_EQ(SQL_NULL_DATA, indicator);
+                    EXPECT_EQ(untouched, buffer);
+                    EXPECT_EQ("", StmtDiagState());
+                    if (!bound) {
+                        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, target, buffer.data(),
+                                                         capacity, &indicator));
+                        EXPECT_EQ(untouched, buffer);
+                    }
+                    SQLINTEGER next = 0;
+                    ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, 2, SQL_C_SLONG, &next,
+                                                     sizeof(next), &indicator));
+                    EXPECT_EQ(42, next);
+                    ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+                    ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
+                }
+            }
+        }
+    }
+}
+
+ODBC_TEST_F_MODES(BinToCharLiveTest, StreamedHexChunksWithADecreasingRemainder,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST(0x0102AB40 AS VARBINARY(MAX))");
 
     const char* expected[] = {"01", "02", "AB", "40"};
@@ -273,7 +328,8 @@ TEST_F(BinToCharLiveTest, StreamedHexChunksWithADecreasingRemainder) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, StreamedWideHexChunksWithADecreasingByteRemainder) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, StreamedWideHexChunksWithADecreasingByteRemainder,
+                  odbc_concurrency::kAllModes) {
     const char* expected[] = {"01", "02", "AB", "40"};
     for (const SQLLEN bufUnits : {3, 4}) {
         SCOPED_TRACE(bufUnits);
@@ -305,7 +361,8 @@ TEST_F(BinToCharLiveTest, StreamedWideHexChunksWithADecreasingByteRemainder) {
     }
 }
 
-TEST_F(BinToCharLiveTest, StreamedHexPairSizedProbesDoNotConsumeValue) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, StreamedHexPairSizedProbesDoNotConsumeValue,
+                  odbc_concurrency::kAllModes) {
     const auto check = [&](auto& buf, SQLSMALLINT target) {
         const SQLLEN unitBytes = sizeof(buf[0]);
         for (SQLLEN bufBytes = 0; bufBytes < 3 * unitBytes; ++bufBytes) {
@@ -343,7 +400,8 @@ TEST_F(BinToCharLiveTest, StreamedHexPairSizedProbesDoNotConsumeValue) {
 
 // A value far larger than any single wire chunk, so the remaining count comes
 // from the declared total rather than from what happens to be buffered.
-TEST_F(BinToCharLiveTest, LargeStreamedValueReportsTheFullCharacterCount) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, LargeStreamedValueReportsTheFullCharacterCount,
+                  odbc_concurrency::kAllModes) {
     FetchOne(
         "SELECT CAST(REPLICATE(CAST(0xAB AS VARBINARY(MAX)), 1100000) AS VARBINARY(MAX))");
 
@@ -357,7 +415,8 @@ TEST_F(BinToCharLiveTest, LargeStreamedValueReportsTheFullCharacterCount) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, LargeStreamedWideValueReportsTheFullByteCount) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, LargeStreamedWideValueReportsTheFullByteCount,
+                  odbc_concurrency::kAllModes) {
     FetchOne(
         "SELECT CAST(REPLICATE(CAST(0xAB AS VARBINARY(MAX)), 1100000) AS VARBINARY(MAX))");
 
@@ -377,7 +436,8 @@ TEST_F(BinToCharLiveTest, LargeStreamedWideValueReportsTheFullByteCount) {
 }
 
 // The UDT types arrive as PLP binary too, so they render the same way.
-TEST_F(BinToCharLiveTest, HierarchyidRendersItsWireBytesAsHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, HierarchyidRendersItsWireBytesAsHex,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST('/1/' AS HIERARCHYID)");
 
     SQLRETURN rc;
@@ -390,7 +450,8 @@ TEST_F(BinToCharLiveTest, HierarchyidRendersItsWireBytesAsHex) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, GeometryRendersItsWireBytesAsHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, GeometryRendersItsWireBytesAsHex,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT geometry::Point(1, 2, 0)");
 
     SQLRETURN rc;
@@ -403,7 +464,8 @@ TEST_F(BinToCharLiveTest, GeometryRendersItsWireBytesAsHex) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(BinToCharLiveTest, GeographyRendersItsWireBytesAsHex) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, GeographyRendersItsWireBytesAsHex,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT geography::Point(47.651, -122.349, 4326)");
 
     SQLRETURN rc;
@@ -419,7 +481,8 @@ TEST_F(BinToCharLiveTest, GeographyRendersItsWireBytesAsHex) {
 // Bound delivery must not depend on how big the value happens to be. A small
 // varbinary(max) arrives buffered and goes through deliver_bound; a large one
 // streams through deliver_bound_plp. Both have to render hex.
-TEST_F(BinToCharLiveTest, BoundVarbinaryMaxRendersHexWhetherBufferedOrStreamed) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, BoundVarbinaryMaxRendersHexWhetherBufferedOrStreamed,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* repeat;
         SQLLEN expectedIndicator;
@@ -456,7 +519,8 @@ TEST_F(BinToCharLiveTest, BoundVarbinaryMaxRendersHexWhetherBufferedOrStreamed) 
     }
 }
 
-TEST_F(BinToCharLiveTest, BoundWideVarbinaryMaxRendersHexWhetherBufferedOrStreamed) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, BoundWideVarbinaryMaxRendersHexWhetherBufferedOrStreamed,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         const char* repeat;
         SQLLEN expectedChars;
@@ -508,7 +572,8 @@ TEST_F(BinToCharLiveTest, BoundWideVarbinaryMaxRendersHexWhetherBufferedOrStream
     }
 }
 
-TEST_F(BinToCharLiveTest, BoundHexNeverSplitsAByteAcrossTheBufferEdge) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, BoundHexNeverSplitsAByteAcrossTheBufferEdge,
+                  odbc_concurrency::kAllModes) {
     const auto check = [&](auto& buf, SQLSMALLINT target) {
         for (const char* source : {"BINARY(3)", "VARBINARY(8)", "VARBINARY(MAX)"}) {
             for (const SQLLEN bufUnits : {0, 1, 2, 3, 4, 5, 6, 7}) {
@@ -545,7 +610,8 @@ TEST_F(BinToCharLiveTest, BoundHexNeverSplitsAByteAcrossTheBufferEdge) {
 
 // A uniqueidentifier is not hex-rendered: it has its own string form, which the
 // driver already produced before this change.
-TEST_F(BinToCharLiveTest, UniqueidentifierKeepsItsGuidRendering) {
+ODBC_TEST_F_MODES(BinToCharLiveTest, UniqueidentifierKeepsItsGuidRendering,
+                  odbc_concurrency::kAllModes) {
     FetchOne("SELECT CAST('0BA9F6C6-7B1A-4A2C-9C31-1E2E1D5B0C55' AS UNIQUEIDENTIFIER)");
 
     SQLRETURN rc;

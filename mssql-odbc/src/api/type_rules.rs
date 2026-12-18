@@ -34,10 +34,10 @@ use crate::api::odbc_types::{
     SQL_C_TIMESTAMP, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP,
     SQL_C_UBIGINT, SQL_C_ULONG, SQL_C_USHORT, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_CHAR, SQL_DECIMAL,
     SQL_DOUBLE, SQL_FLOAT, SQL_GUID, SQL_INTEGER, SQL_INTERVAL_MINUTE_TO_SECOND, SQL_INTERVAL_YEAR,
-    SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_TABLE,
-    SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_XML,
-    SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY, SQL_VARCHAR,
-    SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlSmallInt,
+    SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON,
+    SQL_SS_TABLE, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR,
+    SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY,
+    SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlSmallInt,
 };
 use crate::handles::OdbcVersion;
 
@@ -54,6 +54,9 @@ pub(crate) const SQL_PREC_NCHAR: usize = 4000;
 pub(crate) const SQL_PREC_TEXTIMAGE: usize = 2_147_483_647;
 pub(crate) const SQL_PREC_NTEXT: usize = 1_073_741_823;
 pub(crate) const SQL_PREC_NUMERIC: usize = 38;
+/// A CLR UDT's declarable maximum; past it msodbcsql reports `HY104`. A larger
+/// UDT is declared with `SQL_PREC_UNLIMITED` instead, the `max` spelling.
+pub(crate) const SQL_PREC_UDT: usize = 8000;
 /// `ColumnSize` 0, which only the `max`-capable types accept.
 pub(crate) const SQL_PREC_UNLIMITED: usize = 0;
 
@@ -136,6 +139,16 @@ pub(crate) fn parameter_column_size_is_valid(sql_type: SqlSmallInt, column_size:
         SQL_LONGVARCHAR | SQL_LONGVARBINARY => 1..=SQL_PREC_TEXTIMAGE,
         SQL_WLONGVARCHAR => 1..=SQL_PREC_NTEXT,
         SQL_DECIMAL | SQL_NUMERIC => 1..=SQL_PREC_NUMERIC,
+        // A UDT bounds the size but not the zero. Zero is not merely permitted
+        // here the way `varchar(max)` permits it: it is the public
+        // `SQL_SS_LENGTH_UNLIMITED` (`msodbcsql.h:564`), and binding it is the
+        // only way to send a UDT larger than `SQL_PREC_UDT`. msodbcsql's
+        // `case SQL_UDT_MAPPED` rejects only `> SQL_PREC_UDT` with
+        // `IDS_S1_104`, leaving the lower end alone (`sqlcdesc.cpp:11790`),
+        // reached from `SQLBindParameter` via `CheckSqlPrecScale<TRUE>`
+        // (`sqlcdesc.cpp:3038`); `FixupColumnSizeDecimalDigits` has no UDT arm,
+        // so the application's value arrives unchanged.
+        SQL_SS_UDT => SQL_PREC_UNLIMITED..=SQL_PREC_UDT,
         _ => return true,
     };
     valid.contains(&column_size)
@@ -274,6 +287,7 @@ pub(crate) fn classify_parameter_sql_type(sql_type: SqlSmallInt) -> SqlTypeSuppo
         | SQL_SS_VARIANT
         | SQL_SS_UDT
         | SQL_SS_XML
+        | crate::api::odbc_types::SQL_SS_JSON
         | SQL_SS_TABLE
         | SQL_SS_VECTOR => SqlTypeSupport::Supported,
         // SQL Server has no interval type, so no conversion could ever succeed.
@@ -327,7 +341,7 @@ pub(crate) fn resolve_default_c_type(
         SQL_SS_TIMESTAMPOFFSET => SQL_C_BINARY,
         SQL_SS_VARIANT => SQL_C_CHAR,
         SQL_SS_UDT | SQL_SS_TABLE => SQL_C_BINARY,
-        SQL_SS_XML => SQL_C_WCHAR,
+        SQL_SS_XML | SQL_SS_JSON => SQL_C_WCHAR,
         SQL_SS_VECTOR => SQL_C_SS_VECTOR,
         _ => return None,
     })
@@ -337,6 +351,16 @@ pub(crate) fn resolve_default_c_type(
 mod tests {
     use super::*;
     use crate::api::odbc_types::SQL_C_TIME;
+
+    #[test]
+    fn json_default_is_wide_at_both_odbc_versions() {
+        for version in [OdbcVersion::Odbc3, OdbcVersion::Odbc3_80] {
+            assert_eq!(
+                resolve_default_c_type(SQL_SS_JSON, version),
+                Some(SQL_C_WCHAR)
+            );
+        }
+    }
 
     #[test]
     fn real_c_types_are_valid_even_when_unconvertible() {
@@ -564,6 +588,14 @@ mod tests {
         assert!(!parameter_column_size_is_valid(SQL_VARCHAR, 8001));
         assert!(parameter_column_size_is_valid(SQL_SS_XML, 4000));
         assert!(!parameter_column_size_is_valid(SQL_SS_XML, 4001));
+        // A UDT bounds the top but keeps 0, which is the public
+        // `SQL_SS_LENGTH_UNLIMITED` and the only way to bind one larger than
+        // `SQL_PREC_UDT`. Matches msodbcsql's `case SQL_UDT_MAPPED`
+        // (`sqlcdesc.cpp:11790`), which tests only `> SQL_PREC_UDT`. Literals,
+        // so the assertion does not move if the constant does.
+        assert!(parameter_column_size_is_valid(SQL_SS_UDT, 0));
+        assert!(parameter_column_size_is_valid(SQL_SS_UDT, 8000));
+        assert!(!parameter_column_size_is_valid(SQL_SS_UDT, 8001));
         assert!(parameter_column_size_is_valid(SQL_DECIMAL, 38));
         assert!(!parameter_column_size_is_valid(SQL_DECIMAL, 39));
         // The `long` variants bound at the `text`/`ntext` sizes, and `ntext` is

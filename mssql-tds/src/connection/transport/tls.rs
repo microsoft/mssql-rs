@@ -5,14 +5,19 @@
 //!
 //! The [`TlsEngine`] trait separates *which* TLS implementation runs the
 //! handshake from the surrounding TDS plumbing (prelogin framing,
-//! connection-state callbacks, certificate-pinning hooks). Today there is
-//! exactly one implementation: [`native_tls_engine::NativeTlsEngine`].
-//! A subsequent PR in this stack will add a Windows-only Schannel-direct
-//! engine and route to it on `cfg(windows)` from [`default_engine`].
+//! connection-state callbacks, certificate-pinning hooks). There are two
+//! implementations: [`native_tls_engine::NativeTlsEngine`], and on Windows the
+//! Schannel-direct engine in `win_tls`. [`default_engine`] picks Schannel-direct
+//! on Windows when the `tls-schannel-direct` feature is enabled (the default)
+//! and native-tls everywhere else.
 //!
-//! This module is purely a refactor — no behavior changes.
+//! On macOS, with the `tls-network-framework` feature (the default), Strict
+//! connections over TCP bypass the engines: Network.framework makes the whole
+//! connection, TCP included (see `network_framework_engine`).
 
 pub(crate) mod native_tls_engine;
+#[cfg(all(target_os = "macos", feature = "tls-network-framework"))]
+pub(crate) mod network_framework_engine;
 
 use crate::connection::transport::network_transport::Stream;
 use crate::core::TdsResult;

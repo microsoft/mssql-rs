@@ -21,11 +21,12 @@ Crate-specific requirements for changes under `mssql-odbc/`.
 - [7.1. Handle hierarchy and locking](#71-handle-hierarchy-and-locking)
 - [7.1.1. DM guarantees we rely on](#711-dm-guarantees-we-rely-on)
 - [7.1.2. Locking rules](#712-locking-rules-mirroring-msodbcsql)
-- [7.2. Known descriptor concurrency gap](#72-known-descriptor-concurrency-gap)
+- [7.2. Descriptor writes during a fetch or execute](#72-descriptor-writes-during-a-fetch-or-execute)
 - [7.3. Prepared parameter definitions](#73-prepared-parameter-definitions)
 - [8. FFI boundary conventions](#8-ffi-boundary-conventions)
 - [9. Types and casts](#9-types-and-casts)
 - [10. Testing](#10-testing)
+- [11. Performance and FFI data movement](#11-performance-and-ffi-data-movement)
 
 ## 1. Before making changes
 
@@ -52,6 +53,20 @@ on the `master` branch.
   the Driver Manager prevents the claim from being measured through a normal
   application path, a source citation alone is admissible if the entry states
   its evidence level and names the measurement that would close it.
+- Measure every arm of the claim, not only the single-threaded case of a
+  populated result. A state selector's expected SQLSTATE is a parity claim for
+  each state it distinguishes, and an existing unit test's expectation is no
+  evidence on its own. Cross the result's shape (with columns, without columns,
+  an error result) with how the statement got there (fresh, prepared, executed,
+  closed or cancelled). Treat a call made while another thread is inside the
+  statement as its own arm. Driver Managers serialize same-handle calls (the
+  Windows DM, and unixODBC at `Threading` 1-3), so measure that arm with the
+  driver DLL loaded directly. A unit test that sets a state flag proves this
+  driver's branch, not the reference's behavior. Likewise, an e2e expectation
+  for what a Driver Manager answers itself needs a run under that DM, not a
+  source reading: default unixODBC builds leave NR_PROBE off, so every
+  successfully executed statement is in S5 and its metadata calls reach the
+  driver.
 - CI compares against the version pinned by `msodbcsqlVersion` in
   `.pipeline/validation-pipeline.yml`. Use the e2e runner's
   `--compare-with-msodbcsql` mode for observable parity checks.
@@ -144,6 +159,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- For best-effort cleanup before another command, did the connection check admit
+  the cleanup? Propagate pre-admission failures by phase, not by an error list.
+  Reject a recovery login and assert one attempt, the original diagnostic, a
+  retained handle and no command. Contrast an admitted cleanup RPC failure.
 - All fallible internal functions should return `Result<T, E>` — never panic on
   failure.
 - Map errors early: convert `Result` from external crates into the crate's own
@@ -161,9 +180,13 @@ on the `master` branch.
     mirroring msodbcsql's `IDS_*` resource entries. In new code, prefer
     adding/using an `ERR_*` `DiagMsg` constant over inlining `post_sql_error`
     with a literal — especially when the same `(SQLSTATE, message)` pair
-    appears, or could appear, in more than one place.
+    appears, or could appear, in more than one place. Declare new constants
+    inside the `diag_msgs!` block: it builds the prefixed text at compile time
+    so `post_diag` stores a borrowed `&'static str` without allocating, which
+    matters on hot paths such as the `01004` of a `SQLGetData` length probe.
   - `post_sql_error(state, sqlstate, native, message)` — the lower-level
-    primitive behind `post_diag`. Use it directly only for genuinely one-off
+    primitive for driver text built at runtime (`post_diag` bypasses it and
+    posts the precomputed `DiagMsg` text). Use it directly only for genuinely one-off
     or **dynamic** messages (text computed at runtime) that don't warrant a
     constant. Posts exactly one record.
   - `post_tds_error(state, &tds_err, default_sqlstate)` — for any
@@ -175,14 +198,77 @@ on the `master` branch.
     `42000`, else `01000`, matching msodbcsql's `sqlcerr.cpp:1385-1401`); for
     other variants it posts a single record using `default_sqlstate`. Pick
     `08001` for connect-time failures and `HY000` for execution/fetch
-    failures. Do not add rows to `SERVER_ERROR_TO_SQL_STATE_MAP` to correct a
+    failures; a lost connection takes `08S01` unless the default is already
+    `08xxx`. Do not add rows to `SERVER_ERROR_TO_SQL_STATE_MAP` to correct a
     single error's SQLSTATE — entries there are a permanent compatibility
     commitment, and the severity fallback already covers unmapped errors.
   Never hand-roll `post_sql_error` over a `TdsError` — you lose the
   per-server-error fan-out and the SQLSTATE mapping.
+- `SQLGetDiagRec` and record-scoped `SQLGetDiagField` read diagnostics in
+  msodbcsql order: row number, message-resource priority, then stable posting
+  order. Sort only when a record is read; header fields do not trigger it.
+  `DiagRecords` marks itself unsorted on any mutable access, so a run of
+  record reads sorts once per change.
+  Mapped SQL Server messages use priority 0; unmapped messages use the
+  severity fallback priorities 40136, 40146, or 40401. Do not infer exact
+  driver resource IDs from SQLSTATE; unmeasured driver diagnostics retain
+  stable posting order. A parameter array's server messages take their row
+  key from the 1-based parameter set the TDS client stamps on each ERROR and
+  INFO as it arrives (`parameter_set`), so they sort set by set before
+  priority. Their errors and messages are posted separately, so equal
+  priorities fall back to arrival (`diagnostic_ordinal`), not posting order.
+- Plain, unparameterized `SQLExecDirect` batches use statement-wise error
+  continuation. An error result remains on the statement with the connection
+  reserved, and `SQLMoreResults` continues to later statements. Prepared and
+  parameterized execution paths retain their existing abort behavior. A
+  statement error is returned before its DONE, and a row set's error inside a
+  procedure is returned from its DONEINPROC, so call
+  `TdsClient::complete_failed_statement` before keeping the connection: a
+  failed last statement must release it, as msodbcsql does. Like msodbcsql's
+  look-ahead, it reads the procedure's tail only as far as it arrives, one
+  whole token at a time, within `PROCEDURE_TAIL_WAIT` (1 s, uncharged to the
+  query timeout), and otherwise leaves the batch open, so a later statement
+  still running neither holds the error back nor lets the timeout abandon the
+  batch. The failed statement's result reports no affected-row count (`-1`),
+  never the previous statement's, as msodbcsql's `OnMessage` resets it.
+- A SQL Server error that ends a row set after a fetch delivered rows belongs
+  to the next fetch, as in msodbcsql: the block fetch or read-ahead that finds
+  it returns its rows and defers it in `pending_fetch_error`. While a
+  continued batch remains, keep the connection reserved; once the batch is
+  over, release it then (parity deviation 44). Either way the cursor stays
+  open after a SQL Server error, so the next fetch reports the error, the one
+  after returns `SQL_NO_DATA`, and `SQLMoreResults` reaches the next statement.
+  Only a transport, protocol, or cancellation failure closes the cursor.
+  `SQLMoreResults` reports an unread deferred error as the statement's error
+  result (parity deviation 43). Treat only `SqlServerError` with an open batch
+  as continuable (`is_continued_statement_error`); a usage error can coincide
+  with another command's open batch.
 - Every ODBC entry point must clear the handle's diagnostic records at API
   entry by calling `free_errors(...)` after acquiring the handle lock, so a
   fresh call starts without stale diagnostics.
+  Cross-thread `SQLCancel` is an exception: it only signals the execution
+  token and must neither clear nor post diagnostics belonging to the
+  interrupted call. Cancelling a parked DAE sequence still clears its
+  diagnostics before unwinding. An idle `SQLCancel` uses the shared
+  `SQLFreeStmt(SQL_CLOSE)` cleanup and replaces stale diagnostics, appending
+  `01S05` only if close succeeds. Keep its cancellation fence through the
+  abandon; do not re-enter `begin_operation` while holding that fence
+  (AB#49386). Once active-operation cancellation is ruled out, wait for brief
+  statement-lock holders rather than skipping idle cleanup on contention.
+  Snapshot exhaustion before resetting cursor state: an exhausted response
+  must not claim the client again, because a DBC-scoped call may already own it.
+  Every statement close — `SQLFreeStmt(SQL_CLOSE)`, `SQLCloseCursor`, idle
+  `SQLCancel`, `SQL_DROP`, and the connection-scoped sweeps — abandons an owned
+  pending response the way msodbcsql's `Cancel` → `ProcessTDSStream(TDS_TIMEOUT)`
+  does (AB#49495): send ATTENTION and settle within the connection's
+  cancellation budget, never let remaining server work run during a drain. Skip
+  ATTENTION only when the response's final packet has already arrived. The
+  abandoned tail's rows, messages, errors, and parameter-set completions are
+  not reported; a diagnostic the cursor already read and deferred still is.
+  Use row-aware cancellation so partially read rows and PLP values remain
+  synchronized; test a delayed tail with a side effect.
+  Discarding encrypted results must not resolve keys: a key-store provider can
+  stall independently of the wire cancellation budget.
 - **A success code is a promise about the caller's buffer, so never report
   `SQL_SUCCESS` for a call that wrote less than the indicator claims.** Report
   `SQL_SUCCESS_WITH_INFO` with `01004` when a read truncates, so the caller knows
@@ -263,6 +349,37 @@ on the `master` branch.
 - Handle poison explicitly with `std::sync::Mutex` — see the no-panics
   rule above for the canonical `let Ok(state) = ... else { return SQL_ERROR; }`
   pattern.
+- Cancellable statement calls retain a `StatementOperation` until their client
+  hand-back and state/diagnostic writes are complete. SQLCancel signals first,
+  then waits without holding STMT/DBC locks; new calls wait until cancellation
+  finishes. Keep read-ahead cancellation on the interrupted call rather than
+  deferring it to `pending_fetch_error`. This completion barrier mirrors
+  msodbcsql's post-signal acquisition of `csStmt` (`sqlcmisc.cpp:762-767`).
+  A call that can leave a response pending must end through
+  `exec_common::finish_operation`, not by dropping the guard: a signal that
+  lands after its last read latches the client's token, so the call itself
+  abandons the pending response and reports HY008 rather than leaking the
+  cancellation into a later call.
+  Publish the operation's reserved trace execution under the cancellation
+  lock before setting the atomic active bit and publishing its token. SQLCancel binds its trace scope
+  when it selects the target under that lock, not from an earlier FFI snapshot.
+  Uncontended, untraced calls may admit and complete through the atomic
+  operation state. Cancellers and queued operations must set its notification
+  bit under the cancellation mutex before checking activity; completion then
+  takes the mutex and wakes waiters instead of racing past their registration.
+  Keep that bit set across cancellation cleanup and queued-operation handoff.
+  Notify the completion condition variable only when a canceller or queued
+  operation can be waiting. Track both under the cancellation mutex: the
+  canceller count alone cannot prevent missed operation wakeups. Unconditional
+  notifications issue a Linux futex wake even on uncontended per-cell calls
+  (AB#49498).
+  Keep cancellation-timeout publication off per-cell admission. The connection
+  attribute setter updates existing execution budgets under the DBC and
+  cancellation locks, without taking STMT state locks. Configure the budget
+  before deriving new execution children and refresh it before signalling.
+  Read the connection's atomic timeout only after taking the cancellation lock,
+  so a waiting publisher cannot overwrite a newer budget with an older snapshot.
+  Timeout changes must not restart an already-latched settlement deadline.
 
 ### 7.1. Handle hierarchy and locking
 
@@ -290,6 +407,9 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 - **Alloc path**: Lock the parent's mutex to register the new child in its list.
 - **Free path**: Lock the parent's mutex to unregister from its child list.
+- **Non-I/O statement-option fan-out**: Retain DBC protection through child
+  updates and final diagnostics; a copied child-pointer list does not keep
+  independently freed statements alive.
 - **Lock ordering**: Always lock parent before child (ENV before DBC, DBC before
   STMT) to prevent deadlocks. Always acquire the parent lock before the child lock.
 - **DESC is a sibling of STMT, not a child**: a descriptor's parent is the DBC
@@ -299,40 +419,48 @@ on; these guarantees were verified against msodbcsql's behavior.
   walks DBC → STMT to clear a freed descriptor's association from every
   statement that had it active, so the STMT lock and a DESC lock must never
   nest the other way: **never hold a STMT lock while acquiring a DESC lock**.
-  Every entry point that both validates STMT state and writes to a
-  descriptor (`SQLBindCol`, `SQLBindParameter`, `SQLFetchScroll`,
-  `SQLFreeStmt(SQL_UNBIND | SQL_RESET_PARAMS)`, execute's parameter
-  snapshot) follows the same two-phase shape: lock STMT, validate and
-  resolve the target descriptor handle (`effective_ard`/`effective_apd`),
-  drop the STMT lock, *then* lock the descriptor. A descriptor pointer
-  resolved this way can be freed by a concurrent `SQLFreeHandle` before it
-  is dereferenced. Existing `handles::live_type` rechecks narrow that window,
-  but are not a complete lifetime guarantee. Establish the supported concurrent
-  call sequence before treating [#441](https://github.com/microsoft/mssql-rs/issues/441)
-  as a requirement for a broader ownership redesign.
-- **APD before IPD**: `SQLBindParameter`'s `bind_param_records` is the only
-  place in this crate that holds two DESC locks at once (writing a
-  parameter's APD and IPD records together). It locks APD before IPD, and
-  that must stay the only order used anywhere both are locked together —
-  `BoundParam::all_from_descriptor_states` (used by
-  `snapshot_bound_params`) only ever reads them, never locks both
-  simultaneously, so it does not need to follow this rule itself.
+  Binding, fetch, execution snapshots, unbinding, and statement-header aliases
+  validate and resolve under STMT, then drop STMT before accessing DESC.
+  Use `StmtHandle::access_descriptor` for these resolved pointers. Implicit
+  descriptors borrow the statement's lifetime without another lock. An explicit
+  association is re-resolved under DBC -> STMT, and only DBC remains locked
+  through descriptor access; a completed free therefore selects the implicit
+  descriptor instead of dereferencing the old pointer. Release this guard before
+  network I/O. Its reader check reuses the parent guard rather than relocking it.
+  A `live_type` check alone is not a lifetime guarantee
+  ([#441](https://github.com/microsoft/mssql-rs/issues/441)). unixODBC's
+  `Threading=1` locks STMT and DESC independently, so Windows DM serialization
+  is not a portable substitute for this guard.
+- **APD before IPD**: `SQLBindParameter`'s `bind_param_records` and
+  `exec_common::snapshot_bound_params` are the only places in this crate that
+  hold two DESC locks at once. Both lock APD before IPD, and that must stay the
+  only order used anywhere both are locked together.
 - **`debug_assert!` for DM invariants**: The free path uses `debug_assert!` to
   verify the DM upheld its guarantees (e.g., no outstanding children). These
   fire in debug builds only — in release builds the driver trusts the DM and
   frees unconditionally, matching msodbcsql.
 
-### 7.2. Known descriptor concurrency gap
+### 7.2. Descriptor writes during a fetch or execute
 
-The different admission checks in `SQLBindCol`/`SQLFreeStmt`/`SQLSetStmtAttr`
-and the direct descriptor setters are tracked in
-[#472](https://github.com/microsoft/mssql-rs/issues/472). Do not justify a new
-buffer-use protocol by an application freeing storage that an outstanding
-fetch still needs. Establish the supported concurrency and completion
-guarantees first; preserve existing guards meanwhile.
+- The HY010 checks that refuse descriptor writes while a statement fetches or
+  executes through the descriptor (`DescHandle::readers_through`) are
+  driver-specific (registry entry 26) and advisory, not atomic with the write.
+  Do not close that window by holding a STMT lock while taking a DESC lock
+  (§7.1), or by a buffer-use protocol justified by an application freeing
+  storage early (§6.1).
+- An array size and the status array it bounds must not change between the
+  reads that pair them. Execute reads both under the APD and IPD locks at
+  once. Fetch reads the ARD and IRD in two acquisitions after taking the fetch
+  claim, which every setter of either value respects; do not merge them with a
+  second two-DESC lock order without a supported call sequence (§6.1).
 
 ### 7.3. Prepared parameter definitions
 
+- `LongAsMax` defaults off. Snapshot it with the execution's bindings so
+  materialized, streamed, and buffered DAE parameters agree. Preserve cached
+  declarations when the connection option changes: msodbcsql changes subsequent
+  wire values but does not invalidate the prepared handle. A new prepare selects
+  the new declaration. Keep DAE payloads PLP-framed even for legacy declarations.
 - Compare SQL definitions during IPD mutation, not APD addresses or conversion
   metadata on every execute. Preserve plans for equivalent `SQLBindParameter`
   calls and APD-only changes. `DESC_CONSISTENT` in msodbcsql controls validation,
@@ -344,13 +472,19 @@ guarantees first; preserve existing guards meanwhile.
   precision/scale. A `SQL_NUMERIC_STRUCT` header is not the prepared declaration.
 - No descriptor identity, lifetime counter, or persistent metadata snapshot is
   needed for this sequential cache-invalidation policy.
-- Do not extend that sequential claim to IPD mutation overlapping synchronous
-  execute. The existing snapshot/stage/restore sequence can lose invalidation;
-  a pending flag only while the plan is absent does not close every window.
-  Treat this as a separate concurrency gap, not application misuse or an
-  assumed Driver Manager serialization guarantee. ODBC's
-  [multithreading contract](https://learn.microsoft.com/sql/odbc/reference/develop-app/multithreading)
-  is distinct from the Need Data rule below.
+- Preserve IPD invalidation across synchronous execution's snapshot/stage/restore
+  sequence ([#767](https://github.com/microsoft/mssql-rs/issues/767)). Record the
+  earliest changed ordinal even while `prepared` is present, and consume it
+  before the next execution snapshots bindings. The current execution may
+  materialize its old snapshot after a successful edit; clearing invalidation
+  during staging or restoration would let that stale declaration survive.
+  Apply the marker-count filter to both immediate and deferred invalidation.
+  Keep success, failed connection claims, partial descriptor writes, scalar
+  staging, and array staging covered without holding locks across network I/O.
+  This follows classic `SetIPDRec`'s `ParamInfoSnapshot` / `RE_PREPARE` policy
+  (`sqlcdesc.cpp:3341-3374`). Retail 18.7.1.1 (`SQL_DRIVER_VER=18.07.0001`)
+  applies an overlapping `SQLSetDescRec` edit to the next execution: measured
+  through its direct DLL and Windows DM, which serializes the calls.
 - A DAE binding snapshot is not permission to change the live definition while
   the statement is in Need Data. `SQLBindParameter` and associated descriptor
   setters are DM-enforced `HY010` errors in that state (see their
@@ -372,8 +506,12 @@ guarantees first; preserve existing guards meanwhile.
 
   ```rust
   pub(crate) unsafe fn sql_xxx(/* raw args */) -> SqlReturn {
-      debug!(/* all args */, "SQLXxx called");
-      crate::ffi_entry!("SQLXxx", unsafe { sql_xxx_impl(/* raw args */) })
+      crate::ffi_entry!(
+          "SQLXxx",
+          handle,
+          debug!(/* all args */, "SQLXxx called"),
+          unsafe { sql_xxx_impl(/* raw args */) }
+      )
   }
 
   // Thin unsafe shim: raw pointers -> validated references, then delegate.
@@ -395,8 +533,27 @@ guarantees first; preserve existing guards meanwhile.
 - Check Driver Manager-enforced preconditions with `debug_assert!`; do not turn
   them into release-build error paths. Runtime-check application inputs that the
   Driver Manager does not validate.
-- The first line of every FFI implementation function must be a `debug!` log
-  of every argument (pointers logged with `?` — no deref).
+- Every FFI implementation passes its handle and an entry `debug!` event to
+  `ffi_entry!`. Log every argument (pointers with `?`, no dereference). Do not
+  emit the entry event before the macro: initialization and correlation must
+  precede it, and correlation must survive panic conversion and the return log.
+- New execution paths call `trace_context::activate_execution` only after
+  accepting the statement execution claim; a rejected concurrent call must not
+  replace the active execution's correlation. Propagate context explicitly to
+  blocking/native workers with `trace_context::propagate`. Never retain a
+  thread-local guard across an independently scheduled future; wrap spawned
+  futures with `trace_context::propagate_future`, which scopes each poll.
+  Include internal metadata RPCs such as uncached `SQLDescribeParam` when
+  identifying execution entry points; cached answers must not activate a new
+  result execution.
+  Restrict `continues_execution` to result, streaming, and cleanup APIs;
+  preparation, configuration, and diagnostics must not inherit a prior `exec`.
+  When a successful prepare replaces the result context, clear the stored trace
+  execution as well so metadata probes cannot inherit the replaced command's ID.
+- Verify diagnostic identifiers against wire bytes and the reference driver's
+  API representation. PRELOGIN TRACEID contains connection GUID, activity GUID,
+  then sequence, with Microsoft GUID byte order. The ODBC client-connection-ID
+  attribute is a GUID **string**, not a binary `SQLGUID`.
 - Do not call `crate::init_tracing()` from the `pub extern "C"` wrapper in
   `exports.rs`. `ffi_entry!` already calls it as the first statement inside its
   `catch_unwind` (`src/lib.rs`), so the wrappers stay thin delegates; adding a
@@ -423,6 +580,14 @@ guarantees first; preserve existing guards meanwhile.
 
 ## 10. Testing
 
+- When conversion drops or normalizes input, ask whether declared-length checks
+  count application bytes or retained bytes. Cross odd per-call WCHAR lengths
+  with exact, short and excess declared totals through the exported DAE calls;
+  assert payload bytes, error timing and SQLSTATE independently.
+- Platform codec success and error recovery are distinct contracts. Ask whether
+  each backend reports the same invalid sequence as an error before sharing an
+  expected replacement. Pin fixed input/output bytes per backend and retain
+  separate recovery cases; a Linux-only run does not establish Darwin behavior.
 - Unit tests for pure logic go in `#[cfg(test)]` modules inside the source file.
 - Cover the exported entry point as the application calls it; an inner-function
   test alone does not prove that production traffic reaches the tested branch.
@@ -439,6 +604,10 @@ guarantees first; preserve existing guards meanwhile.
 - End-to-end tests that exercise the loadable `.so`/`.dll` through a real
   Driver Manager live in `tests/e2e/` as a CMake-built C++ suite (run via
   `tests/e2e/run_e2e.sh` / `.ps1`).
+- An e2e file's header comment lists the tests it verifies and the outcome each
+  expects. Add a new test to that list, and when a change alters an outcome that
+  sibling files repeat (such as the fresh-statement row each metadata API's file
+  carries), grep the siblings and update every copy in the same change.
 - Tag any live e2e test that can only assert the observable *outcome* (a value
   round-trips, the connection stays healthy) and cannot see the underlying TDS
   RPC sequence with a `Benefits-from-mock-tds:` comment above the `TEST_F`,
@@ -453,6 +622,72 @@ guarantees first; preserve existing guards meanwhile.
   the first of the three reasons the macro is admissible; see §2.1 for the other
   two and for the preference against skipping when the test exists solely to pin
   one registered divergence.
+- The Linux distro-container e2e legs (Alpine, Debian, Azure Linux, RHEL 8) run
+  only on post-merge builds (`ne(variables['Build.Reason'], 'PullRequest')` in
+  `.pipeline/templates/validation-stages.yml`), so PR validation cannot catch a
+  host-libc dependency in a test. Probe such a dependency and `GTEST_SKIP()`
+  naming the gap, as `client_code_page_test` does through
+  `ODBCTestUtils::HasCodePageConverter`, and install what the leg can supply in
+  `scripts/dockerentry/odbc-e2e-*.sh`. Before merging, replay the affected leg
+  locally in its image against the CI build artifact.
+- Bound a live e2e wait or retry loop by a wall-clock deadline that restarts on
+  every success, not by a retry count or any budget that accumulates over the
+  run. Round-trip latency differs across CI legs (the Linux ARM legs use a
+  shared remote SQL host), so a count that passes against a local container
+  fails there; see `BusyWait` in `shared_connection_busy_test.cpp`.
+- Write new behavioral e2e tests with `ODBC_TEST_F` (from
+  `odbc_concurrent_test.h`) instead of `TEST_F`. The body is unchanged; the macro
+  also runs it across threads (`/CrossThread`, `/SharedEnv`, `/SharedStmt`), so
+  concurrency coverage comes without a second copy of the test. PR validation
+  runs only `/SharedDbc`, and only on Windows; the other modes run in the
+  stress pipeline (Windows and Linux, no macOS leg). Linux and macOS compile
+  the variants only with `ODBC_E2E_CONCURRENT=ON` (environment, or
+  `-DODBC_E2E_CONCURRENT=ON`) when CMake configures.
+  - Before review, run the `<name>_mt` entry of a test you add or convert in
+    every mode (`MSSQL_ODBC_MT_SKIP_MODES=none`, plus `ODBC_E2E_CONCURRENT=ON`
+    on Unix, or the weekly profile filtered to that entry, e.g.
+    `--mt-profile=weekly --filter='^<name>_mt$'` /
+    `-MtProfile weekly -FilterTests '^<name>_mt$'`):
+    PR validation does not cover a test that keeps out of `/SharedDbc`, nor
+    any concurrent variant on unixODBC.
+  - Keep `TEST_F`, or pick the safe modes with `ODBC_TEST_F_MODES`, for tests
+    that change ENV, pooling, or process state, test connect, disconnect, or
+    driver loading, create fixed-name permanent objects, free or replace
+    `stmt_` or `dbc_` in the body, or rely on `HasFatalFailure()` (concurrent
+    workers capture failures per thread, so it cannot see them).
+  - A fixture that allocates no statement (`SetUp()` never calls `Connect()`)
+    must leave `/SharedStmt` out of its modes: observers have nothing to read.
+    The mode fails such a variant with that advice rather than hanging.
+  - Derive values from `WorkerToken()` (or `Worker()` and `Iteration()`) when a
+    result delivered to the wrong connection must fail the test; constant data
+    cannot detect that.
+  - Opt into `/SharedDbc` with `ODBC_TEST_F_MODES(..., odbc_concurrency::kAllModes)`
+    only when the body changes no connection attributes or transactions, gives
+    temporary objects per-worker names (including `#temp` tables and
+    procedures, which workers on one DBC share), reads no connection-level
+    diagnostics (another worker's call on the DBC clears them), and is safe to
+    rerun after a busy retry. A bare assertion on a statement other than
+    `stmt_` must stream that statement's diagnostic, so a busy connection is
+    retried rather than failed. PR and stress runs execute the mode.
+  - Scenarios with no single-threaded meaning (races on one STMT, handle churn,
+    faults under load) go under `tests/e2e/tests/multithreaded_tests/`. Size
+    them with the harness's `LoadConfig()` and register them with
+    `add_odbc_mt_only_test`, which labels them `mt_weekly`: only the weekly
+    stress profile runs them.
+  - A concurrent failure that msodbcsql passes is a driver bug: file it rather
+    than loosen the assertion or the mode.
+  - For idle `SQLCancel`, use `CancelIdleStatement()` so `SharedStmt` diagnostic
+    observers cannot race unixODBC's unprotected DM diagnostic cleanup or make
+    msodbcsql skip the idle cursor close. On Windows the DM lets `SQLCancel`
+    bypass its per-handle lock; if a STMT diagnostic read holds `csStmt`,
+    msodbcsql's `TryEnter` takes the cross-thread path instead of closing the
+    cursor. Keep the gate for both drivers so the parity legs run the same
+    interleavings; see `CancelIdleStatement`'s comment and the
+    [Driver and Driver Manager facts](../../mssql-odbc/docs/multithreaded-testing-plan.md#driver-and-driver-manager-facts).
+    If a body deliberately produces DM errors, hold `diagnostics_mutex_` through those
+    probes and a non-mutating call that clears the DM errors. Keep assertions
+    and the other observer overlaps; pin driver-level cancellation contention
+    in Rust tests rather than relying on this unsafe DM overlap.
 - Every new `SQLXxx` function must have at least:
   - A success-path test.
   - A null-output-handle test.
@@ -463,3 +698,65 @@ guarantees first; preserve existing guards meanwhile.
   conversion will materialize (see deviation 7 in the
   [parity decision registry](../../mssql-odbc/docs/parity-deviations.md)).
 - Use `cargo nextest` (via `cargo btest`), not `cargo test`.
+- Small-stack regressions must connect on the constrained application thread,
+  not just execute on it after connecting elsewhere. Include the real Driver
+  Manager and cold TLS initialization: a direct Rust call omits their stack cost.
+  Keep native-stack concurrency tests intact rather than increasing worker stacks
+  to mask an overflow. Use `small_stack_connect_test` with a release driver to
+  enforce the 128 KiB budget.
+
+## 11. Performance and FFI data movement
+
+Follow the repository-wide
+[Performance and Data Movement guidance](../copilot-instructions.md#performance-and-data-movement).
+For ODBC hot paths:
+
+- Direct fixed-width or encoded delivery must preserve the
+  [raw-pointer and alignment requirements](#5-unsafe-code).
+- Document ownership and synchronization invariants for unsafe optimizations,
+  especially `Send` impls involving application buffers.
+- Preserve ODBC conversion and truncation reporting when bypassing
+  `ColumnValues` materialization.
+- Treat these as data-path contracts. Preserve them when changing the owning
+  path, or update this section and its tests or parity entry in the same change:
+  - `SQLExecDirect`, `SQLExecute`, and `SQLMoreResults` wait for the first row,
+    end of result, or server error; a row read ahead remains fetchable.
+  - Typed PLP retrieval retains unread input across calls, caps materialization
+    at 1 MiB, and reports fixed-width C target sizes independently of
+    `BufferLength`.
+  - Character delivery preserves complete encoded units, embedded NULs, and
+    BOM-shaped data. Do not use BOM sniffing to select or alter an encoding.
+  - An active PLP value may switch among `SQL_C_CHAR`, `SQL_C_WCHAR`, and
+    `SQL_C_BINARY` without re-encoding already converted text or confusing text
+    offsets with wire-byte offsets.
+  - Release the connection's active-statement claim only after its wire data is
+    drained; completed empty results may release it during execute.
+    Keep the client in one heap allocation across wire leases: checkout and
+    restore must not copy the large client through every rowset's async state.
+  - Bound fetch reuses descriptor snapshots and conversion storage across rows;
+    do not add avoidable per-row allocation or metadata cloning.
+    Across fetch calls, retain only the empty binding vector's allocation and
+    rebuild its contents under the ARD lock. Descriptor writes, reassociation,
+    and unbinding must remain visible on the next fetch. Only a statement's
+    own implicit ARD, APD, IRD, and IPD can bypass the global
+    descriptor-liveness lookup, and only by exact pointer equality
+    (`StmtHandle::owns_implicit_desc`): they are allocated in
+    `StmtHandle::new`, never reassigned, rejected by `free_desc` with `HY017`,
+    and freed only when the statement drops. Explicit descriptors use
+    `StmtHandle::access_descriptor` to retain the DBC lock through re-resolution
+    and descriptor access instead of relying on a check-then-use lookup.
+    Keep `RowIssue` and `RowOutcome` within two bytes: converters return the
+    compact `ConvError`, mapped to a canonical diagnostic only on failure.
+    Carrying a full diagnostic enlarges every successful column conversion
+    just to preserve a rare error message (AB#49498).
+  - Client encoding is fixed at DBC allocation and inherited by each statement.
+    Fetch uses that statement value instead of locking the DBC to refresh it on
+    every rowset. The independently mutable warning setting still follows the
+    connection setter's statement fan-out.
+  - Parameter-array rowsets remain visible in parameter-set order through
+    fetch and `SQLMoreResults`. Publish each set's status and the processed
+    count at the call where msodbcsql reads its RPC DONE, including
+    navigation onto an empty set; hold a completion found by reading ahead of
+    a buffered unbound row or past an ERROR token until the call msodbcsql
+    would read it. Closing abandons later sets, and any held completion,
+    without reporting or re-executing them.

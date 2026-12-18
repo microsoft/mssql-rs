@@ -90,6 +90,25 @@ macro_rules! define_tds_packet_reader {
                 None
             }
 
+            /// Data Classification version negotiated for the connection this
+            /// reader serves. The `0xA3` payload has no length or version field,
+            /// so its parser needs this to know the layout. `None` makes the
+            /// parser reject the token as not negotiated.
+            #[allow(private_interfaces)]
+            fn negotiated_data_classification_version(
+                &self,
+            ) -> Option<crate::token::data_classification::DataClassificationVersion> {
+                None
+            }
+
+            /// A DONE or DONEPROC that ends the response was read: the server has
+            /// finished that response (MS-TDS 2.2.7.6, 2.2.7.8), whatever packets
+            /// still frame it. Does not satisfy an outstanding `ATTENTION`
+            /// acknowledgement (`DONE_ATTN`, MS-TDS 2.2.1.7), which a transport
+            /// must track independently until `DONE_ATTN` arrives.
+            #[inline]
+            fn note_response_done(&mut self) {}
+
             fn read_byte(&mut self) -> impl Future<Output = TdsResult<u8>> + Send;
             fn read_int16_big_endian(&mut self) -> impl Future<Output = TdsResult<i16>> + Send;
             fn read_int32_big_endian(&mut self) -> impl Future<Output = TdsResult<i32>> + Send;
@@ -112,6 +131,8 @@ macro_rules! define_tds_packet_reader {
             /// Fills a possibly-uninitialized byte buffer.
             ///
             /// On `Ok(n)`, the first `n` elements of `buffer` are initialized.
+            /// Never de-initialize existing bytes, including on error or drop:
+            /// the destination may be the unfilled part of a Tokio `ReadBuf`.
             /// Callers rely on this to `set_len` an owned buffer, so an
             /// implementation must not report bytes it did not write.
             fn read_bytes_uninit(

@@ -1,24 +1,34 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use tokio::io::ReadBuf;
 
 use tracing::error;
 
-use mssql_tds::connection::tds_client::{PreparedStatement, StatementId, TdsClient};
-use mssql_tds::error::{Error as TdsError, SqlInfoMessage};
+use mssql_tds::connection::tds_client::{PreparedStatement, StatementId};
+use mssql_tds::core::CancelHandle;
+use mssql_tds::error::Error as TdsError;
 
-use super::desc::{DescHandle, DescKind, DescRecord, DescState};
-use super::{DbcHandle, HandleType, HasObjectType, free_handle, handle_to_raw};
+use super::dbc::DbcState;
+use super::desc::{DescHandle, DescHeader, DescKind, DescRecord, DescState};
+use super::wire::WireLease;
+use super::{DbcHandle, HandleType, HasObjectType, free_handle, handle_from_raw, handle_to_raw};
 use crate::api::odbc_types::{
-    self, SQL_DESC_ALLOC_AUTO, SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlULen, SqlUSmallInt,
+    self, SQL_DESC_ALLOC_AUTO, SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlULen,
+    SqlUSmallInt,
 };
 use crate::api::set_desc_field::datetime_interval_code_for;
-use crate::conversion::param_convert::{DaeLengthLimit, DaePlan, DaeTranscode};
-use crate::error::{DiagRecord, HasDiagnostics};
-use crate::params::BoundParam;
+use crate::conversion::client_encoding::ClientEncoding;
+use crate::conversion::fetch_convert::TextOutput;
+use crate::conversion::param_convert::{DaeLengthLimit, DaeTranscode};
+use crate::error::{DiagRecord, DiagRecords, HasDiagnostics};
+use crate::handles::desc::UdtNames;
+use crate::params::{BoundParam, ParamSnapshot};
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::sql_string::{ResolvedDecoder, ResolvedEncoding};
 use mssql_tds::datatypes::sqldatatypes::TdsDataType;
@@ -34,16 +44,27 @@ pub(crate) struct ActivePlpStream {
     /// Wire encoding of the PLP column.
     pub(crate) encoding: PlpEncoding,
     /// Trailing odd wire byte from the previous read, awaiting its pair. Only
-    /// used on the UTF-16LE -> UTF-8 (`nvarchar(max)` -> `SQL_C_CHAR`) path,
+    /// used on the UTF-16LE -> client bytes (`nvarchar(max)` -> `SQL_C_CHAR`) path,
     /// where a chunk boundary can fall between the two bytes of a code unit.
     pub(crate) pending_byte: Option<u8>,
     /// High surrogate whose low half lands in the next chunk. Held back so the
     /// pair is transcoded together instead of each half becoming U+FFFD.
     pub(crate) pending_high_surrogate: Option<u16>,
-    /// Converted output that did not fit. Usually UTF-8, but a continuation
+    /// Converted native client output that did not fit, but a continuation
     /// also moves pending UTF-16 units here so either text target can drain
     /// their bytes verbatim, including a byte split after a target switch.
     pub(crate) pending_bytes: Vec<u8>,
+    /// The carry is raw UTF-16LE rather than UTF-8. An odd length means its
+    /// first byte is the remainder of a partially delivered code unit.
+    /// Character reads drain old carry before decoding new wire input, so
+    /// this tag covers the entire byte buffer.
+    pub(crate) pending_bytes_utf16: bool,
+    pub(crate) pending_bytes_encoding: ClientEncoding,
+    /// Substitution byte ranges relative to the undelivered converted carry.
+    pub(crate) pending_loss_ranges: Vec<std::ops::Range<usize>>,
+    /// Original UTF-8 chunk and delivered client-byte offset for native carry.
+    /// Retained only while converted output remains, to locate typed-switch boundaries.
+    pub(crate) pending_narrow_source: Option<(Vec<u8>, usize)>,
     /// Narrow wire encoding resolved from the column's collation (or UTF-8 for
     /// `json`, which carries none), or `None` when the column is not narrow
     /// text. This is a property of the *column*, so a target type that arrives
@@ -51,6 +72,9 @@ pub(crate) struct ActivePlpStream {
     /// the first call's target, which would leave a `SQL_C_BINARY`-first stream
     /// unable to convert later.
     pub(crate) narrow_encoding: Option<ResolvedEncoding>,
+    /// The wire bytes are already in the client's code page, so `SQL_C_CHAR`
+    /// copies them without decoding. Resolved when the stream opens.
+    pub(crate) narrow_verbatim: bool,
     /// Incremental decoder over `narrow_encoding`, built by
     /// [`Self::ensure_narrow_decoder`] the first time a target actually needs to
     /// convert. Serves both directions: to UTF-16LE for `SQL_C_WCHAR`
@@ -64,6 +88,9 @@ pub(crate) struct ActivePlpStream {
     /// `encoding_rs::Decoder` already holds that partial sequence internally,
     /// which keeps the boundary rule in one place instead of one per codepage.
     pub(crate) narrow_decoder: Option<ResolvedDecoder>,
+    /// Whether the narrow decoder has received the final end-of-stream signal.
+    /// Converted output may still need later calls to drain after finalization.
+    pub(crate) narrow_decoder_finished: bool,
     /// Code units already decoded on a previous call that did not fit the
     /// caller's buffer, delivered before any further wire bytes.
     ///
@@ -95,6 +122,16 @@ pub(crate) struct BufferedGetDataRow {
     pub(crate) wire_deferred: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct CapturedPlpWire {
+    pub(crate) column: usize,
+    pub(crate) bytes: Vec<u8>,
+    /// Wire-byte position, independent of the decoded text's offset.
+    pub(crate) offset: usize,
+    /// Unit of `partial_text_offset` for the decoded retry value.
+    pub(crate) text_target: Option<SqlSmallInt>,
+}
+
 impl ActivePlpStream {
     /// Opens a stream for `column`. Every carry field starts empty, so a call
     /// site names only what identifies the stream — and a carry field added
@@ -110,8 +147,14 @@ impl ActivePlpStream {
             pending_byte: None,
             pending_high_surrogate: None,
             pending_bytes: Vec::new(),
+            pending_bytes_utf16: false,
+            pending_bytes_encoding: ClientEncoding::UTF8,
+            pending_loss_ranges: Vec::new(),
+            pending_narrow_source: None,
             narrow_encoding,
+            narrow_verbatim: false,
             narrow_decoder: None,
+            narrow_decoder_finished: false,
             pending_units: Vec::new(),
             prefetched_wire: Vec::new(),
             prefetched_offset: 0,
@@ -120,6 +163,28 @@ impl ActivePlpStream {
             prefetched_reached_end: false,
             prefetch_error: None,
         }
+    }
+
+    pub(crate) fn drain_pending_bytes(&mut self, count: usize) -> bool {
+        let loss = self
+            .pending_loss_ranges
+            .iter()
+            .any(|range| range.start < count);
+        self.pending_loss_ranges.retain_mut(|range| {
+            if range.end <= count {
+                return false;
+            }
+            range.start = range.start.saturating_sub(count);
+            range.end -= count;
+            true
+        });
+        self.pending_bytes.drain(..count);
+        if self.pending_bytes.is_empty() {
+            self.pending_narrow_source = None;
+        } else if let Some((_, offset)) = self.pending_narrow_source.as_mut() {
+            *offset = offset.saturating_add(count);
+        }
+        loss
     }
 
     /// Builds the narrow decoder if this column has an encoding and no decoder
@@ -134,6 +199,7 @@ impl ActivePlpStream {
             && let Some(encoding) = self.narrow_encoding
         {
             self.narrow_decoder = Some(encoding.new_decoder_without_bom_handling());
+            self.narrow_decoder_finished = false;
         }
     }
 
@@ -180,21 +246,28 @@ impl ActivePlpStream {
     /// `total_read` includes all wire payload consumed through this copy.
     pub(crate) fn read_prefetched_wire(
         &mut self,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> Option<(usize, bool, Option<u64>, usize)> {
         let remaining = self
             .prefetched_wire
             .len()
             .saturating_sub(self.prefetched_offset);
         if remaining == 0 {
-            return None;
+            // Conversion overflow can outlive the final wire chunk. Preserve
+            // EOF while that output is drained instead of resuming the client.
+            return self.prefetched_reached_end.then_some((
+                0,
+                true,
+                self.prefetched_known_total,
+                self.prefetched_total_read_before
+                    .saturating_add(self.prefetched_offset),
+            ));
         }
 
-        let read = remaining.min(out.len());
+        let read = remaining.min(out.remaining());
         let end = self.prefetched_offset.saturating_add(read);
         let source = self.prefetched_wire.get(self.prefetched_offset..end)?;
-        let target = out.get_mut(..read)?;
-        target.copy_from_slice(source);
+        out.put_slice(source);
         self.prefetched_offset = end;
 
         let reached_end =
@@ -239,7 +312,9 @@ impl std::fmt::Debug for ActivePlpStream {
             .field("pending_byte", &self.pending_byte)
             .field("pending_high_surrogate", &self.pending_high_surrogate)
             .field("pending_bytes", &self.pending_bytes.len())
+            .field("narrow_verbatim", &self.narrow_verbatim)
             .field("narrow_decoder", &self.narrow_decoder.is_some())
+            .field("narrow_decoder_finished", &self.narrow_decoder_finished)
             .field("pending_units", &self.pending_units.len())
             .field(
                 "prefetched_wire_remaining",
@@ -289,15 +364,10 @@ impl ColumnBinding {
     /// fields at once — but they stay two independent fields on the record,
     /// since `SQLSetDescFieldW`/`SQLSetDescRec` can set them to different
     /// buffers.
-    ///
-    /// Does not reset `SQL_DESC_LENGTH`/`PRECISION`/`SCALE`; msodbcsql's
-    /// `SetADRec` resets them to `SetTypeDefaults`'s C-type-keyed defaults on
-    /// every `SQLBindCol` call — tracked as a known, narrow
-    /// (metadata-introspection-only) gap in
-    /// [#470](https://github.com/microsoft/mssql-rs/issues/470).
     pub(crate) fn write_to_record(&self, record: &mut DescRecord) {
         record.concise_type = self.target_type;
         record.datetime_interval_code = datetime_interval_code_for(self.target_type);
+        record.reset_app_type_defaults(self.target_type);
         record.data_ptr = self.target_value_ptr;
         record.octet_length = self.buffer_length;
         record.indicator_ptr = self.strlen_or_ind_ptr as SqlPointer;
@@ -327,8 +397,9 @@ impl ColumnBinding {
     /// order — the fetch loop's input, derived fresh from the ARD each fetch
     /// rather than cached, so a descriptor-field bind and a `SQLBindCol` bind
     /// are indistinguishable to it.
-    pub(crate) fn all_from_ard_state(ard_state: &DescState) -> Vec<Self> {
-        let mut bindings = Vec::with_capacity(ard_state.records.len());
+    pub(crate) fn read_from_ard_state(ard_state: &DescState, bindings: &mut Vec<Self>) {
+        bindings.clear();
+        bindings.reserve(ard_state.records.len());
         bindings.extend(
             ard_state
                 .records
@@ -339,6 +410,12 @@ impl ColumnBinding {
                     Self::from_record(column_number, record)
                 }),
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_from_ard_state(ard_state: &DescState) -> Vec<Self> {
+        let mut bindings = Vec::new();
+        Self::read_from_ard_state(ard_state, &mut bindings);
         bindings
     }
 }
@@ -358,11 +435,14 @@ pub(crate) const STMT_STATE_FETCH_IN_PROGRESS: u32 = 0x0000_2000;
 /// Created by `SQLAllocHandle(SQL_HANDLE_STMT, hdbc, ...)`.
 #[derive(Debug)]
 pub(crate) struct StmtHandle {
+    pub(crate) trace: Option<std::sync::Arc<mssql_tds::trace_context::StatementTrace>>,
     pub(crate) object_type: HandleType,
     /// Back-pointer to the parent DBC handle. Stored as opaque pointer because
     /// the DBC owns the STMT's lifetime, not the other way around.
     /// Mirrors msodbcsql's statement→connection back-pointer.
     pub(crate) parent_dbc: *mut c_void,
+    /// Independently writable by SQLSetConnectAttr without locking child statements.
+    pub(crate) max_length: AtomicUsize,
     /// The four automatically-allocated implicit descriptors (ARD/APD/IRD/IPD),
     /// the permanent implicit allocations (cf. msodbcsql's embedded `lpstmt->ARD`
     /// / `cmdp.APD`, `sqlcfunc.cpp`). Set once in `new()`, freed in `Drop`, never
@@ -379,15 +459,29 @@ pub(crate) struct StmtHandle {
     pub(crate) apd: *mut c_void,
     pub(crate) ird: *mut c_void,
     pub(crate) ipd: *mut c_void,
+    /// Independent of `inner` so SQLCancel never waits for the executing call.
+    /// Replaced under the execution claim; retained for the whole batch lifetime.
+    cancel: Mutex<StatementCancellation>,
+    /// Serializes PARAM_FOCUS changes with parameter routing and descriptor writes.
+    pub(crate) param_focus_gate: Mutex<()>,
+    // Zero admits an untraced call without locking; NOTIFY reserves the slow path.
+    operation_state: AtomicU8,
+    operation_finished: Condvar,
     pub(crate) inner: Mutex<StmtState>,
 }
 
 /// Mutable state within a statement handle, protected by `inner`.
 #[derive(Debug)]
 pub(crate) struct StmtState {
-    pub(crate) diag_records: Vec<DiagRecord>,
+    pub(crate) diag_records: DiagRecords,
+    /// Empty storage reused for a fresh ARD snapshot, not cached bindings.
+    pub(crate) fetch_bindings: Vec<ColumnBinding>,
+    pub(crate) text_output: TextOutput,
     /// Column metadata from the most recent execution.
     pub(crate) column_metadata: Vec<ColumnMetadata>,
+    /// Advances whenever `column_metadata` is replaced or cleared, so a value
+    /// read for one result set without the lock is not applied to the next.
+    pub(crate) result_generation: u64,
     /// UTF-16 column names built once when result metadata changes.
     pub(crate) column_names_utf16: Vec<Vec<u16>>,
     /// Reused by bounded PLP read-ahead so each MAX value does not allocate a
@@ -433,26 +527,20 @@ pub(crate) struct StmtState {
     /// cursor close (`SQLCloseCursor` / `SQLFreeStmt(SQL_CLOSE)`, whose own
     /// drain can no longer discover it on the wire because the peek already
     /// consumed the terminating ERROR token) — to drain and fail on. The
-    /// connection-scoped close sweep (`SQLEndTran`/autocommit/isolation
-    /// change, `close_cursor_for_connection_op`) is the one exception: it
+    /// connection-scoped close sweep (`SQLEndTran`/autocommit/connection
+    /// reset, `close_cursor_for_connection_op`) is the one exception: it
     /// still posts this to the statement's diagnostics but does not fail its
     /// own return, since that return code specifically means "the stream
     /// failed to drain," which a stale diagnostic on an already-closed batch
-    /// does not make true. Cleared by [`StmtState::clear_exhaustion_state`],
+    /// does not make true. A block fetch defers an error that follows the rows
+    /// it returned the same way. With `batch_exhausted` unset, the error failed
+    /// only its own statement under `BatchErrorMode::Continue` and the batch is
+    /// still reserved: the fetch that reports it keeps the cursor, and
+    /// `SQLMoreResults` reports it as an error result before continuing.
+    /// Cleared by [`StmtState::clear_exhaustion_state`],
     /// since both it and `result_set_exhausted` describe facts about the
     /// same now-superseded result set.
     pub(crate) pending_fetch_error: Option<TdsError>,
-    /// Server INFO messages a read-ahead peek drained from the client when
-    /// `release_busy_if_row_exhausted` released the busy claim on a zero-row
-    /// fetch (`row_delivered == false`). `fill_rowset`'s own `SQL_NO_DATA`
-    /// can't carry `SQL_SUCCESS_WITH_INFO`, so these are stashed here instead
-    /// of posted immediately — for `SQLMoreResults`'s `batch_exhausted` fast
-    /// path or a cursor close to surface, exactly as the deferred-error
-    /// twin above. Both fast paths release the connection without the
-    /// caller re-touching the wire, so nothing else would ever drain them.
-    /// Cleared by [`StmtState::clear_exhaustion_state`] alongside
-    /// `batch_exhausted`.
-    pub(crate) pending_fetch_info: Vec<SqlInfoMessage>,
     /// Owned before the drained client can be reused by another statement.
     /// Delivered once by SQLMoreResults using the bindings current at that call.
     pub(crate) pending_output_params: Option<(Vec<ReturnValue>, Option<i32>)>,
@@ -462,15 +550,49 @@ pub(crate) struct StmtState {
     /// `SQLExecute`. `Some` marks the statement as prepared; the handle is filled
     /// after the first execute.
     pub(crate) prepared: Option<PreparedPlan>,
+    /// Earliest changed IPD ordinal since the last execution snapshot began.
+    /// Survives a plan being staged, restored, or materialized by that execution.
+    parameter_definition_changed: Option<usize>,
     /// Marker count of the accepted direct SQL, independent of a prepared plan.
     /// Retained across cursor close and parameter reset; replaced by new SQL.
     pub(crate) direct_marker_count: Option<usize>,
     /// Metadata inferred by `SQLDescribeParam`, indexed by parameter ordinal.
     /// The first describe call fills every marker; `SQLPrepare` invalidates it.
     pub(crate) parameter_metadata: Vec<ParameterDescription>,
+    /// The `suggested_user_type_*` identities that came back with
+    /// `parameter_metadata`, as `(ordinal - 1, names)` for UDT markers only.
+    /// Kept beside the scalar descriptions rather than inside them so
+    /// `ParameterDescription` stays `Copy`, and invalidated with them.
+    ///
+    /// Sorted by ordinal: `refine_ipd` binary-searches it on every cached
+    /// describe, which a linear scan turned into O(N^3) work across a
+    /// describe-all pass.
+    ///
+    /// `Arc`, not `Box`: the list has to be cloned out from under the STMT
+    /// lock before `refine_ipd` can take the DESC lock, and that happens on
+    /// every cache-served answer. Deep-copying each identity's strings there
+    /// cost O(N^2) allocations across the same pass; sharing them makes it a
+    /// refcount bump. The descriptor still keeps its own owned copy.
+    pub(crate) parameter_udt_names: Vec<(usize, Arc<UdtNames>)>,
     /// Parameters bound via `SQLBindParameter`, indexed by `(ParameterNumber
     /// - 1)`. `None` slots are gaps left by binding a higher ordinal first.
-    pub(crate) bound_params: Vec<Option<BoundParam>>,
+    pub(crate) bound_params: Vec<Option<ParamSnapshot>>,
+    /// Vector declarations that depend on the current indicator rather than
+    /// the IPD: a NULL pointer with SQL_NULL_DATA declares varchar(max).
+    /// None means an array's declaration-producing row was not known at staging.
+    pub(crate) untyped_vector_nulls: Option<Vec<usize>>,
+    /// Constituent columns of each table-valued parameter, captured while that
+    /// parameter was the active `SQL_SOPT_SS_PARAM_FOCUS`. Keyed by the TVP's
+    /// 1-based ordinal; each value holds the TVP's columns indexed by
+    /// `(column ordinal - 1)`. `SQLBindParameter` under focus writes here
+    /// instead of the top-level APD/IPD, mirroring msodbcsql routing a bind to
+    /// the TVP's child descriptor. Read at execute to assemble the table's rows,
+    /// and cleared whenever the parameter bindings are reset.
+    pub(crate) tvp_column_bindings: BTreeMap<usize, Vec<Option<BoundParam>>>,
+    /// Independent APD length and IPD octet-length overrides for focused TVP columns,
+    /// keyed by the TVP ordinal and then zero-based column ordinal.
+    pub(crate) tvp_column_overrides: BTreeMap<usize, Vec<Option<super::desc::TvpColumnOverrides>>>,
+    pub(crate) tvp_column_layouts: BTreeMap<usize, DescHeader>,
     /// The identity of a prepared statement superseded by a re-prepare / rebind
     /// / `SQLExecDirect`, whose server handle awaits release with `sp_unprepare`.
     /// The drop is deferred to the next point that already holds the TDS client
@@ -482,10 +604,23 @@ pub(crate) struct StmtState {
     /// `sp_execute` reuse path.
     pub(crate) pending_unprepare: Option<StatementId>,
     pub(crate) parameter_array: Option<crate::api::execute::BatchClientResults>,
+    /// Parameter-set completions a read-ahead found before msodbcsql would
+    /// (past a buffered unbound row or an ERROR token). Published at the call
+    /// where msodbcsql reads them; discarded with the cursor.
+    pub(crate) deferred_array_update: Option<Box<crate::api::execute::ParameterArrayUpdate>>,
+    /// Positioned on an empty parameter set by a navigation that reported a
+    /// server-side set failure with no status array to carry it. msodbcsql
+    /// treats that position as no result set while later sets stay reachable
+    /// through `SQLMoreResults`: fetch and `SQLCloseCursor` report 24000,
+    /// `SQLGetData` HY010, and `SQLDescribeCol` 07005 (measured on 18.6.2.1).
+    pub(crate) error_result: bool,
     /// `true` when SQLFetch has positioned the cursor on a row ready for SQLGetData.
     pub(crate) row_positioned: bool,
     /// The column value captured by the most recent resume_row_to_column call, with its 1-based column index.
     pub(crate) last_captured: Option<(usize, ColumnValues)>,
+    /// Original unread wire bytes for binary retries of a typed PLP conversion.
+    /// `last_captured` separately retains decoded text, including character carry.
+    pub(crate) captured_plp_wire: Option<CapturedPlpWire>,
     /// Complete non-PLP row captured by SQLFetch for subsequent SQLGetData calls.
     pub(crate) buffered_get_data_row: Option<BufferedGetDataRow>,
     /// Emptied row storage retained across fetches to avoid per-row allocations.
@@ -513,6 +648,10 @@ pub(crate) struct StmtState {
     pub(crate) partial_text_offset: Option<(usize, usize)>,
     /// Direct string path already validated for `(1-based column, C target type)`.
     pub(crate) direct_text_target: Option<(usize, SqlSmallInt)>,
+    /// Client-copy eligibility for the current captured value, independent of source validation.
+    pub(crate) captured_narrow_copy: Option<(ClientEncoding, bool)>,
+    #[cfg(test)]
+    pub(crate) captured_narrow_copy_scans: usize,
     /// Rows affected by the last execution, reported by `SQLRowCount`. `-1`
     /// means "not available" (no statement executed yet, a result-returning
     /// SELECT, DDL, or `SET NOCOUNT ON`) — matching msodbcsql's
@@ -524,26 +663,8 @@ pub(crate) struct StmtState {
     /// (in memory — no cursor or connection), mirroring msodbcsql's one
     /// result set per DML statement.
     pub(crate) pending_row_counts: VecDeque<i64>,
-    /// Rowset size for block fetches (`SQL_ATTR_ROW_ARRAY_SIZE`). Defaults to 1
-    /// (single-row). Consumed by the columnar `SQLFetchScroll` path.
-    pub(crate) row_array_size: SqlULen,
-    /// Application buffer that receives the count of rows fetched by a block
-    /// fetch (`SQL_ATTR_ROWS_FETCHED_PTR`); null when unset. The application
-    /// owns this buffer and must keep it valid across the fetch.
-    pub(crate) rows_fetched_ptr: *mut SqlULen,
-    /// Application array that receives per-row status codes
-    /// (`SQL_ATTR_ROW_STATUS_PTR`); null when unset.
-    pub(crate) row_status_ptr: *mut SqlUSmallInt,
-    /// Row binding orientation (`SQL_ATTR_ROW_BIND_TYPE`): `SQL_BIND_BY_COLUMN`
-    /// (0) for column-wise arrays, otherwise a row-struct byte size.
-    pub(crate) row_bind_type: SqlULen,
-    /// Application-supplied byte offset added to every bound column's data and
-    /// indicator pointer at fetch time (`SQL_ATTR_ROW_BIND_OFFSET_PTR`); null
-    /// when unset. Read at fetch rather than at bind, so the application can
-    /// move the whole rowset by updating the pointed-to value.
-    pub(crate) row_bind_offset_ptr: *mut SqlULen,
-    /// Number of parameter sets consumed by one SQLExecute.
-    pub(crate) paramset_size: SqlULen,
+    // The row-side header aliases (rows fetched, row status, row bind type and
+    // offset) live on the ARD/IRD, not here: see `handles::desc`.
     /// The active application row descriptor for `SQL_ATTR_APP_ROW_DESC`:
     /// `None` means "use the implicit ARD" (`StmtHandle::ard`); `Some` holds
     /// an explicitly-allocated descriptor associated by
@@ -609,20 +730,20 @@ pub(crate) struct StmtState {
 ///
 /// Every entry was measured against msodbcsql 18 rather than taken from the
 /// ODBC headers, because several defaults are driver choices rather than
-/// specification values: `SQL_ATTR_SIMULATE_CURSOR` reports `SQL_SC_UNIQUE`,
-/// `SQL_ROWSET_SIZE` reports 1, and `SQL_ATTR_CURSOR_SENSITIVITY` reports
-/// `SQL_INSENSITIVE` even though the header default is `SQL_UNSPECIFIED`.
-/// See `docs/attributes_plan.md` §8.
+/// specification values: `SQL_ATTR_SIMULATE_CURSOR` reports `SQL_SC_UNIQUE`
+/// and `SQL_ATTR_CURSOR_SENSITIVITY` reports `SQL_INSENSITIVE` even though the
+/// header default is `SQL_UNSPECIFIED`. See `docs/attributes_plan.md` §8.
+///
+/// Descriptor-resident attributes (`SQL_ROWSET_SIZE` and the header aliases)
+/// do not belong here even when unconsumed: they must follow a descriptor swap.
 const INERT_STMT_ATTRS: &[(SqlInteger, SqlULen)] = &[
     (
         odbc_types::SQL_ATTR_CURSOR_SENSITIVITY,
         odbc_types::SQL_INSENSITIVE,
     ),
     (odbc_types::SQL_ATTR_NOSCAN, 0),
-    (odbc_types::SQL_ATTR_MAX_LENGTH, 0),
     (odbc_types::SQL_ATTR_ASYNC_ENABLE, 0),
     (odbc_types::SQL_ATTR_KEYSET_SIZE, 0),
-    (odbc_types::SQL_ROWSET_SIZE, 1),
     (
         odbc_types::SQL_ATTR_SIMULATE_CURSOR,
         odbc_types::SQL_SC_UNIQUE,
@@ -631,14 +752,34 @@ const INERT_STMT_ATTRS: &[(SqlInteger, SqlULen)] = &[
     (odbc_types::SQL_ATTR_USE_BOOKMARKS, 0),
     (odbc_types::SQL_ATTR_ENABLE_AUTO_IPD, 0),
     (odbc_types::SQL_ATTR_FETCH_BOOKMARK_PTR, 0),
-    (odbc_types::SQL_ATTR_PARAM_BIND_OFFSET_PTR, 0),
-    (odbc_types::SQL_ATTR_PARAM_BIND_TYPE, 0),
-    (odbc_types::SQL_ATTR_PARAM_OPERATION_PTR, 0),
-    (odbc_types::SQL_ATTR_PARAM_STATUS_PTR, 0),
-    (odbc_types::SQL_ATTR_PARAMS_PROCESSED_PTR, 0),
-    (odbc_types::SQL_ATTR_ROW_OPERATION_PTR, 0),
     (odbc_types::SQL_ATTR_METADATA_ID, 0),
 ];
+
+/// The subset of [`INERT_STMT_ATTRS`] the execution path actually reads back.
+///
+/// These are stored and round-tripped like the rest of the inert set, but
+/// storing them is *not* without effect, so they must not be reported as
+/// ignored. Keep this in step with the consumers:
+/// - `SQL_ATTR_NOSCAN` via [`InertStmtAttrs::noscan`] (`prepare`, `exec_direct`,
+///   `execute`).
+const HONOURED_INERT_STMT_ATTRS: &[SqlInteger] = &[odbc_types::SQL_ATTR_NOSCAN];
+
+/// One bit per [`INERT_STMT_ATTRS`] entry, set the first time that attribute is
+/// reported as stored without effect.
+///
+/// Latched per attribute rather than once for the whole category. The two
+/// cursor substitutions can share a single latch because they post `01S02` to
+/// the caller on every call, so suppressing a repeat loses nothing. This arm
+/// returns `SQL_SUCCESS` with no diagnostic at all, which makes the trace line
+/// the only channel that ever reports the attribute was ignored — a shared
+/// latch would silence the *first* report of every attribute after the first,
+/// and that information has no other outlet.
+static IGNORED_ATTR_REPORTED: AtomicU32 = AtomicU32::new(0);
+
+const _: () = assert!(
+    INERT_STMT_ATTRS.len() <= u32::BITS as usize,
+    "IGNORED_ATTR_REPORTED holds one bit per inert attribute"
+);
 
 /// Values for the [`INERT_STMT_ATTRS`] identifiers, positionally aligned with
 /// that table.
@@ -646,7 +787,7 @@ const INERT_STMT_ATTRS: &[(SqlInteger, SqlULen)] = &[
 /// A flat array keyed by a linear scan is deliberate: the set is small and
 /// fixed, and holding the identifiers and their defaults in one auditable
 /// table keeps a measured default from drifting away from the attribute it
-/// belongs to, which nineteen separate struct fields would invite.
+/// belongs to, which one struct field per attribute would invite.
 #[derive(Debug, Clone)]
 pub(crate) struct InertStmtAttrs([SqlULen; INERT_STMT_ATTRS.len()]);
 
@@ -677,6 +818,29 @@ impl InertStmtAttrs {
         Self::index_of(attribute).is_some()
     }
 
+    /// Returns whether the execution path reads `attribute` back after it is
+    /// stored. See [`HONOURED_INERT_STMT_ATTRS`]; the complement is the set
+    /// that is genuinely accepted-and-ignored.
+    pub(crate) fn is_honoured(attribute: SqlInteger) -> bool {
+        HONOURED_INERT_STMT_ATTRS.contains(&attribute)
+    }
+
+    /// Returns whether `attribute` has not yet been reported as stored without
+    /// effect in this process, claiming the report if so.
+    ///
+    /// See [`IGNORED_ATTR_REPORTED`]: each identifier reports once, so a caller
+    /// that sets several ignored attributes hears about each of them, while one
+    /// that re-sets the same attribute per statement does not repeat. An
+    /// identifier outside the table is not latched — it cannot reach this path
+    /// today, and reporting it is the safer answer if it ever does.
+    pub(crate) fn claim_ignored_report(attribute: SqlInteger) -> bool {
+        let Some(index) = Self::index_of(attribute) else {
+            return true;
+        };
+        let bit = 1u32 << index;
+        IGNORED_ATTR_REPORTED.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
     /// Returns the stored value, or `None` when `attribute` is not one of the
     /// inert identifiers.
     pub(crate) fn get(&self, attribute: SqlInteger) -> Option<SqlULen> {
@@ -703,28 +867,6 @@ impl InertStmtAttrs {
             None => false,
         }
     }
-
-    /// Reads the byte offset `SQL_ATTR_PARAM_BIND_OFFSET_PTR` currently points
-    /// at, or 0 when the application has not set one.
-    ///
-    /// The attribute holds a *pointer to* the offset rather than the offset
-    /// itself, so the application can move every binding by writing one
-    /// `SQLLEN` between executions. It is therefore read at execute time, not
-    /// at set time.
-    ///
-    /// # Safety
-    /// When set, the pointer must address a live `SQLLEN` for the duration of
-    /// the execution, per the `SQLSetStmtAttr` contract. ODBC does not require
-    /// application pointers to be aligned.
-    pub(crate) unsafe fn param_bind_offset(&self) -> isize {
-        let ptr = self
-            .get(odbc_types::SQL_ATTR_PARAM_BIND_OFFSET_PTR)
-            .unwrap_or(0) as *const odbc_types::SqlLen;
-        if ptr.is_null() {
-            return 0;
-        }
-        unsafe { ptr.read_unaligned() }
-    }
 }
 
 /// One data-at-execution parameter: the token `SQLParamData` returns, how
@@ -733,18 +875,24 @@ impl InertStmtAttrs {
 ///
 /// Keeping these fields together means the execution-time token and declared
 /// length cannot drift away from the binding they describe.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct DaeParam {
     /// 0-based index into [`StmtState::bound_params`], and equally the
     /// parameter's position in the RPC list, which is built in the same order.
     pub(crate) bound_index: usize,
+    /// The role this token plays in the DAE protocol.
+    pub(crate) target: DaeTarget,
     /// `ParameterValuePtr` with the execution's bind offset already applied.
     pub(crate) value_ptr: SqlPointer,
     /// Total byte count declared by `SQL_LEN_DATA_AT_EXEC(n)`; `None` for
     /// `SQL_DATA_AT_EXEC`, where the application promised no total.
     pub(crate) expected_len: Option<usize>,
-    /// Whether the value streams to the wire or is collected first.
-    pub(crate) plan: DaePlan,
+    /// Whether the value must be collected before the RPC can open.
+    buffered: bool,
+    /// A TVP cell that cannot be written chunk by chunk: its bytes are
+    /// collected and converted when it closes, then written into the open
+    /// table. Unlike `buffered`, this never holds the RPC back.
+    collect_cell: bool,
     /// `ColumnSize` applied to the accumulated chunk total as the chunks
     /// arrive, so the `22001` lands on the same `SQLPutData` msodbcsql puts it
     /// on. `None` when the bound is left to the close-time conversion.
@@ -752,9 +900,24 @@ pub(crate) struct DaeParam {
     /// The binding as of this execution, kept so a buffered value can be
     /// declared and converted from `ParameterType` when it closes.
     pub(crate) binding: BoundParam,
+    pub(crate) long_as_max: bool,
+    pub(crate) client_encoding: crate::conversion::client_encoding::ClientEncoding,
+    /// The binding's UDT identity, owned here because the descriptor snapshot
+    /// it came from does not outlive the execute that parks this sequence.
+    pub(crate) udt_names: Option<Arc<UdtNames>>,
     /// How a streamed chunk is re-encoded on its way to the wire. Filled in
     /// when the sequence is parked, where the connection's collation is known.
     pub(crate) transcode: Option<DaeTranscode>,
+    /// Original TVP cell binding and child-array layout, positioned only after
+    /// the application declares the current row batch.
+    pub(crate) tvp_cell_binding: Option<TvpCellBinding>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TvpCellBinding {
+    pub(crate) binding: BoundParam,
+    pub(crate) bind_offset: isize,
+    pub(crate) bind_type: SqlULen,
 }
 
 impl DaeParam {
@@ -764,19 +927,53 @@ impl DaeParam {
     pub(crate) fn new(
         bound_index: usize,
         expected_len: Option<usize>,
-        plan: DaePlan,
+        buffered: bool,
         length_limit: Option<DaeLengthLimit>,
         binding: BoundParam,
+        udt_names: Option<Arc<UdtNames>>,
+        long_as_max: bool,
     ) -> Self {
         Self {
             bound_index,
+            target: DaeTarget::Parameter,
             value_ptr: binding.parameter_value_ptr,
             expected_len,
-            plan,
+            buffered,
+            collect_cell: false,
             length_limit,
             binding,
+            long_as_max,
+            client_encoding: crate::conversion::client_encoding::ClientEncoding::UTF8,
+            udt_names,
             transcode: None,
+            tvp_cell_binding: None,
         }
+    }
+
+    pub(crate) fn with_tvp_cell_binding(
+        mut self,
+        binding: BoundParam,
+        bind_offset: isize,
+        bind_type: SqlULen,
+    ) -> Self {
+        self.tvp_cell_binding = Some(TvpCellBinding {
+            binding,
+            bind_offset,
+            bind_type,
+        });
+        self
+    }
+
+    pub(crate) fn with_target(mut self, target: DaeTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    /// Marks a TVP cell whose bytes are collected and written whole when it
+    /// closes. See [`DaeParam::collects`].
+    pub(crate) fn collecting_cell(mut self, collect: bool) -> Self {
+        self.collect_cell = collect;
+        self
     }
 
     /// A streamed parameter with no `ColumnSize` bound, for the tests that only
@@ -787,28 +984,22 @@ impl DaeParam {
         value_ptr: SqlPointer,
         expected_len: Option<usize>,
     ) -> Self {
-        use mssql_tds::message::parameters::rpc_parameters::StreamedSqlType;
         let binding = BoundParam {
             input_output_type: crate::api::odbc_types::SQL_PARAM_INPUT,
             c_type: crate::api::odbc_types::SQL_C_BINARY,
             sql_type: crate::api::odbc_types::SQL_VARBINARY,
             column_size: 0,
             decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
             app_precision: 0,
             app_scale: 0,
-            precision_scale_explicit: false,
             parameter_value_ptr: value_ptr,
             buffer_length: 0,
             strlen_or_ind_ptr: std::ptr::null_mut(),
             octet_length_ptr: std::ptr::null_mut(),
         };
-        Self::new(
-            bound_index,
-            expected_len,
-            DaePlan::Stream(StreamedSqlType::VarBinaryMax),
-            None,
-            binding,
-        )
+        Self::new(bound_index, expected_len, false, None, binding, None, false)
     }
 
     /// Same, with the binding's C and SQL types set, for the tests that depend
@@ -828,6 +1019,45 @@ impl DaeParam {
         self.length_limit = Some(limit);
         self
     }
+
+    pub(crate) fn is_buffered(&self) -> bool {
+        self.buffered
+    }
+
+    /// Whether `SQLPutData` accumulates this value instead of sending each
+    /// chunk: a buffered parameter, or a TVP cell converted whole.
+    pub(crate) fn collects(&self) -> bool {
+        self.buffered || self.collect_cell
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_buffered(&mut self, buffered: bool) {
+        self.buffered = buffered;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaeTarget {
+    Parameter,
+    TvpRowControl {
+        tvp_index: usize,
+        row_index: usize,
+    },
+    TvpCell {
+        tvp_index: usize,
+        row_index: usize,
+        column_index: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BufferedTvpCell {
+    pub(crate) tvp_index: usize,
+    pub(crate) row_index: usize,
+    pub(crate) column_index: usize,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) is_null: bool,
+    pub(crate) value: Option<mssql_tds::datatypes::sqltypes::SqlType>,
 }
 
 /// How much of the open data-at-execution parameter the application has
@@ -854,6 +1084,8 @@ pub(crate) struct DaeProgress {
     /// The parameter was supplied as SQL NULL, so the declared-length check is
     /// skipped, as in msodbcsql.
     pub(crate) is_null: bool,
+    /// Row count supplied for the current TVP batch; zero ends the table.
+    pub(crate) tvp_row_batch_count: Option<usize>,
     /// Chunks collected for a [`DaePlan::Buffer`] parameter, converted when it
     /// closes. Empty for a streamed one.
     pub(crate) buffer: Vec<u8>,
@@ -867,6 +1099,12 @@ pub(crate) struct DaeProgress {
     pub(crate) unit_carry: Vec<u8>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingVectorDimensions {
+    pub(crate) previous: Vec<(usize, u16)>,
+    pub(crate) requests_admitted: u64,
+}
+
 /// A data-at-execution sequence in progress: everything the statement holds
 /// between the `SQL_NEED_DATA` returned by `SQLExecute` / `SQLExecDirect` and
 /// the `SQLParamData` that finishes the streaming RPC.
@@ -875,11 +1113,10 @@ pub(crate) struct DaeProgress {
 /// established and torn down in one move, and so no field can outlive it.
 #[derive(Debug)]
 pub(crate) struct DaeState {
-    /// The streaming client, parked here while the DBC's own `client` is
-    /// `None` and its `active_stmt` keeps the connection busy. Private, with
-    /// `call_in_flight`, so the two can only move together — see
-    /// [`DaeState::checkout_client`].
-    client: Option<TdsClient>,
+    /// The wire lease, parked here while the DBC's wire stays reserved
+    /// by this statement. Private, with `call_in_flight`, so the two can only
+    /// move together — see [`DaeState::checkout_client`].
+    client: Option<WireLease>,
     /// `true` while `SQLPutData` or `SQLParamData` holds the client for network
     /// I/O.
     call_in_flight: bool,
@@ -887,8 +1124,8 @@ pub(crate) struct DaeState {
     /// [`StmtState::prepared`] when it ends. `None` for `SQLExecDirect`, which
     /// runs ad-hoc `sp_executesql` and has no plan to restore.
     prepared: Option<PreparedPlan>,
-    /// Orphaned server handle to release at next-execute time, stashed
-    /// identically to the non-DAE path.
+    /// Superseded handle retained until the deferred RPC opens. TDS releases
+    /// it before streaming, or piggybacks it on a materialized execute.
     orphaned: Option<StatementId>,
     /// The streamed parameters, in original parameter order.
     params: Vec<DaeParam>,
@@ -902,9 +1139,22 @@ pub(crate) struct DaeState {
     /// the execute runs from the last `SQLParamData`, because a buffered
     /// parameter's declaration is not known until its bytes are all in.
     pub(crate) deferred: bool,
+    /// Buffered scalar values that follow an already-open streamed RPC are
+    /// collected and inserted at their declared parameter boundaries.
+    pub(crate) streaming_buffered: bool,
     /// Collected values for buffered parameters as `(bound index, bytes,
     /// is_null)`, in close order.
     pub(crate) buffered: Vec<(usize, Vec<u8>, bool)>,
+    /// Buffered TVP cell payloads, kept separate from top-level parameter
+    /// buffers because several cells contribute to one RPC parameter.
+    pub(crate) tvp_cells: Vec<BufferedTvpCell>,
+    /// Number of rows accepted from all input batches, by TVP parameter.
+    pub(crate) tvp_row_counts: BTreeMap<usize, usize>,
+    /// `(first output row, exclusive end)` for the current input batch.
+    pub(crate) tvp_batches: BTreeMap<usize, (usize, usize)>,
+    /// Cached token boundary, row extent, and row-zero cell templates for TVPs
+    /// whose DAE row-control stream has been staged.
+    tvp_staging: BTreeMap<usize, TvpStagingState>,
     /// The RPC parameters as `build_named_params` materialized them at execute
     /// time, data-at-execution slots included as placeholders. The deferred
     /// execute replaces only those slots and keeps the rest verbatim.
@@ -922,11 +1172,30 @@ pub(crate) struct DaeState {
     /// A buffered conversion dropped non-zero fractional digits. Retained when
     /// a mixed sequence switches to streaming so its final call can report 01S07.
     pub(crate) fractional_truncated: bool,
+    /// The TVP whose rows are being written into the open RPC. Its header went
+    /// out when the RPC opened it; it closes when the cursor leaves its tokens.
+    pub(crate) open_tvp: Option<usize>,
+    pub(crate) vector_dimensions: PendingVectorDimensions,
+}
+
+#[derive(Debug)]
+struct TvpStagingState {
+    segment_end: usize,
+    staged_end: usize,
+    cell_templates: Vec<(usize, DaeParam)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TvpBatchStageError {
+    CapacityExceeded,
+    InvalidState,
+    MemoryAllocation,
+    Overflow,
 }
 
 impl DaeState {
     pub(crate) fn new(
-        client: TdsClient,
+        client: WireLease,
         prepared: Option<PreparedPlan>,
         orphaned: Option<StatementId>,
         params: Vec<DaeParam>,
@@ -940,11 +1209,18 @@ impl DaeState {
             cursor: None,
             progress: DaeProgress::default(),
             deferred: false,
+            streaming_buffered: false,
             buffered: Vec::new(),
+            tvp_cells: Vec::new(),
+            tvp_row_counts: BTreeMap::new(),
+            tvp_batches: BTreeMap::new(),
+            tvp_staging: BTreeMap::new(),
             prebuilt: Vec::new(),
             sql: None,
             timeout_secs: 0,
             fractional_truncated: false,
+            open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -960,6 +1236,11 @@ impl DaeState {
         self.prebuilt = prebuilt;
         self.sql = sql;
         self.timeout_secs = timeout_secs;
+        self
+    }
+
+    pub(crate) fn with_streaming_buffered(mut self) -> Self {
+        self.streaming_buffered = true;
         self
     }
 
@@ -979,19 +1260,25 @@ impl DaeState {
             Some(cursor) => self
                 .params
                 .get(cursor..)
-                .is_some_and(|rest| !rest.is_empty() && rest.iter().all(|p| !p.plan.is_buffered())),
+                .is_some_and(|rest| !rest.is_empty() && rest.iter().all(|p| !p.is_buffered())),
             None => false,
         }
     }
 
     /// Switches the sequence from collecting to streaming once its RPC is open,
     /// giving each remaining parameter the transcode its chunks need.
-    pub(crate) fn begin_streaming_phase(&mut self, client: TdsClient, collation: SqlCollation) {
+    pub(crate) fn begin_streaming_phase(&mut self, client: WireLease, collation: SqlCollation) {
         for param in &mut self.params {
-            if !param.plan.is_buffered() && param.transcode.is_none() {
-                let transcode =
+            if !param.is_buffered() && param.transcode.is_none() {
+                let validates_encoded_input = param
+                    .length_limit
+                    .is_some_and(|limit| limit.requires_encoded_input());
+                let mut transcode =
                     DaeTranscode::new(param.binding.c_type, param.binding.sql_type, collation);
-                if !transcode.is_passthrough() {
+                if validates_encoded_input {
+                    transcode = transcode.with_passthrough_validation();
+                }
+                if validates_encoded_input || !transcode.is_passthrough() {
                     param.transcode = Some(transcode);
                 }
             }
@@ -1005,13 +1292,17 @@ impl DaeState {
         &self.params
     }
 
+    pub(crate) fn current_param_mut(&mut self) -> Option<&mut DaeParam> {
+        self.params.get_mut(self.cursor?)
+    }
+
     /// Takes the prepared plan back out when the deferred execute runs.
     pub(crate) fn take_prepared(&mut self) -> Option<PreparedPlan> {
         self.prepared.take()
     }
 
-    /// Takes the orphaned handle so the deferred execute can piggyback its
-    /// release, exactly as an immediate execute does.
+    /// Transfers orphan cleanup to the deferred execute, whether it opens a
+    /// stream or sends the collected values together.
     pub(crate) fn take_orphaned(&mut self) -> Option<StatementId> {
         self.orphaned.take()
     }
@@ -1036,14 +1327,14 @@ impl DaeState {
     /// I/O. `None` means the sequence has no client to give, which is internal
     /// state corruption. Pairs with [`DaeState::return_client`].
     #[must_use = "a checked-out client must be returned or disposed of"]
-    pub(crate) fn checkout_client(&mut self) -> Option<TdsClient> {
+    pub(crate) fn checkout_client(&mut self) -> Option<WireLease> {
         let client = self.client.take()?;
         self.call_in_flight = true;
         Some(client)
     }
 
     /// Parks the client back on the sequence after a write completes.
-    pub(crate) fn return_client(&mut self, client: TdsClient) {
+    pub(crate) fn return_client(&mut self, client: WireLease) {
         self.client = Some(client);
         self.call_in_flight = false;
     }
@@ -1062,10 +1353,339 @@ impl DaeState {
         self.params.get(self.cursor?)
     }
 
+    pub(crate) fn with_tvp_row_counts(mut self, row_counts: BTreeMap<usize, usize>) -> Self {
+        self.tvp_batches.extend(
+            row_counts
+                .iter()
+                .map(|(&index, &count)| (index, (0, count))),
+        );
+        self.tvp_row_counts = row_counts;
+        self
+    }
+
+    pub(crate) fn stage_tvp_batch(
+        &mut self,
+        tvp_index: usize,
+        row_index: usize,
+        batch_count: usize,
+    ) -> Result<(), TvpBatchStageError> {
+        let current_index = self.cursor.ok_or(TvpBatchStageError::InvalidState)?;
+        let capacity = self
+            .params
+            .get(current_index)
+            .filter(|param| {
+                matches!(
+                    param.target,
+                    DaeTarget::TvpRowControl {
+                        tvp_index: target,
+                        row_index: target_row,
+                    } if target == tvp_index && target_row == row_index
+                )
+            })
+            .map(|param| param.binding.column_size)
+            .ok_or(TvpBatchStageError::InvalidState)?;
+        let batch_end = row_index
+            .checked_add(batch_count)
+            .ok_or(TvpBatchStageError::Overflow)?;
+        if batch_end > capacity {
+            return Err(TvpBatchStageError::CapacityExceeded);
+        }
+        if batch_count == 0 {
+            return Ok(());
+        }
+
+        self.cache_tvp_staging_state(tvp_index)?;
+        let staging = self
+            .tvp_staging
+            .get(&tvp_index)
+            .ok_or(TvpBatchStageError::InvalidState)?;
+        let segment_end = staging.segment_end;
+        let staged_end = staging.staged_end;
+        if batch_end <= staged_end {
+            return Ok(());
+        }
+
+        let current_control = self
+            .params
+            .get(current_index)
+            .cloned()
+            .ok_or(TvpBatchStageError::InvalidState)?;
+        let additional_rows = batch_end - staged_end;
+        let token_count = additional_rows
+            .checked_mul(
+                staging
+                    .cell_templates
+                    .len()
+                    .checked_add(1)
+                    .ok_or(TvpBatchStageError::Overflow)?,
+            )
+            .ok_or(TvpBatchStageError::Overflow)?;
+        let buffered_cell_count = additional_rows
+            .checked_mul(staging.cell_templates.len())
+            .ok_or(TvpBatchStageError::Overflow)?;
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(token_count)
+            .map_err(|_| TvpBatchStageError::MemoryAllocation)?;
+
+        for row in staged_end..batch_end {
+            if row != staged_end {
+                let mut row_control = current_control.clone();
+                row_control.target = DaeTarget::TvpRowControl {
+                    tvp_index,
+                    row_index: row,
+                };
+                staged.push(row_control);
+            }
+            for (column_index, template) in &staging.cell_templates {
+                let Some(layout) = template.tvp_cell_binding else {
+                    return Err(TvpBatchStageError::InvalidState);
+                };
+                let mut cell = template.clone();
+                cell.target = DaeTarget::TvpCell {
+                    tvp_index,
+                    row_index: row,
+                    column_index: *column_index,
+                };
+                cell.binding = layout.binding;
+                cell.value_ptr = layout.binding.parameter_value_ptr;
+                cell.expected_len = None;
+                staged.push(cell);
+            }
+        }
+        let mut terminal = current_control;
+        terminal.target = DaeTarget::TvpRowControl {
+            tvp_index,
+            row_index: batch_end,
+        };
+        staged.push(terminal);
+
+        let staged_len = staged.len();
+        self.params
+            .try_reserve(staged_len)
+            .map_err(|_| TvpBatchStageError::MemoryAllocation)?;
+        // Only a deferred execute keeps the cells; an open RPC writes them.
+        if self.deferred {
+            self.tvp_cells
+                .try_reserve(buffered_cell_count)
+                .map_err(|_| TvpBatchStageError::MemoryAllocation)?;
+        }
+        self.params.splice(segment_end + 1..segment_end + 1, staged);
+        for (&cached_tvp, state) in &mut self.tvp_staging {
+            if cached_tvp == tvp_index {
+                state.segment_end += staged_len;
+                state.staged_end = batch_end;
+            } else if state.segment_end > segment_end {
+                state.segment_end += staged_len;
+            }
+        }
+        Ok(())
+    }
+
+    fn cache_tvp_staging_state(&mut self, tvp_index: usize) -> Result<(), TvpBatchStageError> {
+        if self.tvp_staging.contains_key(&tvp_index) {
+            return Ok(());
+        }
+
+        let segment_end = self
+            .params
+            .iter()
+            .rposition(|param| {
+                matches!(
+                    param.target,
+                    DaeTarget::TvpRowControl { tvp_index: target, .. }
+                        | DaeTarget::TvpCell { tvp_index: target, .. }
+                        if target == tvp_index
+                )
+            })
+            .ok_or(TvpBatchStageError::InvalidState)?;
+        let params = &self.params[..=segment_end];
+        let staged_end = params
+            .iter()
+            .filter_map(|param| match param.target {
+                DaeTarget::TvpRowControl {
+                    tvp_index: target,
+                    row_index,
+                } if target == tvp_index => Some(row_index),
+                _ => None,
+            })
+            .max()
+            .ok_or(TvpBatchStageError::InvalidState)?;
+        let template_count = params
+            .iter()
+            .filter(|param| {
+                matches!(
+                    param.target,
+                    DaeTarget::TvpCell {
+                        tvp_index: target,
+                        row_index: 0,
+                        ..
+                    } if target == tvp_index
+                )
+            })
+            .count();
+        let mut cell_templates = Vec::new();
+        cell_templates
+            .try_reserve_exact(template_count)
+            .map_err(|_| TvpBatchStageError::MemoryAllocation)?;
+        for param in params {
+            if let DaeTarget::TvpCell {
+                tvp_index: target,
+                row_index: 0,
+                column_index,
+            } = param.target
+                && target == tvp_index
+            {
+                cell_templates.push((column_index, param.clone()));
+            }
+        }
+        cell_templates.sort_unstable_by_key(|(column_index, _)| *column_index);
+        if cell_templates
+            .iter()
+            .enumerate()
+            .any(|(expected, (actual, _))| expected != *actual)
+        {
+            return Err(TvpBatchStageError::InvalidState);
+        }
+
+        self.tvp_staging.insert(
+            tvp_index,
+            TvpStagingState {
+                segment_end,
+                staged_end,
+                cell_templates,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn position_current_tvp_cell(&mut self) -> Result<(), ()> {
+        let Some(DaeTarget::TvpCell {
+            tvp_index,
+            row_index,
+            ..
+        }) = self.current_param().map(|param| param.target)
+        else {
+            return Ok(());
+        };
+        let Some(&(batch_start, batch_end)) = self.tvp_batches.get(&tvp_index) else {
+            return Err(());
+        };
+        if row_index < batch_start || row_index >= batch_end {
+            return Err(());
+        }
+        let Some(param) = self.current_param_mut() else {
+            return Err(());
+        };
+        let Some(layout) = param.tvp_cell_binding else {
+            return Ok(());
+        };
+        param.binding = layout
+            .binding
+            .for_row(
+                row_index - batch_start,
+                layout.bind_offset,
+                layout.bind_type,
+            )
+            .map_err(|_| ())?;
+        param.value_ptr = param.binding.parameter_value_ptr;
+        Ok(())
+    }
+
     /// Opens the next parameter, discarding the closed one's progress. Called
     /// by every `SQLParamData`, including the first, which opens parameter 0.
     pub(crate) fn advance(&mut self) {
         self.cursor = Some(self.cursor.map_or(0, |current| current + 1));
+        self.progress = DaeProgress::default();
+    }
+
+    /// Whether `SQLPutData` accumulates the open value rather than sending it:
+    /// everything does while the execute is deferred.
+    pub(crate) fn current_collects(&self) -> bool {
+        self.deferred || self.current_param().is_some_and(DaeParam::collects)
+    }
+
+    /// Closes the TVP row-control token the cursor is on with the row count
+    /// `SQLPutData` recorded. A positive count opens that batch's first row; zero
+    /// ends the table and moves past its remaining tokens. Returns `true` when
+    /// the table ended.
+    pub(crate) fn close_tvp_row_control(&mut self) -> Result<bool, &'static str> {
+        let Some(DaeTarget::TvpRowControl {
+            tvp_index,
+            row_index,
+        }) = self.current_param().map(|param| param.target)
+        else {
+            return Err("the open data-at-execution token is not a TVP row control");
+        };
+        let Some(batch_count) = self.progress.tvp_row_batch_count else {
+            return Err("TVP row-control value was not captured");
+        };
+        if batch_count == 0 {
+            self.advance_past_tvp(tvp_index);
+            return Ok(true);
+        }
+        let batch_end = row_index
+            .checked_add(batch_count)
+            .ok_or("TVP row batch count overflowed")?;
+        let row_count = self.tvp_row_counts.entry(tvp_index).or_default();
+        *row_count = row_count
+            .checked_add(batch_count)
+            .ok_or("accumulated TVP row count overflowed")?;
+        self.tvp_batches.insert(tvp_index, (row_index, batch_end));
+        self.advance();
+        Ok(false)
+    }
+
+    /// Drops the tokens behind the cursor. Once the RPC is open nothing reads
+    /// them again, so a TVP refilled batch by batch keeps only its current
+    /// batch instead of a token for every row it ever sent.
+    pub(crate) fn discard_consumed_tokens(&mut self) {
+        debug_assert!(
+            !self.deferred,
+            "a deferred execute rebuilds from every token"
+        );
+        let Some(consumed) = self.cursor.filter(|&cursor| cursor > 0) else {
+            return;
+        };
+        let consumed = consumed.min(self.params.len());
+        self.params.drain(..consumed);
+        self.cursor = self.cursor.map(|cursor| cursor - consumed);
+        self.tvp_staging
+            .retain(|_, state| state.segment_end >= consumed);
+        for state in self.tvp_staging.values_mut() {
+            state.segment_end -= consumed;
+        }
+    }
+
+    /// Number of tokens the sequence still holds.
+    #[cfg(test)]
+    pub(crate) fn token_count(&self) -> usize {
+        self.params.len()
+    }
+
+    /// A false TVP row-control marker terminates that table. Its remaining
+    /// pre-staged cell and row tokens must not be presented to the application.
+    pub(crate) fn advance_past_tvp(&mut self, tvp_index: usize) {
+        let next = self.cursor.map_or(0, |current| current + 1);
+        let end = self
+            .params
+            .get(next..)
+            .and_then(|rest| {
+                rest.iter().position(|param| {
+                    !matches!(
+                        param.target,
+                        DaeTarget::TvpRowControl {
+                            tvp_index: target,
+                            ..
+                        } | DaeTarget::TvpCell {
+                            tvp_index: target,
+                            ..
+                        } if target == tvp_index
+                    )
+                })
+            })
+            .map_or(self.params.len(), |offset| next + offset);
+        self.cursor = Some(end);
         self.progress = DaeProgress::default();
     }
 
@@ -1082,11 +1702,18 @@ impl DaeState {
             cursor,
             progress: DaeProgress::default(),
             deferred: false,
+            streaming_buffered: false,
             buffered: Vec::new(),
+            tvp_cells: Vec::new(),
+            tvp_row_counts: BTreeMap::new(),
+            tvp_batches: BTreeMap::new(),
+            tvp_staging: BTreeMap::new(),
             prebuilt: Vec::new(),
             sql: None,
             timeout_secs: 0,
             fractional_truncated: false,
+            open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -1232,6 +1859,17 @@ impl VendorStmtAttrs {
         Self::index_of(attribute).map(|i| self.0[i])
     }
 
+    /// Stores `SQL_SOPT_SS_PARAM_FOCUS` directly, bypassing the static value
+    /// rule. Its validity depends on the statement's bound parameters (a valid
+    /// table-valued-parameter ordinal, or 0 to restore top-level binding)
+    /// rather than a fixed range, so the caller validates against the IPD and
+    /// this writes the slot. The value still reads back through [`Self::get`].
+    pub(crate) fn store_param_focus(&mut self, value: SqlULen) {
+        if let Some(i) = Self::index_of(odbc_types::SQL_SOPT_SS_PARAM_FOCUS) {
+            self.0[i] = value;
+        }
+    }
+
     /// Validates `value` against the attribute's measured rule, storing it and
     /// returning `true` on success.
     ///
@@ -1274,6 +1912,64 @@ pub(crate) struct PreparedPlan {
     pub(crate) original_sql: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatementDescriptor {
+    Ard,
+    Apd,
+    Ird,
+    Ipd,
+}
+
+impl StatementDescriptor {
+    pub(crate) fn resolve(self, state: &StmtState, stmt: &StmtHandle) -> SqlHandle {
+        match self {
+            Self::Ard => state.effective_ard(stmt),
+            Self::Apd => state.effective_apd(stmt),
+            Self::Ird => stmt.ird,
+            Self::Ipd => stmt.ipd,
+        }
+    }
+
+    fn implicit(self, stmt: &StmtHandle) -> SqlHandle {
+        match self {
+            Self::Ard => stmt.ard,
+            Self::Apd => stmt.apd,
+            Self::Ird => stmt.ird,
+            Self::Ipd => stmt.ipd,
+        }
+    }
+}
+
+/// Keeps an explicit descriptor registered until the last descriptor access.
+/// Implicit descriptors borrow the statement's lifetime without a parent lock.
+pub(crate) struct DescriptorAccess<'a> {
+    desc: &'a DescHandle,
+    parent: Option<MutexGuard<'a, DbcState>>,
+}
+
+impl std::ops::Deref for DescriptorAccess<'_> {
+    type Target = DescHandle;
+
+    fn deref(&self) -> &DescHandle {
+        self.desc
+    }
+}
+
+impl DescriptorAccess<'_> {
+    pub(crate) fn readers_through(
+        &self,
+        want_fetch: bool,
+        want_exec: bool,
+    ) -> Result<(bool, bool), ()> {
+        match &self.parent {
+            Some(parent) => self
+                .desc
+                .readers_through_locked(parent, want_fetch, want_exec),
+            None => self.desc.readers_through(want_fetch, want_exec),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ParameterDescription {
     pub(crate) data_type: SqlSmallInt,
@@ -1283,6 +1979,17 @@ pub(crate) struct ParameterDescription {
 }
 
 impl StmtState {
+    pub(crate) fn apply_parameter_definition_changes(&mut self) {
+        if let Some(first_changed) = self.parameter_definition_changed.take()
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|plan| first_changed <= plan.marker_count)
+        {
+            self.orphan_prepared_handle();
+        }
+    }
+
     pub(crate) fn has_state(&self, mask: u32) -> bool {
         (self.state_flags & mask) != 0
     }
@@ -1306,8 +2013,9 @@ impl StmtState {
         self.result_set_exhausted = false;
         self.batch_exhausted = false;
         self.pending_fetch_error = None;
-        self.pending_fetch_info.clear();
         self.pending_output_params = None;
+        self.deferred_array_update = None;
+        self.error_result = false;
     }
 
     /// The statement's currently *effective* ARD: the explicit descriptor
@@ -1337,6 +2045,7 @@ impl StmtState {
     /// command ordinal restarts rather than climbing across executions.
     pub(crate) fn begin_result_set(&mut self, metadata: Vec<ColumnMetadata>) {
         self.column_metadata = metadata;
+        self.result_generation = self.result_generation.wrapping_add(1);
         self.refresh_metadata_caches();
         self.rows_returned = 0;
         self.current_command += 1;
@@ -1355,6 +2064,7 @@ impl StmtState {
     /// Clears result metadata and every cache derived from it.
     pub(crate) fn clear_result_metadata(&mut self) {
         self.column_metadata.clear();
+        self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
     }
 
@@ -1382,6 +2092,7 @@ impl StmtState {
     pub(crate) fn reset_row_stream(&mut self) {
         self.row_positioned = false;
         self.last_captured = None;
+        self.captured_plp_wire = None;
         self.buffered_get_data_row = None;
         self.last_variant_base = None;
         self.row_exhausted = false;
@@ -1389,6 +2100,7 @@ impl StmtState {
         self.current_row_last_col = 0;
         self.partial_text_offset = None;
         self.direct_text_target = None;
+        self.captured_narrow_copy = None;
     }
 
     /// Positions the row stream on a freshly fetched row: clears all per-row
@@ -1438,7 +2150,7 @@ impl StmtState {
     /// it — `None` means a `SQLPutData` / `SQLParamData` call has it checked
     /// out and will dispose of it itself.
     #[must_use = "the parked client must be cancelled and returned to the connection"]
-    pub(crate) fn take_dae(&mut self) -> Option<TdsClient> {
+    pub(crate) fn take_dae(&mut self) -> Option<WireLease> {
         let dae = self.dae.take()?;
         self.prepared = dae.prepared;
         self.pending_unprepare = dae.orphaned;
@@ -1479,7 +2191,7 @@ impl HasDiagnostics for StmtState {
     fn diag_records(&self) -> &[DiagRecord] {
         &self.diag_records
     }
-    fn diag_records_mut(&mut self) -> &mut Vec<DiagRecord> {
+    fn diag_records_mut(&mut self) -> &mut DiagRecords {
         &mut self.diag_records
     }
 }
@@ -1491,7 +2203,307 @@ impl HasDiagnostics for StmtState {
 unsafe impl Send for StmtHandle {}
 unsafe impl Sync for StmtHandle {}
 
+#[derive(Debug, Default)]
+struct StatementCancellation {
+    handle: CancelHandle,
+    trace_execution: Option<u64>,
+    requested: bool,
+    waiters: usize,
+    operation_waiters: usize,
+    cancelling: bool,
+}
+
+const OPERATION_ACTIVE: u8 = 1;
+const OPERATION_NOTIFY: u8 = 2;
+
+impl StatementCancellation {
+    fn notify_waiters(&self, finished: &Condvar) {
+        if self.waiters != 0 || self.operation_waiters != 0 {
+            finished.notify_all();
+        }
+    }
+
+    fn replace_handle(&mut self, timeout_secs: u32) {
+        self.handle = CancelHandle::new();
+        self.handle.set_cancel_timeout_secs(timeout_secs);
+    }
+}
+
+pub(crate) struct StatementOperation<'a> {
+    stmt: &'a StmtHandle,
+    active: bool,
+}
+
+impl StatementOperation<'_> {
+    /// Finish an unsignalled call, retaining ownership when cancellation needs settling.
+    #[inline]
+    pub(crate) fn finish_unless_cancelled(&mut self) -> Result<bool, odbc_types::SqlReturn> {
+        if self.finish_uncontended() {
+            return Ok(true);
+        }
+        self.finish_unless_cancelled_slow()
+    }
+
+    #[inline]
+    fn finish_uncontended(&mut self) -> bool {
+        // A canceller or queued operation sets NOTIFY before checking ACTIVE,
+        // so a successful exchange needs neither the mutex nor a wakeup.
+        if !self.stmt.cancel.is_poisoned()
+            && self
+                .stmt
+                .operation_state
+                .compare_exchange(OPERATION_ACTIVE, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.active = false;
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    fn finish_unless_cancelled_slow(&mut self) -> Result<bool, odbc_types::SqlReturn> {
+        let Ok(state) = self.stmt.cancel.lock() else {
+            error!("finishing DAE operation: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        if state.requested {
+            return Ok(false);
+        }
+        self.stmt
+            .operation_state
+            .store(OPERATION_NOTIFY, Ordering::Release);
+        self.active = false;
+        state.notify_waiters(&self.stmt.operation_finished);
+        Ok(true)
+    }
+}
+
+impl Drop for StatementOperation<'_> {
+    fn drop(&mut self) {
+        if !self.active || self.finish_uncontended() {
+            return;
+        }
+        match self.stmt.cancel.lock() {
+            Ok(mut state) => {
+                // This call settled the signal; the latched token must not
+                // reach a later call that reuses the statement's handle.
+                if state.requested {
+                    state.replace_handle(self.stmt.parent_dbc().cancel_timeout_secs());
+                }
+                self.stmt
+                    .operation_state
+                    .store(OPERATION_NOTIFY, Ordering::Release);
+                state.notify_waiters(&self.stmt.operation_finished);
+            }
+            Err(_) => error!("finishing statement operation: cancel mutex poisoned"),
+        }
+    }
+}
+
+pub(crate) struct StatementCancel<'a> {
+    stmt: &'a StmtHandle,
+    pub(crate) interrupted: bool,
+}
+
+impl Drop for StatementCancel<'_> {
+    fn drop(&mut self) {
+        match self.stmt.cancel.lock() {
+            Ok(mut state) => {
+                state.waiters -= 1;
+                state.cancelling = false;
+                state.notify_waiters(&self.stmt.operation_finished);
+            }
+            Err(_) => error!("finishing cancellation: cancel mutex poisoned"),
+        }
+    }
+}
+
 impl StmtHandle {
+    /// Re-resolves an explicit association under DBC -> STMT, then retains
+    /// only DBC while the caller accesses DESC. Never retain across I/O.
+    pub(crate) fn access_descriptor(
+        &self,
+        role: StatementDescriptor,
+        resolved: SqlHandle,
+    ) -> Result<DescriptorAccess<'_>, ()> {
+        let implicit = role.implicit(self);
+        let (raw, parent) = if self.owns_implicit_desc(resolved) {
+            (resolved, None)
+        } else {
+            let Ok(parent) = self.parent_dbc().inner.lock() else {
+                error!("accessing statement descriptor: dbc mutex poisoned");
+                return Err(());
+            };
+            let raw = {
+                let Ok(state) = self.inner.lock() else {
+                    error!("accessing statement descriptor: stmt mutex poisoned");
+                    return Err(());
+                };
+                role.resolve(&state, self)
+            };
+            if raw != implicit && !parent.descriptors.contains(&raw) {
+                error!("accessing statement descriptor: association is not registered");
+                return Err(());
+            }
+            (raw, Some(parent))
+        };
+        // SAFETY: implicit descriptors live with self; explicit descriptors
+        // cannot be unregistered or freed while the parent guard is held.
+        let desc = unsafe { handle_from_raw::<DescHandle>(raw) };
+        Ok(DescriptorAccess { desc, parent })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancellation_state_for_test(&self) -> (bool, bool) {
+        let state = self.cancel.lock().unwrap();
+        (
+            self.operation_state.load(Ordering::Acquire) & OPERATION_ACTIVE != 0,
+            state.requested,
+        )
+    }
+
+    /// Track the whole call, including its final client hand-back and state
+    /// updates. The guard holds no mutex across I/O.
+    #[inline]
+    pub(crate) fn begin_operation(&self) -> Result<StatementOperation<'_>, odbc_types::SqlReturn> {
+        if self.trace.is_none()
+            && !self.cancel.is_poisoned()
+            && self
+                .operation_state
+                .compare_exchange(0, OPERATION_ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Ok(StatementOperation {
+                stmt: self,
+                active: true,
+            });
+        }
+        self.begin_operation_slow()
+    }
+
+    #[cold]
+    fn begin_operation_slow(&self) -> Result<StatementOperation<'_>, odbc_types::SqlReturn> {
+        let Ok(mut state) = self.cancel.lock() else {
+            error!("starting statement operation: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        self.operation_state
+            .fetch_or(OPERATION_NOTIFY, Ordering::AcqRel);
+        while self.operation_state.load(Ordering::Acquire) & OPERATION_ACTIVE != 0
+            || state.waiters != 0
+        {
+            state.operation_waiters += 1;
+            state = match self.operation_finished.wait(state) {
+                Ok(state) => state,
+                Err(_) => {
+                    error!("waiting for statement operation: cancel mutex poisoned");
+                    return Err(odbc_types::SQL_ERROR);
+                }
+            };
+            state.operation_waiters -= 1;
+        }
+        state.trace_execution = self
+            .trace
+            .as_ref()
+            .and_then(|trace| trace.operation_execution());
+        state.requested = false;
+        self.operation_state.store(
+            OPERATION_ACTIVE
+                | if state.operation_waiters != 0 {
+                    OPERATION_NOTIFY
+                } else {
+                    0
+                },
+            Ordering::Release,
+        );
+        Ok(StatementOperation {
+            stmt: self,
+            active: true,
+        })
+    }
+
+    /// Signal before waiting, and keep a new call from entering until this
+    /// cancellation has finished inspecting any parked DAE state.
+    pub(crate) fn cancel_operation(&self) -> Result<StatementCancel<'_>, odbc_types::SqlReturn> {
+        let Ok(mut state) = self.cancel.lock() else {
+            error!("cancelling statement operation: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        let interrupted = self
+            .operation_state
+            .fetch_or(OPERATION_NOTIFY, Ordering::AcqRel)
+            & OPERATION_ACTIVE
+            != 0;
+        if let Some(trace) = &self.trace {
+            trace.correlate_cancellation(if interrupted {
+                state.trace_execution
+            } else {
+                trace.last_execution()
+            });
+        }
+        state
+            .handle
+            .set_cancel_timeout_secs(self.parent_dbc().cancel_timeout_secs());
+        if interrupted {
+            state.requested = true;
+            state.handle.cancel();
+        }
+        state.waiters += 1;
+        while self.operation_state.load(Ordering::Acquire) & OPERATION_ACTIVE != 0
+            || state.cancelling
+        {
+            state = match self.operation_finished.wait(state) {
+                Ok(state) => state,
+                Err(_) => {
+                    error!("waiting for cancellation settlement: cancel mutex poisoned");
+                    return Err(odbc_types::SQL_ERROR);
+                }
+            };
+        }
+        state.cancelling = true;
+        Ok(StatementCancel {
+            stmt: self,
+            interrupted,
+        })
+    }
+
+    /// Publish an attribute change to existing execution children, without taking `inner`.
+    pub(crate) fn refresh_cancel_timeout(&self) -> Result<(), odbc_types::SqlReturn> {
+        let Ok(mut cancel) = self.cancel.lock() else {
+            error!("updating cancellation timeout: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        cancel
+            .handle
+            .set_cancel_timeout_secs(self.parent_dbc().cancel_timeout_secs());
+        Ok(())
+    }
+
+    /// Publish while holding `inner`, before setting EXEC_STARTED. Cancellation
+    /// and replacement serialize on `cancel`, so an old signal cannot reach a
+    /// subsequent execution.
+    pub(crate) fn new_execution_cancel(&self) -> Result<CancelHandle, odbc_types::SqlReturn> {
+        let Ok(mut cancel) = self.cancel.lock() else {
+            error!("starting execution: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        cancel.replace_handle(self.parent_dbc().cancel_timeout_secs());
+        if cancel.requested {
+            cancel.handle.cancel();
+        }
+        Ok(cancel.handle.child_handle())
+    }
+
+    /// Continue the same execution when SQLParamData opens a deferred RPC.
+    pub(crate) fn execution_cancel(&self) -> Result<CancelHandle, odbc_types::SqlReturn> {
+        let Ok(cancel) = self.cancel.lock() else {
+            error!("continuing execution: cancel mutex poisoned");
+            return Err(odbc_types::SQL_ERROR);
+        };
+        Ok(cancel.handle.child_handle())
+    }
+
     /// Called after releasing descriptor locks. Records beyond this SQL's
     /// markers cannot change its prepared declaration.
     /// A plan parked in DAE is not a mutation target: SQLBindParameter and
@@ -1501,6 +2513,11 @@ impl StmtHandle {
             error!("invalidating parameter definition: stmt mutex poisoned");
             return Err(());
         };
+        state.parameter_definition_changed = Some(
+            state
+                .parameter_definition_changed
+                .map_or(first_changed, |previous| previous.min(first_changed)),
+        );
         if state
             .prepared
             .as_ref()
@@ -1517,8 +2534,10 @@ impl StmtHandle {
     /// zero (msodbcsql `sqlcfunc.cpp:173`).
     pub(crate) fn new(parent_dbc: *mut c_void, query_timeout: u32) -> Self {
         Self {
+            trace: mssql_tds::trace_context::enabled().then(std::sync::Arc::default),
             object_type: HandleType::Stmt,
             parent_dbc,
+            max_length: AtomicUsize::new(0),
             ard: handle_to_raw(Box::new(DescHandle::new(
                 DescKind::AppRow,
                 SQL_DESC_ALLOC_AUTO,
@@ -1539,24 +2558,40 @@ impl StmtHandle {
                 SQL_DESC_ALLOC_AUTO,
                 parent_dbc,
             ))),
+            cancel: Mutex::new(StatementCancellation::default()),
+            param_focus_gate: Mutex::new(()),
+            operation_state: AtomicU8::new(0),
+            operation_finished: Condvar::new(),
             inner: Mutex::new(StmtState {
-                diag_records: Vec::new(),
+                diag_records: Default::default(),
+                fetch_bindings: Vec::new(),
+                text_output: TextOutput::UTF8,
                 column_metadata: Vec::new(),
+                result_generation: 0,
                 column_names_utf16: Vec::new(),
                 plp_prefetch_scratch: Vec::new(),
                 result_set_exhausted: false,
                 batch_exhausted: false,
                 pending_fetch_error: None,
-                pending_fetch_info: Vec::new(),
                 pending_output_params: None,
                 prepared: None,
+                parameter_definition_changed: None,
                 direct_marker_count: None,
                 parameter_metadata: Vec::new(),
+                parameter_udt_names: Vec::new(),
                 bound_params: Vec::new(),
+                untyped_vector_nulls: Some(Vec::new()),
+                tvp_column_bindings: BTreeMap::new(),
+                tvp_column_overrides: BTreeMap::new(),
+                tvp_column_layouts: BTreeMap::new(),
                 pending_unprepare: None,
                 parameter_array: None,
+                deferred_array_update: None,
+
+                error_result: false,
                 row_positioned: false,
                 last_captured: None,
+                captured_plp_wire: None,
                 buffered_get_data_row: None,
                 spare_get_data_row: None,
                 last_variant_base: None,
@@ -1565,14 +2600,11 @@ impl StmtHandle {
                 current_row_last_col: 0,
                 partial_text_offset: None,
                 direct_text_target: None,
+                captured_narrow_copy: None,
+                #[cfg(test)]
+                captured_narrow_copy_scans: 0,
                 row_count: -1,
                 pending_row_counts: VecDeque::new(),
-                row_array_size: 1,
-                rows_fetched_ptr: std::ptr::null_mut(),
-                row_status_ptr: std::ptr::null_mut(),
-                row_bind_type: crate::api::odbc_types::SQL_BIND_BY_COLUMN,
-                row_bind_offset_ptr: std::ptr::null_mut(),
-                paramset_size: 1,
                 active_ard: None,
                 active_apd: None,
                 state_flags: 0,
@@ -1602,6 +2634,17 @@ impl StmtHandle {
         // mutated, and the DBC outlives this STMT per the DM contract.
         unsafe { &*(self.parent_dbc as *const DbcHandle) }
     }
+
+    /// Whether `raw` is exactly one of this statement's implicit descriptors.
+    ///
+    /// Those are allocated in `new`, never reassigned, rejected by `free_desc`
+    /// with `HY017`, and freed only in `Drop`, so they are live for as long as
+    /// `&self` is. A caller holding `&self` may dereference such a `raw`
+    /// without the process-global `live_type` lookup. Explicit descriptors
+    /// need the parent guard from `access_descriptor` instead.
+    pub(crate) fn owns_implicit_desc(&self, raw: *mut c_void) -> bool {
+        raw == self.ard || raw == self.apd || raw == self.ird || raw == self.ipd
+    }
 }
 
 impl HasObjectType for StmtHandle {
@@ -1626,9 +2669,533 @@ impl Drop for StmtHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::odbc_types::{SQL_ATTR_CONNECTION_TIMEOUT, SQL_SUCCESS};
+    use crate::api::set_connect_attr::sql_set_connect_attr_w;
+
+    #[test]
+    fn owns_implicit_desc_matches_only_this_statements_implicit_descriptors() {
+        let mut h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let explicit = h.alloc_explicit_desc();
+        let sibling = h.alloc_extra_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let sibling = unsafe { crate::handles::handle_from_raw::<StmtHandle>(sibling) };
+
+        for own in [h.ard(), h.apd(), h.ird(), h.ipd()] {
+            assert!(stmt.owns_implicit_desc(own));
+            assert!(!sibling.owns_implicit_desc(own));
+        }
+        assert!(!stmt.owns_implicit_desc(explicit));
+        assert!(!stmt.owns_implicit_desc(std::ptr::null_mut()));
+        assert!(!stmt.owns_implicit_desc(h.stmt));
+    }
+
+    #[test]
+    fn implicit_descriptor_access_does_not_lock_parent() {
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let _parent = stmt.parent_dbc().inner.lock().unwrap();
+        for role in [
+            StatementDescriptor::Ard,
+            StatementDescriptor::Apd,
+            StatementDescriptor::Ird,
+            StatementDescriptor::Ipd,
+        ] {
+            let access = stmt.access_descriptor(role, role.implicit(stmt)).unwrap();
+            assert!(access.parent.is_none());
+            assert!(!access.is_explicit());
+        }
+    }
+
+    #[test]
+    fn explicit_descriptor_access_holds_parent_and_reresolves_after_free() {
+        use crate::api::odbc_types::{SQL_ATTR_APP_PARAM_DESC, SQL_ATTR_APP_ROW_DESC};
+        use std::sync::mpsc;
+
+        for (role, attribute) in [
+            (StatementDescriptor::Ard, SQL_ATTR_APP_ROW_DESC),
+            (StatementDescriptor::Apd, SQL_ATTR_APP_PARAM_DESC),
+        ] {
+            let mut h = crate::test_support::TestHandles::with_env_dbc_stmt();
+            let explicit = h.alloc_explicit_desc();
+            assert_eq!(
+                unsafe { crate::api::SQLSetStmtAttrW(h.stmt, attribute, explicit, 0) },
+                SQL_SUCCESS
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let address = explicit.addr();
+            std::thread::scope(|scope| {
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let access = stmt.access_descriptor(role, address as SqlHandle).unwrap();
+                    assert!(access.is_explicit());
+                    // Header setters must reuse this parent guard, not lock it twice.
+                    assert_eq!(access.readers_through(true, true), Ok((false, false)));
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                entered_rx.recv().unwrap();
+                assert!(matches!(
+                    stmt.parent_dbc().inner.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                release_tx.send(()).unwrap();
+                assert_eq!(h.free_explicit_desc(explicit), SQL_SUCCESS);
+            });
+            let access = stmt.access_descriptor(role, explicit).unwrap();
+            assert!(std::ptr::eq(&*access, unsafe {
+                handle_from_raw::<DescHandle>(role.implicit(stmt))
+            }));
+        }
+    }
+
+    #[test]
+    fn uncontended_operations_do_not_lock_cancellation_state() {
+        use std::time::Duration;
+
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        assert!(stmt.trace.is_none());
+        assert!(
+            stmt.begin_operation()
+                .unwrap()
+                .finish_unless_cancelled()
+                .unwrap()
+        );
+        std::thread::scope(|scope| {
+            let state = stmt.cancel.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                for _ in 0..1000 {
+                    let mut operation = stmt.begin_operation().unwrap();
+                    assert!(operation.finish_unless_cancelled().unwrap());
+                    drop(stmt.begin_operation().unwrap());
+                }
+                tx.send(()).unwrap();
+            });
+            let completed = rx.recv_timeout(Duration::from_secs(2));
+            drop(state);
+            completed.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancellation_racing_fast_completion_keeps_the_winning_outcome() {
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        for _ in 0..128 {
+            let mut operation = stmt.begin_operation().unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let barrier = &barrier;
+                let cancel = scope.spawn(move || {
+                    barrier.wait();
+                    stmt.cancel_operation().unwrap().interrupted
+                });
+                barrier.wait();
+                let completed = operation.finish_unless_cancelled().unwrap();
+                drop(operation);
+                assert_eq!(cancel.join().unwrap(), !completed);
+            });
+            let mut next = stmt.begin_operation().unwrap();
+            assert!(!stmt.cancel.lock().unwrap().requested);
+            assert!(next.finish_unless_cancelled().unwrap());
+        }
+    }
+
+    #[test]
+    fn fast_operations_reject_poisoned_cancellation_state() {
+        for active in [false, true] {
+            let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut operation = stmt.begin_operation().unwrap();
+            if !active {
+                assert!(operation.finish_unless_cancelled().unwrap());
+            }
+            std::thread::scope(|scope| {
+                assert!(
+                    scope
+                        .spawn(|| {
+                            let _state = stmt.cancel.lock().unwrap();
+                            panic!("poison cancellation state");
+                        })
+                        .join()
+                        .is_err()
+                );
+            });
+            if active {
+                assert_eq!(
+                    operation.finish_unless_cancelled(),
+                    Err(odbc_types::SQL_ERROR)
+                );
+            } else {
+                assert!(matches!(stmt.begin_operation(), Err(odbc_types::SQL_ERROR)));
+            }
+        }
+    }
+
+    #[test]
+    fn operation_completion_wakes_queued_operations_without_cancellers() {
+        use std::time::{Duration, Instant};
+
+        for finish_explicitly in [false, true] {
+            let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut operation = stmt.begin_operation().unwrap();
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                for _ in 0..3 {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let mut next = stmt.begin_operation().unwrap();
+                        if finish_explicitly {
+                            assert!(next.finish_unless_cancelled().unwrap());
+                        }
+                        drop(next);
+                        tx.send(()).unwrap();
+                    });
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while stmt.cancel.lock().unwrap().operation_waiters != 3 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert_eq!(stmt.cancel.lock().unwrap().waiters, 0);
+                assert!(rx.try_recv().is_err());
+                if finish_explicitly {
+                    assert!(operation.finish_unless_cancelled().unwrap());
+                }
+                drop(operation);
+                for _ in 0..3 {
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+            });
+            let state = stmt.cancel.lock().unwrap();
+            assert_eq!(
+                stmt.operation_state.load(Ordering::Acquire) & OPERATION_ACTIVE,
+                0
+            );
+            assert_eq!(state.operation_waiters, 0);
+        }
+    }
+
+    #[test]
+    fn connection_timeout_reaches_existing_execution_children() {
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut operation = stmt.begin_operation().unwrap();
+        let child = stmt.new_execution_cancel().unwrap();
+        assert_eq!(child.cancel_timeout_secs(), Some(120));
+        assert!(operation.finish_unless_cancelled().unwrap());
+        assert_eq!(stmt.operation_state.load(Ordering::Acquire), 0);
+        for (requested, effective) in [(2, 2), (3, 3), (0, 120)] {
+            assert_eq!(
+                unsafe {
+                    sql_set_connect_attr_w(
+                        h.dbc,
+                        SQL_ATTR_CONNECTION_TIMEOUT,
+                        requested as SqlPointer,
+                        0,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(child.cancel_timeout_secs(), Some(effective));
+            assert_eq!(stmt.operation_state.load(Ordering::Acquire), 0);
+            let state = stmt.cancel.lock().unwrap();
+            let mut fetch = stmt.begin_operation().unwrap();
+            assert!(fetch.finish_unless_cancelled().unwrap());
+            drop(state);
+        }
+        let fresh = stmt.new_execution_cancel().unwrap();
+        assert_eq!(fresh.cancel_timeout_secs(), Some(120));
+    }
+
+    #[test]
+    fn timeout_publication_does_not_wait_for_statement_state() {
+        use std::time::Duration;
+
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let operation = stmt.begin_operation().unwrap();
+        let child = stmt.new_execution_cancel().unwrap();
+        std::thread::scope(|scope| {
+            let state = stmt.inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let rc = unsafe {
+                    sql_set_connect_attr_w(
+                        stmt.parent_dbc,
+                        SQL_ATTR_CONNECTION_TIMEOUT,
+                        2usize as SqlPointer,
+                        0,
+                    )
+                };
+                tx.send(rc).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(state);
+            assert_eq!(result.unwrap(), SQL_SUCCESS);
+        });
+        assert_eq!(child.cancel_timeout_secs(), Some(2));
+        drop(operation);
+    }
+
+    #[test]
+    fn timeout_publication_updates_healthy_statements_after_poison() {
+        let mut h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let extra = h.alloc_extra_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let healthy = unsafe { crate::handles::handle_from_raw::<StmtHandle>(extra) };
+        let child = healthy.new_execution_cancel().unwrap();
+        std::thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _state = stmt.cancel.lock().unwrap();
+                        panic!("poison cancellation state");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+        assert_eq!(
+            unsafe {
+                sql_set_connect_attr_w(h.dbc, SQL_ATTR_CONNECTION_TIMEOUT, 7usize as SqlPointer, 0)
+            },
+            odbc_types::SQL_ERROR
+        );
+        assert_eq!(child.cancel_timeout_secs(), Some(7));
+        assert_eq!(stmt.parent_dbc().connection_timeout(), 7);
+        assert!(
+            !stmt
+                .parent_dbc()
+                .inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .is_empty()
+        );
+        stmt.cancel.clear_poison();
+    }
+
+    #[test]
+    fn cancellation_bookkeeping_does_not_wait_for_connection_state() {
+        use std::time::Duration;
+
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        std::thread::scope(|scope| {
+            let dbc_state = stmt.parent_dbc().inner.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut operation = stmt.begin_operation().unwrap();
+                assert!(operation.finish_unless_cancelled().unwrap());
+                drop(operation);
+                drop(stmt.cancel_operation().unwrap());
+                tx.send(()).unwrap();
+            });
+            let completed = rx.recv_timeout(Duration::from_secs(2));
+            drop(dbc_state);
+            completed.unwrap();
+        });
+    }
+
+    #[test]
+    fn concurrent_cancellers_serialize_cleanup_and_exclude_new_operations() {
+        use std::time::{Duration, Instant};
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let operation = stmt.begin_operation().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut releases = Vec::new();
+            for id in 0..2 {
+                let tx = tx.clone();
+                let (release, released) = std::sync::mpsc::channel();
+                releases.push(release);
+                scope.spawn(move || {
+                    let cancellation = stmt.cancel_operation().unwrap();
+                    tx.send(id).unwrap();
+                    released.recv_timeout(Duration::from_secs(2)).unwrap();
+                    drop(cancellation);
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while stmt.cancel.lock().unwrap().waiters != 2 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            scope.spawn(move || {
+                let _next = stmt.begin_operation().unwrap();
+                tx.send(2).unwrap();
+            });
+            while stmt.cancel.lock().unwrap().operation_waiters != 1 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            drop(operation);
+            let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(first < 2);
+            assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+            releases[first].send(()).unwrap();
+            let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(second < 2);
+            assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
+            releases[second].send(()).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn cancellation_waits_for_operation_cleanup_without_holding_statement_locks() {
+        use std::time::{Duration, Instant};
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { crate::handles::handle_from_raw::<StmtHandle>(h.stmt) };
+        let dbc = stmt.parent_dbc();
+        let _server = crate::test_support::connect_mock_server(
+            dbc,
+            "SELECT 1",
+            mssql_mock_tds::QueryResponse::select_one().with_delay(Duration::from_millis(100)),
+        );
+        let operation = stmt.begin_operation().unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel = scope.spawn(move || {
+                let cancellation = stmt.cancel_operation().unwrap();
+                assert!(cancellation.interrupted);
+                tx.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stmt.cancel.lock().unwrap().requested {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            // A cancellation before token publication must reach this request.
+            let handle = stmt.new_execution_cancel().unwrap();
+            let mut client = dbc.inner.lock().unwrap().wire.take_lease_for_test(h.stmt);
+            let result = dbc.runtime.block_on(client.execute(
+                "SELECT 1".to_string(),
+                mssql_tds::connection::tds_client::ExecuteOptions::new().cancel(&handle),
+            ));
+            assert!(matches!(result, Err(TdsError::OperationCancelledError(_))));
+            assert!(dbc.return_lease(client, crate::handles::wire::LeaseReturn::Release));
+            assert!(rx.try_recv().is_err());
+            drop(stmt.inner.lock().unwrap());
+            drop(stmt.parent_dbc().inner.lock().unwrap());
+            drop(operation);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            cancel.join().unwrap();
+        });
+        let next = stmt.begin_operation().unwrap();
+        let fresh = stmt.new_execution_cancel().unwrap();
+        assert!(!stmt.cancel.lock().unwrap().requested);
+        let mut client = dbc.inner.lock().unwrap().wire.take_lease_for_test(h.stmt);
+        dbc.runtime.block_on(async {
+            client
+                .execute(
+                    "SELECT 1".to_string(),
+                    mssql_tds::connection::tds_client::ExecuteOptions::new().cancel(&fresh),
+                )
+                .await
+                .unwrap();
+            client.close_query().await.unwrap();
+        });
+        assert!(dbc.return_lease(client, crate::handles::wire::LeaseReturn::Release));
+        drop(next);
+    }
     use crate::api::odbc_types::{SQL_C_CHAR, SQL_C_SLONG, SQL_WVARCHAR};
     use crate::handles::desc::{DescHeader, DescKind};
     use mssql_tds::test_client_support::int_columns;
+
+    /// Pins the classification itself. Both checks below are relative to
+    /// `HONOURED_INERT_STMT_ATTRS`, so dropping an entry keeps them green
+    /// while `SQLSetStmtAttrW` starts reporting that attribute as "stored
+    /// without effect" at the default trace level — the false claim the split
+    /// exists to prevent. Each entry here is justified by a consumer:
+    ///
+    /// - `SQL_ATTR_NOSCAN` — `InertStmtAttrs::noscan`, read by `prepare`,
+    ///   `exec_direct` and `execute`.
+    ///
+    /// Removing a consumer means moving its attribute out of the list here,
+    /// not just deleting the call site.
+    #[test]
+    fn the_honoured_inert_attributes_are_exactly_the_consumed_ones() {
+        let mut expected = vec![odbc_types::SQL_ATTR_NOSCAN];
+        let mut actual = HONOURED_INERT_STMT_ATTRS.to_vec();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "the honoured set changed; a removal here makes SQLSetStmtAttrW \
+             claim a consumed attribute was ignored"
+        );
+    }
+
+    /// `SQLSetStmtAttrW` reports a stored attribute as "without effect" only
+    /// when nothing reads it back, and that claim is emitted at `warn`, which
+    /// is visible at the default trace level. A typo here, or an attribute
+    /// gaining a consumer without being listed, would make the driver assert
+    /// something false to every application that sets it.
+    #[test]
+    fn every_honoured_inert_attribute_is_part_of_the_inert_set() {
+        for attribute in HONOURED_INERT_STMT_ATTRS {
+            assert!(
+                INERT_STMT_ATTRS.iter().any(|(id, _)| id == attribute),
+                "honoured attribute {attribute} is not in INERT_STMT_ATTRS"
+            );
+            assert!(
+                InertStmtAttrs::is_honoured(*attribute),
+                "is_honoured disagrees with HONOURED_INERT_STMT_ATTRS for {attribute}"
+            );
+        }
+    }
+
+    /// The complement must stay non-empty, otherwise the "stored without
+    /// effect" branch is dead and the diagnostic it exists to give is gone.
+    #[test]
+    fn some_inert_attributes_are_still_genuinely_ignored() {
+        let ignored = INERT_STMT_ATTRS
+            .iter()
+            .filter(|(id, _)| !InertStmtAttrs::is_honoured(*id))
+            .count();
+        assert!(
+            ignored > 0,
+            "no attribute is reported as stored-without-effect"
+        );
+        assert_eq!(
+            ignored,
+            INERT_STMT_ATTRS.len() - HONOURED_INERT_STMT_ATTRS.len(),
+            "the honoured list must be a subset of the inert set, without duplicates"
+        );
+    }
+
+    /// The "stored without effect" report is latched per attribute, not once
+    /// for the category. That arm returns `SQL_SUCCESS` with no diagnostic, so
+    /// the trace line is the only channel saying the attribute was ignored;
+    /// sharing one latch would silence the first report of every attribute
+    /// after the first.
+    #[test]
+    fn each_ignored_attribute_is_reported_once_in_its_own_right() {
+        let first = odbc_types::SQL_ATTR_ASYNC_ENABLE;
+        let second = odbc_types::SQL_ATTR_RETRIEVE_DATA;
+        assert!(!InertStmtAttrs::is_honoured(first));
+        assert!(!InertStmtAttrs::is_honoured(second));
+
+        assert!(InertStmtAttrs::claim_ignored_report(first), "first report");
+        assert!(
+            !InertStmtAttrs::claim_ignored_report(first),
+            "a repeat of the same attribute must stay quiet"
+        );
+        assert!(
+            InertStmtAttrs::claim_ignored_report(second),
+            "a different ignored attribute must still be reported once"
+        );
+        assert!(
+            !InertStmtAttrs::claim_ignored_report(second),
+            "a repeat of the second attribute must stay quiet too"
+        );
+    }
 
     fn binding(column_number: SqlUSmallInt, target_type: SqlSmallInt) -> ColumnBinding {
         ColumnBinding {
@@ -1647,9 +3214,10 @@ mod tests {
     /// Runs `f` against a fresh, empty ARD-shaped `DescState`.
     fn with_ard_state(f: impl FnOnce(&mut DescState)) {
         let mut state = DescState {
-            diag_records: Vec::new(),
+            diag_records: Default::default(),
             header: DescHeader::default(),
             records: Vec::new(),
+            data_classification: None,
         };
         f(&mut state);
     }
@@ -1663,7 +3231,7 @@ mod tests {
     #[test]
     fn buffered_phase_completes_only_when_remaining_params_stream() {
         let mut buffered = DaeParam::unbounded(0, std::ptr::null_mut(), None);
-        buffered.plan = DaePlan::Buffer;
+        buffered.set_buffered(true);
         let streamed = DaeParam::unbounded(1, std::ptr::null_mut(), None);
         let mut dae = DaeState::for_test(vec![buffered, streamed], None);
 
@@ -1677,17 +3245,103 @@ mod tests {
     }
 
     #[test]
+    fn false_tvp_row_marker_skips_the_rest_of_its_tokens() {
+        let mut row_control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        row_control.set_buffered(true);
+        let mut cell =
+            DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(DaeTarget::TvpCell {
+                tvp_index: 0,
+                row_index: 0,
+                column_index: 0,
+            });
+        cell.set_buffered(true);
+        let next_param = DaeParam::unbounded(1, std::ptr::null_mut(), None);
+        let mut dae = DaeState::for_test(
+            vec![
+                row_control.clone(),
+                cell,
+                row_control.clone().with_target(DaeTarget::TvpRowControl {
+                    tvp_index: 0,
+                    row_index: 1,
+                }),
+                row_control.with_target(DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 1,
+                    column_index: 0,
+                }),
+                DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+                    DaeTarget::TvpRowControl {
+                        tvp_index: 0,
+                        row_index: 2,
+                    },
+                ),
+                next_param,
+            ],
+            Some(0),
+        );
+
+        dae.advance_past_tvp(0);
+
+        assert_eq!(dae.cursor, Some(5));
+        assert_eq!(dae.current_param().unwrap().bound_index, 1);
+    }
+
+    #[test]
+    fn tvp_batches_cannot_exceed_the_declared_total_row_capacity() {
+        let mut row_control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 2,
+            },
+        );
+        row_control.binding.column_size = 2;
+        let mut dae = DaeState::for_test(vec![row_control], Some(0));
+
+        assert_eq!(
+            dae.stage_tvp_batch(0, 2, 1),
+            Err(TvpBatchStageError::CapacityExceeded)
+        );
+        assert!(dae.tvp_staging.is_empty());
+    }
+
+    #[test]
+    fn tvp_batches_cannot_exceed_the_focused_array_capacity() {
+        let mut row_control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        row_control.binding.column_size = 2;
+        let mut dae = DaeState::for_test(vec![row_control], Some(0));
+
+        assert_eq!(
+            dae.stage_tvp_batch(0, 0, 3),
+            Err(TvpBatchStageError::CapacityExceeded)
+        );
+        assert!(dae.tvp_staging.is_empty());
+    }
+
+    #[test]
     fn begin_streaming_phase_transcodes_only_streamed_params_and_parks_client() {
         use mssql_tds::test_client_support::tds_client_from_tokens;
 
         let mut buffered = DaeParam::unbounded(0, std::ptr::null_mut(), None);
-        buffered.plan = DaePlan::Buffer;
+        buffered.set_buffered(true);
         let streamed = DaeParam::unbounded(1, std::ptr::null_mut(), None)
             .with_binding_types(SQL_C_CHAR, SQL_WVARCHAR);
         let mut dae = DaeState::for_test(vec![buffered, streamed], Some(1));
         dae.deferred = true;
 
-        dae.begin_streaming_phase(tds_client_from_tokens(Vec::new()), SqlCollation::default());
+        dae.begin_streaming_phase(
+            WireLease::detached_for_test(tds_client_from_tokens(Vec::new()), std::ptr::null_mut()),
+            SqlCollation::default(),
+        );
 
         assert!(!dae.deferred);
         assert!(dae.params[0].transcode.is_none());
@@ -1791,7 +3445,8 @@ mod tests {
             assert!(ColumnBinding::all_from_ard_state(s).is_empty());
         });
         let handle = StmtHandle::new(std::ptr::null_mut(), 0);
-        assert!(handle.inner.lock().unwrap().row_bind_offset_ptr.is_null());
+        let ard = unsafe { crate::handles::handle_from_raw::<DescHandle>(handle.ard) };
+        assert!(ard.inner.lock().unwrap().header.bind_offset_ptr.is_null());
     }
 
     #[test]
@@ -1851,18 +3506,26 @@ mod tests {
 
         let mut first = [0; 2];
         assert_eq!(
-            stream.read_prefetched_wire(&mut first),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut first)),
             Some((2, false, Some(14), 10))
         );
         assert_eq!(first, [1, 2]);
 
         let mut second = [0; 8];
         assert_eq!(
-            stream.read_prefetched_wire(&mut second),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(&second[..4], &[3, 4, 5, 6]);
-        assert_eq!(stream.read_prefetched_wire(&mut second), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
+            Some((0, true, Some(14), 14))
+        );
+        stream.take_prefetch_buffer();
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
+            None
+        );
     }
 
     #[test]
@@ -1876,13 +3539,13 @@ mod tests {
             true,
         );
         assert_eq!(
-            stream.read_prefetched_wire(&mut [0; 4]),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut [0; 4])),
             Some((4, false, Some(14), 12))
         );
         stream.restore_source_prefix(&[0x3d, 0xd8], 12, Some(14), false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(output, [0x3d, 0xd8, 0x00, 0xde]);
@@ -1898,11 +3561,14 @@ mod tests {
         stream.restore_source_prefix(&[0xf0], 2, None, false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((1, false, None, 2))
         );
         assert_eq!(output[0], 0xf0);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 
     #[test]
@@ -1912,16 +3578,19 @@ mod tests {
 
         let mut probe = [];
         assert_eq!(
-            stream.read_prefetched_wire(&mut probe),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut probe)),
             Some((0, false, None, 5))
         );
 
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((2, false, None, 7))
         );
         assert_eq!(&output[..2], &[7, 8]);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 }

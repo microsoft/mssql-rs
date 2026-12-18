@@ -14,23 +14,30 @@ use std::mem::size_of;
 
 use tracing::{debug, error};
 
+use crate::api::col_attribute::{Attr, json_attribute};
 use crate::api::odbc_types::{
+    SQL_CA_SS_CATALOG_NAME, SQL_CA_SS_DATA_CLASSIFICATION, SQL_CA_SS_DATA_CLASSIFICATION_VERSION,
+    SQL_CA_SS_SCHEMA_NAME, SQL_CA_SS_TYPE_NAME, SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME,
+    SQL_CA_SS_UDT_CATALOG_NAME, SQL_CA_SS_UDT_SCHEMA_NAME, SQL_CA_SS_UDT_TYPE_NAME,
     SQL_DESC_ALLOC_TYPE, SQL_DESC_ARRAY_SIZE, SQL_DESC_ARRAY_STATUS_PTR, SQL_DESC_BIND_OFFSET_PTR,
-    SQL_DESC_BIND_TYPE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT, SQL_DESC_DATA_PTR,
-    SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH, SQL_DESC_NAME,
-    SQL_DESC_NULLABLE, SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE,
-    SQL_DESC_PRECISION, SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE,
-    SQL_DESC_UNNAMED, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SUCCESS,
-    SQL_SUCCESS_WITH_INFO, SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt,
-    SqlULen, SqlUSmallInt, SqlWChar,
+    SQL_DESC_BIND_TYPE, SQL_DESC_CASE_SENSITIVE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT,
+    SQL_DESC_DATA_PTR, SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_DISPLAY_SIZE,
+    SQL_DESC_INDICATOR_PTR, SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_NULLABLE,
+    SQL_DESC_OCTET_LENGTH, SQL_DESC_OCTET_LENGTH_PTR, SQL_DESC_PARAMETER_TYPE, SQL_DESC_PRECISION,
+    SQL_DESC_ROWS_PROCESSED_PTR, SQL_DESC_SCALE, SQL_DESC_TYPE, SQL_DESC_UNNAMED, SQL_ERROR,
+    SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SS_JSON, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
+    SqlInteger, SqlLen, SqlPointer, SqlReturn, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
 };
 use crate::api::sqlstate::{
     ERR_INVALID_DESCRIPTOR_FIELD, ERR_INVALID_DESCRIPTOR_INDEX, WARN_STRING_TRUNCATION, post_diag,
 };
 use crate::api::util::{copy_with_nul, write_if_some};
+use crate::error::post_sql_error;
 use crate::error::{HasDiagnostics, free_errors};
-use crate::handles::desc::{DescHeader, DescRecord, FieldScope, classify_field};
-use crate::handles::{DescHandle, HandleType, handle_from_raw};
+use crate::handles::desc::{
+    DescHeader, DescKind, DescRecord, DescState, FieldScope, classify_field,
+};
+use crate::handles::{DbcHandle, DescHandle, HandleType, handle_from_raw};
 
 /// Implementation of [`SQLGetDescFieldW`](super::exports::SQLGetDescFieldW).
 ///
@@ -49,25 +56,29 @@ pub(crate) unsafe fn sql_get_desc_field_w(
     buffer_length: SqlInteger,
     string_length_ptr: *mut SqlInteger,
 ) -> SqlReturn {
-    debug!(
-        ?descriptor_handle,
-        record_number,
-        field_identifier,
-        ?value_ptr,
-        buffer_length,
-        ?string_length_ptr,
-        "SQLGetDescFieldW called",
-    );
-    crate::ffi_entry!("SQLGetDescFieldW", unsafe {
-        sql_get_desc_field_w_impl(
-            descriptor_handle,
+    crate::ffi_entry!(
+        "SQLGetDescFieldW",
+        descriptor_handle,
+        debug!(
+            ?descriptor_handle,
             record_number,
             field_identifier,
-            value_ptr,
+            ?value_ptr,
             buffer_length,
-            string_length_ptr,
-        )
-    })
+            ?string_length_ptr,
+            "SQLGetDescFieldW called",
+        ),
+        unsafe {
+            sql_get_desc_field_w_impl(
+                descriptor_handle,
+                record_number,
+                field_identifier,
+                value_ptr,
+                buffer_length,
+                string_length_ptr,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -116,6 +127,83 @@ fn sql_get_desc_field_w_safe(
     buffer_length: SqlInteger,
     string_length_ptr: *mut SqlInteger,
 ) -> SqlReturn {
+    if let Some(result) = get_focused_tvp_header_field(
+        desc,
+        record_number,
+        field_identifier,
+        value_ptr,
+        buffer_length,
+        string_length_ptr,
+    ) {
+        return result;
+    }
+
+    if let Ok(field) = SqlUSmallInt::try_from(field_identifier)
+        && record_number >= 1
+        && matches!(
+            desc.kind,
+            crate::handles::desc::DescKind::AppParam
+                | crate::handles::desc::DescKind::Ad
+                | crate::handles::desc::DescKind::ImpParam
+        )
+        && matches!(
+            field,
+            SQL_DESC_DATA_PTR
+                | SQL_DESC_INDICATOR_PTR
+                | SQL_DESC_OCTET_LENGTH_PTR
+                | SQL_DESC_OCTET_LENGTH
+                | SQL_DESC_LENGTH
+                | crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
+                | SQL_DESC_NULLABLE
+                | SQL_DESC_CONCISE_TYPE
+                | SQL_DESC_DATETIME_INTERVAL_CODE
+                | SQL_DESC_PRECISION
+                | SQL_DESC_SCALE
+                | SQL_DESC_TYPE
+                | SQL_DESC_NAME
+                | SQL_DESC_UNNAMED
+                | SQL_DESC_PARAMETER_TYPE
+        )
+        && classify_field(desc.kind, field).is_some_and(|access| access.scope == FieldScope::Record)
+    {
+        match super::get_desc_rec::focused_tvp_record_for_desc(desc, record_number) {
+            Ok(Some(super::get_desc_rec::FocusedTvpRecord::PastCount)) => {
+                let Ok(mut state) = desc.inner.lock() else {
+                    error!("SQLGetDescFieldW: desc mutex poisoned");
+                    return SQL_ERROR;
+                };
+                free_errors(&mut state);
+                return SQL_NO_DATA;
+            }
+            Ok(Some(super::get_desc_rec::FocusedTvpRecord::Record(record))) => {
+                let Ok(mut state) = desc.inner.lock() else {
+                    error!("SQLGetDescFieldW: desc mutex poisoned");
+                    return SQL_ERROR;
+                };
+                free_errors(&mut state);
+                let Some(value) = record_field_value(&record, field, desc.kind) else {
+                    post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+                    return SQL_ERROR;
+                };
+                return value.write(value_ptr, buffer_length, string_length_ptr, &mut *state);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                error!("SQLGetDescFieldW: failed reading focused TVP descriptor records");
+                if let Ok(mut state) = desc.inner.lock() {
+                    free_errors(&mut state);
+                    post_sql_error(
+                        &mut state,
+                        crate::api::sqlstate::SQLSTATE_HY000,
+                        0,
+                        "Internal error reading focused table-valued parameter descriptor",
+                    );
+                }
+                return SQL_ERROR;
+            }
+        }
+    }
+
     let Ok(mut state) = desc.inner.lock() else {
         error!("SQLGetDescFieldW: desc mutex poisoned");
         return SQL_ERROR;
@@ -136,6 +224,48 @@ fn sql_get_desc_field_w_safe(
         return SQL_ERROR;
     };
 
+    if desc.kind == DescKind::ImpRow
+        && let Some(attr) = json_attribute(field)
+    {
+        let Some(record) = state.record(record_number) else {
+            if record_number >= 1 {
+                return SQL_NO_DATA;
+            }
+            post_diag(&mut state, ERR_INVALID_DESCRIPTOR_INDEX);
+            return SQL_ERROR;
+        };
+        if record.concise_type == SQL_SS_JSON {
+            let value = match attr {
+                Attr::Text(text) => FieldValue::Text(text),
+                Attr::Numeric(value) if field == SQL_DESC_DISPLAY_SIZE => FieldValue::Len(value),
+                Attr::Numeric(value) if field == SQL_DESC_CASE_SENSITIVE => {
+                    match SqlInteger::try_from(value) {
+                        Ok(value) => FieldValue::Integer(value),
+                        Err(_) => {
+                            error!(
+                                field,
+                                value, "SQLGetDescFieldW: JSON attribute exceeds field width"
+                            );
+                            post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+                            return SQL_ERROR;
+                        }
+                    }
+                }
+                Attr::Numeric(value) => match SqlSmallInt::try_from(value) {
+                    Ok(value) => FieldValue::SmallInt(value),
+                    Err(_) => {
+                        error!(
+                            field,
+                            value, "SQLGetDescFieldW: JSON attribute exceeds field width"
+                        );
+                        post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+                        return SQL_ERROR;
+                    }
+                },
+            };
+            return value.write(value_ptr, buffer_length, string_length_ptr, &mut *state);
+        }
+    }
     let Some(access) = classify_field(desc.kind, field) else {
         error!(
             field,
@@ -158,6 +288,21 @@ fn sql_get_desc_field_w_safe(
                 SqlSmallInt::try_from(state.records.len()).unwrap_or(SqlSmallInt::MAX),
             )
         }
+        FieldScope::Header if field == SQL_CA_SS_DATA_CLASSIFICATION_VERSION => {
+            // The session's acknowledged version, as `GetIRDHeaderField` reads
+            // `hConn->GetDataClassificationVersion()`, so it answers before
+            // any result set.
+            // SAFETY: the DM frees every descriptor before its connection.
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(desc.parent_dbc) };
+            FieldValue::Integer(SqlInteger::from(
+                dbc.negotiated_data_classification_version(),
+            ))
+        }
+        FieldScope::Header if field == SQL_CA_SS_DATA_CLASSIFICATION => {
+            return unsafe {
+                write_data_classification(&mut state, value_ptr, buffer_length, string_length_ptr)
+            };
+        }
         FieldScope::Header => match header_field_value(&state.header, field) {
             Some(v) => v,
             None => {
@@ -178,10 +323,13 @@ fn sql_get_desc_field_w_safe(
                 // size, missing record returns SQL_NO_DATA_FOUND).
                 return SQL_NO_DATA;
             };
-            match record_field_value(record, field) {
+            match record_field_value(record, field, desc.kind) {
                 Some(v) => v,
                 None => {
-                    debug_assert!(false, "classify_field/record_field_value out of sync");
+                    debug_assert!(
+                        field == crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION,
+                        "classify_field/record_field_value out of sync"
+                    );
                     post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
                     return SQL_ERROR;
                 }
@@ -190,6 +338,147 @@ fn sql_get_desc_field_w_safe(
     };
 
     value.write(value_ptr, buffer_length, string_length_ptr, &mut state)
+}
+
+fn get_focused_tvp_header_field(
+    desc: &DescHandle,
+    _record_number: SqlSmallInt,
+    field_identifier: SqlSmallInt,
+    value_ptr: SqlPointer,
+    buffer_length: SqlInteger,
+    string_length_ptr: *mut SqlInteger,
+) -> Option<SqlReturn> {
+    let field = SqlUSmallInt::try_from(field_identifier).ok()?;
+    let is_count = field == SQL_DESC_COUNT;
+    if if is_count {
+        !matches!(
+            desc.kind,
+            crate::handles::desc::DescKind::AppParam
+                | crate::handles::desc::DescKind::Ad
+                | crate::handles::desc::DescKind::ImpParam
+        )
+    } else {
+        !matches!(
+            desc.kind,
+            crate::handles::desc::DescKind::AppParam | crate::handles::desc::DescKind::Ad
+        )
+    } {
+        return None;
+    }
+    if !matches!(
+        field,
+        SQL_DESC_COUNT | SQL_DESC_ARRAY_SIZE | SQL_DESC_BIND_OFFSET_PTR | SQL_DESC_BIND_TYPE
+    ) || !classify_field(desc.kind, field)
+        .is_some_and(|access| access.scope == FieldScope::Header)
+    {
+        return None;
+    }
+    if is_count {
+        let count = match desc.focused_tvp_record_count() {
+            Ok(Some(count)) => count,
+            Ok(None) => return None,
+            Err(()) => {
+                error!("SQLGetDescFieldW: failed reading focused TVP descriptor count");
+                let Ok(mut state) = desc.inner.lock() else {
+                    error!("SQLGetDescFieldW: desc mutex poisoned posting child-count error");
+                    return Some(SQL_ERROR);
+                };
+                free_errors(&mut state);
+                post_sql_error(
+                    &mut state,
+                    crate::api::sqlstate::SQLSTATE_HY000,
+                    0,
+                    "Internal error reading focused table-valued parameter descriptor count",
+                );
+                return Some(SQL_ERROR);
+            }
+        };
+        let Ok(mut state) = desc.inner.lock() else {
+            error!("SQLGetDescFieldW: desc mutex poisoned reading child count");
+            return Some(SQL_ERROR);
+        };
+        free_errors(&mut state);
+        let count = SqlSmallInt::try_from(count).unwrap_or(SqlSmallInt::MAX);
+        return Some(FieldValue::SmallInt(count).write(
+            value_ptr,
+            buffer_length,
+            string_length_ptr,
+            &mut state,
+        ));
+    }
+    let header = match desc.focused_tvp_layout_header() {
+        Ok(Some(header)) => header,
+        Ok(None) => return None,
+        Err(()) => {
+            error!("SQLGetDescFieldW: failed reading focused TVP descriptor headers");
+            let Ok(mut state) = desc.inner.lock() else {
+                error!("SQLGetDescFieldW: desc mutex poisoned posting child-header error");
+                return Some(SQL_ERROR);
+            };
+            free_errors(&mut state);
+            post_sql_error(
+                &mut state,
+                crate::api::sqlstate::SQLSTATE_HY000,
+                0,
+                "Internal error reading focused table-valued parameter descriptor header",
+            );
+            return Some(SQL_ERROR);
+        }
+    };
+    let Ok(mut state) = desc.inner.lock() else {
+        error!("SQLGetDescFieldW: desc mutex poisoned reading child header");
+        return Some(SQL_ERROR);
+    };
+    free_errors(&mut state);
+    let Some(value) = header_field_value(&header, field) else {
+        post_diag(&mut state, ERR_INVALID_DESCRIPTOR_FIELD);
+        return Some(SQL_ERROR);
+    };
+    Some(value.write(value_ptr, buffer_length, string_length_ptr, &mut *state))
+}
+
+/// Copies the current result set's DATACLASSIFICATION payload, as msodbcsql's
+/// `SQLGetDescFieldW` does (`sqlcdesc.cpp:5220-5260`): `StringLengthPtr`
+/// receives the full length, a short buffer gets the prefix and `01004`, and a
+/// result set without classification is `HY091`.
+///
+/// # Safety
+/// `value_ptr`, when non-null, must be writable for `buffer_length` bytes;
+/// `string_length_ptr`, when non-null, must be writable for one `SqlInteger`.
+unsafe fn write_data_classification(
+    state: &mut DescState,
+    value_ptr: SqlPointer,
+    buffer_length: SqlInteger,
+    string_length_ptr: *mut SqlInteger,
+) -> SqlReturn {
+    let Some(payload) = state.data_classification.as_ref().map(|c| &*c.payload) else {
+        post_diag(state, ERR_INVALID_DESCRIPTOR_FIELD);
+        return SQL_ERROR;
+    };
+    let length = payload.len();
+    let truncated = if value_ptr.is_null() {
+        false
+    } else {
+        let capacity = usize::try_from(buffer_length).unwrap_or(0);
+        let copied = capacity.min(length);
+        // SAFETY: the caller guarantees `value_ptr` is writable for
+        // `buffer_length` bytes, and `copied` does not exceed that or the
+        // payload. A byte copy has no alignment requirement.
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), value_ptr.cast::<u8>(), copied) };
+        capacity < length
+    };
+    unsafe {
+        write_if_some(
+            string_length_ptr,
+            SqlInteger::try_from(length).unwrap_or(SqlInteger::MAX),
+        );
+    }
+    if truncated {
+        post_diag(state, WARN_STRING_TRUNCATION);
+        SQL_SUCCESS_WITH_INFO
+    } else {
+        SQL_SUCCESS
+    }
 }
 
 /// Maps a header field to its stored value. `SQL_DESC_COUNT` is handled by
@@ -201,17 +490,40 @@ fn header_field_value(header: &DescHeader, field: SqlUSmallInt) -> Option<FieldV
         SQL_DESC_ARRAY_SIZE => FieldValue::ULen(header.array_size),
         SQL_DESC_ARRAY_STATUS_PTR => FieldValue::Pointer(header.array_status_ptr),
         SQL_DESC_BIND_OFFSET_PTR => FieldValue::Pointer(header.bind_offset_ptr),
-        SQL_DESC_BIND_TYPE => FieldValue::Integer(header.bind_type),
+        SQL_DESC_BIND_TYPE => FieldValue::Integer(header.bind_type_as_desc_field()),
         SQL_DESC_ROWS_PROCESSED_PTR => FieldValue::Pointer(header.rows_processed_ptr),
         _ => return None,
     };
     Some(value)
 }
 
-/// Maps a record field to its stored value. Returns `None` only if out of
-/// sync with [`classify_field`].
-fn record_field_value(record: &DescRecord, field: SqlUSmallInt) -> Option<FieldValue> {
+/// Maps a record field to its stored value. Returns `None` if out of sync with
+/// [`classify_field`], or for the vector dimension of a non-vector record.
+fn record_field_value(
+    record: &DescRecord,
+    field: SqlUSmallInt,
+    kind: crate::handles::desc::DescKind,
+) -> Option<FieldValue> {
     let value = match field {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION => {
+            use crate::handles::desc::DescKind;
+            let vector_type = if kind.is_application() {
+                crate::api::odbc_types::SQL_C_SS_VECTOR
+            } else {
+                crate::api::odbc_types::SQL_SS_VECTOR
+            };
+            if record.concise_type != vector_type {
+                return None;
+            }
+            // msodbcsql returns a WORD for the IPD and application
+            // descriptors and its default SDWORD width for the IRD
+            // (`sqlcdesc.cpp:6025`, `7414`, `7531`).
+            if kind == DescKind::ImpRow {
+                FieldValue::Integer(SqlInteger::from(record.vector_dimension))
+            } else {
+                FieldValue::SmallInt(record.vector_dimension as SqlSmallInt)
+            }
+        }
         SQL_DESC_CONCISE_TYPE => FieldValue::SmallInt(record.concise_type),
         SQL_DESC_TYPE => FieldValue::SmallInt(record.verbose_type()),
         SQL_DESC_DATETIME_INTERVAL_CODE => FieldValue::SmallInt(record.datetime_interval_code),
@@ -227,6 +539,25 @@ fn record_field_value(record: &DescRecord, field: SqlUSmallInt) -> Option<FieldV
         SQL_DESC_DATA_PTR => FieldValue::Pointer(record.data_ptr),
         SQL_DESC_INDICATOR_PTR => FieldValue::Pointer(record.indicator_ptr),
         SQL_DESC_OCTET_LENGTH_PTR => FieldValue::Pointer(record.octet_length_ptr),
+        // A type-name part that was never set reads back empty, the same answer
+        // a record with no server type identity at all gives. Catalog/schema
+        // aliases share storage, while UDT and TVP type names are distinct.
+        SQL_CA_SS_UDT_CATALOG_NAME
+        | SQL_CA_SS_UDT_SCHEMA_NAME
+        | SQL_CA_SS_UDT_TYPE_NAME
+        | SQL_CA_SS_UDT_ASSEMBLY_TYPE_NAME
+        | SQL_CA_SS_CATALOG_NAME
+        | SQL_CA_SS_SCHEMA_NAME
+        | SQL_CA_SS_TYPE_NAME => {
+            let part = record.udt_names.as_deref().map(|n| match field {
+                SQL_CA_SS_UDT_CATALOG_NAME | SQL_CA_SS_CATALOG_NAME => &n.catalog,
+                SQL_CA_SS_UDT_SCHEMA_NAME | SQL_CA_SS_SCHEMA_NAME => &n.schema,
+                SQL_CA_SS_UDT_TYPE_NAME => &n.type_name,
+                SQL_CA_SS_TYPE_NAME => &n.tvp_type_name,
+                _ => &n.assembly_type_name,
+            });
+            FieldValue::Text(part.cloned().unwrap_or_default())
+        }
         _ => return None,
     };
     Some(value)
@@ -324,13 +655,15 @@ mod tests {
 
     use super::*;
     use crate::api::odbc_types::{
-        SQL_C_NUMERIC, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE, SQL_NULL_HANDLE, SQL_PARAM_INPUT,
-        SQL_UNNAMED,
+        SQL_C_CHAR, SQL_C_NUMERIC, SQL_DECIMAL, SQL_DESC_ALLOC_AUTO, SQL_INVALID_HANDLE,
+        SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_NULLABLE, SQL_PARAM_INPUT, SQL_UNNAMED, SQL_VARCHAR,
+        SqlLen,
     };
     use crate::api::set_desc_field::sql_set_desc_field_w;
     use crate::error::diag::DiagRecord;
-    use crate::handles::{DescHandle, handle_from_raw};
+    use crate::handles::{DescHandle, StmtHandle, handle_from_raw};
     use crate::test_support::TestHandles;
+    use crate::test_support::assert_last_diag;
 
     // `SQL_DESC_*` field-identifier constants are `SqlUSmallInt`-typed (shared
     // with `SQLColAttributeW`'s unsigned `FieldIdentifier`), but
@@ -348,17 +681,10 @@ mod tests {
         crate::api::odbc_types::SQL_DESC_PARAMETER_TYPE as SqlSmallInt;
     const SQL_DESC_UNNAMED: SqlSmallInt = crate::api::odbc_types::SQL_DESC_UNNAMED as SqlSmallInt;
     const SQL_DESC_NAME: SqlSmallInt = crate::api::odbc_types::SQL_DESC_NAME as SqlSmallInt;
-
-    fn assert_last_diag(records: &[DiagRecord], expected: crate::api::sqlstate::DiagMsg) {
-        let d = records.last().expect("expected a diagnostic record");
-        assert_eq!(d.sql_state, expected.state, "SQLSTATE mismatch");
-        assert!(
-            d.message.contains(expected.text),
-            "message {:?} did not contain {:?}",
-            d.message,
-            expected.text
-        );
-    }
+    const SQL_DESC_PRECISION: SqlSmallInt =
+        crate::api::odbc_types::SQL_DESC_PRECISION as SqlSmallInt;
+    const SQL_DESC_SCALE: SqlSmallInt = crate::api::odbc_types::SQL_DESC_SCALE as SqlSmallInt;
+    const SQL_DESC_NULLABLE: SqlSmallInt = crate::api::odbc_types::SQL_DESC_NULLABLE as SqlSmallInt;
 
     fn desc_diags(handle: SqlHandle) -> Vec<DiagRecord> {
         let desc = unsafe { handle_from_raw::<DescHandle>(handle) };
@@ -488,6 +814,391 @@ mod tests {
             )
         };
         assert_eq!(ret, SQL_NO_DATA);
+    }
+
+    #[test]
+    fn get_desc_field_json_attributes_preserve_record_bounds() {
+        use crate::api::exports::SQLGetDescFieldW;
+        use crate::api::odbc_types::{
+            SQL_DESC_CASE_SENSITIVE, SQL_DESC_LITERAL_PREFIX, SQL_DESC_LITERAL_SUFFIX,
+            SQL_DESC_LOCAL_TYPE_NAME, SQL_DESC_SEARCHABLE, SQL_DESC_TYPE_NAME, SQL_INTEGER,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let desc = unsafe { handle_from_raw::<DescHandle>(h.ird()) };
+        for concise_type in [None, Some(SQL_INTEGER), Some(SQL_SS_JSON)] {
+            {
+                let mut state = desc.inner.lock().unwrap();
+                state.records.clear();
+                if let Some(concise_type) = concise_type {
+                    state.records.push(DescRecord {
+                        concise_type,
+                        ..DescRecord::default_for(DescKind::ImpRow)
+                    });
+                }
+            }
+            for field in [
+                SQL_DESC_TYPE_NAME,
+                SQL_DESC_LOCAL_TYPE_NAME,
+                SQL_DESC_LITERAL_PREFIX,
+                SQL_DESC_LITERAL_SUFFIX,
+                SQL_DESC_SEARCHABLE,
+                SQL_DESC_CASE_SENSITIVE,
+                SQL_DESC_DISPLAY_SIZE,
+            ] {
+                for record_number in [-1, 0, if concise_type.is_some() { 2 } else { 1 }] {
+                    let mut output = [0xCDCDu16; 16];
+                    let mut length = -99;
+                    let ret = unsafe {
+                        SQLGetDescFieldW(
+                            h.ird(),
+                            record_number,
+                            SqlSmallInt::try_from(field).unwrap(),
+                            output.as_mut_ptr().cast(),
+                            SqlInteger::try_from(size_of_val(&output)).unwrap(),
+                            &mut length,
+                        )
+                    };
+                    assert_eq!(output, [0xCDCD; 16]);
+                    assert_eq!(length, -99);
+                    if record_number < 1 {
+                        assert_eq!(ret, SQL_ERROR);
+                        assert_last_diag(&desc_diags(h.ird()), ERR_INVALID_DESCRIPTOR_INDEX);
+                    } else {
+                        assert_eq!(ret, SQL_NO_DATA, "field {field}, type {concise_type:?}");
+                        assert!(desc_diags(h.ird()).is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn focused_record_uses_child_defaults_and_returns_no_data_past_count() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        assert_eq!(
+            unsafe {
+                sql_set_desc_field_w(
+                    h.apd(),
+                    1,
+                    SQL_DESC_CONCISE_TYPE,
+                    SQL_C_NUMERIC as isize as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert!(
+            unsafe { handle_from_raw::<DescHandle>(h.apd()) }
+                .inner
+                .lock()
+                .unwrap()
+                .records
+                .is_empty(),
+            "focused write must not create an outer APD record"
+        );
+
+        let mut concise: SqlSmallInt = -1;
+        let ret = unsafe {
+            sql_get_desc_field_w(
+                h.apd(),
+                1,
+                SQL_DESC_CONCISE_TYPE,
+                &mut concise as *mut SqlSmallInt as SqlPointer,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, SQL_SUCCESS);
+        assert_eq!(concise, SQL_C_NUMERIC);
+
+        let mut length: SqlULen = 0;
+        let ret = unsafe {
+            sql_get_desc_field_w(
+                h.apd(),
+                1,
+                crate::api::odbc_types::SQL_DESC_LENGTH as SqlSmallInt,
+                &mut length as *mut SqlULen as SqlPointer,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, SQL_SUCCESS);
+        assert_eq!(length, 38);
+
+        stmt.inner
+            .lock()
+            .unwrap()
+            .tvp_column_bindings
+            .insert(1, Vec::new());
+        let ret = unsafe {
+            sql_get_desc_field_w(
+                h.apd(),
+                1,
+                SQL_DESC_CONCISE_TYPE,
+                &mut concise as *mut SqlSmallInt as SqlPointer,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, SQL_NO_DATA);
+    }
+
+    #[test]
+    fn focused_ipd_fields_read_sql_metadata_from_the_child_binding() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+        {
+            let mut state = ipd.inner.lock().unwrap();
+            state.set_record_count(1, ipd.kind);
+            let outer = state.record_mut(1).unwrap();
+            outer.name = "outer parameter".to_string();
+            outer.parameter_type = crate::api::odbc_types::SQL_PARAM_OUTPUT;
+        }
+        stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(1);
+        stmt.inner.lock().unwrap().tvp_column_bindings.insert(
+            1,
+            vec![
+                Some(crate::params::BoundParam {
+                    input_output_type: SQL_PARAM_INPUT,
+                    c_type: crate::api::odbc_types::SQL_C_SLONG,
+                    sql_type: SQL_DECIMAL,
+                    column_size: 10,
+                    decimal_digits: 2,
+                    app_datetime_interval_code: None,
+                    sql_datetime_interval_code: None,
+                    app_precision: 0,
+                    app_scale: 0,
+                    parameter_value_ptr: ptr::null_mut(),
+                    buffer_length: 0,
+                    strlen_or_ind_ptr: ptr::null_mut(),
+                    octet_length_ptr: ptr::null_mut(),
+                }),
+                None,
+            ],
+        );
+
+        let mut concise: SqlSmallInt = -1;
+        let mut precision: SqlSmallInt = -1;
+        let mut scale: SqlSmallInt = -1;
+        for (field, value) in [
+            (SQL_DESC_CONCISE_TYPE, &mut concise),
+            (SQL_DESC_PRECISION, &mut precision),
+            (SQL_DESC_SCALE, &mut scale),
+        ] {
+            assert_eq!(
+                unsafe {
+                    sql_get_desc_field_w(
+                        h.ipd(),
+                        1,
+                        field,
+                        value as *mut SqlSmallInt as SqlPointer,
+                        0,
+                        ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+
+        assert_eq!(concise, SQL_DECIMAL);
+        assert_eq!(precision, 10);
+        assert_eq!(scale, 2);
+
+        let mut name = [0u16; 32];
+        let mut name_length = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ipd(),
+                    1,
+                    SQL_DESC_NAME,
+                    name.as_mut_ptr().cast(),
+                    (name.len() * size_of::<u16>()) as SqlInteger,
+                    &mut name_length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(name_length, 0);
+        assert_eq!(name[0], 0, "the focused child name is empty");
+        let get_small_int = |record_number, field_identifier| {
+            let mut value: SqlSmallInt = 0;
+            assert_eq!(
+                unsafe {
+                    sql_get_desc_field_w(
+                        h.ipd(),
+                        record_number,
+                        field_identifier,
+                        (&mut value as *mut SqlSmallInt).cast(),
+                        0,
+                        ptr::null_mut(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            value
+        };
+        assert_eq!(
+            get_small_int(1, SQL_DESC_UNNAMED),
+            SQL_UNNAMED as SqlSmallInt,
+            "an overlapping outer IPD name must not leak into the focused child"
+        );
+        assert_eq!(
+            get_small_int(1, SQL_DESC_PARAMETER_TYPE),
+            SQL_PARAM_INPUT,
+            "an overlapping outer parameter type must not leak into the child"
+        );
+        assert_eq!(
+            get_small_int(2, SQL_DESC_PARAMETER_TYPE),
+            SQL_PARAM_INPUT,
+            "a focused child past the outer IPD count still has a default record"
+        );
+    }
+
+    #[test]
+    fn focused_ipd_nullable_reads_from_the_child_record() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.vendor_attrs.store_param_focus(1);
+            state.tvp_column_bindings.insert(1, vec![None, None]);
+        }
+
+        let mut nullable: SqlSmallInt = -1;
+        let ret = unsafe {
+            sql_get_desc_field_w(
+                h.ipd(),
+                2,
+                SQL_DESC_NULLABLE,
+                (&mut nullable as *mut SqlSmallInt).cast(),
+                0,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(ret, SQL_SUCCESS);
+        assert_eq!(nullable, SQL_NULLABLE);
+    }
+
+    #[test]
+    fn vector_dimension_widths_and_application_unbind_match_msodbcsql() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_DESC_DATA_PTR, SQL_SS_VECTOR};
+        let h = TestHandles::with_env_dbc_stmt();
+        let field = crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt;
+        let apd = unsafe { handle_from_raw::<DescHandle>(h.apd()) };
+        {
+            let mut state = apd.inner.lock().unwrap();
+            state.set_record_count(1, crate::handles::desc::DescKind::AppParam);
+            state.records[0].concise_type = SQL_C_SS_VECTOR;
+            state.records[0].data_ptr = 1usize as SqlPointer;
+            state.records[0].data_bound = true;
+        }
+        assert_eq!(
+            unsafe { sql_set_desc_field_w(h.apd(), 1, field, 6usize as SqlPointer, 0) },
+            SQL_SUCCESS
+        );
+        let mut wide: i64 = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_desc_field_w(
+                    h.apd(),
+                    1,
+                    field,
+                    (&raw mut wide).cast(),
+                    8,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide as u64, 0xffff_ffff_ffff_0006);
+        let mut data: SqlPointer = 1usize as SqlPointer;
+        unsafe {
+            sql_get_desc_field_w(
+                h.apd(),
+                1,
+                SQL_DESC_DATA_PTR as SqlSmallInt,
+                (&raw mut data).cast(),
+                8,
+                ptr::null_mut(),
+            )
+        };
+        assert!(data.is_null());
+
+        let ird = unsafe { handle_from_raw::<DescHandle>(h.ird()) };
+        {
+            let mut state = ird.inner.lock().unwrap();
+            state.set_record_count(1, crate::handles::desc::DescKind::ImpRow);
+            state.records[0].concise_type = SQL_SS_VECTOR;
+            state.records[0].vector_dimension = 4;
+        }
+        let mut wide: i64 = -1;
+        assert_eq!(
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ird(),
+                    1,
+                    field,
+                    (&raw mut wide).cast(),
+                    8,
+                    ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide as u64, 0xffff_ffff_0000_0004);
+    }
+
+    #[test]
+    fn vector_dimension_rejects_non_vector_records_on_both_paths() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let read = |record| {
+            let mut value: SqlSmallInt = -1;
+            unsafe {
+                sql_get_desc_field_w(
+                    h.ipd(),
+                    record,
+                    crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    (&mut value as *mut SqlSmallInt).cast(),
+                    0,
+                    ptr::null_mut(),
+                )
+            }
+        };
+        let mut ind: SqlLen = SQL_NULL_DATA;
+        unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_CHAR,
+                SQL_VARCHAR,
+                10,
+                0,
+                ptr::null_mut(),
+                0,
+                &mut ind,
+            )
+        };
+        assert_eq!(read(1), SQL_ERROR);
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.vendor_attrs.store_param_focus(1);
+            state.tvp_column_bindings.insert(1, vec![None, None]);
+        }
+        assert_eq!(read(2), SQL_ERROR);
+        let desc = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+        let state = desc.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INVALID_DESCRIPTOR_FIELD.state
+        );
     }
 
     #[test]

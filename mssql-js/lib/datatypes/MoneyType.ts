@@ -22,6 +22,7 @@ export class MoneyType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     encoding?: Encoding,
   ): unknown {
+    void encoding;
     this.validate(value);
     return fromJsToNapiMoneyTransformer(value as number | null);
   }

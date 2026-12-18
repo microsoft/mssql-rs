@@ -149,9 +149,14 @@ export class SqlJsConnection {
     // Use transformer dictionary if available
     const transformer = tdsToJsTransformers[jsdatatype];
     if (transformer) {
+      // TDS metadata identifies the corresponding native row variant.
+      const transform = transformer as (
+        metadata: Metadata,
+        value: typeof row,
+      ) => Row['rowVal'];
       return {
         metadata,
-        rowVal: transformer(metadata, row),
+        rowVal: transform(metadata, row),
       };
     }
 

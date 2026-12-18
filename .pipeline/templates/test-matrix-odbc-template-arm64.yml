@@ -8,7 +8,7 @@
 # prebuilt driver + ctest binaries via run_e2e.sh --skip-build.
 #
 # See sql-host-template.yml for the cross-job sync rationale (no dependsOn,
-# sql-ready artifact in, teardown sentinel out, derived SA password).
+# sql-ready artifact in, teardown sentinel out, sa password via key exchange).
 
 parameters:
   - name: poolName
@@ -31,7 +31,6 @@ parameters:
     default: 120
   - name: artifactName
     type: string
-    default: 'Odbc_Linux_arm64'
   - name: manageSqlHost
     # When false, the caller (stage) owns the shared SQL host (shared with the
     # nextest arm64 matrix), so this template only emits the test job and
@@ -54,6 +53,17 @@ parameters:
     # the same stage (e.g. glibc-modern and glibc-2.28) get distinct job names.
     type: string
     default: ''
+  - name: poolImageOverride
+    type: string
+    default: 'imageOverride -equals RUST-AZL3-ARM64'
+  # The SQL host these ARM jobs talk to runs on x64, so it needs its own pool and
+  # image rather than inheriting the ARM ones above.
+  - name: sqlHostPoolName
+    type: string
+    default: 'RUST-X64-WUS3'
+  - name: sqlHostImageOverride
+    type: string
+    default: 'imageOverride -equals RUST-AZL3'
 
 jobs:
   # ------------------------------------------------------------------
@@ -63,16 +73,24 @@ jobs:
     - ${{ if parameters.manageSqlHost }}:
       - template: sql-host-template.yml
         parameters:
+          poolName: ${{ parameters.sqlHostPoolName }}
+          poolImageOverride: ${{ parameters.sqlHostImageOverride }}
           instanceId: ${{ parameters.sqlReadyInstanceId }}
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
           # Teardown sentinels are published as sentinelPrefix + target.name (see
           # sentinelName below), so the managed host must wait for the prefixed
           # names too. When sentinelPrefix is '' this reduces to the plain join.
-          expectedSentinels: ${{ format('{0}{1}', parameters.sentinelPrefix, replace(join(',', parameters.targets.*.name), ',', format(',{0}', parameters.sentinelPrefix))) }}
+          expectedConsumers:
+            - ${{ each target in parameters.targets }}:
+              - job: Test_Odbc_Matrix${{ parameters.nameSuffix }}_arm64.${{ target.name }}
+                sentinel: ${{ parameters.sentinelPrefix }}${{ target.name }}
 
     - job: Test_Odbc_Matrix${{ parameters.nameSuffix }}_arm64
       displayName: ODBC e2e Linux arm64
+      variables:
+        odbcArtifactName: ${{ parameters.artifactName }}
+        SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
       # Intentionally no `dependsOn`: see sql-host-template.yml header.
       strategy:
         matrix:
@@ -84,39 +102,27 @@ jobs:
       pool:
         name: ${{ parameters.poolName }}
         demands:
-          - imageOverride -equals RUST-UBUNTU-ARM64
+          - ${{ parameters.poolImageOverride }}
       steps:
-        - bash: |
-            set -euo pipefail
-            bash .pipeline/scripts/sql-host/derive-sql-password.sh
-          displayName: 'Derive shared SQL_PASSWORD from build context'
-          workingDirectory: '$(Build.SourcesDirectory)'
-          env:
-            BUILD_BUILDID: $(Build.BuildId)
-            SYSTEM_COLLECTIONID: $(System.CollectionId)
-
         - task: DockerInstaller@0
           inputs:
             dockerVersion: '29.0.0'
-        - template: install-ubuntu-dependency.yaml
+        - template: install-host-dependency.yaml
           parameters:
             installAzCli: false
             installDocker: true
 
-        - task: DownloadPipelineArtifact@2
-          inputs:
-            buildType: 'current'
-            artifactName: ${{ parameters.artifactName }}
-            targetPath: '$(Pipeline.Workspace)/odbc-drop'
-          displayName: 'Download ODBC drop'
+        - template: download-odbc-drop-template.yml
 
         - bash: |
             set -euo pipefail
             bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
-          displayName: 'Wait for SQL host endpoint sentinel'
+          displayName: 'Wait for SQL host endpoint and credential'
           workingDirectory: '$(Build.SourcesDirectory)'
           env:
-            ARTIFACT_NAME: 'sql-ready-${{ parameters.sqlReadyInstanceId }}-$(System.StageAttempt)'
+            ARTIFACT_NAME: 'sql-ready-${{ parameters.sqlReadyInstanceId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+            SENTINEL_ARTIFACT_NAME: '$(sentinelName)-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+            SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
             BUILD_BUILDID: $(Build.BuildId)
             BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
             SYSTEM_COLLECTIONURI: $(System.CollectionUri)
@@ -139,7 +145,7 @@ jobs:
               -w /workspace \
               -e "ODBC_TEST_SERVER=$DB_HOST,$DB_PORT" \
               -e "ODBC_TEST_UID=sa" \
-              -e "ODBC_TEST_PWD=$(SQL_PASSWORD)" \
+              -e "ODBC_TEST_PWD=$SQL_PASSWORD" \
               -e "ODBC_TEST_TRUST_CERT=Yes" \
               -e "ODBC_E2E_RETRIES=3" \
               -e "RUST_BACKTRACE=full" \
@@ -175,7 +181,7 @@ jobs:
           condition: always()
           inputs:
             targetPath: '$(Agent.TempDirectory)/teardown'
-            artifact: '$(sentinelName)-$(System.StageAttempt)'
+            artifact: '$(sentinelName)-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
             publishLocation: 'pipeline'
 
   # ------------------------------------------------------------------
@@ -185,50 +191,45 @@ jobs:
     - ${{ each target in parameters.targets }}:
       - template: sql-host-template.yml
         parameters:
+          poolName: ${{ parameters.sqlHostPoolName }}
+          poolImageOverride: ${{ parameters.sqlHostImageOverride }}
           instanceId: ${{ parameters.sentinelPrefix }}${{ target.name }}
           sqlImageTag: ${{ parameters.sqlImageTag }}
           maxLifetimeMinutes: ${{ parameters.maxLifetimeMinutes }}
-          expectedSentinels: ${{ parameters.sentinelPrefix }}${{ target.name }}
+          expectedConsumers:
+            - job: Test_Odbc_${{ target.name }}_arm64.__default
+              sentinel: ${{ parameters.sentinelPrefix }}${{ target.name }}
 
       - job: Test_Odbc_${{ target.name }}_arm64
         displayName: 'ODBC e2e Linux arm64 ${{ target.name }}'
+        variables:
+          odbcArtifactName: ${{ parameters.artifactName }}
+          SQL_CREDENTIAL_GENERATION: $[ stageDependencies.InitializeValidation.Initialize.outputs['GenerateSqlCredential.SQL_CREDENTIAL_GENERATION'] ]
         # Intentionally no `dependsOn`: see sql-host-template.yml header.
         pool:
           name: ${{ parameters.poolName }}
           demands:
-            - imageOverride -equals RUST-UBUNTU-ARM64
+            - ${{ parameters.poolImageOverride }}
         steps:
-          - bash: |
-              set -euo pipefail
-              bash .pipeline/scripts/sql-host/derive-sql-password.sh
-            displayName: 'Derive shared SQL_PASSWORD from build context'
-            workingDirectory: '$(Build.SourcesDirectory)'
-            env:
-              BUILD_BUILDID: $(Build.BuildId)
-              SYSTEM_COLLECTIONID: $(System.CollectionId)
-
           - task: DockerInstaller@0
             inputs:
               dockerVersion: '29.0.0'
-          - template: install-ubuntu-dependency.yaml
+          - template: install-host-dependency.yaml
             parameters:
               installAzCli: false
               installDocker: true
 
-          - task: DownloadPipelineArtifact@2
-            inputs:
-              buildType: 'current'
-              artifactName: ${{ parameters.artifactName }}
-              targetPath: '$(Pipeline.Workspace)/odbc-drop'
-            displayName: 'Download ODBC drop'
+          - template: download-odbc-drop-template.yml
 
           - bash: |
               set -euo pipefail
               bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
-            displayName: 'Wait for SQL host endpoint sentinel'
+            displayName: 'Wait for SQL host endpoint and credential'
             workingDirectory: '$(Build.SourcesDirectory)'
             env:
-              ARTIFACT_NAME: 'sql-ready-${{ parameters.sentinelPrefix }}${{ target.name }}-$(System.StageAttempt)'
+              ARTIFACT_NAME: 'sql-ready-${{ parameters.sentinelPrefix }}${{ target.name }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+              SENTINEL_ARTIFACT_NAME: '${{ parameters.sentinelPrefix }}${{ target.name }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+              SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
               BUILD_BUILDID: $(Build.BuildId)
               BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
               SYSTEM_COLLECTIONURI: $(System.CollectionUri)
@@ -251,7 +252,7 @@ jobs:
                 -w /workspace \
                 -e "ODBC_TEST_SERVER=$DB_HOST,$DB_PORT" \
                 -e "ODBC_TEST_UID=sa" \
-                -e "ODBC_TEST_PWD=$(SQL_PASSWORD)" \
+                -e "ODBC_TEST_PWD=$SQL_PASSWORD" \
                 -e "ODBC_TEST_TRUST_CERT=Yes" \
                 -e "ODBC_E2E_RETRIES=3" \
                 -e "RUST_BACKTRACE=full" \
@@ -287,5 +288,5 @@ jobs:
             condition: always()
             inputs:
               targetPath: '$(Agent.TempDirectory)/teardown'
-              artifact: '${{ parameters.sentinelPrefix }}${{ target.name }}-$(System.StageAttempt)'
+              artifact: '${{ parameters.sentinelPrefix }}${{ target.name }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
               publishLocation: 'pipeline'

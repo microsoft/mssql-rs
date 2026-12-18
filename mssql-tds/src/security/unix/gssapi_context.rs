@@ -47,12 +47,12 @@
 use super::gssapi_ffi::{
     self, GSS_C_DELEG_FLAG, GSS_C_MUTUAL_FLAG, GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_CONTEXT,
     GSS_C_NO_CREDENTIAL, GSS_C_NO_OID, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc,
-    GssCtxIdT, GssNameT, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
+    GssCtxIdT, GssNameT, GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
     gss_delete_sec_context, gss_import_name, gss_init_sec_context, gss_release_buffer,
-    gss_release_name,
+    gss_release_name, spnego_mechanism,
 };
 use crate::security::{
-    IntegratedAuthConfig, SecurityContext, SecurityError, SspiAuthToken,
+    IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
     spn::make_spn_canonicalized,
 };
 use std::ptr;
@@ -103,6 +103,10 @@ pub struct GssapiContext {
     /// The SPN being used for authentication
     spn: String,
 
+    /// The name handed to `gss_import_name`: `spn` as given, or converted to
+    /// `service@host` for a generated SPN.
+    imported_name: String,
+
     /// GSSAPI context handle
     ctx_handle: GssCtxHandle,
 
@@ -115,6 +119,40 @@ pub struct GssapiContext {
     /// Channel bindings for extended protection
     #[allow(dead_code)]
     channel_bindings: Option<Vec<u8>>,
+
+    /// Mechanism and request flags passed to gss_init_sec_context.
+    purpose: ContextPurpose,
+
+    /// The mechanism gss_init_sec_context reported using, once it did.
+    mechanism: Option<String>,
+}
+
+/// What a [GssapiContext] authenticates to, which fixes its mechanism and
+/// request flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextPurpose {
+    /// TDS login: default (Kerberos) mechanism with mutual authentication and
+    /// credential delegation.
+    TdsLogin,
+    /// HTTP Negotiate (RFC 4559): SPNEGO with mutual authentication and no
+    /// delegation, so the TGT is never forwarded to the web server.
+    HttpNegotiate,
+}
+
+impl ContextPurpose {
+    fn mechanism(self) -> GssOid {
+        match self {
+            Self::TdsLogin => GSS_C_NO_OID,
+            Self::HttpNegotiate => spnego_mechanism(),
+        }
+    }
+
+    fn req_flags(self) -> GssOmUint32 {
+        match self {
+            Self::TdsLogin => GSS_C_MUTUAL_FLAG | GSS_C_DELEG_FLAG,
+            Self::HttpNegotiate => GSS_C_MUTUAL_FLAG,
+        }
+    }
 }
 
 impl GssapiContext {
@@ -159,14 +197,40 @@ impl GssapiContext {
 
         // Import the SPN as a GSSAPI name
         // Only convert auto-generated SPNs; user-provided SPNs are used as-is
+        let imported_name = gssapi_name(&spn, is_user_provided);
         let target_name = import_name(&spn, is_user_provided)?;
 
         Ok(Self {
             spn,
+            imported_name,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
             is_complete: false,
             channel_bindings: config.channel_bindings.clone(),
+            purpose: ContextPurpose::TdsLogin,
+            mechanism: None,
+        })
+    }
+
+    /// Creates a context for HTTP Negotiate authentication to HTTP@host.
+    ///
+    /// Used for the ADFS WS-Trust request in Entra integrated authentication,
+    /// where msodbcsql uses curl's CURLAUTH_GSSNEGOTIATE
+    /// (AzureADAuth.cpp Request): SPNEGO, mutual authentication, and no
+    /// delegation, since msodbcsql never sets CURLOPT_GSSAPI_DELEGATION.
+    pub fn for_http_negotiate(host: &str) -> Result<Self, SecurityError> {
+        Self::check_availability()?;
+        let spn = format!("HTTP@{host}");
+        let target_name = import_name(&spn, true)?;
+        Ok(Self {
+            imported_name: spn.clone(),
+            spn,
+            ctx_handle: GssCtxHandle::default(),
+            target_name: GssNameHandle(target_name),
+            is_complete: false,
+            channel_bindings: None,
+            purpose: ContextPurpose::HttpNegotiate,
+            mechanism: None,
         })
     }
 
@@ -189,7 +253,10 @@ impl GssapiContext {
 
 impl SecurityContext for GssapiContext {
     fn package_name(&self) -> &str {
-        "Kerberos"
+        match self.purpose {
+            ContextPurpose::TdsLogin => "Kerberos",
+            ContextPurpose::HttpNegotiate => "Negotiate",
+        }
     }
 
     /// Generates or continues GSSAPI authentication.
@@ -227,8 +294,8 @@ impl SecurityContext for GssapiContext {
             _ => ptr::null_mut(),
         };
 
-        // Request flags: mutual authentication and credential delegation
-        let req_flags = GSS_C_MUTUAL_FLAG | GSS_C_DELEG_FLAG;
+        let req_flags = self.purpose.req_flags();
+        let mut actual_mech: GssOid = ptr::null_mut();
 
         // Call gss_init_sec_context
         let major_status = unsafe {
@@ -237,12 +304,12 @@ impl SecurityContext for GssapiContext {
                 GSS_C_NO_CREDENTIAL, // Use default credentials (from kinit)
                 &mut self.ctx_handle.0,
                 self.target_name.0,
-                GSS_C_NO_OID, // Use default mechanism (Kerberos)
+                self.purpose.mechanism(),
                 req_flags,
                 0,                         // No time limit
                 GSS_C_NO_CHANNEL_BINDINGS, // Channel bindings not supported on non-Windows
                 input_token,
-                ptr::null_mut(), // actual_mech_type
+                &mut actual_mech,
                 &mut output_token,
                 &mut ret_flags,
                 &mut time_rec,
@@ -257,23 +324,25 @@ impl SecurityContext for GssapiContext {
             // Authentication failed - get error message
             let error_msg = get_gssapi_error(major_status, minor_status);
 
-            // Check for specific error conditions
-            if major_status & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
-                // Use GssapiError which has more details
-                return Err(SecurityError::GssapiError {
-                    major: major_status,
-                    minor: minor_status,
-                    message: format!(
-                        "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
-                        error_msg
-                    ),
-                });
-            }
-
-            return Err(SecurityError::InitContextFailed {
-                message: error_msg,
-                code: major_status,
+            // Both codes are kept: the minor one is the mechanism's (Kerberos's)
+            // own, which says what failed.
+            let message = if major_status & 0xFFFF0000 == gssapi_ffi::GSS_S_NO_CRED {
+                format!(
+                    "No Kerberos credentials available. Run 'kinit' to obtain a ticket. {}",
+                    error_msg
+                )
+            } else {
+                error_msg
+            };
+            return Err(SecurityError::GssapiError {
+                major: major_status,
+                minor: minor_status,
+                message,
             });
+        }
+
+        if let Some(oid) = gssapi_ffi::oid_to_string(actual_mech) {
+            self.mechanism = mechanism_name(&oid);
         }
 
         // Copy output token to Vec<u8>
@@ -304,6 +373,36 @@ impl SecurityContext for GssapiContext {
     fn spn(&self) -> &str {
         &self.spn
     }
+
+    fn imported_name(&self) -> &str {
+        &self.imported_name
+    }
+
+    fn negotiation(&self) -> Negotiation {
+        Negotiation {
+            package: self.mechanism.clone(),
+            complete: self.is_complete && self.mechanism.is_some(),
+            retried_without_spn: false,
+        }
+    }
+}
+
+/// The name of the GSSAPI mechanism whose OID the library wrote as `oid`:
+/// `Kerberos`, `NTLM` (gss-ntlmssp) or `Negotiate` (SPNEGO), otherwise the
+/// OID in dotted form; `None` for text with no OID in it.
+fn mechanism_name(oid: &str) -> Option<String> {
+    let dotted = oid
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|arc| !arc.is_empty())
+        .collect::<Vec<_>>()
+        .join(".");
+    Some(match dotted.as_str() {
+        "" => return None,
+        "1.2.840.113554.1.2.2" => "Kerberos".to_string(),
+        "1.3.6.1.4.1.311.2.2.10" => "NTLM".to_string(),
+        "1.3.6.1.5.5.2" => "Negotiate".to_string(),
+        _ => dotted,
+    })
 }
 
 /// # Login Flow
@@ -351,20 +450,14 @@ fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError
     let mut minor_status: GssOmUint32 = 0;
     let mut target_name: GssNameT = ptr::null_mut();
 
-    // For user-provided SPNs, use as-is; for auto-generated, convert to GSSAPI format
-    let gssapi_name = if user_provided {
-        spn.to_string()
-    } else {
-        let converted = convert_spn_to_gssapi_format(spn);
-        if converted != spn {
-            tracing::debug!(
-                "Converted auto-generated SPN '{}' to GSSAPI format '{}'",
-                spn,
-                converted
-            );
-        }
-        converted
-    };
+    let gssapi_name = gssapi_name(spn, user_provided);
+    if !user_provided && gssapi_name != spn {
+        tracing::debug!(
+            "Converted auto-generated SPN '{}' to GSSAPI format '{}'",
+            spn,
+            gssapi_name
+        );
+    }
     let mut name_buffer = GssBufferDesc::from_str(&gssapi_name);
 
     // Use GSS_C_NT_HOSTBASED_SERVICE for "service@host" format
@@ -390,6 +483,16 @@ fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError
     Ok(target_name)
 }
 
+/// The name imported for `spn`: as given when user-provided, otherwise in
+/// GSSAPI host-based service format.
+fn gssapi_name(spn: &str, user_provided: bool) -> String {
+    if user_provided {
+        spn.to_string()
+    } else {
+        convert_spn_to_gssapi_format(spn)
+    }
+}
+
 /// Converts a Windows-style SPN to GSSAPI host-based service format.
 ///
 /// Windows SPNs use the format `MSSQLSvc/host:port` or `MSSQLSvc/host:instance`,
@@ -410,8 +513,10 @@ fn convert_spn_to_gssapi_format(spn: &str) -> String {
         let service = &spn[..slash_pos];
         let rest = &spn[slash_pos + 1..];
 
-        // Extract host (everything before the colon, or the whole string if no colon)
-        let host = if let Some(colon_pos) = rest.find(':') {
+        // Extract host: everything before the last colon, which starts the
+        // port or instance (an IPv6 host has colons of its own), or the whole
+        // string if there is no colon
+        let host = if let Some(colon_pos) = rest.rfind(':') {
             &rest[..colon_pos]
         } else {
             rest
@@ -437,6 +542,7 @@ mod tests {
         // but should at least not panic
         if let Ok(ctx) = result {
             assert_eq!(ctx.spn(), "MSSQLSvc/server.contoso.com:1433");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc@server.contoso.com");
             assert!(!ctx.is_complete());
         }
     }
@@ -446,7 +552,21 @@ mod tests {
         let config = IntegratedAuthConfig::with_spn("MSSQLSvc/custom:5000".to_string());
         if let Ok(ctx) = GssapiContext::new(&config, "server", 1433) {
             assert_eq!(ctx.spn(), "MSSQLSvc/custom:5000");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc/custom:5000");
         }
+    }
+
+    #[test]
+    fn the_imported_name_is_the_one_gssapi_receives() {
+        // A generated SPN is converted to service@host; an explicit one is not.
+        assert_eq!(
+            gssapi_name("MSSQLSvc/server.contoso.com:1433", false),
+            "MSSQLSvc@server.contoso.com"
+        );
+        assert_eq!(
+            gssapi_name("MSSQLSvc/server.contoso.com:1433", true),
+            "MSSQLSvc/server.contoso.com:1433"
+        );
     }
 
     #[test]
@@ -489,6 +609,66 @@ mod tests {
         }
     }
 
+    /// The mechanism gss_init_sec_context reports is named from the OID as
+    /// the library writes it, MIT's braced form or a dotted one; one without
+    /// a name is shown dotted.
+    #[test]
+    fn mechanisms_are_named_by_their_oid() {
+        let name = |oid: &str| mechanism_name(oid);
+        assert_eq!(
+            name("{ 1 2 840 113554 1 2 2 }").as_deref(),
+            Some("Kerberos")
+        );
+        // MIT's length counts the terminating NUL.
+        assert_eq!(
+            name("{ 1 2 840 113554 1 2 2 }\0").as_deref(),
+            Some("Kerberos")
+        );
+        assert_eq!(name("1.2.840.113554.1.2.2").as_deref(), Some("Kerberos"));
+        assert_eq!(name("{ 1 3 6 1 4 1 311 2 2 10 }").as_deref(), Some("NTLM"));
+        assert_eq!(name("{ 1 3 6 1 5 5 2 }").as_deref(), Some("Negotiate"));
+        // The pre-RFC 1964 Kerberos OID.
+        assert_eq!(name("{ 1 3 5 1 5 2 }").as_deref(), Some("1.3.5.1.5.2"));
+        assert_eq!(name(""), None);
+        assert_eq!(name("{ }"), None);
+    }
+
+    /// A context reports a negotiated mechanism only once the library said
+    /// which one it used.
+    #[test]
+    fn a_context_reports_no_mechanism_before_the_library_names_one() {
+        let config = IntegratedAuthConfig::new();
+        if let Ok(ctx) = GssapiContext::new(&config, "server.contoso.com", 1433) {
+            assert_eq!(ctx.negotiation(), Negotiation::default());
+        }
+    }
+
+    #[test]
+    fn http_negotiate_uses_spnego_without_delegation() {
+        // Delegation toward a web server would forward the user's TGT to it.
+        let flags = ContextPurpose::HttpNegotiate.req_flags();
+        assert_eq!(flags & GSS_C_DELEG_FLAG, 0);
+        assert_ne!(flags & GSS_C_MUTUAL_FLAG, 0);
+        let oid = unsafe { &*ContextPurpose::HttpNegotiate.mechanism() };
+        let bytes = unsafe { std::slice::from_raw_parts(oid.elements as *const u8, 6) };
+        assert_eq!(oid.length, 6);
+        assert_eq!(bytes, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]);
+        // The TDS login path keeps its existing mechanism and flags.
+        assert!(ContextPurpose::TdsLogin.mechanism().is_null());
+        assert_eq!(
+            ContextPurpose::TdsLogin.req_flags(),
+            GSS_C_MUTUAL_FLAG | GSS_C_DELEG_FLAG
+        );
+    }
+
+    #[test]
+    fn http_negotiate_targets_the_http_service() {
+        if let Ok(ctx) = GssapiContext::for_http_negotiate("adfs.contoso.com") {
+            assert_eq!(ctx.spn(), "HTTP@adfs.contoso.com");
+            assert_eq!(ctx.package_name(), "Negotiate");
+        }
+    }
+
     #[test]
     fn test_convert_spn_to_gssapi_format() {
         // Standard port-based SPN
@@ -513,6 +693,16 @@ mod tests {
         assert_eq!(
             convert_spn_to_gssapi_format("MSSQLSvc/server"),
             "MSSQLSvc@server"
+        );
+
+        // An IPv6 host keeps its colons; only the port is dropped.
+        assert_eq!(
+            convert_spn_to_gssapi_format("MSSQLSvc/::1:1433"),
+            "MSSQLSvc@::1"
+        );
+        assert_eq!(
+            convert_spn_to_gssapi_format("MSSQLSvc/fe80::1:INST"),
+            "MSSQLSvc@fe80::1"
         );
     }
 }

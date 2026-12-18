@@ -14,7 +14,11 @@
 // buffer-boundary contract without the driver manager's ANSI conversion.
 
 #include "odbc_test_fixture.h"
+#include "odbc_concurrent_test.h"
 
+#include <cstdint>
+#include <cstdio>
+#include <random>
 #include <string>
 
 namespace {
@@ -60,6 +64,183 @@ SqlTString ConnStrWith(const std::string& extra) {
     return ODBCTestUtils::ToSqlTStr(base + extra);
 }
 
+// Runs |sql| on |stmt| and returns the string value of its first column in the
+// first row, so a test can compare an information type against what the server
+// itself reports. Expects exactly that shape; a NULL reads as empty.
+std::string QueryScalarString(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString wide = ODBCTestUtils::ToSqlTStr(sql);
+    EXPECT_TRUE(SQL_SUCCEEDED(
+        SQLExecDirect(stmt, const_cast<SQLTCHAR*>(wide.c_str()), SQL_NTS)))
+        << "failed to run: " << sql;
+    EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt));
+
+    SQLTCHAR buf[1024] = {};
+    SQLLEN ind = -1;
+    EXPECT_TRUE(SQL_SUCCEEDED(
+        SQLGetData(stmt, 1, SQL_C_TCHAR, buf, sizeof(buf), &ind)));
+    SQLFreeStmt(stmt, SQL_CLOSE);
+    if (ind == SQL_NULL_DATA) return {};
+    return ODBCTestUtils::ToNarrow(SqlTString(buf));
+}
+
+// Runs |sql| on |stmt| and ignores any failure — used for best-effort fixture
+// setup and teardown, where a denied permission is an expected outcome.
+void ExecIgnore(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString wide = ODBCTestUtils::ToSqlTStr(sql);
+    SQLExecDirect(stmt, const_cast<SQLTCHAR*>(wide.c_str()), SQL_NTS);
+    SQLFreeStmt(stmt, SQL_CLOSE);
+}
+
+// Like QueryScalarString, but tolerates a query that fails or returns no row —
+// used to verify best-effort fixture setup actually took effect.
+std::string QueryScalarOrEmpty(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString wide = ODBCTestUtils::ToSqlTStr(sql);
+    std::string out;
+    if (SQL_SUCCEEDED(SQLExecDirect(stmt, const_cast<SQLTCHAR*>(wide.c_str()), SQL_NTS)) &&
+        SQLFetch(stmt) == SQL_SUCCESS) {
+        SQLTCHAR buf[1024] = {};
+        SQLLEN ind = -1;
+        if (SQL_SUCCEEDED(SQLGetData(stmt, 1, SQL_C_TCHAR, buf, sizeof(buf), &ind)) &&
+            ind != SQL_NULL_DATA) {
+            out = ODBCTestUtils::ToNarrow(SqlTString(buf));
+        }
+    }
+    SQLFreeStmt(stmt, SQL_CLOSE);
+    return out;
+}
+
+// A random suffix for this call's fixture names.
+//
+// The E2E legs share one SQL instance by design — validation-stages.yml runs
+// the Linux/ARM ODBC jobs against a single `sqlInstanceMode: shared` host with
+// no dependsOn serializing them — so a fixed fixture name would let one leg's
+// teardown (DROP DATABASE, SET SINGLE_USER WITH ROLLBACK IMMEDIATE) destroy
+// another leg's database mid-test. Drawn the same way `catalog_test.cpp` draws
+// its own: 64 random bits, not a PID or a clock reading, since concurrent CI
+// agents are separate containers that can share a PID and boot close enough
+// together to land on a similar monotonic count.
+std::string UniqueSuffix() {
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<uint64_t> dist;
+    char buf[17] = {};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(dist(gen)));
+    return std::string(buf);
+}
+
+// A login whose database principal genuinely differs between databases, plus a
+// database to observe that in.
+//
+// The catalog-invalidation tests cannot otherwise fail. USER_NAME() resolves
+// the principal of the *calling* connection, and CI connects as `sa`
+// (ODBC_TEST_UID is 'sa' on every leg) — a sysadmin maps to `dbo` in every
+// database, so both sides of the comparison read "dbo" whether or not the
+// driver invalidated anything. Creating a user for some *other* login does not
+// help either; the test has to connect as a login that is not a sysadmin.
+//
+// This login owns nothing: in master it falls back to `guest`, and in the probe
+// database it is the explicitly created user. Every step is best effort, and
+// `ok` stays false if the environment denies any of it.
+struct ProbePrincipal {
+    bool ok = false;
+    SqlTString connStr;
+    std::string database;
+    std::string login;
+    std::string userName;
+};
+
+ProbePrincipal CreateProbePrincipal(SQLHSTMT stmt) {
+    ProbePrincipal probe;
+    const ODBCTestConfig& cfg = ODBCTestConfig::Instance();
+    // The probe login's own credentials are generated here, so the suite's
+    // UID/PWD are irrelevant — which also lets this run under integrated auth,
+    // where the ambient login is typically a sysadmin and therefore dbo
+    // everywhere. What is needed is a server plus some way to name the driver.
+    if (cfg.Server().empty()) return probe;
+    if (cfg.Driver().empty() && !cfg.HasDSN()) return probe;
+
+    const std::string suffix = UniqueSuffix();
+    probe.database = "odbc_un_db_" + suffix;
+    probe.login = "odbc_un_login_" + suffix;
+    probe.userName = "odbc_un_user_" + suffix;
+    const std::string pwd = "Pr0be#" + suffix + "!aZ";
+
+    ExecIgnore(stmt, "CREATE DATABASE [" + probe.database + "]");
+    ExecIgnore(stmt, "CREATE LOGIN [" + probe.login + "] WITH PASSWORD = '" + pwd +
+                         "', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF");
+    ExecIgnore(stmt, "USE [" + probe.database + "]; CREATE USER [" + probe.userName +
+                         "] FOR LOGIN [" + probe.login + "]");
+    ExecIgnore(stmt, "USE [master]");
+
+    // Verify rather than assume: CREATE LOGIN/USER may have been denied.
+    const std::string created =
+        QueryScalarOrEmpty(stmt, "SELECT name FROM [" + probe.database +
+                                     "].sys.database_principals WHERE name = '" +
+                                     probe.userName + "'");
+    if (created != probe.userName) return probe;
+
+    // Always SQL auth: the whole point is to authenticate as something other
+    // than the ambient (sysadmin) login the suite itself connects with.
+    std::string conn = cfg.HasDSN() ? ("DSN=" + cfg.DSN() + ";")
+                                    : ("Driver={" + cfg.Driver() + "};");
+    conn += "Server=" + cfg.Server() + ";UID=" + probe.login + ";PWD=" + pwd + ";";
+    if (!cfg.TrustCert().empty()) conn += "TrustServerCertificate=" + cfg.TrustCert() + ";";
+    if (!cfg.Encrypt().empty()) conn += "Encrypt=" + cfg.Encrypt() + ";";
+    probe.connStr = ODBCTestUtils::ToSqlTStr(conn);
+    probe.ok = true;
+    return probe;
+}
+
+void DropProbePrincipal(SQLHSTMT stmt, const ProbePrincipal& probe) {
+    if (probe.database.empty()) return;
+    ExecIgnore(stmt, "USE [master]");
+    // Safe to force here only because the name is unique to this process; a
+    // shared name would roll back a concurrently-running leg's sessions.
+    ExecIgnore(stmt, "ALTER DATABASE [" + probe.database + "] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
+    ExecIgnore(stmt, "DROP DATABASE IF EXISTS [" + probe.database + "]");
+    ExecIgnore(stmt, "DROP LOGIN [" + probe.login + "]");
+}
+
+// An independent connection opened as the probe login. Frees itself, so a
+// failed EXPECT cannot leak the handles.
+struct ProbeConnection {
+    SQLHENV env = SQL_NULL_HENV;
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    SQLHSTMT stmt = SQL_NULL_HSTMT;
+
+    bool Open(const SqlTString& connStr) {
+        if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env))) return false;
+        SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION,
+                      reinterpret_cast<SQLPOINTER>(SQL_OV_ODBC3), 0);
+        if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc))) return false;
+
+        SQLTCHAR outStr[1024] = {};
+        SQLSMALLINT outLen = 0;
+        if (!SQL_SUCCEEDED(SQLDriverConnect(dbc, nullptr,
+                                            const_cast<SQLTCHAR*>(connStr.c_str()), SQL_NTS,
+                                            outStr, 1024, &outLen, SQL_DRIVER_NOPROMPT))) {
+            return false;
+        }
+        // Disconnect on a post-connect failure so `false` always means "not
+        // connected": the callers run DROP LOGIN while this object is still in
+        // scope, and SQL Server refuses to drop a login that is still logged in.
+        if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt))) {
+            SQLDisconnect(dbc);
+            return false;
+        }
+        return true;
+    }
+
+    ~ProbeConnection() {
+        if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        if (dbc != SQL_NULL_HDBC) {
+            SQLDisconnect(dbc);
+            SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+        }
+        if (env != SQL_NULL_HENV) SQLFreeHandle(SQL_HANDLE_ENV, env);
+    }
+};
+
 }  // namespace
 
 class GetInfoLiveTest : public ODBCTest {
@@ -72,6 +253,134 @@ protected:
         Connect();
     }
 };
+
+ODBC_TEST_F(GetInfoLiveTest, ActiveStatementsReportsSingleConcurrentActivity) {
+    static_assert(SQL_ACTIVE_STATEMENTS == SQL_MAX_CONCURRENT_ACTIVITIES);
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    EXPECT_EQ(1, GetInfoU16(dbc_, SQL_MAX_CONCURRENT_ACTIVITIES, &rc, &len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUSMALLINT)), len);
+}
+
+// Deliberate metadata difference: parity registry entry 37 (AB#49637).
+ODBC_TEST_F(GetInfoLiveTest, NeedLongDataLengthReflectsDriverContract) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool reference = target && std::string(target) == "msodbcsql";
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    EXPECT_EQ(reference ? "Y" : "N",
+              GetInfoString(dbc_, SQL_NEED_LONG_DATA_LEN, &rc, &len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLTCHAR)), len);
+}
+
+// Benefits-from-mock-tds: round-tripping proves unknown-length input works;
+// a mock could also assert the PLP unknown-total header and chunk boundaries.
+ODBC_TEST_F(GetInfoLiveTest, UnknownLengthLongDataStreamsInChunks) {
+    struct LongType {
+        SQLSMALLINT sql_type;
+        SQLSMALLINT c_type;
+        const char* cast;
+        bool wide;
+    };
+    for (const auto& type : {
+             LongType{SQL_LONGVARCHAR, SQL_C_CHAR, "varchar(max)", false},
+             LongType{SQL_WLONGVARCHAR, SQL_C_WCHAR, "nvarchar(max)", true},
+             LongType{SQL_LONGVARBINARY, SQL_C_BINARY, "varbinary(max)", false},
+         }) {
+        SCOPED_TRACE(type.cast);
+        std::string value = WorkerToken("long-data") + ":";
+        value.resize(60000, 'x');
+        std::vector<SQLCHAR> payload;
+        payload.reserve(value.size() * (type.wide ? 2 : 1));
+        for (unsigned char ch : value) {
+            payload.push_back(ch);
+            if (type.wide) payload.push_back(0);
+        }
+        SqlTString sql = ODBCTestUtils::ToSqlTStr(
+            std::string("SELECT CONVERT(varbinary(max), CAST(? AS ") + type.cast + "))");
+        ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        SQLLEN indicator = SQL_DATA_AT_EXEC;
+        SQLCHAR token = 0;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, type.c_type,
+                                      type.sql_type, static_cast<SQLULEN>(value.size()),
+                                      0, &token, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+        SQLPOINTER requested = nullptr;
+        ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &requested));
+        ASSERT_EQ(&token, requested);
+        for (size_t offset = 0; offset < payload.size();) {
+            const size_t remaining = payload.size() - offset;
+            const size_t count = remaining < 8192 ? remaining : 8192;
+            ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                     static_cast<SQLLEN>(count)),
+                          SQL_HANDLE_STMT, stmt_);
+            offset += count;
+        }
+        ASSERT_SQL_OK(SQLParamData(stmt_, &requested), SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+        std::vector<SQLCHAR> actual(payload.size());
+        SQLLEN length = -1;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_BINARY, actual.data(),
+                                 static_cast<SQLLEN>(actual.size()), &length),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(static_cast<SQLLEN>(payload.size()), length);
+        EXPECT_EQ(payload, actual);
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// AB#49809: SQL_DBMS_VER is a property of the session, not of whichever handle
+// currently owns the connection. msodbcsql formats it from DBC fields set at
+// login (sqlcinfo.cpp:985-1002), so it is unchanged while a statement is parked
+// in SQL_NEED_DATA. Completing the sequence afterwards proves the metadata call
+// did not disturb the parked execution.
+ODBC_TEST_F(GetInfoLiveTest, DbmsVersionIsAnsweredDuringDataAtExecution) {
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    const std::string before = GetInfoString(dbc_, SQL_DBMS_VER, &rc, &len);
+    ASSERT_EQ(SQL_SUCCESS, rc);
+    ASSERT_NE("00.00.0000", before);
+
+    SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT CAST(? AS varchar(max))");
+    ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLLEN indicator = SQL_DATA_AT_EXEC;
+    SQLCHAR token = 0;
+    // SQL_VARCHAR with ColumnSize 0 declares varchar(max), so the value streams
+    // with no known total, as in execute_test.cpp.
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
+                                   0, 0, &token, 0, &indicator),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER requested = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &requested));
+    char first[] = "dbms-";
+    ASSERT_SQL_OK(SQLPutData(stmt_, first, 5), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT during_len = -1;
+    EXPECT_EQ(before, GetInfoString(dbc_, SQL_DBMS_VER, &rc, &during_len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    EXPECT_EQ(len, during_len);
+
+    char second[] = "ver";
+    ASSERT_SQL_OK(SQLPutData(stmt_, second, 3), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &requested), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+    SQLCHAR value[16] = {0};
+    SQLLEN length = -1;
+    ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_CHAR, value, sizeof(value), &length),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(8, length);
+    EXPECT_STREQ("dbms-ver", reinterpret_cast<const char*>(value));
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+}
 
 // ===================================================================
 // Identity strings
@@ -104,29 +413,172 @@ TEST_F(GetInfoLiveTest, ServerNameIsReportedAndStable) {
     EXPECT_EQ(len, len2);
 }
 
-// SQL_USER_NAME must be answerable; the value differs by design (see below).
+// SQL_USER_NAME is the database principal — USER_NAME() — not the login the
+// connection authenticated as. The two differ for contained users, for schemas
+// owned via AUTHORIZATION, and for every integrated or Entra login, where the
+// connection string carries no UID at all.
+//
+// Benefits-from-mock-tds: the repeated read below can only show the value does
+// not drift; it cannot see whether the second SQLGetInfo went back to the
+// server, because issuing SELECT USER_NAME() twice reports the same name. A
+// byte-level mock TDS server would let this assert that exactly one request was
+// sent for two reads. Pinned meanwhile by the Rust unit test
+// `user_name_is_queried_lazily_then_served_from_the_cache`, which re-registers a
+// different answer and proves the second read never reaches the server.
 TEST_F(GetInfoLiveTest, UserNameIsReported) {
     SQLRETURN rc = SQL_ERROR;
     SQLSMALLINT len = -1;
     std::string userName = GetInfoString(dbc_, SQL_USER_NAME, &rc, &len);
     ASSERT_TRUE(SQL_SUCCEEDED(rc));
     EXPECT_EQ(static_cast<SQLSMALLINT>(userName.size() * sizeof(SQLTCHAR)), len);
+    EXPECT_FALSE(userName.empty())
+        << "a connected session always maps to a database principal";
 
-    // DIVERGENCE: msodbcsql18 reports USER_NAME() (the database user, e.g.
-    // "dbo"). It fetches that lazily on the first SQLGetInfo(SQL_USER_NAME)
-    // after login, riding along on the batch that refreshes its alias-type
-    // cache (`sqlcstr.cpp` g_szSqlUdtQuery, driven by CONN_ST_REFRESH_UDT).
-    // mssql-odbc has no such cache and no facility for issuing an internal
-    // query mid-session, so it reports the login instead. Both are non-empty
-    // for SQL authentication; integrated and token authentication legitimately
-    // yield an empty string.
-    //
-    // ODBC_TEST_CONNSTR ignores ODBC_TEST_UID, so a stale UID in the environment
-    // says nothing about how the connection actually authenticated.
-    const ODBCTestConfig& cfg = ODBCTestConfig::Instance();
-    if (!cfg.HasConnStr() && cfg.HasCredentials()) {
-        EXPECT_FALSE(userName.empty());
+    EXPECT_EQ(QueryScalarString(stmt_, "SELECT USER_NAME()"), userName);
+
+    // Cached on the connection, so repeated reads must not drift.
+    SQLSMALLINT len2 = -1;
+    EXPECT_EQ(userName, GetInfoString(dbc_, SQL_USER_NAME, &rc, &len2));
+    EXPECT_TRUE(SQL_SUCCEEDED(rc));
+    EXPECT_EQ(len, len2);
+}
+
+// The value is database-scoped, so switching catalogs through the attribute
+// must re-resolve it rather than keep reporting the old database's principal.
+//
+// Runs on a dedicated non-sysadmin connection — see CreateProbePrincipal for
+// why the suite's own `sa` connection cannot observe this at all.
+TEST_F(GetInfoLiveTest, UserNameFollowsTheCurrentCatalog) {
+    ProbePrincipal probe = CreateProbePrincipal(stmt_);
+    if (!probe.ok) {
+        DropProbePrincipal(stmt_, probe);
+        GTEST_SKIP() << "could not create a login whose principal differs by database; "
+                        "the assertions below could not fail without one";
     }
+
+    {
+        ProbeConnection probeConn;
+        if (!probeConn.Open(probe.connStr)) {
+            DropProbePrincipal(stmt_, probe);
+            GTEST_SKIP() << "probe login could not connect";
+        }
+
+        SQLRETURN rc = SQL_ERROR;
+        std::string before = GetInfoString(probeConn.dbc, SQL_USER_NAME, &rc, nullptr);
+        EXPECT_TRUE(SQL_SUCCEEDED(rc));
+
+        SqlTString target = ODBCTestUtils::ToSqlTStr(probe.database);
+        EXPECT_TRUE(SQL_SUCCEEDED(SQLSetConnectAttr(probeConn.dbc, SQL_ATTR_CURRENT_CATALOG,
+                                                    const_cast<SQLTCHAR*>(target.c_str()),
+                                                    SQL_NTS)))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, probeConn.dbc);
+
+        std::string serverTruth = QueryScalarOrEmpty(probeConn.stmt, "SELECT USER_NAME()");
+        std::string afterSwitch = GetInfoString(probeConn.dbc, SQL_USER_NAME, &rc, nullptr);
+        EXPECT_TRUE(SQL_SUCCEEDED(rc));
+        EXPECT_EQ(serverTruth, afterSwitch);
+        EXPECT_EQ(probe.userName, afterSwitch);
+        // The discriminating assertion: only a driver that actually invalidated
+        // its cache can report the new database's principal.
+        EXPECT_NE(before, afterSwitch);
+    }
+
+    DropProbePrincipal(stmt_, probe);
+}
+
+// The same invalidation has to hold for a USE the driver did not issue: the
+// server reports it with an ENVCHANGE, which is exactly what msodbcsql keys its
+// own refresh on (sqlctokn.cpp ENV_DATABASE -> CONN_ST_REFRESH_UDT).
+TEST_F(GetInfoLiveTest, UserNameFollowsARawUseStatement) {
+    ProbePrincipal probe = CreateProbePrincipal(stmt_);
+    if (!probe.ok) {
+        DropProbePrincipal(stmt_, probe);
+        GTEST_SKIP() << "could not create a login whose principal differs by database; "
+                        "the assertions below could not fail without one";
+    }
+
+    {
+        ProbeConnection probeConn;
+        if (!probeConn.Open(probe.connStr)) {
+            DropProbePrincipal(stmt_, probe);
+            GTEST_SKIP() << "probe login could not connect";
+        }
+
+        SQLRETURN rc = SQL_ERROR;
+        std::string before = GetInfoString(probeConn.dbc, SQL_USER_NAME, &rc, nullptr);
+        EXPECT_TRUE(SQL_SUCCEEDED(rc));
+
+        ExecIgnore(probeConn.stmt, "USE [" + probe.database + "]");
+
+        std::string serverTruth = QueryScalarOrEmpty(probeConn.stmt, "SELECT USER_NAME()");
+        std::string afterUse = GetInfoString(probeConn.dbc, SQL_USER_NAME, &rc, nullptr);
+        EXPECT_TRUE(SQL_SUCCEEDED(rc));
+        EXPECT_EQ(serverTruth, afterUse);
+        EXPECT_EQ(probe.userName, afterUse);
+        EXPECT_NE(before, afterUse)
+            << "a USE the driver did not issue must still invalidate the cache";
+    }
+
+    DropProbePrincipal(stmt_, probe);
+}
+
+// The lookup is internal: it must not leave records on the connection for the
+// application to trip over. msodbcsql runs it on its hidden driver statement
+// and frees any records with it.
+TEST_F(GetInfoLiveTest, UserNameLeavesNoDiagnostics) {
+    SQLRETURN rc = SQL_ERROR;
+    GetInfoString(dbc_, SQL_USER_NAME, &rc, nullptr);
+    ASSERT_EQ(SQL_SUCCESS, rc) << "a plain read must not even warn";
+
+    SQLWCHAR state[6] = {};
+    SQLINTEGER native = 0;
+    SQLWCHAR message[256] = {};
+    SQLSMALLINT messageLen = 0;
+    EXPECT_EQ(SQL_NO_DATA, SQLGetDiagRecW(SQL_HANDLE_DBC, dbc_, 1, state, &native,
+                                          message, 256, &messageLen));
+}
+
+// An open transaction is not a reason to refuse: msodbcsql only sidesteps the
+// connection when it is *busy*, and runs the lookup inline otherwise.
+TEST_F(GetInfoLiveTest, UserNameIsReportedInsideAnOpenTransaction) {
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLSetConnectAttr(
+        dbc_, SQL_ATTR_AUTOCOMMIT,
+        reinterpret_cast<SQLPOINTER>(SQL_AUTOCOMMIT_OFF), 0)));
+
+    // Opens the transaction; the cursor is drained so the connection is idle.
+    EXPECT_EQ("1", QueryScalarString(stmt_, "SELECT CAST(1 AS VARCHAR(1))"));
+
+    SQLRETURN rc = SQL_ERROR;
+    std::string userName = GetInfoString(dbc_, SQL_USER_NAME, &rc, nullptr);
+    EXPECT_TRUE(SQL_SUCCEEDED(rc));
+    EXPECT_EQ(QueryScalarString(stmt_, "SELECT USER_NAME()"), userName);
+
+    EXPECT_TRUE(SQL_SUCCEEDED(SQLEndTran(SQL_HANDLE_DBC, dbc_, SQL_ROLLBACK)));
+    EXPECT_TRUE(SQL_SUCCEEDED(SQLSetConnectAttr(
+        dbc_, SQL_ATTR_AUTOCOMMIT,
+        reinterpret_cast<SQLPOINTER>(SQL_AUTOCOMMIT_ON), 0)));
+}
+
+// Truncation follows the same contract as every other string information type:
+// 01004, a NUL-terminated partial value, and the full length still reported.
+TEST_F(GetInfoLiveTest, UserNameTruncatesWithTheFullLengthReported) {
+    // Establish the expected length with SQLGetInfoW itself. The narrow value
+    // from GetInfoString is UTF-8 on Unix, whose byte count is not the UTF-16
+    // count SQLGetInfoW reports — "análisis" is 9 UTF-8 bytes but 8 UTF-16
+    // units — so deriving one from the other fails for a non-ASCII principal.
+    SQLSMALLINT fullLen = -1;
+    ASSERT_TRUE(SQL_SUCCEEDED(
+        SQLGetInfoW(dbc_, SQL_USER_NAME, nullptr, 0, &fullLen)));
+    ASSERT_GE(fullLen, static_cast<SQLSMALLINT>(2 * sizeof(SQLWCHAR)))
+        << "need a value long enough to truncate";
+
+    SQLWCHAR buf[2] = {0xFFFF, 0xFFFF};
+    SQLSMALLINT len = -1;
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO,
+              SQLGetInfoW(dbc_, SQL_USER_NAME, buf, sizeof(buf), &len));
+    EXPECT_EQ(fullLen, len);
+    EXPECT_EQ(0, buf[1]) << "the partial value must still be terminated";
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "01004");
 }
 
 // SQL_DATA_SOURCE_NAME is empty for a DSN-less connection and the DSN otherwise.
@@ -459,6 +911,304 @@ TEST_F(GetInfoLiveTest, WorkItem48149CapabilitiesDescribeThisDriver) {
     }
 }
 
+// AB#47996: conversion-support masks. Values from msodbcsql's
+// `SQLGetInfoTable` (`sqlcinfo.cpp`), assembled from the same `SQL_CVT_*`
+// groupings the classic driver uses. Compared against retail 18.6.2.1.
+TEST_F(GetInfoLiveTest, WorkItem47996ConversionMasksMatchMsodbcsql) {
+    constexpr SQLUINTEGER kBinaryCvt = SQL_CVT_BINARY | SQL_CVT_VARBINARY;
+    constexpr SQLUINTEGER kIntCvt =
+        SQL_CVT_BIGINT | SQL_CVT_INTEGER | SQL_CVT_SMALLINT | SQL_CVT_TINYINT;
+    constexpr SQLUINTEGER kFloatCvt = SQL_CVT_FLOAT | SQL_CVT_REAL;
+    constexpr SQLUINTEGER kWCharCvt = SQL_CVT_WCHAR | SQL_CVT_WVARCHAR;
+    constexpr SQLUINTEGER kCharCvt = SQL_CVT_CHAR | SQL_CVT_VARCHAR;
+    constexpr SQLUINTEGER kNumericCvt = SQL_CVT_DECIMAL | SQL_CVT_NUMERIC;
+    constexpr SQLUINTEGER kTextCvt = SQL_CVT_LONGVARCHAR | SQL_CVT_WLONGVARCHAR;
+    constexpr SQLUINTEGER kCharSpt = kBinaryCvt | kIntCvt | kFloatCvt | kCharCvt |
+                                     kWCharCvt | SQL_CVT_DECIMAL | SQL_CVT_BIT |
+                                     kNumericCvt | SQL_CVT_TIMESTAMP | kTextCvt |
+                                     SQL_CVT_LONGVARBINARY | SQL_CVT_GUID;
+    constexpr SQLUINTEGER kBinarySpt = kBinaryCvt | kIntCvt | kCharCvt | kWCharCvt |
+                                       SQL_CVT_LONGVARBINARY | kNumericCvt;
+    constexpr SQLUINTEGER kNumberSpt = kBinaryCvt | kIntCvt | kFloatCvt | kCharCvt |
+                                       kWCharCvt | SQL_CVT_DECIMAL | SQL_CVT_BIT |
+                                       kNumericCvt;
+    constexpr SQLUINTEGER kApxnumSpt = kIntCvt | kFloatCvt | kCharCvt | kWCharCvt |
+                                       SQL_CVT_DECIMAL | SQL_CVT_BIT | kNumericCvt;
+    constexpr SQLUINTEGER kBitSpt = kBinaryCvt | kIntCvt | kFloatCvt | kCharCvt |
+                                    kWCharCvt | SQL_CVT_BIT | kNumericCvt;
+    constexpr SQLUINTEGER kGuidSpt = kCharCvt | kWCharCvt | SQL_CVT_GUID;
+    constexpr SQLUINTEGER kLongVarcharSpt = kCharCvt | kWCharCvt | kTextCvt;
+    constexpr SQLUINTEGER kLongVarbinarySpt = kBinaryCvt | SQL_CVT_LONGVARBINARY;
+    constexpr SQLUINTEGER kTimestampSpt =
+        kBinaryCvt | kCharCvt | kWCharCvt | SQL_CVT_TIMESTAMP;
+
+    struct Case { SQLUSMALLINT infoType; SQLUINTEGER expected; const char* name; };
+    const Case cases[] = {
+        {SQL_CONVERT_BIGINT, kNumberSpt, "SQL_CONVERT_BIGINT"},
+        {SQL_CONVERT_BINARY, kBinarySpt, "SQL_CONVERT_BINARY"},
+        {SQL_CONVERT_BIT, kBitSpt, "SQL_CONVERT_BIT"},
+        {SQL_CONVERT_CHAR, kCharSpt, "SQL_CONVERT_CHAR"},
+        {SQL_CONVERT_DECIMAL, kNumberSpt, "SQL_CONVERT_DECIMAL"},
+        {SQL_CONVERT_FLOAT, kApxnumSpt, "SQL_CONVERT_FLOAT"},
+        {SQL_CONVERT_GUID, kGuidSpt, "SQL_CONVERT_GUID"},
+        {SQL_CONVERT_INTEGER, kNumberSpt, "SQL_CONVERT_INTEGER"},
+        {SQL_CONVERT_LONGVARBINARY, kLongVarbinarySpt, "SQL_CONVERT_LONGVARBINARY"},
+        {SQL_CONVERT_LONGVARCHAR, kLongVarcharSpt, "SQL_CONVERT_LONGVARCHAR"},
+        {SQL_CONVERT_NUMERIC, kNumberSpt, "SQL_CONVERT_NUMERIC"},
+        {SQL_CONVERT_REAL, kApxnumSpt, "SQL_CONVERT_REAL"},
+        {SQL_CONVERT_SMALLINT, kNumberSpt, "SQL_CONVERT_SMALLINT"},
+        {SQL_CONVERT_TIMESTAMP, kTimestampSpt, "SQL_CONVERT_TIMESTAMP"},
+        {SQL_CONVERT_TINYINT, kNumberSpt, "SQL_CONVERT_TINYINT"},
+        {SQL_CONVERT_VARBINARY, kBinarySpt, "SQL_CONVERT_VARBINARY"},
+        {SQL_CONVERT_VARCHAR, kCharSpt, "SQL_CONVERT_VARCHAR"},
+        {SQL_CONVERT_WCHAR, kCharSpt, "SQL_CONVERT_WCHAR"},
+        {SQL_CONVERT_WVARCHAR, kCharSpt, "SQL_CONVERT_WVARCHAR"},
+        {SQL_CONVERT_WLONGVARCHAR, kLongVarcharSpt, "SQL_CONVERT_WLONGVARCHAR"},
+        {SQL_CONVERT_DATE, 0u, "SQL_CONVERT_DATE"},
+        {SQL_CONVERT_DOUBLE, 0u, "SQL_CONVERT_DOUBLE"},
+        {SQL_CONVERT_TIME, 0u, "SQL_CONVERT_TIME"},
+        {SQL_CONVERT_INTERVAL_DAY_TIME, 0u, "SQL_CONVERT_INTERVAL_DAY_TIME"},
+        {SQL_CONVERT_INTERVAL_YEAR_MONTH, 0u, "SQL_CONVERT_INTERVAL_YEAR_MONTH"},
+    };
+
+    for (const Case& c : cases) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(c.expected, GetInfoU32(dbc_, c.infoType, &rc, &len)) << c.name;
+        EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len) << c.name;
+    }
+}
+
+// AB#47996: supported-SQL, driver, and limit masks that carry a `SQLUINTEGER`.
+TEST_F(GetInfoLiveTest, WorkItem47996U32ValuesMatchMsodbcsql) {
+    struct Case { SQLUSMALLINT infoType; SQLUINTEGER expected; const char* name; };
+    const Case cases[] = {
+        {SQL_AGGREGATE_FUNCTIONS, SQL_AF_ALL, "SQL_AGGREGATE_FUNCTIONS"},
+        {SQL_CREATE_TABLE, SQL_CT_CREATE_TABLE, "SQL_CREATE_TABLE"},
+        {SQL_DROP_TABLE, SQL_DT_DROP_TABLE, "SQL_DROP_TABLE"},
+        {SQL_DROP_VIEW, SQL_DV_DROP_VIEW, "SQL_DROP_VIEW"},
+        {SQL_CREATE_SCHEMA, SQL_CS_CREATE_SCHEMA | SQL_CS_AUTHORIZATION,
+         "SQL_CREATE_SCHEMA"},
+        {SQL_INDEX_KEYWORDS, SQL_IK_ALL, "SQL_INDEX_KEYWORDS"},
+        {SQL_INSERT_STATEMENT,
+         SQL_IS_INSERT_LITERALS | SQL_IS_INSERT_SEARCHED | SQL_IS_SELECT_INTO,
+         "SQL_INSERT_STATEMENT"},
+        {SQL_INFO_SCHEMA_VIEWS,
+         SQL_ISV_CHECK_CONSTRAINTS | SQL_ISV_COLUMN_DOMAIN_USAGE |
+             SQL_ISV_COLUMN_PRIVILEGES | SQL_ISV_COLUMNS |
+             SQL_ISV_CONSTRAINT_COLUMN_USAGE | SQL_ISV_CONSTRAINT_TABLE_USAGE |
+             SQL_ISV_DOMAIN_CONSTRAINTS | SQL_ISV_DOMAINS | SQL_ISV_KEY_COLUMN_USAGE |
+             SQL_ISV_REFERENTIAL_CONSTRAINTS | SQL_ISV_SCHEMATA |
+             SQL_ISV_TABLE_CONSTRAINTS | SQL_ISV_TABLE_PRIVILEGES | SQL_ISV_TABLES |
+             SQL_ISV_VIEW_COLUMN_USAGE | SQL_ISV_VIEW_TABLE_USAGE | SQL_ISV_VIEWS,
+         "SQL_INFO_SCHEMA_VIEWS"},
+        {SQL_STANDARD_CLI_CONFORMANCE, SQL_SCC_ISO92_CLI,
+         "SQL_STANDARD_CLI_CONFORMANCE"},
+        {SQL_MAX_INDEX_SIZE, 900u, "SQL_MAX_INDEX_SIZE"},
+        {SQL_ALTER_DOMAIN, 0u, "SQL_ALTER_DOMAIN"},
+        {SQL_CREATE_DOMAIN, 0u, "SQL_CREATE_DOMAIN"},
+        {SQL_DROP_SCHEMA, 0u, "SQL_DROP_SCHEMA"},
+        {SQL_DATETIME_LITERALS, 0u, "SQL_DATETIME_LITERALS"},
+        {SQL_CREATE_VIEW, SQL_CV_CREATE_VIEW | SQL_CV_CHECK_OPTION, "SQL_CREATE_VIEW"},
+        // Zero-mask capability types msodbcsql still answers.
+        {SQL_CREATE_CHARACTER_SET, 0u, "SQL_CREATE_CHARACTER_SET"},
+        {SQL_CREATE_COLLATION, 0u, "SQL_CREATE_COLLATION"},
+        {SQL_CREATE_TRANSLATION, 0u, "SQL_CREATE_TRANSLATION"},
+        {SQL_DROP_ASSERTION, 0u, "SQL_DROP_ASSERTION"},
+        {SQL_DROP_CHARACTER_SET, 0u, "SQL_DROP_CHARACTER_SET"},
+        {SQL_DROP_COLLATION, 0u, "SQL_DROP_COLLATION"},
+        {SQL_DROP_DOMAIN, 0u, "SQL_DROP_DOMAIN"},
+        {SQL_DROP_TRANSLATION, 0u, "SQL_DROP_TRANSLATION"},
+        // SQL-92 capability masks.
+        {SQL_SQL92_GRANT, SQL_SG_WITH_GRANT_OPTION, "SQL_SQL92_GRANT"},
+        {SQL_SQL92_REVOKE, SQL_SR_GRANT_OPTION_FOR, "SQL_SQL92_REVOKE"},
+        {SQL_SQL92_PREDICATES,
+         SQL_SP_BETWEEN | SQL_SP_COMPARISON | SQL_SP_EXISTS | SQL_SP_IN |
+             SQL_SP_ISNOTNULL | SQL_SP_ISNULL | SQL_SP_LIKE |
+             SQL_SP_QUANTIFIED_COMPARISON,
+         "SQL_SQL92_PREDICATES"},
+        {SQL_SQL92_RELATIONAL_JOIN_OPERATORS,
+         SQL_SRJO_CROSS_JOIN | SQL_SRJO_FULL_OUTER_JOIN | SQL_SRJO_INNER_JOIN |
+             SQL_SRJO_LEFT_OUTER_JOIN | SQL_SRJO_RIGHT_OUTER_JOIN | SQL_SRJO_UNION_JOIN,
+         "SQL_SQL92_RELATIONAL_JOIN_OPERATORS"},
+        {SQL_SQL92_ROW_VALUE_CONSTRUCTOR,
+         SQL_SRVC_VALUE_EXPRESSION | SQL_SRVC_NULL | SQL_SRVC_DEFAULT |
+             SQL_SRVC_ROW_SUBQUERY,
+         "SQL_SQL92_ROW_VALUE_CONSTRUCTOR"},
+        {SQL_SQL92_STRING_FUNCTIONS, SQL_SSF_LOWER | SQL_SSF_UPPER,
+         "SQL_SQL92_STRING_FUNCTIONS"},
+        {SQL_SQL92_VALUE_EXPRESSIONS,
+         SQL_SVE_CASE | SQL_SVE_CAST | SQL_SVE_COALESCE | SQL_SVE_NULLIF,
+         "SQL_SQL92_VALUE_EXPRESSIONS"},
+        {SQL_SQL92_DATETIME_FUNCTIONS, 0u, "SQL_SQL92_DATETIME_FUNCTIONS"},
+        {SQL_SQL92_FOREIGN_KEY_DELETE_RULE, 0u, "SQL_SQL92_FOREIGN_KEY_DELETE_RULE"},
+        {SQL_SQL92_FOREIGN_KEY_UPDATE_RULE, 0u, "SQL_SQL92_FOREIGN_KEY_UPDATE_RULE"},
+        {SQL_SQL92_NUMERIC_VALUE_FUNCTIONS, 0u, "SQL_SQL92_NUMERIC_VALUE_FUNCTIONS"},
+    };
+
+    for (const Case& c : cases) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(c.expected, GetInfoU32(dbc_, c.infoType, &rc, &len)) << c.name;
+        EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len) << c.name;
+    }
+}
+
+// AB#47996: capability-ledger values that describe this driver rather than
+// msodbcsql. Async is unimplemented (`SQL_ASYNC_MODE = SQL_AM_NONE`), so no
+// async statements are advertised; the interface conformance is 0, not the
+// Level 2 msodbcsql claims, because the Core set itself is not fully met
+// (`SQLGetCursorName`/`SQLSetCursorName` are unimplemented) let alone the Level
+// 2 `SQLSetPos`/`SQLBulkOperations` surface. Both intentionally diverge from
+// retail, so the comparison leg is skipped.
+TEST_F(GetInfoLiveTest, WorkItem47996CapabilitiesDescribeThisDriver) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    struct Case { SQLUSMALLINT infoType; SQLUINTEGER expected; const char* name; };
+    const Case cases[] = {
+        {SQL_MAX_ASYNC_CONCURRENT_STATEMENTS, 0u,
+         "SQL_MAX_ASYNC_CONCURRENT_STATEMENTS"},
+        {SQL_ODBC_INTERFACE_CONFORMANCE, 0u,
+         "SQL_ODBC_INTERFACE_CONFORMANCE"},
+        // SQLSetPos is unimplemented (planned Phase 10), so this driver
+        // advertises no positioned operations or lock types, unlike retail.
+        {SQL_POS_OPERATIONS, 0u, "SQL_POS_OPERATIONS"},
+        {SQL_LOCK_TYPES, 0u, "SQL_LOCK_TYPES"},
+    };
+
+    for (const Case& c : cases) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(c.expected, GetInfoU32(dbc_, c.infoType, &rc, &len)) << c.name;
+        EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len) << c.name;
+    }
+}
+
+// AB#49810: SQL_GETDATA_EXTENSIONS. msodbcsql adds SQL_GD_ANY_COLUMN,
+// SQL_GD_ANY_ORDER and SQL_GD_BOUND only when SQL_COPT_SS_GETDATA_EXTENSIONS is
+// set (sqlcinfo.cpp:784-800), which defaults off, so by default neither driver
+// claims them, under ODBC 3.8 or 3.0.
+TEST_F(GetInfoLiveTest, GetDataExtensionsLeaveTheOptInBitsClear) {
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    const SQLUINTEGER optIn = SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND;
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len) & optIn);
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
+// This driver implements no SQL_GD_* extension, so it reports 0 under both ODBC
+// versions; the GetDataExtensions* tests in get_data_test.cpp show each
+// refusal. msodbcsql reports SQL_GD_BLOCK, plus SQL_GD_OUTPUT_PARAMS for an
+// ODBC 3.8 application, which this driver lacks (capability ledger in
+// docs/sql-get-info-plan.md), so the msodbcsql run is skipped.
+TEST_F(GetInfoLiveTest, GetDataExtensionsDescribeThisDriver) {
+    SKIP_IF_COMPARING_MSODBCSQL();
+
+    ProbeConnection odbc3;
+    ASSERT_TRUE(odbc3.Open(ODBCTestUtils::BuildConnectionString()))
+        << "ODBC 3.0 connection failed: "
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, odbc3.dbc);
+
+    for (SQLHDBC dbc : {static_cast<SQLHDBC>(dbc_), odbc3.dbc}) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(0u, GetInfoU32(dbc, SQL_GETDATA_EXTENSIONS, &rc, &len));
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUINTEGER)), len);
+    }
+}
+
+// AB#47996: information types that carry a `SQLUSMALLINT`.
+TEST_F(GetInfoLiveTest, WorkItem47996U16ValuesMatchMsodbcsql) {
+    struct Case { SQLUSMALLINT infoType; SQLUSMALLINT expected; const char* name; };
+    const Case cases[] = {
+        {SQL_ACTIVE_ENVIRONMENTS, 0, "SQL_ACTIVE_ENVIRONMENTS"},
+        {SQL_FILE_USAGE, SQL_FILE_NOT_SUPPORTED, "SQL_FILE_USAGE"},
+        {SQL_CATALOG_LOCATION, SQL_QL_START, "SQL_CATALOG_LOCATION"},
+        {SQL_NON_NULLABLE_COLUMNS, SQL_NNC_NON_NULL, "SQL_NON_NULLABLE_COLUMNS"},
+        {SQL_MAX_CURSOR_NAME_LEN, 128, "SQL_MAX_CURSOR_NAME_LEN"},
+        {SQL_MAX_PROCEDURE_NAME_LEN, 134, "SQL_MAX_PROCEDURE_NAME_LEN"},
+        // AB#49811: deprecated ODBC 2.x identifier, a static entry in msodbcsql.
+        {SQL_ODBC_SAG_CLI_CONFORMANCE, SQL_OSCC_NOT_COMPLIANT, "SQL_ODBC_SAG_CLI_CONFORMANCE"},
+    };
+
+    for (const Case& c : cases) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(c.expected, GetInfoU16(dbc_, c.infoType, &rc, &len)) << c.name;
+        EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLUSMALLINT)), len) << c.name;
+    }
+}
+
+// AB#47996: information types that carry a one-character `Y`/`N` string.
+TEST_F(GetInfoLiveTest, WorkItem47996StringValuesMatchMsodbcsql) {
+    struct Case { SQLUSMALLINT infoType; const char* expected; const char* name; };
+    const Case cases[] = {
+        {SQL_ROW_UPDATES, "N", "SQL_ROW_UPDATES"},
+        {SQL_MAX_ROW_SIZE_INCLUDES_LONG, "N", "SQL_MAX_ROW_SIZE_INCLUDES_LONG"},
+        {SQL_INTEGRITY, "Y", "SQL_INTEGRITY"},
+    };
+
+    for (const Case& c : cases) {
+        SQLRETURN rc = SQL_ERROR;
+        SQLSMALLINT len = -1;
+        EXPECT_EQ(c.expected, GetInfoString(dbc_, c.infoType, &rc, &len)) << c.name;
+        EXPECT_EQ(SQL_SUCCESS, rc) << c.name;
+        EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLTCHAR)), len) << c.name;
+    }
+}
+
+// AB#47996: `SQL_COLLATION_SEQ` names three server code pages (1252, 850, 437)
+// derived from the database collation and is empty for every other. Expected is
+// computed from the connected database's code page so the assertion holds on
+// any server collation, and the compare leg pins it against retail.
+TEST_F(GetInfoLiveTest, WorkItem47996CollationSeqMatchesServerCodePage) {
+    SQLHSTMT stmt = SQL_NULL_HANDLE;
+    ASSERT_EQ(SQL_SUCCESS, SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &stmt));
+    const SqlTString query = ODBCTestUtils::ToSqlTStr(
+        "SELECT COLLATIONPROPERTY(CAST(DATABASEPROPERTYEX(DB_NAME(),'Collation')"
+        " AS nvarchar(128)),'CodePage')");
+    ASSERT_EQ(SQL_SUCCESS,
+              SQLExecDirect(stmt, const_cast<SQLTCHAR*>(query.c_str()), SQL_NTS));
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt));
+    SQLINTEGER codePage = 0;
+    SQLLEN ind = 0;
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLGetData(stmt, 1, SQL_C_SLONG, &codePage,
+                                         sizeof(codePage), &ind)));
+    SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+
+    const char* expected = "";
+    if (codePage == 1252) {
+        expected = "ISO 8859-1";
+    } else if (codePage == 850) {
+        expected = "Code page 850";
+    } else if (codePage == 437) {
+        expected = "Code page 437";
+    }
+
+    SQLRETURN rc = SQL_ERROR;
+    SQLSMALLINT len = -1;
+    EXPECT_EQ(expected, GetInfoString(dbc_, SQL_COLLATION_SEQ, &rc, &len));
+    EXPECT_EQ(SQL_SUCCESS, rc);
+}
+
 TEST_F(GetInfoLiveTest, DatabaseNameMatchesCurrentCatalog) {
     SQLRETURN rc = SQL_ERROR;
     std::string database = GetInfoString(dbc_, SQL_DATABASE_NAME, &rc, nullptr);
@@ -583,9 +1333,15 @@ TEST_F(GetInfoLiveTest, SuccessfulCallClearsPreviousDiagnostic) {
 }
 
 // SQLGetInfo must work while a cursor is open on a non-MARS connection, and
-// must leave that cursor usable. mssql-odbc satisfies this by answering from
-// state captured at login; msodbcsql spawns a second connection for its own
-// lazy lookup rather than disturbing the busy one (sqlccmd.cpp, bug #656241).
+// must leave that cursor usable.
+//
+// This is the *unprimed* case: nothing has asked for SQL_USER_NAME before the
+// cursor is opened, so the driver has no cached principal and the connection is
+// busy. mssql-odbc reports the empty string there; msodbcsql spawns a second
+// connection to run its lookup rather than disturb the busy one (sqlccmd.cpp
+// RefreshShilohUDTCache, bug #656241) and reports the real name. The shared
+// contract — and what this test pins — is that neither may fail and neither may
+// touch the cursor. The value divergence is recorded in docs/sql-get-info-plan.md.
 TEST_F(GetInfoLiveTest, WorksWithAnOpenCursorAndLeavesItUsable) {
     ExecDirect("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3");
     ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));

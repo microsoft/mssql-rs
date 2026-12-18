@@ -41,12 +41,6 @@ steps:
       displayName: "Print Linux Agent info"
 
     - script: |
-        # This causes unexpected failures in APT package installation.
-        sudo systemctl disable unattended-upgrades || true
-      displayName: "Disable unattended upgrades"
-      continueOnError: true
-
-    - script: |
         scripts/install-deps.sh ${{ parameters.installdepsparams }}
       displayName: "Install linux dependencies"
 
@@ -65,43 +59,70 @@ steps:
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
+      set -euo pipefail
+      PYTHON_BIN=""
+      if command -v python >/dev/null 2>&1; then
+        PYTHON_BIN="python"
+      else
+        bash .pipeline/scripts/ensure-macos-brew-pkg.sh python
+        PYTHON_PREFIX="$(brew --prefix python)"
+        if [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/bin/python3" ]; then
+          PYTHON_BIN="${PYTHON_PREFIX}/bin/python3"
+        elif [ -n "$PYTHON_PREFIX" ] && [ -x "${PYTHON_PREFIX}/libexec/bin/python" ]; then
+          PYTHON_BIN="${PYTHON_PREFIX}/libexec/bin/python"
+        else
+          echo "##[error]Homebrew python executable not found under prefix: '${PYTHON_PREFIX}'" >&2
+          exit 1
+        fi
+      fi
+      # Isolate off-PATH Homebrew fallbacks and on-PATH PEP 668 externally-managed
+      # interpreters in a job-local venv so `pip install pipenv` and downstream steps
+      # succeed without `--break-system-packages`.
+      if [ "$PYTHON_BIN" != "python" ] || "$PYTHON_BIN" -c "import os, sys, sysconfig; stdlib = sysconfig.get_path('stdlib') or ''; sys.exit(0 if (sys.prefix == sys.base_prefix and os.path.exists(os.path.join(stdlib, 'EXTERNALLY-MANAGED'))) else 1)"; then
+        PYTHON_VENV="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}/macos-python-venv"
+        "$PYTHON_BIN" -m venv "$PYTHON_VENV"
+        export PATH="${PYTHON_VENV}/bin:${PATH}"
+      fi
       python --version
       pip --version && pip install pipenv
-      if [ -z "$PYTHON_HOME" ]; then
-        export PYTHON_HOME=$(python -c "import sys; print(sys.prefix)")
+      if [ -z "${PYTHON_HOME:-}" ]; then
+        export PYTHON_HOME="$(python -c "import sys; print(sys.prefix)")"
       fi
-      echo $PYTHON_HOME
-      if ! command -v python &> /dev/null; then
-        brew install python
-      fi
+      echo "$PYTHON_HOME"
 
-      # Install Kerberos (krb5) for GSSAPI support
-      brew install krb5
-      echo "##vso[task.setvariable variable=PATH]$(brew --prefix krb5)/bin:$PATH"
-      echo "##vso[task.setvariable variable=LDFLAGS]-L$(brew --prefix krb5)/lib"
-      echo "##vso[task.setvariable variable=CPPFLAGS]-I$(brew --prefix krb5)/include"
-      echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]$(brew --prefix krb5)/lib/pkgconfig"
+      # Reuse pre-installed Kerberos (krb5) for GSSAPI support; avoid source upgrades on Intel macOS.
+      bash .pipeline/scripts/ensure-macos-brew-pkg.sh krb5
+      KRB5_PREFIX="$(brew --prefix krb5)"
+      if [ -z "$KRB5_PREFIX" ] || [ ! -d "$KRB5_PREFIX" ]; then
+        echo "##[error]Homebrew krb5 prefix not found: '${KRB5_PREFIX}'" >&2
+        exit 1
+      fi
+      echo "##vso[task.setvariable variable=PATH]${KRB5_PREFIX}/bin:${PATH}"
+      echo "##vso[task.setvariable variable=LDFLAGS]-L${KRB5_PREFIX}/lib"
+      echo "##vso[task.setvariable variable=CPPFLAGS]-I${KRB5_PREFIX}/include"
+      echo "##vso[task.setvariable variable=PKG_CONFIG_PATH]${KRB5_PREFIX}/lib/pkgconfig"
 
       # Install Rustup
       .pipeline/scripts/install-rustup.sh
     displayName: "Install MacOS dependencies"
 
-  - script: |
-      # Install fnm (Fast Node Manager)
-      curl -fsSL https://fnm.vercel.app/install | bash
-      # This is a workaround for the fact that the PATH variable is not updated in the same shell.
-      echo "##vso[task.setvariable variable=PATH;isOutput=false]$HOME/.local/share/fnm:$PATH"
-      export FNM_PATH="$HOME/.local/share/fnm"
-      export PATH="$FNM_PATH:$PATH"
-      eval "`fnm env`"
-      # Install Node.js 20
-      fnm install 20
-      fnm use 20
-      # Install yarn globally
-      npm install --global yarn
-      # Enable corepack for yarn v4 support
-      corepack enable
-    displayName: "Install JS dependencies for MacOS"
+  - ${{ if eq(parameters.enableJsDeps, true) }}:
+    - script: |
+        # Install fnm (Fast Node Manager)
+        curl -fsSL https://fnm.vercel.app/install | bash
+        # This is a workaround for the fact that the PATH variable is not updated in the same shell.
+        echo "##vso[task.setvariable variable=PATH;isOutput=false]$HOME/.local/share/fnm:$PATH"
+        export FNM_PATH="$HOME/.local/share/fnm"
+        export PATH="$FNM_PATH:$PATH"
+        eval "`fnm env`"
+        # Install Node.js 20
+        fnm install 20
+        fnm use 20
+        # Install yarn globally
+        npm install --global yarn
+        # Enable corepack for yarn v4 support
+        corepack enable
+      displayName: "Install JS dependencies for MacOS"
 
 - ${{ if eq(parameters.osType, 'Windows') }}:
   

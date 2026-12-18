@@ -16,18 +16,19 @@ use crate::api::output_params::write_back_output_params;
 use mssql_tds::connection::tds_client::{ResultSet, StatementResult};
 
 use super::close_cursor::reset_cursor_state;
-use super::ird::populate_ird;
+use super::ird::{clear_ird_classification, populate_ird};
+use crate::api::exec_common::{is_continued_statement_error, post_claim_error};
 use crate::api::odbc_types::{
     SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SqlHandle,
     SqlReturn,
 };
 use crate::api::sqlstate::{
-    ERR_CONNECTION_BUSY, ERR_NO_ACTIVE_TDS_CLIENT, SQLSTATE_HY000, post_diag, post_tds_error,
-    post_tds_info_messages,
+    SQLSTATE_HY000, post_tds_error, post_tds_error_with_info, post_tds_info_messages,
 };
 use crate::error::free_errors;
 use crate::error::post_sql_error;
-use crate::handles::stmt::STMT_STATE_CURSOR_OPEN;
+use crate::handles::stmt::{STMT_STATE_CURSOR_OPEN, StmtState};
+use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
 /// Advances to the next result set on a statement.
@@ -35,10 +36,12 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 /// # Safety
 /// `statement_handle` must be a valid `StmtHandle` or null.
 pub(crate) unsafe fn sql_more_results(statement_handle: SqlHandle) -> SqlReturn {
-    debug!(?statement_handle, "SQLMoreResults called");
-    crate::ffi_entry!("SQLMoreResults", unsafe {
-        sql_more_results_impl(statement_handle)
-    })
+    crate::ffi_entry!(
+        "SQLMoreResults",
+        statement_handle,
+        debug!(?statement_handle, "SQLMoreResults called"),
+        unsafe { sql_more_results_impl(statement_handle) }
+    )
 }
 
 /// # Safety
@@ -54,16 +57,48 @@ unsafe fn sql_more_results_impl(statement_handle: SqlHandle) -> SqlReturn {
 }
 
 fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn {
-    // DESC locks must not nest beneath STMT, including the exhausted fast path.
-    let bound_params = snapshot_bound_params(stmt);
-    // Free any stale diagnostics and observe cursor state.
-    let cursor_open = {
+    let operation = match stmt.begin_operation() {
+        Ok(operation) => operation,
+        Err(rc) => return rc,
+    };
+    let rc = sql_more_results_operation(statement_handle, stmt);
+    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+}
+
+fn sql_more_results_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn {
+    let deferred_array_update = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLMoreResults: stmt mutex poisoned");
             return SQL_ERROR;
         };
         free_errors(&mut stmt_state);
-        if bound_params.is_err() {
+        stmt_state.deferred_array_update.take()
+    };
+    // A buffered fetch deferred the current set's completion; msodbcsql reads
+    // its DONE while discarding the rest of that result, posting its status
+    // and diagnostics without failing the call (measured on 18.6.2.1).
+    if deferred_array_update.is_some()
+        && let Err(rc) =
+            super::execute::publish_deferred_parameter_array(stmt, deferred_array_update)
+    {
+        return rc;
+    }
+    advance_results(statement_handle, stmt)
+}
+
+/// The body of `SQLMoreResults` after its diagnostics are cleared.
+fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn {
+    // DESC locks must not nest beneath STMT, including the exhausted fast path.
+    let snapshot = snapshot_bound_params(stmt);
+    // Observe cursor state.
+    let (cursor_open, bound_params) = {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLMoreResults: stmt mutex poisoned");
+            return SQL_ERROR;
+        };
+        // Unwrapped here, after the caller's `free_errors`, so both write-back
+        // sites below get the params and header from one snapshot without a fallback.
+        let Ok(bound_params) = snapshot else {
             post_sql_error(
                 &mut stmt_state,
                 SQLSTATE_HY000,
@@ -71,24 +106,39 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 "Internal error snapshotting output parameter bindings",
             );
             return SQL_ERROR;
-        }
+        };
         if let Some(e) = stmt_state.pending_fetch_error.take() {
             // A prior fetch's read-ahead peek already discovered this result
             // set ends in a SQL Server error (see AB#47508's
             // release_busy_if_row_exhausted), but that call had already
             // committed to delivering its own row successfully, so the
             // diagnostic was deferred here instead of being lost under that
-            // call's own success return. The same peek can also have
-            // stashed a trailing INFO message it had no success return to
-            // post under (`StmtState::pending_fetch_info`, set alongside
-            // `pending_fetch_error` when `row_delivered == false`) — surface
-            // it here too, since `SQL_ERROR` (unlike the sibling
-            // `SQL_NO_DATA` below) can carry extra diagnostic records, same
-            // principle as the analogous fast path in `fetch_scroll.rs`.
-            let pending_info = std::mem::take(&mut stmt_state.pending_fetch_info);
+            // call's own success return.
+            if !stmt_state.batch_exhausted {
+                // Only that statement failed and the batch is still reserved,
+                // so report it as the statement's result and let the next call
+                // continue. msodbcsql returns SQL_NO_DATA here and leaves the
+                // rest of the batch unread (docs/parity-deviations.md).
+                let row_count = stmt_state.row_count;
+                begin_error_result(&mut stmt_state, row_count);
+                post_tds_error(&mut stmt_state, &e, SQLSTATE_HY000);
+                drop(stmt_state);
+                if populate_ird(stmt, &[], None).is_err()
+                    && let Ok(mut stmt_state) = stmt.inner.lock()
+                {
+                    post_sql_error(
+                        &mut stmt_state,
+                        SQLSTATE_HY000,
+                        0,
+                        "Internal error refreshing result-set metadata",
+                    );
+                }
+                return SQL_ERROR;
+            }
             reset_cursor_state(&mut stmt_state);
             post_tds_error(&mut stmt_state, &e, SQLSTATE_HY000);
-            post_tds_info_messages(&mut stmt_state, &pending_info);
+            drop(stmt_state);
+            clear_ird_classification(stmt);
             return SQL_ERROR;
         }
         if stmt_state.batch_exhausted && stmt_state.pending_row_counts.is_empty() {
@@ -103,16 +153,6 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // Matches msodbcsql, whose SQLMoreResults has no busy
             // check of its own (`GetBatchCtxOrRecover` just falls through to
             // `SQL_NO_DATA_FOUND` once the batch context is gone).
-            //
-            // That same peek can have drained trailing server INFO messages
-            // it had no way to post under its own already-committed success
-            // return (see `StmtState::pending_fetch_info`) — surface them now,
-            // same as the `StatementResult::End` arm below does for a normal
-            // (non-fast-path) advance. `SQL_NO_DATA` still can't carry
-            // `SQL_SUCCESS_WITH_INFO`, but the diagnostic remains available
-            // via `SQLGetDiagRec` either way, and this is the last call that
-            // will ever get a chance to post it.
-            let pending_info = std::mem::take(&mut stmt_state.pending_fetch_info);
             let output_rc = if let Some((values, status)) = stmt_state.pending_output_params.take()
             {
                 // The values belong to this statement, not to the client that
@@ -120,7 +160,8 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 unsafe {
                     write_back_output_params(
                         &mut stmt_state,
-                        bound_params.as_deref().unwrap_or_default(),
+                        bound_params.params.as_slice(),
+                        &bound_params.header,
                         &values,
                         status,
                     )
@@ -129,7 +170,8 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 SQL_SUCCESS
             };
             reset_cursor_state(&mut stmt_state);
-            post_tds_info_messages(&mut stmt_state, &pending_info);
+            drop(stmt_state);
+            clear_ird_classification(stmt);
             debug!("SQLMoreResults: batch already known exhausted; returning SQL_NO_DATA");
             return if output_rc == SQL_SUCCESS {
                 SQL_NO_DATA
@@ -147,7 +189,7 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             stmt_state.row_count = next;
             debug!("SQLMoreResults: advanced to next DML result set");
             drop(stmt_state);
-            if populate_ird(stmt, &[]).is_err() {
+            if populate_ird(stmt, &[], None).is_err() {
                 if let Ok(mut stmt_state) = stmt.inner.lock() {
                     post_sql_error(
                         &mut stmt_state,
@@ -160,7 +202,7 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             }
             return SQL_SUCCESS;
         }
-        stmt_state.has_state(STMT_STATE_CURSOR_OPEN)
+        (stmt_state.has_state(STMT_STATE_CURSOR_OPEN), bound_params)
     };
 
     if !cursor_open {
@@ -170,86 +212,90 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
 
     let dbc = stmt.parent_dbc();
 
-    // Take the client; keep active_stmt set so concurrent statements continue
-    // to see the connection as busy throughout the advance.
+    // Claiming also re-reserves a wire that AB#47508's early release left
+    // unreserved, so concurrent statements see it busy throughout the advance.
     let mut client = {
         let Ok(mut dbc_state) = dbc.inner.lock() else {
             error!("SQLMoreResults: dbc mutex poisoned");
             return SQL_ERROR;
         };
-        if let Some(busy_stmt) = dbc_state.active_stmt
-            && busy_stmt != statement_handle
-        {
-            error!("SQLMoreResults: connection is busy with results for another statement");
-            drop(dbc_state);
-            if let Ok(mut ss) = stmt.inner.lock() {
-                post_diag(&mut ss, ERR_CONNECTION_BUSY);
+        match dbc_state.wire.claim(
+            WireOwner::Statement(statement_handle),
+            ClaimPolicy::IdleOrOwn,
+        ) {
+            Ok(lease) => lease,
+            Err(claim_error) => {
+                error!(?claim_error, "SQLMoreResults: connection is not available");
+                post_claim_error(dbc_state, stmt, claim_error);
+                return SQL_ERROR;
             }
-            return SQL_ERROR;
         }
-        let Some(client) = dbc_state.client.take() else {
-            error!("SQLMoreResults: no active TDS client");
-            drop(dbc_state);
-            if let Ok(mut ss) = stmt.inner.lock() {
-                post_diag(&mut ss, ERR_NO_ACTIVE_TDS_CLIENT);
-            }
-            return SQL_ERROR;
-        };
-        // AB#47508's early release can have left this `None` (the previous
-        // result set was fetched to exhaustion without an explicit close),
-        // so claim it now, in the same critical section as the take, rather
-        // than leaving a window where a concurrent statement sees a claimed
-        // client with no owning statement and gets a confusing
-        // "no active TDS client" instead of the correct busy diagnostic.
-        dbc_state.active_stmt = Some(statement_handle);
-        client
     };
 
-    let result = dbc.runtime.block_on(client.advance());
-    let array_rc = super::execute::update_parameter_array(stmt, &mut client);
+    let result = dbc.runtime.block_on(async {
+        let result = client.advance().await?;
+        let mut metadata = None;
+        let mut data_classification = None;
+        let mut settled = None;
+        if matches!(result, StatementResult::Rows) {
+            metadata = Some(client.get_metadata().clone());
+            data_classification = super::data_classification::capture(&client);
+            // msodbcsql's navigation reads an empty parameter set through its
+            // DONE (OnDone), reporting that set's status and any error now
+            // rather than on the next fetch (measured on 18.6.2.1).
+            if !client.peek_past_current_row().await? && client.has_prepared_batch() {
+                settled = Some(client.complete_current_result().await?);
+            }
+        }
+        Ok((result, metadata, data_classification, settled))
+    });
+    let quiet_set = client.quietly_discarded_parameter_set();
+    let array_update = super::execute::take_parameter_array_update(stmt, &mut client)
+        .map(|update| update.map(|update| update.quiet(quiet_set)));
     match result {
-        Ok(StatementResult::Rows) => {
+        Ok((StatementResult::Rows, metadata, data_classification, settled)) => {
             // Positioned on a new row-returning result set. Refresh metadata,
-            // clear row state, keep CURSOR_OPEN and active_stmt set.
-            let metadata = client.get_metadata().clone();
-            // Populated before `metadata` is moved into `begin_result_set`
-            // below, while it's still owned locally — avoids a clone purely
-            // to keep a copy alive across the STMT lock drop.
-            // `populate_ird` only ever touches the IRD's own DescHandle,
-            // independent of the STMT lock's poison state, so this can run
-            // before the poisoned-mutex check just below without changing
-            // what gets reported: a poisoned STMT mutex already returns
-            // SQL_ERROR unconditionally, and every other path still checks
-            // `ird_ok` before returning success.
-            let ird_ok = populate_ird(stmt, &metadata).is_ok();
+            // clear row state, keep CURSOR_OPEN, and keep the wire reserved
+            // unless settling an empty final set ended the batch.
+            let metadata = metadata.unwrap_or_default();
+            let row_count = client.last_rows_affected();
+            let info_messages = client.take_info_messages();
+            let batch_done = settled == Some(true);
+            let lease_return = if batch_done {
+                LeaseReturn::Release
+            } else {
+                LeaseReturn::KeepReservation
+            };
+            if !dbc.return_lease(client, lease_return) {
+                return SQL_ERROR;
+            }
+            let array_rc = match array_update {
+                Ok(update) => super::execute::apply_parameter_array_update(stmt, update),
+                Err(rc) => rc,
+            };
+            // An empty set reached by a navigation that reports a set failure
+            // with no status array is an error result with no columns, as
+            // msodbcsql presents it, whichever set failed.
+            let error_result = settled.is_some() && array_rc == SQL_ERROR;
+            let (metadata, data_classification) = if error_result {
+                (Vec::new(), None)
+            } else {
+                (metadata, data_classification)
+            };
+            let ird_ok = populate_ird(stmt, &metadata, data_classification).is_ok();
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLMoreResults: stmt mutex poisoned advancing result set");
-                if let Ok(mut ds) = dbc.inner.lock() {
-                    ds.client = Some(client);
-                    if ds.active_stmt == Some(statement_handle) {
-                        ds.active_stmt = None;
-                    }
-                }
                 return SQL_ERROR;
             };
             stmt_state.begin_result_set(metadata);
             stmt_state.reset_row_stream();
-            stmt_state.result_set_exhausted = false;
-            stmt_state.batch_exhausted = false;
+            stmt_state.error_result = error_result;
+            stmt_state.result_set_exhausted = settled.is_some();
+            stmt_state.batch_exhausted = batch_done;
             // Refresh the count for the newly-positioned result set (-1 for a SELECT).
-            stmt_state.row_count = client.last_rows_affected();
-            // Drain INFO only after the lock is held.
-            let info_messages = client.take_info_messages();
+            stmt_state.row_count = row_count;
             let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages);
             drop(stmt_state);
-            if let Ok(mut dbc_state) = dbc.inner.lock() {
-                dbc_state.client = Some(client);
-                // Explicitly (re-)claim: AB#47508's early release can have left
-                // this `None` if the previous result set was fetched to
-                // exhaustion without an explicit close, so this cannot just
-                // assume it is still `Some(statement_handle)`.
-                dbc_state.active_stmt = Some(statement_handle);
-            }
             if !ird_ok {
                 if let Ok(mut stmt_state) = stmt.inner.lock() {
                     post_sql_error(
@@ -270,26 +316,30 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 SQL_SUCCESS
             }
         }
-        Ok(StatementResult::NoRows { .. }) => {
+        Ok((StatementResult::NoRows { .. }, _, _, _)) => {
             // Positioned on a no-row statement result (PRINT / low-severity
             // RAISERROR / DDL / DML): zero columns, so it is not fetchable
             // (SQLFetch returns 24000), but it is a navigable result and may
             // carry diagnostic messages. The connection stays busy so a further
             // SQLMoreResults can advance past it. Matches msodbcsql.
+            let row_count = client.last_rows_affected();
+            let info_messages = client.take_info_messages();
+            if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+                return SQL_ERROR;
+            }
+            let array_rc = match array_update {
+                Ok(update) => super::execute::apply_parameter_array_update(stmt, update),
+                Err(rc) => rc,
+            };
+            let ird_ok = populate_ird(stmt, &[], None).is_ok();
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLMoreResults: stmt mutex poisoned on no-row result");
-                if let Ok(mut ds) = dbc.inner.lock() {
-                    ds.client = Some(client);
-                    if ds.active_stmt == Some(statement_handle) {
-                        ds.active_stmt = None;
-                    }
-                }
                 return SQL_ERROR;
             };
             stmt_state.begin_result_set(Vec::new());
             // Surface this no-row statement's own affected-row count for
             // SQLRowCount now that we are positioned on it.
-            stmt_state.row_count = client.last_rows_affected();
+            stmt_state.row_count = row_count;
             stmt_state.reset_row_stream();
             // A stale `true` here (inherited from a previous result set this
             // statement fetched to exhaustion) would make SQLFetch report
@@ -298,15 +348,9 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // though there is nothing to fetch on this result itself.
             stmt_state.result_set_exhausted = false;
             stmt_state.batch_exhausted = false;
-            let info_messages = client.take_info_messages();
+            stmt_state.error_result = false;
             let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages);
             drop(stmt_state);
-            let ird_ok = populate_ird(stmt, &[]).is_ok();
-            if let Ok(mut dbc_state) = dbc.inner.lock() {
-                dbc_state.client = Some(client);
-                // Explicitly (re-)claim — see the `Rows` arm above.
-                dbc_state.active_stmt = Some(statement_handle);
-            }
             if !ird_ok {
                 if let Ok(mut stmt_state) = stmt.inner.lock() {
                     post_sql_error(
@@ -327,43 +371,39 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
                 SQL_SUCCESS
             }
         }
-        Ok(StatementResult::End) => {
+        Ok((StatementResult::End, _, _, _)) => {
             // Batch exhausted. Close cursor state and release the connection.
+            let info_messages = client.take_info_messages();
+            let return_values = client.get_return_values();
+            let return_status = client.get_return_status();
+            if !dbc.return_lease(client, LeaseReturn::Release) {
+                return SQL_ERROR;
+            }
+            let array_rc = match array_update {
+                Ok(update) => super::execute::apply_parameter_array_update(stmt, update),
+                Err(rc) => rc,
+            };
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLMoreResults: stmt mutex poisoned at batch end");
-                if let Ok(mut ds) = dbc.inner.lock() {
-                    ds.client = Some(client);
-                    if ds.active_stmt == Some(statement_handle) {
-                        ds.active_stmt = None;
-                    }
-                }
                 return SQL_ERROR;
             };
             reset_cursor_state(&mut stmt_state);
-            // Drain INFO only after the lock is held.
-            let info_messages = client.take_info_messages();
             post_tds_info_messages(&mut stmt_state, &info_messages);
             // ODBC makes output parameters and the return status readable only
             // once every result set the procedure produced has been consumed,
             // which is exactly here. Writing back earlier would let an
             // application read a value the spec says is not available yet.
-            let return_values = client.get_return_values();
-            let return_status = client.get_return_status();
             let output_rc = unsafe {
                 write_back_output_params(
                     &mut stmt_state,
-                    bound_params.as_deref().unwrap_or_default(),
+                    bound_params.params.as_slice(),
+                    &bound_params.header,
                     &return_values,
                     return_status,
                 )
             };
             drop(stmt_state);
-            if let Ok(mut dbc_state) = dbc.inner.lock() {
-                dbc_state.client = Some(client);
-                if dbc_state.active_stmt == Some(statement_handle) {
-                    dbc_state.active_stmt = None;
-                }
-            }
+            clear_ird_classification(stmt);
             debug!("SQLMoreResults: no more result sets");
             if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
                 SQL_ERROR
@@ -377,22 +417,74 @@ fn sql_more_results_safe(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
         }
         Err(e) => {
             error!(%e, "SQLMoreResults: advance failed");
+            // As in `fail_with_tds`: a failed last statement ends the batch.
+            let continued = is_continued_statement_error(&client, &e);
+            let completion = if continued {
+                dbc.runtime.block_on(client.complete_failed_statement())
+            } else {
+                Ok(false)
+            };
+            let info_messages = client.take_info_messages();
+            let row_count = client.last_rows_affected();
+            if matches!(completion, Ok(true)) {
+                let ird_ok = populate_ird(stmt, &[], None).is_ok();
+                if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+                    return SQL_ERROR;
+                }
+                let _array_rc = match array_update {
+                    Ok(update) => super::execute::apply_parameter_array_update(stmt, update),
+                    Err(rc) => rc,
+                };
+                if let Ok(mut stmt_state) = stmt.inner.lock() {
+                    begin_error_result(&mut stmt_state, row_count);
+                    post_tds_error_with_info(&mut stmt_state, &e, SQLSTATE_HY000, &info_messages);
+                }
+                if !ird_ok && let Ok(mut stmt_state) = stmt.inner.lock() {
+                    post_sql_error(
+                        &mut stmt_state,
+                        SQLSTATE_HY000,
+                        0,
+                        "Internal error refreshing result-set metadata",
+                    );
+                }
+                return SQL_ERROR;
+            }
+            if !dbc.return_lease(client, LeaseReturn::Release) {
+                return SQL_ERROR;
+            }
+            let _array_rc = match array_update {
+                Ok(update) => super::execute::apply_parameter_array_update(stmt, update),
+                Err(rc) => rc,
+            };
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 // Treat as terminal: clear cursor state and post diagnostic.
                 reset_cursor_state(&mut stmt_state);
-                post_tds_error(&mut stmt_state, &e, SQLSTATE_HY000);
-                let info_messages = client.take_info_messages();
-                post_tds_info_messages(&mut stmt_state, &info_messages);
-            }
-            if let Ok(mut dbc_state) = dbc.inner.lock() {
-                dbc_state.client = Some(client);
-                if dbc_state.active_stmt == Some(statement_handle) {
-                    dbc_state.active_stmt = None;
+                if continued {
+                    // The failed last statement is the current result, so the
+                    // previous one's count no longer applies.
+                    stmt_state.row_count = row_count;
+                }
+                post_tds_error_with_info(&mut stmt_state, &e, SQLSTATE_HY000, &info_messages);
+                if let Err(completion_error) = &completion {
+                    post_tds_error(&mut stmt_state, completion_error, SQLSTATE_HY000);
                 }
             }
+            clear_ird_classification(stmt);
             SQL_ERROR
         }
     }
+}
+
+/// Positions on the result of a statement that failed while the rest of its
+/// batch stays reserved: no columns and no cursor to fetch or close, as
+/// msodbcsql presents it, and the next `SQLMoreResults` continues the batch.
+fn begin_error_result(stmt_state: &mut StmtState, row_count: i64) {
+    stmt_state.begin_result_set(Vec::new());
+    stmt_state.reset_row_stream();
+    stmt_state.row_count = row_count;
+    stmt_state.result_set_exhausted = false;
+    stmt_state.batch_exhausted = false;
+    stmt_state.error_result = true;
 }
 
 #[cfg(test)]
@@ -402,9 +494,10 @@ mod tests {
 
     use super::*;
     use crate::api::odbc_types::{SQL_NO_DATA, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO};
-    use crate::api::sqlstate::ERR_NO_ACTIVE_TDS_CLIENT;
+    use crate::api::sqlstate::{ERR_NO_ACTIVE_TDS_CLIENT, SQLSTATE_08S01};
     use crate::handles::dbc::DbcHandle;
     use crate::test_support::TestHandles;
+    use crate::test_support::assert_last_diag;
     use mssql_tds::error::Error as TdsError;
     use mssql_tds::test_client_support::{
         ScriptedToken, col_metadata_empty, done_more, done_no_more, info, tds_client_from_tokens,
@@ -415,12 +508,27 @@ mod tests {
     /// open cursor — mirroring the state left by a successful `SQLExecDirect`.
     /// Returns the first statement's result so callers can assert on it.
     fn position_first_and_inject(h: &TestHandles, tokens: Vec<ScriptedToken>) -> StatementResult {
+        position_first_and_inject_with_continue(h, tokens, false)
+    }
+
+    fn position_first_and_inject_with_continue(
+        h: &TestHandles,
+        tokens: Vec<ScriptedToken>,
+        continue_on_error: bool,
+    ) -> StatementResult {
+        use mssql_tds::connection::tds_client::{BatchErrorMode, ExecuteOptions};
+
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut client = tds_client_from_tokens(tokens);
+        let options = if continue_on_error {
+            ExecuteOptions::new().on_error(BatchErrorMode::Continue)
+        } else {
+            ExecuteOptions::new()
+        };
         let first = dbc
             .runtime
-            .block_on(client.execute("SELECT 1;".to_string(), ()))
+            .block_on(client.execute("SELECT 1;".to_string(), options))
             .unwrap();
         {
             let mut ss = stmt.inner.lock().unwrap();
@@ -428,10 +536,199 @@ mod tests {
         }
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
-            ds.active_stmt = Some(h.stmt);
+            ds.wire.put_client_for_test(client);
+            ds.wire.set_owner_for_test(Some(h.stmt));
         }
         first
+    }
+
+    #[test]
+    fn more_results_keeps_continuable_error_batch_open() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns, sql_error};
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        let first = position_first_and_inject_with_continue(
+            &handles,
+            vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                info(50000, 10, "before error"),
+                sql_error(1222, 16, "Lock request time out period exceeded."),
+                done_more(),
+                col_metadata(int_columns(1)),
+                done_no_more(),
+            ],
+            true,
+        );
+        assert_eq!(first, StatementResult::Rows);
+
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert!(state.has_state(STMT_STATE_CURSOR_OPEN));
+            assert!(state.error_result);
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|record| record.native_error == 1222)
+            );
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|record| record.message.contains("before error"))
+            );
+        }
+
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(handles.stmt)
+        );
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
+    }
+
+    /// A failed last statement ends the batch once its completion is read,
+    /// whether a plain DONE or an `EXEC`'s procedure tail: the connection is
+    /// released and the statement can run again, as with msodbcsql.
+    #[test]
+    fn more_results_ends_the_batch_at_a_failed_last_statement() {
+        use crate::api::exec_direct::sql_exec_direct_w;
+        use crate::api::odbc_types::SqlInteger;
+        use mssql_tds::test_client_support::{
+            col_metadata, col_metadata_empty, done_in_proc_more, done_proc_no_more, int_columns,
+            return_status, sql_error,
+        };
+
+        let completions = [
+            vec![done_no_more()],
+            vec![done_in_proc_more(), return_status(-6), done_proc_no_more()],
+        ];
+        for completion in completions {
+            let handles = TestHandles::with_env_dbc_stmt();
+            handles.mark_dbc_connected();
+            let mut tokens = vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                sql_error(50000, 16, "last statement failed"),
+            ];
+            tokens.extend(completion);
+            tokens.extend([col_metadata_empty(), done_no_more()]);
+            let first = position_first_and_inject_with_continue(&handles, tokens, true);
+            assert_eq!(first, StatementResult::Rows);
+
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert!(!state.has_state(STMT_STATE_CURSOR_OPEN));
+                assert!(state.diag_records.iter().any(|d| d.native_error == 50000));
+            }
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            assert_eq!(dbc.inner.lock().unwrap().wire.statement_owner(), None);
+
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(
+                unsafe { sql_exec_direct_w(handles.stmt, sql.as_ptr(), sql.len() as SqlInteger) },
+                SQL_SUCCESS
+            );
+        }
+    }
+
+    /// A failed statement whose completion cannot be read, here because the
+    /// connection closes inside its procedure's tail, ends the batch: the
+    /// statement's error and the read failure are both posted, and the
+    /// connection is released.
+    #[test]
+    fn more_results_posts_a_failed_statement_completion_failure() {
+        use mssql_tds::test_client_support::{
+            col_metadata, done_in_proc_more, int_columns, sql_error,
+        };
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        let first = position_first_and_inject_with_continue(
+            &handles,
+            vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                sql_error(50000, 16, "failed inside the procedure"),
+                done_in_proc_more(),
+            ],
+            true,
+        );
+        assert_eq!(first, StatementResult::Rows);
+
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert!(!state.has_state(STMT_STATE_CURSOR_OPEN));
+            assert_eq!(state.diag_records.len(), 2);
+            assert!(state.diag_records.iter().any(|d| d.native_error == 50000));
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|d| d.sql_state == SQLSTATE_08S01 && d.native_error == 0)
+            );
+        }
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        assert_eq!(dbc.inner.lock().unwrap().wire.statement_owner(), None);
+    }
+
+    /// A failed statement's result reports no affected-row count rather than
+    /// the previous statement's, whether later statements follow or it ends the
+    /// batch (msodbcsql 18.07.0001 reports -1 for both).
+    #[test]
+    fn a_failed_statement_result_reports_no_row_count() {
+        use crate::api::exec_direct::sql_exec_direct_w;
+        use crate::api::odbc_types::{SqlInteger, SqlLen};
+        use crate::api::row_count::sql_row_count;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_more_with_count, int_columns, sql_error,
+            tds_client_from_tokens_with_int_rowsets,
+        };
+
+        let row_count = |h: &TestHandles| {
+            let mut count: SqlLen = 0;
+            assert_eq!(unsafe { sql_row_count(h.stmt, &mut count) }, SQL_SUCCESS);
+            count
+        };
+        for later_result in [true, false] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            handles.mark_dbc_connected();
+            let mut tokens = vec![
+                done_more_with_count(2),
+                sql_error(50000, 16, "failed after the INSERT"),
+            ];
+            if later_result {
+                tokens.extend([done_more(), col_metadata(int_columns(1)), done_no_more()]);
+            } else {
+                tokens.push(done_no_more());
+            }
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            dbc.inner.lock().unwrap().wire.put_client_for_test(
+                tds_client_from_tokens_with_int_rowsets(tokens, vec![vec![vec![42]]]),
+            );
+            let sql: Vec<u16> = "INSERT t VALUES (1), (2); RAISERROR('e', 16, 1); SELECT 42"
+                .encode_utf16()
+                .collect();
+
+            assert_eq!(
+                unsafe { sql_exec_direct_w(handles.stmt, sql.as_ptr(), sql.len() as SqlInteger) },
+                SQL_SUCCESS
+            );
+            assert_eq!(row_count(&handles), 2);
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+            assert_eq!(row_count(&handles), -1, "later result: {later_result}");
+            if later_result {
+                assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
+            }
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+        }
     }
 
     /// SQLMoreResults advances from one row set to the next, keeping the cursor
@@ -445,6 +742,7 @@ mod tests {
                 col_metadata_empty(), // stmt1 row set
                 done_more(),          // terminates stmt1, more to come
                 col_metadata_empty(), // stmt2 row set
+                done_no_more(),
             ],
         );
         assert_eq!(first, StatementResult::Rows);
@@ -453,7 +751,112 @@ mod tests {
         assert_eq!(ret, SQL_SUCCESS);
 
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert_eq!(dbc.inner.lock().unwrap().active_stmt, Some(h.stmt));
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt)
+        );
+    }
+
+    #[test]
+    fn more_results_surfaces_an_error_before_the_first_row() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns, sql_error};
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        let first = position_first_and_inject(
+            &handles,
+            vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                col_metadata(int_columns(1)),
+                info(50000, 10, "before error"),
+                sql_error(1222, 16, "Lock request time out period exceeded."),
+                done_no_more(),
+            ],
+        );
+        assert_eq!(first, StatementResult::Rows);
+
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|record| record.native_error == 1222)
+            );
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|record| record.message.contains("before error"))
+            );
+            assert!(!state.has_state(STMT_STATE_CURSOR_OPEN));
+            assert!(state.pending_fetch_error.is_none());
+        }
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.wire.client().is_some());
+        assert!(state.wire.statement_owner().is_none());
+        drop(state);
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+    }
+
+    #[test]
+    fn more_results_reports_info_before_the_first_row() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns};
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        position_first_and_inject(
+            &handles,
+            vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                col_metadata(int_columns(1)),
+                info(8153, 10, "Null value is eliminated by an aggregate."),
+                done_no_more(),
+            ],
+        );
+
+        assert_eq!(
+            unsafe { sql_more_results(handles.stmt) },
+            SQL_SUCCESS_WITH_INFO
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        assert!(
+            stmt.inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .iter()
+                .any(|record| record.native_error == 8153)
+        );
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+    }
+
+    #[test]
+    fn more_results_does_not_peek_beyond_an_empty_result() {
+        use mssql_tds::test_client_support::{col_metadata, int_columns, sql_error};
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        position_first_and_inject(
+            &handles,
+            vec![
+                col_metadata(int_columns(1)),
+                done_more(),
+                col_metadata(int_columns(1)),
+                done_more(),
+                col_metadata(int_columns(1)),
+                sql_error(1222, 16, "Lock request time out period exceeded."),
+                done_no_more(),
+            ],
+        );
+
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
     }
 
     /// The first result set was fetched to exhaustion, which releases
@@ -473,6 +876,7 @@ mod tests {
                 col_metadata_empty(), // stmt1 row set
                 done_more(),          // terminates stmt1, more to come
                 col_metadata_empty(), // stmt2 row set
+                done_no_more(),
             ],
         );
         assert_eq!(first, StatementResult::Rows);
@@ -480,15 +884,46 @@ mod tests {
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         // Simulate stmt1 having been fetched to exhaustion: active_stmt was
         // already released, but the cursor (and client) are still there.
-        dbc.inner.lock().unwrap().active_stmt = None;
+        dbc.inner.lock().unwrap().wire.set_owner_for_test(None);
 
         let ret = unsafe { sql_more_results(h.stmt) };
         assert_eq!(ret, SQL_SUCCESS);
         assert_eq!(
-            dbc.inner.lock().unwrap().active_stmt,
+            dbc.inner.lock().unwrap().wire.statement_owner(),
             Some(h.stmt),
             "must explicitly reclaim active_stmt, not just leave the released None"
         );
+    }
+
+    /// AB#49225: advancing an early-released statement while a
+    /// connection-scoped operation holds the client is busy, not missing.
+    #[test]
+    fn more_results_reports_busy_while_a_connection_operation_holds_the_wire() {
+        use crate::api::sqlstate::ERR_CONNECTION_BUSY;
+        use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        position_first_and_inject(&h, vec![col_metadata_empty(), done_more()]);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let lease = {
+            let mut ds = dbc.inner.lock().unwrap();
+            ds.wire.set_owner_for_test(None);
+            ds.wire
+                .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+                .unwrap()
+        };
+
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_CONNECTION_BUSY,
+        );
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.owner(),
+            Some(WireOwner::Connection)
+        );
+        dbc.return_lease(lease, LeaseReturn::Release);
     }
 
     /// A statement whose first result set was fetched to exhaustion (marked
@@ -505,6 +940,7 @@ mod tests {
                 col_metadata_empty(), // stmt1 row set
                 done_more(),          // terminates stmt1, more to come
                 col_metadata_empty(), // stmt2 row set
+                done_no_more(),
             ],
         );
         assert_eq!(first, StatementResult::Rows);
@@ -547,7 +983,7 @@ mod tests {
         let ret = unsafe { sql_more_results(h.stmt) };
         assert_eq!(ret, SQL_NO_DATA);
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert!(dbc.inner.lock().unwrap().active_stmt.is_none());
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
     }
 
     /// Same re-claim requirement as
@@ -569,12 +1005,12 @@ mod tests {
         assert_eq!(first, StatementResult::Rows);
 
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = None;
+        dbc.inner.lock().unwrap().wire.set_owner_for_test(None);
 
         let ret = unsafe { sql_more_results(h.stmt) };
         assert_eq!(ret, SQL_SUCCESS_WITH_INFO);
         assert_eq!(
-            dbc.inner.lock().unwrap().active_stmt,
+            dbc.inner.lock().unwrap().wire.statement_owner(),
             Some(h.stmt),
             "must explicitly reclaim active_stmt for the still-navigable batch"
         );
@@ -595,12 +1031,17 @@ mod tests {
             let mut ss = stmt.inner.lock().unwrap();
             ss.set_state(STMT_STATE_CURSOR_OPEN);
             ss.result_set_exhausted = true;
+            ss.batch_exhausted = true;
             ss.pending_fetch_error = Some(TdsError::ProtocolError(
                 "simulated trailing SQL Server error".to_string(),
             ));
         }
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = Some(h.stmt);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .set_owner_for_test(Some(h.stmt));
 
         let ret = unsafe { sql_more_results(h.stmt) };
 
@@ -617,64 +1058,6 @@ mod tests {
             "must be taken so it cannot leak into a later call"
         );
         assert!(!ss.has_state(STMT_STATE_CURSOR_OPEN));
-    }
-
-    /// A prior fetch's read-ahead peek can find both a trailing SQL Server
-    /// error *and* a trailing INFO message on the way to the same
-    /// batch-ending token (see AB#47508's `release_busy_if_row_exhausted`,
-    /// which can stash `pending_fetch_error` and `pending_fetch_info`
-    /// together when `row_delivered == false`). This deferred-error fast
-    /// path returns `SQL_ERROR`, which — unlike the sibling `SQL_NO_DATA`
-    /// path below — can carry extra diagnostic records, so the stashed INFO
-    /// message must be surfaced alongside the error rather than silently
-    /// discarded by `reset_cursor_state`. Same principle as the analogous
-    /// fast path in `fetch_scroll.rs`.
-    #[test]
-    fn more_results_surfaces_a_pending_fetch_info_alongside_a_pending_fetch_error() {
-        use mssql_tds::error::SqlInfoMessage;
-
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut ss = stmt.inner.lock().unwrap();
-            ss.set_state(STMT_STATE_CURSOR_OPEN);
-            ss.result_set_exhausted = true;
-            ss.pending_fetch_error = Some(TdsError::ProtocolError(
-                "simulated trailing SQL Server error".to_string(),
-            ));
-            ss.pending_fetch_info = vec![SqlInfoMessage {
-                message: "trailing PRINT message".to_string(),
-                state: 1,
-                class: 0,
-                number: 0,
-                server_name: None,
-                proc_name: None,
-                line_number: None,
-            }];
-        }
-        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = Some(h.stmt);
-
-        let ret = unsafe { sql_more_results(h.stmt) };
-
-        assert_eq!(ret, SQL_ERROR);
-        let ss = stmt.inner.lock().unwrap();
-        assert!(
-            ss.diag_records
-                .iter()
-                .any(|d| d.message.contains("simulated trailing SQL Server error")),
-            "the deferred error must still be posted"
-        );
-        assert!(
-            ss.diag_records
-                .iter()
-                .any(|d| d.message.contains("trailing PRINT message")),
-            "the stashed INFO message must be surfaced alongside the deferred error"
-        );
-        assert!(
-            ss.pending_fetch_info.is_empty(),
-            "must be taken so it cannot leak into a later call"
-        );
     }
 
     /// **The blocking regression this tick fixes**, reproducing the
@@ -706,7 +1089,11 @@ mod tests {
 
         // B has since claimed the connection and is actively using it.
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = Some(stmt_b);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .set_owner_for_test(Some(stmt_b));
         // No client configured at all: if the fast path reached for the
         // connection this would fail with a different SQLSTATE (busy / no
         // active client) instead of SQL_NO_DATA.
@@ -718,7 +1105,7 @@ mod tests {
             "must match msodbcsql, whose SQLMoreResults has no busy check at all"
         );
         assert_eq!(
-            dbc.inner.lock().unwrap().active_stmt,
+            dbc.inner.lock().unwrap().wire.statement_owner(),
             Some(stmt_b),
             "B's claim on the connection must be left completely untouched"
         );
@@ -728,63 +1115,6 @@ mod tests {
                 .lock()
                 .unwrap()
                 .has_state(STMT_STATE_CURSOR_OPEN)
-        );
-    }
-
-    /// A zero-row fetch that also exhausts the whole batch can drain a
-    /// trailing server INFO message its own `SQL_NO_DATA` return has no way
-    /// to carry, stashing it as `StmtState::pending_fetch_info` instead (see
-    /// AB#47508's `release_busy_if_row_exhausted`). The `batch_exhausted`
-    /// fast path above is the whole reason that stash exists: it answers
-    /// without touching the connection at all, so it must surface the
-    /// stashed message itself — leaving it on `client` would either strand
-    /// it forever (nothing else is coming to look) or, worse, let it leak
-    /// onto whichever different statement claims the connection next.
-    #[test]
-    fn more_results_fast_path_surfaces_a_pending_fetch_info() {
-        use mssql_tds::error::SqlInfoMessage;
-
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt_a = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        {
-            let mut sa = stmt_a.inner.lock().unwrap();
-            sa.set_state(STMT_STATE_CURSOR_OPEN);
-            // As if a zero-row SQLFetch's peek found the wire fully done,
-            // released the claim, and drained a trailing INFO message it had
-            // no success return to post under — exactly what
-            // release_busy_if_row_exhausted does for `row_delivered == false`.
-            sa.result_set_exhausted = true;
-            sa.batch_exhausted = true;
-            sa.pending_fetch_info = vec![SqlInfoMessage {
-                message: "trailing PRINT message".to_string(),
-                state: 1,
-                class: 0,
-                number: 0,
-                server_name: None,
-                proc_name: None,
-                line_number: None,
-            }];
-        }
-        // No client configured at all: if the fast path reached for the
-        // connection to find this message, it would fail with a different
-        // SQLSTATE (busy / no active client) instead of SQL_NO_DATA.
-
-        let ret = unsafe { sql_more_results(h.stmt) };
-
-        assert_eq!(
-            ret, SQL_NO_DATA,
-            "must still match msodbcsql's SQLMoreResults return for an exhausted batch"
-        );
-        let ss = stmt_a.inner.lock().unwrap();
-        assert!(
-            ss.diag_records
-                .iter()
-                .any(|d| d.message.contains("trailing PRINT message")),
-            "the stashed message must be surfaced, not silently dropped"
-        );
-        assert!(
-            ss.pending_fetch_info.is_empty(),
-            "must be taken so it cannot leak into a later call"
         );
     }
 
@@ -799,13 +1129,17 @@ mod tests {
             ss.set_state(STMT_STATE_CURSOR_OPEN);
         }
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = Some(h.stmt);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .set_owner_for_test(Some(h.stmt));
 
         let ret = unsafe { sql_more_results(h.stmt) };
         assert_eq!(ret, SQL_ERROR);
-        assert_eq!(
-            stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            ERR_NO_ACTIVE_TDS_CLIENT.state
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_NO_ACTIVE_TDS_CLIENT,
         );
     }
 
@@ -826,10 +1160,10 @@ mod tests {
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_eq!(
             stmt.inner.lock().unwrap().diag_records[0].sql_state,
-            SQLSTATE_HY000
+            SQLSTATE_08S01
         );
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        assert!(dbc.inner.lock().unwrap().active_stmt.is_none());
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
     }
 
     #[test]

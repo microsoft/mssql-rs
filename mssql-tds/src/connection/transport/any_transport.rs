@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::time::Duration;
+use tokio::io::ReadBuf;
 
 #[cfg(any(test, feature = "test-util", fuzzing))]
 use futures::future::Either;
@@ -12,11 +13,13 @@ use crate::connection::transport::tds_transport::TdsTransport;
 use crate::core::{CancelHandle, TdsResult};
 use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::row_writer::RowWriter;
+use crate::io::packet_reader::TdsPacketReader;
 use crate::io::reader_writer::NetworkWriter;
 use crate::io::token_stream::{
     ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState, RowReadResult,
     TdsTokenStreamReader,
 };
+use crate::token::data_classification::DataClassificationMetadata;
 use crate::token::tokens::Tokens;
 
 /// Result of attempting to fully decode a buffered PLP column in one call.
@@ -34,7 +37,14 @@ type CompleteBufferedPlp = Option<Option<(usize, Option<u64>, usize)>>;
 /// Production clients always use the network arm. The dynamic arm preserves the
 /// custom transports used by unit tests, downstream test helpers, and fuzzing
 /// without putting production row decoding behind a trait object.
+// The size difference exists only in builds that have the dynamic arm.
+// Boxing the network arm to satisfy the lint would add an indirection to every
+// production read.
 #[derive(Debug)]
+#[cfg_attr(
+    any(test, feature = "test-util", fuzzing),
+    allow(clippy::large_enum_variant)
+)]
 pub(crate) enum AnyTransport {
     Network(NetworkTransport),
     #[cfg(any(test, feature = "test-util", fuzzing))]
@@ -70,6 +80,62 @@ impl AnyTransport {
             Self::Dynamic(transport) => {
                 transport
                     .receive_token(context, remaining_request_timeout, cancel_handle)
+                    .await
+            }
+        }
+    }
+
+    /// See [`TdsTransport::wanted_token_within`].
+    pub(crate) async fn wanted_token_within(
+        &mut self,
+        wait: Duration,
+        cancel_handle: Option<&CancelHandle>,
+        wanted: fn(u8) -> bool,
+    ) -> TdsResult<bool> {
+        match self {
+            Self::Network(transport) => {
+                transport
+                    .wanted_token_within(wait, cancel_handle, wanted)
+                    .await
+            }
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => {
+                transport
+                    .wanted_token_within(wait, cancel_handle, wanted)
+                    .await
+            }
+        }
+    }
+
+    /// Whether a DATACLASSIFICATION token can follow COLMETADATA on this
+    /// connection. Lets callers skip the look-ahead, and its future, entirely
+    /// when the feature was not negotiated.
+    pub(crate) fn may_receive_data_classification(&self) -> bool {
+        match self {
+            Self::Network(transport) => {
+                transport.negotiated_data_classification_version().is_some()
+            }
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => true,
+        }
+    }
+
+    pub(crate) async fn receive_data_classification(
+        &mut self,
+        context: &ParserContext,
+        remaining_request_timeout: Option<Duration>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<Option<DataClassificationMetadata>> {
+        match self {
+            Self::Network(transport) => {
+                transport
+                    .receive_data_classification(context, remaining_request_timeout, cancel_handle)
+                    .await
+            }
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => {
+                transport
+                    .receive_data_classification(context, remaining_request_timeout, cancel_handle)
                     .await
             }
         }
@@ -153,6 +219,27 @@ impl AnyTransport {
                     .receive_row_header(context, remaining_request_timeout, cancel_handle)
                     .await
             }
+        }
+    }
+
+    /// See [`NetworkTransport::peek_buffered_tail_token`]. Dynamic test
+    /// transports have no buffer, so they always defer to the async path.
+    pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
+        match self {
+            Self::Network(transport) => transport.peek_buffered_tail_token(offset),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => None,
+        }
+    }
+
+    /// See [`NetworkTransport::consume_buffered_token`].
+    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+        match self {
+            Self::Network(transport) => transport.consume_buffered_token(length),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(_) => Err(crate::error::Error::ImplementationError(
+                "Dynamic transports buffer no tokens".to_string(),
+            )),
         }
     }
 
@@ -240,7 +327,7 @@ impl AnyTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         match self {
             Self::Network(transport) => transport.try_read_buffered_plp(plp_state, out),
@@ -335,7 +422,7 @@ impl AnyTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         match self {
             Self::Network(transport) => {
@@ -381,6 +468,14 @@ impl AnyTransport {
             Self::Network(transport) => TdsTransport::close_transport(transport).await,
             #[cfg(any(test, feature = "test-util", fuzzing))]
             Self::Dynamic(transport) => transport.close_transport().await,
+        }
+    }
+
+    pub(crate) fn abort_transport(&mut self) {
+        match self {
+            Self::Network(transport) => TdsTransport::abort_transport(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.abort_transport(),
         }
     }
 
@@ -436,6 +531,14 @@ impl AnyTransport {
         }
     }
 
+    pub(crate) fn response_fully_received(&self) -> bool {
+        match self {
+            Self::Network(transport) => TdsTransport::response_fully_received(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.response_fully_received(),
+        }
+    }
+
     /// Flags the connection as known-dead without touching the socket, so a
     /// later pool checkout discards it. See
     /// [`TdsTransport::mark_known_dead`].
@@ -444,6 +547,22 @@ impl AnyTransport {
             Self::Network(transport) => TdsTransport::mark_known_dead(transport),
             #[cfg(any(test, feature = "test-util", fuzzing))]
             Self::Dynamic(transport) => transport.mark_known_dead(),
+        }
+    }
+
+    pub(crate) fn last_response_at(&self) -> Option<std::time::Instant> {
+        match self {
+            Self::Network(transport) => TdsTransport::last_response_at(transport),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.last_response_at(),
+        }
+    }
+
+    pub(crate) fn restart_response_clock(&mut self, at: std::time::Instant) {
+        match self {
+            Self::Network(transport) => TdsTransport::restart_response_clock(transport, at),
+            #[cfg(any(test, feature = "test-util", fuzzing))]
+            Self::Dynamic(transport) => transport.restart_response_clock(at),
         }
     }
 }
@@ -760,7 +879,7 @@ mod tests {
         let mut out = [0u8; 4];
 
         assert!(matches!(
-            transport.try_read_buffered_plp(&mut plp_state, &mut out),
+            transport.try_read_buffered_plp(&mut plp_state, &mut ReadBuf::new(&mut out)),
             Ok(None)
         ));
     }

@@ -2,16 +2,17 @@
 // Licensed under the MIT License.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use crate::api::odbc_types::{
-    SQL_BIND_BY_COLUMN, SQL_C_DEFAULT, SQL_C_NUMERIC, SQL_PARAM_INPUT, SQL_PREC_NUMERIC, SqlLen,
+    SQL_BIND_BY_COLUMN, SQL_C_BINARY, SQL_C_DEFAULT, SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen,
     SqlPointer, SqlSmallInt, SqlULen,
 };
 use crate::api::set_desc_field::datetime_interval_code_for;
 use crate::api::type_rules::{parameter_size_is_precision, resolve_default_c_type};
 use crate::conversion::parameter_value_stride;
 use crate::handles::OdbcVersion;
-use crate::handles::desc::{DescRecord, DescState};
+use crate::handles::desc::{DescRecord, DescState, UdtNames};
 
 /// A bound parameter — the lightweight equivalent of msodbcsql's implicit
 /// APD + IPD records (`cmdp.APD`), populated by `SQLBindParameter`.
@@ -28,7 +29,7 @@ use crate::handles::desc::{DescRecord, DescState};
 /// snapshot from those records immediately before each execute (see
 /// [`Self::all_from_descriptor_states`]) — the shape `build_named_params` and
 /// the data-at-execution lookups already expect.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(crate) struct BoundParam {
     /// `SQL_PARAM_INPUT` / `SQL_PARAM_INPUT_OUTPUT` / `SQL_PARAM_OUTPUT`.
@@ -38,17 +39,17 @@ pub(crate) struct BoundParam {
     pub(crate) c_type: SqlSmallInt,
     /// SQL data type of the column/expression (ODBC `ParameterType`, `SQL_*`).
     pub(crate) sql_type: SqlSmallInt,
+    /// Explicit IPD subtype, if set independently of the concise SQL type.
+    pub(crate) sql_datetime_interval_code: Option<SqlSmallInt>,
     /// Column size (precision) as passed by the application.
     pub(crate) column_size: SqlULen,
     /// Decimal digits (scale) as passed by the application.
     pub(crate) decimal_digits: SqlSmallInt,
+    /// Application descriptor subtype, which can be set before its datetime
+    /// family type. `None` uses the subtype implied by `c_type`.
+    pub(crate) app_datetime_interval_code: Option<SqlSmallInt>,
     pub(crate) app_precision: SqlSmallInt,
     pub(crate) app_scale: SqlSmallInt,
-    /// Whether the application itself wrote the APD's `SQL_DESC_PRECISION`/
-    /// `SQL_DESC_SCALE` (`SQLSetDescField`/`SQLSetDescRec`), rather than
-    /// merely inheriting this driver's own default-fill. See
-    /// `DescRecord::precision_scale_explicit`.
-    pub(crate) precision_scale_explicit: bool,
     /// Pointer to the application's value buffer (read at execute time).
     pub(crate) parameter_value_ptr: *mut c_void,
     /// Length in bytes of the application value buffer.
@@ -65,6 +66,35 @@ pub(crate) struct BoundParam {
     /// can set them independently. Null means "assume NUL-terminated" for a
     /// character parameter.
     pub(crate) octet_length_ptr: *mut SqlLen,
+}
+
+/// One ordinal's execute-time binding, connection type policy, and optional
+/// UDT identity from the IPD's `SQL_CA_SS_UDT_*` fields.
+///
+/// The name is kept out of [`BoundParam`] deliberately. It varies per ordinal
+/// but not per row, whereas [`BoundParam::for_row`] runs once per parameter
+/// per row; holding an owned name inside it would both cost `BoundParam` its
+/// `Copy` and re-allocate the same three strings for every row of a parameter
+/// array.
+#[derive(Debug, Clone)]
+pub(crate) struct ParamSnapshot {
+    pub(crate) param: BoundParam,
+    pub(crate) client_encoding: crate::conversion::client_encoding::ClientEncoding,
+    /// Effective connection policy captured once for this execution.
+    pub(crate) long_as_max: bool,
+    /// `None` for every parameter that is not a `SQL_SS_UDT`.
+    pub(crate) udt_names: Option<Arc<UdtNames>>,
+}
+
+impl From<BoundParam> for ParamSnapshot {
+    fn from(param: BoundParam) -> Self {
+        Self {
+            param,
+            client_encoding: crate::conversion::client_encoding::ClientEncoding::UTF8,
+            long_as_max: false,
+            udt_names: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +142,12 @@ impl BoundParam {
             return Ok(positioned);
         }
         let (value_stride, indicator_stride) = if param_bind_type == SQL_BIND_BY_COLUMN {
-            let Some(value_stride) = parameter_value_stride(self.c_type, self.buffer_length) else {
+            let value_stride = if self.c_type == SQL_C_BINARY && self.sql_type == SQL_SS_VECTOR {
+                Some(size_of::<crate::api::odbc_types::SqlSsVectorLayout>())
+            } else {
+                parameter_value_stride(self.c_type, self.buffer_length)
+            };
+            let Some(value_stride) = value_stride else {
                 return Err(ParamArrayLayoutError::InvalidValueStride {
                     c_type: self.c_type,
                     buffer_length: self.buffer_length,
@@ -151,33 +186,11 @@ impl BoundParam {
     /// IPD's `length`/`precision`/`scale` rather than leaving fields from a
     /// previous, differently-shaped binding behind.
     ///
-    /// msodbcsql's `SetADRecBP` also re-applies `SetTypeDefaults`'s
-    /// C-type-keyed defaults on every call (`sqlcdesc.cpp:2883`); for
-    /// `SQL_C_NUMERIC` that default is `(SQL_PREC_NUMERIC, 0)`
-    /// (`sqlcdesc.cpp:12344`, `case SQL_NUMERIC: pGenDescRec->cbPrecision =
-    /// SQL_PREC_NUMERIC; pGenDescRec->ibScale = 0;` — `SQL_C_NUMERIC` and
-    /// `SQL_NUMERIC` share the same integer value). This driver only tracks
-    /// the (execution-critical, per `decimal_from_numeric`) precision/scale
-    /// pair for that one C type, so the value reset below is scoped to it;
-    /// every other C type's APD precision/scale stays at whatever
-    /// `DescRecord::default_for` seeded (`0, 0`), which is harmless because
-    /// nothing reads them. Without this reset, a `SQL_C_NUMERIC` bind that
-    /// never calls `SQLSetDescFieldW` left `app_precision`/`app_scale` at
-    /// `(0, 0)` instead of msodbcsql's real `(38, 0)` — silently forcing the
-    /// slow (rescale) path even for the common "bind straight into a
-    /// `NUMERIC(38,0)` column" case msodbcsql fast-paths.
-    ///
-    /// `precision_scale_explicit` is *not* part of that per-call value
-    /// reset, though: per the ODBC spec, rebinding the same `ValueType`
-    /// (`SQLBindParameter`'s `fCType`) retains other APD fields set by a
-    /// prior bind or `SQLSetDescField` call, so it only clears when the C
-    /// type is genuinely changing (verified against msodbcsql's parity-
-    /// comparison harness —
-    /// `NumericRebindDoesNotInheritAPreviousBindsStaleApdScale` regressed
-    /// when this flag was cleared unconditionally, since a same-type
-    /// rebind's freshly-defaulted `(38, 0)` values must still be treated as
-    /// the deliberate, "app is in control" state a prior explicit call left
-    /// behind, not as an unset default).
+    /// The APD half resets length, precision and scale the same way
+    /// (`SetADRecBP`, `sqlcdesc.cpp:2883`), on every call: `SQL_C_NUMERIC`
+    /// lands on `(SQL_PREC_NUMERIC, 0)` even when the previous bind had the
+    /// same `ValueType` and the application had written its precision/scale
+    /// explicitly.
     ///
     /// `SQL_DESC_INDICATOR_PTR` and `SQL_DESC_OCTET_LENGTH_PTR`
     /// both receive the same pointer here — `SQLBindParameter`'s one
@@ -191,36 +204,22 @@ impl BoundParam {
         apd_record: &mut DescRecord,
         ipd_record: &mut DescRecord,
     ) {
-        // Per the ODBC spec's SQLBindParameter rebind rule: rebinding the
-        // *same* ValueType retains other APD fields from a previous bind or
-        // SQLSetDescField call; only a genuine ValueType change resets them
-        // to type defaults. `precision_scale_explicit` therefore only clears
-        // here when the C type is actually changing — a same-type rebind
-        // (even a bare one) must not forget that the app once wrote
-        // SQL_DESC_PRECISION/SCALE, or `decimal_from_numeric`'s fast-path
-        // gate would wrongly treat it as never-explicit.
-        let type_changing = apd_record.concise_type != self.c_type;
         apd_record.concise_type = self.c_type;
-        apd_record.datetime_interval_code = datetime_interval_code_for(self.c_type);
+        apd_record.datetime_interval_code = self
+            .app_datetime_interval_code
+            .unwrap_or_else(|| datetime_interval_code_for(self.c_type));
+        apd_record.reset_app_type_defaults(self.c_type);
         apd_record.data_ptr = self.parameter_value_ptr;
         apd_record.data_bound = true;
         apd_record.octet_length = self.buffer_length;
         apd_record.indicator_ptr = self.strlen_or_ind_ptr as SqlPointer;
         apd_record.octet_length_ptr = self.octet_length_ptr as SqlPointer;
-        if type_changing {
-            apd_record.precision_scale_explicit = false;
-        }
-        // The precision/scale *values* reset to SQL_C_NUMERIC's type default
-        // on every bind regardless (msodbcsql's SetTypeDefaults), even a
-        // same-type rebind — only the explicit-flag survives one.
-        if self.c_type == SQL_C_NUMERIC {
-            apd_record.precision = SQL_PREC_NUMERIC;
-            apd_record.scale = 0;
-        }
 
         ipd_record.parameter_type = self.input_output_type;
         ipd_record.concise_type = self.sql_type;
-        ipd_record.datetime_interval_code = datetime_interval_code_for(self.sql_type);
+        ipd_record.datetime_interval_code = self
+            .sql_datetime_interval_code
+            .unwrap_or_else(|| datetime_interval_code_for(self.sql_type));
         ipd_record.scale = self.decimal_digits;
         if parameter_size_is_precision(self.sql_type) {
             ipd_record.precision =
@@ -239,12 +238,16 @@ impl BoundParam {
             // same logical type.
             ipd_record.precision = self.decimal_digits;
             ipd_record.length = self.column_size;
+        } else if self.sql_type == crate::api::odbc_types::SQL_SS_VECTOR {
+            ipd_record.set_ipd_vector_size(self.column_size);
         } else {
             ipd_record.length = self.column_size;
             ipd_record.precision = 0;
         }
         // SQLBindParameter is an explicit application choice: describe_param.rs's
         // refine_ipd must never override it with the server's informational answer.
+        // The IPD's SQL_CA_SS_VECTOR_DIMENSION deliberately survives: SetIPDRec
+        // updates the record in place rather than zeroing it like SetADRecBP.
         ipd_record.explicitly_bound = true;
     }
 
@@ -274,19 +277,21 @@ impl BoundParam {
         if !apd_record.data_bound {
             return None;
         }
-        let (input_output_type, sql_type, column_size, decimal_digits) = match ipd_record {
-            Some(ipd) => (
-                ipd.parameter_type,
-                ipd.concise_type,
-                if parameter_size_is_precision(ipd.concise_type) {
-                    SqlULen::try_from(ipd.precision.max(0)).unwrap_or(0)
-                } else {
-                    ipd.length
-                },
-                ipd.scale,
-            ),
-            None => (SQL_PARAM_INPUT, 0, 0, 0),
-        };
+        let (input_output_type, sql_type, sql_datetime_interval_code, column_size, decimal_digits) =
+            match ipd_record {
+                Some(ipd) => (
+                    ipd.parameter_type,
+                    ipd.concise_type,
+                    Some(ipd.datetime_interval_code),
+                    if parameter_size_is_precision(ipd.concise_type) {
+                        SqlULen::try_from(ipd.precision.max(0)).unwrap_or(0)
+                    } else {
+                        ipd.length
+                    },
+                    ipd.scale,
+                ),
+                None => (SQL_PARAM_INPUT, 0, None, 0, 0),
+            };
         let c_type = if apd_record.concise_type == SQL_C_DEFAULT {
             resolve_default_c_type(sql_type, odbc_version).unwrap_or(apd_record.concise_type)
         } else {
@@ -296,11 +301,12 @@ impl BoundParam {
             input_output_type,
             c_type,
             sql_type,
+            sql_datetime_interval_code,
             column_size,
             decimal_digits,
+            app_datetime_interval_code: Some(apd_record.datetime_interval_code),
             app_precision: apd_record.precision,
             app_scale: apd_record.scale,
-            precision_scale_explicit: apd_record.precision_scale_explicit,
             parameter_value_ptr: apd_record.data_ptr,
             buffer_length: apd_record.octet_length,
             strlen_or_ind_ptr: apd_record.indicator_ptr as *mut SqlLen,
@@ -319,13 +325,32 @@ impl BoundParam {
         apd_state: &DescState,
         ipd_state: &DescState,
         odbc_version: OdbcVersion,
-    ) -> Vec<Option<Self>> {
+        long_as_max: bool,
+    ) -> Vec<Option<ParamSnapshot>> {
         apd_state
             .records
             .iter()
             .enumerate()
             .map(|(i, apd_record)| {
-                Self::from_records(apd_record, ipd_state.records.get(i), odbc_version)
+                let ipd_record = ipd_state.records.get(i);
+                let param = Self::from_records(apd_record, ipd_record, odbc_version)?;
+                Some(ParamSnapshot {
+                    param,
+                    client_encoding: crate::conversion::client_encoding::ClientEncoding::UTF8,
+                    long_as_max,
+                    // Filtered to match the doc on the field, and for the same
+                    // reason `parameter_definition` filters: `classify_field`
+                    // gates the `SQL_CA_SS_*` name fields on `DescKind::ImpParam`
+                    // alone, so an application can leave an identity on a record
+                    // it later rebinds to a scalar type. Both `SQL_SS_UDT` and
+                    // `SQL_SS_TABLE` carry a server type name in this storage.
+                    udt_names: ipd_record
+                        .filter(|ipd| {
+                            ipd.concise_type == crate::api::odbc_types::SQL_SS_UDT
+                                || ipd.concise_type == crate::api::odbc_types::SQL_SS_TABLE
+                        })
+                        .and_then(|ipd| ipd.udt_names.clone()),
+                })
             })
             .collect()
     }
@@ -335,7 +360,7 @@ impl BoundParam {
 mod tests {
     use super::*;
     use crate::api::odbc_types::{
-        SQL_BIND_BY_COLUMN, SQL_C_CHAR, SQL_C_SLONG, SQL_PARAM_INPUT, SQL_VARCHAR,
+        SQL_BIND_BY_COLUMN, SQL_C_CHAR, SQL_C_SLONG, SQL_PARAM_INPUT, SQL_PREC_NUMERIC, SQL_VARCHAR,
     };
     use crate::handles::desc::{DescHeader, DescKind};
 
@@ -348,9 +373,10 @@ mod tests {
             sql_type: SQL_VARCHAR,
             column_size: 8,
             decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
             app_precision: 0,
             app_scale: 0,
-            precision_scale_explicit: false,
             parameter_value_ptr: value,
             buffer_length: 8,
             strlen_or_ind_ptr: ind,
@@ -472,9 +498,10 @@ mod tests {
 
     fn empty_state() -> DescState {
         DescState {
-            diag_records: Vec::new(),
+            diag_records: Default::default(),
             header: DescHeader::default(),
             records: Vec::new(),
+            data_classification: None,
         }
     }
 
@@ -502,103 +529,94 @@ mod tests {
         assert_eq!(ipd_record.precision, 0);
     }
 
-    /// `SQLBindParameter(..., SQL_C_NUMERIC, ...)` with no follow-up
-    /// `SQLSetDescFieldW` call must land the APD on msodbcsql's real
-    /// `SetTypeDefaults` default — `(SQL_PREC_NUMERIC, 0)`, i.e. `(38, 0)` —
-    /// not `(0, 0)`. Before this reset, a fresh bind into a `NUMERIC(38, 0)`
-    /// column wrongly mismatched that default and took the slow (rescale)
-    /// path where msodbcsql fast-paths, and misread a struct with a nonzero
-    /// scale as scale `0` once there.
-    #[test]
-    fn write_to_records_resets_numeric_apd_precision_and_scale_to_msodbcsql_default() {
-        let mut value = crate::api::odbc_types::SqlNumericStruct::default();
-        let mut ind: SqlLen = std::mem::size_of_val(&value) as SqlLen;
-        let bound = BoundParam {
+    fn numeric_bound(column_size: SqlULen, decimal_digits: SqlSmallInt) -> BoundParam {
+        BoundParam {
             input_output_type: SQL_PARAM_INPUT,
             c_type: crate::api::odbc_types::SQL_C_NUMERIC,
             sql_type: crate::api::odbc_types::SQL_DECIMAL,
-            column_size: 38,
-            decimal_digits: 0,
+            column_size,
+            decimal_digits,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
             app_precision: 0,
             app_scale: 0,
-            precision_scale_explicit: false,
-            parameter_value_ptr: (&raw mut value).cast(),
-            buffer_length: ind,
-            strlen_or_ind_ptr: &raw mut ind,
-            octet_length_ptr: &raw mut ind,
-        };
-        // Seed the record as `default_for` would leave a genuinely unbound
-        // one (`concise_type: SQL_C_DEFAULT`), but with stale explicit
-        // precision/scale left behind — as if a *different* prior ValueType
-        // had set them — to prove the value reset happens on every call and
-        // the flag resets too, since the ValueType is changing here.
-        let mut apd_record = DescRecord {
-            precision: 7,
-            scale: 2,
-            precision_scale_explicit: true,
-            ..DescRecord::default_for(DescKind::AppParam)
-        };
-        let mut ipd_record = DescRecord::default_for(DescKind::ImpParam);
-        bound.write_to_records(&mut apd_record, &mut ipd_record);
-
-        assert_eq!(apd_record.precision, SQL_PREC_NUMERIC);
-        assert_eq!(apd_record.scale, 0);
-        assert!(
-            !apd_record.precision_scale_explicit,
-            "a rebind that changes ValueType away from SQL_C_NUMERIC (the \
-             seeded record's SQL_C_DEFAULT) must not inherit a prior bind's \
-             explicit precision/scale flag"
-        );
+            parameter_value_ptr: std::ptr::null_mut(),
+            buffer_length: 19,
+            strlen_or_ind_ptr: std::ptr::null_mut(),
+            octet_length_ptr: std::ptr::null_mut(),
+        }
     }
 
-    /// The ODBC-spec counterpart of the test above: rebinding the *same*
-    /// `ValueType` (`SQL_C_NUMERIC` again) must retain `precision_scale_explicit`
-    /// from a prior explicit `SQLSetDescField` call even though the
-    /// precision/scale *values* still reset to `SetTypeDefaults`'
-    /// `(SQL_PREC_NUMERIC, 0)` — verified against msodbcsql's parity harness
-    /// (`NumericRebindDoesNotInheritAPreviousBindsStaleApdScale`): a bare
-    /// second `SQLBindParameter(..., SQL_C_NUMERIC, ...)` after a first bind
-    /// that wrote APD precision/scale explicitly must still use the APD's
-    /// (now-defaulted) scale as the rescale source, not the second struct's
-    /// own embedded scale — which only happens if this flag survives.
+    /// `SetADRecBP` zeroes the APD record on every call, so an explicit
+    /// `(10, 2)` written after an earlier `SQL_C_NUMERIC` bind does not
+    /// survive a same-type rebind. Measured on Driver 18.6.2.1: the rebind
+    /// reads the struct at scale 0.
     #[test]
-    fn write_to_records_keeps_explicit_flag_across_a_same_type_rebind() {
-        let mut value = crate::api::odbc_types::SqlNumericStruct::default();
-        let mut ind: SqlLen = std::mem::size_of_val(&value) as SqlLen;
-        let bound = BoundParam {
-            input_output_type: SQL_PARAM_INPUT,
-            c_type: crate::api::odbc_types::SQL_C_NUMERIC,
-            sql_type: crate::api::odbc_types::SQL_DECIMAL,
-            column_size: 10,
-            decimal_digits: 2,
-            app_precision: 0,
-            app_scale: 0,
-            precision_scale_explicit: false,
-            parameter_value_ptr: (&raw mut value).cast(),
-            buffer_length: ind,
-            strlen_or_ind_ptr: &raw mut ind,
-            octet_length_ptr: &raw mut ind,
-        };
-        // Seed the record as a prior SQL_C_NUMERIC bind that had SQLSetDescFieldW
-        // called on it would leave it: same concise_type, explicit precision/scale.
+    fn write_to_records_resets_numeric_apd_on_a_same_type_rebind() {
         let mut apd_record = DescRecord {
             concise_type: crate::api::odbc_types::SQL_C_NUMERIC,
             precision: 10,
             scale: 2,
-            precision_scale_explicit: true,
             ..DescRecord::default_for(DescKind::AppParam)
         };
         let mut ipd_record = DescRecord::default_for(DescKind::ImpParam);
-        bound.write_to_records(&mut apd_record, &mut ipd_record);
+        numeric_bound(10, 2).write_to_records(&mut apd_record, &mut ipd_record);
 
-        assert_eq!(apd_record.precision, SQL_PREC_NUMERIC);
-        assert_eq!(apd_record.scale, 0);
-        assert!(
-            apd_record.precision_scale_explicit,
-            "a same-ValueType SQL_C_NUMERIC rebind must retain a prior \
-             explicit precision/scale flag, per the ODBC SQLBindParameter \
-             rebind rule"
+        assert_eq!(
+            (apd_record.length, apd_record.precision, apd_record.scale),
+            (38, SQL_PREC_NUMERIC, 0)
         );
+    }
+
+    /// `SetTypeDefaults` per C type, after a rebind from a record holding
+    /// stale `SQL_C_NUMERIC(10, 4)` metadata. Expected values are the
+    /// `SQLGetDescField` results measured on Driver 18.6.2.1.
+    #[test]
+    fn write_to_records_resets_apd_length_precision_and_scale_per_c_type() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_BIT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID,
+            SQL_C_INTERVAL_DAY_TO_SECOND, SQL_C_INTERVAL_SECOND, SQL_C_INTERVAL_YEAR, SQL_C_SLONG,
+            SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME,
+            SQL_C_TYPE_TIMESTAMP, SQL_C_WCHAR,
+        };
+        for (c_type, expected) in [
+            (SQL_C_CHAR, (1, 1, 0)),
+            (SQL_C_WCHAR, (0, 0, 0)),
+            (SQL_C_BINARY, (1, 1, 0)),
+            (crate::api::odbc_types::SQL_C_NUMERIC, (38, 38, 0)),
+            (SQL_C_GUID, (16, 16, 0)),
+            (SQL_C_FLOAT, (24, 24, 0)),
+            (SQL_C_DOUBLE, (0, 0, 0)),
+            (SQL_C_SLONG, (0, 0, 0)),
+            (SQL_C_BIT, (0, 0, 0)),
+            (SQL_C_TYPE_DATE, (0, 0, 0)),
+            (SQL_C_TYPE_TIME, (0, 7, 7)),
+            (SQL_C_TYPE_TIMESTAMP, (0, 7, 7)),
+            (SQL_C_SS_TIME2, (0, 7, 7)),
+            (SQL_C_SS_TIMESTAMPOFFSET, (0, 7, 7)),
+            (SQL_C_INTERVAL_YEAR, (2, 0, 0)),
+            (SQL_C_INTERVAL_SECOND, (2, 6, 6)),
+            (SQL_C_INTERVAL_DAY_TO_SECOND, (2, 6, 6)),
+        ] {
+            let mut apd_record = DescRecord {
+                concise_type: crate::api::odbc_types::SQL_C_NUMERIC,
+                length: 10,
+                precision: 10,
+                scale: 4,
+                ..DescRecord::default_for(DescKind::AppParam)
+            };
+            let mut ipd_record = DescRecord::default_for(DescKind::ImpParam);
+            let bound = BoundParam {
+                c_type,
+                ..numeric_bound(10, 2)
+            };
+            bound.write_to_records(&mut apd_record, &mut ipd_record);
+            assert_eq!(
+                (apd_record.length, apd_record.precision, apd_record.scale),
+                expected,
+                "c_type {c_type}"
+            );
+        }
     }
 
     /// Per ODBC's "Decimal Digits" appendix, `DecimalDigits` for the whole
@@ -617,9 +635,10 @@ mod tests {
             sql_type: crate::api::odbc_types::SQL_TYPE_TIMESTAMP,
             column_size: 27,
             decimal_digits: 7,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
             app_precision: 0,
             app_scale: 0,
-            precision_scale_explicit: false,
             parameter_value_ptr: buf.as_mut_ptr().cast(),
             buffer_length: 8,
             strlen_or_ind_ptr: &raw mut ind,
@@ -783,9 +802,37 @@ mod tests {
             .records
             .push(DescRecord::default_for(DescKind::AppParam));
 
-        let params = BoundParam::all_from_descriptor_states(&apd_state, &ipd_state, ODBC_VERSION);
+        let params =
+            BoundParam::all_from_descriptor_states(&apd_state, &ipd_state, ODBC_VERSION, false);
         assert_eq!(params.len(), 2);
         assert!(params[0].is_some());
         assert!(params[1].is_none());
+    }
+
+    /// `SQL_CA_SS_UDT_*` is writable on any IPD record (`classify_field` gates
+    /// on kind, not type), so an identity can outlive a rebind to a scalar
+    /// type. The snapshot must not carry it: the field's contract is `None`
+    /// for every non-`SQL_SS_UDT` parameter, and nothing else enforces that.
+    #[test]
+    fn a_udt_identity_left_on_a_scalar_record_does_not_reach_the_snapshot() {
+        let mut apd_state = empty_state();
+        let mut ipd_state = empty_state();
+        let mut apd = DescRecord::default_for(DescKind::AppParam);
+        let mut ipd = DescRecord::default_for(DescKind::ImpParam);
+        param(std::ptr::null_mut(), std::ptr::null_mut()).write_to_records(&mut apd, &mut ipd);
+        // The bind above leaves `concise_type` at SQL_VARCHAR.
+        ipd.udt_names = Some(Arc::new(UdtNames {
+            type_name: "Point".to_string(),
+            ..Default::default()
+        }));
+        apd_state.records.push(apd);
+        ipd_state.records.push(ipd);
+
+        let params =
+            BoundParam::all_from_descriptor_states(&apd_state, &ipd_state, ODBC_VERSION, false);
+        assert!(
+            params[0].as_ref().unwrap().udt_names.is_none(),
+            "a scalar parameter must carry no UDT identity"
+        );
     }
 }

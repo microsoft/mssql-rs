@@ -18,6 +18,7 @@
 //   9-15. Bound-column fetch: rowset fill, several columns, NULL indicators,
 //         truncation, unbind, rebind, and mixed SQLGetData afterwards
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
 #include "utf16_test_data.h"
 #include "cp1252_test_data.h"
@@ -29,6 +30,34 @@
 #include <string>
 #include <vector>
 
+namespace {
+std::string RepeatedPrefix(const std::string& character, size_t capacity) {
+    std::string result;
+    if (character.empty()) return result;
+    while (character.size() <= capacity - result.size()) result += character;
+    return result;
+}
+
+std::string RepeatedBytePrefix(const std::string& character, size_t capacity) {
+    std::string result;
+    if (character.empty()) return result;
+    result.reserve(capacity);
+    while (result.size() < capacity) {
+        const size_t remaining = capacity - result.size();
+        result.append(character, 0, remaining < character.size() ? remaining : character.size());
+    }
+    return result;
+}
+
+std::string ExpectedBoundClientPrefix(const std::string& character, size_t capacity) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (target && std::string(target) == "msodbcsql") {
+        return RepeatedBytePrefix(character, capacity);
+    }
+    return RepeatedPrefix(character, capacity);
+}
+}
+
 class FetchScrollLiveTest : public ODBCTest {
 protected:
     void SetUp() override {
@@ -37,6 +66,13 @@ protected:
             FAIL() << "No connection configured – set ODBC_TEST_SERVER or ODBC_TEST_CONNSTR";
         }
         Connect();
+        SQLCHAR version[32] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+#ifdef _WIN32
+        RecordProperty("client_code_page", static_cast<int>(GetACP()));
+#endif
     }
 
     // Three rows, so a rowset larger than the result set can be exercised.
@@ -44,28 +80,121 @@ protected:
         ExecDirect(
             "SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3 ORDER BY n");
     }
-
-    bool ServerSupportsNativeJson() {
-        SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT CAST(N'{}' AS JSON)");
-        const bool ok =
-            SQL_SUCCEEDED(SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
-        SQLCloseCursor(stmt_);
-        return ok;
-    }
 };
 
-class FetchScrollUtf16Test : public FetchScrollLiveTest {
-protected:
-    void SetUp() override {
-        ASSERT_NO_FATAL_FAILURE(FetchScrollLiveTest::SetUp());
-        SQLCHAR version[32] = {};
-        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
-                      SQL_HANDLE_DBC, dbc_);
-        RecordProperty("driver_version", reinterpret_cast<const char*>(version));
-    }
-};
+class FetchScrollUtf16Test : public FetchScrollLiveTest {};
 
-TEST_F(FetchScrollUtf16Test, RawUnitsInBoundRowArrays) {
+// Not /SharedStmt (nor /SharedDbc): with an explicit descriptor associated with
+// the statement, the Windows Driver Manager deadlocks between SQLSetStmtAttr on
+// it and a concurrent SQLGetDiagField on the same statement or connection
+// (odbc32!LockDescStmt waits for the statement lock while SQLGetDiagField waits
+// in EnterDbcCS). Measured with both drivers, neither on the blocked stacks; each
+// of the three tests below hung in every SharedStmt run at 8 x 20.
+constexpr unsigned kExplicitDescriptorModes =
+    odbc_concurrency::kSingle | odbc_concurrency::kCrossThread | odbc_concurrency::kSharedEnv;
+
+// Bound-row-array tests that call SKIP_MSODBCSQL_SHARED_DBC() run /SharedDbc on
+// mssql-odbc only. While another worker holds the shared connection,
+// msodbcsql's SQLCloseCursor returns SQL_SUCCESS_WITH_INFO 01000 "Cursor was not
+// closed" and leaves the cursor open, so the next execute fails 24000. That is
+// SQLFreeStmt(SQL_CLOSE) in sqlccmd.cpp, unchanged since 17.0.0.1, so it applies
+// to every version, including the 18.6.2.1 CI pins. Measured with native Windows
+// DLL 18.7.1.1 (FileVersion 2018.0187.0001.01) at 8 x 20: four of the first five
+// failed on msodbcsql in 6 to 8 of 8 runs,
+// TruncatedRowStatusThroughSQLFetchAndSQLFetchScroll in 3 of 23 (SQLFetchScroll
+// returned SQL_ERROR; SQLSTATE not captured), and
+// RunUniqueStreamAbandonedMidwayLeavesNoRowsBehind fails even at 2 x 1.
+// mssql-odbc passed all of them in every run.
+#define SKIP_MSODBCSQL_SHARED_DBC() SKIP_MSODBCSQL_IN_MODE(odbc_concurrency::kSharedDbc)
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BoundTextRowArraysUseClientEncoding, odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
+    constexpr size_t row_count = 2;
+    unsigned char output[row_count][32] = {};
+    SQLLEN lengths[row_count] = {};
+    SQLUSMALLINT status[row_count] = {};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                reinterpret_cast<SQLPOINTER>(row_count), 0), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status, 0), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, output, sizeof(output[0]), lengths), SQL_HANDLE_STMT, stmt_);
+    for (const char* expression : {
+            "CAST(NCHAR(233) + NCHAR(0x20AC) AS nvarchar(16))",
+            "CAST((NCHAR(233) + NCHAR(0x20AC)) COLLATE Latin1_General_100_CI_AS AS varchar(16))",
+            "CAST(NCHAR(233) + NCHAR(0x20AC) AS nvarchar(max))",
+            "CAST(CAST(NCHAR(233) + NCHAR(0x20AC) AS nvarchar(16)) AS sql_variant)"}) {
+        SCOPED_TRACE(expression);
+        ExecDirect(std::string("SELECT ") + expression + " FROM (VALUES(1), (2)) AS t(n)");
+        ASSERT_EQ(SQL_SUCCESS, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+        ASSERT_EQ(row_count, fetched);
+        const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xC3\xA9\xE2\x82\xAC");
+        for (size_t row = 0; row < row_count; ++row) {
+            EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(output[row]), expected.size()));
+            EXPECT_EQ(0, output[row][expected.size()]);
+            EXPECT_EQ(static_cast<SQLLEN>(expected.size()), lengths[row]);
+            EXPECT_EQ(SQL_ROW_SUCCESS, status[row]);
+        }
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+    SQLFreeStmt(stmt_, SQL_UNBIND);
+}
+
+ODBC_TEST_F(FetchScrollLiveTest, BoundClientCodePageLossHonorsWarningAttribute) {
+    bool had_loss = false;
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xF0\x9F\x98\x80", &had_loss);
+    for (SQLULEN warn : {0UL, 1UL}) {
+        ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                                       reinterpret_cast<SQLPOINTER>(warn), 0), SQL_HANDLE_DBC, dbc_);
+        SQLUINTEGER actual_warn = 99;
+        ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR,
+                                       &actual_warn, sizeof(actual_warn), nullptr), SQL_HANDLE_DBC, dbc_);
+        ASSERT_EQ(warn, actual_warn);
+        for (const char* type : {"nvarchar(16)", "nvarchar(max)"}) {
+            SCOPED_TRACE(type);
+            SCOPED_TRACE(warn);
+            for (SQLLEN capacity : {16, 2}) {
+                SCOPED_TRACE(capacity);
+                ExecDirect(std::string("SELECT CAST(NCHAR(0xD83D) + NCHAR(0xDE00) AS ") + type + ")");
+                unsigned char output[16] = {};
+                SQLLEN length = -99;
+                ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, output, capacity, &length), SQL_HANDLE_STMT, stmt_);
+                const bool truncated = expected.size() >= static_cast<size_t>(capacity);
+                EXPECT_EQ(truncated ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS, SQLFetch(stmt_));
+                bool saw_truncation = false;
+                bool saw_loss = false;
+                for (SQLSMALLINT record = 1;; ++record) {
+                    SQLCHAR state[6] = {};
+                    SQLCHAR message[256] = {};
+                    SQLINTEGER native = 0;
+                    SQLSMALLINT size = 0;
+                    const auto rc = SQLGetDiagRecA(SQL_HANDLE_STMT, stmt_, record, state,
+                                                   &native, message, sizeof(message), &size);
+                    if (rc == SQL_NO_DATA) break;
+                    ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+                    const std::string sqlstate(reinterpret_cast<const char*>(state));
+                    saw_truncation |= sqlstate == "01004";
+                    saw_loss |= sqlstate == "01000";
+                    EXPECT_TRUE(sqlstate == "01004" || sqlstate == "01000");
+                }
+                EXPECT_EQ(truncated, saw_truncation);
+                EXPECT_EQ(truncated && warn && had_loss, saw_loss);
+                if (!truncated) {
+                    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(output), expected.size()));
+                    EXPECT_EQ(0, output[expected.size()]);
+                    EXPECT_EQ(static_cast<SQLLEN>(expected.size()), length);
+                } else if (had_loss && expected.size() == 2) {
+                    EXPECT_EQ(expected.substr(0, 1), reinterpret_cast<const char*>(output));
+                }
+                ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_UNBIND), SQL_HANDLE_STMT, stmt_);
+            }
+        }
+    }
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, SQL_COPT_SS_WARN_ON_CP_ERROR, nullptr, 0), SQL_HANDLE_DBC, dbc_);
+}
+
+ODBC_TEST_F_MODES(FetchScrollUtf16Test, RawUnitsInBoundRowArrays, odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
     constexpr size_t row_count = 4;
     struct Column {
         SQLWCHAR before;
@@ -136,7 +265,102 @@ TEST_F(FetchScrollUtf16Test, RawUnitsInBoundRowArrays) {
     ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
 }
 
-TEST_F(FetchScrollUtf16Test, Cp1252UnalignedColumnArrayFitsExactCapacity) {
+// Benefits-from-mock-tds: this test can only observe that exactly one
+// 01003/8153 record surfaces and that the fetch returns SQL_SUCCESS_WITH_INFO.
+// It cannot see which TDS read consumed the INFO token, so it cannot tell a
+// terminal read-ahead promotion apart from the row loop having already drained
+// the message. A byte-level mock TDS server would let it assert that the token
+// was still unread when the rowset budget was reached and that the release
+// peek is what consumed it. `row_fetch_with_terminal_info_returns_success_with_info`
+// pins that split in Rust meanwhile.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, TerminalAggregateWarningIsReportedExactlyOnce, odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
+    SQLCHAR version[32] = {};
+    ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", reinterpret_cast<const char*>(version));
+
+    // Exactly as many slots as the query returns rows: the fill loop stops on
+    // its own budget without probing a further row, so the terminal INFO is
+    // still unread on the wire and only the release peek can consume it. A
+    // wider rowset would make the loop read past the last row and drain the
+    // message through the ordinary row-loop path instead, leaving the
+    // terminal read-ahead promotion untested.
+    constexpr SQLULEN row_count = 2;
+    SQLINTEGER values[row_count] = {};
+    SQLLEN indicators[row_count] = {};
+    SQLULEN fetched = 0;
+    SQLUSMALLINT status[row_count] = {};
+
+    ASSERT_EQ(SQL_SUCCESS, SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                         reinterpret_cast<SQLPOINTER>(row_count), 0));
+    ASSERT_EQ(SQL_SUCCESS, SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0));
+    ASSERT_EQ(SQL_SUCCESS, SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status, 0));
+    ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, SQL_C_SLONG, values, sizeof(values[0]),
+                                     indicators));
+    SqlTString sql = ODBCTestUtils::ToSqlTStr(
+        "SELECT SUM(v) FROM (VALUES (1, CAST(1 AS int)), (1, NULL), (2, 2), (2, NULL)) "
+        "AS t(k, v) GROUP BY k ORDER BY k");
+    const SQLRETURN execute_rc =
+        SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
+    ASSERT_TRUE(execute_rc == SQL_SUCCESS || execute_rc == SQL_SUCCESS_WITH_INFO)
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+    const bool warning_on_execute =
+        ODBCTestUtils::HasDiagState(SQL_HANDLE_STMT, stmt_, "01003");
+    EXPECT_EQ(warning_on_execute ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS, execute_rc);
+    RecordProperty("warning_stage", warning_on_execute ? "execute" : "fetch");
+    SQLTCHAR state[6] = {};
+    SQLTCHAR message[256] = {};
+    SQLINTEGER native_error = 0;
+    if (warning_on_execute) {
+        ASSERT_EQ(SQL_SUCCESS,
+                  SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, state, &native_error, message,
+                                static_cast<SQLSMALLINT>(std::size(message)), nullptr));
+        EXPECT_EQ("01003", ODBCTestUtils::ToNarrow(SqlTString(state)));
+        EXPECT_EQ(8153, native_error);
+        EXPECT_EQ(SQL_NO_DATA,
+                  SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 2, state, &native_error, message,
+                                static_cast<SQLSMALLINT>(std::size(message)), nullptr));
+    }
+
+    // Drivers may expose the terminal INFO while executing or fetching,
+    // depending on when their TDS path processes it. The parity contract is
+    // one 01003/8153 record and one corresponding SQL_SUCCESS_WITH_INFO,
+    // followed by clean, non-replaying EOF fetches.
+    const SQLRETURN fetch_rc = SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0);
+    EXPECT_EQ(warning_on_execute ? SQL_SUCCESS : SQL_SUCCESS_WITH_INFO, fetch_rc);
+    EXPECT_EQ(2u, fetched);
+    EXPECT_EQ(1, values[0]);
+    EXPECT_EQ(2, values[1]);
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[0]);
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[1]);
+
+    const SQLRETURN fetch_diag_rc =
+        SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, state, &native_error, message,
+                      static_cast<SQLSMALLINT>(std::size(message)), nullptr);
+    if (warning_on_execute) {
+        EXPECT_EQ(SQL_NO_DATA, fetch_diag_rc);
+    } else {
+        ASSERT_EQ(SQL_SUCCESS, fetch_diag_rc);
+        EXPECT_EQ("01003", ODBCTestUtils::ToNarrow(SqlTString(state)));
+        EXPECT_EQ(8153, native_error);
+        EXPECT_EQ(SQL_NO_DATA,
+                  SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 2, state, &native_error, message,
+                                static_cast<SQLSMALLINT>(std::size(message)), nullptr));
+    }
+
+    EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    EXPECT_EQ(SQL_NO_DATA,
+              SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, state, &native_error, message,
+                            static_cast<SQLSMALLINT>(std::size(message)), nullptr));
+    EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    EXPECT_EQ(SQL_NO_DATA,
+              SQLGetDiagRec(SQL_HANDLE_STMT, stmt_, 1, state, &native_error, message,
+                            static_cast<SQLSMALLINT>(std::size(message)), nullptr));
+    ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+}
+
+ODBC_TEST_F(FetchScrollUtf16Test, Cp1252UnalignedColumnArrayFitsExactCapacity) {
     constexpr size_t row_count = 3;
     constexpr size_t capacity = 514;
     SQLULEN fetched = 0;
@@ -203,7 +427,7 @@ TEST_F(FetchScrollUtf16Test, Cp1252UnalignedColumnArrayFitsExactCapacity) {
     ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
 }
 
-TEST_F(FetchScrollUtf16Test, NullDataPointersStayUnboundWithOffsetAndLiveIndicators) {
+ODBC_TEST_F(FetchScrollUtf16Test, NullDataPointersStayUnboundWithOffsetAndLiveIndicators) {
     constexpr size_t row_count = 2;
     constexpr size_t capacity = 6;
     SQLLEN bind_offset = 1;
@@ -282,7 +506,8 @@ TEST_F(FetchScrollUtf16Test, NullDataPointersStayUnboundWithOffsetAndLiveIndicat
     }
 }
 
-TEST_F(FetchScrollUtf16Test, BoundedRawUnitsTruncateBoundRows) {
+ODBC_TEST_F_MODES(FetchScrollUtf16Test, BoundedRawUnitsTruncateBoundRows, odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
     constexpr size_t row_count = 3;
     struct Column {
         SQLWCHAR before;
@@ -328,7 +553,8 @@ TEST_F(FetchScrollUtf16Test, BoundedRawUnitsTruncateBoundRows) {
     }
 }
 
-TEST_F(FetchScrollUtf16Test, RawUnitsFitExactBoundCapacity) {
+ODBC_TEST_F_MODES(FetchScrollUtf16Test, RawUnitsFitExactBoundCapacity,
+                  odbc_concurrency::kAllModes) {
     for (const auto& value : Utf16TestData::Values()) {
         SCOPED_TRACE(value.name);
         for (const char* type : {"nvarchar(32)", "nchar(8)", "nvarchar(max)"}) {
@@ -359,7 +585,8 @@ TEST_F(FetchScrollUtf16Test, RawUnitsFitExactBoundCapacity) {
 
 // Live SQL Server reproduction; bound_wide_plp_preserves_units_across_wire_chunks
 // in api/fetch_scroll.rs additionally forces a pair across a PLP chunk boundary.
-TEST_F(FetchScrollUtf16Test, BoundTruncationPreservesOnlyCompletePairs) {
+ODBC_TEST_F_MODES(FetchScrollUtf16Test, BoundTruncationPreservesOnlyCompletePairs,
+                  odbc_concurrency::kAllModes) {
     struct Boundary {
         const char* hex;
         size_t capacity;
@@ -422,14 +649,20 @@ TEST(FetchScrollTest, NullHandle) {
 // Manager answers this one itself with HY010 without reaching the driver. The
 // driver's own 24000 for an executed-but-closed cursor is covered by its unit
 // tests, which call it directly.
-TEST_F(FetchScrollLiveTest, FreshStatementIsASequenceError) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, FreshStatementIsASequenceError,
+                  odbc_concurrency::kAllModes) {
+    // The DM's HY010 is cleaned up before unixODBC takes its statement lock.
+    std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
     EXPECT_EQ(SQL_ERROR, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY010");
+    SQLULEN timeout = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
 }
 
 // The cursor is forward-only, so a scrolling orientation is rejected rather
 // than quietly treated as SQL_FETCH_NEXT.
-TEST_F(FetchScrollLiveTest, OnlyFetchNextIsSupported) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, OnlyFetchNextIsSupported, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     for (SQLSMALLINT orientation :
          {SQL_FETCH_PRIOR, SQL_FETCH_FIRST, SQL_FETCH_LAST, SQL_FETCH_ABSOLUTE,
@@ -443,7 +676,7 @@ TEST_F(FetchScrollLiveTest, OnlyFetchNextIsSupported) {
 
 // With the default rowset of one and no bound columns, SQLFetchScroll is
 // SQLFetch: it positions the cursor and SQLGetData reads the row.
-TEST_F(FetchScrollLiveTest, AdvancesTheCursorLikeFetch) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, AdvancesTheCursorLikeFetch, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     for (int expected = 1; expected <= 3; ++expected) {
         ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
@@ -458,7 +691,459 @@ TEST_F(FetchScrollLiveTest, AdvancesTheCursorLikeFetch) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ReportsRowsFetched) {
+// AB#48943: SQL_ATTR_ROW_ARRAY_SIZE is an alias of the ARD header's
+// SQL_DESC_ARRAY_SIZE, so the descriptor spelling must size the rowset the
+// fetch actually delivers, and both getters must report one value. The
+// pre-fix driver accepted the descriptor write, then fetched a single row and
+// reported success. The terminal call is included deliberately: it takes the
+// already-exhausted fast path, which sizes its work from that same descriptor
+// field.
+//
+// That path also fills the row status array with SQL_ROW_NOROW, which
+// msodbcsql does not do - measured on build 180837, Linux and Windows: the
+// reference driver returns SQL_NO_DATA with zero rows fetched and leaves the
+// array untouched. The behaviour predates AB#48943 (`mark_no_rows` on the
+// exhausted path) and this was simply the first case to compare it against the
+// reference. Asserting it here would be asserting one driver's behaviour on a
+// shared parity case, so the terminal checks below stay on the return code and
+// the fetched count, which both drivers agree on. The status fill itself is
+// pinned at the driver boundary by the unit test
+// `exhausted_cursor_fast_path_marks_the_status_array_from_the_ard`.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, DescriptorArraySizeSizesTheRowset,
+                  odbc_concurrency::kAllModes) {
+    ExecThreeRows();
+
+    SQLHDESC ard = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, &ard, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_ARRAY_SIZE,
+                                  reinterpret_cast<SQLPOINTER>(4), 0),
+                  SQL_HANDLE_DESC, ard);
+
+    SQLULEN reported = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE, &reported, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(4u, reported) << "the two spellings are one value";
+
+    std::vector<SQLINTEGER> values(4, 0);
+    std::vector<SQLLEN> indicators(4, 0);
+    std::vector<SQLUSMALLINT> status(4, 0xFFFF);
+    SQLULEN rowsFetched = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, values.data(), sizeof(SQLINTEGER),
+                             indicators.data()),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status.data(), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &rowsFetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(3u, rowsFetched) << "the descriptor sized the rowset";
+    EXPECT_EQ(1, values[0]);
+    EXPECT_EQ(2, values[1]);
+    EXPECT_EQ(3, values[2]);
+    EXPECT_EQ(SQL_ROW_NOROW, status[3]);
+
+    rowsFetched = 999;
+    EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    EXPECT_EQ(0u, rowsFetched);
+    SQLCloseCursor(stmt_);
+}
+
+// AB#49060: rowset controls set only through the ARD/IRD descriptor fields
+// drive the fetch.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, DescriptorSpellingsDriveTheBlockFetch,
+                  odbc_concurrency::kAllModes) {
+    ExecThreeRows();
+
+    SQLHDESC ard = SQL_NULL_HDESC;
+    SQLHDESC ird = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, &ard, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_ROW_DESC, &ird, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+
+    // The offset skips two SQLINTEGER values and one SQLLEN indicator.
+    std::vector<SQLINTEGER> values(5, -1);
+    std::vector<SQLLEN> indicators(4, -7);
+    std::vector<SQLUSMALLINT> status(3, 0xFFFF);
+    SQLULEN rowsFetched = 999;
+    SQLLEN offset = sizeof(SQLLEN);
+
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_ARRAY_SIZE,
+                                  reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_DESC, ard);
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_BIND_OFFSET_PTR, &offset, 0),
+                  SQL_HANDLE_DESC, ard);
+    ASSERT_SQL_OK(SQLSetDescField(ird, 0, SQL_DESC_ROWS_PROCESSED_PTR, &rowsFetched, 0),
+                  SQL_HANDLE_DESC, ird);
+    ASSERT_SQL_OK(SQLSetDescField(ird, 0, SQL_DESC_ARRAY_STATUS_PTR, status.data(), 0),
+                  SQL_HANDLE_DESC, ird);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, values.data(), sizeof(SQLINTEGER),
+                             indicators.data()),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(3u, rowsFetched) << "IRD SQL_DESC_ROWS_PROCESSED_PTR received the count";
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(SQL_ROW_SUCCESS, status[i]) << "IRD status array, row " << i;
+    }
+    EXPECT_EQ(-1, values[0]) << "ARD SQL_DESC_BIND_OFFSET_PTR displaced the rowset";
+    EXPECT_EQ(-1, values[1]);
+    EXPECT_EQ(1, values[2]);
+    EXPECT_EQ(2, values[3]);
+    EXPECT_EQ(3, values[4]);
+    EXPECT_EQ(-7, indicators[0]) << "the indicator slack is untouched";
+    SQLCloseCursor(stmt_);
+}
+
+// AB#49060: each row-side attribute and its descriptor field are one value.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RowAttributesAndDescriptorFieldsAgree,
+                  odbc_concurrency::kAllModes) {
+    // Executed first for the IRD cases below: SQLGet/SetDescField on an IRD is
+    // HY007 ("associated statement is not prepared") unless the statement is
+    // prepared or executed. unixODBC enforces that; the Windows DM does not.
+    ExecThreeRows();
+
+    SQLHDESC ard = SQL_NULL_HDESC;
+    SQLHDESC ird = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, &ard, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_IMP_ROW_DESC, &ird, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+
+    SQLLEN offset = 0;
+    SQLUSMALLINT operations[2] = {};
+    SQLUSMALLINT status[2] = {};
+    SQLULEN fetched = 0;
+    struct Case {
+        SQLINTEGER attribute;
+        SQLHDESC desc;
+        SQLSMALLINT field;
+        SQLPOINTER value;
+    };
+    const Case cases[] = {
+        {SQL_ATTR_ROW_BIND_OFFSET_PTR, ard, SQL_DESC_BIND_OFFSET_PTR, &offset},
+        {SQL_ATTR_ROW_OPERATION_PTR, ard, SQL_DESC_ARRAY_STATUS_PTR, operations},
+        {SQL_ATTR_ROW_STATUS_PTR, ird, SQL_DESC_ARRAY_STATUS_PTR, status},
+        {SQL_ATTR_ROWS_FETCHED_PTR, ird, SQL_DESC_ROWS_PROCESSED_PTR, &fetched},
+    };
+    for (const Case& c : cases) {
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, c.attribute, c.value, 0), SQL_HANDLE_STMT,
+                      stmt_);
+        SQLPOINTER read = nullptr;
+        ASSERT_SQL_OK(SQLGetDescField(c.desc, 0, c.field, &read, 0, nullptr),
+                      SQL_HANDLE_DESC, c.desc);
+        EXPECT_EQ(c.value, read) << "attribute " << c.attribute << " -> field " << c.field;
+
+        ASSERT_SQL_OK(SQLSetDescField(c.desc, 0, c.field, nullptr, 0), SQL_HANDLE_DESC,
+                      c.desc);
+        read = &offset;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, c.attribute, &read, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(nullptr, read) << "field " << c.field << " -> attribute " << c.attribute;
+    }
+
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_TYPE,
+                                 reinterpret_cast<SQLPOINTER>(24), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER bindType = 0;
+    ASSERT_SQL_OK(SQLGetDescField(ard, 0, SQL_DESC_BIND_TYPE, &bindType, 0, nullptr),
+                  SQL_HANDLE_DESC, ard);
+    EXPECT_EQ(24, bindType);
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_BIND_TYPE,
+                                  reinterpret_cast<SQLPOINTER>(SQL_BIND_BY_COLUMN), 0),
+                  SQL_HANDLE_DESC, ard);
+    SQLULEN reported = 99;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_TYPE, &reported, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(static_cast<SQLULEN>(SQL_BIND_BY_COLUMN), reported);
+    SQLCloseCursor(stmt_);
+}
+
+// AB#49060: SQL_ROWSET_SIZE lives on the ARD (msodbcsql `ADTag::dwRowSetSize`),
+// so it follows an ARD association.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RowsetSizeFollowsTheAssociatedArd,
+                  kExplicitDescriptorModes) {
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ROWSET_SIZE, reinterpret_cast<SQLPOINTER>(5), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLHDESC implicit_ard = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, &implicit_ard, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+
+    SQLHDESC explicit_ard = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DESC, dbc_, &explicit_ard), SQL_HANDLE_DBC,
+                  dbc_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, explicit_ard, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLULEN reported = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ROWSET_SIZE, &reported, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(1u, reported) << "the newly associated ARD's own default";
+
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, implicit_ard, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    reported = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ROWSET_SIZE, &reported, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(5u, reported) << "the implicit ARD kept its value";
+    SQLFreeHandle(SQL_HANDLE_DESC, explicit_ard);
+}
+
+// AB#49060 parity audit: expectations below were measured on msodbcsql first.
+
+namespace {
+SQLHDESC StmtDesc(SQLHSTMT stmt, SQLINTEGER which) {
+    SQLHDESC desc = SQL_NULL_HDESC;
+    EXPECT_SQL_OK(SQLGetStmtAttr(stmt, which, &desc, 0, nullptr), SQL_HANDLE_STMT, stmt);
+    return desc;
+}
+
+SQLULEN StmtULen(SQLHSTMT stmt, SQLINTEGER attribute) {
+    SQLULEN value = 0xDEADBEEF;
+    EXPECT_SQL_OK(SQLGetStmtAttr(stmt, attribute, &value, 0, nullptr), SQL_HANDLE_STMT,
+                  stmt);
+    return value;
+}
+} // namespace
+
+// A row that fails conversion still counts as fetched (msodbcsql FetchRows).
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RowsFetchedCountsAnErrorRowInTheRowset,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("SELECT CAST(1 AS INT) AS c UNION ALL SELECT 300 UNION ALL SELECT 2 "
+               "ORDER BY c");
+    SQLHDESC ird = StmtDesc(stmt_, SQL_ATTR_IMP_ROW_DESC);
+    signed char v[3] = {42, 42, 42};
+    SQLLEN ind[3] = {0, 0, 0};
+    SQLUSMALLINT status[3] = {0xFFFF, 0xFFFF, 0xFFFF};
+    SQLULEN fetched = 99;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetDescField(ird, 0, SQL_DESC_ROWS_PROCESSED_PTR, &fetched, 0),
+                  SQL_HANDLE_DESC, ird);
+    ASSERT_SQL_OK(SQLSetDescField(ird, 0, SQL_DESC_ARRAY_STATUS_PTR, status, 0),
+                  SQL_HANDLE_DESC, ird);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_STINYINT, v, sizeof(signed char), ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22003");
+    EXPECT_EQ(3u, fetched) << "the error row is still a fetched row";
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[0]);
+    EXPECT_EQ(SQL_ROW_SUCCESS, status[1]);
+    EXPECT_EQ(SQL_ROW_ERROR, status[2]) << "300 does not fit a signed byte";
+    SQLCloseCursor(stmt_);
+}
+
+// A truncated row: msodbcsql reports SQL_ROW_ERROR through SQLFetch and
+// SQL_ROW_SUCCESS_WITH_INFO through SQLFetchScroll; mssql-odbc reports the
+// latter through both (see `RowOutcome::status`). Each leg asserts its own.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, TruncatedRowStatusThroughSQLFetchAndSQLFetchScroll, odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool reference = target && std::string(target) == "msodbcsql";
+    for (bool scroll : {false, true}) {
+        SCOPED_TRACE(scroll ? "SQLFetchScroll" : "SQLFetch");
+        ExecDirect("SELECT 'abcdef' AS s UNION ALL SELECT 'gh' ORDER BY s");
+        char text[2][4] = {};
+        SQLLEN len[2] = {0, 0};
+        SQLUSMALLINT status[2] = {0xFFFF, 0xFFFF};
+        SQLULEN fetched = 99;
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                     reinterpret_cast<SQLPOINTER>(2), 0),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status, 0),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, text, sizeof(text[0]), len),
+                      SQL_HANDLE_STMT, stmt_);
+
+        const SQLRETURN rc = scroll ? SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0)
+                                    : SQLFetch(stmt_);
+        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+        EXPECT_EQ(2u, fetched);
+        const SQLUSMALLINT truncated =
+            (reference && !scroll) ? SQL_ROW_ERROR : SQL_ROW_SUCCESS_WITH_INFO;
+        EXPECT_EQ(truncated, status[0]) << "'abcdef' truncated to 3 bytes";
+        EXPECT_EQ(SQL_ROW_SUCCESS, status[1]);
+        EXPECT_STREQ("abc", text[0]);
+        EXPECT_EQ(6, len[0]) << "the full length is still reported";
+        SQLFreeStmt(stmt_, SQL_UNBIND);
+        SQLCloseCursor(stmt_);
+    }
+}
+
+// A fetch refused by validation leaves the rows-fetched buffer alone.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ARefusedFetchLeavesRowsFetchedAlone,
+                  odbc_concurrency::kAllModes) {
+    ExecThreeRows();
+    SQLULEN fetched = 77;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLFetchScroll(stmt_, SQL_FETCH_PRIOR, 0));
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY106");
+    EXPECT_EQ(77u, fetched);
+    SQLCloseCursor(stmt_);
+}
+
+// The bind offset is read per fetch, including after repointing it via the ARD.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, TheRowBindOffsetIsReadOnEveryFetch,
+                  odbc_concurrency::kAllModes) {
+    ExecThreeRows();
+    SQLHDESC ard = StmtDesc(stmt_, SQL_ATTR_APP_ROW_DESC);
+    SQLINTEGER values[3] = {-1, -1, -1};
+    SQLLEN ind[3] = {0, 0, 0};
+    SQLLEN offset = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_OFFSET_PTR, &offset, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, values, sizeof(SQLINTEGER), ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    offset = sizeof(SQLINTEGER);  // the indicator moves by the same 4 bytes
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    SQLLEN repointed = 2 * sizeof(SQLINTEGER);
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_BIND_OFFSET_PTR, &repointed, 0),
+                  SQL_HANDLE_DESC, ard);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    EXPECT_EQ(1, values[0]);
+    EXPECT_EQ(2, values[1]);
+    EXPECT_EQ(3, values[2]);
+    SQLCloseCursor(stmt_);
+}
+
+// The array size and rows-fetched pointer can change between fetches.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RowsetControlsCanChangeBetweenFetches,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("SELECT n FROM (VALUES (1), (2), (3), (4), (5), (6)) AS t(n) ORDER BY n");
+    SQLHDESC ard = StmtDesc(stmt_, SQL_ATTR_APP_ROW_DESC);
+    SQLHDESC ird = StmtDesc(stmt_, SQL_ATTR_IMP_ROW_DESC);
+    SQLINTEGER values[3] = {};
+    SQLLEN ind[3] = {};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, values, sizeof(SQLINTEGER), ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(2), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(2u, fetched);
+    EXPECT_EQ(2, values[1]);
+
+    ASSERT_SQL_OK(SQLSetDescField(ard, 0, SQL_DESC_ARRAY_SIZE,
+                                  reinterpret_cast<SQLPOINTER>(3), 0),
+                  SQL_HANDLE_DESC, ard);
+    ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(3u, fetched);
+    EXPECT_EQ(3, values[0]);
+    EXPECT_EQ(5, values[2]);
+
+    ASSERT_SQL_OK(SQLSetDescField(ird, 0, SQL_DESC_ROWS_PROCESSED_PTR, nullptr, 0),
+                  SQL_HANDLE_DESC, ird);
+    fetched = 77;
+    ASSERT_SQL_OK(SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(77u, fetched) << "a cleared pointer is no longer written";
+    EXPECT_EQ(6, values[0]);
+    SQLCloseCursor(stmt_);
+}
+
+// One explicit descriptor as one statement's ARD and another's APD has one
+// header (from msodbcsql's DescFpp suite).
+ODBC_TEST_F_MODES(FetchScrollLiveTest, OneDescriptorAsArdAndApdSharesEveryHeaderAlias,
+                  kExplicitDescriptorModes) {
+    SQLHSTMT other = AllocStmt();
+    SQLHDESC shared = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DESC, dbc_, &shared), SQL_HANDLE_DBC, dbc_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, shared, 0), SQL_HANDLE_STMT,
+                  stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(other, SQL_ATTR_APP_PARAM_DESC, shared, 0),
+                  SQL_HANDLE_STMT, other);
+
+    SQLLEN offset = 0;
+    SQLUSMALLINT operations[2] = {};
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(7), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_OFFSET_PTR, &offset, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(other, SQL_ATTR_PARAM_BIND_TYPE,
+                                 reinterpret_cast<SQLPOINTER>(16), 0),
+                  SQL_HANDLE_STMT, other);
+    ASSERT_SQL_OK(SQLSetStmtAttr(other, SQL_ATTR_PARAM_OPERATION_PTR, operations, 0),
+                  SQL_HANDLE_STMT, other);
+
+    EXPECT_EQ(7u, StmtULen(other, SQL_ATTR_PARAMSET_SIZE));
+    EXPECT_EQ(reinterpret_cast<SQLULEN>(&offset),
+              StmtULen(other, SQL_ATTR_PARAM_BIND_OFFSET_PTR));
+    EXPECT_EQ(16u, StmtULen(stmt_, SQL_ATTR_ROW_BIND_TYPE));
+    EXPECT_EQ(reinterpret_cast<SQLULEN>(operations),
+              StmtULen(stmt_, SQL_ATTR_ROW_OPERATION_PTR));
+
+    FreeStmt(other);
+    SQLFreeHandle(SQL_HANDLE_DESC, shared);
+}
+
+// Freeing an associated ARD reverts the row aliases to the implicit ARD's.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, FreeingTheAssociatedArdRevertsTheRowAliases,
+                  kExplicitDescriptorModes) {
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(4), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLHDESC implicit_ard = StmtDesc(stmt_, SQL_ATTR_APP_ROW_DESC);
+    SQLHDESC explicit_ard = SQL_NULL_HDESC;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DESC, dbc_, &explicit_ard), SQL_HANDLE_DBC,
+                  dbc_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC, explicit_ard, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(9), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_TYPE,
+                                 reinterpret_cast<SQLPOINTER>(24), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(9u, StmtULen(stmt_, SQL_ATTR_ROW_ARRAY_SIZE));
+
+    ASSERT_SQL_OK(SQLFreeHandle(SQL_HANDLE_DESC, explicit_ard), SQL_HANDLE_DESC,
+                  explicit_ard);
+    EXPECT_EQ(implicit_ard, StmtDesc(stmt_, SQL_ATTR_APP_ROW_DESC));
+    EXPECT_EQ(4u, StmtULen(stmt_, SQL_ATTR_ROW_ARRAY_SIZE));
+    EXPECT_EQ(static_cast<SQLULEN>(SQL_BIND_BY_COLUMN),
+              StmtULen(stmt_, SQL_ATTR_ROW_BIND_TYPE));
+}
+
+// Both spellings store a bind type wider than SQLINTEGER; SQLGetDescField
+// reports the low 32 bits.
+#if defined(_WIN64) || defined(__LP64__)
+ODBC_TEST_F_MODES(FetchScrollLiveTest, AWideBindTypeIsStoredWholeThroughEitherSpelling,
+                  odbc_concurrency::kAllModes) {
+    SQLHDESC ard = StmtDesc(stmt_, SQL_ATTR_APP_ROW_DESC);
+    const SQLULEN wide = (static_cast<SQLULEN>(1) << 32) | 0x18;
+
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_BIND_TYPE,
+                                 reinterpret_cast<SQLPOINTER>(wide), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(wide, StmtULen(stmt_, SQL_ATTR_ROW_BIND_TYPE));
+    SQLINTEGER narrow = -1;
+    ASSERT_SQL_OK(SQLGetDescField(ard, 0, SQL_DESC_BIND_TYPE, &narrow, 0, nullptr),
+                  SQL_HANDLE_DESC, ard);
+    EXPECT_EQ(0x18, narrow);
+
+    const SQLULEN over_int32 = static_cast<SQLULEN>(0x80000000u);
+    EXPECT_EQ(SQL_SUCCESS, SQLSetDescField(ard, 0, SQL_DESC_BIND_TYPE,
+                                           reinterpret_cast<SQLPOINTER>(over_int32), 0))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DESC, ard);
+    EXPECT_EQ(over_int32, StmtULen(stmt_, SQL_ATTR_ROW_BIND_TYPE));
+}
+#endif
+
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ReportsRowsFetched, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLULEN rowsFetched = 999;
     ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &rowsFetched, 0),
@@ -477,7 +1162,7 @@ TEST_F(FetchScrollLiveTest, ReportsRowsFetched) {
 
 // The rows the fetch did not fill have to be marked, or the application reads
 // stale statuses left by a previous, longer rowset.
-TEST_F(FetchScrollLiveTest, FillsTheRowStatusArray) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, FillsTheRowStatusArray, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     std::vector<SQLUSMALLINT> status(4, 0xFFFF);
     SQLULEN rowsFetched = 0;
@@ -500,7 +1185,7 @@ TEST_F(FetchScrollLiveTest, FillsTheRowStatusArray) {
 
 // A rowset wider than what is left returns the partial block, and the call
 // after it reports end of set.
-TEST_F(FetchScrollLiveTest, PartialRowsetAtEndOfResultSet) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, PartialRowsetAtEndOfResultSet, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLULEN rowsFetched = 0;
     ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
@@ -520,7 +1205,7 @@ TEST_F(FetchScrollLiveTest, PartialRowsetAtEndOfResultSet) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ReturnsNoDataAtEndOfResultSet) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ReturnsNoDataAtEndOfResultSet, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS n WHERE 1 = 0");
     EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
     SQLCloseCursor(stmt_);
@@ -533,7 +1218,8 @@ TEST_F(FetchScrollLiveTest, ReturnsNoDataAtEndOfResultSet) {
 
 // One bound int column over a rowset wider than one row: each row must land at
 // its own offset in the array, with its own indicator.
-TEST_F(FetchScrollLiveTest, BindsAnIntegerColumnAcrossARowset) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BindsAnIntegerColumnAcrossARowset,
+                  odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER values[4] = {-1, -1, -1, -1};
     SQLLEN indicators[4] = {-99, -99, -99, -99};
@@ -561,7 +1247,8 @@ TEST_F(FetchScrollLiveTest, BindsAnIntegerColumnAcrossARowset) {
 // SQL_C_DEFAULT is retained by SQLBindCol and resolved from each result
 // column's IRD type when the rowset is fetched. This covers both the fixed
 // stride of SQL_C_SLONG and the application-sized stride of SQL_C_CHAR.
-TEST_F(FetchScrollLiveTest, DefaultTargetResolvesAtFetchTime) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, DefaultTargetResolvesAtFetchTime,
+                  odbc_concurrency::kAllModes) {
     SQLINTEGER values[3] = {-1, -1, -1};
     SQLCHAR text[3][8] = {};
     SQLLEN valueIndicators[3] = {-99, -99, -99};
@@ -609,7 +1296,8 @@ TEST_F(FetchScrollLiveTest, DefaultTargetResolvesAtFetchTime) {
 //
 // Skipped on the reference leg by construction: asserting a deviation is the
 // point, so comparing it would always report a divergence.
-TEST_F(FetchScrollLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     SQLWCHAR wide[2][8] = {};
     // Four slots for a rowset of two, with BufferLength deliberately set to two
@@ -680,7 +1368,8 @@ TEST_F(FetchScrollLiveTest, DefaultTargetResolvesWideAndGuidToTypedTargets) {
 //
 // Deliberately uses the two types both drivers resolve identically (int and
 // narrow varchar), so this runs on the msodbcsql leg too and compares.
-TEST_F(FetchScrollLiveTest, DefaultTargetResolvesPerResultSet) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, DefaultTargetResolvesPerResultSet,
+                  odbc_concurrency::kAllModes) {
     union {
         SQLINTEGER n;
         SQLCHAR text[16];
@@ -707,7 +1396,8 @@ TEST_F(FetchScrollLiveTest, DefaultTargetResolvesPerResultSet) {
 
 // Two columns of different shapes bound at once, to prove the fill loop walks
 // the binding table rather than assuming a single column.
-TEST_F(FetchScrollLiveTest, BindsSeveralColumnsOfDifferentTypes) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BindsSeveralColumnsOfDifferentTypes,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT 10 AS n, CAST('alpha' AS VARCHAR(20)) AS s"
         " UNION ALL SELECT 20, 'beta' ORDER BY n");
@@ -741,7 +1431,8 @@ TEST_F(FetchScrollLiveTest, BindsSeveralColumnsOfDifferentTypes) {
 
 // NULL is reported through the indicator, and must not disturb the data slot of
 // a fixed-width target.
-TEST_F(FetchScrollLiveTest, BoundNullIsReportedThroughTheIndicator) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BoundNullIsReportedThroughTheIndicator,
+                  odbc_concurrency::kAllModes) {
     // Ordered explicitly so the NULL's position is not left to the plan.
     ExecDirect(
         "SELECT n FROM (VALUES (1, 1), (2, NULL), (3, 3)) AS t(ord, n) ORDER BY ord");
@@ -768,9 +1459,44 @@ TEST_F(FetchScrollLiveTest, BoundNullIsReportedThroughTheIndicator) {
     SQLCloseCursor(stmt_);
 }
 
+ODBC_TEST_F_MODES(FetchScrollUtf16Test, BoundNullPreservesSeparateOctetLength,
+                  odbc_concurrency::kAllModes) {
+    for (const char* type : {"BINARY(3)", "CHAR(8)", "VARBINARY(8)",
+                             "VARBINARY(MAX)", "VARCHAR(8)", "NVARCHAR(MAX)"}) {
+        SCOPED_TRACE(type);
+        for (SQLSMALLINT target : {SQL_C_CHAR, SQL_C_WCHAR}) {
+            SCOPED_TRACE(target);
+            for (SQLLEN capacity : {0, 1, 2, 3, 32}) {
+                SCOPED_TRACE(capacity);
+                std::vector<unsigned char> buffer(32, 0x7E);
+                SQLLEN indicator = -99;
+                SQLLEN octet_length = -98;
+                ASSERT_EQ(SQL_SUCCESS, SQLBindCol(stmt_, 1, target, buffer.data(),
+                                                 capacity, &indicator));
+                SQLHDESC ard = SQL_NULL_HDESC;
+                ASSERT_EQ(SQL_SUCCESS, SQLGetStmtAttr(stmt_, SQL_ATTR_APP_ROW_DESC,
+                                                     &ard, 0, nullptr));
+                ASSERT_EQ(SQL_SUCCESS, SQLSetDescField(
+                    ard, 1, SQL_DESC_INDICATOR_PTR, &indicator, 0));
+                ASSERT_EQ(SQL_SUCCESS, SQLSetDescField(
+                    ard, 1, SQL_DESC_OCTET_LENGTH_PTR, &octet_length, 0));
+                ExecDirect("SELECT CAST(NULL AS " + std::string(type) + ")");
+                ASSERT_EQ(SQL_SUCCESS, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+                EXPECT_EQ(SQL_NULL_DATA, indicator);
+                EXPECT_EQ(-98, octet_length);
+                EXPECT_EQ(std::vector<unsigned char>(buffer.size(), 0x7E), buffer);
+                EXPECT_EQ("", StmtDiagState());
+                ASSERT_EQ(SQL_SUCCESS, SQLCloseCursor(stmt_));
+                ASSERT_EQ(SQL_SUCCESS, SQLFreeStmt(stmt_, SQL_UNBIND));
+            }
+        }
+    }
+}
+
 // A bound column gets one shot at a fixed buffer, so an over-long value is
 // truncated with 01004 and the indicator reports the untruncated length.
-TEST_F(FetchScrollLiveTest, BoundCharacterDataTruncatesWithInfo) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BoundCharacterDataTruncatesWithInfo,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST('abcdefghij' AS VARCHAR(20)) AS s");
     SQLCHAR text[5] = {};
     SQLLEN indicator = -99;
@@ -792,7 +1518,7 @@ TEST_F(FetchScrollLiveTest, BoundCharacterDataTruncatesWithInfo) {
 
 // SQLFreeStmt(SQL_UNBIND) drops every binding; mssql-python calls it before
 // each fetch, so a fetch afterwards must deliver nothing.
-TEST_F(FetchScrollLiveTest, UnbindStopsDelivery) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, UnbindStopsDelivery, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER value = -1;
     SQLLEN indicator = -99;
@@ -817,7 +1543,8 @@ TEST_F(FetchScrollLiveTest, UnbindStopsDelivery) {
 
 // Rebinding a column replaces its entry rather than adding a second one, so the
 // value lands in the new buffer only.
-TEST_F(FetchScrollLiveTest, RebindingAColumnReplacesTheBinding) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RebindingAColumnReplacesTheBinding,
+                  odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER first = -1;
     SQLINTEGER second = -1;
@@ -836,7 +1563,8 @@ TEST_F(FetchScrollLiveTest, RebindingAColumnReplacesTheBinding) {
 }
 
 // Unbinding one column leaves the others delivering.
-TEST_F(FetchScrollLiveTest, UnbindingOneColumnLeavesTheOthers) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, UnbindingOneColumnLeavesTheOthers,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 10 AS a, 20 AS b");
     SQLINTEGER a = -1;
     SQLINTEGER b = -1;
@@ -857,7 +1585,8 @@ TEST_F(FetchScrollLiveTest, UnbindingOneColumnLeavesTheOthers) {
 
 // A bound fetch of a single row leaves the cursor positioned, so SQLGetData can
 // still read a column the fill loop did not take.
-TEST_F(FetchScrollLiveTest, GetDataStillWorksAfterASingleRowBoundFetch) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, GetDataStillWorksAfterASingleRowBoundFetch,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 10 AS a, 20 AS b");
     SQLINTEGER a = -1;
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, &a, sizeof(a), nullptr),
@@ -876,7 +1605,7 @@ TEST_F(FetchScrollLiveTest, GetDataStillWorksAfterASingleRowBoundFetch) {
 // ODBC defines SQLFetch as the SQL_FETCH_NEXT form of SQLFetchScroll, so the
 // classic SQLBindCol + SQLFetch loop must fill the bound buffers too. Keeping a
 // second row-reading path is how that silently stops being true.
-TEST_F(FetchScrollLiveTest, SQLFetchFillsBoundColumnsToo) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, SQLFetchFillsBoundColumnsToo, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER value = -1;
     SQLLEN indicator = -99;
@@ -894,7 +1623,7 @@ TEST_F(FetchScrollLiveTest, SQLFetchFillsBoundColumnsToo) {
 
 // SQL_ATTR_ROW_ARRAY_SIZE applies to SQLFetch as well, so it returns a rowset
 // rather than a single row.
-TEST_F(FetchScrollLiveTest, SQLFetchHonoursTheRowsetSize) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, SQLFetchHonoursTheRowsetSize, odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER values[3] = {-1, -1, -1};
     SQLULEN rowsFetched = 0;
@@ -919,7 +1648,8 @@ TEST_F(FetchScrollLiveTest, SQLFetchHonoursTheRowsetSize) {
 // left the row cursor inside the LOB, so the *next* column parsed payload bytes
 // as a length prefix -- which segfaulted the driver rather than failing
 // cleanly. The second bound column is the part that matters here.
-TEST_F(FetchScrollLiveTest, ABoundLobColumnDoesNotDesyncTheRow) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundLobColumnDoesNotDesyncTheRow,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT REPLICATE(CAST('x' AS NVARCHAR(MAX)), 10000) AS lob, 4242 AS n");
 
@@ -945,7 +1675,8 @@ TEST_F(FetchScrollLiveTest, ABoundLobColumnDoesNotDesyncTheRow) {
 
 // The same hazard through the block path, and with the LOB last so the drain
 // has to happen even when no bound column follows it.
-TEST_F(FetchScrollLiveTest, ABoundLobIsDrainedAcrossARowset) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundLobIsDrainedAcrossARowset,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT n, REPLICATE(CAST('y' AS NVARCHAR(MAX)), 5000) AS lob "
         "FROM (VALUES (1),(2),(3)) AS t(n) ORDER BY n");
@@ -974,11 +1705,77 @@ TEST_F(FetchScrollLiveTest, ABoundLobIsDrainedAcrossARowset) {
     SQLCloseCursor(stmt_);
 }
 
+// Whole bound MAX values in one block fetch, short ones beside ones that span
+// several packets, compared byte for byte (msodbcsql's
+// TCDAEBlobs::ValidateColumnData binds and checks the same way).
+ODBC_TEST_F_MODES(FetchScrollLiveTest, BoundMaxValuesSpanningPacketsArriveWhole,
+                  odbc_concurrency::kAllModes) {
+    // Characters and bytes per row: 100/4,000, 20,000/30,000, 300/50.
+    ExecDirect(
+        "SELECT n, REPLICATE(CAST(N'abcdefghij' AS NVARCHAR(MAX)), w) AS text, "
+        "CAST(REPLICATE(CAST('abcdefghij' AS VARCHAR(MAX)), b) AS VARBINARY(MAX)) AS bytes "
+        "FROM (VALUES (1, 10, 400), (2, 2000, 3000), (3, 30, 5)) AS t(n, w, b) ORDER BY n");
+    constexpr size_t kRows = 3;
+    constexpr size_t kTextSlot = 20'001;
+    constexpr size_t kBytesSlot = 30'000;
+    const size_t textLengths[kRows] = {100, 20'000, 300};
+    const size_t byteLengths[kRows] = {4'000, 30'000, 50};
+
+    SQLINTEGER ns[kRows] = {};
+    SQLLEN nInd[kRows] = {};
+    std::vector<SQLWCHAR> text(kRows * kTextSlot, 0xCCCC);
+    SQLLEN textInd[kRows] = {};
+    std::vector<unsigned char> bytes(kRows * kBytesSlot, 0xCC);
+    SQLLEN bytesInd[kRows] = {};
+    SQLULEN rowsFetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(kRows), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &rowsFetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, ns, sizeof(SQLINTEGER), nInd),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_WCHAR, text.data(),
+                             static_cast<SQLLEN>(kTextSlot * sizeof(SQLWCHAR)), textInd),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 3, SQL_C_BINARY, bytes.data(),
+                             static_cast<SQLLEN>(kBytesSlot), bytesInd),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_SUCCESS, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    ASSERT_EQ(kRows, rowsFetched);
+    for (size_t row = 0; row < kRows; ++row) {
+        SCOPED_TRACE(row);
+        EXPECT_EQ(static_cast<SQLINTEGER>(row + 1), ns[row]);
+        EXPECT_EQ(static_cast<SQLLEN>(textLengths[row] * sizeof(SQLWCHAR)), textInd[row]);
+        EXPECT_EQ(static_cast<SQLLEN>(byteLengths[row]), bytesInd[row]);
+        const SQLWCHAR* textSlot = text.data() + row * kTextSlot;
+        size_t textMismatches = 0;
+        for (size_t i = 0; i < textLengths[row]; ++i) {
+            textMismatches += textSlot[i] != static_cast<SQLWCHAR>('a' + i % 10);
+        }
+        EXPECT_EQ(0u, textMismatches);
+        EXPECT_EQ(0, textSlot[textLengths[row]]);
+        const unsigned char* bytesSlot = bytes.data() + row * kBytesSlot;
+        size_t byteMismatches = 0;
+        for (size_t i = 0; i < byteLengths[row]; ++i) {
+            byteMismatches += bytesSlot[i] != static_cast<unsigned char>('a' + i % 10);
+        }
+        EXPECT_EQ(0u, byteMismatches);
+        if (byteLengths[row] < kBytesSlot) {
+            EXPECT_EQ(0xCC, bytesSlot[byteLengths[row]]);
+        }
+    }
+    EXPECT_EQ(SQL_NO_DATA, SQLFetchScroll(stmt_, SQL_FETCH_NEXT, 0));
+    SQLCloseCursor(stmt_);
+}
+
 // Mixed access after a *block* fetch. ODBC expects SQLSetPos to nominate a row
 // first, which is not implemented, so the cursor is deliberately left
 // unpositioned. The contract that matters is that SQLGetData then fails
 // cleanly: an unpositioned cursor must not be read as though a row were there.
-TEST_F(FetchScrollLiveTest, GetDataAfterABlockFetchFailsCleanly) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, GetDataAfterABlockFetchFailsCleanly,
+                  odbc_concurrency::kAllModes) {
     ExecThreeRows();
     SQLINTEGER values[3] = {-1, -1, -1};
     SQLULEN rowsFetched = 0;
@@ -1003,7 +1800,8 @@ TEST_F(FetchScrollLiveTest, GetDataAfterABlockFetchFailsCleanly) {
 // A null TargetValuePtr unbinds the column outright; the indicator is never
 // consulted. The column must therefore stay available to SQLGetData, which is
 // what distinguishes an unbind from a binding that delivers nothing.
-TEST_F(FetchScrollLiveTest, ANullTargetPointerUnbindsAndLeavesTheColumnReadable) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ANullTargetPointerUnbindsAndLeavesTheColumnReadable,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(42 AS INT) AS n, CAST('hi' AS VARCHAR(10)) AS s");
     SQLINTEGER v = -1;
     SQLLEN ind = -999;
@@ -1029,7 +1827,8 @@ TEST_F(FetchScrollLiveTest, ANullTargetPointerUnbindsAndLeavesTheColumnReadable)
 // msodbcsql keys the fetch return code on the rowset size: a single-row fetch
 // lets a row error stand as SQL_ERROR, while a block fetch demotes it to
 // SQL_SUCCESS_WITH_INFO and leaves the detail in the row status array.
-TEST_F(FetchScrollLiveTest, ARowErrorIsSQL_ERRORAtRowsetSizeOne) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ARowErrorIsSQL_ERRORAtRowsetSizeOne,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(NULL AS INT) AS z");
     SQLINTEGER v = -1;
     // NULL with no indicator to report it through is a row error.
@@ -1041,7 +1840,8 @@ TEST_F(FetchScrollLiveTest, ARowErrorIsSQL_ERRORAtRowsetSizeOne) {
 
 // The same row error inside a rowset is demoted, so the application reads the
 // per-row detail from the status array instead.
-TEST_F(FetchScrollLiveTest, TheSameRowErrorIsDemotedInABlockFetch) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, TheSameRowErrorIsDemotedInABlockFetch,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(NULL AS INT) AS z");
     SQLINTEGER v[2] = {-1, -1};
     SQLUSMALLINT status[2] = {0, 0};
@@ -1062,7 +1862,8 @@ TEST_F(FetchScrollLiveTest, TheSameRowErrorIsDemotedInABlockFetch) {
 // Neither 07009 ("invalid descriptor index", which is what bind time uses for
 // an out-of-range ordinal) nor 07006 is raised, so a stale binding must not
 // start failing fetches here.
-TEST_F(FetchScrollLiveTest, AStaleOrdinalPastTheResultSetIsIgnored) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, AStaleOrdinalPastTheResultSetIsIgnored,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS only_column");
     SQLINTEGER v = -1;
     SQLLEN ind = -999;
@@ -1092,7 +1893,8 @@ TEST_F(FetchScrollLiveTest, AStaleOrdinalPastTheResultSetIsIgnored) {
 // count the wrong unit to report.
 // ---------------------------------------------------------------------------
 
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxThatFitsReportsItsLength) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxThatFitsReportsItsLength,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(N'abcdefghij' AS NVARCHAR(MAX)) AS c1");
 
     char buf[64] = {};
@@ -1108,7 +1910,8 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxThatFitsReportsItsLength) {
 
 // Transcoding UTF-16 to a narrow target means the wire byte count is not the
 // delivered byte count, so the full length cannot be reported.
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToCharReportsNoTotal) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToCharReportsNoTotal,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 5000) AS c1");
 
     char buf[32] = {};
@@ -1125,7 +1928,8 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToCharReportsNoTotal) {
 
 // Same source into a wide target: the units match the wire, so the full length
 // is knowable and is reported.
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToWcharReportsFullLength) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToWcharReportsFullLength,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT REPLICATE(CAST(N'x' AS NVARCHAR(MAX)), 5000) AS c1");
 
     SQLWCHAR buf[16] = {};
@@ -1149,7 +1953,8 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatedToWcharReportsFullLength) 
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedReportsFullLength) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxTruncatedReportsFullLength,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT REPLICATE(CAST('y' AS VARCHAR(MAX)), 5000) AS c1");
 
     char buf[32] = {};
@@ -1163,7 +1968,7 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedReportsFullLength) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxWidensToWchar) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxWidensToWchar, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST('abcdefghij' AS VARCHAR(MAX)) AS c1");
 
     SQLWCHAR buf[32] = {};
@@ -1179,7 +1984,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxWidensToWchar) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationWhenWidening) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationWhenWidening,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(NCHAR(233) COLLATE Latin1_General_100_CI_AS AS VARCHAR(MAX)) AS c1");
 
@@ -1195,18 +2001,9 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationWhenWidening) {
     SQLCloseCursor(stmt_);
 }
 
-// SQL_C_CHAR output is UTF-8, so a CP1252 varchar(max) must be decoded through
-// the column's collation on the bound path exactly as on the SQLGetData path
-// (AB#47566). A verbatim copy delivers the raw 0xE9 here, which is not valid
-// UTF-8 -- the same defect AB#47875 caught through mssql-python, one file over.
-//
-// Not skipped on the msodbcsql leg: both drivers deliver UTF-8 for SQL_C_CHAR
-// on Linux, so they must agree.
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationForChar) {
-    // Windows-only skip: msodbcsql returns the raw CP1252 byte E9 with
-    // indicator 1 there, rather than UTF-8 C3 A9 with indicator 2 (AB#47564).
-    // Measured as agreeing on Linux in build 173873.
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+// Decode through the source collation, then encode for the client (AB#47564).
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationForChar,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(NCHAR(233) COLLATE SQL_Latin1_General_CP1_CI_AS AS VARCHAR(MAX)) AS c1");
 
@@ -1215,8 +2012,9 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationForChar) {
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
                   stmt_);
     EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
-    EXPECT_STREQ("\xC3\xA9", reinterpret_cast<const char*>(buf));
-    EXPECT_EQ(2, ind) << "one character, two UTF-8 bytes";
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xC3\xA9");
+    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf), expected.size()));
+    EXPECT_EQ(static_cast<SQLLEN>(expected.size()), ind);
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
 }
@@ -1238,7 +2036,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxUsesItsCollationForChar) {
 // (VarcharMaxDbcsToCharSplitsCharacterAcrossChunks), which shows the corruption
 // verbatim: msodbcsql drops a GBK lead byte at a chunk boundary and the
 // following bytes decode shifted by one.
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxDbcsCarriesCharactersAcrossWireChunks) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxDbcsCarriesCharactersAcrossWireChunks,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect(
         "SELECT REPLICATE(CAST(NCHAR(0x4F60) + NCHAR(0x597D) + NCHAR(0x4E16) + NCHAR(0x754C) "
@@ -1252,22 +2051,25 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxDbcsCarriesCharactersAcrossWireChunk
         SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
 
-    const std::string token = "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"
-                              "abc";  // 你好世界abc
+    const std::string token = ODBCTestUtils::Utf8ToNativeClient("\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C"
+                                        "abc");  // 你好世界abc
     std::string expected;
     expected.reserve(token.size() * 3000);
     for (int i = 0; i < 3000; ++i) {
         expected += token;
     }
-    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf.data())));
+    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf.data()), expected.size()));
     EXPECT_EQ(static_cast<SQLLEN>(expected.size()), ind);
     EXPECT_EQ(std::string::npos, expected.find("\xEF\xBF\xBD")) << "no U+FFFD";
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxDbcsTruncationCountsHeldSource) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxDbcsTruncationCountsHeldSource,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "This regression pins UTF-8 client length estimates";
+    }
     SQLCHAR version[32] = {};
     ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
                   SQL_HANDLE_DBC, dbc_);
@@ -1295,9 +2097,9 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxDbcsTruncationCountsHeldSource) {
         ASSERT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
         EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
         const std::string character = "\xE4\xBD\xA0";
-        const std::string prefix = buffer_length == 7 ?
+        const std::string expected = buffer_length == 7 ?
             character + character : character + character + character;
-        EXPECT_EQ(0, std::memcmp(output.data() + 1, prefix.c_str(), prefix.size() + 1));
+        EXPECT_EQ(0, std::memcmp(output.data() + 1, expected.c_str(), expected.size() + 1));
         EXPECT_EQ(0xCC, output.front());
         EXPECT_EQ(0xCC, output.back());
         EXPECT_EQ(buffer_length == 7 ? 214 : 215, indicator)
@@ -1318,12 +2120,11 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxDbcsTruncationCountsHeldSource) {
 // (sqlcdata.h:1230): Linux package 18.6.2.1-1, SQL_DRIVER_VER 18.06.0002, reports
 // 5008 under C.UTF-8. Bound delivery uses the same estimate and raw-drains the
 // discarded tail instead of converting all 10,000 UTF-8 bytes.
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToCharKeepsConcreteLength) {
-    // Windows-only skip: the payload assertion expects UTF-8, which msodbcsql
-    // does not deliver there (AB#47564), and its ANSI output also changes how
-    // many characters fit in the slot. The indicator comparison below is
-    // measured on the Linux leg, where both drivers deliver UTF-8.
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToCharKeepsConcreteLength,
+                  odbc_concurrency::kAllModes) {
+    if (ODBCTestUtils::Utf8ToNativeClient("\xE2\x82\xAC") != "\xE2\x82\xAC") {
+        GTEST_SKIP() << "This regression pins UTF-8 client length estimates";
+    }
     ExecDirect(
         "SELECT REPLICATE(CAST(NCHAR(233) COLLATE SQL_Latin1_General_CP1_CI_AS AS VARCHAR(MAX)), "
         "5000) AS c1");
@@ -1336,9 +2137,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToCharKeepsConcreteLength) 
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
 
-    EXPECT_NE(SQL_NO_TOTAL, ind) << "known-length CHAR->CHAR includes converted bytes";
-    EXPECT_STREQ("\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9", reinterpret_cast<const char*>(buf));
-
+    EXPECT_EQ(RepeatedPrefix("\xC3\xA9", sizeof(buf) - 1),
+              reinterpret_cast<const char*>(buf));
     EXPECT_EQ(5008, ind) << "4992 unread bytes + 16 converted bytes (emitted and carry)";
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
@@ -1361,8 +2161,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToCharKeepsConcreteLength) 
 // the slot. Split per-leg rather than skipped so the shared part -- that both
 // drivers truncate, report 01004, and deliver a prefix of the value -- stays
 // measured against msodbcsql.
-TEST_F(FetchScrollLiveTest, ABoundUtf8CollationVarcharMaxTruncatesOnACharacterBoundary) {
-    SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS();
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundUtf8CollationVarcharMaxTruncatesOnACharacterBoundary,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT REPLICATE(CAST(NCHAR(0x4F60) "
         "COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS VARCHAR(MAX)), 500) AS c1");
@@ -1375,6 +2175,15 @@ TEST_F(FetchScrollLiveTest, ABoundUtf8CollationVarcharMaxTruncatesOnACharacterBo
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
 
+    const auto native_character = ODBCTestUtils::Utf8ToNativeClient("\xE4\xBD\xA0");
+    if (native_character != "\xE4\xBD\xA0") {
+        const auto expected = RepeatedPrefix(native_character, sizeof(buf) - 1);
+        EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf), expected.size()));
+        EXPECT_EQ(0, buf[expected.size()]);
+        SQLFreeStmt(stmt_, SQL_UNBIND);
+        SQLCloseCursor(stmt_);
+        return;
+    }
     const std::string got(reinterpret_cast<const char*>(buf));
     const std::string kSource = "\xE4\xBD\xA0\xE4\xBD\xA0\xE4\xBD\xA0";  // 你你你
 
@@ -1394,7 +2203,8 @@ TEST_F(FetchScrollLiveTest, ABoundUtf8CollationVarcharMaxTruncatesOnACharacterBo
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToWcharReportsNoTotal) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToWcharReportsNoTotal,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT REPLICATE(CAST('y' AS VARCHAR(MAX)), 5000) AS c1");
 
     SQLWCHAR buf[16] = {};
@@ -1411,7 +2221,7 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTruncatedToWcharReportsNoTotal) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundJsonWidensToWchar) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundJsonWidensToWchar, odbc_concurrency::kAllModes) {
     if (!ServerSupportsNativeJson()) {
         GTEST_SKIP() << "server has no native json type";
     }
@@ -1431,7 +2241,8 @@ TEST_F(FetchScrollLiveTest, ABoundJsonWidensToWchar) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundUtf8VarcharMaxDoesNotSplitASurrogatePairWhenWidening) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundUtf8VarcharMaxDoesNotSplitASurrogatePairWhenWidening,
+                  odbc_concurrency::kAllModes) {
     // msodbcsql leaves the high surrogate in the ninth payload slot here. The
     // Rust driver deliberately applies the whole-character truncation rule used
     // by its existing nvarchar(max) bound delivery instead. Recorded as a
@@ -1461,7 +2272,8 @@ TEST_F(FetchScrollLiveTest, ABoundUtf8VarcharMaxDoesNotSplitASurrogatePairWhenWi
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxConvertsToTypedCTargetLikeNonMax) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxConvertsToTypedCTargetLikeNonMax,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST('42' AS VARCHAR(50)), CAST('42' AS VARCHAR(MAX)), "
         "CAST(N'42' AS NVARCHAR(MAX))");
@@ -1492,7 +2304,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxConvertsToTypedCTargetLikeNonMax) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTypedConversionErrorStillDrainsTheRow) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarcharMaxTypedConversionErrorStillDrainsTheRow,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(v AS VARCHAR(MAX)), n FROM "
         "(VALUES (1, 'not-a-number'), (2, '8')) AS t(n, v) ORDER BY n");
@@ -1517,7 +2330,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarcharMaxTypedConversionErrorStillDrainsTheRo
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, AOversizedBoundVarcharMaxTypedConversionIsRefusedAndDrained) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, AOversizedBoundVarcharMaxTypedConversionIsRefusedAndDrained,
+                  odbc_concurrency::kAllModes) {
     // The 1 MiB materialization cap is this driver's own resource bound and has
     // no msodbcsql counterpart, so parity cannot hold here by construction.
     // Recorded as a deliberate deviation in
@@ -1548,16 +2362,9 @@ TEST_F(FetchScrollLiveTest, AOversizedBoundVarcharMaxTypedConversionIsRefusedAnd
     SQLCloseCursor(stmt_);
 }
 
-// Non-ASCII, to prove the transcode is not a byte copy: each e-acute is two
-// UTF-16 bytes on the wire and two UTF-8 bytes delivered.
-//
-// Skipped on the msodbcsql leg because it asserts UTF-8 specifically. This
-// driver always delivers SQL_C_CHAR as UTF-8; msodbcsql converts to the client
-// code page, so on a Windows client the same value arrives as one 0xE9 byte per
-// character. That is the documented divergence AB#47564, and it is invisible on
-// Linux only because the client code page there is already UTF-8.
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTranscodesNonAscii) {
-    SKIP_IF_COMPARING_MSODBCSQL();
+// Non-ASCII proves that the output is transcoded to the native client encoding.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxTranscodesNonAscii,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(REPLICATE(NCHAR(233), 4) AS NVARCHAR(MAX)) AS c1");
 
     unsigned char buf[64] = {};
@@ -1565,21 +2372,18 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTranscodesNonAscii) {
     ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_CHAR, buf, sizeof(buf), &ind), SQL_HANDLE_STMT,
                   stmt_);
     EXPECT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
-    EXPECT_EQ(8, ind) << "four characters, two UTF-8 bytes each";
-    for (int i = 0; i < 4; ++i) {
-        EXPECT_EQ(0xC3u, buf[i * 2]);
-        EXPECT_EQ(0xA9u, buf[i * 2 + 1]);
-    }
+    const auto expected = ODBCTestUtils::Utf8ToNativeClient("\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
+    EXPECT_EQ(static_cast<SQLLEN>(expected.size()), ind);
+    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf), expected.size()));
+    EXPECT_EQ(0, buf[expected.size()]);
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
 }
 
-// Truncation has to stop on a character boundary. Each e-acute is two UTF-8
-// bytes, so a 32-byte buffer holds 15 of them in 30 bytes and the 16th does not
-// fit -- delivering its lead byte alone would leave the caller with text that
-// does not decode. msodbcsql trims the same way (TrimPartialCodePt).
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatesOnACharacterBoundary) {
-    SKIP_IF_COMPARING_MSODBCSQL();  // asserts UTF-8; see AB#47564 above
+// This driver keeps complete client characters, while msodbcsql truncates at
+// the output byte capacity even when that splits a multibyte character.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxTruncatesOnACharacterBoundary,
+                  odbc_concurrency::kAllModes) {
     ExecDirect("SELECT REPLICATE(CAST(NCHAR(233) AS NVARCHAR(MAX)), 5000) AS c1");
 
     unsigned char buf[32] = {};
@@ -1589,19 +2393,16 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxTruncatesOnACharacterBoundary) {
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
 
-    const size_t len = std::strlen(reinterpret_cast<const char*>(buf));
-    EXPECT_EQ(30u, len) << "15 whole characters, not 31 bytes ending mid-sequence";
-    ASSERT_EQ(0u, len % 2u);
-    for (size_t i = 0; i < len; i += 2) {
-        EXPECT_EQ(0xC3u, buf[i]) << "lead byte at " << i;
-        EXPECT_EQ(0xA9u, buf[i + 1]) << "continuation byte at " << (i + 1);
-    }
+    const auto expected = ExpectedBoundClientPrefix(ODBCTestUtils::Utf8ToNativeClient("\xC3\xA9"),
+                                                    sizeof(buf) - 1);
+    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf), expected.size()));
+    EXPECT_EQ(0, buf[expected.size()]);
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(FetchScrollLiveTest, ABoundJsonTruncatesOnACharacterBoundary) {
-    SKIP_IF_COMPARING_MSODBCSQL();  // asserts UTF-8; see AB#47564 above
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundJsonTruncatesOnACharacterBoundary,
+                  odbc_concurrency::kAllModes) {
     if (!ServerSupportsNativeJson()) {
         GTEST_SKIP() << "server has no native json type";
     }
@@ -1615,14 +2416,11 @@ TEST_F(FetchScrollLiveTest, ABoundJsonTruncatesOnACharacterBoundary) {
     EXPECT_EQ(SQL_SUCCESS_WITH_INFO, SQLFetch(stmt_));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
 
-    const size_t len = std::strlen(reinterpret_cast<const char*>(buf));
-    EXPECT_EQ(8u, len) << "three whole e-acute characters after the JSON prefix";
-    EXPECT_EQ('[', buf[0]);
-    EXPECT_EQ('"', buf[1]);
-    for (size_t i = 2; i < len; i += 2) {
-        EXPECT_EQ(0xC3u, buf[i]) << "lead byte at " << i;
-        EXPECT_EQ(0xA9u, buf[i + 1]) << "continuation byte at " << (i + 1);
-    }
+    const auto prefix = ODBCTestUtils::Utf8ToNativeClient("[\"");
+    const auto expected = prefix + ExpectedBoundClientPrefix(ODBCTestUtils::Utf8ToNativeClient("\xC3\xA9"),
+                                                             sizeof(buf) - 1 - prefix.size());
+    EXPECT_EQ(expected, std::string(reinterpret_cast<const char*>(buf), expected.size()));
+    EXPECT_EQ(0, buf[expected.size()]);
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
 }
@@ -1631,7 +2429,8 @@ TEST_F(FetchScrollLiveTest, ABoundJsonTruncatesOnACharacterBoundary) {
 // capacity boundary. U+1F600 is two code units, so an odd-sized buffer would
 // otherwise end on a lone high surrogate. msodbcsql trims it too
 // (GetColDataSurrogateSafe).
-TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxDoesNotSplitASurrogatePair) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundNvarcharMaxDoesNotSplitASurrogatePair,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT REPLICATE(CAST(NCHAR(0xD83D) + NCHAR(0xDE00) AS NVARCHAR(MAX)), 500) AS c1");
 
@@ -1661,7 +2460,8 @@ TEST_F(FetchScrollLiveTest, ABoundNvarcharMaxDoesNotSplitASurrogatePair) {
 
 // Bound VARBINARY(MAX) delivery across a rowset with a trailing scalar, so a
 // mis-sized drain would corrupt the following column and row.
-TEST_F(FetchScrollLiveTest, ABoundVarbinaryMaxDeliversAcrossARowset) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundVarbinaryMaxDeliversAcrossARowset,
+                  odbc_concurrency::kAllModes) {
     // Two rows and a trailing scalar: a bound LOB is drained into the caller's
     // buffer, and the value after it -- and the row after that -- still have to
     // decode, which is what a mis-sized drain would break.
@@ -1718,7 +2518,8 @@ TEST_F(FetchScrollLiveTest, ABoundVarbinaryMaxDeliversAcrossARowset) {
 // PLP metadata selects the streaming path regardless of the value's size. This
 // test keeps a large value to verify that refusing a binary PLP before typed
 // conversion still drains every chunk before the trailing column and next row.
-TEST_F(FetchScrollLiveTest, ABoundStreamedVarbinaryMaxToTypedCTargetIsStillUnsupported) {
+ODBC_TEST_F_MODES(FetchScrollLiveTest, ABoundStreamedVarbinaryMaxToTypedCTargetIsStillUnsupported,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     ExecDirect(
         "SELECT n, CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'a'), 1100000)) "
@@ -1747,4 +2548,123 @@ TEST_F(FetchScrollLiveTest, ABoundStreamedVarbinaryMaxToTypedCTargetIsStillUnsup
     EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
     SQLFreeStmt(stmt_, SQL_UNBIND);
     SQLCloseCursor(stmt_);
+}
+
+// Every row is derived from the run and numbered, so under the concurrent modes
+// a row delivered to another worker's statement, out of order, or lost fails
+// here. 5000 rows of about 110 bytes span many TDS packets, so the rowset fill
+// crosses packet boundaries many times while other workers stream as well.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RunUniqueLongRowStreamArrivesWholeAndInOrder,
+                  odbc_concurrency::kAllModes) {
+    constexpr SQLULEN kRowsetSize = 128;
+    constexpr int kRows = 5000;
+    const std::string token = WorkerToken("stream");
+    const std::string filler(80, 'x');
+    ExecDirect("WITH r AS (SELECT TOP (" + std::to_string(kRows) +
+               ") ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n "
+               "FROM sys.all_objects a CROSS JOIN sys.all_objects b) "
+               "SELECT CAST(n AS INT), CONCAT('" + token + ":', n, ':" + filler +
+               "') FROM r ORDER BY n");
+
+    SQLINTEGER numbers[kRowsetSize] = {};
+    SQLLEN number_ind[kRowsetSize] = {};
+    char text[kRowsetSize][160] = {};
+    SQLLEN text_ind[kRowsetSize] = {};
+    SQLUSMALLINT status[kRowsetSize] = {};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(kRowsetSize), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_STATUS_PTR, status, 0), SQL_HANDLE_STMT,
+                  stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, numbers, sizeof(numbers[0]), number_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_CHAR, text, sizeof(text[0]), text_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    int next = 1;
+    SQLRETURN rc;
+    while ((rc = SQLFetch(stmt_)) != SQL_NO_DATA) {
+        ASSERT_EQ(SQL_SUCCESS, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        ASSERT_GT(fetched, 0u);
+        ASSERT_LE(fetched, kRowsetSize);
+        for (SQLULEN row = 0; row < fetched; ++row, ++next) {
+            const std::string expected = token + ":" + std::to_string(next) + ":" + filler;
+            ASSERT_EQ(SQL_ROW_SUCCESS, status[row]) << "row " << next;
+            ASSERT_EQ(next, numbers[row]) << "row " << next;
+            ASSERT_EQ(static_cast<SQLLEN>(expected.size()), text_ind[row]) << "row " << next;
+            ASSERT_EQ(expected, std::string(text[row], expected.size())) << "row " << next;
+        }
+    }
+    EXPECT_EQ(kRows + 1, next) << "rows delivered";
+    SQLFreeStmt(stmt_, SQL_UNBIND);
+    SQLCloseCursor(stmt_);
+}
+
+// A stream abandoned after its first rowset must leave nothing behind: the rows
+// still on the wire belong to it, so neither this statement's next result nor,
+// in /SharedDbc, another worker's statement may receive them. Each round reads
+// one rowset, ends the stream (SQLCloseCursor, or an idle SQLCancel, which
+// closes the cursor; AB#49386), then reads a short run-unique result.
+ODBC_TEST_F_MODES(FetchScrollLiveTest, RunUniqueStreamAbandonedMidwayLeavesNoRowsBehind,
+                  odbc_concurrency::kAllModes) {
+    SKIP_MSODBCSQL_SHARED_DBC();
+    constexpr SQLULEN kRowsetSize = 64;
+    constexpr int kRows = 5000;
+    const std::string filler(80, 'x');
+    SQLINTEGER numbers[kRowsetSize] = {};
+    SQLLEN number_ind[kRowsetSize] = {};
+    char text[kRowsetSize][160] = {};
+    SQLLEN text_ind[kRowsetSize] = {};
+    SQLULEN fetched = 0;
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                 reinterpret_cast<SQLPOINTER>(kRowsetSize), 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROWS_FETCHED_PTR, &fetched, 0),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 1, SQL_C_SLONG, numbers, sizeof(numbers[0]), number_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindCol(stmt_, 2, SQL_C_CHAR, text, sizeof(text[0]), text_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (const bool cancel : {false, true}) {
+        SCOPED_TRACE(cancel ? "SQLCancel" : "SQLCloseCursor");
+        const std::string token = WorkerToken(cancel ? "cancelled" : "closed");
+        ASSERT_NO_FATAL_FAILURE(ExecDirect(
+            "WITH r AS (SELECT TOP (" + std::to_string(kRows) +
+            ") ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n "
+            "FROM sys.all_objects a CROSS JOIN sys.all_objects b) "
+            "SELECT CAST(n AS INT), CONCAT('" + token + ":', n, ':" + filler +
+            "') FROM r ORDER BY n"));
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(kRowsetSize, fetched);
+        for (SQLULEN row = 0; row < fetched; ++row) {
+            const int n = static_cast<int>(row) + 1;
+            const std::string expected = token + ":" + std::to_string(n) + ":" + filler;
+            ASSERT_EQ(n, numbers[row]) << "row " << n;
+            ASSERT_EQ(static_cast<SQLLEN>(expected.size()), text_ind[row]) << "row " << n;
+            ASSERT_EQ(expected, std::string(text[row], expected.size())) << "row " << n;
+        }
+
+        if (cancel) {
+            ASSERT_SQL_OK(CancelIdleStatement(), SQL_HANDLE_STMT, stmt_);
+        } else {
+            ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+        }
+
+        const std::string after = token + ":after";
+        ASSERT_NO_FATAL_FAILURE(ExecDirect("SELECT CAST(-1 AS INT), '" + after + "'"));
+        ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(1u, fetched);
+        EXPECT_EQ(-1, numbers[0]);
+        ASSERT_EQ(static_cast<SQLLEN>(after.size()), text_ind[0]);
+        EXPECT_EQ(after, std::string(text[0], after.size()));
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+    SQLFreeStmt(stmt_, SQL_UNBIND);
 }

@@ -9,13 +9,14 @@ use tracing::{debug, error};
 use crate::api::odbc_types::{
     SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_CHAR, SQL_DECIMAL, SQL_DOUBLE, SQL_ERROR, SQL_GUID,
     SQL_INTEGER, SQL_INVALID_HANDLE, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NO_NULLS,
-    SQL_NULLABLE, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET,
-    SQL_SS_UDT, SQL_SS_VARIANT, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_TINYINT, SQL_TYPE_DATE,
-    SQL_TYPE_TIMESTAMP, SQL_UNKNOWN_TYPE, SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR,
-    SQL_WVARCHAR, SqlHandle, SqlReturn, SqlSmallInt, SqlUSmallInt, SqlWChar,
+    SQL_NULLABLE, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TIME2,
+    SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SUCCESS,
+    SQL_SUCCESS_WITH_INFO, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIMESTAMP, SQL_UNKNOWN_TYPE,
+    SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlHandle, SqlReturn,
+    SqlSmallInt, SqlUSmallInt, SqlWChar,
 };
 use crate::api::sqlstate::{
-    ERR_FUNCTION_SEQUENCE, ERR_INVALID_DESCRIPTOR_INDEX, WARN_STRING_TRUNCATION, post_diag,
+    ERR_INVALID_DESCRIPTOR_INDEX, ERR_NOT_CURSOR_SPECIFICATION, WARN_STRING_TRUNCATION, post_diag,
 };
 use crate::api::util::{copy_utf16_with_nul, copy_with_nul, write_if_some};
 use crate::error::free_errors;
@@ -41,32 +42,35 @@ pub(crate) unsafe fn sql_describe_col_w(
     decimal_digits_ptr: *mut SqlSmallInt,
     nullable_ptr: *mut SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        column_number,
-        ?column_name,
-        buffer_length,
-        ?name_length_ptr,
-        ?data_type_ptr,
-        ?column_size_ptr,
-        ?decimal_digits_ptr,
-        ?nullable_ptr,
-        "SQLDescribeColW called",
-    );
-
-    crate::ffi_entry!("SQLDescribeColW", unsafe {
-        sql_describe_col_w_impl(
-            statement_handle,
+    crate::ffi_entry!(
+        "SQLDescribeColW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
             column_number,
-            column_name,
+            ?column_name,
             buffer_length,
-            name_length_ptr,
-            data_type_ptr,
-            column_size_ptr,
-            decimal_digits_ptr,
-            nullable_ptr,
-        )
-    })
+            ?name_length_ptr,
+            ?data_type_ptr,
+            ?column_size_ptr,
+            ?decimal_digits_ptr,
+            ?nullable_ptr,
+            "SQLDescribeColW called",
+        ),
+        unsafe {
+            sql_describe_col_w_impl(
+                statement_handle,
+                column_number,
+                column_name,
+                buffer_length,
+                name_length_ptr,
+                data_type_ptr,
+                column_size_ptr,
+                decimal_digits_ptr,
+                nullable_ptr,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -138,7 +142,16 @@ fn sql_describe_col_w_safe(
     free_errors(&mut stmt_state);
 
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
-        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+        let diag = super::ird::missing_result_diag(&stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
+        post_diag(&mut stmt_state, diag);
+        return SQL_ERROR;
+    }
+    // A result without columns is not a cursor specification for any column
+    // number: msodbcsql's `GetIRDRec` finds no selection and `SQLDescribeColW`
+    // posts 07005 (`sqlcdesc.cpp:7661-7665`, `5526-5531`; measured directly on
+    // 18.6.2.1 for columns 0, 1 and 2 after an INSERT).
+    if stmt_state.error_result || stmt_state.column_metadata.is_empty() {
+        post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
         return SQL_ERROR;
     }
 
@@ -234,14 +247,13 @@ pub(crate) fn odbc_sql_type(meta: &mssql_tds::query::metadata::ColumnMetadata) -
         TdsDataType::VarBinary | TdsDataType::BigVarBinary => SQL_VARBINARY,
         TdsDataType::Image => SQL_LONGVARBINARY,
         TdsDataType::Guid => SQL_GUID,
-        TdsDataType::Xml | TdsDataType::Json => SQL_WLONGVARCHAR,
+        TdsDataType::Xml => SQL_WLONGVARCHAR,
+        TdsDataType::Json => SQL_SS_JSON,
         // mssql-python keys its sql_variant handling off this exact type, so
         // reporting the column as character data hides the variant entirely.
         TdsDataType::SsVariant => SQL_SS_VARIANT,
         TdsDataType::Udt => SQL_SS_UDT,
-        // Result delivery does not support SQL_C_SS_VECTOR yet; retaining the
-        // character type keeps SQL_C_DEFAULT fetches on the working text path.
-        TdsDataType::Vector => SQL_VARCHAR,
+        TdsDataType::Vector => SQL_SS_VECTOR,
         _ => SQL_UNKNOWN_TYPE,
     }
 }
@@ -257,6 +269,9 @@ pub(crate) fn column_size(meta: &mssql_tds::query::metadata::ColumnMetadata) -> 
         return 0;
     }
     match meta.data_type {
+        TdsDataType::Vector => crate::conversion::vector::metadata_dimensions(meta)
+            .map(crate::conversion::vector::buffer_size)
+            .map_or(0, |size| size as u64),
         TdsDataType::Int1 => 3,
         TdsDataType::Int2 => 5,
         TdsDataType::Int4 => 10,
@@ -343,6 +358,73 @@ mod tests {
     use crate::test_support::TestHandles;
     use mssql_tds::test_client_support::{int_columns, udt_column};
 
+    #[test]
+    fn vector_metadata_reports_client_layout_for_both_base_types() {
+        use crate::api::odbc_types::{SQL_CA_SS_VECTOR_DIMENSION, SQL_DESC_SCALE, SqlLen};
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        for (base, subtype) in [(VectorBaseType::Float32, 0), (VectorBaseType::Float16, 1)] {
+            for dimensions in [3, usize::from(base.max_dimensions())] {
+                let h = TestHandles::with_env_dbc_stmt();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let column = vector_column(dimensions, base);
+                {
+                    let mut state = stmt.inner.lock().unwrap();
+                    state.set_state(STMT_STATE_EXEC_CONTEXT);
+                    state.column_metadata = vec![column.clone()];
+                }
+                super::super::ird::populate_ird(stmt, &[column], None).unwrap();
+                let mut sql_type = 0;
+                let mut size = 0;
+                let mut scale = -1;
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLDescribeColW(
+                            h.stmt,
+                            1,
+                            ptr::null_mut(),
+                            0,
+                            ptr::null_mut(),
+                            &mut sql_type,
+                            &mut size,
+                            &mut scale,
+                            ptr::null_mut(),
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(sql_type, SQL_SS_VECTOR);
+                assert_eq!(size, buffer_size(dimensions) as u64);
+                assert_eq!(scale, subtype);
+                for (field, expected) in [
+                    (SQL_DESC_SCALE, SqlLen::from(subtype)),
+                    (SQL_CA_SS_VECTOR_DIMENSION, dimensions as SqlLen),
+                    (
+                        crate::api::odbc_types::SQL_DESC_DISPLAY_SIZE,
+                        dimensions as SqlLen * 18,
+                    ),
+                ] {
+                    let mut value = -1;
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLColAttributeW(
+                                h.stmt,
+                                1,
+                                field,
+                                ptr::null_mut(),
+                                0,
+                                ptr::null_mut(),
+                                &mut value,
+                            )
+                        },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!(value, expected);
+                }
+            }
+        }
+    }
+
     /// Calls `sql_describe_col_w` with default-ish out pointers. Intended for
     /// error-path tests where the values of the out params are irrelevant.
     ///
@@ -409,69 +491,77 @@ mod tests {
     }
 
     #[test]
-    fn fresh_stmt_returns_sequence_error() {
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
+    fn stmt_without_result_reports_not_cursor_specification_unless_prepared_or_executing() {
+        use crate::api::sqlstate::ERR_FUNCTION_SEQUENCE;
+        use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED};
+        for (flags, expected) in [
+            (0, ERR_NOT_CURSOR_SPECIFICATION),
+            (STMT_STATE_PREPARED, ERR_FUNCTION_SEQUENCE),
+            (STMT_STATE_EXEC_STARTED, ERR_FUNCTION_SEQUENCE),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt_handle.inner.lock().unwrap().set_state(flags);
 
-        let rc = unsafe { describe(stmt, 1) };
-        assert_eq!(rc, SQL_ERROR);
+            for column_number in [0, 1] {
+                let rc = unsafe { describe(h.stmt, column_number) };
+                assert_eq!(rc, SQL_ERROR, "flags {flags:#x} column {column_number}");
 
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_FUNCTION_SEQUENCE.state
-        );
+                let stmt_state = stmt_handle.inner.lock().unwrap();
+                let [record] = stmt_state.diag_records.as_slice() else {
+                    panic!("flags {flags:#x}: expected one record");
+                };
+                assert_eq!(record.sql_state, expected.state, "flags {flags:#x}");
+            }
+        }
     }
 
     #[test]
-    fn column_number_zero_returns_invalid_descriptor_index() {
+    fn result_without_columns_is_not_a_cursor_specification() {
         let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
-
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
+        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         stmt_handle
             .inner
             .lock()
             .unwrap()
             .set_state(STMT_STATE_EXEC_CONTEXT);
 
-        let rc = unsafe { describe(stmt, 0) };
-        assert_eq!(rc, SQL_ERROR);
-
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_INVALID_DESCRIPTOR_INDEX.state
-        );
+        for column_number in [0, 1, 2] {
+            let rc = unsafe { describe(h.stmt, column_number) };
+            assert_eq!(rc, SQL_ERROR, "column {column_number}");
+            let stmt_state = stmt_handle.inner.lock().unwrap();
+            let [record] = stmt_state.diag_records.as_slice() else {
+                panic!("column {column_number}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_NOT_CURSOR_SPECIFICATION.state,
+                "column {column_number}"
+            );
+        }
     }
 
     #[test]
-    fn column_number_past_end_returns_invalid_descriptor_index() {
+    fn column_out_of_range_is_invalid_descriptor_index() {
         let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
+        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt_handle.inner.lock().unwrap();
+            state.set_state(STMT_STATE_EXEC_CONTEXT);
+            state.column_metadata = int_columns(1);
+        }
 
-        // EXEC_CONTEXT is set but column_metadata is empty (e.g., the prior
-        // statement was DML/DDL with zero result columns). Any column_number
-        // >= 1 must yield 07009.
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
-        stmt_handle
-            .inner
-            .lock()
-            .unwrap()
-            .set_state(STMT_STATE_EXEC_CONTEXT);
-
-        let rc = unsafe { describe(stmt, 1) };
-        assert_eq!(rc, SQL_ERROR);
-
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_INVALID_DESCRIPTOR_INDEX.state
-        );
+        for column_number in [0, 2] {
+            let rc = unsafe { describe(h.stmt, column_number) };
+            assert_eq!(rc, SQL_ERROR, "column {column_number}");
+            let stmt_state = stmt_handle.inner.lock().unwrap();
+            let [record] = stmt_state.diag_records.as_slice() else {
+                panic!("column {column_number}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_INVALID_DESCRIPTOR_INDEX.state,
+                "column {column_number}"
+            );
+        }
     }
 
     #[test]

@@ -3,11 +3,19 @@
 
 use crate::connection::bulk_copy_state::ATTENTION_TIMEOUT_SECONDS;
 use crate::connection::client_context::{IPAddressPreference, TransportContext};
+use crate::connection::connect_stage;
+use crate::connection::dns_cache::{self, Resolution};
 use crate::connection::transport::buffers::TdsReadBuffer;
+use crate::connection::transport::colmetadata_cache::ColMetadataCache;
 use crate::connection::transport::extractable_stream;
-use crate::connection::transport::parallel_connect::{ParallelConnectConfig, parallel_connect};
+use crate::connection::transport::parallel_connect::{
+    AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
+    parallel_connect_resolving_with,
+};
 use crate::connection::transport::ssl_handler::SslHandler;
-use crate::connection_provider::tds_connection_provider::PARSER_REGISTRY;
+use crate::connection_provider::tds_connection_provider::{
+    Diagnosis, DiagnosticStop, PARSER_REGISTRY,
+};
 use crate::core::{
     CancelHandle, EncryptionOptions, EncryptionSetting, NegotiatedEncryptionSetting, TdsResult,
 };
@@ -22,14 +30,17 @@ use crate::io::packet_reader::{LENGTH_NULL, TdsPacketReader};
 use crate::io::packet_writer::PacketWriter;
 use crate::io::reader_writer::{NetworkReader, NetworkReaderWriter, NetworkWriter};
 use crate::io::token_stream::{
-    ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState, RowReadResult,
-    TdsTokenStreamReader, log_received_token, read_active_plp_bytes_internal,
+    BufferedToken, ColumnPolicy, ParserContext, PlpPauseState, RowHeader, RowPauseState,
+    RowReadResult, TdsTokenStreamReader, dispatch_token, log_received_token,
+    measure_buffered_token, read_active_plp_bytes_internal, read_token_type,
     receive_row_header_internal, receive_row_into_internal, receive_token_internal,
     resume_row_into_internal,
 };
 use crate::message::attention::AttentionRequest;
 use crate::message::login_options::TdsVersion;
 use crate::message::messages::{PacketStatusFlags, PacketType, Request, ResetConnectionMode};
+use crate::token::data_classification::{DataClassificationMetadata, DataClassificationVersion};
+use crate::token::parsers::DataClassificationTokenParser;
 use crate::token::tokens::{ColMetadataToken, DoneStatus, TokenType, Tokens};
 use async_trait::async_trait;
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
@@ -177,7 +188,8 @@ pub(crate) const PRE_NEGOTIATED_PACKET_SIZE: u32 = 4096;
 
 /// Creates a base stream for the specified transport context.
 /// This function handles the transport-specific connection logic (TCP, Named Pipe, Shared Memory)
-/// and returns a boxed Stream that can be used with any TDS version.
+/// and returns a boxed Stream that can be used with any TDS version, along with
+/// what a TCP host resolved to for the login's DNS caching verdict.
 ///
 /// # Arguments
 ///
@@ -187,6 +199,7 @@ pub(crate) const PRE_NEGOTIATED_PACKET_SIZE: u32 = 4096;
 /// * `keep_alive_interval_in_ms` - TCP keep-alive interval in milliseconds
 /// * `multi_subnet_failover` - If true, enables parallel connection mode for TCP
 /// * `connect_timeout_ms` - Connection timeout in milliseconds
+/// * `diagnosis` - What a diagnostic connection does besides (`None` for a normal one)
 async fn create_base_stream(
     ipaddress_preference: IPAddressPreference,
     transport_context: &TransportContext,
@@ -194,11 +207,14 @@ async fn create_base_stream(
     keep_alive_interval_in_ms: u32,
     multi_subnet_failover: bool,
     connect_timeout_ms: u64,
-) -> TdsResult<Box<dyn Stream>> {
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<(Box<dyn Stream>, Option<Resolution>)> {
     match transport_context {
         TransportContext::Tcp { host, port, .. } => {
-            if multi_subnet_failover {
-                // Use parallel connection mode for MultiSubnetFailover
+            let (stream, resolution) = if multi_subnet_failover {
+                // Resolving is part of the parallel connect; a diagnostic
+                // attempt cannot stop between the two, which
+                // `diagnose_client` refuses up front.
                 create_base_stream_parallel(
                     host,
                     *port,
@@ -206,7 +222,7 @@ async fn create_base_stream(
                     keep_alive_interval_in_ms,
                     connect_timeout_ms,
                 )
-                .await
+                .await?
             } else {
                 // Use sequential connection mode (original behavior)
                 create_base_stream_sequential(
@@ -216,9 +232,11 @@ async fn create_base_stream(
                     keep_alive_in_ms,
                     keep_alive_interval_in_ms,
                     connect_timeout_ms,
+                    diagnosis,
                 )
-                .await
-            }
+                .await?
+            };
+            Ok((stream, Some(resolution)))
         }
         #[cfg(windows)]
         TransportContext::NamedPipe { pipe_name } => {
@@ -230,12 +248,26 @@ async fn create_base_stream(
                 ));
             }
             info!("Connecting to Named Pipe: {}", pipe_name);
+            if let Some(diagnosis) = diagnosis {
+                diagnosis.check_stop(DiagnosticStop::Resolution)?;
+            }
 
+            // A LocalDB instance's pipe, once resolved, is connected to as a
+            // named pipe.
+            let kind = if pipe_name
+                .as_bytes()
+                .windows(LOCALDB_PIPE.len())
+                .any(|part| part.eq_ignore_ascii_case(LOCALDB_PIPE))
+            {
+                connect_stage::KIND_LOCALDB
+            } else {
+                connect_stage::KIND_NAMED_PIPE
+            };
             // Open Named Pipe with retry logic for ERROR_PIPE_BUSY
-            let pipe_client = open_named_pipe_with_retry(pipe_name).await?;
+            let pipe_client = open_pipe_stage(kind, pipe_name).await?;
 
             info!("Connected to Named Pipe: {}", pipe_name);
-            Ok(Box::new(pipe_client))
+            Ok((Box::new(pipe_client), None))
         }
         #[cfg(not(windows))]
         TransportContext::NamedPipe { .. } => Err(crate::error::Error::from(std::io::Error::new(
@@ -273,12 +305,16 @@ async fn create_base_stream(
             let pipe_name = format!(r"\\.\pipe\SQLLocal\{actual_instance}");
 
             info!("Connecting to Shared Memory pipe: {}", pipe_name);
+            if let Some(diagnosis) = diagnosis {
+                diagnosis.check_stop(DiagnosticStop::Resolution)?;
+            }
 
             // Open Named Pipe with retry logic for ERROR_PIPE_BUSY
-            let pipe_client = open_named_pipe_with_retry(&pipe_name).await?;
+            let pipe_client =
+                open_pipe_stage(connect_stage::KIND_SHARED_MEMORY, &pipe_name).await?;
 
             info!("Connected to Shared Memory (LPC-over-NP): {}", pipe_name);
-            Ok(Box::new(pipe_client))
+            Ok((Box::new(pipe_client), None))
         }
         #[cfg(not(windows))]
         TransportContext::SharedMemory { .. } => {
@@ -306,14 +342,45 @@ async fn create_base_stream(
             let pipe_name = resolve_localdb_instance(instance_name).await?;
 
             info!("LocalDB instance resolved to pipe: {}", pipe_name);
+            if let Some(diagnosis) = diagnosis {
+                diagnosis.check_stop(DiagnosticStop::Resolution)?;
+            }
 
             // Connect to the named pipe
-            let pipe_client = open_named_pipe_with_retry(&pipe_name).await?;
+            let pipe_client = open_pipe_stage(connect_stage::KIND_LOCALDB, &pipe_name).await?;
 
             info!("Connected to LocalDB instance: {}", instance_name);
-            Ok(Box::new(pipe_client))
+            Ok((Box::new(pipe_client), None))
         }
     }
+}
+
+/// What the pipe of a LocalDB instance has in its path.
+#[cfg(windows)]
+const LOCALDB_PIPE: &[u8] = b"\\pipe\\localdb#";
+
+/// Opens the pipe `pipe_name` (with retry logic for ERROR_PIPE_BUSY) as a
+/// `pipe` connect stage of `kind`.
+#[cfg(windows)]
+async fn open_pipe_stage(
+    kind: &'static str,
+    pipe_name: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let stage = tracing::info_span!(
+        target: connect_stage::TARGET,
+        connect_stage::PIPE,
+        kind = kind,
+        pipe = %pipe_name,
+        os_error = tracing::field::Empty,
+        io_kind = tracing::field::Empty,
+        error = tracing::field::Empty,
+        ok = tracing::field::Empty
+    );
+    let pipe_client = open_named_pipe_with_retry(pipe_name)
+        .await
+        .inspect_err(|e| connect_stage::record_io_error(&stage, e))?;
+    stage.record(connect_stage::OK, true);
+    Ok(pipe_client)
 }
 
 /// Stably sorts resolved addresses per `ipaddress_preference`, keeping the
@@ -340,8 +407,189 @@ fn sort_by_ip_preference(
     }
 }
 
+/// The `tcp` connect stage for a connect to `address`.
+fn tcp_stage(address: &SocketAddr) -> tracing::Span {
+    tracing::info_span!(
+        target: connect_stage::TARGET,
+        connect_stage::TCP,
+        address = %connect_stage::ScopedIp(address),
+        port = address.port(),
+        os_error = tracing::field::Empty,
+        io_kind = tracing::field::Empty,
+        timed_out = tracing::field::Empty,
+        includes_tls = tracing::field::Empty,
+        error = tracing::field::Empty,
+        ok = tracing::field::Empty
+    )
+}
+
+/// A TCP socket for `address`, with the client's keep-alive settings.
+fn new_tcp_socket(
+    address: SocketAddr,
+    keep_alive_in_ms: u32,
+    keep_alive_interval_in_ms: u32,
+) -> std::io::Result<net::TcpSocket> {
+    let socket = if address.is_ipv6() {
+        net::TcpSocket::new_v6()?
+    } else {
+        net::TcpSocket::new_v4()?
+    };
+
+    // The defaults for the SQL Server clients are at
+    // https://learn.microsoft.com/en-us/sql/tools/configuration-manager/client-protocols-tcp-ip-properties-protocol-tab?view=sql-server-ver16
+    let keep_alive_settings = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_millis(keep_alive_in_ms as u64))
+        .with_interval(Duration::from_millis(keep_alive_interval_in_ms as u64));
+
+    let socket2_socket = socket2::SockRef::from(&socket);
+    socket2_socket.set_tcp_keepalive(&keep_alive_settings)?;
+    socket2_socket.set_nodelay(true)?;
+    Ok(socket)
+}
+
+/// Connects `socket` to `address` within `connect_timeout_ms`, recording the
+/// result on `stage`, as the connect to the address used does.
+async fn connect_tcp_socket(
+    socket: net::TcpSocket,
+    address: SocketAddr,
+    connect_timeout_ms: u64,
+    stage: &tracing::Span,
+) -> std::io::Result<TcpStream> {
+    // Apply connection timeout to each connection attempt
+    let connect_future = socket.connect(address);
+    let result = match timeout(Duration::from_millis(connect_timeout_ms), connect_future).await {
+        Ok(result) => result,
+        Err(_elapsed) => {
+            stage.record(connect_stage::TIMED_OUT, true);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "Connection to {} timed out after {}ms",
+                    address, connect_timeout_ms
+                ),
+            ))
+        }
+    };
+    match &result {
+        Ok(_) => {
+            stage.record(connect_stage::OK, true);
+        }
+        Err(e) => connect_stage::record_io_error(stage, e),
+    }
+    result
+}
+
+/// For a diagnostic connection: connects to the addresses after the one the
+/// connection uses, each in a task of its own and within `connect_timeout_ms`,
+/// as the connect to each address before it had, closing each connection at
+/// once. At most [`MAX_PARALLEL_IPS`] are tried, the most a MultiSubnetFailover
+/// connect tries at once, so a long resolver answer cannot exhaust sockets.
+fn spawn_extra_connects(
+    addresses: impl Iterator<Item = SocketAddr>,
+    keep_alive_in_ms: u32,
+    keep_alive_interval_in_ms: u32,
+    connect_timeout_ms: u64,
+    diagnosis: &Diagnosis,
+) {
+    let mut addresses = addresses.peekable();
+    for address in addresses.by_ref().take(MAX_PARALLEL_IPS) {
+        // Opened here, so the stage is recorded by the subscriber of the
+        // connection attempt, whatever thread the task runs on.
+        let stage = tcp_stage(&address);
+        diagnosis.spawn_extra_connect(async move {
+            match new_tcp_socket(address, keep_alive_in_ms, keep_alive_interval_in_ms) {
+                Ok(socket) => {
+                    let _ = connect_tcp_socket(socket, address, connect_timeout_ms, &stage).await;
+                }
+                Err(e) => connect_stage::record_io_error(&stage, &e),
+            }
+        });
+    }
+    if addresses.peek().is_some() {
+        debug!(
+            "Not trying {} more addresses: at most {} are tried after the one used",
+            addresses.count(),
+            MAX_PARALLEL_IPS
+        );
+    }
+}
+
+/// Resolves `host` for a sequential connect, recording the `dns` stage, and
+/// gives the addresses in the order to try them. A diagnostic connection that
+/// stops after resolution stops here.
+async fn resolve_sequential(
+    ipaddress_preference: IPAddressPreference,
+    host: &str,
+    port: u16,
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<(Resolution, Vec<SocketAddr>)> {
+    // This will cause the DNS resolution of the addresses. `lookup_host` (unlike
+    // `std::net::ToSocketAddrs::to_socket_addrs`) awaits the resolution instead of
+    // blocking the calling thread, so a slow or stuck resolver stays subject to the
+    // `timeout()`/deadline machinery in the retry loop above this call instead of
+    // silently escaping it. A failed resolution falls back to the DNS cache, for a
+    // diagnostic connection too: the cache is only read once the resolver has
+    // failed, so it never hides what the resolver answered, and the stage records
+    // both.
+    let dns_stage = tracing::info_span!(
+        target: connect_stage::TARGET,
+        connect_stage::DNS,
+        host = %host,
+        addresses = tracing::field::Empty,
+        source = tracing::field::Empty,
+        os_error = tracing::field::Empty,
+        io_kind = tracing::field::Empty,
+        error = tracing::field::Empty,
+        ok = tracing::field::Empty
+    );
+    let mut fell_back = false;
+    let resolution = dns_cache::lookup_host(host, port, |e| {
+        fell_back = true;
+        connect_stage::record_dns_fallback(&dns_stage, e);
+    })
+    .await
+    .inspect_err(|e| connect_stage::record_io_error(&dns_stage, e))?;
+    if !fell_back {
+        dns_stage.record(connect_stage::SOURCE, connect_stage::SOURCE_RESOLVER);
+    }
+    // Sorted as a copy, so the cache keeps the resolver's order.
+    let mut socket_addresses = resolution.addresses().to_vec();
+
+    sort_by_ip_preference(&mut socket_addresses, ipaddress_preference);
+
+    info!("Socket addresses: {:?}", socket_addresses);
+    if !dns_stage.is_disabled() {
+        dns_stage.record(
+            connect_stage::ADDRESSES,
+            connect_stage::address_list(&socket_addresses),
+        );
+    }
+    dns_stage.record(connect_stage::OK, !socket_addresses.is_empty());
+    drop(dns_stage);
+    if let Some(diagnosis) = diagnosis
+        && !socket_addresses.is_empty()
+    {
+        diagnosis.check_stop(DiagnosticStop::Resolution)?;
+    }
+    Ok((resolution, socket_addresses))
+}
+
+/// The `tls` connect stage.
+fn tls_stage() -> tracing::Span {
+    tracing::info_span!(
+        target: connect_stage::TARGET,
+        connect_stage::TLS,
+        os_error = tracing::field::Empty,
+        io_kind = tracing::field::Empty,
+        error = tracing::field::Empty,
+        ok = tracing::field::Empty
+    )
+}
+
 /// Creates a TCP stream using sequential connection mode.
-/// Tries each resolved IP address one at a time until one succeeds.
+/// Tries each resolved IP address one at a time until one succeeds. A
+/// diagnostic connection then connects to the addresses after it too, without
+/// waiting for them.
 async fn create_base_stream_sequential(
     ipaddress_preference: IPAddressPreference,
     host: &str,
@@ -349,75 +597,145 @@ async fn create_base_stream_sequential(
     keep_alive_in_ms: u32,
     keep_alive_interval_in_ms: u32,
     connect_timeout_ms: u64,
-) -> TdsResult<Box<dyn Stream>> {
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<(Box<dyn Stream>, Resolution)> {
     info!(
         "Connecting to TCP transport (sequential): {}:{}",
         host, port
     );
 
-    // This will cause the DNS resolution of the addresses. `lookup_host` (unlike
-    // `std::net::ToSocketAddrs::to_socket_addrs`) awaits the resolution instead of
-    // blocking the calling thread, so a slow or stuck resolver stays subject to the
-    // `timeout()`/deadline machinery in the retry loop above this call instead of
-    // silently escaping it.
-    let mut socket_addresses: Vec<SocketAddr> =
-        tokio::net::lookup_host((host, port)).await?.collect();
+    let (resolution, socket_addresses) =
+        resolve_sequential(ipaddress_preference, host, port, diagnosis).await?;
 
+    let stream = connect_in_order(
+        socket_addresses,
+        host,
+        port,
+        keep_alive_in_ms,
+        keep_alive_interval_in_ms,
+        connect_timeout_ms,
+        diagnosis,
+    )
+    .await?;
+    Ok((stream, resolution))
+}
+
+/// Connects a TCP socket to each of `socket_addresses` in turn, each within
+/// `connect_timeout_ms`, until one accepts; for a diagnostic connection, then
+/// starts the connects to the addresses after it.
+async fn connect_in_order(
+    socket_addresses: Vec<SocketAddr>,
+    host: &str,
+    port: u16,
+    keep_alive_in_ms: u32,
+    keep_alive_interval_in_ms: u32,
+    connect_timeout_ms: u64,
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<Box<dyn Stream>> {
+    let stream = connect_in_order_with(
+        socket_addresses,
+        host,
+        port,
+        keep_alive_in_ms,
+        keep_alive_interval_in_ms,
+        connect_timeout_ms,
+        diagnosis,
+        false,
+        |address| {
+            let socket = new_tcp_socket(address, keep_alive_in_ms, keep_alive_interval_in_ms)?;
+            Ok(async move {
+                socket
+                    .connect(address)
+                    .await
+                    .map_err(AttemptError::Unreachable)
+            })
+        },
+    )
+    .await?;
+    Ok(Box::new(stream))
+}
+
+/// [`connect_in_order`] with the connect to each address supplied by the
+/// caller: `connect` gives it, or the error that keeps it from starting, which
+/// ends the connect. An address that rejects the connection ends it too, since
+/// no other address would fare differently. That address was reached, so its
+/// `tcp` stage records it as connected, and a `tls` stage records the
+/// rejection: only a connect that negotiates TLS too rejects one.
+#[allow(clippy::too_many_arguments)]
+async fn connect_in_order_with<S, C, F>(
+    socket_addresses: Vec<SocketAddr>,
+    host: &str,
+    port: u16,
+    keep_alive_in_ms: u32,
+    keep_alive_interval_in_ms: u32,
+    connect_timeout_ms: u64,
+    diagnosis: Option<&Diagnosis>,
+    includes_tls: bool,
+    connect: C,
+) -> TdsResult<S>
+where
+    C: Fn(SocketAddr) -> std::io::Result<F>,
+    F: Future<Output = Result<S, AttemptError>>,
+{
     let mut last_error = None;
-    let mut tcp_stream = None;
+    let mut outcome = None;
 
-    sort_by_ip_preference(&mut socket_addresses, ipaddress_preference);
-
-    info!("Socket addresses: {:?}", socket_addresses);
-
-    for socket_address in socket_addresses {
-        let socket = if socket_address.is_ipv6() {
-            net::TcpSocket::new_v6()?
-        } else {
-            net::TcpSocket::new_v4()?
-        };
-
-        // The defaults for the SQL Server clients are at
-        // https://learn.microsoft.com/en-us/sql/tools/configuration-manager/client-protocols-tcp-ip-properties-protocol-tab?view=sql-server-ver16
-        let keep_alive_settings = socket2::TcpKeepalive::new()
-            .with_time(Duration::from_millis(keep_alive_in_ms as u64))
-            .with_interval(Duration::from_millis(keep_alive_interval_in_ms as u64));
-
-        let socket2_socket = socket2::SockRef::from(&socket);
-        socket2_socket.set_tcp_keepalive(&keep_alive_settings)?;
-        socket2_socket.set_nodelay(true)?;
+    let mut remaining = socket_addresses.into_iter();
+    for socket_address in remaining.by_ref() {
+        let tcp_stage = tcp_stage(&socket_address);
+        tcp_stage.record(connect_stage::INCLUDES_TLS, includes_tls);
+        let attempt = connect(socket_address)
+            .inspect_err(|e| connect_stage::record_io_error(&tcp_stage, e))?;
 
         // Apply connection timeout to each connection attempt
-        let connect_future = socket.connect(socket_address);
-        tcp_stream = match timeout(Duration::from_millis(connect_timeout_ms), connect_future).await
-        {
+        outcome = match timeout(Duration::from_millis(connect_timeout_ms), attempt).await {
             Ok(Ok(stream)) => {
                 info!("Connected to TCP transport: {}:{}", host, port);
-                Some(stream)
+                tcp_stage.record(connect_stage::OK, true);
+                Some(Ok(stream))
             }
-            Ok(Err(e)) => {
+            Ok(Err(AttemptError::Rejected(e))) => {
+                tcp_stage.record(connect_stage::OK, true);
+                drop(tcp_stage);
+                connect_stage::record_error(&tls_stage(), &e);
+                Some(Err(e))
+            }
+            Ok(Err(AttemptError::Unreachable(e))) => {
+                connect_stage::record_io_error(&tcp_stage, &e);
                 last_error = Some(e);
                 None
             }
             Err(_elapsed) => {
-                last_error = Some(std::io::Error::new(
+                let e = std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
                         "Connection to {} timed out after {}ms",
                         socket_address, connect_timeout_ms
                     ),
-                ));
+                );
+                tcp_stage.record(connect_stage::TIMED_OUT, true);
+                connect_stage::record_io_error(&tcp_stage, &e);
+                last_error = Some(e);
                 None
             }
         };
-        if tcp_stream.is_some() {
+        if outcome.is_some() {
             break;
         }
     }
 
-    // We don't have a valid TCP stream, so we need to return the last error.
-    if let Some(stream) = tcp_stream {
-        Ok(Box::new(stream))
+    // No address was reached, so we need to return the last error.
+    if let Some(outcome) = outcome {
+        if let Some(diagnosis) = diagnosis.filter(|d| d.tries_the_other_addresses()) {
+            spawn_extra_connects(
+                remaining,
+                keep_alive_in_ms,
+                keep_alive_interval_in_ms,
+                connect_timeout_ms,
+                diagnosis,
+            );
+        }
+        outcome
     } else {
         Err(crate::error::Error::from(last_error.unwrap_or_else(|| {
             std::io::Error::new(
@@ -437,26 +755,108 @@ async fn create_base_stream_parallel(
     keep_alive_in_ms: u32,
     keep_alive_interval_in_ms: u32,
     connect_timeout_ms: u64,
-) -> TdsResult<Box<dyn Stream>> {
+) -> TdsResult<(Box<dyn Stream>, Resolution)> {
     info!(
         "Connecting to TCP transport (parallel/MultiSubnetFailover): {}:{}",
         host, port
     );
 
-    let config = ParallelConnectConfig {
-        timeout_ms: connect_timeout_ms,
-        keep_alive_in_ms,
-        keep_alive_interval_in_ms,
-    };
-
-    let result = parallel_connect(host, port, &config).await?;
+    let (result, resolution) =
+        race_to_connect(host, port, connect_timeout_ms, false, move |address| {
+            connect_with_keepalive(address, keep_alive_in_ms, keep_alive_interval_in_ms)
+        })
+        .await?;
 
     info!(
         "Parallel connection succeeded to {} (tried {} addresses, {} failed)",
         result.connected_address, result.total_addresses, result.failed_attempts
     );
 
-    Ok(Box::new(result.stream))
+    Ok((Box::new(result.stream), resolution))
+}
+
+/// Races `connect` to every address `host` resolves to, within
+/// `connect_timeout_ms` overall, recording one `tcp` stage over resolving and
+/// the race. An address that rejects the connection ends the race. That
+/// address was reached, so the `tcp` stage records it as the one connected
+/// to, and a `tls` stage records the rejection: only a connect that
+/// negotiates TLS too rejects one.
+async fn race_to_connect<S, C, F, E>(
+    host: &str,
+    port: u16,
+    connect_timeout_ms: u64,
+    includes_tls: bool,
+    connect: C,
+) -> TdsResult<(ParallelConnectResult<S>, Resolution)>
+where
+    S: Send + 'static,
+    C: Fn(SocketAddr) -> F,
+    F: Future<Output = Result<S, E>> + Send + 'static,
+    E: Into<AttemptError>,
+{
+    let tcp_stage = tracing::info_span!(
+        target: connect_stage::TARGET,
+        connect_stage::TCP,
+        address = tracing::field::Empty,
+        port = port,
+        includes_tls = includes_tls,
+        timed_out = tracing::field::Empty,
+        source = tracing::field::Empty,
+        os_error = tracing::field::Empty,
+        io_kind = tracing::field::Empty,
+        error = tracing::field::Empty,
+        resolver_os_error = tracing::field::Empty,
+        resolver_io_kind = tracing::field::Empty,
+        resolver_error = tracing::field::Empty,
+        ok = tracing::field::Empty
+    );
+    // Where the addresses came from is recorded once the host resolved, before
+    // the race, so a race that fails keeps it.
+    let fell_back = std::sync::atomic::AtomicBool::new(false);
+    let mut rejected_by = None;
+    let raced = parallel_connect_resolving_with(
+        host,
+        port,
+        connect_timeout_ms,
+        |e| {
+            fell_back.store(true, std::sync::atomic::Ordering::Relaxed);
+            connect_stage::record_resolver_fallback(&tcp_stage, e);
+        },
+        || {
+            if !fell_back.load(std::sync::atomic::Ordering::Relaxed) {
+                tcp_stage.record(connect_stage::SOURCE, connect_stage::SOURCE_RESOLVER);
+            }
+        },
+        |address| rejected_by = Some(address),
+        connect,
+    )
+    .await;
+    let reached = match &raced {
+        Ok((result, _)) => Some(result.connected_address),
+        Err(_) => rejected_by,
+    };
+    match reached {
+        Some(address) => {
+            tcp_stage.record(
+                connect_stage::ADDRESS,
+                tracing::field::display(connect_stage::ScopedIp(&address)),
+            );
+            tcp_stage.record(connect_stage::OK, true);
+        }
+        None => {
+            if let Err(e) = &raced {
+                if matches!(e, crate::error::Error::TimeoutError(_)) {
+                    tcp_stage.record(connect_stage::TIMED_OUT, true);
+                }
+                connect_stage::record_error(&tcp_stage, e);
+            }
+        }
+    }
+    drop(tcp_stage);
+    if let (Err(e), Some(_)) = (&raced, rejected_by) {
+        connect_stage::record_error(&tls_stage(), e);
+    }
+    raced
 }
 
 /// Creates a NetworkTransport configured for the specified TDS version.
@@ -491,9 +891,13 @@ async fn create_transport_for_version(
             // Enable TLS immediately for TDS 8.0 (before any TDS packets are exchanged)
             info!("Creating NetworkTransport for TDS 8.0 with immediate TLS");
 
+            let tls_stage = tls_stage();
             let encrypted_stream = ssl_handler
                 .enable_ssl_async(stream, NegotiatedEncryptionSetting::Strict)
-                .await?;
+                .await
+                .inspect_err(|e| connect_stage::record_error(&tls_stage, e))?;
+            tls_stage.record(connect_stage::OK, true);
+            drop(tls_stage);
 
             Ok(NetworkTransport::new(
                 encrypted_stream,
@@ -509,7 +913,8 @@ async fn create_transport_for_version(
     }
 }
 
-/// Creates a network transport for the specified parameters.
+/// Creates a network transport for the specified parameters, along with what a
+/// TCP host resolved to, which the login's DNS caching verdict applies to.
 ///
 /// # Arguments
 ///
@@ -521,6 +926,7 @@ async fn create_transport_for_version(
 /// * `keep_alive_interval_in_ms` - TCP keep-alive interval in milliseconds
 /// * `multi_subnet_failover` - If true, enables parallel connection mode for TCP
 /// * `connect_timeout_ms` - Connection timeout in milliseconds
+/// * `diagnosis` - What a diagnostic connection does besides (`None` for a normal one)
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_transport(
     ipaddress_preference: IPAddressPreference,
@@ -531,29 +937,146 @@ pub(crate) async fn create_transport(
     keep_alive_interval_in_ms: u32,
     multi_subnet_failover: bool,
     connect_timeout_ms: u64,
-) -> TdsResult<NetworkTransport> {
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<(NetworkTransport, Option<Resolution>)> {
     let encryption_mode = encryption_options.mode;
 
+    #[cfg(all(target_os = "macos", feature = "tls-network-framework"))]
+    {
+        if let (TdsVersion::V8_0, TransportContext::Tcp { host, port, .. }) =
+            (&tds_version, transport_context)
+        {
+            return create_network_framework_transport(
+                ipaddress_preference,
+                transport_context,
+                host,
+                *port,
+                encryption_options,
+                keep_alive_in_ms,
+                keep_alive_interval_in_ms,
+                multi_subnet_failover,
+                connect_timeout_ms,
+                diagnosis,
+            )
+            .await;
+        }
+    }
+
     // Step 1: Create the base stream (transport-specific)
-    let stream = create_base_stream(
+    let (stream, resolution) = create_base_stream(
         ipaddress_preference,
         transport_context,
         keep_alive_in_ms,
         keep_alive_interval_in_ms,
         multi_subnet_failover,
         connect_timeout_ms,
+        diagnosis,
     )
     .await?;
 
     // Step 2: Apply TDS version-specific wrapping (uniform for all transports)
-    create_transport_for_version(
+    let transport = create_transport_for_version(
         stream,
         tds_version,
         transport_context,
         encryption_options,
         encryption_mode,
     )
-    .await
+    .await?;
+    Ok((transport, resolution))
+}
+
+/// Makes a Strict connection over TCP in Network.framework, which connects to
+/// each address and negotiates TLS on it in one step, walking the addresses as
+/// the socket transport does. See `tls::network_framework_engine` for why.
+#[cfg(all(target_os = "macos", feature = "tls-network-framework"))]
+#[allow(clippy::too_many_arguments)]
+async fn create_network_framework_transport(
+    ipaddress_preference: IPAddressPreference,
+    transport_context: &TransportContext,
+    host: &str,
+    port: u16,
+    encryption_options: EncryptionOptions,
+    keep_alive_in_ms: u32,
+    keep_alive_interval_in_ms: u32,
+    multi_subnet_failover: bool,
+    connect_timeout_ms: u64,
+    diagnosis: Option<&Diagnosis>,
+) -> TdsResult<(NetworkTransport, Option<Resolution>)> {
+    use crate::connection::transport::tls::network_framework_engine::Connector;
+
+    let encryption_mode = encryption_options.mode;
+    let ssl_handler = SslHandler {
+        server_host_name: transport_context.get_server_name().to_string(),
+        encryption_options,
+    };
+    // The socket path checks the TLS options once connected, in its `tls` stage,
+    // so a sequential diagnostic resolves, and can stop, before they are checked.
+    let connector = || {
+        ssl_handler
+            .tls_validation(NegotiatedEncryptionSetting::Strict)
+            .map(|(validation, host_name)| {
+                Connector::new(
+                    &ssl_handler.connect_params(&validation, host_name),
+                    keep_alive_in_ms,
+                    keep_alive_interval_in_ms,
+                )
+            })
+            .inspect_err(|e| connect_stage::record_error(&tls_stage(), e))
+    };
+
+    let (stream, resolution) = if multi_subnet_failover {
+        info!(
+            "Connecting to TCP transport with TLS (parallel/MultiSubnetFailover): {}:{}",
+            host, port
+        );
+        let connector = connector()?;
+        let (result, resolution) =
+            race_to_connect(host, port, connect_timeout_ms, true, |address| {
+                connector.connect(address)
+            })
+            .await?;
+        info!(
+            "Parallel connection succeeded to {} (tried {} addresses, {} failed)",
+            result.connected_address, result.total_addresses, result.failed_attempts
+        );
+        (result.stream, resolution)
+    } else {
+        info!(
+            "Connecting to TCP transport with TLS (sequential): {}:{}",
+            host, port
+        );
+        let (resolution, addresses) =
+            resolve_sequential(ipaddress_preference, host, port, diagnosis).await?;
+        let connector = connector()?;
+        let stream = connect_in_order_with(
+            addresses,
+            host,
+            port,
+            keep_alive_in_ms,
+            keep_alive_interval_in_ms,
+            connect_timeout_ms,
+            diagnosis,
+            true,
+            |address| connector.start(address),
+        )
+        .await?;
+        (stream, resolution)
+    };
+    // The handshake was part of the connect, so its `tcp` stage covers it.
+    tls_stage().record(connect_stage::OK, true);
+
+    info!("Creating NetworkTransport for TDS 8.0 with immediate TLS");
+    Ok((
+        NetworkTransport::new(
+            stream,
+            ssl_handler,
+            PRE_NEGOTIATED_PACKET_SIZE,
+            encryption_mode,
+            false,
+        ),
+        Some(resolution),
+    ))
 }
 
 /// SSL/TLS lifecycle callbacks for a transport.
@@ -571,6 +1094,9 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn tls_handshake_starting(&mut self);
     /// Called after TLS handshake completes.
     fn tls_handshake_completed(&mut self);
+    /// Stops protocol work before a hard drop, without flushing or TLS shutdown.
+    /// Socket-backed streams need no extra work beyond being dropped.
+    fn abort(&mut self) {}
     /// Check whether the underlying connection is dead via a non-blocking socket poll.
     /// Returns `true` if the connection is known to be dead, `false` if alive or unknown.
     fn is_connection_dead(&self) -> bool {
@@ -591,6 +1117,18 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so an SMP driver never merges frames into one write on
+    /// such a stream (`[MC-SMP] 2.1`).
+    ///
+    /// No default: a stream wrapping another must forward to it, since a
+    /// default of `false` would misreport `TlsOverTdsStream` as non-delimiting
+    /// after a login-only TLS handshake leaves it wrapping a message-type named
+    /// pipe.
+    fn delimits_writes(&self) -> bool;
 }
 
 impl Stream for TcpStream {
@@ -619,9 +1157,17 @@ impl Stream for TcpStream {
             Ok(_) => false,
         }
     }
+
+    fn delimits_writes(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for Box<dyn Stream> {
+    fn abort(&mut self) {
+        (**self).abort();
+    }
+
     fn tls_handshake_starting(&mut self) {
         (**self).tls_handshake_starting();
     }
@@ -636,6 +1182,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -718,6 +1268,10 @@ impl AsyncWrite for SharedStream {
 }
 
 impl Stream for SharedStream {
+    fn abort(&mut self) {
+        self.lock().abort();
+    }
+
     /// Preserves the wrapped stream's TLS handshake transition.
     fn tls_handshake_starting(&mut self) {
         self.lock().tls_handshake_starting();
@@ -736,6 +1290,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
@@ -817,7 +1375,11 @@ where
         None
     } else {
         attention_stream.map(|stream| {
-            let deadline = Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
+            let timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
+            let deadline = cancel_handle.map_or_else(
+                || Instant::now() + timeout,
+                |handle| handle.settlement_deadline(timeout),
+            );
             (deadline, stream)
         })
     };
@@ -830,6 +1392,64 @@ where
         None => None,
     };
     InterruptibleRead::Interrupted { error, boundary }
+}
+
+/// Peeks the next token type and parses it only when it is DATACLASSIFICATION.
+async fn receive_data_classification_internal(
+    transport: &mut NetworkTransport,
+    version: DataClassificationVersion,
+) -> TdsResult<Option<DataClassificationMetadata>> {
+    loop {
+        match transport.tds_read_buffer.get_buffered_slice().first() {
+            Some(&kind) if kind == TokenType::DataClassification as u8 => break,
+            Some(_) => return Ok(None),
+            None => transport.refill_for(1).await?,
+        }
+    }
+    log_received_token(
+        &TokenType::DataClassification,
+        TokenType::DataClassification as u8,
+    );
+    transport.tds_read_buffer.consume_bytes(1)?;
+    DataClassificationTokenParser
+        .parse_with_version(transport, version)
+        .await
+        .map(Some)
+}
+
+/// [`receive_token_internal`] that answers a COLMETADATA identical to the last
+/// one from the [`ColMetadataCache`] instead of parsing it again.
+async fn receive_token_with_metadata_cache(
+    transport: &mut NetworkTransport,
+    context: &ParserContext,
+) -> TdsResult<Tokens> {
+    let token_type = read_token_type(transport).await?;
+    if token_type != TokenType::ColMetadata {
+        return dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await;
+    }
+    let column_encryption_supported = context.is_column_encryption_supported();
+    if let Some(metadata) = transport
+        .colmetadata_cache
+        .as_deref()
+        .and_then(|cache| cache.take(&mut transport.tds_read_buffer, column_encryption_supported))
+    {
+        return Ok(Tokens::ColMetadata(metadata));
+    }
+    let mark = transport.tds_read_buffer.mark();
+    let token = dispatch_token(transport, &*PARSER_REGISTRY, token_type, context).await?;
+    // A token split across packets was parsed from bytes that have since
+    // moved, so only one read whole from the buffer is cached.
+    if let Tokens::ColMetadata(metadata) = &token
+        && let Some(payload) = transport.tds_read_buffer.consumed_since(mark)
+    {
+        ColMetadataCache::store(
+            &mut transport.colmetadata_cache,
+            payload,
+            column_encryption_supported,
+            metadata,
+        );
+    }
+    Ok(token)
 }
 
 /// Mutable row-decoding state used while discarding a cancelled response.
@@ -866,13 +1486,19 @@ pub(crate) struct NetworkTransport {
     /// closed or an I/O operation observes it broken. Surfaced by
     /// `connection_known_dead()` as a cheap, socket-free liveness check.
     known_dead: bool,
+    /// See [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at); `None` while not recording.
+    last_response_at: Option<std::time::Instant>,
     /// Reusable NBCROW null-bitmap allocation. Refilled in place for every
     /// NBCROW row of a result set instead of reallocating per row; see
     /// `read_nbc_bitmap`.
     nbc_bitmap_scratch: Option<Arc<[u8]>>,
     column_encryption_supported: bool,
+    /// Data Classification version from login, used to parse `0xA3` tokens.
+    data_classification_version: Option<DataClassificationVersion>,
     /// Tokens drained by the transport but still needed by client state handling.
     attention_settlement: Option<Box<AttentionSettlement>>,
+    /// The last COLMETADATA, reused when a re-execute sends it again.
+    colmetadata_cache: Option<Box<ColMetadataCache>>,
 }
 
 impl std::fmt::Debug for NetworkTransport {
@@ -894,6 +1520,7 @@ impl NetworkReaderWriter for NetworkTransport {
 
     fn notify_session_setting_change(&mut self, setting: &SessionSettings) {
         self.packet_size = setting.packet_size;
+        self.data_classification_version = setting.data_classification_version();
         // Note: The read buffer's max_packet_size is updated in reset_reader(),
         // which is called before each command execution. This ensures the buffer
         // is properly sized when we start reading the server's response.
@@ -985,9 +1612,12 @@ impl NetworkTransport {
             pending_reset: ResetConnectionMode::None,
             reset_dispatched: false,
             known_dead: false,
+            last_response_at: None,
             nbc_bitmap_scratch: None,
             column_encryption_supported: false,
+            data_classification_version: None,
             attention_settlement: None,
+            colmetadata_cache: None,
         }
     }
 
@@ -1118,6 +1748,15 @@ impl NetworkTransport {
         self.stream = None;
         self.known_dead = true;
         Ok(())
+    }
+
+    pub(crate) fn abort_transport(&mut self) {
+        if let Some(stream) = &mut self.stream {
+            stream.abort();
+        }
+        self.stream = None;
+        self.extractable_stream_handle = None;
+        self.known_dead = true;
     }
 
     /// How many consecutive payload-free end-of-message packets a bulk read
@@ -1289,6 +1928,72 @@ impl NetworkTransport {
         Ok(true)
     }
 
+    /// Waits at most `wait` for the response's next token to be buffered whole,
+    /// reading none of it, and returns whether it is one `wanted` accepts.
+    /// Another type ends the wait at once. Packets are appended as they arrive,
+    /// so a token split across them is measured whole; a packet that arrives
+    /// only in part is parked, so ending the wait, or a cancellation, loses
+    /// nothing and needs no ATTENTION.
+    pub(crate) async fn wanted_token_within(
+        &mut self,
+        wait: Duration,
+        cancel_handle: Option<&CancelHandle>,
+        wanted: fn(u8) -> bool,
+    ) -> TdsResult<bool> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match measure_buffered_token(self.tds_read_buffer.get_buffered_slice()) {
+                BufferedToken::Whole(kind) => return Ok(wanted(kind)),
+                BufferedToken::Partial(kind) if wanted(kind) => {}
+                BufferedToken::Absent => {}
+                BufferedToken::Partial(_) | BufferedToken::Unsized(_) => return Ok(false),
+            }
+            let has_room = self.tds_read_buffer.get_remaining_byte_count()
+                + self.tds_read_buffer.max_packet_size
+                <= self.tds_read_buffer.working_buffer.len();
+            if self.tds_read_buffer.end_of_message
+                || !has_room
+                || !self.next_packet_by(deadline, cancel_handle).await?
+            {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Appends the response's next packet to the unread bytes, if it arrives
+    /// by `deadline` and before any cancellation. A cancellation wins over a
+    /// packet ready at the same time, as in `await_read_or_interrupt`.
+    async fn next_packet_by(
+        &mut self,
+        deadline: Instant,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<bool> {
+        if self.tds_read_buffer.get_remaining_byte_count() > 0 {
+            self.tds_read_buffer.shift_data_to_front();
+        } else {
+            self.tds_read_buffer.reset_to_length(0);
+        }
+        let cancelled = async {
+            match cancel_handle {
+                Some(handle) => handle.cancel_token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let arrival = poll_fn(|context| match self.poll_new_tds_packet(context) {
+            Ok(Some(packet_size)) => {
+                self.tds_read_buffer.remove_header_from_packet(packet_size);
+                Poll::Ready(Ok(true))
+            }
+            Ok(None) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        });
+        tokio::select! {
+            biased;
+            () = cancelled => Ok(false),
+            arrived = timeout_at(deadline, arrival) => arrived.unwrap_or(Ok(false)),
+        }
+    }
+
     /// Reads a complete TDS packet from the network into the working buffer.
     ///
     /// This method handles the case where a single `read()` call returns data for multiple
@@ -1448,7 +2153,7 @@ impl NetworkTransport {
                 "Received a payload-free TDS packet that is not end-of-message".to_string(),
             ));
         }
-        self.tds_read_buffer.end_of_message = is_end_of_message;
+        self.set_end_of_message(is_end_of_message);
 
         let extra_bytes = bytes_available - packet_size;
         if extra_bytes > 0 {
@@ -1474,6 +2179,16 @@ impl NetworkTransport {
         Ok(Some(packet_size))
     }
 
+    /// Records whether the packet just framed ends its message. Ending one is a
+    /// complete server response, so it also restarts the response clock when
+    /// that is running (see [`TdsTransport::last_response_at`](crate::connection::transport::tds_transport::TdsTransport::last_response_at)).
+    fn set_end_of_message(&mut self, is_end_of_message: bool) {
+        self.tds_read_buffer.end_of_message = is_end_of_message;
+        if is_end_of_message && let Some(at) = &mut self.last_response_at {
+            *at = std::time::Instant::now();
+        }
+    }
+
     /// Records an in-progress, not-yet-complete packet's read position so the next call to
     /// `try_get_new_tds_packet` resumes appending at `base_offset` with `bytes_available`
     /// bytes already collected, instead of restarting.
@@ -1493,10 +2208,15 @@ impl NetworkTransport {
     /// `get_new_tds_packet`, which registers a real waker. The `&mut self`
     /// receiver prevents this poll from replacing a parked async reader's waker.
     fn try_get_new_tds_packet(&mut self) -> TdsResult<Option<usize>> {
+        self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Polls for a complete TDS packet. A packet only partly read is parked on
+    /// `Pending`, so the next poll or read resumes it and dropping the poller in
+    /// between loses nothing.
+    fn poll_new_tds_packet(&mut self, context: &mut Context<'_>) -> TdsResult<Option<usize>> {
         let base_offset = self.tds_read_buffer.buffer_length;
         let mut bytes_available = self.move_pending_packet_bytes(base_offset)?;
-        let waker = Waker::noop();
-        let mut context = Context::from_waker(waker);
 
         loop {
             if let Some(packet_size) =
@@ -1513,7 +2233,7 @@ impl NetworkTransport {
             let mut read_buffer = ReadBuf::new(
                 &mut self.tds_read_buffer.working_buffer[base_offset + bytes_available..],
             );
-            match Pin::new(stream).poll_read(&mut context, &mut read_buffer) {
+            match Pin::new(stream).poll_read(context, &mut read_buffer) {
                 Poll::Pending => {
                     self.park_partial_packet(base_offset, bytes_available);
                     return Ok(None);
@@ -1717,10 +2437,13 @@ impl NetworkTransport {
     ) -> bool {
         match token {
             Tokens::ColMetadata(metadata) => {
-                context.metadata = Some(Arc::new(metadata));
+                context.metadata = Some(metadata);
                 false
             }
             Tokens::Row(_) => false,
+            // Result-set metadata for a cancelled result; the client never
+            // replays it, so retaining it would only count toward the limit.
+            Tokens::DataClassification(_) => false,
             Tokens::Done(done) => {
                 let acknowledged = done.status.contains(DoneStatus::ATTN) && !done.has_more();
                 context.metadata = None;
@@ -1774,7 +2497,12 @@ impl NetworkTransport {
     async fn discard_paused_plp(&mut self, mut plp_state: PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, &mut plp_state, &mut buffer).await?;
+            let read = read_active_plp_bytes_internal(
+                self,
+                &mut plp_state,
+                &mut ReadBuf::new(&mut buffer),
+            )
+            .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding a PLP value".to_string(),
@@ -1791,7 +2519,9 @@ impl NetworkTransport {
     async fn discard_active_plp(&mut self, plp_state: &mut PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, plp_state, &mut buffer).await?;
+            let read =
+                read_active_plp_bytes_internal(self, plp_state, &mut ReadBuf::new(&mut buffer))
+                    .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding an active PLP value"
@@ -1961,6 +2691,10 @@ impl TdsPacketReader for NetworkTransport {
     #[inline]
     fn buffered_slice(&self) -> &[u8] {
         self.tds_read_buffer.get_buffered_slice()
+    }
+
+    fn negotiated_data_classification_version(&self) -> Option<DataClassificationVersion> {
+        self.data_classification_version
     }
 
     fn reset_reader(&mut self) {
@@ -2381,6 +3115,30 @@ impl TdsPacketReader for NetworkTransport {
 }
 
 impl NetworkTransport {
+    /// Parses the token `offset` bytes past the read position when it is a
+    /// DONE-family, RETURNSTATUS or INFO token held whole in the current packet.
+    /// Consumes nothing, so a caller can check a run of tokens before committing.
+    pub(crate) fn peek_buffered_tail_token(&self, offset: usize) -> Option<(Tokens, usize)> {
+        crate::io::token_stream::buffered_tail_token(
+            self.tds_read_buffer.get_buffered_slice().get(offset..)?,
+        )
+    }
+
+    /// Consumes one token of `length` bytes found by
+    /// [`peek_buffered_tail_token`](Self::peek_buffered_tail_token) at offset 0.
+    pub(crate) fn consume_buffered_token(&mut self, length: usize) -> TdsResult<()> {
+        self.attention_settlement = None;
+        let token_type_byte = *self
+            .tds_read_buffer
+            .get_buffered_slice()
+            .first()
+            .ok_or_else(|| {
+                crate::error::Error::ImplementationError("No buffered token to consume".to_string())
+            })?;
+        log_received_token(&TokenType::try_from(token_type_byte)?, token_type_byte);
+        self.tds_read_buffer.consume_bytes(length)
+    }
+
     /// Parses a buffered ROW/NBCROW header without refilling the network buffer.
     pub(crate) fn try_receive_row_header(
         &mut self,
@@ -2583,7 +3341,7 @@ impl NetworkTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         loop {
             if let Some((used, written)) = plp_state
@@ -2707,7 +3465,7 @@ impl NetworkTransport {
         let attention_stream = self.stream.as_ref().cloned();
         let already_dead = self.known_dead;
         let outcome = {
-            let mut read = std::pin::pin!(receive_token_internal(self, &*PARSER_REGISTRY, context));
+            let mut read = std::pin::pin!(receive_token_with_metadata_cache(self, context));
             read_to_attention_boundary(
                 read.as_mut(),
                 remaining_request_timeout,
@@ -2745,6 +3503,82 @@ impl NetworkTransport {
                 debug!(
                     ?attention_error,
                     "Failed to finish an interrupted token read"
+                );
+                self.known_dead = true;
+            }
+        }
+        Err(*error)
+    }
+
+    /// Reads a DATACLASSIFICATION token when it is the next token, leaving any
+    /// other token unread.
+    ///
+    /// SQL Server sends the token directly after the COLMETADATA it
+    /// classifies, before the first row; SqlClient's `TdsParser.TryRun`
+    /// likewise peeks for it right after COLMETADATA. `context` must carry
+    /// that metadata so an interrupted read can skip the result set's rows
+    /// while draining to DONE_ATTN. Nothing is read when the feature was not
+    /// negotiated, which leaves an unexpected token to the parser's rejection.
+    pub(crate) async fn receive_data_classification(
+        &mut self,
+        context: &ParserContext,
+        remaining_request_timeout: Option<Duration>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<Option<DataClassificationMetadata>> {
+        let Some(version) = self.data_classification_version else {
+            return Ok(None);
+        };
+        self.attention_settlement = None;
+        if !cancel_handle.is_some_and(|handle| handle.cancel_token.is_cancelled())
+            && self
+                .tds_read_buffer
+                .get_buffered_slice()
+                .first()
+                .is_some_and(|&kind| kind != TokenType::DataClassification as u8)
+        {
+            return Ok(None);
+        }
+        let attention_stream = self.stream.as_ref().cloned();
+        let already_dead = self.known_dead;
+        let outcome = {
+            let mut read = std::pin::pin!(receive_data_classification_internal(self, version));
+            read_to_attention_boundary(
+                read.as_mut(),
+                remaining_request_timeout,
+                cancel_handle,
+                attention_stream,
+                already_dead,
+            )
+            .await
+        };
+        let (error, boundary) = match outcome {
+            InterruptibleRead::Completed(result) => return result,
+            InterruptibleRead::Interrupted { error, boundary } => (error, boundary),
+        };
+        let Some((deadline, completed)) = boundary else {
+            self.known_dead = true;
+            return Err(*error);
+        };
+
+        // Either way the reader stops on a token boundary: the classification
+        // is consumed whole or nothing was consumed. It is discarded with the
+        // rest of the cancelled response.
+        match completed {
+            Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
+                Ok(true) => {}
+                Ok(false) => self.known_dead = true,
+                Err(attention_error) => {
+                    debug!(
+                        ?attention_error,
+                        "Failed to settle an interrupted classification read"
+                    );
+                    self.known_dead = true;
+                }
+            },
+            Err(attention_error) => {
+                debug!(
+                    ?attention_error,
+                    "Failed to finish an interrupted classification read"
                 );
                 self.known_dead = true;
             }
@@ -2951,7 +3785,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
         let attention_stream = self.stream.as_ref().cloned();
@@ -3026,6 +3860,21 @@ impl TdsTokenStreamReader for NetworkTransport {
             .await
     }
 
+    async fn receive_data_classification(
+        &mut self,
+        context: &ParserContext,
+        remaining_request_timeout: Option<Duration>,
+        cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<Option<DataClassificationMetadata>> {
+        NetworkTransport::receive_data_classification(
+            self,
+            context,
+            remaining_request_timeout,
+            cancel_handle,
+        )
+        .await
+    }
+
     async fn receive_row_into(
         &mut self,
         context: &ParserContext,
@@ -3084,7 +3933,7 @@ impl TdsTokenStreamReader for NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         NetworkTransport::read_active_plp_bytes(
             self,
@@ -3129,6 +3978,19 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
         Ok(())
     }
 
+    fn abort_transport(&mut self) {
+        Self::abort_transport(self);
+    }
+
+    async fn wanted_token_within(
+        &mut self,
+        wait: Duration,
+        cancel_handle: Option<&CancelHandle>,
+        wanted: fn(u8) -> bool,
+    ) -> TdsResult<bool> {
+        NetworkTransport::wanted_token_within(self, wait, cancel_handle, wanted).await
+    }
+
     /// Send an attention packet and wait for acknowledgment with a timeout.
     ///
     /// This implements the attention sending flow with a configurable timeout:
@@ -3164,13 +4026,184 @@ impl crate::connection::transport::tds_transport::TdsTransport for NetworkTransp
         self.known_dead
     }
 
+    fn response_fully_received(&self) -> bool {
+        self.tds_read_buffer.end_of_message
+    }
+
     fn mark_known_dead(&mut self) {
         self.known_dead = true;
+    }
+
+    fn last_response_at(&self) -> Option<std::time::Instant> {
+        self.last_response_at
+    }
+
+    fn restart_response_clock(&mut self, at: std::time::Instant) {
+        self.last_response_at = Some(at);
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Connects in order to `addresses`, as a normal connection, with
+    /// `connect`.
+    async fn connect_in_order_to<S, F>(
+        addresses: &[std::net::SocketAddr],
+        connect: impl Fn(std::net::SocketAddr) -> F,
+    ) -> crate::core::TdsResult<S>
+    where
+        F: std::future::Future<Output = Result<S, super::AttemptError>>,
+    {
+        super::connect_in_order_with(
+            addresses.to_vec(),
+            "test",
+            1433,
+            30_000,
+            1_000,
+            1_000,
+            None,
+            false,
+            |address| Ok(connect(address)),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abort_transport_drops_the_stream_before_explicit_close() {
+        use super::SharedStream;
+        use crate::connection::transport::extractable_stream::ExtractableStreamHandle;
+        use crate::connection::transport::tds_transport::TdsTransport;
+        use crate::test_packet_support::build_duplex_transport;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, duplex};
+
+        for with_extraction_handle in [false, true] {
+            let (stream, mut peer) = duplex(16);
+            let mut transport = build_duplex_transport(stream);
+            let events = Arc::new(Mutex::new([false; 5]));
+            let underlying = transport.stream.take().unwrap().into_inner().unwrap();
+            transport.stream = Some(SharedStream::new(Box::new(HookTrackingStream {
+                inner: underlying,
+                events: Arc::clone(&events),
+            })));
+            if with_extraction_handle {
+                let underlying = transport.stream.take().unwrap().into_inner().unwrap();
+                let (handle, wrapper) = ExtractableStreamHandle::new(underlying);
+                transport.stream = Some(SharedStream::new(Box::new(wrapper)));
+                transport.extractable_stream_handle = Some(handle);
+            }
+            assert!(transport.stream.is_some());
+
+            TdsTransport::abort_transport(&mut transport);
+
+            assert!(transport.stream.is_none());
+            assert!(transport.known_dead);
+            transport.close_transport().await.unwrap();
+            assert_eq!(*events.lock().unwrap(), [false, false, false, false, true]);
+            let mut byte = [0];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+                    .await
+                    .expect("abort must release the underlying connection, not just its TLS owner")
+                    .unwrap(),
+                0,
+            );
+            assert!(transport.extractable_stream_handle.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_connect_walks_every_address_without_a_parallel_limit() {
+        use std::cell::RefCell;
+        use std::net::SocketAddr;
+
+        for count in [0, 1, 2, 64, 65] {
+            let addresses: Vec<_> = (0..count)
+                .map(|port| SocketAddr::from(([192, 0, 2, 1], 1000 + port)))
+                .collect();
+            let attempts = RefCell::new(Vec::new());
+            let error = connect_in_order_to(&addresses, |address| {
+                attempts.borrow_mut().push(address);
+                async {
+                    Err::<(), _>(super::AttemptError::Unreachable(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(*attempts.borrow(), addresses);
+            let expected = if count == 0 {
+                std::io::ErrorKind::NotConnected
+            } else {
+                std::io::ErrorKind::ConnectionRefused
+            };
+            assert!(matches!(
+                error,
+                crate::error::Error::Io(error) if error.kind() == expected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_connect_stops_at_an_address_that_rejects() {
+        use crate::error::Error;
+        use std::cell::RefCell;
+        use std::net::SocketAddr;
+
+        let addresses: Vec<_> = (0..3)
+            .map(|port| SocketAddr::from(([192, 0, 2, 1], 1000 + port)))
+            .collect();
+        let attempts = RefCell::new(Vec::new());
+        let error = connect_in_order_to(&addresses, |address| {
+            attempts.borrow_mut().push(address);
+            let first = address == addresses[0];
+            async move {
+                if first {
+                    Err::<(), _>(super::AttemptError::Unreachable(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    ))
+                } else {
+                    Err(super::AttemptError::Rejected(Error::CertificateMismatch))
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(*attempts.borrow(), addresses[..2]);
+        assert!(matches!(error, Error::CertificateMismatch));
+    }
+
+    #[tokio::test]
+    async fn sequential_connect_can_succeed_after_sixty_four_failures() {
+        use std::cell::Cell;
+        use std::net::SocketAddr;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        let mut addresses = vec![SocketAddr::from(([192, 0, 2, 1], 1433)); 64];
+        addresses.push(live);
+        let attempts = Cell::new(0);
+        let stream = connect_in_order_to(&addresses, |address| {
+            attempts.set(attempts.get() + 1);
+            async move {
+                if address == live {
+                    tokio::net::TcpStream::connect(address)
+                        .await
+                        .map_err(super::AttemptError::Unreachable)
+                } else {
+                    Err(super::AttemptError::Unreachable(
+                        std::io::ErrorKind::ConnectionRefused.into(),
+                    ))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.get(), 65);
+        assert_eq!(stream.peer_addr().unwrap(), live);
+    }
+
     use super::*; // Brings in NetworkTransport, SslHandler, StreamRecoverer, etc.
     use crate::connection::client_context::ClientContext;
     use crate::connection::transport::network_transport::Stream;
@@ -3196,6 +4229,363 @@ pub(crate) mod tests {
     // The choice of 8192 is large enough for sending data. This stream should have a buffer large enough for send.
     // The test would keep the payload lower than this size to make sure that the duplex stream can handle it.
     pub(crate) const MAX_BUFFER_SIZE: usize = 8192;
+
+    mod data_classification {
+        use super::*;
+        use crate::handler::handler_factory::create_test_negotiated_settings_internal;
+        use crate::message::features::data_classification::DataClassificationFeature;
+        use crate::message::login::Feature;
+        use crate::token::data_classification::SensitivityRank;
+
+        /// One unclassified column; v2 adds a NotDefined result-set rank.
+        fn classification_token(version: DataClassificationVersion) -> Vec<u8> {
+            let mut bytes = vec![TokenType::DataClassification as u8, 0, 0, 0, 0];
+            if version == DataClassificationVersion::Version2 {
+                bytes.extend_from_slice(&(-1i32).to_le_bytes());
+            }
+            bytes.extend_from_slice(&[1, 0, 0, 0]);
+            bytes
+        }
+
+        fn transport_with(tokens: &[u8]) -> NetworkTransport {
+            let done = [TokenType::Done as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            create_network_transport_with_data(
+                &TestPacketBuilder::new(PacketType::TabularResult)
+                    .append_bytes(tokens)
+                    .append_bytes(&done)
+                    .build(),
+            )
+        }
+
+        fn negotiate(transport: &mut NetworkTransport, ack: &[u8]) {
+            negotiate_requesting(transport, DataClassificationVersion::Version2, ack);
+        }
+
+        fn negotiate_requesting(
+            transport: &mut NetworkTransport,
+            requested: DataClassificationVersion,
+            ack: &[u8],
+        ) {
+            let mut settings = create_test_negotiated_settings_internal().session_settings;
+            let mut feature = DataClassificationFeature::new(requested);
+            feature.set_acknowledged(true);
+            feature.deserialize(ack).unwrap();
+            settings.supported_features.push(Box::new(feature));
+            transport.notify_session_setting_change(&settings);
+        }
+
+        /// [MS-TDS] 2.2.7.5 sends ranks only when the request and the
+        /// acknowledgement are both V2, so either mixed pair carries the V1
+        /// layout. Parsing it as V2 would read the column count as a rank.
+        #[tokio::test]
+        async fn mixed_versions_parse_the_v1_layout() {
+            for (requested, ack_version) in [
+                (DataClassificationVersion::Version1, 0x02),
+                (DataClassificationVersion::Version2, 0x01),
+            ] {
+                let mut transport =
+                    transport_with(&classification_token(DataClassificationVersion::Version1));
+                negotiate_requesting(&mut transport, requested, &[ack_version, 0x01]);
+
+                let token = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                let Tokens::DataClassification(metadata) = token else {
+                    panic!("expected a DataClassification token, got {token:?}");
+                };
+                assert_eq!(metadata.version, DataClassificationVersion::Version1);
+                assert_eq!(metadata.rank, None);
+                assert_eq!(metadata.columns.len(), 1);
+
+                let next = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                assert!(matches!(next, Tokens::Done(_)), "{next:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn login_negotiated_version_drives_0xa3_parsing() {
+            for (ack_version, version, rank) in [
+                (0x01, DataClassificationVersion::Version1, None),
+                (
+                    0x02,
+                    DataClassificationVersion::Version2,
+                    Some(SensitivityRank::NotDefined),
+                ),
+            ] {
+                let mut transport = transport_with(&classification_token(version));
+                negotiate(&mut transport, &[ack_version, 0x01]);
+
+                let token = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                let Tokens::DataClassification(metadata) = token else {
+                    panic!("expected a DataClassification token, got {token:?}");
+                };
+                assert_eq!(metadata.version, version);
+                assert_eq!(metadata.rank, rank);
+                assert_eq!(metadata.columns.len(), 1);
+                assert!(!metadata.columns[0].is_classified());
+
+                let next = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                assert!(matches!(next, Tokens::Done(_)), "{next:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn rejects_0xa3_unless_the_server_enabled_the_feature() {
+            let version = DataClassificationVersion::Version2;
+            for ack in [None, Some([0x02, 0x00])] {
+                let mut transport = transport_with(&classification_token(version));
+                if let Some(ack) = ack {
+                    negotiate(&mut transport, &ack);
+                }
+
+                let error = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("not negotiated"), "{error}");
+            }
+        }
+
+        /// A reconnect or redirect performs a fresh login, whose settings
+        /// replace the cached version rather than adding to it.
+        #[tokio::test]
+        async fn a_new_login_replaces_the_cached_version() {
+            let mut transport = transport_with(&[]);
+            negotiate(&mut transport, &[0x02, 0x01]);
+            assert_eq!(
+                transport.negotiated_data_classification_version(),
+                Some(DataClassificationVersion::Version2)
+            );
+
+            transport.notify_session_setting_change(
+                &create_test_negotiated_settings_internal().session_settings,
+            );
+            assert_eq!(transport.negotiated_data_classification_version(), None);
+        }
+
+        /// A label split across two packets, at every byte offset including
+        /// inside a UTF-16 code unit, decodes the same as one that arrives
+        /// whole, and leaves the DONE after the token in place.
+        #[tokio::test]
+        async fn a_label_split_across_packets_decodes_at_every_offset() {
+            let label = "Confidentiel-機密";
+            let label_units = label.encode_utf16().count();
+            let mut message = vec![TokenType::DataClassification as u8];
+            message.extend_from_slice(&1u16.to_le_bytes()); // label count
+            for value in [label, "L1"] {
+                message.push(u8::try_from(value.encode_utf16().count()).unwrap());
+                message.extend_from_slice(&encode_utf16_le(value));
+            }
+            message.extend_from_slice(&0u16.to_le_bytes()); // information-type count
+            message.extend_from_slice(&40i32.to_le_bytes()); // result-set rank
+            message.extend_from_slice(&1u16.to_le_bytes()); // column count
+            message.extend_from_slice(&1u16.to_le_bytes()); // property count
+            message.extend_from_slice(&0u16.to_le_bytes()); // label index
+            message.extend_from_slice(&u16::MAX.to_le_bytes()); // no information type
+            message.extend_from_slice(&30i32.to_le_bytes()); // property rank
+            message.extend_from_slice(&[TokenType::Done as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // Token id, label count and the label's length byte precede it.
+            let label_start = 4;
+
+            for split in label_start..=label_start + 2 * label_units {
+                let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(&message[..split])
+                    .build();
+                stream.extend_from_slice(
+                    &TestPacketBuilder::new(PacketType::TabularResult)
+                        .append_bytes(&message[split..])
+                        .build(),
+                );
+                let mut transport = create_network_transport_with_data(&stream);
+                negotiate(&mut transport, &[0x02, 0x01]);
+
+                let token = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                let Tokens::DataClassification(metadata) = token else {
+                    panic!("split at {split}: expected a DataClassification token, got {token:?}");
+                };
+                let parsed = &metadata.sensitivity_labels[0];
+                assert_eq!(
+                    (parsed.name.as_str(), parsed.id.as_str()),
+                    (label, "L1"),
+                    "split at {split}"
+                );
+                assert_eq!(
+                    metadata.rank,
+                    Some(SensitivityRank::Critical),
+                    "split at {split}"
+                );
+                assert_eq!(
+                    metadata.columns[0].properties[0].rank,
+                    Some(SensitivityRank::High),
+                    "split at {split}"
+                );
+
+                let next = transport
+                    .receive_token(&ParserContext::None(()), None, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(next, Tokens::Done(_)),
+                    "split at {split}: {next:?}"
+                );
+            }
+        }
+
+        /// A cancelled classified result set drains through DONE_ATTN without
+        /// retaining its DATACLASSIFICATION tokens for replay.
+        #[tokio::test(start_paused = true)]
+        async fn attention_drain_discards_classification_tokens() {
+            let version = DataClassificationVersion::Version2;
+            let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
+                .continuation()
+                .append_bytes(&classification_token(version))
+                .append_bytes(&classification_token(version))
+                .build();
+            stream.extend_from_slice(&done_token_message(DoneStatus::ATTN.bits()));
+            let (mut transport, _written) =
+                create_network_transport_with_live_peer_capturing_writes(&stream);
+            negotiate(&mut transport, &[0x02, 0x01]);
+
+            let result = timeout(
+                Duration::from_secs(600),
+                transport.receive_token(&ParserContext::None(()), None, Some(&cancelled_handle())),
+            )
+            .await
+            .expect("the attention drain hung on a classification token");
+
+            assert!(
+                matches!(result, Err(OperationCancelledError(_))),
+                "{result:?}"
+            );
+            assert!(!is_known_dead(&transport));
+            let settlement = transport
+                .take_attention_settlement()
+                .expect("the acknowledgement must produce settlement state");
+            assert!(
+                settlement
+                    .tokens
+                    .iter()
+                    .all(|token| !matches!(token, Tokens::DataClassification(_))),
+                "{:?}",
+                settlement.tokens
+            );
+            assert_eq!(settlement.tokens.len(), 1, "only DONE_ATTN is retained");
+        }
+
+        #[tokio::test]
+        async fn reads_the_classification_that_follows_colmetadata() {
+            let version = DataClassificationVersion::Version2;
+            let mut transport = transport_with(&classification_token(version));
+            negotiate(&mut transport, &[0x02, 0x01]);
+
+            let metadata = transport
+                .receive_data_classification(&int4_row_context(1), None, None)
+                .await
+                .unwrap()
+                .expect("the classification after COLMETADATA");
+            assert_eq!(metadata.version, version);
+            assert_eq!(metadata.rank, Some(SensitivityRank::NotDefined));
+
+            let next = transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap();
+            assert!(matches!(next, Tokens::Done(_)), "{next:?}");
+        }
+
+        /// The first look refills an empty buffer; the second sees the
+        /// buffered DONE. Neither may consume it.
+        #[tokio::test]
+        async fn leaves_any_other_token_unread() {
+            let mut transport = transport_with(&[]);
+            negotiate(&mut transport, &[0x02, 0x01]);
+
+            for _ in 0..2 {
+                let classification = transport
+                    .receive_data_classification(&int4_row_context(1), None, None)
+                    .await
+                    .unwrap();
+                assert!(classification.is_none());
+            }
+            let next = transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap();
+            assert!(matches!(next, Tokens::Done(_)), "{next:?}");
+        }
+
+        /// Without the feature nothing is consumed, so the token reaches the
+        /// parser's rejection unchanged.
+        #[tokio::test]
+        async fn reads_nothing_unless_negotiated() {
+            let mut transport =
+                transport_with(&classification_token(DataClassificationVersion::Version2));
+
+            let classification = transport
+                .receive_data_classification(&int4_row_context(1), None, None)
+                .await
+                .unwrap();
+            assert!(classification.is_none());
+
+            let error = transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not negotiated"), "{error}");
+        }
+
+        /// The interrupted read drains the result set's row, using the
+        /// metadata in `context`, and keeps nothing but DONE_ATTN.
+        #[tokio::test(start_paused = true)]
+        async fn a_cancelled_classification_read_drains_to_done_attn() {
+            let version = DataClassificationVersion::Version2;
+            let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
+                .continuation()
+                .append_bytes(&classification_token(version))
+                .append_bytes(&[TokenType::Row as u8, 7, 0, 0, 0])
+                .build();
+            stream.extend_from_slice(&done_token_message(DoneStatus::ATTN.bits()));
+            let (mut transport, mut written) =
+                create_network_transport_with_live_peer_capturing_writes(&stream);
+            negotiate(&mut transport, &[0x02, 0x01]);
+
+            let result = timeout(
+                Duration::from_secs(600),
+                transport.receive_data_classification(
+                    &int4_row_context(1),
+                    None,
+                    Some(&cancelled_handle()),
+                ),
+            )
+            .await
+            .expect("the attention drain hung");
+
+            assert!(
+                matches!(result, Err(OperationCancelledError(_))),
+                "{result:?}"
+            );
+            assert!(written.try_recv().is_ok(), "ATTENTION was not sent");
+            assert!(!is_known_dead(&transport));
+            let settlement = transport
+                .take_attention_settlement()
+                .expect("the acknowledgement must produce settlement state");
+            assert_eq!(settlement.tokens.len(), 1, "only DONE_ATTN is retained");
+        }
+    }
 
     fn int4_row_context(column_count: usize) -> ParserContext {
         ParserContext::ColumnMetadata(
@@ -3250,6 +4640,10 @@ pub(crate) mod tests {
 
         fn tls_handshake_completed(&mut self) {
             // No-op for duplex streams
+        }
+
+        fn delimits_writes(&self) -> bool {
+            false
         }
     }
 
@@ -3313,11 +4707,51 @@ pub(crate) mod tests {
     impl Stream for ErroringStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     struct HookTrackingStream {
-        inner: DuplexStream,
-        events: Arc<Mutex<[bool; 4]>>,
+        inner: Box<dyn Stream>,
+        events: Arc<Mutex<[bool; 5]>>,
+    }
+
+    #[tokio::test]
+    async fn abort_transport_drops_tls_base_stream_without_shutdown() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+
+        let (inner, mut peer) = duplex(1);
+        let events = Arc::new(Mutex::new([false; 5]));
+        let (handle, stream) =
+            extractable_stream::ExtractableStreamHandle::new(Box::new(HookTrackingStream {
+                inner: Box::new(inner),
+                events: Arc::clone(&events),
+            }));
+        let context = ClientContext::default();
+        let mut transport = NetworkTransport::new(
+            Box::new(stream),
+            SslHandler {
+                server_host_name: context.transport_context.get_server_name().clone(),
+                encryption_options: context.encryption_options.clone(),
+            },
+            context.packet_size as u32,
+            context.encryption_options.mode,
+            false,
+        );
+        transport.extractable_stream_handle = Some(handle);
+        TdsTransport::abort_transport(&mut transport);
+        transport.close_transport().await.unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
+            .await
+            .expect("abort must release all stream owners")
+            .unwrap();
+        assert!(received.is_empty());
+        assert_eq!(*events.lock().unwrap(), [false, false, false, false, true]);
+        assert!(transport.stream.is_none());
+        assert!(transport.extractable_stream_handle.is_none());
+        assert!(transport.connection_known_dead());
     }
 
     impl AsyncRead for HookTrackingStream {
@@ -3353,6 +4787,11 @@ pub(crate) mod tests {
     }
 
     impl Stream for HookTrackingStream {
+        fn abort(&mut self) {
+            self.events.lock().unwrap()[4] = true;
+            self.inner.abort();
+        }
+
         fn tls_handshake_starting(&mut self) {
             self.events.lock().unwrap()[2] = true;
         }
@@ -3364,14 +4803,18 @@ pub(crate) mod tests {
         fn channel_binding_token(&self) -> Option<Vec<u8>> {
             Some(vec![1, 2, 3])
         }
+
+        fn delimits_writes(&self) -> bool {
+            self.inner.delimits_writes()
+        }
     }
 
     #[tokio::test]
     async fn shared_stream_forwards_hooks_and_requires_exclusive_extraction() {
         let (inner, mut peer) = duplex(MAX_BUFFER_SIZE);
-        let events = Arc::new(Mutex::new([false; 4]));
+        let events = Arc::new(Mutex::new([false; 5]));
         let mut stream = SharedStream::new(Box::new(HookTrackingStream {
-            inner,
+            inner: Box::new(inner),
             events: Arc::clone(&events),
         }));
 
@@ -3389,7 +4832,8 @@ pub(crate) mod tests {
         stream.tls_handshake_starting();
         stream.tls_handshake_completed();
         stream.shutdown().await.unwrap();
-        assert_eq!(*events.lock().unwrap(), [true; 4]);
+        stream.abort();
+        assert_eq!(*events.lock().unwrap(), [true; 5]);
 
         let outstanding = stream.clone();
         let error = stream
@@ -3402,6 +4846,80 @@ pub(crate) mod tests {
                 if message.contains("still holds it")
         ));
         drop(outstanding.into_inner().unwrap());
+    }
+
+    /// A stream that only answers whether its writes are delimited.
+    struct Delimiting(bool);
+
+    impl AsyncRead for Delimiting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Delimiting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Delimiting {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Whether SQL Server reads each write on its own belongs to the physical
+    /// stream, so each wrapper the transport can hold reports its inner stream's
+    /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
+    /// around a named pipe (`[MC-SMP] 2.1`).
+    #[test]
+    fn every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes() {
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
+
+        for delimits in [true, false] {
+            let leaf = || -> Box<dyn Stream> { Box::new(Delimiting(delimits)) };
+            let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
+            let wrappers: [(&str, Box<dyn Stream>); 4] = [
+                ("Box<dyn Stream>", leaf()),
+                ("SharedStream", Box::new(SharedStream::new(leaf()))),
+                ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
+                ("ExtractableStream", Box::new(extractable)),
+            ];
+            for (wrapper, stream) in &wrappers {
+                assert_eq!(
+                    stream.delimits_writes(),
+                    delimits,
+                    "{wrapper} over a stream whose writes are delimited: {delimits}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_does_not_delimit_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        assert!(!client.unwrap().delimits_writes());
     }
 
     #[tokio::test]
@@ -3873,20 +5391,24 @@ pub(crate) mod tests {
             },
             plp_stream: stream.unwrap(),
         };
-        let mut out = vec![0; 1300];
+        let mut storage = vec![std::mem::MaybeUninit::uninit(); 1301];
+        let mut out = ReadBuf::uninit(&mut storage);
+        out.put_slice(&[42]);
 
         assert!(matches!(
             transport.try_read_buffered_plp(&mut plp_state, &mut out),
             Ok(None)
         ));
+        assert_eq!(out.filled(), &[42]);
         assert_eq!(
             transport
                 .read_active_plp_bytes(&mut plp_state, None, None, &mut out)
                 .await
                 .unwrap(),
-            out.len()
+            1300
         );
-        assert!(out.iter().all(|byte| *byte == 0xAB));
+        assert_eq!(out.filled()[0], 42);
+        assert_eq!(out.filled()[1..], [0xAB; 1300]);
     }
 
     #[tokio::test]
@@ -3952,6 +5474,179 @@ pub(crate) mod tests {
 
         assert!(!transport.try_read_tds_packet().unwrap());
         assert_eq!(transport.tds_read_buffer.get_buffered_slice(), b"only");
+    }
+
+    /// Statement close skips ATTENTION only once the response's final packet
+    /// has arrived; a new request's reader reset clears that knowledge.
+    #[tokio::test]
+    async fn response_fully_received_tracks_the_framed_end_of_message() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        assert!(!TdsTransport::response_fully_received(&transport));
+        server
+            .write_all(&tabular_packet(b"first", false))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert!(!TdsTransport::response_fully_received(&transport));
+        server
+            .write_all(&tabular_packet(b"last", true))
+            .await
+            .unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert!(TdsTransport::response_fully_received(&transport));
+        transport.tds_read_buffer.consume_bytes(9).unwrap();
+        TdsTransport::reset_reader(&mut transport);
+        assert!(!TdsTransport::response_fully_received(&transport));
+    }
+
+    /// Only a response's end-of-message packet restarts the response clock,
+    /// whichever read path frames it, and nothing is recorded until it starts.
+    #[tokio::test]
+    async fn only_a_final_packet_restarts_the_response_clock() {
+        use crate::connection::transport::tds_transport::TdsTransport;
+
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        server
+            .write_all(&tabular_packet(b"untracked", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), None);
+        TdsTransport::reset_reader(&mut transport);
+
+        let started = std::time::Instant::now() - Duration::from_secs(60);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        server
+            .write_all(&tabular_packet(b"first", false))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert_eq!(TdsTransport::last_response_at(&transport), Some(started));
+
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"last", true))
+            .await
+            .unwrap();
+        assert!(transport.try_read_tds_packet().unwrap());
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
+
+        TdsTransport::reset_reader(&mut transport);
+        TdsTransport::restart_response_clock(&mut transport, started);
+        let before = std::time::Instant::now();
+        server
+            .write_all(&tabular_packet(b"next", true))
+            .await
+            .unwrap();
+        transport.read_tds_packet().await.unwrap();
+        assert!(TdsTransport::last_response_at(&transport).is_some_and(|at| at >= before));
+    }
+
+    /// Waiting for a token reads none of the response, and ending the wait
+    /// loses nothing: a DONEPROC split across two packets, the second arriving
+    /// only in part, is measured whole once the rest arrives, and the read that
+    /// follows gets it.
+    #[tokio::test]
+    async fn waiting_for_a_wanted_token_resumes_across_packets() {
+        let context = ClientContext {
+            packet_size: 512,
+            ..Default::default()
+        };
+        let (mut transport, mut server) = create_readable_network_transport(&context);
+        let done_proc = [vec![TokenType::DoneProc as u8], vec![0; 12]].concat();
+        let second = tabular_packet(&done_proc[5..], true);
+        let wanted = |kind: u8| kind == TokenType::DoneProc as u8;
+        server
+            .write_all(&tabular_packet(&done_proc[..5], false))
+            .await
+            .unwrap();
+        server.write_all(&second[..4]).await.unwrap();
+
+        assert!(
+            !transport
+                .wanted_token_within(Duration::from_millis(20), None, wanted)
+                .await
+                .unwrap()
+        );
+        server.write_all(&second[4..]).await.unwrap();
+        assert!(
+            transport
+                .wanted_token_within(Duration::from_secs(5), None, wanted)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !transport
+                .wanted_token_within(Duration::ZERO, None, |_| false)
+                .await
+                .unwrap(),
+            "another type ends the wait at once"
+        );
+        assert!(matches!(
+            transport
+                .receive_token(&ParserContext::None(()), None, None)
+                .await
+                .unwrap(),
+            Tokens::DoneProc(_)
+        ));
+    }
+
+    /// A cancellation ends the wait without failing it or the connection.
+    #[tokio::test]
+    async fn waiting_for_a_wanted_token_ends_when_cancelled() {
+        let (mut transport, _server) = create_readable_network_transport(&ClientContext::default());
+        let handle = cancelled_handle();
+
+        let wanted = timeout(
+            Duration::from_secs(60),
+            transport.wanted_token_within(Duration::from_secs(600), Some(&handle), |_| true),
+        )
+        .await
+        .expect("a cancelled wait must return");
+
+        assert!(!wanted.unwrap());
+        assert!(!is_known_dead(&transport));
+    }
+
+    /// A cancellation wins over a packet that is ready at the same time, and
+    /// the packet stays unread for the next read. An unbiased choice would take
+    /// either one at random, so the race is run repeatedly.
+    #[tokio::test]
+    async fn waiting_for_a_wanted_token_prefers_a_cancellation_to_a_ready_packet() {
+        let done_proc = [vec![TokenType::DoneProc as u8], vec![0; 12]].concat();
+        let wanted = |kind: u8| kind == TokenType::DoneProc as u8;
+        for _ in 0..32 {
+            let (mut transport, mut server) =
+                create_readable_network_transport(&ClientContext::default());
+            server
+                .write_all(&tabular_packet(&done_proc, true))
+                .await
+                .unwrap();
+            let handle = cancelled_handle();
+
+            assert!(
+                !transport
+                    .wanted_token_within(Duration::from_secs(600), Some(&handle), wanted)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                transport
+                    .wanted_token_within(Duration::from_secs(5), None, wanted)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 
     /// Test that demonstrates the multi-packet read bug WITHOUT checking internal fields.
@@ -5606,6 +7301,7 @@ pub(crate) mod tests {
             30_000,
             1_000,
             200,
+            None,
         )
         .await;
 
@@ -5615,6 +7311,50 @@ pub(crate) mod tests {
             "the heartbeat task never ran while resolving 'localhost' — \
              resolution is blocking the executor instead of awaiting it"
         );
+    }
+
+    /// Connects to `host`, a name the resolver fails (`.invalid`), after a
+    /// login allowed DNS caching for it with a local listener's address, and
+    /// checks the connect hands that resolution on to its own login.
+    async fn connects_through_the_dns_cache(host: &str, multi_subnet_failover: bool) {
+        use crate::connection::dns_cache::{DnsCache, Resolution};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        DnsCache::global().apply_verdict(&Resolution::new(host, vec![address]), true);
+
+        let transport_context = TransportContext::Tcp {
+            host: host.to_string(),
+            port: address.port(),
+            instance_name: None,
+        };
+        let (_stream, resolution) = create_base_stream(
+            IPAddressPreference::IPv4First,
+            &transport_context,
+            30_000,
+            1_000,
+            multi_subnet_failover,
+            5_000,
+            None,
+        )
+        .await
+        .expect("connects with the cached address");
+        assert!(
+            timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .is_ok()
+        );
+        assert_eq!(resolution, Some(Resolution::new(host, vec![address])));
+    }
+
+    #[tokio::test]
+    async fn sequential_connect_falls_back_to_the_dns_cache() {
+        connects_through_the_dns_cache("sequential.dns-cache.invalid", false).await;
+    }
+
+    #[tokio::test]
+    async fn multi_subnet_failover_connect_falls_back_to_the_dns_cache() {
+        connects_through_the_dns_cache("parallel.dns-cache.invalid", true).await;
     }
 
     /// `skip_bytes` spins the same way, and it runs on the discard path that
@@ -5909,6 +7649,109 @@ pub(crate) mod tests {
         packet.append_i32(value).build()
     }
 
+    async fn read_colmetadata(
+        transport: &mut NetworkTransport,
+        column_encryption_supported: bool,
+    ) -> Arc<ColMetadataToken> {
+        let context = ParserContext::ColumnEncryption(column_encryption_supported);
+        match transport.receive_token(&context, None, None).await.unwrap() {
+            Tokens::ColMetadata(metadata) => metadata,
+            other => panic!("expected COLMETADATA, got {other:?}"),
+        }
+    }
+
+    fn column_name(metadata: &ColMetadataToken) -> &str {
+        &metadata.columns[0].column_name
+    }
+
+    #[tokio::test]
+    async fn repeated_colmetadata_shares_the_cached_metadata() {
+        let mut tokens = Vec::new();
+        for name in ["a", "a", "b", "b"] {
+            tokens.extend(int4_colmetadata_bytes(name));
+        }
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&tokens)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+        let changed = read_colmetadata(&mut transport, false).await;
+        let changed_repeat = read_colmetadata(&mut transport, false).await;
+
+        assert!(Arc::ptr_eq(&first, &repeat));
+        assert_eq!(column_name(&changed), "b");
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert!(Arc::ptr_eq(&changed, &changed_repeat));
+        assert_eq!(transport.tds_read_buffer.get_remaining_byte_count(), 0);
+    }
+
+    /// A token split across packets is parsed from bytes that moved in the
+    /// buffer, so it is not cached; the next whole one is. Nothing follows the
+    /// split token in its packet, so only the buffer's mark, not a byte count,
+    /// can tell that the bytes moved.
+    #[tokio::test]
+    async fn colmetadata_split_across_packets_is_not_cached() {
+        let token = int4_colmetadata_bytes("ab");
+        let (head, tail) = token.split_at(5);
+        let mut stream = Vec::new();
+        for part in [head, tail] {
+            stream.extend(
+                TestPacketBuilder::new(PacketType::TabularResult)
+                    .continuation()
+                    .append_bytes(part)
+                    .build(),
+            );
+        }
+        stream.extend(
+            TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+        let mut transport = create_network_transport_with_data(&stream);
+
+        let split = read_colmetadata(&mut transport, false).await;
+        assert!(transport.colmetadata_cache.is_none());
+        let whole = read_colmetadata(&mut transport, false).await;
+        let repeat = read_colmetadata(&mut transport, false).await;
+
+        assert_eq!(column_name(&split), "ab");
+        assert_eq!(column_name(&whole), "ab");
+        assert!(!Arc::ptr_eq(&split, &whole));
+        assert!(Arc::ptr_eq(&whole, &repeat));
+    }
+
+    #[tokio::test]
+    async fn encrypted_colmetadata_is_not_cached() {
+        let mut token = vec![TokenType::ColMetadata as u8];
+        token.extend_from_slice(&1_u16.to_le_bytes());
+        token.extend_from_slice(&0_u16.to_le_bytes()); // empty CEK table
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.extend_from_slice(&0x0800_u16.to_le_bytes()); // encrypted
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&0_u16.to_le_bytes()); // CEK table ordinal
+        token.extend_from_slice(&0_u32.to_le_bytes());
+        token.push(TdsDataType::Int4 as u8);
+        token.extend_from_slice(&[2, 1, 1]); // algorithm, encryption type, rule version
+        token.push(1);
+        token.extend_from_slice(&encode_utf16_le("e"));
+        let mut transport = create_network_transport_with_data(
+            &TestPacketBuilder::new(PacketType::TabularResult)
+                .append_bytes(&token)
+                .append_bytes(&token)
+                .build(),
+        );
+
+        let first = read_colmetadata(&mut transport, true).await;
+        let second = read_colmetadata(&mut transport, true).await;
+
+        assert!(first.columns[0].crypto_metadata.is_some());
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
     /// Buffered reads must complete without constructing a Tokio timer.
     #[test]
     fn ready_read_does_not_require_a_time_driver() {
@@ -6108,6 +7951,35 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn configured_cancel_timeout_bounds_attention_for_cancel_and_query_timeout() {
+        for seconds in [1, 7, 120] {
+            for cancelled in [false, true] {
+                let (mut transport, _written) =
+                    create_network_transport_with_live_peer_capturing_writes(&[]);
+                let mut handle = CancelHandle::new();
+                handle.set_cancel_timeout_secs(seconds);
+                if cancelled {
+                    handle.cancel();
+                }
+                let request_timeout = (!cancelled).then_some(Duration::from_millis(50));
+                let start = Instant::now();
+                let result = transport
+                    .receive_token(&ParserContext::None(()), request_timeout, Some(&handle))
+                    .await;
+                assert!(
+                    matches!(result, Err(OperationCancelledError(_))) && cancelled
+                        || matches!(result, Err(TimeoutError(_))) && !cancelled
+                );
+                assert_eq!(
+                    start.elapsed(),
+                    Duration::from_secs(u64::from(seconds)) + request_timeout.unwrap_or_default()
+                );
+                assert!(is_known_dead(&transport));
+            }
+        }
+    }
+
     /// An unacknowledged ATTENTION leaves the TDS stream at an unknown point,
     /// so the connection must become observably unusable rather than be handed
     /// back to a pool.
@@ -6230,6 +8102,36 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(OperationCancelledError(_))));
         assert!(written.try_recv().is_ok());
         assert!(!is_known_dead(&transport));
+    }
+
+    /// The ATTENTION drain cannot step over a token it has no parser for: the
+    /// token's length is unknown, so it gives up and retires the connection
+    /// rather than look for DONE_ATTN in bytes whose boundaries it has lost.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_token_in_the_attention_drain_retires_the_connection() {
+        let mut done_more = vec![TokenType::Done as u8, DoneStatus::MORE.bits() as u8, 0];
+        done_more.extend_from_slice(&[0; 10]);
+        let mut stream = TestPacketBuilder::new(PacketType::TabularResult)
+            .continuation()
+            .append_bytes(&done_more)
+            .append_bytes(&[0xA6, 0x02, 0x00, 0xAA, 0xBB])
+            .build();
+        stream.extend_from_slice(&done_token_message(DoneStatus::ATTN.bits()));
+        let (mut transport, _written) =
+            create_network_transport_with_live_peer_capturing_writes(&stream);
+
+        let result = timeout(
+            Duration::from_secs(600),
+            transport.receive_token(&ParserContext::None(()), None, Some(&cancelled_handle())),
+        )
+        .await
+        .expect("the attention drain hung on an unknown token");
+
+        assert!(
+            matches!(result, Err(OperationCancelledError(_))),
+            "{result:?}"
+        );
+        assert!(is_known_dead(&transport));
     }
 
     /// The check must stay quiet on a healthy cancellation: a server that
@@ -6634,7 +8536,8 @@ pub(crate) mod tests {
             transport_responding_after_attention(Vec::new(), completion_packet).await;
         let parent = CancelHandle::new();
         let child = parent.child_handle();
-        let mut out = [0_u8; 1];
+        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+        let mut out = ReadBuf::uninit(&mut storage);
 
         let result = {
             let mut read = std::pin::pin!(transport.read_active_plp_bytes(
@@ -6661,5 +8564,794 @@ pub(crate) mod tests {
             !is_known_dead(&transport),
             "draining the active PLP reached DONE_ATTN"
         );
+    }
+}
+
+#[cfg(test)]
+mod extra_connect_tests {
+    use super::*;
+    use crate::connection::connect_stage::tests::{Recorded, StageLog};
+
+    /// Connects in order to `addresses` as a diagnostic connection and waits
+    /// for the connects to the addresses after the one used. Gives the `tcp`
+    /// stages recorded and how long that wait took.
+    fn connect_to_all(
+        addresses: Vec<SocketAddr>,
+        connect_timeout_ms: u64,
+        stop_after: Option<DiagnosticStop>,
+    ) -> (Vec<Recorded>, Duration) {
+        let log = StageLog::default();
+        let waited = tracing::subscriber::with_default(log.clone(), || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let diagnosis = Diagnosis::new(stop_after);
+                    let stream = connect_in_order(
+                        addresses,
+                        "test",
+                        0,
+                        30_000,
+                        1_000,
+                        connect_timeout_ms,
+                        Some(&diagnosis),
+                    )
+                    .await
+                    .expect("an address accepts");
+                    let started = std::time::Instant::now();
+                    diagnosis.finish_extra_connects(0).await;
+                    drop(stream);
+                    started.elapsed()
+                })
+        });
+        (log.named(connect_stage::TCP), waited)
+    }
+
+    fn listener() -> (std::net::TcpListener, SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// A port nothing listens on.
+    fn closed_port() -> SocketAddr {
+        listener().1
+    }
+
+    /// An earlier address that takes the whole connect timeout leaves each
+    /// connect to an address after the one used its own connect timeout, not
+    /// what is left of a shared one. Windows retries a refused connect for
+    /// about two seconds, so there a closed port times out; elsewhere it is
+    /// refused at once.
+    #[test]
+    fn each_extra_connect_has_its_own_connect_timeout() {
+        const TIMEOUT_MS: u64 = 500;
+        let (_used, used) = listener();
+        let (_listening, listening) = listener();
+
+        let (tcp, waited) = connect_to_all(
+            vec![closed_port(), used, closed_port(), listening],
+            TIMEOUT_MS,
+            None,
+        );
+
+        assert_eq!(tcp.len(), 4, "{tcp:#?}");
+        assert_eq!(tcp[0].field(connect_stage::OK), Some("false"), "{tcp:#?}");
+        assert_eq!(tcp[1].field(connect_stage::OK), Some("true"), "{tcp:#?}");
+        assert_eq!(tcp[2].field(connect_stage::OK), Some("false"), "{tcp:#?}");
+        assert_eq!(tcp[3].field(connect_stage::OK), Some("true"), "{tcp:#?}");
+        if tcp[2].field(connect_stage::TIMED_OUT).is_some() {
+            assert!(
+                waited >= Duration::from_millis(TIMEOUT_MS * 4 / 5),
+                "the extra connect timed out after {waited:?}"
+            );
+        }
+    }
+
+    /// A diagnostic connection that stops after the handshake does not
+    /// connect to the addresses after the one used.
+    #[test]
+    fn a_tls_stop_makes_no_extra_connects() {
+        let (_used, used) = listener();
+        let (_extra, extra) = listener();
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, Some(DiagnosticStop::Tls));
+        assert_eq!(tcp.len(), 1, "{tcp:#?}");
+        let (tcp, _) = connect_to_all(vec![used, extra], 5_000, None);
+        assert_eq!(tcp.len(), 2, "{tcp:#?}");
+    }
+
+    /// However many addresses the resolver gives, at most `MAX_PARALLEL_IPS`
+    /// after the one used are tried.
+    #[test]
+    fn the_extra_connects_are_capped() {
+        let (_used, used) = listener();
+        let (_extra, extra) = listener();
+        let mut addresses = vec![used];
+        addresses.extend(std::iter::repeat_n(extra, MAX_PARALLEL_IPS + 6));
+
+        let (tcp, _) = connect_to_all(addresses, 5_000, None);
+
+        assert_eq!(tcp.len(), 1 + MAX_PARALLEL_IPS, "{tcp:#?}");
+        assert!(tcp.iter().all(|attempt| attempt.closed), "{tcp:#?}");
+    }
+
+    /// An address that rejects the connection was reached: its `tcp` stage
+    /// succeeds, a `tls` stage records the rejection, and the addresses after
+    /// it are connected to as after one that accepts.
+    #[test]
+    fn a_rejecting_address_is_reached_and_starts_the_extra_connects() {
+        let (_extra, extra) = listener();
+        let rejecting = closed_port();
+        let log = StageLog::default();
+        let result = tracing::subscriber::with_default(log.clone(), || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let diagnosis = Diagnosis::new(None);
+                    let result = connect_in_order_with(
+                        vec![rejecting, extra],
+                        "test",
+                        0,
+                        30_000,
+                        1_000,
+                        5_000,
+                        Some(&diagnosis),
+                        true,
+                        |_| {
+                            Ok(async {
+                                Err::<(), _>(AttemptError::Rejected(
+                                    crate::error::Error::CertificateMismatch,
+                                ))
+                            })
+                        },
+                    )
+                    .await;
+                    diagnosis.finish_extra_connects(0).await;
+                    result
+                })
+        });
+
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::CertificateMismatch)
+        ));
+        let stages: Vec<_> = log.stages().iter().map(|stage| stage.name).collect();
+        assert_eq!(
+            stages,
+            [connect_stage::TCP, connect_stage::TLS, connect_stage::TCP]
+        );
+        let tcp = log.named(connect_stage::TCP);
+        assert_eq!(tcp[0].field(connect_stage::OK), Some("true"), "{tcp:#?}");
+        assert_eq!(tcp[0].field(connect_stage::ERROR), None, "{tcp:#?}");
+        assert_eq!(tcp[1].field(connect_stage::OK), Some("true"), "{tcp:#?}");
+        let tls = &log.named(connect_stage::TLS)[0];
+        assert_eq!(tls.field(connect_stage::OK), Some("false"));
+        assert!(tls.field(connect_stage::ERROR).is_some(), "{tls:#?}");
+    }
+
+    /// A connect that cannot be set up ends before the address is tried: its
+    /// `tcp` stage fails, and the addresses after it are not connected to.
+    #[test]
+    fn an_address_whose_connect_cannot_be_set_up_ends_the_connect_unreached() {
+        let (_extra, extra) = listener();
+        let log = StageLog::default();
+        let result = tracing::subscriber::with_default(log.clone(), || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let diagnosis = Diagnosis::new(None);
+                    let result = connect_in_order_with(
+                        vec![closed_port(), extra],
+                        "test",
+                        0,
+                        30_000,
+                        1_000,
+                        5_000,
+                        Some(&diagnosis),
+                        true,
+                        |_| {
+                            Err::<std::future::Ready<Result<(), AttemptError>>, _>(
+                                std::io::Error::other("no connection object"),
+                            )
+                        },
+                    )
+                    .await;
+                    diagnosis.finish_extra_connects(0).await;
+                    result
+                })
+        });
+
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::Other
+        ));
+        let tcp = log.named(connect_stage::TCP);
+        assert_eq!(tcp.len(), 1, "{tcp:#?}");
+        assert_eq!(tcp[0].field(connect_stage::OK), Some("false"), "{tcp:#?}");
+        assert!(tcp[0].field(connect_stage::ERROR).is_some(), "{tcp:#?}");
+        assert!(log.named(connect_stage::TLS).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dns_stage_tests {
+    use super::*;
+    use crate::connection::connect_stage::tests::StageLog;
+    use crate::connection::dns_cache::{DnsCache, Resolution};
+
+    /// Runs `connect` to completion with a subscriber recording the stages.
+    fn recording<T>(connect: impl std::future::Future<Output = T>) -> (T, StageLog) {
+        let log = StageLog::default();
+        let output = tracing::subscriber::with_default(log.clone(), || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(connect)
+        });
+        (output, log)
+    }
+
+    /// A diagnostic connect falls back to the DNS cache as a normal one does,
+    /// since the cache is only read once the resolver has failed. Its `dns`
+    /// stage keeps the resolver's error, says the addresses came from the
+    /// cache, and the stop after resolution follows those addresses.
+    #[test]
+    fn a_diagnostic_dns_fallback_records_the_resolver_error_and_the_cache() {
+        let host = "diagnosis.dns-cache.invalid";
+        let cached: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        DnsCache::global().apply_verdict(&Resolution::new(host, vec![cached]), true);
+        let diagnosis = Diagnosis::new(Some(DiagnosticStop::Resolution));
+
+        let (result, log) = recording(create_base_stream_sequential(
+            IPAddressPreference::IPv4First,
+            host,
+            1433,
+            30_000,
+            1_000,
+            1_000,
+            Some(&diagnosis),
+        ));
+
+        assert!(matches!(result, Err(OperationCancelledError(_))));
+        let dns = log.named(connect_stage::DNS);
+        assert_eq!(dns.len(), 1, "{dns:#?}");
+        let dns = &dns[0];
+        assert_eq!(dns.field(connect_stage::HOST), Some(host));
+        assert_eq!(dns.field(connect_stage::ADDRESSES), Some("127.0.0.1"));
+        assert_eq!(
+            dns.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_FALLBACK_CACHE)
+        );
+        assert_eq!(dns.field(connect_stage::IO_KIND), Some("NotFound"));
+        assert!(dns.field(connect_stage::ERROR).is_some(), "{dns:#?}");
+        assert_eq!(dns.field(connect_stage::OK), Some("true"));
+        assert!(dns.closed);
+        assert!(log.named(connect_stage::TCP).is_empty());
+    }
+
+    /// Addresses the resolver answered with are recorded as such, without an
+    /// error.
+    #[test]
+    fn a_resolved_host_records_the_resolver_as_the_source() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (result, log) = recording(create_base_stream_sequential(
+            IPAddressPreference::IPv4First,
+            "127.0.0.1",
+            port,
+            30_000,
+            1_000,
+            5_000,
+            None,
+        ));
+
+        let (_stream, resolution) = result.expect("connects");
+        assert_eq!(
+            resolution.addresses(),
+            &[SocketAddr::from(([127, 0, 0, 1], port))]
+        );
+        let dns = &log.named(connect_stage::DNS)[0];
+        assert_eq!(
+            dns.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_RESOLVER)
+        );
+        assert_eq!(dns.field(connect_stage::ERROR), None);
+        assert_eq!(dns.field(connect_stage::OK), Some("true"));
+    }
+
+    /// With MultiSubnetFailover the `tcp` stage covers resolving, so it
+    /// records the fallback to the DNS cache, in the resolver's own fields.
+    #[test]
+    fn a_multi_subnet_failover_dns_fallback_is_recorded_on_the_tcp_stage() {
+        let host = "parallel-stage.dns-cache.invalid";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        DnsCache::global().apply_verdict(&Resolution::new(host, vec![address]), true);
+
+        let (result, log) = recording(create_base_stream_parallel(
+            host,
+            address.port(),
+            30_000,
+            1_000,
+            5_000,
+        ));
+
+        result.expect("connects with the cached address");
+        assert!(log.named(connect_stage::DNS).is_empty());
+        let tcp = &log.named(connect_stage::TCP)[0];
+        assert_eq!(
+            tcp.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_FALLBACK_CACHE)
+        );
+        assert_eq!(tcp.field(connect_stage::RESOLVER_IO_KIND), Some("NotFound"));
+        assert!(
+            tcp.field(connect_stage::RESOLVER_ERROR).is_some(),
+            "{tcp:#?}"
+        );
+        assert_eq!(tcp.field(connect_stage::IO_KIND), None);
+        assert_eq!(tcp.field(connect_stage::ERROR), None);
+        assert_eq!(tcp.field(connect_stage::ADDRESS), Some("127.0.0.1"));
+        assert_eq!(tcp.field(connect_stage::OK), Some("true"));
+    }
+
+    /// With MultiSubnetFailover, when the DNS cache supplied the addresses and
+    /// none of them accepts, the `tcp` stage's error is the connect's, and
+    /// the resolver's error stays in its own fields.
+    #[test]
+    fn a_failed_multi_subnet_failover_connect_keeps_the_resolver_error_apart() {
+        let host = "parallel-refused.dns-cache.invalid";
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        DnsCache::global().apply_verdict(&Resolution::new(host, vec![refused]), true);
+
+        let (result, log) = recording(create_base_stream_parallel(
+            host,
+            refused.port(),
+            30_000,
+            1_000,
+            5_000,
+        ));
+
+        assert!(result.is_err(), "nothing listens on {refused}");
+        let tcp = &log.named(connect_stage::TCP)[0];
+        assert_eq!(tcp.field(connect_stage::OK), Some("false"));
+        assert_eq!(
+            tcp.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_FALLBACK_CACHE)
+        );
+        assert_eq!(tcp.field(connect_stage::RESOLVER_IO_KIND), Some("NotFound"));
+        let error = tcp
+            .field(connect_stage::ERROR)
+            .expect("the connect's error");
+        assert_ne!(
+            Some(error),
+            tcp.field(connect_stage::RESOLVER_ERROR),
+            "{tcp:#?}"
+        );
+        assert_ne!(
+            tcp.field(connect_stage::IO_KIND),
+            Some("NotFound"),
+            "{tcp:#?}"
+        );
+    }
+
+    /// With MultiSubnetFailover, a host the resolver answered for keeps
+    /// `source: resolver` on the `tcp` stage even when no address accepts.
+    #[test]
+    fn a_refused_multi_subnet_failover_connect_keeps_the_resolver_as_the_source() {
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+
+        let (result, log) = recording(create_base_stream_parallel(
+            "127.0.0.1",
+            refused.port(),
+            30_000,
+            1_000,
+            5_000,
+        ));
+
+        assert!(result.is_err(), "nothing listens on {refused}");
+        let tcp = &log.named(connect_stage::TCP)[0];
+        assert_eq!(tcp.field(connect_stage::OK), Some("false"));
+        assert_eq!(
+            tcp.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_RESOLVER),
+            "{tcp:#?}"
+        );
+        assert_eq!(tcp.field(connect_stage::RESOLVER_ERROR), None);
+        assert!(tcp.field(connect_stage::ERROR).is_some(), "{tcp:#?}");
+    }
+
+    /// With MultiSubnetFailover, a host that does not resolve, and has no
+    /// cached addresses, records no source.
+    #[test]
+    fn an_unresolved_multi_subnet_failover_host_records_no_source() {
+        let (result, log) = recording(create_base_stream_parallel(
+            "parallel-unresolved.no-cache.invalid",
+            1433,
+            30_000,
+            1_000,
+            5_000,
+        ));
+
+        assert!(result.is_err());
+        let tcp = &log.named(connect_stage::TCP)[0];
+        assert_eq!(tcp.field(connect_stage::OK), Some("false"));
+        assert_eq!(tcp.field(connect_stage::SOURCE), None, "{tcp:#?}");
+    }
+
+    /// With MultiSubnetFailover, an address that rejects the connection was
+    /// reached: the `tcp` stage records it as the one connected to, and a
+    /// `tls` stage the rejection.
+    #[test]
+    fn combined_connect_deadlines_record_tls_inclusion_in_both_modes() {
+        let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        for parallel in [false, true] {
+            let (result, log) = recording(async {
+                if parallel {
+                    race_to_connect("127.0.0.1", 1, 10, true, |_| {
+                        std::future::pending::<Result<(), AttemptError>>()
+                    })
+                    .await
+                    .map(|_| ())
+                } else {
+                    connect_in_order_with(
+                        vec![address],
+                        "127.0.0.1",
+                        1,
+                        30_000,
+                        1_000,
+                        10,
+                        None,
+                        true,
+                        |_| Ok(std::future::pending::<Result<(), AttemptError>>()),
+                    )
+                    .await
+                }
+            });
+            assert!(result.is_err());
+            let tcp = log.named(connect_stage::TCP);
+            assert_eq!(tcp.len(), 1);
+            assert_eq!(tcp[0].field(connect_stage::INCLUDES_TLS), Some("true"));
+            assert_eq!(tcp[0].field(connect_stage::TIMED_OUT), Some("true"));
+            assert_eq!(tcp[0].field(connect_stage::OK), Some("false"));
+        }
+    }
+
+    #[test]
+    fn a_rejection_in_the_race_is_recorded_on_the_tls_stage() {
+        let (result, log) = recording(race_to_connect("127.0.0.1", 1, 5_000, true, |_| async {
+            Err::<(), _>(AttemptError::Rejected(
+                crate::error::Error::CertificateMismatch,
+            ))
+        }));
+
+        assert!(matches!(
+            result,
+            Err(crate::error::Error::CertificateMismatch)
+        ));
+        let stages: Vec<_> = log.stages().iter().map(|stage| stage.name).collect();
+        assert_eq!(stages, [connect_stage::TCP, connect_stage::TLS]);
+        let tcp = &log.named(connect_stage::TCP)[0];
+        assert_eq!(tcp.field(connect_stage::ADDRESS), Some("127.0.0.1"));
+        assert_eq!(
+            tcp.field(connect_stage::SOURCE),
+            Some(connect_stage::SOURCE_RESOLVER)
+        );
+        assert_eq!(tcp.field(connect_stage::OK), Some("true"));
+        assert_eq!(tcp.field(connect_stage::ERROR), None, "{tcp:#?}");
+        let tls = &log.named(connect_stage::TLS)[0];
+        assert_eq!(tls.field(connect_stage::OK), Some("false"));
+        assert!(tls.field(connect_stage::ERROR).is_some(), "{tls:#?}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos", feature = "tls-network-framework"))]
+mod network_framework_stage_tests {
+    use super::*;
+    use crate::connection::connect_stage::tests::StageLog;
+    use crate::connection::transport::tls::network_framework_engine::tests::{
+        fixture, listen, refusing_address, serve, until_the_client_leaves,
+    };
+    use crate::error::Error;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Opens a Strict transport to `address`, pinning the certificate file
+    /// `pin`, and gives the connect stages it recorded.
+    async fn connect(
+        address: SocketAddr,
+        pin: &str,
+        multi_subnet_failover: bool,
+        diagnosis: Option<&Diagnosis>,
+    ) -> (TdsResult<NetworkTransport>, StageLog) {
+        let options = EncryptionOptions {
+            server_certificate: Some(fixture(pin)),
+            ..EncryptionOptions::new()
+        };
+        connect_with(address, options, multi_subnet_failover, diagnosis).await
+    }
+
+    async fn connect_with(
+        address: SocketAddr,
+        options: EncryptionOptions,
+        multi_subnet_failover: bool,
+        diagnosis: Option<&Diagnosis>,
+    ) -> (TdsResult<NetworkTransport>, StageLog) {
+        let log = StageLog::default();
+        let _recording = tracing::subscriber::set_default(log.clone());
+        let context = TransportContext::Tcp {
+            host: address.ip().to_string(),
+            port: address.port(),
+            instance_name: None,
+        };
+        let connecting = create_transport(
+            IPAddressPreference::IPv4First,
+            TdsVersion::V8_0,
+            &context,
+            options,
+            30_000,
+            1_000,
+            multi_subnet_failover,
+            TIMEOUT.as_millis() as u64,
+            diagnosis,
+        );
+        let result = timeout(TIMEOUT, connecting)
+            .await
+            .expect("timed out")
+            .map(|(transport, _)| transport);
+        (result, log)
+    }
+
+    fn names(log: &StageLog) -> Vec<&'static str> {
+        log.stages().iter().map(|stage| stage.name).collect()
+    }
+
+    #[tokio::test]
+    async fn stalled_strict_handshakes_leave_tcp_acceptance_unconfirmed() {
+        for multi_subnet_failover in [false, true] {
+            for partial_record in [false, true] {
+                let (listener, address) = listen().await;
+                let server = tokio::spawn(async move {
+                    let (mut peer, _) = listener.accept().await.unwrap();
+                    let mut hello = [0; 4096];
+                    assert!(peer.read(&mut hello).await.unwrap() > 0);
+                    if partial_record {
+                        peer.write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02])
+                            .await
+                            .unwrap();
+                    }
+                    let ended = timeout(Duration::from_secs(5), peer.read_to_end(&mut Vec::new()))
+                        .await
+                        .expect("timed-out attempt must release the connection");
+                    assert!(
+                        ended.is_ok()
+                            || ended.as_ref().is_err_and(|e| {
+                                matches!(
+                                    e.kind(),
+                                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                                )
+                            }),
+                        "{ended:?}"
+                    );
+                });
+                let log = StageLog::default();
+                let _recording = tracing::subscriber::set_default(log.clone());
+                let context = TransportContext::Tcp {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                    instance_name: None,
+                };
+                let diagnosis = Diagnosis::new(Some(DiagnosticStop::Transport));
+                let started = std::time::Instant::now();
+                let result = timeout(
+                    Duration::from_secs(5),
+                    create_transport(
+                        IPAddressPreference::IPv4First,
+                        TdsVersion::V8_0,
+                        &context,
+                        EncryptionOptions::new(),
+                        30_000,
+                        1_000,
+                        multi_subnet_failover,
+                        250,
+                        Some(&diagnosis),
+                    ),
+                )
+                .await
+                .expect("the connect deadline must bound the stalled handshake");
+                match result {
+                    Err(Error::TimeoutError(_)) => {}
+                    Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::TimedOut),
+                    Err(error) => panic!("expected the connect deadline, got {error:?}"),
+                    Ok(_) => panic!("a stalled handshake must not succeed"),
+                }
+                assert!(started.elapsed() >= Duration::from_millis(250));
+                let tcp = log.named(connect_stage::TCP);
+                assert_eq!(tcp.len(), 1);
+                assert_eq!(tcp[0].field(connect_stage::INCLUDES_TLS), Some("true"));
+                assert_eq!(tcp[0].field(connect_stage::OK), Some("false"));
+                assert!(log.named(connect_stage::TLS).is_empty());
+                timeout(Duration::from_secs(5), server)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_tls_stage_follows_the_tcp_stage_that_covered_the_handshake() {
+        for multi_subnet_failover in [false, true] {
+            let (listener, address) = listen().await;
+            let server = serve(listener, until_the_client_leaves);
+
+            let (result, log) =
+                connect(address, "valid_cert.pem", multi_subnet_failover, None).await;
+
+            drop(result.expect("connects"));
+            let expected = if multi_subnet_failover {
+                vec![connect_stage::TCP, connect_stage::TLS]
+            } else {
+                vec![connect_stage::DNS, connect_stage::TCP, connect_stage::TLS]
+            };
+            // The pinned certificate is read for the diagnostic report: one
+            // `certificate` stage, which is not part of the handshake's order.
+            let stages: Vec<_> = names(&log)
+                .into_iter()
+                .filter(|name| *name != connect_stage::CERTIFICATE)
+                .collect();
+            assert_eq!(stages, expected);
+            let certificate = log.named(connect_stage::CERTIFICATE);
+            assert_eq!(certificate.len(), 1, "{certificate:#?}");
+            assert_eq!(certificate[0].field(connect_stage::PINNED), Some("true"));
+            let tcp = &log.named(connect_stage::TCP)[0];
+            assert_eq!(tcp.field(connect_stage::ADDRESS), Some("127.0.0.1"));
+            assert_eq!(tcp.field(connect_stage::OK), Some("true"));
+            let tls = &log.named(connect_stage::TLS)[0];
+            assert_eq!(tls.field(connect_stage::OK), Some("true"));
+            assert!(log.stages().iter().all(|stage| stage.closed));
+            timeout(TIMEOUT, server).await.unwrap().unwrap();
+        }
+    }
+
+    /// A server that fails the handshake was reached, so its `tcp` stage
+    /// succeeds and the `tls` stage records the failure.
+    #[tokio::test]
+    async fn a_failed_handshake_is_recorded_on_the_tls_stage() {
+        for multi_subnet_failover in [false, true] {
+            let (listener, address) = listen().await;
+            let server = serve(listener, until_the_client_leaves);
+
+            let (result, log) = connect(
+                address,
+                "no_such_certificate.pem",
+                multi_subnet_failover,
+                None,
+            )
+            .await;
+
+            let Err(error) = result else {
+                panic!("the pin file is missing");
+            };
+            assert!(
+                matches!(error, Error::CertificateNotFound { .. }),
+                "{error:?}"
+            );
+            let tcp = log.named(connect_stage::TCP);
+            assert_eq!(tcp.len(), 1, "{tcp:#?}");
+            assert_eq!(tcp[0].field(connect_stage::ADDRESS), Some("127.0.0.1"));
+            assert_eq!(tcp[0].field(connect_stage::OK), Some("true"));
+            assert_eq!(tcp[0].field(connect_stage::ERROR), None);
+            let tls = log.named(connect_stage::TLS);
+            assert_eq!(tls.len(), 1, "{tls:#?}");
+            assert_eq!(tls[0].field(connect_stage::OK), Some("false"));
+            assert!(tls[0].field(connect_stage::ERROR).is_some(), "{tls:#?}");
+            timeout(TIMEOUT, server).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_records_no_tls_stage() {
+        for multi_subnet_failover in [false, true] {
+            let address = refusing_address().await;
+
+            let (result, log) =
+                connect(address, "valid_cert.pem", multi_subnet_failover, None).await;
+
+            assert!(result.is_err(), "nothing listens on {address}");
+            let tcp = log.named(connect_stage::TCP);
+            assert_eq!(tcp.len(), 1, "{tcp:#?}");
+            assert_eq!(tcp[0].field(connect_stage::OK), Some("false"));
+            assert!(log.named(connect_stage::TLS).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_diagnostic_connect_stops_after_resolution_before_connecting() {
+        let diagnosis = Diagnosis::new(Some(DiagnosticStop::Resolution));
+
+        let (result, log) = connect(
+            refusing_address().await,
+            "valid_cert.pem",
+            false,
+            Some(&diagnosis),
+        )
+        .await;
+
+        assert!(matches!(result, Err(OperationCancelledError(_))));
+        assert_eq!(names(&log), [connect_stage::DNS]);
+        assert_eq!(
+            log.named(connect_stage::DNS)[0].field(connect_stage::OK),
+            Some("true")
+        );
+    }
+
+    /// Options the socket path rejects in its `tls` stage, once connected.
+    fn contradictory_tls_options() -> EncryptionOptions {
+        EncryptionOptions {
+            server_certificate: Some(fixture("valid_cert.pem")),
+            host_name_in_cert: Some("sql.example.com".to_string()),
+            ..EncryptionOptions::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_diagnostic_connect_stops_after_resolution_before_checking_the_tls_options() {
+        let diagnosis = Diagnosis::new(Some(DiagnosticStop::Resolution));
+
+        let (result, log) = connect_with(
+            refusing_address().await,
+            contradictory_tls_options(),
+            false,
+            Some(&diagnosis),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(OperationCancelledError(_))),
+            "{:?}",
+            result.as_ref().err()
+        );
+        assert_eq!(names(&log), [connect_stage::DNS]);
+    }
+
+    #[tokio::test]
+    async fn contradictory_tls_options_fail_the_tls_stage_without_connecting() {
+        for multi_subnet_failover in [false, true] {
+            let (result, log) = connect_with(
+                refusing_address().await,
+                contradictory_tls_options(),
+                multi_subnet_failover,
+                None,
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(Error::UsageError(_))),
+                "{:?}",
+                result.as_ref().err()
+            );
+            let expected = if multi_subnet_failover {
+                vec![connect_stage::TLS]
+            } else {
+                vec![connect_stage::DNS, connect_stage::TLS]
+            };
+            assert_eq!(names(&log), expected);
+            let tls = &log.named(connect_stage::TLS)[0];
+            assert_eq!(tls.field(connect_stage::OK), Some("false"));
+            assert!(tls.field(connect_stage::ERROR).is_some(), "{tls:#?}");
+        }
     }
 }

@@ -2,18 +2,20 @@
 // Licensed under the MIT License.
 
 use crate::{
+    core::TdsResult,
+    error::Error,
     query::metadata::ColumnMetadata,
     token::tokens::{CODE_PAGE_FROM_SORT_ID, SqlCollation},
 };
 use core::fmt;
-use std::{fmt::Debug, fmt::Display};
+use std::{borrow::Cow, fmt::Debug, fmt::Display};
 use tracing::warn;
 
 mod encoding;
 pub use encoding::{ResolvedDecoder, ResolvedEncoding};
 
 use super::{
-    lcid_encoding::lcid_to_encoding,
+    lcid_encoding::{lcid_to_code_page, lcid_to_encoding},
     sqldatatypes::{TypeInfoVariant, is_unicode_type},
 };
 
@@ -38,57 +40,131 @@ pub struct SqlString {
     /// Raw encoded bytes.
     pub bytes: Vec<u8>,
     encoding_type: EncodingType,
+    narrow_string_byte_limit: Option<usize>,
 }
 
-/// Maps a collation's LCID to an encoding, falling back to Windows-1252 with a
-/// warning when the LCID is not one we map.
-fn lcid_encoding_or_fallback(collation: SqlCollation) -> &'static encoding_rs::Encoding {
-    // LCID lives in the lower 20 bits of collation.info.
-    let lcid = collation.info & 0x000F_FFFF;
-    match lcid_to_encoding(lcid) {
-        Ok(encoding) => encoding,
-        Err(e) => {
-            warn!(
-                "Unsupported LCID 0x{:04X} ({}), falling back to Windows-1252. Error: {}",
-                lcid, lcid, e
-            );
-            encoding_rs::WINDOWS_1252
-        }
+/// Applies a narrow-string byte limit, allowing only trailing ASCII spaces
+/// beyond the limit to be discarded.
+pub fn fit_narrow_byte_limit(bytes: &[u8], maximum: usize) -> TdsResult<&[u8]> {
+    if bytes.len() <= maximum {
+        return Ok(bytes);
     }
+    if bytes[maximum..].iter().all(|byte| *byte == b' ') {
+        return Ok(&bytes[..maximum]);
+    }
+    Err(Error::EncodedValueTooLong {
+        actual: bytes.len(),
+        maximum,
+    })
+}
+
+/// Resolves `collation` to its narrow encoding, or `None` when neither the
+/// UTF-8 flag, the SQL sort ID, nor the LCID names one this crate maps.
+///
+/// Derived from [`collation_code_page`] so the encoding and the
+/// `SQL_COLLATION_SEQ` code page cannot drift apart. The server's locale map
+/// behind it is authoritative for collation LCIDs, including sort variants
+/// such as Japanese_Unicode (`0x1_0411`) that [`lcid_to_encoding`] lacks; that
+/// table still covers locales the map omits.
+///
+/// Split from [`resolve_collation`] so a caller with its own fallback -- the
+/// parameter serializer's `VARCHAR | CHAR | TEXT` arm keeps a Latin-1 one --
+/// can share the resolution order without inheriting the Windows-1252 default.
+pub(crate) fn try_resolve_collation(collation: SqlCollation) -> Option<ResolvedEncoding> {
+    collation_code_page(collation)
+        .and_then(encoding_for_code_page)
+        .or_else(|| {
+            lcid_to_encoding(collation.info & 0x000F_FFFF)
+                .ok()
+                .map(Into::into)
+        })
+}
+
+pub(crate) fn encoding_for_code_page(code_page: u16) -> Option<ResolvedEncoding> {
+    let encoding = match code_page {
+        65001 => encoding_rs::UTF_8,
+        437 => return Some(ResolvedEncoding::Oem437),
+        850 => return Some(ResolvedEncoding::Oem850),
+        874 => encoding_rs::WINDOWS_874,
+        932 => encoding_rs::SHIFT_JIS,
+        936 => encoding_rs::GBK,
+        949 => encoding_rs::EUC_KR,
+        950 => encoding_rs::BIG5,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1252 => encoding_rs::WINDOWS_1252,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        _ => return None,
+    };
+    Some(encoding.into())
 }
 
 fn resolve_collation(collation: SqlCollation) -> ResolvedEncoding {
+    try_resolve_collation(collation).unwrap_or_else(|| {
+        let lcid = collation.info & 0x000F_FFFF;
+        warn!("Unsupported LCID 0x{lcid:04X} ({lcid}), falling back to Windows-1252.");
+        encoding_rs::WINDOWS_1252.into()
+    })
+}
+
+/// The Windows code page the server's `collation` selects, mirroring the value
+/// msodbcsql derives with `CodePageFromTDSCollation`: a SQL collation's sort-ID
+/// code page, else the LCID's ANSI code page (`65001` for a UTF-8 collation).
+/// `None` when neither the sort ID nor the LCID maps to a known code page.
+pub(crate) fn collation_code_page(collation: SqlCollation) -> Option<u16> {
     if collation.utf8() {
-        return encoding_rs::UTF_8.into();
+        return Some(65001);
     }
     if let Some(code_page) = CODE_PAGE_FROM_SORT_ID[usize::from(collation.sort_id)] {
-        let encoding = match code_page {
-            437 => return ResolvedEncoding::Oem437,
-            850 => return ResolvedEncoding::Oem850,
-            874 => encoding_rs::WINDOWS_874,
-            932 => encoding_rs::SHIFT_JIS,
-            936 => encoding_rs::GBK,
-            949 => encoding_rs::EUC_KR,
-            950 => encoding_rs::BIG5,
-            1250 => encoding_rs::WINDOWS_1250,
-            1251 => encoding_rs::WINDOWS_1251,
-            1252 => encoding_rs::WINDOWS_1252,
-            1253 => encoding_rs::WINDOWS_1253,
-            1254 => encoding_rs::WINDOWS_1254,
-            1255 => encoding_rs::WINDOWS_1255,
-            1256 => encoding_rs::WINDOWS_1256,
-            1257 => encoding_rs::WINDOWS_1257,
-            _ => {
-                warn!(
-                    "Unsupported code page {} for SQL sort ID {}, falling back to LCID",
-                    code_page, collation.sort_id
-                );
-                return lcid_encoding_or_fallback(collation).into();
-            }
-        };
-        return encoding.into();
+        return Some(code_page);
     }
-    lcid_encoding_or_fallback(collation).into()
+    lcid_to_code_page(collation.info & 0x000F_FFFF)
+}
+
+/// Byte substituted for a character the target narrow encoding cannot
+/// represent.
+///
+/// Matches msodbcsql, which converts with `WideCharToMultiByte`/`iconv` and
+/// takes the code page's default character — hardcoded `0x3f` in its own
+/// cross-platform converter (`Globalization.h`, `iconv_buffer::DefaultChar`).
+///
+/// SQL Server itself substitutes the same byte for a `CAST(N'…' AS varchar(n))`
+/// it cannot best-fit map: measured on `SQL_Latin1_General_CP1_CI_AS`,
+/// `ASCII(CAST(N'日' AS varchar(4)))` is 63. Characters it *can* best-fit
+/// (`Ł`→`L`, `Ć`→`C`, `‐`→`-`) are transliterated rather than substituted, and
+/// this driver does not reproduce that — see
+/// `mssql-odbc/docs/parity-deviations.md`.
+///
+/// Not a detection mechanism: a literal `?` in the source encodes to this same
+/// byte, so whether a substitution occurred is reported by
+/// [`NarrowEncoded::had_loss`] rather than by inspecting the wire bytes.
+pub const NARROW_SUBSTITUTE_BYTE: u8 = b'?';
+
+/// Wire bytes from a narrow encode, plus whether producing them lost anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowEncoded {
+    /// Encoded bytes, ready for the wire.
+    pub bytes: Vec<u8>,
+    /// `true` when at least one character had no representation in the target
+    /// encoding and was replaced with [`NARROW_SUBSTITUTE_BYTE`]. The caller
+    /// decides whether that is worth reporting; `mssql-odbc` surfaces it as
+    /// SQLSTATE `01000` under `SQL_COPT_SS_WARN_ON_CP_ERROR`.
+    pub had_loss: bool,
+}
+
+impl NarrowEncoded {
+    /// Bytes that encoded exactly.
+    fn exact(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            had_loss: false,
+        }
+    }
 }
 
 /// Encodes `text` for the wire under `collation`'s narrow encoding: UTF-8 when
@@ -99,24 +175,123 @@ fn resolve_collation(collation: SqlCollation) -> ResolvedEncoding {
 /// value, for a caller that must produce collation-correct wire bytes
 /// directly instead of routing through the parameter serializer -- e.g. a
 /// data-at-execution write, which streams bytes to the wire before the normal
-/// parameter-serialization path runs. Does *not* mirror that serializer's own
-/// `VARCHAR | CHAR | TEXT` arm (`tds_value_serializer.rs`): that arm still
-/// resolves only the LCID, ignoring both the UTF-8 flag and SQL sort ID.
-/// Inline string parameters can therefore encode differently from this helper
-/// and from fetched values under UTF-8 or SQL sort-ID collations. Unifying that
-/// serializer path is deferred alongside the UTF-8 discrepancy in AB#47590.
-pub fn encode_narrow(text: &str, collation: SqlCollation) -> Vec<u8> {
-    let (encoded, encoding_used, had_errors) = resolve_collation(collation).encode(text);
-    if had_errors {
-        warn!(
-            "Encountered encoding errors while converting string to {} (LCID 0x{:04X}, SQL sort ID {}). \
-             Some characters may have been replaced.",
-            encoding_used.name(),
-            collation.info & 0x000F_FFFF,
-            collation.sort_id
-        );
+/// parameter-serialization path runs. The serializer's own
+/// `VARCHAR | CHAR | TEXT` arm (`tds_value_serializer.rs`) resolves the same
+/// way since AB#48437, so an inline parameter, a streamed one, and a fetched
+/// value now agree under UTF-8 and SQL sort-ID collations. The one remaining
+/// difference is the fallback for a collation naming no encoding this crate
+/// maps: this helper defaults to Windows-1252, that arm keeps a Latin-1
+/// mapping. Both diverge from msodbcsql, which fails the conversion instead of
+/// falling back; recorded as entry 24 in
+/// `mssql-odbc/docs/parity-deviations.md`.
+///
+/// A character the encoding cannot represent becomes
+/// [`NARROW_SUBSTITUTE_BYTE`] and sets [`NarrowEncoded::had_loss`]. It must not
+/// be left to `encoding_rs`, whose `encode` implements WHATWG form-submission
+/// semantics and emits a decimal numeric character reference instead --
+/// `U+65E5` as the eight ASCII bytes `&#26085;` -- so the server would store
+/// markup in place of the value, and one character would count as eight against
+/// the column's length (AB#47598).
+pub fn encode_narrow(text: &str, collation: SqlCollation) -> NarrowEncoded {
+    encode_narrow_with(text, resolve_collation(collation))
+}
+
+/// [`encode_narrow`] against an already-resolved encoding, for a caller that
+/// resolved the collation itself and must not resolve it twice.
+///
+/// Taking the resolution as an argument is what keeps the serializer's
+/// `VARCHAR | CHAR | TEXT` arm honest: that arm needs to know whether a
+/// collation resolves *before* it encodes, so it can fall back to Latin-1 when
+/// it does not. Re-deriving the encoding here would leave two resolutions that
+/// have to stay in agreement with nothing enforcing it -- the exact coupling
+/// AB#48437 was about.
+pub(crate) fn encode_narrow_with(text: &str, encoding: ResolvedEncoding) -> NarrowEncoded {
+    let (encoded, encoding_used, had_errors) = encoding.encode(text);
+    if !had_errors {
+        return NarrowEncoded::exact(encoded.into_owned());
     }
-    encoded.into_owned()
+    // Deliberate double pass: `encoded` holds the numeric-character-reference
+    // expansion (6-10 bytes per unmappable character -- three punctuation plus
+    // three to seven decimal digits -- against 2-4 UTF-8 source bytes, so up to
+    // 3.5x the source at U+0400-U+07FF, where a four-digit scalar is only two
+    // bytes) and is discarded unread so the value can be re-encoded one
+    // character at a time. Only reached once a substitution is already
+    // happening, on a value already fully resident, so it never taxes the clean
+    // path.
+    //
+    // A true single pass needs `Encoder::encode_from_utf8_without_replacement`
+    // — copy representable spans, append `?` on `Unmappable`. `ResolvedEncoding`
+    // exposes only whole-string `encode`: there is no encoder counterpart to
+    // `new_decoder_without_bom_handling`, and `Oem437`/`Oem850` are the
+    // table-backed codec with no `encoding_rs` `Encoder` at all. So it means
+    // adding an incremental encoder to `ResolvedEncoding` and implementing it
+    // twice, not a local rewrite.
+    //
+    // Dropped explicitly rather than at end of scope: NLL governs borrows, not
+    // drop timing, so without this the expansion would still be live while
+    // `substitute_unmappable` allocates the replacement, holding both buffers
+    // at once on the one path that already amplifies its input.
+    drop(encoded);
+    NarrowEncoded {
+        bytes: substitute_unmappable(text, encoding_used),
+        had_loss: true,
+    }
+}
+
+/// Re-encodes `text` one character at a time, replacing each character
+/// `encoding` cannot represent with [`NARROW_SUBSTITUTE_BYTE`].
+///
+/// Only reached once a whole-string encode has already reported a substitution,
+/// so the per-character cost never lands on a value that encodes cleanly. Every
+/// encoding this resolves to is stateless, so a character encodes the same
+/// alone as it does in context.
+///
+/// # Cost
+///
+/// One [`ResolvedEncoding::encode`] call per scalar. ASCII borrows, but every
+/// non-ASCII scalar returns an owned `Cow` — in the `encoding_rs` branch and the
+/// OEM table branch alike — so a value that is largely non-ASCII allocates once
+/// per character after the first unmappable one. Measured: ~9.5 ms/MB under
+/// CP1252 against ~76 ms/MB under CP932, and that 8x gap is this effect, CP932
+/// text being non-ASCII throughout.
+///
+/// Accepted rather than fixed: it is confined to a value already being altered,
+/// and removing it means driving `Encoder::encode_from_utf8_without_replacement`
+/// incrementally (copy representable spans, append `?` on `Unmappable`) with a
+/// second allocation-free implementation for the OEM tables, which
+/// `ResolvedEncoding` does not expose today. Do that as its own change with the
+/// CP1252/CP932/CP437, astral and mixed cases re-run — those are exactly where a
+/// one-pass rewrite regresses silently.
+///
+/// One substitute byte per **UTF-16 code unit**, not per character, so an
+/// astral character yields two. `WideCharToMultiByte` counts that way
+/// (measured: `U+1F600` gives `3F 3F` under CP1252 and CP932), as does SQL
+/// Server (`DATALENGTH(CAST(N'😀' AS varchar(4)))` is 2). Counting scalars
+/// instead would make a substituted value one byte shorter than the same value
+/// through msodbcsql on Windows, and a `varchar(n)` would accept a string
+/// Windows msodbcsql and the engine both reject.
+///
+/// msodbcsql does *not* agree on every platform: on glibc, `//TRANSLIT` lets
+/// `iconv` resolve the astral scalar itself, so its per-`WCHAR` `EILSEQ` loop
+/// never runs and it emits a single byte (measured, glibc 2.35). musl compiles
+/// `//TRANSLIT` out and is unmeasured. This driver takes the Windows/engine
+/// answer on every platform; see `mssql-odbc/docs/parity-deviations.md`
+/// entry 21.
+pub(crate) fn substitute_unmappable(text: &str, encoding: ResolvedEncoding) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut buf = [0u8; 4];
+    for character in text.chars() {
+        let (bytes, _, failed) = encoding.encode(character.encode_utf8(&mut buf));
+        if failed {
+            out.extend(std::iter::repeat_n(
+                NARROW_SUBSTITUTE_BYTE,
+                character.len_utf16(),
+            ));
+        } else {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
 }
 
 impl EncodingType {
@@ -128,11 +303,6 @@ impl EncodingType {
     /// Retained for compatibility with callers using `encoding_rs` directly.
     /// New conversion code should use [`Self::resolved_encoding`] to include
     /// the OEM codecs.
-    ///
-    /// Decoding through this substitutes U+FFFD on malformed input, whereas
-    /// [`SqlString::to_utf8_string`] panics on invalid UTF-8 under
-    /// [`EncodingType::Utf8`]. Use this when replacement is the wanted
-    /// behaviour, not as a drop-in for `to_utf8_string`.
     pub fn encoding(&self) -> Option<&'static encoding_rs::Encoding> {
         self.resolved_encoding()
             .and_then(ResolvedEncoding::as_encoding_rs)
@@ -156,7 +326,18 @@ impl SqlString {
         SqlString {
             bytes,
             encoding_type,
+            narrow_string_byte_limit: None,
         }
+    }
+
+    /// Sets a byte limit to enforce after encoding this value for a narrow SQL
+    /// string column.
+    pub fn set_narrow_string_byte_limit(&mut self, maximum: usize) {
+        self.narrow_string_byte_limit = Some(maximum);
+    }
+
+    pub(crate) fn narrow_string_byte_limit(&self) -> Option<usize> {
+        self.narrow_string_byte_limit
     }
 
     /// Splits into the raw encoded bytes and their encoding.
@@ -174,6 +355,7 @@ impl SqlString {
     }
 
     /// Decodes the stored bytes into a Rust `String` according to the encoding type.
+    /// See [`Self::decode`] for how malformed input is handled.
     pub fn to_utf8_string(&self) -> String {
         Self::decode(&self.bytes, self.encoding_type)
     }
@@ -184,11 +366,24 @@ impl SqlString {
     /// Lets a writer handed borrowed bytes by
     /// [`RowWriter::write_string`](crate::datatypes::row_writer::RowWriter::write_string)
     /// decode them without first copying into an owned [`SqlString`].
+    ///
+    /// Malformed sequences decode to U+FFFD rather than failing; a warning is
+    /// logged for UTF-8 and LCID-based input when that happens.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`EncodingType::DelayedSet`], which names no encoding.
     pub fn decode(bytes: &[u8], encoding_type: EncodingType) -> String {
         match encoding_type {
-            // TODO: Investigation needed. When creating a Utf8 strings from the vector, the string is weirdly encoded.
-            // UTF16 decode works better.
-            EncodingType::Utf8 => String::from_utf8(bytes.to_vec()).unwrap(),
+            // UTF-8 collation columns can hold invalid sequences (SQL Server accepts
+            // some on insert), so replace them like the LCID and UTF-16 branches.
+            EncodingType::Utf8 => match String::from_utf8_lossy(bytes) {
+                Cow::Borrowed(text) => text.to_owned(),
+                Cow::Owned(text) => {
+                    warn!("Invalid UTF-8 in a value declared as UTF-8; replaced with U+FFFD.");
+                    text
+                }
+            },
             EncodingType::Utf16 => {
                 // Use encoding_rs for efficient UTF-16LE decoding without intermediate Vec<u16> allocation
                 let (decoded, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(bytes);
@@ -326,6 +521,18 @@ mod tests {
     }
 
     #[test]
+    fn utf8_decode_replaces_invalid_sequences() {
+        assert_eq!(
+            SqlString::decode(&[0x41, 0xFF, 0x42], EncodingType::Utf8),
+            "A\u{FFFD}B"
+        );
+        assert_eq!(
+            SqlString::decode(&[0xC3, 0x28], EncodingType::Utf8),
+            "\u{FFFD}("
+        );
+    }
+
+    #[test]
     fn test_sql_string_clone() {
         let sql_str = SqlString::from_utf8_string("Clone test".to_string());
         let cloned = sql_str.clone();
@@ -370,6 +577,56 @@ mod tests {
             EncodingType::LcidBased(collation(unmapped)).encoding(),
             Some(encoding_rs::WINDOWS_1252)
         );
+    }
+
+    #[test]
+    fn every_locale_map_lcid_resolves_to_its_code_page() {
+        let mut checked = 0;
+        for lcid in 0..=0x000F_FFFF_u32 {
+            let Some(code_page) = lcid_to_code_page(lcid) else {
+                continue;
+            };
+            checked += 1;
+            let expected = encoding_for_code_page(code_page);
+            assert!(expected.is_some(), "LCID {lcid:#x} code page {code_page}");
+            assert_eq!(
+                try_resolve_collation(collation(lcid)),
+                expected,
+                "LCID {lcid:#x}"
+            );
+            // Collations both tables know keep their previous encoding.
+            if let Ok(encoding) = lcid_to_encoding(lcid) {
+                assert_eq!(Some(encoding.into()), expected, "LCID {lcid:#x}");
+            }
+        }
+        assert!(checked > 60);
+    }
+
+    #[test]
+    fn every_sort_id_code_page_resolves() {
+        for (sort_id, code_page) in CODE_PAGE_FROM_SORT_ID.iter().enumerate() {
+            if let Some(code_page) = *code_page {
+                assert!(
+                    encoding_for_code_page(code_page).is_some(),
+                    "sort ID {sort_id} code page {code_page}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locale_map_lcids_missing_from_the_encoding_table_round_trip() {
+        // Japanese_Unicode (a sort variant) and Azeri_Cyrillic_100 once fell
+        // back to Windows-1252.
+        for (lcid, text, bytes) in [
+            (0x1_0411, "日", &[0x93, 0xFA][..]),
+            (0x082C, "Я", &[0xDF][..]),
+        ] {
+            assert!(lcid_to_encoding(lcid).is_err(), "LCID {lcid:#x}");
+            let sql_str = SqlString::new(bytes.to_vec(), EncodingType::LcidBased(collation(lcid)));
+            assert_eq!(sql_str.to_utf8_string(), text);
+            assert_eq!(encode_narrow(text, collation(lcid)).bytes, bytes);
+        }
     }
 
     #[test]
@@ -536,6 +793,53 @@ mod tests {
     }
 
     #[test]
+    fn collation_code_page_resolves_sort_id_then_lcid() {
+        let sql_collation = |sort_id| SqlCollation {
+            info: 0,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id,
+        };
+        // SQL collations resolve through the sort-ID table.
+        assert_eq!(collation_code_page(sql_collation(50)), Some(1252));
+        assert_eq!(collation_code_page(sql_collation(40)), Some(850));
+        assert_eq!(collation_code_page(sql_collation(30)), Some(437));
+        // A Windows collation (sort_id 0) resolves through the LCID's ANSI page.
+        let windows = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        assert_eq!(collation_code_page(windows), Some(1252));
+        // A second LCID branch, to catch a transposition in the match arms.
+        let cyrillic = SqlCollation {
+            info: 0x0419,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        assert_eq!(collation_code_page(cyrillic), Some(1251));
+        // A niche CP1252 Windows collation whose LCID the encoding table does
+        // not carry (Welsh, 0x0452) still resolves through the full locale map.
+        let welsh = SqlCollation {
+            info: 0x0452,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        assert_eq!(collation_code_page(welsh), Some(1252));
+        // An unmapped LCID has no code page.
+        let unknown = SqlCollation {
+            info: 0x000F_FFFF,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        assert_eq!(collation_code_page(unknown), None);
+    }
+
+    #[test]
     fn test_lcid_based_encoding_special_chars_windows1252() {
         // Test special characters in Windows-1252
         // "Café résumé naïve" with special chars
@@ -623,7 +927,9 @@ mod tests {
             col_flags: 0,
             sort_id: 0,
         };
-        assert_eq!(encode_narrow("Caf\u{e9}", collation), b"Caf\xe9");
+        let encoded = encode_narrow("Caf\u{e9}", collation);
+        assert_eq!(encoded.bytes, b"Caf\xe9");
+        assert!(!encoded.had_loss);
     }
 
     #[test]
@@ -635,7 +941,7 @@ mod tests {
             sort_id: 0,
         };
         assert_eq!(
-            encode_narrow("Caf\u{e9}", collation),
+            encode_narrow("Caf\u{e9}", collation).bytes,
             "Caf\u{e9}".as_bytes()
         );
     }
@@ -648,21 +954,117 @@ mod tests {
             col_flags: 0,
             sort_id: 0,
         };
-        assert_eq!(encode_narrow("Caf\u{e9}", collation), b"Caf\xe9");
+        assert_eq!(encode_narrow("Caf\u{e9}", collation).bytes, b"Caf\xe9");
     }
 
-    /// U+65E5 has no Windows-1252 representation. `encoding_rs` substitutes
-    /// an HTML numeric character reference, not `?`, and `encode_narrow`
-    /// warns on this rather than substituting silently.
+    /// U+65E5 has no Windows-1252 representation. Left to `encoding_rs` it
+    /// would become the eight ASCII bytes `&#26085;` -- WHATWG
+    /// form-submission semantics -- so the server would store markup and one
+    /// character would count as eight against the column. It is substituted
+    /// with a single `?` instead, matching msodbcsql and SQL Server's own
+    /// `CAST`, and the loss is reported for the caller to surface (AB#47598).
     #[test]
-    fn encode_narrow_substitutes_ncr_for_a_character_the_codepage_cannot_represent() {
+    fn encode_narrow_substitutes_a_character_the_codepage_cannot_represent() {
         let collation = SqlCollation {
             info: 0x0409, // US English LCID -> Windows-1252
             lcid_language_id: 0,
             col_flags: 0,
             sort_id: 0,
         };
-        assert_eq!(encode_narrow("\u{65e5}", collation), b"&#26085;");
+        let encoded = encode_narrow("Caf\u{65e5}", collation);
+        assert_eq!(encoded.bytes, b"Caf?");
+        assert!(encoded.had_loss);
+    }
+
+    /// Only the unmappable characters are substituted: `é` encodes fine in
+    /// Windows-1252 and must survive a value that also carries one that does
+    /// not.
+    #[test]
+    fn encode_narrow_substitutes_only_the_unmappable_characters() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let encoded = encode_narrow("\u{e9}\u{65e5}\u{e9}", collation);
+        assert_eq!(encoded.bytes, b"\xe9?\xe9");
+        assert!(encoded.had_loss);
+    }
+
+    /// A multi-byte mappable character keeps all of its bytes while an
+    /// unmappable neighbour collapses to one, so the substitution cannot be a
+    /// per-character byte-for-byte assumption.
+    ///
+    /// Measured with `WideCharToMultiByte(932, 0, ...)`: `U+3042` is `82 A0`
+    /// with no loss flag, `U+0141` is `3F` with it set, and the pair is
+    /// `82 A0 3F`.
+    ///
+    /// Windows only. glibc `iconv -t CP932//TRANSLIT` best-fits `U+0141` to
+    /// `4C`, giving `82 A0 4C` — the same divergence parity-deviations entry 21
+    /// records for CP1252, so best-fit is not a CP1252-specific behaviour. This
+    /// is a unit test of *this* driver's encoder, not a cross-platform parity
+    /// assertion, so it pins `82 A0 3F` regardless.
+    #[test]
+    fn encode_narrow_substitutes_within_a_dbcs_code_page() {
+        let collation = SqlCollation {
+            info: 0x0411, // Japanese -> Shift_JIS
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let encoded = encode_narrow("\u{3042}\u{0141}", collation);
+        assert_eq!(encoded.bytes, b"\x82\xa0?");
+        assert!(encoded.had_loss);
+    }
+
+    /// The OEM code pages take the table-backed codec rather than `encoding_rs`
+    /// and emit the same numeric character reference, so they must substitute on
+    /// the same terms.
+    ///
+    /// Measured with `WideCharToMultiByte(437, 0, ...)`: `U+65E5` is `3F` with
+    /// the loss flag set. `U+0141` is deliberately not used here - CP437
+    /// best-fits it to `4C` (`L`), which is parity-deviations entry 21 rather
+    /// than a substitution.
+    #[test]
+    fn encode_narrow_substitutes_under_an_oem_code_page() {
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 30, // CP437
+        };
+        let encoded = encode_narrow("\u{65e5}", collation);
+        assert_eq!(encoded.bytes, b"?");
+        assert!(encoded.had_loss);
+    }
+
+    /// An astral character is two UTF-16 code units and substitutes as two
+    /// bytes, matching `WideCharToMultiByte` (measured: `U+1F600` gives `3F 3F`
+    /// under CP1252 *and* CP932) and SQL Server
+    /// (`DATALENGTH(CAST(N'😀' AS varchar(4)))` is 2). Counting scalars would
+    /// make the value a byte shorter here than through msodbcsql on Windows.
+    ///
+    /// msodbcsql's glibc leg disagrees — `//TRANSLIT` resolves the scalar in
+    /// `iconv`, yielding one byte (measured, glibc 2.35); musl is unmeasured.
+    /// That is parity-deviations entry 21, and it is why the e2e counterpart
+    /// `AstralUnmappableCharacterSubstitutesPerUtf16Unit` is skipped under
+    /// comparison. This unit test pins *this* driver's encoder, which takes the
+    /// Windows/engine answer on every platform.
+    #[test]
+    fn encode_narrow_substitutes_one_byte_per_utf16_unit() {
+        let collation = SqlCollation {
+            info: 0x0409, // Windows-1252
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let encoded = encode_narrow("\u{1F600}", collation);
+        assert_eq!(encoded.bytes, b"??", "one substitute per UTF-16 unit");
+        assert!(encoded.had_loss);
+
+        // Mixed with a BMP unmappable, which stays one byte.
+        assert_eq!(encode_narrow("\u{65e5}\u{1F600}", collation).bytes, b"???");
     }
 
     #[test]
@@ -696,7 +1098,7 @@ mod tests {
             };
             let encoding = EncodingType::LcidBased(collation);
             assert_eq!(SqlString::decode(bytes, encoding), text);
-            assert_eq!(encode_narrow(text, collation), bytes);
+            assert_eq!(encode_narrow(text, collation).bytes, bytes);
             if matches!(sort_id, 30 | 40) {
                 assert_eq!(encoding.encoding(), None);
             }
@@ -773,7 +1175,7 @@ mod tests {
             let encoding = EncodingType::LcidBased(collation);
             assert_eq!(encoding.encoding(), Some(encoding_rs::UTF_8));
             assert_eq!(SqlString::decode("é😀".as_bytes(), encoding), "é😀");
-            assert_eq!(encode_narrow("é😀", collation), "é😀".as_bytes());
+            assert_eq!(encode_narrow("é😀", collation).bytes, "é😀".as_bytes());
         }
     }
 
@@ -794,7 +1196,7 @@ mod tests {
                 let encoding = EncodingType::LcidBased(collation);
                 assert_eq!(encoding.encoding(), Some(expected));
                 assert_eq!(SqlString::decode(b"\xc6", encoding), text);
-                assert_eq!(encode_narrow(text, collation), b"\xc6");
+                assert_eq!(encode_narrow(text, collation).bytes, b"\xc6");
             }
         }
         assert_eq!(EncodingType::DelayedSet.resolved_encoding(), None);

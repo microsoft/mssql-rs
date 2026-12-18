@@ -7,21 +7,21 @@ use tracing::{debug, error};
 
 use std::time::Instant;
 
-use mssql_tds::connection::tds_client::{ExecuteOptions, StreamedParamStatus};
+use mssql_tds::connection::tds_client::{BatchErrorMode, ExecuteOptions, StreamedParamStatus};
 
-use super::escape::translate_for_execution;
+use super::escape::{CallSite, translate_for_execution};
 use super::exec_common::{
-    ParamsWithDae, build_named_params, build_positional_params, claim_connection,
+    BoundParamSet, ParamsWithDae, build_named_params, build_positional_params, claim_connection,
     deduct_query_timeout, fail_with_tds, finish_execute_with_param_warning,
     flush_pending_unprepare, park_dae_client, park_deferred_dae, publish_scalar_processed,
     query_timeout_expired_error, snapshot_bound_params,
 };
 use super::sqlstate::*;
-use super::txn::begin_transaction_if_manual;
-use super::util::read_utf16;
+use super::txn::apply_statement_options;
+use super::util::read_utf16_long;
 use crate::api::odbc_types::{
-    SQL_BIND_BY_COLUMN, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_ROWCOUNT_TOTAL, SqlHandle, SqlReturn,
-    SqlSmallInt, SqlWChar,
+    SQL_BIND_BY_COLUMN, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NO_ROWCOUNT_TOTAL, SQL_NTS, SqlHandle,
+    SqlInteger, SqlReturn, SqlWChar,
 };
 use crate::conversion::param_convert::{data_at_exec_indicator, is_output_direction};
 use crate::error::free_errors;
@@ -50,18 +50,19 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 pub(crate) unsafe fn sql_exec_direct_w(
     statement_handle: SqlHandle,
     statement_text: *const SqlWChar,
-    text_length: SqlSmallInt,
+    text_length: SqlInteger,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?statement_text,
-        text_length,
-        "SQLExecDirectW called",
-    );
-
-    crate::ffi_entry!("SQLExecDirectW", unsafe {
-        sql_exec_direct_w_impl(statement_handle, statement_text, text_length)
-    })
+    crate::ffi_entry!(
+        "SQLExecDirectW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?statement_text,
+            text_length,
+            "SQLExecDirectW called",
+        ),
+        unsafe { sql_exec_direct_w_impl(statement_handle, statement_text, text_length) }
+    )
 }
 
 /// # Safety
@@ -78,7 +79,7 @@ pub(crate) unsafe fn sql_exec_direct_w(
 unsafe fn sql_exec_direct_w_impl(
     statement_handle: SqlHandle,
     statement_text: *const SqlWChar,
-    text_length: SqlSmallInt,
+    text_length: SqlInteger,
 ) -> SqlReturn {
     if statement_handle.is_null() {
         error!("SQLExecDirectW: statement_handle is null");
@@ -98,7 +99,12 @@ unsafe fn sql_exec_direct_w_impl(
         "SQLExecDirectW: statement_text is null — DM should have rejected this"
     );
 
-    let sql = unsafe { read_utf16(statement_text, text_length) };
+    debug_assert!(
+        text_length == SqlInteger::from(SQL_NTS) || text_length >= 0,
+        "SQLExecDirectW: invalid text_length ({text_length}) — DM should have rejected this"
+    );
+
+    let sql = unsafe { read_utf16_long(statement_text, text_length) };
     sql_exec_direct_w_safe(statement_handle, stmt, sql)
 }
 
@@ -109,40 +115,39 @@ fn sql_exec_direct_w_safe(
 ) -> SqlReturn {
     debug!(sql = %sql, "SQLExecDirectW: executing");
 
+    let operation = match stmt.begin_operation() {
+        Ok(operation) => operation,
+        Err(rc) => return rc,
+    };
+    let rc = sql_exec_direct_w_operation(statement_handle, stmt, sql);
+    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+}
+
+fn sql_exec_direct_w_operation(
+    statement_handle: SqlHandle,
+    stmt: &StmtHandle,
+    sql: String,
+) -> SqlReturn {
     let dbc = stmt.parent_dbc();
 
-    // Snapshotted before the STMT lock below is taken — this crate never
-    // holds a STMT lock while acquiring a DESC lock (see bind_col.rs's
-    // rationale). Not applied to `stmt_state.bound_params` until the
-    // early-return checks below have passed, so a rejected re-entry during
-    // an active DAE sequence can't clobber that sequence's own snapshot.
-    let Ok(bound_params) = snapshot_bound_params(stmt) else {
-        error!("SQLExecDirectW: failed to snapshot parameter bindings");
-        if let Ok(mut stmt_state) = stmt.inner.lock() {
-            // Cleared first so this diagnostic lands as record 1, not
-            // appended after whatever a previous call left behind.
-            free_errors(&mut stmt_state);
-            post_sql_error(
-                &mut stmt_state,
-                SQLSTATE_HY000,
-                0,
-                "Internal error reading parameter bindings",
-            );
-        }
-        return SQL_ERROR;
-    };
-
-    // Check STMT state, gather parameter values, and reset prior context.
-    let (named_params, rewritten_sql, marker_count, call, query_timeout) = {
+    // The `EXEC_STARTED` claim must be taken before the APD is read and held
+    // across the staging closure: staging reads the parameter-set size under the
+    // DESC lock but the bind offset under the later STMT lock, and the crate
+    // forbids holding both at once, so only the claim keeps the pair consistent.
+    // A concurrent `SQLSetStmtAttrW` raising `SQL_ATTR_PARAMSET_SIZE` past 1
+    // between the reads would let the stale size of 1 skip the `HYC00` refusal
+    // below while the new offset shifts the one set that does run. Same
+    // two-phase shape as `execute.rs`'s `stage_execution`.
+    let cancel_handle = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLExecDirectW: stmt mutex poisoned");
             return SQL_ERROR;
         };
         free_errors(&mut stmt_state);
         // A statement awaiting data-at-execution input is in the ODBC "Need
-        // Data" state, where anything but SQLPutData/SQLParamData/SQLCancel is a
-        // sequence error rather than the cursor error a merely-busy statement
-        // gets.
+        // Data" state, where anything but SQLPutData/SQLParamData/SQLCancel is
+        // a sequence error rather than the cursor error a merely-busy
+        // statement gets.
         if stmt_state.needs_data() {
             error!("SQLExecDirectW: statement is awaiting data-at-execution input");
             post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
@@ -153,116 +158,248 @@ fn sql_exec_direct_w_safe(
             post_diag(&mut stmt_state, ERR_INVALID_CURSOR_STATE);
             return SQL_ERROR;
         }
-        stmt_state.bound_params = bound_params;
-        // Translate escapes and rewrite markers, then read the bound parameter
-        // buffers, all before mutating any state — so a malformed escape
-        // (42000 / 22018 / 22001) or a binding error (07002 / HYC00) leaves the
-        // statement unchanged and nothing reaches the wire.
-        let output_flags: Vec<bool> = stmt_state
-            .bound_params
-            .iter()
-            .map(|param| param.is_some_and(|param| is_output_direction(param.input_output_type)))
-            .collect();
-        let (rewritten_sql, marker_count, mut call) =
-            match translate_for_execution(&sql, stmt_state.inert_attrs.noscan(), &output_flags) {
-                Ok(parts) => parts,
-                Err(e) => {
-                    error!(error = %e, "SQLExecDirectW: escape translation failed");
-                    post_sql_error(&mut stmt_state, e.state(), 0, e.message());
-                    return SQL_ERROR;
-                }
-            };
-        // msodbcsql batches one sp_executesql per set here (sqlccmd.cpp:3310).
-        // Refused until AB#47939 wires that up: no shipped consumer drives it -
-        // mssql-python's executemany always uses the prepare + execute path
-        // (ddbc_bindings.cpp:3052). Refused with no markers too: msodbcsql sets
-        // iRowEnd = dwArraySize regardless of parameter count
-        // (sqlccmd.cpp:3192-3199), so running once instead of N times would
-        // drop N-1 executions with nothing to show for it.
-        if stmt_state.paramset_size > 1 {
-            error!("SQLExecDirectW: parameter arrays are not supported on this path");
-            post_sql_error(
-                &mut stmt_state,
-                SQLSTATE_HYC00,
-                0,
-                "Parameter arrays are not supported with SQLExecDirect; \
-                 prepare the statement and use SQLExecute",
-            );
-            return SQL_ERROR;
+        if let Err(rc) =
+            super::exec_common::validate_parameter_focus(&mut stmt_state, "SQLExecDirectW")
+        {
+            return rc;
         }
-        publish_scalar_processed(&stmt_state);
-        let bind_offset = unsafe { stmt_state.inert_attrs.param_bind_offset() };
-        let mut has_dae = false;
-        for index in 0..marker_count {
-            let Some(Some(bound)) = stmt_state.bound_params.get(index) else {
-                post_diag(&mut stmt_state, ERR_UNBOUND_PARAMETER);
-                return SQL_ERROR;
-            };
-            if index == 0
-                && call.as_ref().is_some_and(|c| c.returns_status)
-                && !is_output_direction(bound.input_output_type)
-            {
-                post_diag(&mut stmt_state, ERR_INVALID_PARAMETER_TYPE);
-                return SQL_ERROR;
-            }
-            let Ok(positioned) = bound.for_row(0, bind_offset, SQL_BIND_BY_COLUMN) else {
-                post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
-                return SQL_ERROR;
-            };
-            has_dae |= unsafe { data_at_exec_indicator(&positioned) }.is_some();
-        }
-        // Both streaming implementations execute text, so they need every named
-        // variable, including a return assignment, rather than RPC arguments.
-        call = call.filter(|c| c.is_rpc_eligible() && !has_dae);
-        // A canonical call binds its parameters by position; everything else
-        // binds them by the `@P1..@Pn` names the rewritten text declares.
-        let rpc_call = call.as_ref();
-        let named_params = match rpc_call {
-            Some(c) => {
-                let skip = usize::from(c.returns_status);
-                match unsafe {
-                    build_positional_params(&mut stmt_state, marker_count, skip, "SQLExecDirectW")
-                } {
-                    Ok(params) => params,
-                    Err(rc) => return rc,
+        let cancel_handle = match stmt.new_execution_cancel() {
+            Ok(handle) => handle,
+            Err(rc) => return rc,
+        };
+        stmt_state.set_state(STMT_STATE_EXEC_STARTED);
+        mssql_tds::trace_context::activate_execution();
+        cancel_handle
+    };
+
+    // Check STMT state, gather parameter values, and reset prior context.
+    #[allow(clippy::type_complexity)]
+    let staged = (|| -> Result<
+        (
+            ParamsWithDae,
+            String,
+            usize,
+            Option<CallSite>,
+            u32,
+            super::exec_common::SentVectorDimensions,
+        ),
+        SqlReturn,
+    > {
+            // Snapshotted before the STMT lock below is taken — this crate
+            // never holds a STMT lock while acquiring a DESC lock (see
+            // bind_col.rs's rationale). Inside the closure so its failure
+            // funnels through the single release point below; nothing else
+            // clears `STMT_STATE_EXEC_STARTED`, so a leak here bricks the
+            // handle. Not applied to `stmt_state.bound_params` until the
+            // early-return checks below have passed, so a rejected re-entry
+            // during an active DAE sequence can't clobber that sequence's own
+            // snapshot.
+            let Ok(BoundParamSet {
+                params: bound_params,
+                header,
+            }) = snapshot_bound_params(stmt)
+            else {
+                error!("SQLExecDirectW: failed to snapshot parameter bindings");
+                if let Ok(mut stmt_state) = stmt.inner.lock() {
+                    // The claim block above already cleared the diagnostics,
+                    // and nothing between there and here posts one, so this
+                    // `HY000` is record 1 without clearing again.
+                    post_sql_error(
+                        &mut stmt_state,
+                        SQLSTATE_HY000,
+                        0,
+                        "Internal error reading parameter bindings",
+                    );
                 }
-            }
-            None => {
-                match unsafe { build_named_params(&mut stmt_state, marker_count, "SQLExecDirectW") }
+                return Err(SQL_ERROR);
+            };
+            // SAFETY: execution requires the bound buffers to be readable.
+            let mut sent_dimensions = unsafe {
+                super::exec_common::sent_vector_dimensions(&bound_params, &header)
+            };
+
+            let Ok(mut stmt_state) = stmt.inner.lock() else {
+                error!("SQLExecDirectW: stmt mutex poisoned");
+                return Err(SQL_ERROR);
+            };
+            stmt_state.bound_params = bound_params;
+            // Translate escapes and rewrite markers, then read the bound parameter
+            // buffers, all before mutating any state — so a malformed escape
+            // (42000 / 22018 / 22001) or a binding error (07002 / HYC00) leaves the
+            // statement unchanged and nothing reaches the wire.
+            let output_flags: Vec<bool> = stmt_state
+                .bound_params
+                .iter()
+                .map(|param| {
+                    param
+                        .as_ref()
+                        .is_some_and(|param| is_output_direction(param.param.input_output_type))
+                })
+                .collect();
+            let (rewritten_sql, marker_count, mut call) =
+                match translate_for_execution(&sql, stmt_state.inert_attrs.noscan(), &output_flags)
                 {
-                    Ok(params) => params,
-                    Err(rc) => return rc,
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        error!(error = %e, "SQLExecDirectW: escape translation failed");
+                        post_sql_error(&mut stmt_state, e.state(), 0, e.message());
+                        return Err(SQL_ERROR);
+                    }
+                };
+            // Only parameters the statement's markers declare reach the request.
+            sent_dimensions.retain(|&(index, _)| index < marker_count);
+            // msodbcsql batches one sp_executesql per set here (sqlccmd.cpp:3310).
+            // Refused until AB#47939 wires that up: no shipped consumer drives it -
+            // mssql-python's executemany always uses the prepare + execute path
+            // (ddbc_bindings.cpp:3052). Refused with no markers too: msodbcsql sets
+            // iRowEnd = dwArraySize regardless of parameter count
+            // (sqlccmd.cpp:3192-3199), so running once instead of N times would
+            // drop N-1 executions with nothing to show for it.
+            if header.array_size > 1 {
+                error!("SQLExecDirectW: parameter arrays are not supported on this path");
+                post_sql_error(
+                    &mut stmt_state,
+                    SQLSTATE_HYC00,
+                    0,
+                    "Parameter arrays are not supported with SQLExecDirect; \
+                     prepare the statement and use SQLExecute",
+                );
+                return Err(SQL_ERROR);
+            }
+            publish_scalar_processed(&header);
+            let bind_offset = unsafe { header.bind_offset() };
+            let mut has_dae = false;
+            for index in 0..marker_count {
+                let Some(Some(bound)) = stmt_state.bound_params.get(index) else {
+                    post_diag(&mut stmt_state, ERR_UNBOUND_PARAMETER);
+                    return Err(SQL_ERROR);
+                };
+                if index == 0
+                    && call.as_ref().is_some_and(|c| c.returns_status)
+                    && !is_output_direction(bound.param.input_output_type)
+                {
+                    post_diag(&mut stmt_state, ERR_INVALID_PARAMETER_TYPE);
+                    return Err(SQL_ERROR);
                 }
+                let Ok(positioned) = bound.param.for_row(0, bind_offset, SQL_BIND_BY_COLUMN) else {
+                    post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                    return Err(SQL_ERROR);
+                };
+                has_dae |= unsafe { data_at_exec_indicator(&positioned) }.is_some();
+                if positioned.sql_type == crate::api::odbc_types::SQL_SS_TABLE
+                    && !has_dae
+                    && call.as_ref().is_some_and(CallSite::is_rpc_eligible)
+                {
+                    let ordinal = index + 1;
+                    let layout = stmt_state
+                        .tvp_column_layouts
+                        .get(&ordinal)
+                        .copied()
+                        .unwrap_or_default();
+                    let columns = stmt_state
+                        .tvp_column_bindings
+                        .get(&ordinal)
+                        .map_or(&[][..], Vec::as_slice);
+                    let column_offset = if layout.bind_offset_ptr.is_null() {
+                        0
+                    } else {
+                        unsafe {
+                            layout
+                                .bind_offset_ptr
+                                .cast::<crate::api::odbc_types::SqlLen>()
+                                .read_unaligned()
+                        }
+                    };
+                    let mut tvp = positioned;
+                    if stmt_state.tvp_column_layouts.contains_key(&ordinal) {
+                        tvp.column_size = layout.array_size;
+                    }
+                    has_dae = unsafe {
+                        super::exec_common::tvp_dae_cell_rows(
+                            &tvp,
+                            columns,
+                            column_offset,
+                            layout.bind_type,
+                        )
+                    }
+                    .map_err(|source| {
+                        let error = super::exec_common::ParamRowBuildError::Conversion {
+                            parameter: ordinal,
+                            source,
+                        };
+                        super::exec_common::post_param_row_build_error(&mut stmt_state, &error, 0);
+                        SQL_ERROR
+                    })?
+                    .is_some();
+                }
+            }
+            // Both streaming implementations execute text, so they need every named
+            // variable, including a return assignment, rather than RPC arguments.
+            call = call.filter(|c| c.is_rpc_eligible() && !has_dae);
+            // A canonical call binds its parameters by position; everything else
+            // binds them by the `@P1..@Pn` names the rewritten text declares.
+            let rpc_call = call.as_ref();
+            let named_params = match rpc_call {
+                Some(c) => {
+                    let skip = usize::from(c.returns_status);
+                    unsafe {
+                        build_positional_params(
+                            &mut stmt_state,
+                            marker_count,
+                            skip,
+                            bind_offset,
+                            "SQLExecDirectW",
+                        )
+                    }?
+                }
+                None => unsafe {
+                    build_named_params(&mut stmt_state, marker_count, bind_offset, "SQLExecDirectW")
+                }?,
+            };
+            // A new execute invalidates prior metadata/context immediately, so a
+            // later execute failure cannot expose stale SQLNumResultCols/DescribeCol state.
+            stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
+            stmt_state.clear_result_metadata();
+            stmt_state.reset_row_stream();
+            stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
+            stmt_state.pending_row_counts.clear();
+            // Superseding a prepared plan orphans its server handle; release it
+            // (deferred) once we hold the client below.
+            stmt_state.orphan_prepared_handle();
+            stmt_state.prepared = None;
+            stmt_state.direct_marker_count = Some(marker_count);
+            stmt_state.parameter_metadata.clear();
+            stmt_state.parameter_udt_names.clear();
+            stmt_state.clear_state(STMT_STATE_PREPARED);
+            stmt_state.call_returns_status = call.as_ref().is_some_and(|c| c.returns_status);
+            stmt_state.set_state(STMT_STATE_EXEC_STARTED);
+            Ok((
+                named_params,
+                rewritten_sql,
+                marker_count,
+                call,
+                stmt_state.query_timeout,
+                sent_dimensions,
+            ))
+        })();
+    let (named_params, rewritten_sql, marker_count, call, query_timeout, sent_dimensions) =
+        match staged {
+            Ok(staged) => staged,
+            Err(rc) => {
+                // Released at one point rather than at each of the staging block's
+                // early returns: a statement left claimed would refuse its own
+                // parameter setters and every later execute.
+                if let Ok(mut stmt_state) = stmt.inner.lock() {
+                    stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
+                }
+                return rc;
             }
         };
-        // A new execute invalidates prior metadata/context immediately, so a
-        // later execute failure cannot expose stale SQLNumResultCols/DescribeCol state.
-        stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
-        stmt_state.clear_result_metadata();
-        stmt_state.reset_row_stream();
-        stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
-        stmt_state.pending_row_counts.clear();
-        // Superseding a prepared plan orphans its server handle; release it
-        // (deferred) once we hold the client below.
-        stmt_state.orphan_prepared_handle();
-        stmt_state.prepared = None;
-        stmt_state.direct_marker_count = Some(marker_count);
-        stmt_state.parameter_metadata.clear();
-        stmt_state.clear_state(STMT_STATE_PREPARED);
-        stmt_state.call_returns_status = call.as_ref().is_some_and(|c| c.returns_status);
-        stmt_state.set_state(STMT_STATE_EXEC_STARTED);
-        (
-            named_params,
-            rewritten_sql,
-            marker_count,
-            call,
-            stmt_state.query_timeout,
-        )
-    };
 
     let ParamsWithDae {
         params,
         dae_params,
+        tvp_row_counts,
         fractional_truncated,
     } = named_params;
 
@@ -275,7 +412,16 @@ fn sql_exec_direct_w_safe(
 
     // Release any handle orphaned by the reset above before running the batch.
     // Bounded by the full budget: nothing has run yet to charge against it.
-    flush_pending_unprepare(dbc, stmt, &mut client, "SQLExecDirectW", query_timeout);
+    if let Err(e) = flush_pending_unprepare(
+        dbc,
+        stmt,
+        &mut client,
+        "SQLExecDirectW",
+        query_timeout,
+        &cancel_handle,
+    ) {
+        return fail_with_tds(dbc, stmt, statement_handle, client, &e);
+    }
 
     // `query_timeout` (SQL_ATTR_QUERY_TIMEOUT) bounds every wire operation this
     // call makes, not just the final execute — matching msodbcsql's
@@ -289,20 +435,15 @@ fn sql_exec_direct_w_safe(
     // granularity deduction (`dwQueryTimeoutInMS` in `DropPrepHandle`). An
     // already-exhausted budget fails immediately with HYT00 rather than
     // sending the next step unbounded.
-    let query_timeout = match deduct_query_timeout(budget, started.elapsed()) {
-        Ok(remaining) => remaining,
-        Err(()) => {
-            return fail_with_tds(
-                dbc,
-                stmt,
-                statement_handle,
-                client,
-                &query_timeout_expired_error(),
-            );
-        }
-    };
-
-    if let Err(e) = begin_transaction_if_manual(dbc, &mut client, "SQLExecDirectW", query_timeout) {
+    if let Err(e) = apply_statement_options(
+        dbc,
+        stmt,
+        &mut client,
+        "SQLExecDirectW",
+        budget,
+        started,
+        &cancel_handle,
+    ) {
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
@@ -319,6 +460,20 @@ fn sql_exec_direct_w_safe(
         }
     };
 
+    let vector_dimensions = match super::exec_common::record_sent_vector_dimensions(
+        dbc,
+        stmt,
+        statement_handle,
+        client,
+        &sent_dimensions,
+    ) {
+        Ok((claimed, pending)) => {
+            client = claimed;
+            pending
+        }
+        Err(rc) => return rc,
+    };
+
     // Data-at-execution parameters park the half-written RPC on the statement
     // and hand control to SQLParamData / SQLPutData. There is no prepared plan
     // to restore afterwards, so `None` is passed for it.
@@ -326,25 +481,33 @@ fn sql_exec_direct_w_safe(
         // A buffered parameter cannot be declared until its bytes are all in,
         // so no RPC is opened: the sequence collects its values and runs
         // `sp_executesql` from the last `SQLParamData` (AB#47590).
-        if dae_params.iter().any(|param| param.plan.is_buffered()) {
+        if dae_params.iter().any(|param| param.is_buffered())
+            && !super::exec_common::can_stream_before_buffered(&dae_params)
+        {
             return park_deferred_dae(
                 stmt,
                 client,
                 None,
                 None,
                 dae_params,
+                tvp_row_counts,
                 params,
                 Some(rewritten_sql),
                 query_timeout,
                 fractional_truncated,
+                vector_dimensions,
                 "SQLExecDirectW",
             );
         }
-        let begin_result = dbc.runtime.block_on(client.begin_sp_executesql(
-            rewritten_sql,
-            params,
-            ExecuteOptions::new().timeout_secs(query_timeout),
-        ));
+        let begin_result = dbc.runtime.block_on(
+            client.begin_sp_executesql(
+                rewritten_sql,
+                params,
+                ExecuteOptions::new()
+                    .timeout_secs(query_timeout)
+                    .cancel(&cancel_handle),
+            ),
+        );
         return match begin_result {
             // Defensive: staging only reports DAE parameters when at least one
             // placeholder is present, so the TDS layer should not complete here.
@@ -368,11 +531,13 @@ fn sql_exec_direct_w_safe(
                 None,
                 None,
                 dae_params,
+                tvp_row_counts,
                 fractional_truncated,
                 "SQLExecDirectW",
             ),
             Err(e) => {
                 error!(%e, "SQLExecDirectW: begin_sp_executesql failed");
+                vector_dimensions.restore_if_unsent(stmt, &client);
                 fail_with_tds(dbc, stmt, statement_handle, client, &e)
             }
         };
@@ -382,6 +547,7 @@ fn sql_exec_direct_w_safe(
     // handle); unparameterized text runs as a plain SQL batch. Neither DBC nor
     // STMT lock is held during I/O. `query_timeout` (already deducted above)
     // bounds either call; `0` means unlimited, matching the ODBC default.
+    let pending = super::ird::clear_for_send(stmt, &client);
     let exec_result: Result<(), mssql_tds::error::Error> = if let Some(call) = call.as_ref() {
         // A statement that is nothing but `{call proc(?)}` goes out as a TDS
         // RPC rather than as text, which is what makes output parameters and
@@ -389,20 +555,28 @@ fn sql_exec_direct_w_safe(
         // batch, or with a literal argument — took the EXEC text form during
         // translation and runs through sp_executesql below.
         dbc.runtime
-            .block_on(client.execute_stored_procedure(
-                call.proc_name.clone(),
-                Some(params),
-                None,
-                ExecuteOptions::new().timeout_secs(query_timeout),
-            ))
+            .block_on(
+                client.execute_stored_procedure(
+                    call.proc_name.clone(),
+                    Some(params),
+                    None,
+                    ExecuteOptions::new()
+                        .timeout_secs(query_timeout)
+                        .cancel(&cancel_handle),
+                ),
+            )
             .map(|_| ())
     } else if marker_count > 0 {
         dbc.runtime
-            .block_on(client.execute_sp_executesql(
-                rewritten_sql,
-                params,
-                ExecuteOptions::new().timeout_secs(query_timeout),
-            ))
+            .block_on(
+                client.execute_sp_executesql(
+                    rewritten_sql,
+                    params,
+                    ExecuteOptions::new()
+                        .timeout_secs(query_timeout)
+                        .cancel(&cancel_handle),
+                ),
+            )
             .map(|_| ())
     } else {
         // Statement-wise navigation: position on the batch's first statement
@@ -411,14 +585,21 @@ fn sql_exec_direct_w_safe(
         // resulting client state. The *translated* text is sent: a statement
         // with no parameter markers can still carry escapes.
         dbc.runtime
-            .block_on(client.execute(
-                rewritten_sql,
-                ExecuteOptions::new().timeout_secs(query_timeout),
-            ))
+            .block_on(
+                client.execute(
+                    rewritten_sql,
+                    ExecuteOptions::new()
+                        .timeout_secs(query_timeout)
+                        .on_error(BatchErrorMode::Continue)
+                        .cancel(&cancel_handle),
+                ),
+            )
             .map(|_| ())
     };
     if let Err(e) = exec_result {
         error!(%e, "SQLExecDirectW: execution failed");
+        pending.restore_if_unsent(stmt, &client);
+        vector_dimensions.restore_if_unsent(stmt, &client);
         return fail_with_tds(dbc, stmt, statement_handle, client, &e);
     }
 
@@ -440,12 +621,231 @@ mod tests {
     use crate::test_support::TestHandles;
 
     #[test]
+    fn lob_reaches_wire_before_buffered_null_and_streaming_resumes_after_it() {
+        use crate::api::exports::{SQLBindParameter, SQLExecDirectW, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::*;
+        use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens_capturing};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        h.mark_dbc_connected();
+        let (client, sent) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.parent_dbc()
+            .inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(client);
+        let mut indicators = [SQL_DATA_AT_EXEC; 3];
+        let mut tokens = [0u8; 3];
+        for (i, (c_type, sql_type, size)) in [
+            (SQL_C_BINARY, SQL_VARBINARY, 0),
+            (SQL_C_CHAR, SQL_INTEGER, 10),
+            (SQL_C_BINARY, SQL_VARBINARY, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        (i + 1) as u16,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        sql_type,
+                        size,
+                        0,
+                        (&raw mut tokens[i]).cast(),
+                        0,
+                        &mut indicators[i],
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+        let sql: Vec<u16> = "SELECT ?, ?, ?\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_NEED_DATA
+        );
+        let mut token = std::ptr::null_mut();
+        let mut chunk = vec![0xABu8; 16 * 1024];
+        for (i, token_byte) in tokens.iter_mut().enumerate() {
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, std::ptr::from_mut(token_byte).cast());
+            let (ptr, len) = match i {
+                0 => (chunk.as_mut_ptr().cast(), chunk.len() as SqlLen),
+                1 => {
+                    let wire = sent.lock().unwrap();
+                    assert!(
+                        wire.windows(64).any(|bytes| bytes == [0xAB; 64]),
+                        "LOB data must already have been sent before the buffered value is supplied"
+                    );
+                    (std::ptr::null_mut(), SQL_NULL_DATA)
+                }
+                _ => (chunk.as_mut_ptr().cast(), 1),
+            };
+            assert_eq!(unsafe { SQLPutData(h.stmt, ptr, len) }, SQL_SUCCESS);
+        }
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_SUCCESS);
+        let wire = sent.lock().unwrap();
+        // Positional INTN(4), NULL; positional BIGVARBINARY(max) header.
+        let boundary = [0, 0, 0x26, 4, 0, 0, 0, 0xA5, 0xFF, 0xFF];
+        assert!(wire.windows(boundary.len()).any(|bytes| bytes == boundary));
+    }
+
+    /// A canonical call whose fixed-row TVP has a cell supplied at execution
+    /// streams the table: every named parameter is declared and sent, and the
+    /// collected cell is written into its row.
+    #[test]
+    fn canonical_call_with_child_dae_streams_complete_named_parameters() {
+        use crate::api::exports::{SQLBindParameter, SQLParamData, SQLPutData};
+        use crate::api::odbc_types::*;
+        use crate::handles::DbcHandle;
+        for returns_status in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let (client, sent) =
+                mssql_tds::test_client_support::tds_client_from_tokens_capturing(vec![
+                    mssql_tds::test_client_support::done_no_more(),
+                ]);
+            dbc.inner.lock().unwrap().wire.put_client_for_test(client);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let ordinal = if returns_status { 2 } else { 1 };
+            let mut rows = 1;
+            let mut type_name: Vec<u16> = "dbo.test_table\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        ordinal,
+                        SQL_PARAM_INPUT,
+                        SQL_C_DEFAULT,
+                        SQL_SS_TABLE,
+                        1,
+                        0,
+                        type_name.as_mut_ptr().cast(),
+                        SQL_NTS as SqlLen,
+                        &mut rows,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut scalar = 42i32;
+            let mut scalar_length = 0;
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        ordinal + 1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        (&mut scalar as *mut i32).cast(),
+                        4,
+                        &mut scalar_length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut status = 0i32;
+            let mut status_length = 0;
+            if returns_status {
+                assert_eq!(
+                    unsafe {
+                        SQLBindParameter(
+                            h.stmt,
+                            1,
+                            SQL_PARAM_OUTPUT,
+                            SQL_C_SLONG,
+                            SQL_INTEGER,
+                            0,
+                            0,
+                            (&mut status as *mut i32).cast(),
+                            4,
+                            &mut status_length,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            }
+            stmt.inner
+                .lock()
+                .unwrap()
+                .vendor_attrs
+                .store_param_focus(ordinal as usize);
+            let mut value = *b"x";
+            let mut length = SQL_DATA_AT_EXEC;
+            assert_eq!(
+                unsafe {
+                    SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_CHAR,
+                        SQL_VARCHAR,
+                        1,
+                        0,
+                        value.as_mut_ptr().cast(),
+                        1,
+                        &mut length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            stmt.inner.lock().unwrap().vendor_attrs.store_param_focus(0);
+            let sql: Vec<u16> = if returns_status {
+                "{? = call dbo.p(?, ?)}"
+            } else {
+                "{call dbo.p(?, ?)}"
+            }
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+            assert_eq!(
+                unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+                SQL_NEED_DATA
+            );
+            {
+                let state = stmt.inner.lock().unwrap();
+                let dae = state.dae.as_ref().unwrap();
+                assert!(!dae.deferred, "the table streams into the open RPC");
+                assert!(dae.prebuilt.is_empty());
+                assert_eq!(dae.tvp_row_counts.get(&(ordinal as usize - 1)), Some(&1));
+            }
+            let mut token = std::ptr::null_mut();
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+            assert_eq!(token, value.as_mut_ptr().cast());
+            assert_eq!(
+                unsafe { SQLPutData(h.stmt, value.as_mut_ptr().cast(), 1) },
+                SQL_SUCCESS
+            );
+            assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_SUCCESS);
+
+            let bytes = sent.lock().unwrap();
+            let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+            let declaration: Vec<u8> = format!("@P{ordinal} [dbo.test_table] READONLY")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert!(contains(&declaration), "the table is declared");
+            // Row token, varchar(1) length and 'x', then the end of the rows.
+            assert!(contains(&[0x01, 0x01, 0x00, b'x', 0x00]), "the row is sent");
+            assert!(contains(&[0x26, 4, 4, 42, 0, 0, 0]), "the scalar follows");
+        }
+    }
+
+    #[test]
     fn null_handle_returns_invalid_handle() {
         let sql: Vec<u16> = "SELECT 1"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let ret = unsafe { sql_exec_direct_w(SQL_NULL_HANDLE, sql.as_ptr(), SQL_NTS) };
+        let ret = unsafe { sql_exec_direct_w(SQL_NULL_HANDLE, sql.as_ptr(), SQL_NTS.into()) };
         assert_eq!(ret, SQL_INVALID_HANDLE);
     }
 
@@ -453,7 +853,7 @@ mod tests {
     fn null_statement_text_returns_error() {
         let h = TestHandles::with_env_dbc_stmt();
 
-        let ret = unsafe { sql_exec_direct_w(h.stmt, std::ptr::null(), SQL_NTS) };
+        let ret = unsafe { sql_exec_direct_w(h.stmt, std::ptr::null(), SQL_NTS.into()) };
         assert_eq!(ret, SQL_ERROR);
     }
 
@@ -465,7 +865,7 @@ mod tests {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) };
+        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
         // DBC is not connected
         assert_eq!(ret, SQL_ERROR);
     }
@@ -489,7 +889,7 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         assert_eq!(
-            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) },
+            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
             SQL_ERROR
         );
 
@@ -515,7 +915,7 @@ mod tests {
         // Fails (not connected), but the stale row-count state must be cleared
         // at execute start so a later SQLMoreResults can't surface it.
         assert_eq!(
-            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) },
+            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
             SQL_ERROR
         );
 
@@ -551,7 +951,7 @@ mod tests {
             .collect();
         // Fails (not connected), but the prepared plan must already be reset.
         assert_eq!(
-            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) },
+            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
             SQL_ERROR
         );
 
@@ -569,6 +969,151 @@ mod tests {
         );
     }
 
+    /// The `EXEC_STARTED` claim is what keeps the APD size and the STMT-side
+    /// bind offset consistent (see `sql_exec_direct_w_safe`). The helper holds
+    /// the APD lock, which parks staging inside the window rather than racing
+    /// it, so the setter must already be refused by the time staging blocks.
+    #[test]
+    fn paramset_size_cannot_be_raised_during_exec_direct_staging() {
+        use std::sync::mpsc;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt_addr = h.stmt as usize;
+        let apd_addr = h.apd() as usize;
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (rc_tx, rc_rx) = mpsc::channel::<SqlReturn>();
+
+        let helper = std::thread::spawn(move || {
+            let apd = unsafe { handle_from_raw::<DescHandle>(apd_addr as SqlHandle) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(stmt_addr as SqlHandle) };
+            let guard = apd.inner.lock().unwrap();
+            ready_tx.send(()).unwrap();
+
+            let mut claimed = false;
+            for _ in 0..100_000 {
+                if stmt
+                    .inner
+                    .lock()
+                    .map(|s| s.has_state(crate::handles::stmt::STMT_STATE_EXEC_STARTED))
+                    .unwrap_or(false)
+                {
+                    claimed = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(claimed, "staging must claim before it reads the APD");
+
+            let rc = unsafe {
+                crate::api::set_stmt_attr::sql_set_stmt_attr_w(
+                    stmt_addr as SqlHandle,
+                    crate::api::odbc_types::SQL_ATTR_PARAMSET_SIZE,
+                    4 as crate::api::odbc_types::SqlPointer,
+                    0,
+                )
+            };
+            rc_tx.send(rc).unwrap();
+            drop(guard);
+        });
+
+        ready_rx.recv().unwrap();
+        // Fails on the unbound marker, well after the window under test.
+        let sql: Vec<u16> = "SELECT ? AS v"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+        helper.join().unwrap();
+
+        assert_eq!(
+            rc_rx.recv().unwrap(),
+            SQL_ERROR,
+            "raising the parameter set mid-staging must be refused"
+        );
+        let apd = unsafe { handle_from_raw::<DescHandle>(h.apd()) };
+        assert_eq!(
+            apd.inner.lock().unwrap().header.array_size,
+            1,
+            "the size staging read must still be the stored one"
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert!(
+            !stmt
+                .inner
+                .lock()
+                .unwrap()
+                .has_state(crate::handles::stmt::STMT_STATE_EXEC_STARTED),
+            "a failed staging must release the claim"
+        );
+    }
+
+    #[test]
+    fn a_rejected_parameter_array_leaves_the_ipd_vector_dimension_unchanged() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAMSET_SIZE, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_PARAM_INPUT,
+            SQL_SS_VECTOR, SQL_SUCCESS, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+            SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }.publish_vector_version(2);
+        let mut values = [1.0f32; 8];
+        let mut headers = [SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 0,
+            data: values.as_mut_ptr(),
+        }; 2];
+        let mut indicators = [buffer_size(4) as SqlLen; 2];
+        let rc = unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                buffer_size(4) as SqlULen,
+                0,
+                headers.as_mut_ptr().cast(),
+                buffer_size(4) as SqlLen,
+                indicators.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let rc = unsafe {
+            crate::api::set_stmt_attr::sql_set_stmt_attr_w(
+                h.stmt,
+                SQL_ATTR_PARAMSET_SIZE,
+                2 as SqlPointer,
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let rc = unsafe {
+            crate::api::SQLSetDescFieldW(
+                h.ipd(),
+                1,
+                SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                9usize as SqlPointer,
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+
+        let sql: Vec<u16> = "SELECT ?"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+        assert_eq!(ret, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            SQLSTATE_HYC00
+        );
+        let ipd = unsafe { handle_from_raw::<crate::handles::desc::DescHandle>(h.ipd()) };
+        assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 9);
+    }
+
     #[test]
     fn unbound_parameter_marker_returns_07002() {
         let h = TestHandles::with_env_dbc_stmt();
@@ -578,7 +1123,7 @@ mod tests {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) };
+        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
         assert_eq!(ret, SQL_ERROR);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let state = stmt.inner.lock().unwrap();
@@ -626,7 +1171,7 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         assert_eq!(
-            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) },
+            unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
             SQL_ERROR
         );
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
@@ -636,6 +1181,39 @@ mod tests {
         assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
         assert_eq!(status, -1);
         assert_eq!(status_ind, 0);
+    }
+
+    #[test]
+    fn execution_entry_points_reject_nonzero_tvp_focus_before_reading_buffers() {
+        use crate::handles::stmt::PreparedPlan;
+        use mssql_tds::connection::tds_client::{PreparedStatement, StatementId};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.vendor_attrs.store_param_focus(1);
+            state.prepared = Some(PreparedPlan {
+                stmt: PreparedStatement::materialized_for_test(
+                    "SELECT @P1",
+                    StatementId::from_raw_for_test(42),
+                ),
+                marker_count: 1,
+                original_sql: String::new(),
+            });
+        }
+        let sql: Vec<u16> = "SELECT ?".encode_utf16().chain(Some(0)).collect();
+        for direct in [true, false] {
+            let rc = if direct {
+                unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+            } else {
+                unsafe { crate::api::exports::SQLExecute(h.stmt) }
+            };
+            assert_eq!(rc, SQL_ERROR);
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY024);
+            assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+        }
     }
 
     #[test]
@@ -677,7 +1255,7 @@ mod tests {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) };
+        let ret = unsafe { sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
         assert_eq!(ret, SQL_ERROR);
 
         let state = stmt.inner.lock().unwrap();
@@ -687,6 +1265,156 @@ mod tests {
             state.diag_records[0]
                 .message
                 .contains("Internal error reading parameter bindings")
+        );
+        assert!(
+            !state.has_state(STMT_STATE_EXEC_STARTED),
+            "a failed snapshot must release the claim"
+        );
+    }
+
+    #[test]
+    fn exec_direct_on_small_stack() {
+        use crate::api::exports::{SQLExecDirectW, SQLFetch, SQLFreeStmt, SQLGetData};
+        use crate::api::odbc_types::{SQL_C_LONG, SQL_CLOSE, SQL_NO_DATA, SQL_SUCCESS, SqlLen};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::QueryResponse;
+        use std::time::Duration;
+
+        // Debug/coverage builds need room for unoptimized frames; only release
+        // builds enforce musl's 128 KiB application-thread stack budget.
+        const STACK_BYTES: usize = if cfg!(debug_assertions) {
+            512 * 1024
+        } else {
+            128 * 1024
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = crate::test_support::connect_mock_server(
+            dbc,
+            "SELECT 1",
+            QueryResponse::select_one().with_delay(Duration::from_millis(10)),
+        );
+        let stmt_addr = h.stmt as usize;
+
+        // The owner retains the handle chain until the application thread joins.
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(move || {
+                let stmt = stmt_addr as SqlHandle;
+                let sql: Vec<u16> = "SELECT 1\0".encode_utf16().collect();
+                for _ in 0..3 {
+                    assert_eq!(
+                        unsafe { SQLExecDirectW(stmt, sql.as_ptr(), SQL_NTS.into()) },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!(unsafe { SQLFetch(stmt) }, SQL_SUCCESS);
+                    let mut value = 0i32;
+                    let mut length: SqlLen = 0;
+                    assert_eq!(
+                        unsafe {
+                            SQLGetData(
+                                stmt,
+                                1,
+                                SQL_C_LONG,
+                                std::ptr::from_mut(&mut value).cast(),
+                                SqlLen::try_from(size_of::<i32>()).unwrap(),
+                                &mut length,
+                            )
+                        },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!(value, 1);
+                    assert_eq!(length, SqlLen::try_from(size_of::<i32>()).unwrap());
+                    assert_eq!(unsafe { SQLFetch(stmt) }, SQL_NO_DATA);
+                    assert_eq!(unsafe { SQLFreeStmt(stmt, SQL_CLOSE) }, SQL_SUCCESS);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `TextLength` is a `SQLINTEGER`. Read as 16 bits, 40000 and 65536 became
+    /// empty text, 70000 a 4464-unit prefix, and 65533 `SQL_NTS`. Only the
+    /// exact text matches the mock's registered row-returning response.
+    #[test]
+    fn exec_direct_reads_text_length_beyond_i16() {
+        use crate::api::exports::{SQLExecDirectW, SQLFetch, SQLFreeStmt, SQLGetData};
+        use crate::api::odbc_types::{SQL_C_LONG, SQL_CLOSE, SQL_SUCCESS, SqlLen};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::QueryResponse;
+
+        for len in [32_767, 32_768, 40_000, 65_533, 65_536, 70_000] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let (text, buffer) = crate::test_support::padded_statement_text(len);
+            let _server =
+                crate::test_support::connect_mock_server(dbc, &text, QueryResponse::select_one());
+
+            let text_length = SqlInteger::try_from(len).unwrap();
+            assert_eq!(
+                unsafe { SQLExecDirectW(h.stmt, buffer.as_ptr(), text_length) },
+                SQL_SUCCESS,
+                "TextLength {len}"
+            );
+            assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_SUCCESS, "TextLength {len}");
+            let mut value = 0i32;
+            let mut indicator: SqlLen = 0;
+            assert_eq!(
+                unsafe {
+                    SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_LONG,
+                        std::ptr::from_mut(&mut value).cast(),
+                        SqlLen::try_from(size_of::<i32>()).unwrap(),
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(value, 1, "TextLength {len}");
+            assert_eq!(unsafe { SQLFreeStmt(h.stmt, SQL_CLOSE) }, SQL_SUCCESS);
+        }
+    }
+
+    /// The DM rejects these with HY090 before the driver sees them, so the
+    /// driver only asserts the contract, as msodbcsql relies on it too. The
+    /// mock answers any batch, so only the assert keeps this an error.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn negative_text_length_other_than_nts_violates_dm_contract() {
+        use crate::handles::dbc::DbcHandle;
+        use mssql_mock_tds::QueryResponse;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server =
+            crate::test_support::connect_mock_server(dbc, "SELECT 1", QueryResponse::select_one());
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+
+        for text_length in [-1, -2, -4, -32_768, SqlInteger::MIN] {
+            assert_eq!(
+                unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), text_length) },
+                SQL_ERROR,
+                "TextLength {text_length}"
+            );
+            let state = stmt.inner.lock().unwrap();
+            assert!(state.diag_records.is_empty(), "TextLength {text_length}");
+            assert!(!state.has_state(STMT_STATE_EXEC_STARTED | STMT_STATE_CURSOR_OPEN));
+            drop(state);
+            assert!(dbc.inner.lock().unwrap().wire.owner().is_none());
+        }
+
+        assert_eq!(
+            unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), 8) },
+            crate::api::odbc_types::SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::SQLFreeStmt(h.stmt, crate::api::odbc_types::SQL_CLOSE) },
+            crate::api::odbc_types::SQL_SUCCESS
         );
     }
 
@@ -715,7 +1443,7 @@ mod tests {
         ]);
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
+            ds.wire.put_client_for_test(client);
             // active_stmt stays None => connection idle and claimable.
         }
 
@@ -730,8 +1458,250 @@ mod tests {
 
         // Connection stays busy on this statement with the client returned.
         let ds = dbc.inner.lock().unwrap();
-        assert_eq!(ds.active_stmt, Some(h.stmt));
-        assert!(ds.client.is_some());
+        assert_eq!(ds.wire.statement_owner(), Some(h.stmt));
+        assert!(ds.wire.client().is_some());
+    }
+
+    #[test]
+    fn exec_direct_preserves_batch_after_statement_error() {
+        use crate::api::more_results::sql_more_results;
+        use crate::api::odbc_types::{SQL_ERROR, SQL_SUCCESS};
+        use crate::error::sort_diagnostics;
+        use crate::handles::dbc::DbcHandle;
+        use mssql_tds::test_client_support::{
+            col_metadata_empty, done_more, done_no_more, info, sql_error, tds_client_from_tokens,
+        };
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        handles.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let client = tds_client_from_tokens(vec![
+            info(8153, 10, "before error"),
+            sql_error(50000, 16, "first statement failed"),
+            done_more(),
+            col_metadata_empty(),
+            done_no_more(),
+        ]);
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+        }
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        assert_eq!(
+            sql_exec_direct_w_safe(handles.stmt, stmt, "RAISERROR(...); SELECT 1".to_string()),
+            SQL_ERROR
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            assert!(state.has_state(STMT_STATE_CURSOR_OPEN));
+            assert!(state.error_result);
+            sort_diagnostics(&mut state);
+            assert_eq!(state.diag_records[0].native_error, 8153);
+            assert!(
+                state
+                    .diag_records
+                    .iter()
+                    .any(|record| record.native_error == 50000)
+            );
+        }
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(handles.stmt)
+        );
+        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
+    }
+
+    /// The error of a batch's only statement arrives before its DONE. Reading
+    /// that DONE shows nothing follows, so the connection is free and the
+    /// statement can run again, as with msodbcsql. The completion may carry an
+    /// XACT_ABORT rollback, or close an `EXEC` with RETURNSTATUS and DONEPROC.
+    /// A row set failing before its first row inside `sp_executesql` returns
+    /// its error from its DONEINPROC, and the procedure's tail still ends the
+    /// batch (msodbcsql 18.07.0001).
+    #[test]
+    fn exec_direct_releases_the_connection_when_the_failed_statement_ends_the_batch() {
+        use crate::api::odbc_types::{SQL_ERROR, SQL_SUCCESS};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_tds::test_client_support::{
+            col_metadata, col_metadata_empty, done_in_proc_more, done_in_proc_more_error,
+            done_no_more, done_proc_no_more, env_change_rollback_transaction, int_columns,
+            return_status, sql_error, tds_client_from_tokens,
+        };
+
+        let divide_by_zero = || sql_error(8134, 16, "Divide by zero error encountered.");
+        let failures = [
+            vec![
+                divide_by_zero(),
+                env_change_rollback_transaction(),
+                done_no_more(),
+            ],
+            vec![
+                divide_by_zero(),
+                done_in_proc_more(),
+                return_status(-6),
+                done_proc_no_more(),
+            ],
+            vec![
+                col_metadata(int_columns(1)),
+                divide_by_zero(),
+                done_in_proc_more_error(),
+                return_status(8134),
+                done_proc_no_more(),
+            ],
+        ];
+        for mut tokens in failures {
+            let handles = TestHandles::with_env_dbc_stmt();
+            handles.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            tokens.extend([col_metadata_empty(), done_no_more()]);
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(tokens));
+
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert_eq!(
+                sql_exec_direct_w_safe(handles.stmt, stmt, "SELECT 1/0".to_string()),
+                SQL_ERROR
+            );
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert!(!state.has_state(STMT_STATE_CURSOR_OPEN));
+                assert!(!state.error_result);
+                assert!(state.diag_records.iter().any(|d| d.native_error == 8134));
+            }
+            assert_eq!(dbc.inner.lock().unwrap().wire.statement_owner(), None);
+            assert_eq!(
+                sql_exec_direct_w_safe(handles.stmt, stmt, "SELECT 1".to_string()),
+                SQL_SUCCESS
+            );
+        }
+    }
+
+    /// A statement inside `EXEC` fails while a later one is still running.
+    /// msodbcsql 18.07.0001 reports the error after its short look-ahead, and
+    /// the next SQLMoreResults reaches the later result. The look-ahead must
+    /// neither wait for that statement nor abandon it, whether SQLExecDirect or
+    /// SQLMoreResults meets the failure.
+    #[test]
+    fn a_delayed_procedure_tail_is_left_for_more_results() {
+        use crate::api::more_results::sql_more_results;
+        use crate::api::odbc_types::{SQL_ERROR, SQL_NO_DATA, SQL_SUCCESS};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_in_proc_more, done_more_select_with_count, done_proc_no_more,
+            int_columns, return_status, sql_error, tds_client_pausing_before,
+        };
+
+        for earlier_result in [false, true] {
+            let mut tokens = Vec::new();
+            let mut rowsets = Vec::new();
+            if earlier_result {
+                tokens.extend([col_metadata(int_columns(1)), done_more_select_with_count(1)]);
+                rowsets.push(vec![vec![841]]);
+            }
+            let pause_before = tokens.len() + 2;
+            tokens.extend([
+                sql_error(50000, 16, "review842_first"),
+                done_in_proc_more(),
+                col_metadata(int_columns(1)),
+                done_in_proc_more(),
+                return_status(0),
+                done_proc_no_more(),
+            ]);
+            rowsets.push(vec![vec![842]]);
+            let handles = TestHandles::with_env_dbc_stmt();
+            handles.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_pausing_before(tokens, rowsets, pause_before));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+
+            let rc = sql_exec_direct_w_safe(handles.stmt, stmt, "EXEC('...')".to_string());
+            if earlier_result {
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
+            } else {
+                assert_eq!(rc, SQL_ERROR);
+            }
+            assert!(
+                stmt.inner
+                    .lock()
+                    .unwrap()
+                    .diag_records
+                    .iter()
+                    .any(|d| d.native_error == 50000)
+            );
+            assert_eq!(
+                dbc.inner.lock().unwrap().wire.statement_owner(),
+                Some(handles.stmt)
+            );
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
+            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+            assert_eq!(dbc.inner.lock().unwrap().wire.statement_owner(), None);
+        }
+    }
+
+    /// A mapped warning that arrives before a mapped error has the same
+    /// priority, so only the arrival order the client records keeps it first,
+    /// as msodbcsql reports them.
+    #[test]
+    fn equal_priority_diagnostics_keep_their_arrival_order() {
+        use crate::api::get_diag::sql_get_diag_rec_w;
+        use crate::api::odbc_types::{SQL_ERROR, SQL_HANDLE_STMT, SQL_NO_DATA, SqlInteger};
+        use crate::handles::dbc::DbcHandle;
+        use mssql_tds::test_client_support::{
+            done_no_more, info, sql_error, tds_client_from_tokens,
+        };
+
+        let handles = TestHandles::with_env_dbc_stmt();
+        handles.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .put_client_for_test(tds_client_from_tokens(vec![
+                info(
+                    8153,
+                    10,
+                    "Warning: Null value is eliminated by an aggregate.",
+                ),
+                sql_error(8134, 16, "Divide by zero error encountered."),
+                done_no_more(),
+            ]));
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        assert_eq!(
+            sql_exec_direct_w_safe(handles.stmt, stmt, "SELECT 1/0".to_string()),
+            SQL_ERROR
+        );
+
+        let mut natives = Vec::new();
+        for record in 1.. {
+            let mut native: SqlInteger = 0;
+            let rc = unsafe {
+                sql_get_diag_rec_w(
+                    SQL_HANDLE_STMT,
+                    handles.stmt,
+                    record,
+                    std::ptr::null_mut(),
+                    &mut native,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc == SQL_NO_DATA {
+                break;
+            }
+            natives.push(native);
+        }
+        assert_eq!(natives, [8153, 8134]);
     }
 
     /// `SQL_ATTR_QUERY_TIMEOUT` must actually bound the wait for a response,
@@ -740,7 +1710,7 @@ mod tests {
     /// blocked server-side (e.g. behind another session's row lock).
     ///
     /// Drives the real `SQLExecDirectW` code path (`claim_connection`,
-    /// `begin_transaction_if_manual`, the elapsed-time deduction, and the
+    /// `apply_statement_options`, the elapsed-time deduction, and the
     /// final `execute`) against a real `TdsClient` connected to a mock TDS
     /// server that holds its response for `RESPONSE_DELAY` — far longer than
     /// the statement's configured timeout. Reverting the timeout wiring back
@@ -796,7 +1766,7 @@ mod tests {
     }
 
     /// `SQL_ATTR_QUERY_TIMEOUT` must also bound the implicit transaction begin
-    /// `begin_transaction_if_manual` sends before the statement itself when
+    /// `apply_statement_options` sends before the statement itself when
     /// the connection is in manual-commit mode — mirroring msodbcsql's
     /// `CheckOptions`/`ExecTMRImmediate` (`sqlccmd.cpp:10572-10585`), which
     /// passes the statement's own query timeout to that TM request. Unlike
@@ -804,7 +1774,7 @@ mod tests {
     /// delays the query response), this delays only the server's answer to
     /// the Begin request, via the mock server's reserved
     /// `TM_BEGIN_DELAY_KEY`, so it fails if the timeout wiring into
-    /// `begin_transaction_if_manual` regresses even though the query step
+    /// `apply_statement_options` regresses even though the query step
     /// itself is untouched.
     #[test]
     fn exec_direct_query_timeout_bounds_a_delayed_implicit_transaction_begin() {
@@ -826,7 +1796,7 @@ mod tests {
             crate::test_support::connect_mock_server(dbc, SELECT_SQL, QueryResponse::select_one());
         mock_server.set_tm_begin_delay(BEGIN_DELAY);
         // Manual-commit mode with no transaction open yet is what makes
-        // `begin_transaction_if_manual` send a real Begin request instead of
+        // `apply_statement_options` send a real Begin request instead of
         // returning immediately.
         dbc.inner.lock().unwrap().autocommit = false;
 
@@ -852,6 +1822,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unprepare_and_begin_exhaust_budget_before_textsize() {
+        use crate::handles::DbcHandle;
+        use crate::test_support::{arm_pending_unprepare, connect_mock_server};
+        use mssql_mock_tds::QueryResponse;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let server =
+            connect_mock_server(dbc, "SET TEXTSIZE 8000", QueryResponse::new(vec![], vec![]));
+        // Neither request exhausts the one-second timeout by itself.
+        let delay = Duration::from_millis(600);
+        server.set_rpc_delay(delay);
+        server.set_tm_begin_delay(delay);
+        arm_pending_unprepare(dbc, stmt);
+        dbc.inner.lock().unwrap().autocommit = false;
+        stmt.inner.lock().unwrap().query_timeout = 1;
+        stmt.max_length.store(8000, Ordering::Relaxed);
+
+        assert_eq!(
+            SQL_ERROR,
+            sql_exec_direct_w_safe(h.stmt, stmt, "SELECT 1".into())
+        );
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"HYT00"
+        );
+        let state = dbc.inner.lock().unwrap();
+        assert!(state.local_tran_started);
+        assert_eq!(
+            state.applied_max_length,
+            Some(0),
+            "SET TEXTSIZE must not run"
+        );
+    }
+
     /// SQL Server compiles variable assignment as a SQLSELECT command carrying
     /// DONE_COUNT. `SQLExecDirect` must skip past it and open the following row
     /// set, so an immediate `SQLFetch` succeeds instead of failing with 24000.
@@ -872,7 +1881,7 @@ mod tests {
             col_metadata(int_columns(1)),
             done_no_more(),
         ]);
-        dbc.inner.lock().unwrap().client = Some(client);
+        dbc.inner.lock().unwrap().wire.put_client_for_test(client);
 
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let ret = sql_exec_direct_w_safe(
@@ -909,7 +1918,7 @@ mod tests {
         ]);
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
+            ds.wire.put_client_for_test(client);
         }
 
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
@@ -942,7 +1951,7 @@ mod tests {
         let client = tds_client_from_tokens(vec![col_metadata_empty()]);
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
+            ds.wire.put_client_for_test(client);
         }
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         {
@@ -962,20 +1971,16 @@ mod tests {
     /// **Blocking, found in review**: `finish_execute`'s pure-DML branch (no
     /// result set, wire fully drained) was the only one of its three
     /// terminal branches that did not reset `result_set_exhausted`,
-    /// `batch_exhausted`, `pending_fetch_error`, and `pending_fetch_info` —
-    /// the sibling "statement-wise navigation" and "row-returning" branches
-    /// both do. Reusing a statement handle for a pure-DML re-execute after
-    /// those were left stale by a previous query (e.g. a zero-row fetch that
-    /// exhausted the whole batch and stashed a trailing INFO message) let
-    /// that stale state leak forward: `SQLMoreResults`'s `batch_exhausted`
-    /// fast path would post the *previous* query's INFO message — and a
-    /// stale `pending_fetch_error` would fail — as if they belonged to the
-    /// brand new query.
+    /// `batch_exhausted` and `pending_fetch_error` — the sibling
+    /// "statement-wise navigation" and "row-returning" branches both do.
+    /// Reusing a statement handle for a pure-DML re-execute after those were
+    /// left stale by a previous query could fast-path `SQLMoreResults` or
+    /// surface the previous query's deferred error against the new query.
     #[test]
-    fn exec_direct_pure_dml_clears_stale_exhausted_and_pending_info() {
+    fn exec_direct_pure_dml_clears_stale_exhausted_and_pending_error() {
         use crate::api::odbc_types::SQL_SUCCESS;
         use crate::handles::dbc::DbcHandle;
-        use mssql_tds::error::{Error as TdsError, SqlInfoMessage};
+        use mssql_tds::error::Error as TdsError;
         use mssql_tds::test_client_support::{done_no_more, tds_client_from_tokens};
 
         let h = TestHandles::with_env_dbc_stmt();
@@ -986,26 +1991,16 @@ mod tests {
         let client = tds_client_from_tokens(vec![done_no_more()]);
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
+            ds.wire.put_client_for_test(client);
         }
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         {
             let mut ss = stmt.inner.lock().unwrap();
-            // As if a previous query's zero-row fetch exhausted the whole
-            // batch and stashed a trailing INFO message and error
-            // (release_busy_if_row_exhausted), left over on the reused handle.
+            // As if a previous query's read-ahead exhausted the whole batch
+            // and left a deferred error on the reused handle.
             ss.result_set_exhausted = true;
             ss.batch_exhausted = true;
             ss.pending_fetch_error = Some(TdsError::ProtocolError("stale".to_string()));
-            ss.pending_fetch_info = vec![SqlInfoMessage {
-                message: "previous query's PRINT output".to_string(),
-                state: 1,
-                class: 0,
-                number: 0,
-                server_name: None,
-                proc_name: None,
-                line_number: None,
-            }];
         }
 
         let ret = sql_exec_direct_w_safe(h.stmt, stmt, "UPDATE t1 SET x = 1".to_string());
@@ -1018,9 +2013,183 @@ mod tests {
             "must not fast-path this new query's SQLMoreResults to SQL_NO_DATA"
         );
         assert!(ss.pending_fetch_error.is_none());
-        assert!(
-            ss.pending_fetch_info.is_empty(),
-            "the previous query's INFO message must not leak onto the new query"
-        );
+    }
+
+    mod value_binding {
+        use super::*;
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SLONG, SQL_DATA_AT_EXEC, SQL_INTEGER, SQL_NEED_DATA, SQL_NO_DATA,
+            SQL_PARAM_INPUT, SQL_PARAM_OUTPUT, SQL_SUCCESS, SQL_VARBINARY, SqlLen, SqlSmallInt,
+        };
+        use crate::handles::dbc::DbcHandle;
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            ScriptedToken, done_no_more, int_columns, return_value,
+            tds_client_from_tokens_capturing,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+        use std::sync::{Arc, Mutex};
+
+        /// Zero-length name, status NONE, INTN(4).
+        const UNNAMED_INT_7: [u8; 9] = [0x00, 0x00, 0x26, 0x04, 0x04, 7, 0, 0, 0];
+        const UNNAMED_INT_8: [u8; 9] = [0x00, 0x00, 0x26, 0x04, 0x04, 8, 0, 0, 0];
+        /// Length byte of a B_VARCHAR `@P` name, then `@P` in UTF-16LE.
+        const NAMED_P: [u8; 5] = [0x03, b'@', 0, b'P', 0];
+
+        fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+            haystack.windows(needle.len()).any(|w| w == needle)
+        }
+
+        fn bind_int(
+            stmt: SqlHandle,
+            ordinal: u16,
+            io_type: SqlSmallInt,
+            value: &mut i32,
+            length: &mut SqlLen,
+        ) {
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter(
+                        stmt,
+                        ordinal,
+                        io_type,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        std::ptr::from_mut(value).cast(),
+                        4,
+                        length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+        }
+
+        fn connect(h: &TestHandles, tokens: Vec<ScriptedToken>) -> Arc<Mutex<Vec<u8>>> {
+            h.mark_dbc_connected();
+            let (client, sent) = tds_client_from_tokens_capturing(tokens);
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            dbc.inner.lock().unwrap().wire.put_client_for_test(client);
+            sent
+        }
+
+        /// msodbcsql sends `sp_executesql` user values unnamed
+        /// (`AddRPCUserParameters`); the declaration keeps `@P1..@Pn`.
+        #[test]
+        fn exec_direct_sends_parameter_values_unnamed() {
+            let h = TestHandles::with_env_dbc_stmt();
+            let sent = connect(&h, vec![done_no_more()]);
+            let (mut first, mut second) = (7, 8);
+            let (mut first_length, mut second_length) = (4, 4);
+            bind_int(h.stmt, 1, SQL_PARAM_INPUT, &mut first, &mut first_length);
+            bind_int(h.stmt, 2, SQL_PARAM_INPUT, &mut second, &mut second_length);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+
+            let ret = sql_exec_direct_w_safe(h.stmt, stmt, "SELECT ?, ?".to_string());
+
+            assert_eq!(ret, SQL_SUCCESS);
+            let bytes = sent.lock().unwrap();
+            assert!(contains(&bytes, &[0xFF, 0xFF, 10, 0]), "sp_executesql");
+            assert!(contains(&bytes, &UNNAMED_INT_7));
+            assert!(contains(&bytes, &UNNAMED_INT_8));
+            assert!(!contains(&bytes, &NAMED_P));
+        }
+
+        /// SQL Server returns an unnamed output with an empty name and its RPC
+        /// ordinal (`@stmt` and `@params` are 0 and 1). It must still reach the
+        /// application's buffer.
+        #[test]
+        fn exec_direct_binds_an_unnamed_output_value() {
+            let h = TestHandles::with_env_dbc_stmt();
+            connect(
+                &h,
+                vec![
+                    return_value(ReturnValue {
+                        param_ordinal: 2,
+                        param_name: String::new(),
+                        value: ColumnValues::Int(73),
+                        column_metadata: Box::new(int_columns(1).remove(0)),
+                        status: ReturnValueStatus::OutputParam,
+                    }),
+                    done_no_more(),
+                ],
+            );
+            let (mut output, mut input) = (-1, 7);
+            let (mut output_length, mut input_length) = (-1, 4);
+            bind_int(h.stmt, 1, SQL_PARAM_OUTPUT, &mut output, &mut output_length);
+            bind_int(h.stmt, 2, SQL_PARAM_INPUT, &mut input, &mut input_length);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+
+            let ret = sql_exec_direct_w_safe(h.stmt, stmt, "SET ? = ? + 66".to_string());
+
+            assert_eq!(ret, SQL_SUCCESS);
+            while unsafe { crate::api::more_results::sql_more_results(h.stmt) } != SQL_NO_DATA {}
+            assert_eq!(output, 73);
+            assert_eq!(output_length, 4);
+        }
+
+        /// Values are sent and declared in bound order, unnamed.
+        #[test]
+        fn exec_direct_with_data_at_execution_sends_values_unnamed_in_bound_order() {
+            let h = TestHandles::with_env_dbc_stmt();
+            let sent = connect(&h, vec![done_no_more()]);
+            let mut token = 1_i32;
+            let mut streamed_length = SQL_DATA_AT_EXEC;
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_BINARY,
+                        SQL_VARBINARY,
+                        0,
+                        0,
+                        std::ptr::from_mut(&mut token).cast(),
+                        0,
+                        &mut streamed_length,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let mut second = 7;
+            let mut second_length = 4;
+            bind_int(h.stmt, 2, SQL_PARAM_INPUT, &mut second, &mut second_length);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+
+            let ret = sql_exec_direct_w_safe(h.stmt, stmt, "SELECT ?, ?".to_string());
+            assert_eq!(ret, SQL_NEED_DATA);
+            let mut value_ptr = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { crate::api::param_data::sql_param_data(h.stmt, &mut value_ptr) },
+                SQL_NEED_DATA
+            );
+            let mut chunk = [1u8, 2];
+            assert_eq!(
+                unsafe { crate::api::put_data::sql_put_data(h.stmt, chunk.as_mut_ptr().cast(), 2) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::param_data::sql_param_data(h.stmt, &mut value_ptr) },
+                SQL_SUCCESS
+            );
+
+            let bytes = sent.lock().unwrap();
+            let position = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle);
+            let utf16 = |text: &str| -> Vec<u8> {
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            };
+            let first = position(&utf16("@P1 ")).expect("@P1 declared");
+            let second = position(&utf16(",@P2 int")).expect("@P2 declared");
+            assert!(first < second, "declared in bound order");
+            let streamed =
+                position(&[0x00, 0x00, 0xA5, 0xFF, 0xFF]).expect("unnamed streamed header");
+            let value = position(&UNNAMED_INT_7).expect("unnamed @P2 value");
+            assert!(streamed < value, "sent in bound order");
+            assert!(!contains(&bytes, &NAMED_P));
+        }
     }
 }

@@ -1,16 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+mod alias_types;
 pub(crate) mod alloc_handle;
 mod attributes;
 mod bind_col;
 mod bind_param;
 mod cancel;
 mod catalog;
+pub(crate) mod catalog_procedure;
 mod close_cursor;
 mod col_attribute;
 mod connect;
 mod current_catalog;
+mod dae_tvp;
+mod data_classification;
+mod database_read_only;
 mod describe_col;
 mod describe_param;
 mod disconnect;
@@ -43,6 +48,7 @@ mod param_data;
 mod prepare;
 mod put_data;
 mod row_count;
+mod secondary_lookup;
 pub(crate) mod set_connect_attr;
 pub(crate) mod set_desc_field;
 mod set_desc_rec;

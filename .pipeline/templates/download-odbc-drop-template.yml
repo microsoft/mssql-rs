@@ -1,0 +1,17 @@
+steps:
+  - bash: |
+      set -euo pipefail
+      if [[ ! "$ODBC_ARTIFACT_NAME" =~ ^Odbc_(Linux|Musl|glibc228)_(x64|arm64)_[0-9]+_[0-9]+$ ]]; then
+        echo "##vso[task.logissue type=error]Invalid or missing ODBC artifact name: '$ODBC_ARTIFACT_NAME'"
+        exit 1
+      fi
+    displayName: Validate ODBC artifact name
+    env:
+      ODBC_ARTIFACT_NAME: $(odbcArtifactName)
+
+  - task: DownloadPipelineArtifact@2
+    displayName: Download ODBC drop
+    inputs:
+      buildType: current
+      artifactName: $(odbcArtifactName)
+      targetPath: '$(Pipeline.Workspace)/odbc-drop'

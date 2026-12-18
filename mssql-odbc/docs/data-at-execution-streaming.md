@@ -21,21 +21,32 @@ SQLParamData    → SQL_NEED_DATA  (if more DAE params) or SQL_SUCCESS (done)
 
 ## Supported Types
 
-Streamability is decided by the **C type** alone. The bound SQL type is not
-consulted: every streamed parameter is declared `varchar(max)`,
-`nvarchar(max)`, or `varbinary(max)` on the wire, and the server converts to the
-column's own type on assignment.
+The bound **SQL type** determines whether data streams as PLP chunks or is
+buffered for conversion. `SQL_C_CHAR`, `SQL_C_WCHAR`, and `SQL_C_BINARY` are
+accepted according to the parameter conversion matrix. Character transcoding
+retains incomplete encoded units between chunks.
 
-| C Type         | Declared as        | Wire encoding    |
-|----------------|--------------------|------------------|
-| `SQL_C_CHAR`   | `varchar(max)`     | UTF-8 bytes      |
-| `SQL_C_WCHAR`  | `nvarchar(max)`    | UTF-16LE bytes   |
-| `SQL_C_BINARY` | `varbinary(max)`   | raw bytes        |
+| SQL type | Default declaration | PLP payload |
+|----------|---------------------|-------------|
+| `SQL_VARCHAR` / `SQL_WVARCHAR` / `SQL_VARBINARY` | Bounded type, or MAX at `ColumnSize=0` | Corresponding MAX type |
+| `SQL_LONGVARCHAR` | `text` | `varchar(max)` |
+| `SQL_WLONGVARCHAR` | `ntext` | `nvarchar(max)` |
+| `SQL_LONGVARBINARY` | `image` | `varbinary(max)` |
+| `SQL_SS_XML` / `SQL_SS_UDT` | XML / declared UDT | XML / UDT PLP |
 
-So the fixed-width SQL types (`SQL_CHAR`, `SQL_WCHAR`, `SQL_BINARY`) stream just
-as the MAX ones do, as do `SQL_VARCHAR` / `SQL_WVARCHAR` / `SQL_VARBINARY` and
-their `LONG` variants — any SQL type the conversion matrix pairs with one of the
-three C types above.
+`LongAsMax=Yes` changes LONG declarations to their MAX equivalents, not their
+streaming strategy or `ColumnSize` bounds. The option is captured when execution
+starts so deferred, buffered parameters use the same policy. Fixed-width SQL
+types such as `SQL_CHAR`, `SQL_WCHAR`, and `SQL_BINARY` are buffered for ordinary
+conversion rather than sent with an incompatible PLP header. When a streamable
+DAE parameter comes before a buffered scalar DAE parameter, it streams in place;
+the RPC pauses at the later parameter until its chunks have been collected and
+converted. If the first DAE parameter is buffered, or a later buffered TVP
+requires deferred execution, the sequence is still collected before the RPC
+opens.
+
+Bounded variable declarations are narrowed only where their length can be
+enforced; legacy type selection does not depend on that narrowing guard.
 
 Other C types (numeric, date/time) and Always Encrypted parameters are not yet
 supported via DAE — use the normal bound-value path for those.
@@ -49,12 +60,13 @@ Set `StrLen_or_IndPtr` to point to a `SQLLEN` whose value is:
 - `SQL_DATA_AT_EXEC` — the data will be supplied via `SQLPutData`, with no
   declared total length.
 - `SQL_LEN_DATA_AT_EXEC(length)` — same, but declares the total byte count.
-  This driver **enforces** the declaration: the bytes accumulated across the
+  For a positive `length`, this driver **enforces** the declaration: the bytes accumulated across the
   parameter's `SQLPutData` calls must equal `length` exactly. Over-sending
   fails the offending `SQLPutData` and under-sending fails the `SQLParamData`
   that closes the parameter, both with `22026` (string data, length mismatch),
   and both abandon the execution. Pass `SQL_DATA_AT_EXEC` when the total is not
-  known up front.
+  known up front. A zero declared byte count is also treated as unspecified;
+  it is separate from the binding's `ColumnSize`.
 
 The `ParameterValuePtr` field is used as an opaque application token: it is
 written to `*ValuePtrPtr` by `SQLParamData` so the application can identify
@@ -108,7 +120,7 @@ SQLPrepare(hstmt, "INSERT INTO docs(content) VALUES (?)", SQL_NTS);
 SQLBindParameter(
     hstmt,
     1, SQL_PARAM_INPUT,
-    SQL_C_CHAR, SQL_LONGVARCHAR,
+    SQL_C_CHAR, SQL_VARCHAR,
     0, 0,
     token,          /* ParameterValuePtr — returned by SQLParamData */
     0,
@@ -146,7 +158,7 @@ SQLPrepare(hstmt, "INSERT INTO docs(name, body) VALUES (?, ?)", SQL_NTS);
 SQLBindParameter(hstmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
                  0, 0, name_buf, sizeof(name_buf), &ind_name);
 /* @P2 = body — data-at-execution */
-SQLBindParameter(hstmt, 2, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_LONGVARCHAR,
+SQLBindParameter(hstmt, 2, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
                  0, 0, body_token, 0, &ind_body);
 
 rc = SQLExecute(hstmt);   /* → SQL_NEED_DATA */
@@ -159,9 +171,9 @@ rc = SQLExecute(hstmt);   /* → SQL_NEED_DATA */
 
 When DAE parameters are detected, the entry point calls into the TDS client
 with the full parameter list (materialized params carry real values; DAE params
-carry `data_at_exec()` placeholders). This writes the RPC header plus all
-non-DAE parameters, then suspends the message in the `StreamedWriteState`
-machine.
+carry `data_at_exec()` placeholders). This writes the RPC header plus the
+parameters before the first DAE one, then suspends the message in the
+`StreamedWriteState` machine.
 
 Which RPC that is depends on the entry point, and streaming does not change the
 choice:
@@ -180,17 +192,39 @@ whether the statement is prepared and treats DAE as orthogonal, parking a
 half-written `sp_prepexec` / `sp_execute` RPC the same way this driver does.
 `SQLExecDirect` has no plan to preserve, so it stays on ad-hoc `sp_executesql`.
 
-Because `sp_prepexec` returns its `@handle` as a RETURNVALUE that trails the
-result set, the statement id is claimed when the message is parked rather than
-when it completes. A sequence that is cancelled or fails never produces the
-handle, so `cancel_streamed_write` and `abort_streamed_write` disarm the pending
-capture; leaving it armed would divert an unrelated RPC's first return value
-into the handle map.
+`sp_prepexec` returns its `@handle` as a RETURNVALUE that trails the result set.
+The client reserves an id while building the request but assigns it to the
+statement only when the complete message is sent, before reading the response.
+The same boundary consumes the orphan carried in the by-reference `@handle`
+and removes its cached encryption metadata. Cancelling the parked request
+retains the orphan without leaving an inert statement id that could overwrite
+it on the next rebind. `cancel_streamed_write` and `abort_streamed_write` disarm
+the pending capture; leaving it armed would divert an unrelated RPC's first
+return value into the handle map.
 
 `SQLPutData` calls `TdsClient::write_streamed_chunk` (or
-`write_streamed_null`). `SQLParamData` calls `TdsClient::end_streamed_param`
-which writes the PLP terminator and either opens the next parameter's header
-or finalises and sends the packet.
+`write_streamed_null`). `SQLParamData` calls
+`TdsClient::end_execute_prepared_param` with the sequence's plan and orphan, or
+`end_streamed_param` for an ad-hoc request. Both write the PLP terminator, then
+the bound parameters up to the next DAE one, and either open that parameter's
+header or finalise and send the packet.
+Prepared ownership is restored to the sequence even on error: a final packet
+may reach the server before a timeout or response error is reported.
+
+### Table-Valued Parameters
+
+A TVP supplied at execution is a streamed table parameter
+(`RpcParameter::data_at_exec_table`) whose header and column metadata go out
+when the request reaches it. `dae_tvp.rs` then walks its tokens: bound cells are
+converted and written in short runs with `write_streamed_tvp_cells`; a DAE cell
+of an unbounded same-family MAX column is opened with `begin_streamed_tvp_cell`,
+receives `SQLPutData` chunks through `write_streamed_chunk`, and closes with
+`end_streamed_tvp_cell`; other DAE cells are collected and converted at close,
+like the materialized table. A zero row-control count, or the cursor leaving a
+fixed-row table, closes it with `end_streamed_param`. Tokens behind the cursor
+are discarded as each refilled batch begins. A table that must wait for a later
+buffered parameter is collected and materialized by `rebuild_deferred_params`
+instead (see [Driver Guide](driver-guide.md)).
 
 ### Parameter Order
 
@@ -199,14 +233,14 @@ with ordinary bound parameters. `build_named_params` decides per marker,
 so a `SELECT ? + ? + ?` with only the middle parameter streamed is supported
 (`DataAtExecutionInterleavesWithBoundParams` covers exactly that).
 
-Both streamed entry points emit materialized parameters ahead of streamed ones,
-on the wire and in the `@params` declaration where there is one. This is
-invisible to the application, because `build_named_params` names every parameter
-`@P{n}`: `@P2` in the SQL text resolves to the `@P2` that was sent regardless of
-position, and that holds for `sp_execute` against a cached plan just as it does
-for `sp_executesql`. The partition is order-stable, so the k-th entry in the
-parked DAE list still identifies the k-th streamed parameter and the
-`SQLParamData` token sequence follows ascending parameter number.
+Both streamed entry points send and declare every parameter in bound order, as
+msodbcsql's `AddRPCUserParameters` does: a bound parameter after a DAE one is
+written when that DAE value closes. Values are unnamed and bind by ordinal, so
+a later `sp_execute` or parameter array against the plan binds correctly
+(AB#50084). The `SQLParamData` token sequence follows ascending parameter
+number. A buffered scalar DAE value following a streamed value has its target
+SQL declaration written from the execute-time binding metadata; its converted
+value is inserted only when its token closes.
 
 ### State Lifecycle
 
@@ -218,19 +252,24 @@ parked DAE list still identifies the k-th streamed parameter and the
 | After final `SQLParamData` completes | `EXEC_CONTEXT` (cursor) or idle |
 | On error | all flags cleared, connection returns to idle |
 
-The `TdsClient` is held in the statement's `StmtState::dae` alongside the
-prepared plan and orphaned handle the sequence suspended. The DBC's `client`
-field is `None` and `active_stmt` is set to prevent concurrent access from other
-statements.
+The wire lease (the checked-out `TdsClient`) is held in the statement's
+`StmtState::dae` alongside the prepared plan and orphaned handle the sequence
+suspended. The DBC's wire stays checked out and reserved by the statement, so
+other statements see the connection as busy.
 
 ### Error Recovery
 
-If `write_streamed_chunk`, `write_streamed_null`, or `end_streamed_param`
-fails, `TdsClient::abort_streamed_write` is called internally (which closes
-the transport). The ODBC layer:
+Write failures end the streamed request. A failure while closing a parameter
+retracts an incomplete message where possible; an unrecoverable write or
+response failure closes the transport. A server error answering the completed
+request, such as a TVP that does not match its table type, is read like any
+response and keeps the session, as it does for a materialized execute. Usage
+errors leave the stream available for correction or cancellation. For errors
+propagated to the application, the ODBC layer:
 
 1. Clears all DAE state (`take_dae`).
-2. Writes the prepared plan back so `SQLExecute` can be retried.
+2. Restores the prepared plan and any unconsumed orphan so `SQLExecute` can be
+   retried, including when `end_execute_prepared_param` failed after sending.
 3. Returns the client to idle and posts the TDS error.
 
 The application receives `SQL_ERROR` with an appropriate diagnostic.
@@ -267,6 +306,28 @@ retractable.
 The same path unwinds a sequence the driver rejects (`22026`, `HY020`,
 `HY010`), so a misused API call does not cost the application its connection
 either.
+
+Cross-thread cancellation also covers an active `SQLPutData` or `SQLParamData`.
+The interrupted call owns cleanup and reports `HY008`; SQLCancel signals first
+and waits for its final client/state hand-back. Calls which only buffer data or
+advance to the next parameter still observe cancellation before publishing
+completion, so they cannot leave a cancelled sequence parked in Need Data.
+An existing call error keeps its diagnostic while cancellation releases DAE.
+
+A packet write already in progress is allowed to finish within the cancellation
+budget. Cleanup then discards an unsent request, withdraws a partially sent
+request with `EOM | IGNORE`, or sends ATTENTION for a complete request. If the
+packet cannot finish, the driver retires the transport without writing IGNORE,
+ATTENTION, or TLS shutdown onto an uncertain record.
+
+`SQL_ATTR_CONNECTION_TIMEOUT` selects the cancellation budget in seconds;
+zero uses msodbcsql's 120-second default. Explicit cancellation reads the current
+attribute, including changes after execution started. The deadline is shared
+by pending-packet completion and subsequent withdrawal/acknowledgement, rather
+than restarted at each phase. Query-timeout cleanup uses the same configured
+budget without changing the query timeout itself. Non-ODBC TDS callers that
+do not configure a cancellation budget retain the existing defaults. This does
+not implement the attribute as a general network-I/O timeout.
 
 ## Limitations (Phase 1)
 

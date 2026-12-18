@@ -40,16 +40,50 @@ use crate::conversion::numeric::{
 use mssql_tds::datatypes::column_values::{
     ColumnValues, SqlDate, SqlDateTime2, SqlDateTimeOffset, SqlTime,
 };
-use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
 
-/// Decodes a character column without the panicking paths in
-/// `SqlString::to_utf8_string` (its UTF-8 branch unwraps); the UTF-16 and LCID
-/// branches decode through `encoding_rs`, which substitutes replacement
-/// characters rather than failing.
-pub(crate) fn sql_string_to_text(s: &SqlString) -> Option<String> {
-    match s.encoding_type() {
-        EncodingType::Utf8 => String::from_utf8(s.bytes.clone()).ok(),
-        _ => Some(s.to_utf8_string()),
+use super::client_encoding::ClientEncoding;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextOutput {
+    pub(crate) encoding: ClientEncoding,
+    pub(crate) warn_on_loss: bool,
+}
+
+impl TextOutput {
+    pub(crate) const UTF8: Self = Self {
+        encoding: ClientEncoding::UTF8,
+        warn_on_loss: false,
+    };
+
+    pub(crate) fn can_copy_utf8(self, bytes: &[u8]) -> bool {
+        self.encoding.is_utf8() || (self.encoding.is_ascii_compatible() && bytes.is_ascii())
+    }
+
+    /// Counts loss only where encoded characters overlap the delivered byte range.
+    pub(crate) fn range_has_loss(
+        self,
+        text: &str,
+        offset: usize,
+        length: usize,
+    ) -> Result<bool, ConvError> {
+        if length == 0 {
+            return Ok(false);
+        }
+        let end = offset.saturating_add(length);
+        let mut written = 0_usize;
+        let mut scalar = [0; 4];
+        for ch in text.chars() {
+            let encoded = self.encoding.encode(ch.encode_utf8(&mut scalar))?;
+            let next = written.saturating_add(encoded.bytes.len());
+            if next > offset && written < end && encoded.had_loss {
+                return Ok(true);
+            }
+            written = next;
+            if written >= end {
+                break;
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -141,7 +175,7 @@ fn numeric_source(value: &ColumnValues) -> Result<NumericSource, ConvError> {
 /// text that is not a number (`22018`) and digits that overflow (`22003`).
 fn numeric_source_or_parse(value: &ColumnValues) -> Result<NumericSource, ConvError> {
     if let ColumnValues::String(s) = value {
-        let text = sql_string_to_text(s).ok_or(ConvError::InvalidCharacterValue)?;
+        let text = s.to_utf8_string();
         return parse_numeric_text(&text);
     }
     numeric_source(value)
@@ -511,8 +545,7 @@ pub(crate) unsafe fn convert_datetime_c(
     let p = match value {
         // A character column must hold a valid literal for the target.
         ColumnValues::String(s) => {
-            let text = sql_string_to_text(s).ok_or(ConvError::InvalidCharacterValue)?;
-            parse_datetime_literal(&text).ok_or(ConvError::InvalidCharacterValue)?
+            parse_datetime_literal(&s.to_utf8_string()).ok_or(ConvError::InvalidCharacterValue)?
         }
         // A date/time C target for a non-temporal column is illegal.
         _ => extract_datetime_parts(value)?,
@@ -679,6 +712,7 @@ pub(crate) fn format_datetime_parts(p: &DateTimeParts) -> String {
 mod tests {
     use super::*;
     use crate::api::odbc_types::SqlPointer;
+    use mssql_tds::datatypes::sql_string::SqlString;
 
     mod memory_safety {
         use super::*;
@@ -1741,22 +1775,36 @@ mod tests {
         assert_eq!(err, ConvError::InvalidCharacterValue);
     }
 
-    /// Digits that overflow `f64` are out of range, not unparseable text.
-    /// `f64::from_str` folds both into `Ok(inf)`, so they have to be split.
     #[test]
-    fn overflowing_numeric_text_is_out_of_range() {
-        let mut out: f64 = 0.0;
-        let mut ind: SqlLen = 0;
-        let err = unsafe {
-            convert_float_c(
-                &utf8_col("1e400"),
-                SQL_C_DOUBLE,
-                (&mut out as *mut f64).cast(),
-                &mut ind,
-            )
+    fn numeric_text_range_errors_leave_outputs_unchanged() {
+        for text in ["1e400", "1e-999", "-1e-999"] {
+            for target in [SQL_C_DOUBLE, SQL_C_FLOAT] {
+                let mut out = [0xa5u8; 8];
+                let mut ind: SqlLen = -999;
+                let result = unsafe {
+                    convert_float_c(&utf8_col(text), target, out.as_mut_ptr().cast(), &mut ind)
+                };
+                if cfg!(windows) && text != "1e400" {
+                    assert_eq!(result, Ok(ConvOk::Exact));
+                    let (value, width) = if target == SQL_C_DOUBLE {
+                        (f64::from_ne_bytes(out), 8)
+                    } else {
+                        assert_eq!(&out[4..], &[0xa5; 4]);
+                        (
+                            f64::from(f32::from_ne_bytes(out[..4].try_into().unwrap())),
+                            4,
+                        )
+                    };
+                    assert_eq!(value, 0.0);
+                    assert_eq!(value.is_sign_negative(), text.starts_with('-'));
+                    assert_eq!(ind, width);
+                } else {
+                    assert_eq!(result, Err(ConvError::OutOfRange), "{text}: {target}");
+                    assert_eq!(out, [0xa5; 8]);
+                    assert_eq!(ind, -999);
+                }
+            }
         }
-        .unwrap_err();
-        assert_eq!(err, ConvError::OutOfRange);
     }
 
     /// Character text that parses as a different temporal shape is bad text for

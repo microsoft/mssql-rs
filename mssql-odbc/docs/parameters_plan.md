@@ -1,7 +1,7 @@
 # Parameterized execution - `SQLBindParameter` / `SQLExecute` / `SQLExecDirect`
 
 Status, behavior, and known gaps for parameterized prepared-statement execution
-in the ODBC Driver 18 (Rust). Updated 2026-09-01.
+in the ODBC Driver 18 (Rust). Updated 2026-09-24.
 
 ---
 
@@ -30,18 +30,20 @@ transparent reconnects.
   as that call's in/out `@handle`, so the server drops the old plan and prepares
   the new one in one round trip. `SQLExecDirect` supersede and
   `SQLFreeHandle(STMT)` use standalone `sp_unprepare` because they have no
-  `sp_prepexec` on which to piggyback. A data-at-execution execute also declines
-  to piggyback even though it does run `sp_prepexec`: the request stays open for
-  the whole `SQLPutData` sequence and may be cancelled before it reaches the
-  server, so evicting the superseded handle at build time could leak the plan
-  until disconnect. It rides along with the parked state instead.
-- **`sp_prepexec` failure ownership** - the pending handle remains in ODBC
+  `sp_prepexec` on which to piggyback. A data-at-execution `sp_prepexec` also
+  piggybacks: its orphan stays owned by the parked sequence until the complete
+  message is sent. Cancellation restores the orphan without assigning a new
+  statement identity. Streaming through an already-live `sp_execute` releases
+  a separate orphan first, since that RPC has no drop slot.
+- **Materialized `sp_prepexec` failure ownership** - the pending handle remains in ODBC
   through reconnect, validation, parameter construction, and Always Encrypted
-  setup. `mssql-tds` consumes it only when the prepexec RPC is ready to
-  serialize, so definite pre-send failures restore it for a later cleanup.
-  Serialization, send, and response failures remain ambiguous: the server may
-  already have consumed the handle, so retrying cleanup could target an invalid
-  or reused id. This matches msodbcsql after its `ExecRPCImmediate` boundary.
+  setup. `mssql-tds` consumes it only once a send is attempted, so definite
+  pre-send failures restore it for a later cleanup: those above, a cancellation
+  or timeout before the first packet, and a serialization failure before any
+  write. Failures once sending has begun, and response failures, remain
+  ambiguous: the server may already have consumed the handle, so retrying
+  cleanup could target an invalid or reused id. This matches msodbcsql after its
+  `ExecRPCImmediate` boundary.
 - **Stale-handle invalidation after transparent reconnect** - the client's
   `StatementId -> handle` map is cleared on every reconnect, alongside the
   Always Encrypted describe cache. `TdsClient::execute_prepared` performs
@@ -69,7 +71,8 @@ transparent reconnects.
   per C type). The semantics differ: `fValidConversion` is a legality table,
   this one is an implementation-progress list, so a pairing it does not carry
   returns `HYC00` (unbuilt), not `07006` (illegal) or `HY003` (unknown type).
-  Tracked by AB#47500; the state becomes `07006` once the table is complete.
+  Tracked by the P9 series under AB#46373; the state becomes `07006` once the
+  table is complete (P9f, AB#48249).
 - **`SQL_C_DEFAULT` resolution** - resolved at bind time to the C type implied
   by `ParameterType` and stored resolved in `BoundParam`, so the execute path
   never sees the placeholder. Version-aware, like msodbcsql's `Sql2CDefault`,
@@ -80,8 +83,9 @@ transparent reconnects.
   defaulted binding gets the same answer as naming the C type. `BoundParam`
   stores only the resolved type: it needs no defaulted flag, because a typed NULL
   is built from `ParameterType` for every binding, not just defaulted ones.
-  `SQL_SS_UDT` and `SQL_SS_TABLE` are still rejected at bind
-  time, since they need a server type name no describe call reports.
+  `SQL_SS_TABLE` is still rejected at bind time, since it needs a server type
+  name no describe call reports. `SQL_SS_UDT` no longer is: since AB#48248 the
+  application supplies the name, or `SQLDescribeParam` fills it in.
 - **Value conversion** - the wire type follows `ParameterType`, not the C type:
   the buffer is declared as the SQL type the application named and converted to
   it. Integer and character buffers reach each other's SQL types (P5), and
@@ -89,78 +93,72 @@ transparent reconnects.
   the temporal types, `xml` and `sql_variant`. Those are same-family pairings
   apart from character to decimal and character to `sql_variant`, which exist
   because `SQL_C_DEFAULT` resolves both of those SQL types to a character C type.
-  `SQL_C_BINARY` reaches only the binary SQL types.
+  `SQL_C_BINARY` reaches the binary SQL types, `sql_variant`, and `SQL_SS_UDT`
+  (AB#48248).
   Character indicators support `SQL_NULL_DATA`, `SQL_NTS`, and
   explicit byte length; binary values use explicit byte length or
   `BufferLength` when no indicator pointer is supplied.
 - **Data-at-execution streaming** - `SQLParamData` / `SQLPutData` stream
   `SQL_C_CHAR`, `SQL_C_WCHAR`, and `SQL_C_BINARY` as PLP
   `(n)varchar(max)` / `varbinary(max)`, matching msodbcsql sequencing.
-  Same-family pairings always stream. A C-type/SQL-type wideness mismatch
+  Streaming is chosen by the SQL type identifier: the variable-length
+  character and binary identifiers are PLP-framed, while fixed-length
+  `CHAR`, `WCHAR` and `BINARY` accumulate and convert at close.
+  A C-type/SQL-type wideness mismatch
   within the character family (e.g. `SQL_C_WCHAR` against a narrow SQL type)
-  is buffered and transcoded once at `SQLParamData` close via the
-  connection's collation rather than rejected - msodbcsql accepts the same
-  pairing. A msodbcsql parity run for the narrow-to-wide direction measured a
-  UTF-8 character split across two `SQLPutData` calls coming back as 5
+  is transcoded incrementally by `DaeTranscode`, retaining incomplete encoded
+  units between chunks. When a streamable DAE parameter precedes a buffered
+  scalar DAE parameter, the former streams before the RPC pauses to collect and
+  convert the latter; a buffered first DAE parameter and buffered TVP still use
+  deferred execution. This preserves `SQLParamData` bind order. A msodbcsql
+  parity run for the narrow-to-wide
+  direction measured a UTF-8 character split across two `SQLPutData` calls coming back as 5
   UTF-16 units instead of 4
   (`NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodesASplitCharacter`,
   skipped for msodbcsql parity because of it), but this is very likely
   msodbcsql reading `SQL_C_CHAR` bytes in the client code page rather than
   UTF-8 (AB#47565) -- a mismatch that would reproduce for a single-chunk
   value too -- not evidence about whether msodbcsql carries a residual
-  across `SQLPutData` calls; not confirmed at the code-point level. Either
-  way, whole-value buffering here is a documented deviation from msodbcsql's
-  incremental approach, not a gap. The same-wideness narrow path
-  (`SQL_C_CHAR` against a narrow SQL type) still assumes UTF-8 on the wire
-  instead of reading the connection's collation (AB#47590); only the
-  wideness-mismatch half of that gap has closed. Under a UTF8-flagged
-  database collation, this transcode fix is now *more* correct than the
-  materialized (non-DAE) path: `encode_narrow` checks `collation.utf8()`
-  like `get_encoding_type` does, but the serializer's `VARCHAR | CHAR | TEXT`
-  arm predates that flag and always encodes through the single-byte LCID
-  codepage regardless of it, so the same value now gets correct UTF-8 wire
-  bytes streamed but single-byte-miscoded bytes bound inline - a new
-  instance of the same "two ways to bind disagree" shape, just with the
-  streamed side on the correct end this time (AB#47590; the serializer fix
-  itself is out of scope here).
-  `SQLPutData`'s `try_reserve` guard against an unbounded `SQL_DATA_AT_EXEC`
-  value only bounds accumulation: the transform `SQLParamData` runs at close
-  (`decode_utf16le`, `String::from_utf8_lossy`, `encode_narrow`) still
+  across `SQLPutData` calls; not confirmed at the code-point level.
+  The same-wideness narrow path
+  (`SQL_C_CHAR` against a narrow SQL type) still reads the *application
+  buffer* as UTF-8 rather than the client code page (AB#47565); the wire side
+  has read the connection's collation since `DaeTranscode` landed
+  (`DaeTarget::Narrow(collation)` encodes through `encode_narrow`). Under a
+  UTF8-flagged database collation the streamed and inline paths now agree:
+  `encode_narrow` checks `collation.utf8()` like `get_encoding_type` does,
+  and since AB#48437 the serializer's `VARCHAR | CHAR | TEXT` arm resolves
+  through the same helper rather than the LCID alone, so the same value
+  reaches the wire as the same bytes whichever route it took. Before that
+  fix the streamed side was correct and the inline side encoded through the
+  single-byte LCID codepage regardless of the flag.
+  On buffered paths, `SQLPutData`'s `try_reserve` guard against an unbounded
+  `SQL_DATA_AT_EXEC` value only bounds accumulation: the transform
+  `SQLParamData` runs at close (`decode_utf16le`, `String::from_utf8_lossy`,
+  `encode_narrow`) still
   allocates its output infallibly, and can be several times the buffered
   size (NCR substitution alone is up to 10 bytes per unmappable character,
   measured for U+10FFFF), so a value that just fit under the guard can still
   abort the process one call later. Not fixed: `AppText`/`decode_utf16le` are
   shared with the materialized path, so bounding them is a broader change
   than this file's DAE-specific scope (AB#47590).
-  Cross-*family* pairings (character/binary against an integer SQL type) are
-  still **not** streamable: there is no transcode from arbitrary bytes to an
-  integer wire value. Since P5 made those pairings bindable, the refusal
-  moved from `SQLBindParameter` to execute - the DAE indicator is only read
-  while building the parameter list - so an application gets `HYC00` from
-  `SQLExecute` after setting up its `SQLParamData` loop rather than at bind.
-
-  **Superseded.** The pairing is no longer refused at all: the chunks are
-  collected and the complete value goes through the same conversion the
-  materialized path uses, so text supplied in pieces parses to an integer
-  exactly as it does when bound in one buffer. Measured against the
-  reference driver, which accepts the `SQLPutData` and returns the same
-  value, so `CrossFamilyDataAtExecutionConvertsToInteger` runs on the
-  comparison leg rather than opting out.
-
-  An earlier note here claimed the reference driver rejects this pairing
-  once the value is supplied in pieces. It does not: the claim came from
-  reading its source rather than running it, and probing both drivers
-  disproved it.
-  Pinned by `CrossFamilyDataAtExecutionConvertsToInteger` and, for the
-  wideness-mismatch fix, `NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodes`
-  / `WideCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes` in
-  `execute_test.cpp`.
-  AB#47851 puts the temporal SQL targets in exactly this set: a character C
-  type streamed against `date`/`time`/`datetime2`/`datetimeoffset` was
-  refused at bind before, and is refused at execute now, with the same
-  `HYC00`. Nothing about the streamed path changed -- a temporal wire value
-  is fixed-length, so it could never have been chunked -- only the call that
-  reports it. Pinned by `cross_family_dae_is_rejected` in `param_convert.rs`.
+  Cross-*family* pairings (a character or binary buffer against an integer or
+  temporal SQL type) are buffered rather than streamed. PLP framing is chosen
+  by the SQL type identifier alone - `ColumnSize` does not enter into it,
+  because a bounded declaration rides in the `@params` string while the value
+  body stays a `max`. The variable-length character and binary identifiers are
+  therefore PLP-framed even when bounded (a `varchar(50)` data-at-execution
+  parameter still streams); fixed-length char/binary and every other supported
+  SQL type accumulate and are converted at `SQLParamData` close exactly as the
+  materialized path converts them. Text supplied in pieces therefore parses to
+  the same value as the same text bound in one buffer. Measured against the
+  reference driver, which accepts the `SQLPutData` and returns the same value,
+  so `CrossFamilyDataAtExecutionConvertsToInteger` runs on the comparison leg
+  rather than opting out. Pinned by that case in `execute_test.cpp` and
+  `param_conversions_test.cpp`, by `dae_plan_buffers_what_cannot_be_plp_framed`
+  in `param_convert.rs`, and - for the wideness-mismatch fix - by
+  `NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodes` /
+  `WideCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes`.
 
 ## `mssql-tds` prepared API
 
@@ -190,6 +188,18 @@ transparent reconnects.
   [ADO 46631](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46631).
   Enable `StaleHandleAfterReconnectIsInvalidatedAndReprepared` afterward under
   [ADO 47099](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47099).
+- **Concurrent IPD mutation during synchronous `SQLExecute`: resolved.**
+  `DescRecord::parameter_definition` identifies SQL-definition changes, and
+  the statement retains the earliest changed ordinal across snapshot, staging,
+  and restoration, even while the prepared plan is temporarily absent.
+  Before the next execution snapshots bindings, it invalidates a restored plan
+  if a used marker changed. Equivalent definitions, APD-only edits, and changes
+  beyond the SQL's markers preserve plan reuse. The in-flight execution can
+  finish with its original snapshot; restoring its plan does not clear pending
+  invalidation. The separate Need Data restriction remains: complete or cancel
+  the data-at-execution sequence before changing bindings or live definitions
+  (section 7.3 of the
+  [ODBC engineering instructions](../../.github/instructions/mssql-odbc.instructions.md#73-prepared-parameter-definitions)).
 
 ## Conversion milestone: integers and strings
 
@@ -225,8 +235,9 @@ temporal types, `xml` and `sql_variant`. Money needs no row of its own: ODBC
 names no money type - there is no `SQL_MONEY` identifier and no entry for one in
 `rgbTRANSTYPE380` - so `money` and `smallmoney` parameters are bound as
 `SQL_DECIMAL`, which is what `SQLDescribeParam` reports for them, and P8's
-decimal row carries them. What remains is P9 (AB#47790): `vector`, UDT, TVP,
-`SQL_C_NUMERIC`, and the off-diagonal cross-product.
+decimal row carries them. What remains is the P9 series: the character source
+for UDT and the off-diagonal cross-product. `vector` (P9g) is supported natively
+since AB#50911; see the Vectors section of the [driver guide](driver-guide.md).
 
 ### Design rules
 
@@ -276,10 +287,13 @@ one task per phase.
 | P3 | [47367](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47367) | Code complete | Quadrant A: integer C -> integer SQL |
 | P4 | [47368](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47368) | Code complete | Quadrant B: character C -> character SQL |
 | P5 | [47369](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47369) | Code complete | Quadrants C and D: cross conversions |
-| P6 | [47370](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47370) | Not started | Parity and e2e hardening |
-| P7 | [47371](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47371) | Not started | Cleanup and follow-up hooks |
+| P6 | [47370](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47370) | Partly done | Parity and e2e hardening |
+| P7 | [47371](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47371) | Partly done | Cleanup and follow-up hooks |
 | P8 | [47500](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47500) | Code complete | Scalar rows: bit, float, decimal, GUID, temporal, XML, variant |
-| P9 | [47790](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47790) | Not started | Complete the matrix: vector, UDT, TVP, `SQL_C_NUMERIC`, the `07006` flip |
+| P9 | series under [46373](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/46373) | In progress | Complete the matrix. P9a `SQL_C_NUMERIC` ([47946](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47946), closed), P9b UDT / `sql_variant` ([48248](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48248), closed), P9b_2 character -> UDT ([48815](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48815)), P9c temporal ([48246](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48246)), P9d interval sources ([48247](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48247)), P9e scalar values ([47790](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/47790)), P9f the `07006` flip ([48249](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48249)), P9g vector ([48326](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/48326), done in [50911](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50911)) |
+
+P6 and P7 are each partly delivered in code while their work items are still
+open; the bullets under their sections mark which parts have landed.
 
 P1 is independent of P0; P3 onward depend on both. P8 landed ahead of P6 and P7;
 P9 follows P8.
@@ -287,50 +301,28 @@ P9 follows P8.
 #### P0 - Extract shared conversion core (code complete)
 
 Pure refactor, no behavior change. `src/conversion/` now holds the value-level
-conversion for both directions:
+conversion for both directions: the outcome vocabulary (`error.rs`), the exact
+numeric model and narrowing (`numeric.rs`), and the two direction converters
+(`fetch_convert.rs`, `param_convert.rs`). `params/` keeps what is genuinely
+about bindings - the `BoundParam` record and the bind-time `conversion_matrix`.
 
-- `error.rs` - the outcome vocabulary (`ConvOk`, `ConvError`) lifted out of
-  `fetch_convert.rs`. `NotHandledHere` stays a dispatch signal and must never
-  reach an application.
-- `numeric.rs` - `NumericSource` (exact `Int` / `Scaled` / `Float` model),
-  `parse_decimal_literal`, `to_i128_truncating`, and `narrow_i128`, extracted
-  from the `narrow!` macro that was local to `convert_integer_c`. This carries
-  the 128-bit shift-overflow guard and the `22003` unrepresentable-value fix
-  into the parameter path.
-- `fetch_convert.rs` - `api/fetch_convert.rs` moved wholesale. It has no handle
-  or diagnostic coupling, so it never belonged beside the `SQLxxx` entry points
-  in `api/`.
-- `param_convert.rs` - `params/convert.rs` moved, so both direction converters
-  sit together on the shared core. `params/` keeps what is genuinely about
-  bindings: the `BoundParam` record and the bind-time `conversion_matrix`.
+One rule worth keeping: `ConvError::NotHandledHere` is a dispatch signal and
+must never reach an application.
 
-Deferred to the phase that first constructs them, because `sqlstate.rs` carries
-no `allow(dead_code)` and `cargo bclippy` runs `-D warnings` - an unused
-SQLSTATE constant or a never-constructed enum variant fails the lint gate:
-
-- `SQLSTATE_22001` and its `DiagMsg` - landed with P4. `WARN_STRING_TRUNCATION`
-  (`01004`) already existed for the outbound path.
-- `ConvDirection`, and a split of `Truncated` into `FractionalTruncation` /
-  `StringTruncation`, were the anticipated shape for inbound severity. Neither
-  was needed: the parameter path carries its own
-  `ParamBuildError::StringTruncation`, and fetch keeps `ConvOk::Truncated`, so
-  direction is expressed by which converter you are in rather than by a flag.
+Two anticipated abstractions were not needed. `ConvDirection`, and a split of
+`Truncated` into fractional and string variants, were dropped: the parameter
+path carries its own `ParamBuildError::StringTruncation` and fetch keeps
+`ConvOk::Truncated`, so direction is expressed by which converter you are in
+rather than by a flag.
 
 #### P1 - Parameter type model and conversion matrix (code complete)
 
-- [`api/type_rules.rs`](../src/api/type_rules.rs) - C-type canonicalization, the
-  `HY003` / `HY004` identifier gates, and version-aware `SQL_C_DEFAULT`
-  resolution. Direction-neutral, so it sits in `api` rather than `params`.
-- [`params/conversion_matrix.rs`](../src/params/conversion_matrix.rs) - one row
-  per C type listing the SQL types it converts to. Rows as P1 landed them:
-  `SQL_C_CHAR` -> `CHAR` / `VARCHAR` / `LONGVARCHAR`, `SQL_C_WCHAR` -> `WCHAR` /
-  `WVARCHAR` / `WLONGVARCHAR`, and `SQL_C_BINARY` -> `BINARY` / `VARBINARY` /
-  `LONGVARBINARY`. P3-P5 added the integer rows and the cross-family targets.
-- [`api/bind_param.rs`](../src/api/bind_param.rs) - runs both checks and stores
-  the resolved C type on the binding.
-
-No value conversion changed here: `SQL_C_SLONG` + `SQL_INTEGER` still fails at
-bind until P3 adds its row.
+Type-identifier gates and `SQL_C_DEFAULT` resolution live in
+[`api/type_rules.rs`](../src/api/type_rules.rs) (direction-neutral); the
+one-row-per-C-type table lives in
+[`params/conversion_matrix.rs`](../src/params/conversion_matrix.rs);
+[`api/bind_param.rs`](../src/api/bind_param.rs) runs both and stores the
+resolved C type on the binding.
 
 Deviations from msodbcsql, verified against source:
 
@@ -363,13 +355,8 @@ Deviations from msodbcsql, verified against source:
 
 #### P2 - Buffer reader (code complete)
 
-Landed with P3, the phase that gives its integer path a producer and a consumer.
-
 [`conversion/param_buffer.rs`](../src/conversion/param_buffer.rs) is the single
-audited read of application buffers, private to `conversion`. It reads in two
-steps: `read_indicator` settles NULL and the special indicators before any value
-buffer is touched, then `read_param_value` returns an owned `AppValue`
-(`Integer`, `NarrowText`, `WideText`).
+audited read of application buffers, private to `conversion`.
 
 Rules it fixes:
 
@@ -388,51 +375,31 @@ Rules it fixes:
 
 #### P3 - Integer C to integer SQL (code complete)
 
-- `conversion_matrix.rs` gains a row per integer C type reaching all four integer
-  SQL types. Width is not legality: a value that does not fit is a runtime
-  `22003`, not a rejected binding.
-- `param_convert::integer_value` picks the `SqlType` from `ParameterType`, not
-  the C type, typed NULL included - the first phase where `@P1` is declared `int`
-  rather than `nvarchar(max)`.
-- Narrowing goes through `numeric::narrow_i128`, so parameters and fetch share
-  one range check. Overflow is `22003`, including `SQL_C_UBIGINT` above
-  `i64::MAX`, which no SQL Server type can hold.
-- `SQL_C_TINYINT` is sign-unknown: `sqlext.h` gives it neither
-  `SQL_SIGNED_OFFSET` nor `SQL_UNSIGNED_OFFSET`, unlike `SQL_C_STINYINT` and
-  `SQL_C_UTINYINT`. The rule is per pairing, not per type - a `tinyint`-to-
-  `tinyint` transfer moves the byte unchanged, every other pairing reads it
-  signed. `ConvertToFixed` range-checks against `SCHAR_MAX`/`SCHAR_MIN` and
-  stores through `(SCHAR *)`, but skips the check when the source is any tinyint
-  flavour (`sqlccnvt.cpp`). So `SQL_C_TINYINT` is not a synonym for
-  `SQL_C_STINYINT`: only the same-width case differs, and `SQL_C_STINYINT` never
-  gets it.
-- msodbcsql spells that one rule two ways, and so does this driver, because the
-  two directions have different representations available:
-  - Fetch copies the byte outright, so no sign is ever chosen. msodbcsql usually
-    does not even reach the converter - `sqlcdata.cpp` maps a `SQLINT1` column to
-    `SQL_C_UTINYINT` and clears `fConvNeeded` - and where it does convert,
-    `ConvertToFixed` forces a bit copy ("input or output is sign unknown and
-    opposite parameter is same size").
-  - Parameters cannot. `read_param_value` widens every integer C type to `i128`,
-    and widening forces an interpretation; signed would turn an application byte
-    of `0xC8` into `-56`, which a `tinyint` column cannot hold. Unsigned is the
-    reading that keeps the widening lossless, so `effective_param_c_type`
-    rewrites the C type instead - exactly as `ParamToSQLType` does ("If both are
-    tinyint, change C type to unsigned", `sqlcfunc.cpp`), and for the same
-    reason: that path also loads a widened `Temp` before converting.
+Every integer C type reaches all four integer SQL types. Width is not legality:
+a value that does not fit is a runtime `22003`, not a rejected binding. The
+wire type follows `ParameterType`, not the C type - the first phase where `@P1`
+is declared `int` rather than `nvarchar(max)`. Narrowing is shared with fetch
+through `numeric::narrow_i128`.
 
-  Net: a `tinyint` above 127 round-trips in both directions instead of failing
-  `22003`, while `SQL_C_STINYINT` and every wider target keep the signed range
-  check.
-- Value failures travel as `ParamBuildError::Value(ConvError)`, so both
-  directions map `OutOfRange` to the same `22003`.
+The non-obvious rule is `SQL_C_TINYINT`'s sign. `sqlext.h` gives it neither
+`SQL_SIGNED_OFFSET` nor `SQL_UNSIGNED_OFFSET`, and the rule is per pairing, not
+per type: a `tinyint`-to-`tinyint` transfer moves the byte unchanged, every
+other pairing reads it signed (`ConvertToFixed` skips its `SCHAR` range check
+only when the source is a tinyint flavour, `sqlccnvt.cpp`). So `SQL_C_TINYINT`
+is not a synonym for `SQL_C_STINYINT`.
 
-Deviation: no identity fast path. msodbcsql has `IsParamConversionNeeded` to skip
-a buffer-to-buffer copy when the types already agree; this driver always decodes
+Fetch can copy the byte outright and never choose a sign. Parameters cannot:
+`read_param_value` widens to `i128`, and widening forces an interpretation -
+signed would turn an application byte of `0xC8` into `-56`, which a `tinyint`
+column cannot hold. So `effective_param_c_type` rewrites the C type to unsigned
+instead, exactly as `ParamToSQLType` does ("If both are tinyint, change C type
+to unsigned", `sqlcfunc.cpp`). Net: a `tinyint` above 127 round-trips in both
+directions instead of failing `22003`, while `SQL_C_STINYINT` and every wider
+target keep the signed range check.
+
+No identity fast path: msodbcsql has `IsParamConversionNeeded` to skip a
+buffer-to-buffer copy when the types already agree; this driver always decodes
 to a canonical `i128`, so there is no copy to skip.
-
-Signedness, the `22003` state and its message text, and the unaligned reads are
-all verified against msodbcsql source.
 
 #### P4 - Character C to character SQL (code complete)
 
@@ -452,60 +419,33 @@ character; an overflow of trailing blanks is trimmed silently
 (`CheckTrailingChars` / `CheckTrailingWChars`, `:2957`). The checks at `:2630` /
 `:2653` are the `SQL_C_BINARY` arm, which pads with `'0'`.
 
-**The length is measured in msodbcsql's units, which approximate** (AB#47584).
-The exact count is unknowable at conversion time - `varchar(n)` bounds
-*collation* bytes, applied downstream by `serialize_string`. Every source is
-therefore measured in the UTF-16 units it holds or would produce (`cchDest =
-cbData/sizeof(WCHAR)`, *"Assumption: 1 WCHAR converts to 1 byte"*, `:2946`),
-whichever family it lands in. Counting transcoded UTF-8 would falsely reject
-values that fit: under a single-byte collation "cafe" with an acute accent is
-four collation bytes, not five.
+**Narrow character length is measured in destination collation bytes**
+(AB#47584). `varchar(n)` bounds the bytes produced by the database collation,
+not UTF-8 source bytes or UTF-16 code units. Materialized parameters are
+transcoded during RPC preflight, before any request bytes are written. Streamed
+parameters are measured after each `DaeTranscode` step and before that chunk is
+written. Both paths trim only an overflowing suffix of spaces and otherwise
+return `22001`.
 
-The unit is deliberately the same for both character C types, and this is where
-P4 parts company with msodbcsql. Three of its four arms already count UTF-16
-units - both wide-source arms, and the narrow-to-wide walk, which even counts an
-astral character as two (`:2935`). Only narrow-to-narrow counts source bytes
-(`cchDest = cbData`, `:2952`).
+The TDS layer reports an `EncodedValueTooLong` error with the actual and maximum
+byte counts. The ODBC layer maps that typed error to `22001`; it does not match
+error text. Materialized `SQL_LONGVARCHAR` values use legacy `text` RPC framing
+when `LongAsMax` is off and `varchar(max)` framing when it is on. DAE retains
+MAX/PLP payload framing independently of the SQL declaration. The LONG binding's
+`ColumnSize` is carried separately and enforced against the encoded value in
+either mode. An explicit `SQL_VARCHAR` binding with `ColumnSize=0` remains
+unbounded.
 
-That byte count is the wire length only while no client-side transcode happens,
-which is the ordinary case: TDS carries a collation with char data, so the bytes
-ship under a declared collation and the *server* converts.
-`DoCharToCharConversion` (`sqlcprot.h:4113`) enables the client-side conversion
-only for an encoding TDS cannot name - a UTF-8 client against a non-UTF-8 server,
-or the ISO-8859-x range - and translation is on by default (`SQL_XL_DEFAULT`).
+This follows msodbcsql's convert-then-validate principle without copying its
+client-code-page assumption. This driver defines `SQL_C_CHAR` as UTF-8, so
+measuring the UTF-8 source would falsely reject values such as an accented
+character that becomes one byte in CP1252. Measuring the actual destination
+bytes keeps `SQL_C_CHAR` and `SQL_C_WCHAR` consistent.
 
-A UTF-8 `SQL_C_CHAR` is this driver's permanent state, so that predicate would
-always hold here. In that configuration msodbcsql transcodes but still measures
-the *pre-transcode* UTF-8 bytes, rejecting "cafe" with an acute accent from a
-`varchar(4)` that the four bytes it actually sends would fit. Copying the byte
-rule reproduced that defect and left the two C types disagreeing on one value -
-the same string was accepted as `SQL_C_WCHAR` and `22001` as `SQL_C_CHAR`. So it
-is not replicated, on the same footing as the narrow-to-wide off-by-one below.
-Holding both C types to UTF-16 units is what makes them agree; `char` counts
-would not, since an astral character is one `char` but two units.
-
-The residual error now runs one way only: the count errs low, never high. On a
-collation whose bytes outnumber the units counted - reachable on any `_UTF8`
-collation, not just a DBCS one - an over-long value passes here and
-`serialize_char_varchar_direct` rejects it as a `UsageError`, surfacing `HY000`
-rather than the `22001` the application should see. The `max` types and
-`text`/`ntext` carry no such check at all and send the over-long value, which is
-the worse outcome of the two. Routing either to `ERR_PARAM_STRING_TRUNCATION`
-needs a typed error out of `mssql-tds` - matching on the message text would be
-guesswork - so it belongs with AB#47584 rather than as a local patch.
-
-**This is a behavioural regression for a subset of inputs, not a pure
-improvement.** `SQL_C_CHAR` `"[three U+2615]"` into `varchar(3)` was a correct
-`22001` under the byte count; it is now accepted as three units and fails
-downstream as an opaque `HY000` - or, under a single-byte collation, each
-character is unmappable and becomes a seven-byte numeric character reference
-(`&#9749;`, AB#47598), so 21 bytes are offered to a `varchar(3)`. CJK and astral
-input bound with an exact character count is the shape that regresses. The trade
-was taken because over-rejection has no application workaround - the byte count
-is encoding-dependent and the application cannot know it - while under-rejection
-still errors, and because byte-counting *both* C types would have broken the
-wide arm, the one msodbcsql gets right. No option preserved both parity and
-self-consistency.
+Unmappable characters still follow the existing substitution behavior, and
+`SQL_COPT_SS_WARN_ON_CP_ERROR` remains the mechanism for reporting conversion
+loss (parity-deviations entries 22 and 23). The length check applies to the
+bytes after that conversion.
 
 Verified against msodbcsql source:
 
@@ -513,17 +453,34 @@ Verified against msodbcsql source:
   `ColumnSize`: msodbcsql applies the bound whenever `!fIsVarMax` (`:2898`), and
   `fIsVarMax` needs `cbColDef == 0` *and* a varmax type or `longToMax` (`:2577`),
   which no `SQL_LONGVARCHAR` binding satisfies.
-- `SQL_LONGVARCHAR` / `SQL_WLONGVARCHAR` are sent as `varchar(max)` /
-  `nvarchar(max)`, still bounded by `ColumnSize`. msodbcsql declares `text` /
-  `ntext` by default - it sends `max` only under `SQL_COPT_SS_LONGASMAX`
-  (`sqlcprot.h:1838`), which defaults off (`sqlcconn.cpp:84`, `:4686`) - so this
-  matches its `LongAsMax` mode rather than its default. `text` / `ntext` cannot
-  be declared until `mssql-tds` stops serializing them in bulk-copy ROW format:
-  an RPC parameter currently carries a textptr/timestamp header and a stray
-  table-name byte, and the server answers 4002 (AB#47591). Restoring the true
-  declaration, with `SQL_COPT_SS_LONGASMAX` as the opt-in fallback, is AB#47592.
-  The attribute itself is unimplemented, so the long types currently get its
-  *result* unconditionally with no way to ask for either behaviour.
+- `SQL_LONGVARCHAR` / `SQL_WLONGVARCHAR` / `SQL_LONGVARBINARY` default to
+  `text` / `ntext` / `image` (AB#47592). `LongAsMax=Yes` or
+  `SQL_COPT_SS_LONGASMAX=SQL_XL_ON` selects the corresponding MAX types without
+  removing the `ColumnSize` bound. An explicit attribute overrides the keyword.
+  `Sql2Srv` selects MAX only for the exact value `SQL_XL_ON`; the setter keeps
+  other raw values and the getter reports their low `SQLUINTEGER`, rather than
+  rejecting them (`sqlcmisc.cpp`, `ExportImp::SQLSetConnectAttrW` / `GetParamValue`).
+  Changing this option does not invalidate an existing prepared handle.
+- Materialized legacy LOBs use a separate RPC serializer (AB#47591), not the
+  bulk ROW serializer: encoded `MaxLen`, optional collation, `ActualLen`, and
+  data, with `MaxLen=0` / `ActualLen=0xFFFFFFFF` for NULL. No table-name count,
+  text pointer, or timestamp is emitted. Encoding is resolved once and existing
+  wire bytes are borrowed. Preflight rejects a value over 2 GiB - 1 bytes before
+  any request bytes are written, re-encoding only a value large enough to reach
+  that limit. Bulk-copy ROW framing is unchanged.
+- DAE retains PLP/MAX payload framing even with a legacy declaration, matching
+  `PutParamData` (`sqlccmd.cpp:4651-4707`). `with_streamed_declaration` carries
+  the independent declaration. The connection policy is captured in the
+  execution's parameter snapshot, including any later buffered rebuild.
+  This does not add legacy non-PLP streaming types or whole-value buffering.
+- Windows measurements on SQL Server `17.00.4025`, retail msodbcsql
+  `SQL_DRIVER_VER=18.07.0001` (18.7.1.1), confirm default/No/Yes mapping,
+  attribute precedence, raw-value readback, and cached-declaration retention.
+  `long_params_test` checks server-side `tempdb.sys.columns` metadata for
+  values, typed NULLs, DAE, and parameter arrays. `SQL_VARIANT_PROPERTY`
+  rejects legacy and MAX LOBs and is not used as the type probe.
+  DSN-only connection support still depends on the existing DSN resolver gap;
+  this option is implemented on the current connection-string and attribute paths.
 - **Blank padding is left to the server.** msodbcsql pads client-side when
   `SQL_COPT_SS_ANSI_NPW` is on and the value is shorter than the declared length
   (`sqlcmisc.cpp:7472`, gated on `SQLBIGCHAR` / `SQLBIGBINARY` / `SQLNCHAR`).
@@ -536,22 +493,39 @@ Verified against msodbcsql source:
   (`sqlcdesc.cpp:3311`, `cbColDef *= sizeof(WCHAR)`); every `/ sizeof(WCHAR)`
   elsewhere undoes that. An earlier revision of this plan called it a deliberate
   deviation - a misreading.
-- **`SQL_C_CHAR` is UTF-8 deliberately**, because the only supported consumer,
-  mssql-python, is UTF-8 native. msodbcsql reads the client code page
+- **Input `SQL_C_CHAR` parameters remain UTF-8** pending AB#47565. msodbcsql reads the client code page
   (`sqlcprot.h:2830`, `Localization.hpp:742`, `LocalizationImpl.hpp:386`,
   consulted at `sqlcfunc.cpp:2913`), so the two agree on a UTF-8 locale and
   differ on a default Windows one. The spec fixes no encoding for `SQL_C_CHAR`.
-  Code page support is AB#47565 (parameters) / AB#47564 (fetch); the
-  server-collation axis is already handled by `serialize_string`.
+  Fetches and output parameters now use the platform client encoding
+  (AB#47564), including bound and streamed values. mssql-python's default text
+  input and fetching use `SQL_C_WCHAR`, so those defaults do not require
+  unconditional UTF-8 narrow output. Explicit narrow decoding must match the
+  platform encoding. The server-collation axis remains separate.
 - Malformed UTF-8 stays lossy - there is no msodbcsql behaviour to copy, since
   its conversion goes through `SystemLocale::FromUtf16` (`sqlccmd.cpp:10952`),
   which is not in this source tree. `22018` is tracked with AB#47565.
-- Still `HYC00`: `SQL_SS_VECTOR`, `SQL_SS_UDT` and `SQL_SS_TABLE`, all owned by
-  AB#47790 (P9). `DescribesMaxLengthParameters` and
+- Still `HYC00`: `SQL_SS_TABLE` (TVPs, AB#48148). `SQL_SS_VECTOR` binds from
+  `SQL_C_SS_VECTOR` and `SQL_C_BINARY` since AB#50911. `SQL_SS_UDT` binds from a `SQL_C_BINARY` buffer since AB#48248;
+  only the character source is still refused (P9b_2, AB#48815).
+  `DescribesMaxLengthParameters` and
   `DescribedDecimalRoundTripsPrecisionAndScale` are both re-enabled - the first
   with the binary types (AB#47688), the second with decimal (AB#47500).
 
 Deferred:
+
+**mssql-python reachability for this section.** `param_detect.hpp` binds text
+with `PARAM_C_TYPE_TEXT`, which is `SQL_C_WCHAR` on every platform, and routes
+any non-ASCII string to `SQL_WVARCHAR`. The remaining narrow-target behaviors -
+numeric-character-reference substitution for unmappable characters (AB#47598)
+and the `SQL_C_CHAR` code page (AB#47565) - are therefore **not on its default
+path**. They become
+reachable when an application forces a narrow C or SQL type through
+`setinputsizes`. The byte-encoding path additionally requires an explicit real
+narrow C type, for example
+`setencoding(encoding="cp1252", ctype=mssql_python.SQL_CHAR)`; the native
+binding honors the configured encoding only when `ctype == SQL_CHAR`.
+Treat these paths as opt-in rather than unreachable.
 
 - **The 2GB ceiling on `max` types is enforced nowhere, here or in msodbcsql.**
   Conversion skips length checks for varmax (`:2862`), bind bounds the declared
@@ -564,8 +538,10 @@ Deferred:
   read, `String::from_utf8`, `SqlString::from_utf8_string` transcoding to UTF-16
   at double size, `ColumnValues::String(v.clone())`, then `serialize_string`
   decoding back to UTF-8 to encode to the collation code page. Tagging the bytes
-  `EncodingType::Utf8` removes two, but `sql_string.rs` carries an unresolved
-  TODO claiming UTF-8 decode "is weirdly encoded", so this needs e2e evidence.
+  `EncodingType::Utf8` removes two; `SqlString`'s UTF-8 decode is covered by
+  the `client_code_page_test.cpp` collation and malformed-byte e2e tests, so
+  the remaining work is removing the copies and the redundant pre-sanitising in
+  `transcode`.
 - P6: msodbcsql's narrow -> wide arm checks the running count *before*
   incrementing (`:2928`), so exactly one character of overflow escapes: retail
   18.05.0002 silently truncates `"abcd"` to `"abc"` in a `wvarchar(3)` and
@@ -660,7 +636,8 @@ diagonal would reject every defaulted decimal binding.
 
 Shared with fetch rather than reimplemented - `days_since_0001_from_civil` sits
 beside its existing inverse, decimal text goes through
-`numeric::parse_numeric_text`, and `SqlGuid` is taken apart with
+`numeric::parse_numeric_text_with_policy` with `UnderflowPolicy::Reject` on every
+platform (rather than the fetch parser's platform default), and `SqlGuid` is taken apart with
 `Uuid::from_fields`, the mirror of `convert_guid_c`.
 
 Rules read from msodbcsql source, not derived:
@@ -673,7 +650,7 @@ Rules read from msodbcsql source, not derived:
 | The `real` range check is symmetric | `sqlccnvt.cpp:5519` | A non-zero magnitude *below* `FLT_MIN` is `22003`, not just one above `FLT_MAX`. An infinity is too: `Temp` is a `DOUBLE` (`:5327`), so `+INF > FLT_MAX` holds before the narrowing cast |
 | That check applies to a 64-bit source only | measured, retail 18.6.2.1 | `SQL_C_DOUBLE` -> `SQL_REAL` at `1e-40` is `22003`, but `SQL_C_FLOAT` -> `SQL_REAL` at the same magnitude binds, executes and arrives as `9.99995e-41`. Nothing narrows when the source is already `real`, so the rule keys off the source width, not the value |
 | `SQL_C_BIT` is read as one `SCHAR` and widened like a tinyint | `sqlccnvt.cpp:5057` | Any non-zero byte reaches `bit` as 1; no value is rejected |
-| A fraction past the declared scale follows the character rule - dropped when zero, `22001` when not | `sqlccnvt.cpp:7823`, rewritten inbound at `sqlcfunc.cpp:3348` | `"1.50"` into `decimal(5,1)` converts; `"1.55"` does not |
+| A fraction past the declared scale follows the character rule - dropped when zero, `22001` when not | `ConvertToNumeric` calls `stringtonumeric` (`sqlccnvt.cpp:7101`); `FindSigNumber` strips fractional zeros (:8389, :7995-8008), then the scale check reports truncation (:8433-8437), rewritten inbound by `ParamToSQLType` (`sqlcfunc.cpp:3350-3370`); measured on Linux Driver 18.6.2.1 | `"1.50"` into `decimal(5,1)` converts; `"1.55"` does not |
 | A dropped *datetime* fraction is `22008`, not the `22001` the character rule uses | measured, retail 18.6.2.1; `sqlcfunc.cpp:3128` | `time`, `datetime2` and `datetimeoffset` alike. `:3128` is unconditional and its `switch (fSqlType)` case list covers every temporal type; the guard at `:3131` then jumps to `ErrorRet`, so the C-type-gated rewrite at `:3350` is not reached this way. Whether any route reaches `:3350` with a temporal `fSqlType` is not established |
 | A temporal parameter is declared at the **maximum** fractional-seconds scale | measured, retail 18.6.2.1 | `SQL_DESC_SCALE` is 7 under every `ColumnSize` and `DecimalDigits`, including an explicit 0. `DecimalDigits` still bounds the value, so a fraction it cannot carry is `22008` even though the declaration would hold it |
 
@@ -726,30 +703,32 @@ round-trip cases under `testsrc/.../NewODBCCTypes`, bit, float, decimal and GUID
 parameters none at all - so the e2e cases in `param_conversions_test.cpp` run on
 the compare leg, where a wrong reading fails rather than sits.
 
-#### P6 - Parity and e2e hardening (not started)
+#### P6 - Parity and e2e hardening (partly done)
 
 - Parameter-numbered diagnostics.
 - A serialization failure after a packet has already flushed leaves the request
   half-sent, and the server answers 4002 on the *next* command. Declaring real
   lengths is what made it reachable, so P4 exposed it rather than caused it.
   The retraction and its two e2e cases are tracked by AB#47687.
-- Run the e2e suite under `--compare-with-msodbcsql`; mark driver-specific
-  assertions with `SKIP_IF_COMPARING_MSODBCSQL()`.
-- Add `Benefits-from-mock-tds:` notes where only the round-tripped value is
-  observable and the declared RPC type is not.
+- **Done.** Run the e2e suite under `--compare-with-msodbcsql`; mark
+  driver-specific assertions with `SKIP_IF_COMPARING_MSODBCSQL()`. The macro is
+  defined in the e2e fixture, wired into `run_e2e.sh` / `run_e2e.ps1`, and used
+  throughout the suite.
+- **Done.** Add `Benefits-from-mock-tds:` notes where only the round-tripped
+  value is observable and the declared RPC type is not.
 - **`DecimalDigits` is validated at execute, not at bind.** `CheckSqlPrecScale`
   lives up to its name: `SQLBindParameter` runs it (`sqlcdesc.cpp:3038`) and it
   rejects a bad scale there, not later. `SQL_NUMERIC` / `SQL_DECIMAL` reject
   scale > precision (`sqlcdesc.cpp:11529`), and the temporal types run
   `CheckSqlScale` against `SCALE_DATETIME2` / `SCALE_TIME` /
   `SCALE_DATETIMEOFFSET`, all 7 (`tds.h:273-278`). We apply the same rules with
-  the same `HY104` in `decimal_metadata` / `datetime_metadata`, only later -
-  the same divergence already accepted for `ColumnSize` in `fixed_length`.
-  Closing it means `parameter_column_size_is_valid` grows a scale argument, and
-  `MAX_DATETIME_SCALE` moves to `type_rules.rs` with it. A `ColumnSize` of 0 is
-  the one place the timing does not matter: `CheckSqlPrec` (`:11471`) reads 0 as
-  `SQL_PREC_UNLIMITED` and returns `HY104` for a 3.x application, which is what
-  we do. `FixupColumnSizeDecimalDigits` never runs for these types, so nothing
+  the same `HY104` in `decimal_metadata` / `datetime_metadata`, only later.
+  `DecimalDigits` is now the only value with that timing: `ColumnSize` used to
+  share it, but `SQLBindParameter` screens it through
+  `parameter_column_size_is_valid`, leaving `fixed_length` as a backstop.
+  Closing the scale half means `parameter_column_size_is_valid` grows a scale
+  argument, and `MAX_DATETIME_SCALE` moves to `type_rules.rs` with it.
+  `FixupColumnSizeDecimalDigits` never runs for these types, so nothing
   defaults the precision to 18 first.
 - **`SQL_TYPE_DATE` accepts any `DecimalDigits`.** msodbcsql requires
   `SCALE_DATE == 0` (`sqlcdesc.cpp:11641`); `typed_null` maps the type with no
@@ -762,10 +741,11 @@ the compare leg, where a wrong reading fails rather than sits.
   check nor repair, so a mismatched pair reaches the wire with a different
   declaration than msodbcsql would send.
 
-#### P7 - Cleanup and hooks (not started)
+#### P7 - Cleanup and hooks (partly done)
 
-- Remove remaining "Phase 1" language from `conversion/param_convert.rs` and
-  `params/bound_param.rs`.
+- **Done.** Remove remaining "Phase 1" language from
+  `conversion/param_convert.rs` and `params/bound_param.rs`; neither file
+  carries it now.
 - Record the deferred blockers: `SqlType` metadata/value separation for decimal
   and temporal typed NULLs, and the hard-coded decimal precision/scale in
   `mssql-tds/src/datatypes/sqltypes.rs`.
@@ -820,17 +800,26 @@ Consequences worth knowing before extending this:
   rules, so an offset can move a value onto another day, and can push a
   midnight literal off midnight and make a `date` target report `22008`.
 
-One open item, new surface rather than new behaviour - the parser has always
-been this permissive, but until AB#47851 only fetch could reach it, and fetch
-consumes server-rendered text that never takes these shapes:
+**AB#47246: `YYYY/MM/DD` and ODBC temporal escapes are supported** by the
+shared `parse_datetime_literal`, for character parameters and character-column
+fetches. Slash dates require `YYYY/MM/DD` without a time. Escapes use
+case-insensitive `d`, `t`, or `ts`, matching quotes/braces, fixed-width numeric
+fields and optional ASCII whitespace between tokens. `{d}` requires a dash
+date, `{t}` requires whole seconds, and `{ts}` requires a dash date and time,
+with an optional fraction of up to nine digits (including an empty fraction).
+Escapes do not accept offsets, ISO `T` separators, unpadded fields, or a payload
+inconsistent with their keyword. Existing permissive plain-text forms are
+unchanged. Target-specific conversion and error rules still apply after parsing.
 
-- **`YYYY/MM/DD` and the ODBC escape literals** (`{d '...'}`, `{ts '...'}`) are
-  `22018` here. Tracked by AB#47246, which is not direction-scoped - the fix is
-  in the shared `parse_datetime_literal`, so it closes both directions at once.
-  The parameter side is what makes it worth doing: the server never renders
-  either shape, but an application can bind one, and `{ts '...'}` appears in
-  msodbcsql's own test data. This is the one direction where msodbcsql is
-  *more* permissive, so it is an app-compat gap rather than harmless tolerance.
+Reference: `Sql/Ntdbms/sqlncli/odbc/sqlccnvt.cpp`, the `FindECode` temporal
+branch and `rgbECODE_DATE_SLASH` retry (lines 4196-4334), plus
+`ParseDateTime` and the `rgbECODE_DATE` / `TIME` / `TIMESTAMP` grammars.
+Measured on Linux with msodbcsql18 package `18.6.1.1-1`,
+`SQL_DRIVER_VER=18.06.0001`, on 2026-09-25. The two-driver tests
+`OdbcTemporalLiteralsRoundTrip` and `MalformedOdbcTemporalLiteralsAre22018`
+cover `SQL_C_CHAR` and `SQL_C_WCHAR` parameter binding;
+`OdbcTemporalLiteralsFromCharacterColumns` covers `SQLGetData` and `SQLBindCol`
+from `varchar`/`nvarchar`, including max columns and nine-digit fractions.
 
 Three measured divergences the other way, all verified against the msodbcsql
 source:
@@ -881,16 +870,44 @@ accept/store contract itself belongs to AB#46377 and is documented in
   through the remaining results in parameter-set order. Empty result sets and
   multiple results from one procedure remain distinct. Rows are streamed, not
   buffered for the whole array. Advancing discards any unread rows of the
-  current result; closing drains the rest of the batch without executing any
-  set again.
+  current result. Closing abandons the rest of the batch as msodbcsql does
+  (AB#49495): ATTENTION stops sets the server has not run, no set executes
+  again, and the abandoned sets' results, messages, and errors are not
+  reported.
 - **Deferred completion.** A row-returning array is not finished when execute
-  returns. Statuses are written as RPC completions are consumed by navigation
-  or close; inspect the final processed count and status array after
-  `SQLMoreResults` reaches `SQL_NO_DATA`. A successful set is never marked
-  `SQL_PARAM_ERROR` merely for returning rows. A real per-set error retains its
-  status and diagnostic while later results remain fetchable, including when
-  `SQLMoreResults` reports `SQL_ERROR` without a status array. Pending results
-  keep the connection claimed until they are navigated or closed.
+  returns. A set's status and the processed count are written at the call
+  where msodbcsql's `OnDone` reads that set's RPC DONE: `SQLExecute` or
+  `SQLMoreResults` positioning on an empty set, a bound fetch of a set's last
+  row or the fetch that finds no more rows, `SQLGetData` reaching the last
+  column of the last row, or navigation past the set. Rust's read-ahead can
+  read a DONE before msodbcsql would, either past an unbound row buffered for
+  `SQLGetData`, which msodbcsql leaves on the wire, or past an ERROR token,
+  where msodbcsql's peek stops; that completion is held until one of those
+  calls (all measured call by call on msodbcsql 18.6.2.1). Like `OnDone`, the
+  processed count reports completed sets, not the set now producing results.
+  Close and cancel publish nothing for sets the cursor did not reach,
+  including a held completion; those statuses keep `SQL_PARAM_UNUSED`. Inspect
+  the final processed count and status array after `SQLMoreResults` reaches
+  `SQL_NO_DATA`.
+- **Per-set error return codes** (measured on msodbcsql 18.6.2.1). The call
+  that reports a set's failure posts its diagnostics and writes
+  `SQL_PARAM_ERROR`. Navigation (`SQLExecute`, `SQLMoreResults`) that positions
+  on a set failing before its first row returns `SQL_SUCCESS_WITH_INFO` with a
+  status array and `SQL_ERROR` without one. A fetch that finds a set failing
+  after its rows returns `SQL_NO_DATA` with a status array and `SQL_ERROR`
+  without one. `SQLMoreResults` that discards the unread rest of a failed set
+  posts an error read inside those rows without failing the call; an error
+  from a later statement of the set, after its row set ends, fails the call
+  like any navigation error. A successful set is never marked
+  `SQL_PARAM_ERROR` merely for returning rows, and later results remain
+  fetchable after a per-set error. Pending results keep the connection claimed
+  until they are navigated or closed. With no status array bound, a navigation
+  that reports a server-side set failure and lands on an empty set presents an
+  error result, not a cursor, whichever set failed (a set with rows stays a
+  cursor; a client-side conversion failure does not count):
+  `SQLNumResultCols` reports zero columns, `SQLDescribeCol` returns `07005`,
+  `SQLFetch` and `SQLCloseCursor` return `24000` (the batch stays open), and
+  `SQLGetData` returns `HY010` until `SQLMoreResults` advances past it.
 - **Failure handling.** A set that fails to build client-side does not abort the
   batch - the request serializes as it streams, so earlier sets are already on
   the wire. The return code is decided once, from one rule, whether the set
@@ -905,22 +922,30 @@ accept/store contract itself belongs to AB#46377 and is documented in
 What each driver does, the measurements behind it, and the reasoning live on the
 work items. Not restated here.
 
-| # | case | this driver | work item |
-|---|---|---|---|
-| 1 | a set that fails **client-side** conversion | sets already serialized still commit and the call is partial success; msodbcsql materializes first, sends nothing, and reports total failure | AB#47945 |
-| 2 | `SQLExecDirect` with `PARAMSET_SIZE > 1` | `HYC00`, with or without markers | AB#47939 |
-| 4 | data-at-execution combined with an array | `HYC00` at execute | AB#47958 |
-| 5 | output / `InputOutput` parameters in arrays only (`SQL_ATTR_PARAMSET_SIZE > 1`) | binding accepted; array execution returns `HYC00` | AB#48148 |
-| 6 | array stride for `SQL_C_SS_VECTOR` | binding refused | AB#47790 |
-| 7 | array size set through `SQLSetDescField(apd, SQL_DESC_ARRAY_SIZE, n)` | accepted, then one set executes | AB#47945 |
-| 8 | server reports fewer sets than `PARAMSET_SIZE` with no error | `SQL_SUCCESS_WITH_INFO` and `01000` naming the reported count; msodbcsql returns `SQL_SUCCESS` | AB#47945 |
-| 9 | `SQL_DIAG_ROW_NUMBER` on a diagnostic raised during array execution | always `SQL_NO_ROW_NUMBER` - no per-set attribution is plumbed through `post_tds_error` yet, so a batch with several failing sets reports several records with no mapping back to the row that produced each one | microsoft/mssql-rs#541 |
+The **mssql-python** column records whether the divergence is observable
+through the primary consumer, read from `param_detect.hpp` /
+`ddbc_bindings.cpp`: its
+`executemany` binds column-wise arrays but **falls back to a row-by-row
+`SQLExecute` loop whenever any parameter is DAE**, always prepares rather than
+using `SQLExecDirect`, sets the array size through `SQLSetStmtAttr` only, and
+`DetectParamTypes` hard-codes `inputOutputType = SQL_PARAM_INPUT` for every
+parameter. "No" therefore means not observable today, not unimportant -
+whether because the case cannot be reached at all, or because it is reached
+but the differing field is never read. "n/a" marks a case no consumer can
+reach for reasons unrelated to mssql-python.
 
-Divergence 9's absence was unobservable before this PR: nothing produced
-per-row diagnostics until array execution existed. `SQL_DIAG_ROW_NUMBER`
-itself is now implemented and correctly reports `SQL_NO_ROW_NUMBER` for every
-non-array diagnostic (there is no row to report); only the array-execution
-row-attribution is deferred.
+| # | case | this driver | mssql-python | work item |
+|---|---|---|---|---|
+| 1 | a set that fails **client-side** conversion | sets already serialized still commit and the call is partial success; msodbcsql materializes first, sends nothing, and reports total failure | **Yes** - `executemany` uses arrays | AB#47945 |
+| 2 | `SQLExecDirect` with `PARAMSET_SIZE > 1` | `HYC00`, with or without markers | No - always prepares | AB#47939 |
+| 4 | data-at-execution combined with an array | `HYC00` at execute | No - drops to a row-by-row loop when any parameter is DAE | AB#47958 |
+| 5 | output / `InputOutput` parameters in arrays only (`SQL_ATTR_PARAMSET_SIZE > 1`) | binding accepted; array execution returns `HYC00` | No - binds `SQL_PARAM_INPUT` only | AB#48148 |
+| 8 | server reports fewer sets than `PARAMSET_SIZE` with no error | `SQL_SUCCESS_WITH_INFO` and `01000` naming the reported count; msodbcsql returns `SQL_SUCCESS`; no known server behaviour produces it | n/a - not consumer-gated | AB#47945 |
+| 9 | `SQL_DIAG_ROW_NUMBER` on a diagnostic raised during array execution | always `SQL_NO_ROW_NUMBER` - no per-set attribution is plumbed through `post_tds_error` yet, so a batch with several failing sets reports several records with no mapping back to the row that produced each one | No - the array errors surface, but `AppendDiagRecords` reads records with `SQLGetDiagRecW` and its only `SQLGetDiagFieldW` call asks for `SQL_DIAG_SQLSTATE`, so the missing attribution is never observed | microsoft/mssql-rs#541 |
+
+`SQL_DIAG_ROW_NUMBER` is implemented and correctly reports
+`SQL_NO_ROW_NUMBER` for every non-array diagnostic (there is no row to
+report); only the array-execution row-attribution is deferred.
 
 `SQL_PARAM_ARRAY_ROW_COUNTS` and `SQL_PARAM_ARRAY_SELECTS` (`SQLGetInfo`) are
 both implemented: `SQL_PARC_NO_BATCH` (one rolled-up `SQLRowCount`, matching
@@ -938,17 +963,6 @@ only as DONE tokens arrive - and it has no `SQL_PARAM_UNUSED` pre-fill, so its
 unreported status entries keep whatever the application left in the buffer. Read
 from source; not measured, because neither driver can be driven into the state.
 
-Divergence 7 is new surface rather than new behaviour. ODBC defines
-`SQL_ATTR_PARAMSET_SIZE` as an alias for the APD header's
-`SQL_DESC_ARRAY_SIZE`, but the two have separate storage here:
-`set_stmt_attr.rs` writes `StmtState::paramset_size`, `set_desc_field.rs` writes
-the descriptor header, and `stage_execution` reads only the former. The split
-predates this work - the row-side attributes have the same shape - but it was
-harmless while `PARAMSET_SIZE > 1` was refused outright. Now the descriptor
-route is the one spelling that silently executes a single set, and
-`SQLGetDescField` and `SQLGetStmtAttr` can disagree about the same logical
-value.
-
 Only 1 is partly a decision: `stage_execution` already walks every
 `(row, parameter)` pair once for the input-only and data-at-execution
 refusals, so the pass itself is not what streaming avoids. Matching
@@ -959,19 +973,27 @@ code* is deliberately not copied - msodbcsql's `SQL_ERROR` is a total-failure
 code, correct there because nothing ran, and reporting it over committed
 rows would invite a retry that double-inserts. The rest are gaps.
 
-1-4 are pinned by `param_array_test.cpp` cases gated with
-`SKIP_IF_COMPARING_MSODBCSQL()`; 5 by
+Divergences 1, 2 and 4 are pinned by `param_array_test.cpp` cases gated with
+`SKIP_IF_COMPARING_MSODBCSQL()` (there is no divergence 3, and 7 was resolved by
+AB#48943/AB#49060; the numbers are stable identifiers and are not reused); 5 by
 the input-only array validation in `stage_execution`.
 
 Single-row output/input-output parameters and call return values are supported (AB#46384 / AB#48049). Direct RPC and `EXEC ... OUTPUT` text routes match returned parameters by name or ordinal. Delivery uses current bindings and bind offsets, survives fetch exhaustion and connection reuse, and respects rebind/`SQL_RESET_PARAMS`. Writeback reports string/fractional truncation (`01004`/`01S07`) and conversion/indicator errors (`22018`/`22002`).
 
 ## Remaining work
 
+Items whose mssql-python reachability was assessed carry a **[reachable]** or
+**[not reachable]** tag, on the evidence described above the divergences table.
+A "not reachable" item is still real ODBC surface - it just cannot be hit
+through mssql-python today, so it does not gate the msodbcsql replacement.
+Untagged items are internal optimizations, already-closed gaps, or work whose
+consumer reachability has not been assessed.
+
 - **Stream marker rewriting without an intermediate SQL string.** `SQLPrepare`
   already scans and rewrites once. A future allocation optimization could store
   the original SQL plus `Vec<usize>` marker offsets, then stream SQL chunks and
-  `@P{n}` names directly to the TDS writer. Execute-time binding state would
-  already supplies `OUTPUT` and `?=` handling. This is no longer a repeated-parsing
+  `@P{n}` names directly to the TDS writer. Execute-time binding state already
+  supplies `OUTPUT` and `?=` handling. This is no longer a repeated-parsing
   correctness issue.
 - **Type matrix and TDS type selection:** tracked by the conversion milestone
   above. P3-P5 drive the wire type from `ParameterType` for the integer and
@@ -980,29 +1002,54 @@ Single-row output/input-output parameters and call return values are supported (
   need nothing further: ODBC has no money type identifier, so they arrive as
   `SQL_DECIMAL` and are declared `decimal(19,4)` / `decimal(10,4)` for the
   server to convert on assignment. msodbcsql declares the same, for the same
-  reason. The remaining matrix work - `vector`, UDT, TVP, `SQL_C_NUMERIC` and
-  the off-diagonal cross-product, together with the `HYC00` -> `07006` flip that
-  depends on it - is P9 (AB#47790). `ColumnSize` still does not bound a
-  data-at-execution value in either family (AB#47590).
-- **Deferred features (AB#48148):** output/input-output parameters in parameter arrays and TVPs. Single-row output parameters are supported; input parameter arrays (`SQL_ATTR_PARAMSET_SIZE`) are implemented with the limitations above.
-- **`mssql-tds` gap found by P8, closed by AB#47800:** a `sql_variant` could not
-  carry a `varchar` payload - `get_variant_base_type` and
-  `create_variant_inner_context` assumed every `ColumnValues::String` was
-  UTF-16. Both now resolve the base type and byte length from `SqlString`'s
-  own encoding, transcoding a narrow value's final wire bytes once and reusing
-  them for every length field and the data write, so a declared length can no
-  longer disagree with what is actually sent. The other half landed with P8
-  itself: `write_variant_type_info` and `calculate_type_info_length` answered
-  an unhandled base type with `unreachable!` and now return `ProtocolError`.
-- **Data-at-exec follow-ups:** `SQLParamData` / `SQLPutData` are implemented for
-  both `SQLPrepare` + `SQLExecute` and `SQLExecDirect` (see the
-  delivered-features list above and `data-at-execution-streaming.md`), and a
-  streamed execute keeps the statement prepared rather than falling back to
-  ad-hoc `sp_executesql`. A sequence that fails on the wire loses the request
-  and the socket, since a request interrupted mid-send cannot be retracted with
-  `EOM | IGNORE` the way a cancelled or driver-rejected one is; the session is
-  recovered lazily by the next execute via `check_and_reconnect`, matching
-  msodbcsql's `GetBatchCtxOrRecover`.
-- **Canonical procedure calls / `sp_prepexecrpc`:** support ODBC canonical
-  calls (`{call proc(?)}`) with the appropriate parameter-count and single-row
-  parameter-set guards. Ad-hoc T-SQL currently uses `sp_prepexec`.
+  reason. The remaining matrix work is now the P9 series under AB#46373
+  (`mssql-odbc | Parameter completeness`): UDT from a character source (P9b_2,
+  AB#48815) **[not reachable** - `_SQL_TO_C_TYPE` maps `SQL_SS_UDT` to
+  `SQL_C_BINARY`, so the binary source that landed with AB#48248 is the only one
+  mssql-python binds**]**, temporal completion (P9c, AB#48246)
+  **[not reachable** - see the pairing note below**]**, interval C sources (P9d,
+  AB#48247) **[not reachable** - no interval C type is bound**]**, scalar value
+  conversions (P9e, AB#47790) **[reachable]**, and the `HYC00` -> `07006` flip
+  (P9f, AB#48249) **[not reachable** - mssql-python never binds a missing cell,
+  so the state it would report is never observed**]**. `vector` (P9g, AB#48326)
+  is done in AB#50911. TVPs are tracked separately by AB#48148
+  **[not reachable** - no `SQL_SS_TABLE` binding**]**. `ColumnSize` bounds a
+  data-at-execution value within the character and binary families, enforced
+  against the accumulated total on the `SQLPutData` that breaches it (`22001`);
+  it is left to the close-time conversion only across families and for the
+  `max` declarations, which have no declared length. What remains under
+  AB#47590 is the unbounded close-time transform described above
+  **[reachable** - DAE triggers above 4000 UTF-16 units / 8000 bytes**]**.
+
+  **The pairing note: the set of pairs mssql-python emits is fixed and finite.**
+  Neither source lets an application choose the C type: `_map_sql_type` and
+  `DetectParamTypes` return fixed `(sql_type, c_type)` tuples, and
+  `setinputsizes` accepts only `(sql_type, size, decimal_digits)`, deriving the
+  C type from `_SQL_TO_C_TYPE` (`cursor.py:1252-1274`). That set is *not* this
+  driver's `SQL_C_DEFAULT` resolution - mssql-python binds `SQL_DECIMAL` as
+  `SQL_C_NUMERIC`, `SQL_SS_TIME2` as `SQL_C_TYPE_TIME` and `SQL_SS_VARIANT` as
+  `SQL_C_BINARY`, where `resolve_default_c_type` answers `SQL_C_CHAR`,
+  `SQL_C_SS_TIME2` and `SQL_C_CHAR` - so reachability has to be decided by
+  auditing the set, not by comparing against the defaults. Audited 2026-09-29
+  over every `_SQL_TO_C_TYPE` entry, every `_map_sql_type` return, the
+  `executemany` decimal override, and the `SQL_VARCHAR` fallback a failed
+  `SQLDescribeParam` produces: every pair is in the matrix, including the one
+  that looks wrong, `datetime.time` binding as `(SQL_TYPE_TIME, SQL_C_WCHAR)` -
+  mssql-python's own `SQL_C_CHAR` constant is `-8`, which is ODBC's
+  `SQL_C_WCHAR`, and the native path agrees via `PARAM_C_TYPE_TEXT`.
+  No cell P9b_2, P9c or P9f would add appears in that set.
+- **Deferred features (AB#48148) [not reachable]:** output/input-output parameters in parameter arrays and TVPs. `DetectParamTypes` binds every parameter `SQL_PARAM_INPUT`, so mssql-python never reaches the output-array case; TVPs are unreachable for the separate reason above - they are input parameters, but `ParamInfo` carries no `SQL_SS_TABLE` type name to supply. Single-row output parameters are supported; input parameter arrays (`SQL_ATTR_PARAMSET_SIZE`) are implemented with the limitations above.
+- **`sp_prepexecrpc` for prepared canonical calls:** the calls landed with
+  AB#46384 - `SQLExecDirect` sends an RPC by name for a single
+  `{[? =] call proc(…)}` whose arguments are all plain markers and none is
+  data-at-execution (`CallSite::is_rpc_eligible`, `api/exec_direct.rs`); named
+  arguments, `DEFAULT`, literals and the streaming paths take the translated
+  `EXEC` text. What remains is msodbcsql's `PREP_EXEC_RPC_CALL` optimization:
+  `SQLPrepare` discards the call site (`api/prepare.rs`), so the prepared route
+  re-executes `EXEC proc @P1,…` through `sp_prepexec` instead of preparing the
+  call as an RPC - `RpcProcs::PrepExecRpc` exists in
+  `mssql-tds/src/message/rpc.rs` with no ODBC caller, and is out of scope in
+  `odbc-escape-sequences-plan.md` §10. That same discard leaves it unverified
+  whether a prepared canonical call needs its own single-row guard: parameter
+  arrays are refused for every `SQLExecDirect` statement pending AB#47939
+  (`sqlccmd.cpp:3192-3199`), not by a call-specific check.

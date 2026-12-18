@@ -15,15 +15,49 @@ use crate::api::alloc_handle::sql_alloc_handle;
 use crate::api::free_handle::sql_free_handle;
 use crate::api::odbc_types::{
     SQL_ATTR_ODBC_VERSION, SQL_HANDLE_DBC, SQL_HANDLE_DESC, SQL_HANDLE_ENV, SQL_HANDLE_STMT,
-    SQL_NULL_HANDLE, SQL_OV_ODBC3_80, SQL_SUCCESS, SqlHandle, SqlReturn,
+    SQL_NULL_HANDLE, SQL_OV_ODBC3_80, SQL_SUCCESS, SqlHandle, SqlReturn, SqlWChar,
 };
 use crate::api::set_env_attr::sql_set_env_attr;
+use crate::api::sqlstate::DiagMsg;
+use crate::error::DiagRecord;
 use crate::handles::dbc::ConnectionState;
-use crate::handles::{DbcHandle, handle_from_raw};
+use crate::handles::wire::{ClaimPolicy, WireLease, WireOwner};
+use crate::handles::{DbcHandle, EnvHandle, handle_from_raw};
+
+/// Asserts the last record's SQLSTATE and message text (the driver prefixes the
+/// message, so the text is matched as a substring).
+pub(crate) fn assert_last_diag(records: &[DiagRecord], expected: DiagMsg) {
+    let d = records.last().expect("expected a diagnostic record");
+    assert_eq!(d.sql_state, expected.state, "SQLSTATE mismatch");
+    assert!(
+        d.message.contains(expected.text),
+        "message {:?} did not contain {:?}",
+        d.message,
+        expected.text
+    );
+}
 
 /// Known alignment for tests that deliberately displace application pointers.
 #[repr(align(8))]
 pub(crate) struct AlignedBuffer<T, const N: usize>(pub(crate) [T; N]);
+
+/// Deterministic generator for differential tests: reproducible from a seed,
+/// no dependency.
+pub(crate) struct SplitMix64(pub(crate) u64);
+
+impl SplitMix64 {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
 
 /// Rebuild an ODBC connection string from a template, expanding the credential
 /// placeholders `<PW>` → `PWD` and `<PASS>` → `PASSWORD`.
@@ -34,6 +68,30 @@ pub(crate) struct AlignedBuffer<T, const N: usize>(pub(crate) [T; N]);
 /// CredScan `SEC101/037` `SqlLegacyCredentials`.
 pub(crate) fn cs(s: &str) -> String {
     s.replace("<PASS>", "PASSWORD").replace("<PW>", "PWD")
+}
+
+/// Parks `client` on `dbc`'s wire and checks it out for `statement`, as an
+/// in-progress call holds it.
+pub(crate) fn lease_for_test(
+    dbc: &DbcHandle,
+    statement: SqlHandle,
+    client: mssql_tds::connection::tds_client::TdsClient,
+) -> WireLease {
+    let mut state = dbc.inner.lock().unwrap();
+    state.wire.put_client_for_test(client);
+    state.wire.take_lease_for_test(statement)
+}
+
+pub(crate) fn connection_lease_for_test(
+    dbc: &DbcHandle,
+    client: mssql_tds::connection::tds_client::TdsClient,
+) -> WireLease {
+    let mut state = dbc.inner.lock().unwrap();
+    state.wire.put_client_for_test(client);
+    state
+        .wire
+        .claim(WireOwner::Connection, ClaimPolicy::IdleOnly)
+        .expect("the fixture installed an idle client")
 }
 
 /// Owns a set of test ODBC handles and frees them on drop.
@@ -112,21 +170,87 @@ impl TestHandles {
             SQL_SUCCESS
         );
         assert!(!dbc.is_null());
+        // Conversion tests choose their encoding explicitly, independent of the
+        // host locale. Native defaults are exercised by the allocation/e2e tests.
+        unsafe { handle_from_raw::<DbcHandle>(dbc) }
+            .inner
+            .lock()
+            .unwrap()
+            .client_encoding = crate::conversion::client_encoding::ClientEncoding::UTF8;
         h.dbc = dbc;
         h
     }
 
+    /// Declares `SQL_ATTR_ODBC_VERSION` through `SQLSetEnvAttr`. Legal after a
+    /// DBC exists when no Driver Manager stands in front of the driver, as with
+    /// mssql-python.
+    pub(crate) fn declare_odbc_version(&self, version: u32) {
+        assert_eq!(
+            unsafe {
+                sql_set_env_attr(
+                    self.env,
+                    SQL_ATTR_ODBC_VERSION,
+                    version as usize as *mut c_void,
+                    0,
+                )
+            },
+            SQL_SUCCESS,
+            "SQL_OV version {version} must be accepted"
+        );
+    }
+
+    /// Runs `f` on another thread while this thread holds the ENV state mutex,
+    /// returning `None` if `f` has not finished within 10 seconds. The mutex is
+    /// released before joining, so an `f` blocked on it still completes.
+    pub(crate) fn run_while_env_locked(
+        &self,
+        f: impl FnOnce() -> SqlReturn + Send + 'static,
+    ) -> Option<SqlReturn> {
+        let env = unsafe { handle_from_raw::<EnvHandle>(self.env) };
+        let env_guard = env.inner.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        let rc = rx.recv_timeout(std::time::Duration::from_secs(10)).ok();
+        drop(env_guard);
+        worker.join().unwrap();
+        rc
+    }
+
     /// Allocate ENV + DBC + STMT.
     pub(crate) fn with_env_dbc_stmt() -> Self {
+        Self::with_env_dbc_stmt_encoding(crate::conversion::client_encoding::ClientEncoding::UTF8)
+    }
+
+    /// Allocate ENV + DBC + STMT with the DBC allocated under `version`.
+    pub(crate) fn with_env_dbc_stmt_version(version: u32) -> Self {
+        let mut h = Self::with_env_dbc_version(version);
+        h.stmt = h.alloc_stmt_under_dbc();
+        h
+    }
+
+    pub(crate) fn with_env_dbc_stmt_encoding(
+        encoding: crate::conversion::client_encoding::ClientEncoding,
+    ) -> Self {
         let mut h = Self::with_env_dbc();
+        unsafe { handle_from_raw::<DbcHandle>(h.dbc) }
+            .inner
+            .lock()
+            .unwrap()
+            .client_encoding = encoding;
+        h.stmt = h.alloc_stmt_under_dbc();
+        h
+    }
+
+    fn alloc_stmt_under_dbc(&self) -> SqlHandle {
         let mut stmt: SqlHandle = SQL_NULL_HANDLE;
         assert_eq!(
-            unsafe { sql_alloc_handle(SQL_HANDLE_STMT, h.dbc, &mut stmt) },
+            unsafe { sql_alloc_handle(SQL_HANDLE_STMT, self.dbc, &mut stmt) },
             SQL_SUCCESS
         );
         assert!(!stmt.is_null());
-        h.stmt = stmt;
-        h
+        stmt
     }
 
     /// Allocate an additional STMT under the same DBC. The returned handle is
@@ -177,9 +301,9 @@ impl TestHandles {
     }
 
     /// Allocates a second, independent connection under the same ENV, with
-    /// one explicit descriptor already allocated on it — for
-    /// cross-connection rejection tests. Both are freed by
-    /// [`OtherConnection`]'s own `Drop`, before this `TestHandles`'s ENV.
+    /// one explicit descriptor already allocated on it — for cross-connection
+    /// tests. Both are freed by [`OtherConnection`]'s own `Drop`, before this
+    /// `TestHandles`'s ENV.
     pub(crate) fn alloc_other_connection(&self) -> OtherConnection {
         let mut dbc: SqlHandle = SQL_NULL_HANDLE;
         assert_eq!(
@@ -268,7 +392,7 @@ impl Drop for TestHandles {
 /// cross-connection rejection tests. Frees the descriptor, then the DBC, on
 /// drop.
 pub(crate) struct OtherConnection {
-    dbc: SqlHandle,
+    pub(crate) dbc: SqlHandle,
     pub(crate) desc: SqlHandle,
 }
 
@@ -291,13 +415,32 @@ impl Drop for OtherConnection {
 /// wait" from "the server just answered quickly": the server can independently
 /// delay a response for seconds while the DBC-side call is timed.
 pub(crate) struct MockServer {
+    address: std::net::SocketAddr,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     server_handle: Option<tokio::task::JoinHandle<()>>,
     server_runtime: tokio::runtime::Runtime,
     query_registry: std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::QueryRegistry>>,
+    connection_store: std::sync::Arc<tokio::sync::Mutex<mssql_mock_tds::ConnectionStore>>,
 }
 
 impl MockServer {
+    pub(crate) fn local_addr(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    /// The number of logins the server has accepted, including the one
+    /// [`connect_mock_server`] made for the DBC.
+    pub(crate) fn connection_count(&self) -> usize {
+        self.server_runtime
+            .block_on(async { self.connection_store.lock().await.count() })
+    }
+
+    pub(crate) fn register_query(&self, query: &str, response: mssql_mock_tds::QueryResponse) {
+        self.server_runtime.block_on(async {
+            self.query_registry.lock().await.register(query, response);
+        });
+    }
+
     /// Registers a delay for the server's answer to the TDS Transaction
     /// Manager `Begin` request — the implicit transaction begin an
     /// autocommit-off connection issues before its first statement. Lets a
@@ -310,6 +453,42 @@ impl MockServer {
                 mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
             );
         });
+    }
+
+    pub(crate) fn set_tm_end_delay(&self, commit: bool, delay: std::time::Duration) {
+        let key = if commit {
+            mssql_mock_tds::TM_COMMIT_DELAY_KEY
+        } else {
+            mssql_mock_tds::TM_ROLLBACK_DELAY_KEY
+        };
+        self.register_query(
+            key,
+            mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
+        );
+    }
+
+    /// `(RequestType, XACT_FLAGS)` of every TransactionManager request.
+    pub(crate) fn transaction_manager_requests(&self) -> Vec<(u16, Option<u8>)> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .values()
+                .flat_map(|info| info.transaction_manager_requests.iter().copied())
+                .collect()
+        })
+    }
+
+    /// The ALL_HEADERS transaction descriptor of every batch and RPC.
+    pub(crate) fn request_transaction_descriptors(&self) -> Vec<u64> {
+        self.server_runtime.block_on(async {
+            let store = self.connection_store.lock().await;
+            store
+                .all()
+                .values()
+                .flat_map(|info| info.transaction_descriptor_headers.iter().map(|h| h.0))
+                .collect()
+        })
     }
 
     /// Registers a delay for the server's answer to any RPC request that
@@ -329,13 +508,25 @@ impl MockServer {
             );
         });
     }
+
+    /// Registers a delay for the server's answer to every later login, which
+    /// stalls a secondary connection's handshake while the DBC's own session
+    /// stays usable.
+    pub(crate) fn set_login_delay(&self, delay: std::time::Duration) {
+        self.server_runtime.block_on(async {
+            self.query_registry.lock().await.register(
+                mssql_mock_tds::LOGIN_DELAY_KEY,
+                mssql_mock_tds::QueryResponse::select_one().with_delay(delay),
+            );
+        });
+    }
 }
 
 /// Arms `stmt` with a pending `sp_unprepare` that will actually reach the wire.
 ///
 /// `flush_pending_unprepare` runs before every statement-scoped operation and
-/// is deliberately best-effort: it logs a failure — including a timeout — and
-/// returns normally. That is exactly why each call site re-checks the budget
+/// is best-effort for non-cancellation errors: it logs a failure — including a
+/// timeout — and returns normally. That is why each call site re-checks the budget
 /// afterwards, and it is the only step whose timeout can be *survived*, so it
 /// is the one way a test can reach those "budget exhausted before the statement
 /// could be sent" arms deterministically rather than by racing a stopwatch.
@@ -350,8 +541,8 @@ pub(crate) fn arm_pending_unprepare(
     let statement_id = {
         let mut dbc_state = dbc.inner.lock().unwrap();
         dbc_state
-            .client
-            .as_mut()
+            .wire
+            .client_mut_for_test()
             .expect("connect_mock_server installs a live client")
             .register_prepared_handle_for_test(1)
     };
@@ -371,6 +562,22 @@ impl Drop for MockServer {
     }
 }
 
+/// A `SELECT 1` padded with a comment to exactly `len` UTF-16 units, and a
+/// buffer holding it followed by a different statement and a terminator. A
+/// driver that reads anything other than exactly `len` units sees different
+/// text; the terminator keeps a mistaken `SQL_NTS` scan in bounds.
+pub(crate) fn padded_statement_text(len: usize) -> (String, Vec<SqlWChar>) {
+    const PREFIX: &str = "SELECT 1 /*";
+    const SUFFIX: &str = "*/";
+    let fill = len - PREFIX.len() - SUFFIX.len();
+    let text = format!("{PREFIX}{}{SUFFIX}", "x".repeat(fill));
+    let buffer = text
+        .encode_utf16()
+        .chain(" SELECT 2\0".encode_utf16())
+        .collect();
+    (text, buffer)
+}
+
 /// Starts a mock TDS server registered to answer `query` with `response`,
 /// then connects a real `TdsClient` to it over a real TCP socket (via `dbc`'s
 /// own runtime) and installs it as `dbc`'s active, connected client — so a
@@ -385,6 +592,123 @@ pub(crate) fn connect_mock_server(
     query: &str,
     response: mssql_mock_tds::QueryResponse,
 ) -> MockServer {
+    connect_mock_server_with_trailing_info(dbc, query, response, Vec::new())
+}
+
+/// [`connect_mock_server`], with info tokens emitted after the response's last
+/// row instead of before its first — where SQL Server puts an aggregate
+/// warning, and the only placement a driver's terminal read-ahead can observe.
+pub(crate) fn connect_mock_server_with_trailing_info(
+    dbc: &crate::handles::dbc::DbcHandle,
+    query: &str,
+    response: mssql_mock_tds::QueryResponse,
+    trailing_info: Vec<mssql_mock_tds::InfoMessage>,
+) -> MockServer {
+    connect_mock_server_configured(dbc, query, response, trailing_info, None, false)
+}
+
+pub(crate) fn connect_mock_server_with_json_ack(
+    dbc: &crate::handles::dbc::DbcHandle,
+    query: &str,
+    response: mssql_mock_tds::QueryResponse,
+    json_ack: Option<Vec<u8>>,
+) -> MockServer {
+    connect_mock_server_configured(dbc, query, response, Vec::new(), json_ack, false)
+}
+
+/// [`connect_mock_server`] through a relay that splits every server packet into
+/// packets of the size the mock negotiates. The mock writes a whole response as
+/// one packet, so without the relay no value can span a packet boundary.
+pub(crate) fn connect_mock_server_in_packets(
+    dbc: &crate::handles::dbc::DbcHandle,
+    query: &str,
+    response: mssql_mock_tds::QueryResponse,
+) -> MockServer {
+    // The mock's u16 packet length wraps past 64 KiB, which the relay would
+    // read as a shorter packet and desynchronize on.
+    let packet_len = mssql_mock_tds::protocol::build_query_result(&response).len();
+    assert!(
+        packet_len <= usize::from(u16::MAX),
+        "a {packet_len}-byte mock response cannot be framed as one TDS packet"
+    );
+    connect_mock_server_configured(dbc, query, response, Vec::new(), None, true)
+}
+
+/// Listens for clients and connects each to `server_addr` through
+/// [`relay_in_packets`]; returns the address to connect to.
+fn start_packet_relay(
+    runtime: &tokio::runtime::Runtime,
+    server_addr: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to start the packet relay");
+        let relay_addr = listener.local_addr().expect("relay address");
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(server_addr)
+                    .await
+                    .expect("relay failed to reach the mock server");
+                let (mut client_read, client_write) = client.into_split();
+                let (server_read, mut server_write) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                });
+                tokio::spawn(relay_in_packets(
+                    server_read,
+                    client_write,
+                    mssql_mock_tds::protocol::MAX_PACKET_SIZE,
+                ));
+            }
+        });
+        relay_addr
+    })
+}
+
+/// Copies server-to-client TDS packets, re-framing any body longer than
+/// `max_packet_size` into consecutive packets whose `EOM` bit is set only on
+/// the last (MS-TDS 2.2.3.1.2) and whose packet ids keep counting.
+async fn relay_in_packets(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    max_packet_size: usize,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut header = [0_u8; 8];
+    loop {
+        from.read_exact(&mut header).await?;
+        let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let mut body = vec![0; length.saturating_sub(header.len())];
+        from.read_exact(&mut body).await?;
+        if body.len() + header.len() <= max_packet_size {
+            to.write_all(&header).await?;
+            to.write_all(&body).await?;
+            continue;
+        }
+        let pieces = body.chunks(max_packet_size - header.len());
+        let last = pieces.len() - 1;
+        for (index, piece) in pieces.enumerate() {
+            let mut piece_header = header;
+            if index != last {
+                piece_header[1] &= !0x01;
+            }
+            piece_header[2..4].copy_from_slice(&((piece.len() + 8) as u16).to_be_bytes());
+            piece_header[6] = header[6].wrapping_add(index as u8);
+            to.write_all(&piece_header).await?;
+            to.write_all(piece).await?;
+        }
+    }
+}
+
+fn connect_mock_server_configured(
+    dbc: &crate::handles::dbc::DbcHandle,
+    query: &str,
+    response: mssql_mock_tds::QueryResponse,
+    trailing_info: Vec<mssql_mock_tds::InfoMessage>,
+    json_ack: Option<Vec<u8>>,
+    relay: bool,
+) -> MockServer {
     use crate::handles::dbc::ConnectionState;
     use mssql_mock_tds::MockTdsServer;
     use mssql_tds::connection::client_context::ClientContext;
@@ -394,24 +718,36 @@ pub(crate) fn connect_mock_server(
 
     let server_runtime =
         tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
-    let (server_addr, shutdown_tx, server_handle, query_registry) =
+    let (server_addr, shutdown_tx, server_handle, query_registry, connection_store) =
         server_runtime.block_on(async {
             let server = MockTdsServer::new("127.0.0.1:0")
                 .await
                 .expect("failed to start mock server");
             let addr = server.local_addr();
             let registry = server.query_registry();
-            registry.lock().await.register(query, response);
+            let connections = server.connection_store();
+            registry.lock().await.set_json_ack(json_ack);
+            registry
+                .lock()
+                .await
+                .register_with_trailing_info(query, response, trailing_info);
             let (tx, rx) = tokio::sync::oneshot::channel();
             let handle = tokio::spawn(async move {
                 let _ = server.run_with_shutdown(rx).await;
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
-            (addr, tx, handle, registry)
+            (addr, tx, handle, registry, connections)
         });
 
-    let datasource = format!("tcp:{},{}", server_addr.ip(), server_addr.port());
+    let client_addr = if relay {
+        start_packet_relay(&server_runtime, server_addr)
+    } else {
+        server_addr
+    };
+
+    let datasource = format!("tcp:{},{}", client_addr.ip(), client_addr.port());
     let mut context = ClientContext::default();
+    context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
     context.user_name = "sa".to_string();
     context.password = "unused-by-the-mock-server".to_string();
     context.database = "master".to_string();
@@ -430,14 +766,16 @@ pub(crate) fn connect_mock_server(
 
     {
         let mut state = dbc.inner.lock().unwrap();
-        state.client = Some(client);
+        state.wire.put_client_for_test(client);
         state.connection_state = ConnectionState::Connected;
     }
 
     MockServer {
+        address: server_addr,
         shutdown_tx: Some(shutdown_tx),
         server_handle: Some(server_handle),
         server_runtime,
         query_registry,
+        connection_store,
     }
 }

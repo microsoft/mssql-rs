@@ -2,7 +2,182 @@
 // odbc_test_utils.cpp  –  Diagnostic and connection-string helpers.
 
 #include "odbc_test_fixture.h"
+#include <algorithm>
+#include <limits>
 #include <sstream>
+#include <stdexcept>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cctype>
+#include <iconv.h>
+#include <langinfo.h>
+
+namespace {
+
+std::string NativeCodeset() {
+    const char* codeset = nl_langinfo(CODESET);
+    std::string name;
+    for (const unsigned char ch : std::string(codeset == nullptr ? "" : codeset)) {
+        name += static_cast<char>(std::toupper(ch));
+    }
+    if (name == "UTF8" || name == "UTF-8") {
+        return "UTF-8";
+    }
+    if (name == "UTF-32LE") {
+        return "UTF-32LE";
+    }
+    if (name == "BIG5" || name == "BIG5-HKSCS") {
+        return "CP950";
+    }
+    if (name == "GB2312" || name == "GBK") {
+        return "CP936";
+    }
+    for (const char* supported : {
+             "GB18030", "CP437", "CP850", "CP874", "CP932", "CP936", "CP949", "CP950",
+             "CP1250", "CP1251", "CP1252", "CP1253", "CP1254", "CP1255", "CP1256", "CP1257", "CP1258"}) {
+        if (name == supported) {
+            return name;
+        }
+    }
+    for (const int part : {1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 15}) {
+        for (const char* prefix : {
+                 "ISO-8859-", "8859_", "ISO8859-", "ISO8859", "ISO_8859-", "ISO_8859_"}) {
+            if (name == prefix + std::to_string(part)) {
+                return "ISO8859-" + std::to_string(part);
+            }
+        }
+    }
+    // C/POSIX's ASCII codeset and unsupported locales use the UTF-8 fallback.
+    return "UTF-8";
+}
+
+std::string ConvertNativeTestText(const std::string& inputText, const std::string& encoding,
+                                  bool allowReplacement, bool* usedDefault,
+                                  const std::string& sourceEncoding = "UTF-8") {
+    if (inputText.size() > (std::string{}.max_size() - 16) / 4) {
+        throw std::length_error("test value exceeds conversion buffer limit");
+    }
+    std::string result(inputText.size() * 4 + 16, '\0');
+    struct Converter {
+        iconv_t value;
+        ~Converter() {
+            if (value != reinterpret_cast<iconv_t>(-1)) {
+                iconv_close(value);
+            }
+        }
+    };
+    while (true) {
+        Converter converter{iconv_open(encoding.c_str(), sourceEncoding.c_str())};
+        if (converter.value == reinterpret_cast<iconv_t>(-1)) {
+            throw std::runtime_error("iconv_open failed for " + encoding);
+        }
+        char* input = const_cast<char*>(inputText.data());
+        size_t inputLeft = inputText.size();
+        char* output = result.data();
+        size_t outputLeft = result.size();
+        bool attemptUsedDefault = false;
+        bool retry = false;
+        while (inputLeft != 0) {
+            const size_t converted =
+                iconv(converter.value, &input, &inputLeft, &output, &outputLeft);
+            if (converted != static_cast<size_t>(-1)) {
+                break;
+            }
+            if (errno == E2BIG) {
+                if (result.size() > result.max_size() / 2) {
+                    throw std::length_error("native test conversion output exceeds buffer limit");
+                }
+                result.resize(result.size() * 2);
+                retry = true;
+                break;
+            }
+            if (errno != EILSEQ || !allowReplacement) {
+                throw std::runtime_error("iconv native test conversion failed: " +
+                                         std::to_string(errno));
+            }
+            // Input was validated before native conversion. If transliteration
+            // fails, the native converter substitutes once per UTF-16 code unit.
+            const unsigned char lead = static_cast<unsigned char>(*input);
+            const size_t sourceBytes =
+                lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+            const size_t replacements = sourceBytes == 4 ? 2 : 1;
+            if (sourceBytes > inputLeft || replacements > outputLeft) {
+                throw std::runtime_error("iconv substitution exceeds test buffer");
+            }
+            std::fill_n(output, replacements, '?');
+            input += sourceBytes;
+            inputLeft -= sourceBytes;
+            output += replacements;
+            outputLeft -= replacements;
+            attemptUsedDefault = true;
+        }
+        if (retry) {
+            continue;
+        }
+        while (true) {
+            const size_t flushed = iconv(converter.value, nullptr, nullptr, &output, &outputLeft);
+            if (flushed != static_cast<size_t>(-1)) {
+                break;
+            }
+            if (errno != E2BIG) {
+                throw std::runtime_error("iconv native test flush failed: " +
+                                         std::to_string(errno));
+            }
+            if (result.size() > result.max_size() / 2) {
+                throw std::length_error("native test conversion output exceeds buffer limit");
+            }
+            result.resize(result.size() * 2);
+            retry = true;
+            break;
+        }
+        if (retry) {
+            continue;
+        }
+        result.resize(result.size() - outputLeft);
+        if (usedDefault != nullptr && attemptUsedDefault) {
+            *usedDefault = true;
+        }
+        return result;
+    }
+}
+
+std::string CodePageIconvName(unsigned codePage, bool transliterate = true) {
+    switch (codePage) {
+        case 437:
+        case 850:
+        case 874:
+        case 932:
+        case 936:
+        case 949:
+        case 950:
+        case 1250:
+        case 1251:
+        case 1252:
+        case 1253:
+        case 1254:
+        case 1255:
+        case 1256:
+        case 1257:
+        case 1258:
+            break;
+        default:
+            throw std::invalid_argument("unsupported test code page " +
+                                        std::to_string(codePage));
+    }
+    std::string encoding = "CP" + std::to_string(codePage);
+#if defined(__GLIBC__) || defined(__APPLE__)
+    if (transliterate) {
+        encoding += "//TRANSLIT";
+    }
+#else
+    (void)transliterate;
+#endif
+    return encoding;
+}
+
+}  // namespace
+#endif
 
 // ---------------------------------------------------------------------------
 // ODBCTestUtils
@@ -118,4 +293,177 @@ SqlTString ODBCTestUtils::ToSqlTStr(const std::string& s) {
 
 std::string ODBCTestUtils::ToNarrow(const SqlTString& s) {
     return std::string(s.begin(), s.end());
+}
+
+std::string ODBCTestUtils::Utf8ToNativeClient(const std::string& utf8,
+                                             bool* usedDefault) {
+    if (usedDefault != nullptr) {
+        *usedDefault = false;
+    }
+    if (utf8.empty()) {
+        return {};
+    }
+#ifdef _WIN32
+    if (utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::length_error("UTF-8 test value exceeds Windows conversion limit");
+    }
+    const int inputSize = static_cast<int>(utf8.size());
+    const int wideSize = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), inputSize, nullptr, 0);
+    if (wideSize == 0) {
+        throw std::runtime_error("MultiByteToWideChar sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::wstring wide(wideSize, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+                           inputSize, wide.data(), wideSize) != wideSize) {
+        throw std::runtime_error("MultiByteToWideChar conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    const UINT codepage = GetACP();
+    BOOL substituted = FALSE;
+    BOOL* loss = codepage == CP_UTF8 ? nullptr : &substituted;
+    const int byteSize = WideCharToMultiByte(
+        codepage, 0, wide.data(), wideSize, nullptr, 0, nullptr, loss);
+    if (byteSize == 0) {
+        throw std::runtime_error("WideCharToMultiByte sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::string result(byteSize, '\0');
+    if (WideCharToMultiByte(codepage, 0, wide.data(), wideSize, result.data(),
+                            byteSize, nullptr, loss) != byteSize) {
+        throw std::runtime_error("WideCharToMultiByte conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    if (usedDefault != nullptr) {
+        *usedDefault = substituted != FALSE;
+    }
+    return result;
+#else
+    // No setlocale call: snapshot the active codeset once, like the driver.
+    // The test runners normally leave LC_CTYPE=C, which the driver treats as UTF-8.
+    const auto validated = ConvertNativeTestText(utf8, "UTF-8", false, nullptr);
+    static const auto nativeEncoding = NativeCodeset();
+    auto encoding = nativeEncoding;
+    if (encoding == "UTF-8") {
+        return validated;
+    }
+#if defined(__GLIBC__) || defined(__APPLE__)
+    if (encoding != "UTF-32LE") {
+        encoding += "//TRANSLIT";
+    }
+#endif
+    return ConvertNativeTestText(validated, encoding, true, usedDefault);
+#endif
+}
+
+std::string ODBCTestUtils::Utf8ToCodePage(const std::string& utf8, unsigned codePage,
+                                          bool* usedDefault) {
+    if (usedDefault != nullptr) {
+        *usedDefault = false;
+    }
+#ifdef _WIN32
+    if (utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::length_error("UTF-8 test value exceeds Windows conversion limit");
+    }
+    const int inputSize = static_cast<int>(utf8.size());
+    const int wideSize = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), inputSize, nullptr, 0);
+    if (wideSize == 0 && !utf8.empty()) {
+        throw std::runtime_error("MultiByteToWideChar sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::wstring wide(wideSize, L'\0');
+    if (wideSize != 0 &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), inputSize,
+                            wide.data(), wideSize) != wideSize) {
+        throw std::runtime_error("MultiByteToWideChar conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    if (codePage == CP_UTF8) {
+        return utf8;
+    }
+    BOOL substituted = FALSE;
+    const int byteSize = WideCharToMultiByte(
+        codePage, 0, wide.data(), wideSize, nullptr, 0, nullptr, &substituted);
+    if (byteSize == 0 && wideSize != 0) {
+        throw std::runtime_error("WideCharToMultiByte sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::string result(byteSize, '\0');
+    if (byteSize != 0 &&
+        WideCharToMultiByte(codePage, 0, wide.data(), wideSize, result.data(),
+                            byteSize, nullptr, &substituted) != byteSize) {
+        throw std::runtime_error("WideCharToMultiByte conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    if (usedDefault != nullptr) {
+        *usedDefault = substituted != FALSE;
+    }
+    return result;
+#else
+    const auto validated = ConvertNativeTestText(utf8, "UTF-8", false, nullptr);
+    if (codePage == 65001) {
+        return validated;
+    }
+    return ConvertNativeTestText(validated, CodePageIconvName(codePage), true, usedDefault);
+#endif
+}
+
+std::string ODBCTestUtils::ClientBytesToUtf8(const std::string& bytes, unsigned codePage) {
+    if (bytes.empty()) {
+        return {};
+    }
+#ifdef _WIN32
+    if (bytes.size() > static_cast<size_t>((std::numeric_limits<int>::max)())) {
+        throw std::length_error("client test value exceeds Windows conversion limit");
+    }
+    const int inputSize = static_cast<int>(bytes.size());
+    const int wideSize = MultiByteToWideChar(
+        codePage, MB_ERR_INVALID_CHARS, bytes.data(), inputSize, nullptr, 0);
+    if (wideSize == 0) {
+        throw std::runtime_error("MultiByteToWideChar sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::wstring wide(wideSize, L'\0');
+    if (MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, bytes.data(), inputSize,
+                           wide.data(), wideSize) != wideSize) {
+        throw std::runtime_error("MultiByteToWideChar conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    const int byteSize = WideCharToMultiByte(
+        CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wideSize, nullptr, 0, nullptr, nullptr);
+    if (byteSize == 0) {
+        throw std::runtime_error("WideCharToMultiByte sizing failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    std::string result(byteSize, '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wideSize,
+                           result.data(), byteSize, nullptr, nullptr) != byteSize) {
+        throw std::runtime_error("WideCharToMultiByte conversion failed: " +
+                                 std::to_string(GetLastError()));
+    }
+    return result;
+#else
+    static const auto nativeEncoding = NativeCodeset();
+    const auto source = codePage == 0 ? nativeEncoding :
+                        codePage == 65001 ? "UTF-8" : CodePageIconvName(codePage, false);
+    return ConvertNativeTestText(bytes, "UTF-8", false, nullptr, source);
+#endif
+}
+
+bool ODBCTestUtils::HasCodePageConverter(unsigned codePage) {
+#ifdef _WIN32
+    return IsValidCodePage(codePage) != FALSE;
+#else
+    if (codePage == 65001) {
+        return true;
+    }
+    const iconv_t converter = iconv_open(CodePageIconvName(codePage).c_str(), "UTF-8");
+    if (converter == reinterpret_cast<iconv_t>(-1)) {
+        return false;
+    }
+    iconv_close(converter);
+    return true;
+#endif
 }

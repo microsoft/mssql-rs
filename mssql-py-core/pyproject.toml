@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "mssql-python-rs"
-version = "0.2.0"
+version = "0.6.0"
 description = "Rust-based native runtime (TDS core and ODBC driver) consumed by the mssql-python driver."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -41,4 +41,5 @@ features = ["pyo3/extension-module"]
 auditwheel = "skip"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pytest-asyncio>=0.21.0", "python-dotenv>=1.0.0", "maturin>=1.0,<2.0"]
+azure-async = ["azure-identity>=1.25.3", "aiohttp>=3.12"]
+dev = ["pytest>=7.0", "pytest-asyncio>=0.21.0", "python-dotenv>=1.0.0", "maturin>=1.0,<2.0", "pyarrow>=21.0.0"]

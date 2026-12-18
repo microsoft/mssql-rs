@@ -5,6 +5,8 @@
 
 import asyncio
 import datetime
+import json
+import threading
 import uuid
 import warnings
 from decimal import Decimal
@@ -21,6 +23,201 @@ async def connect(client_context, *, autocommit=True):
         )
 
 
+async def wait_for_server_wait(observer, session_id, pending):
+    cursor = observer.cursor()
+    async def poll():
+        while True:
+            await cursor.execute(
+                "SELECT wait_type FROM sys.dm_exec_requests WHERE session_id = ?",
+                session_id,
+                use_prepare=False,
+            )
+            rows = await cursor.fetchall()
+            assert not pending.done(), "Query ended before reaching its server-side WAITFOR"
+            if rows and rows[0][0] == "WAITFOR":
+                return
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout=5)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize("use_prepare", [False, True])
+def test_cancelled_query_settles_before_connection_reuse(client_context, method, use_prepare):
+    async def run():
+        conn = await connect(client_context)
+        observer = await connect(client_context)
+        pending = None
+        try:
+            cursor = conn.cursor()
+            await cursor.execute("SELECT @@SPID", use_prepare=False)
+            session_id = (await cursor.fetchall())[0][0]
+            if method == "execute":
+                pending = cursor.execute(
+                    "WAITFOR DELAY '00:00:10'; SELECT 2", use_prepare=use_prepare
+                )
+            else:
+                pending = cursor.executemany(
+                    "WAITFOR DELAY '00:00:10'; SELECT ?", [(2,)], use_prepare=use_prepare
+                )
+            await wait_for_server_wait(observer, session_id, pending)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), timeout=6)
+
+            probe = conn.cursor()
+            await probe.execute("SELECT 1, @@SPID", use_prepare=False)
+            assert await probe.fetchall() == [(1, session_id)]
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            await conn.close()
+            await observer.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("method", ["execute", "executemany"])
+@pytest.mark.parametrize("use_prepare", [False, True])
+def test_cancelled_settled_query_logging_cannot_break_replacement(
+    client_context, method, use_prepare,
+):
+    async def run():
+        entered = threading.Event()
+        release = threading.Event()
+
+        class Logger:
+            armed = False
+
+            def py_core_log(self, _level, message, _module, _line):
+                completed = (
+                    "query executed successfully" in message
+                    if method == "execute"
+                    else "PyAsyncCursor::executemany: completed" in message
+                )
+                if self.armed and completed:
+                    self.armed = False
+                    entered.set()
+                    release.wait(15)
+
+        logger = Logger()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)
+            conn = await mssql_py_core.PyAsyncConnection.connect(
+                client_context, logger, autocommit=True
+            )
+        try:
+            cursor = conn.cursor()
+            await cursor.execute("SELECT @@SPID", use_prepare=False)
+            session_id = (await cursor.fetchall())[0][0]
+            logger.armed = True
+            if method == "execute":
+                pending = cursor.execute("SET NOCOUNT ON", use_prepare=use_prepare)
+            else:
+                pending = cursor.executemany(
+                    "SET NOCOUNT ON", [()], use_prepare=use_prepare
+                )
+            for _ in range(500):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("Final query logging did not block")
+
+            replacement = conn.cursor()
+            await replacement.execute("SELECT 99, @@SPID", use_prepare=False)
+            assert pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), 6)
+            assert not release.is_set()
+            assert await replacement.fetchall() == [(99, session_id)]
+            await replacement.execute("SELECT 100", use_prepare=False)
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), 1)
+            assert await replacement.fetchall() == [(100,)]
+        finally:
+            release.set()
+            await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_cancel_and_settle_can_be_rejoined_after_waiter_cancellation(client_context):
+    async def run():
+        conn = await connect(client_context)
+        observer = await connect(client_context)
+        pending = None
+        try:
+            cursor = conn.cursor()
+            await cursor.execute("SELECT @@SPID", use_prepare=False)
+            session_id = (await cursor.fetchall())[0][0]
+            pending = cursor.execute("WAITFOR DELAY '00:00:10'; SELECT 2", use_prepare=False)
+            await wait_for_server_wait(observer, session_id, pending)
+            settlement = pending._cancel_and_settle()
+            settlement.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await settlement
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), timeout=6)
+            with pytest.raises(mssql_py_core.OperationalError, match="cancel"):
+                await pending
+
+            probe = conn.cursor()
+            await probe.execute("SELECT 1, @@SPID", use_prepare=False)
+            assert await probe.fetchall() == [(1, session_id)]
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            await conn.close()
+            await observer.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_cancelled_execute_recovers_while_draining_its_previous_batch(client_context):
+    async def run():
+        conn = await connect(client_context)
+        observer = await connect(client_context)
+        pending = None
+        try:
+            cursor = conn.cursor()
+            await cursor.execute("SELECT @@SPID", use_prepare=False)
+            session_id = (await cursor.fetchall())[0][0]
+            await cursor.execute(
+                "SELECT 1; RAISERROR ('drain probe ready', 0, 1) WITH NOWAIT; "
+                "WAITFOR DELAY '00:00:10'; SELECT 2",
+                use_prepare=False,
+            )
+            assert await cursor.fetchall() == [(1,)]
+            pending = cursor.execute("SELECT 3", use_prepare=False)
+            await wait_for_server_wait(observer, session_id, pending)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), timeout=6)
+
+            probe = conn.cursor()
+            await probe.execute("SELECT 1, @@SPID", use_prepare=False)
+            assert await probe.fetchall() == [(1, session_id)]
+        finally:
+            if pending is not None and not pending.done():
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            await conn.close()
+            await observer.close()
+
+    asyncio.run(run())
+
+
 def test_execute_returns_same_cursor(mock_client_context):
     async def run():
         conn = await connect(mock_client_context)
@@ -28,6 +225,27 @@ def test_execute_returns_same_cursor(mock_client_context):
             cursor = conn.cursor()
             result = await cursor.execute("SET NOCOUNT ON", use_prepare=False)
             assert result is cursor
+        finally:
+            await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+def test_cancelled_first_transactional_query_does_not_break_session(client_context):
+    async def run():
+        conn = await connect(client_context, autocommit=False)
+        try:
+            cursor = conn.cursor()
+            pending = cursor.execute(
+                "WAITFOR DELAY '00:00:10'; SELECT 1", use_prepare=False
+            )
+            await asyncio.wait_for(asyncio.shield(pending._cancel_and_settle()), timeout=6)
+            with pytest.raises(mssql_py_core.OperationalError, match="cancel"):
+                await pending
+
+            await cursor.execute("SELECT 1", use_prepare=False)
+            assert await cursor.fetchall() == [(1,)]
         finally:
             await conn.close()
 
@@ -57,7 +275,7 @@ def test_execute_rejects_another_cursor_while_results_are_pending(mock_client_co
             first = conn.cursor()
             second = conn.cursor()
             await first.execute("SELECT 1", use_prepare=False)
-            with pytest.raises(RuntimeError, match="busy with another cursor"):
+            with pytest.raises(mssql_py_core.InterfaceError, match="busy with another cursor"):
                 await second.execute("SELECT 2")
         finally:
             await conn.close()
@@ -70,7 +288,7 @@ def test_execute_after_connection_close_raises(mock_client_context):
         conn = await connect(mock_client_context)
         cursor = conn.cursor()
         await conn.close()
-        with pytest.raises(RuntimeError, match="Connection is closed"):
+        with pytest.raises(mssql_py_core.InterfaceError, match="Connection is closed"):
             await cursor.execute("SELECT 1")
 
     asyncio.run(run())
@@ -975,6 +1193,86 @@ def test_table_valued_parameter_surface_and_validation():
 
 
 @pytest.mark.integration
+def test_table_valued_parameter_preserves_numeric_and_temporal_metadata(client_context):
+    columns = [
+        (3, 12, 2),
+        (2, 38, 10),
+        (92, 0, 3),
+        (93, 0, 3),
+        (-155, 0, 3),
+    ]
+    expected_offset = datetime.timedelta(hours=-5, minutes=-30)
+    populated_row = (
+        Decimal("123.45"),
+        Decimal("123.4500000000"),
+        datetime.time(12, 34, 56, 123000),
+        datetime.datetime(2024, 1, 2, 12, 34, 56, 123000),
+        datetime.datetime(
+            2024,
+            1,
+            2,
+            12,
+            34,
+            56,
+            123000,
+            tzinfo=datetime.timezone(expected_offset),
+        ),
+    )
+
+    async def run():
+        conn = await connect(client_context)
+        type_name = f"PyAsyncTvpMetadata_{uuid.uuid4().hex}"
+        qualified_type_name = f"dbo.{type_name}"
+        cursor = conn.cursor()
+        try:
+            await cursor.execute(f"""
+                CREATE TYPE dbo.[{type_name}] AS TABLE (
+                    decimal_value DECIMAL(12, 2),
+                    numeric_value NUMERIC(38, 10),
+                    time_value TIME(3),
+                    datetime_value DATETIME2(3),
+                    offset_value DATETIMEOFFSET(3)
+                )
+                """)
+
+            populated = mssql_py_core.TableValuedParameter(
+                qualified_type_name, columns, [populated_row]
+            )
+            await cursor.execute("SELECT * FROM ?", populated)
+            description = cursor.description
+            assert description is not None
+            assert [column[5] for column in description] == [2, 10, 3, 3, 3]
+
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row == populated_row
+            assert row[0].as_tuple().exponent == -2
+            assert row[1].as_tuple().exponent == -10
+            assert row[4].utcoffset() == expected_offset
+            assert await cursor.fetchone() is None
+
+            null_cells = mssql_py_core.TableValuedParameter(
+                qualified_type_name, columns, [(None,) * len(columns)]
+            )
+            await cursor.execute("SELECT * FROM ?", null_cells)
+            row = await cursor.fetchone()
+            assert row is not None
+            assert row == (None,) * len(columns)
+            assert await cursor.fetchone() is None
+
+            empty = mssql_py_core.TableValuedParameter(qualified_type_name, columns, [])
+            await cursor.execute("SELECT * FROM ?", empty)
+            assert await cursor.fetchone() is None
+        finally:
+            try:
+                await cursor.execute(f"DROP TYPE IF EXISTS dbo.[{type_name}]")
+            finally:
+                await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("use_prepare", [True, False])
 @pytest.mark.parametrize("rows", [[(1, "first"), (2, "second")], [], None])
 def test_execute_binds_table_valued_parameter(client_context, use_prepare, rows):
@@ -1001,6 +1299,53 @@ def test_execute_binds_table_valued_parameter(client_context, use_prepare, rows)
                 tvp,
                 use_prepare=use_prepare,
             )
+        finally:
+            try:
+                await cursor.execute(f"DROP TYPE IF EXISTS dbo.[{type_name}]")
+            finally:
+                await conn.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("use_prepare", [False, True])
+def test_execute_streams_json_table_valued_parameter(client_context, use_prepare):
+    async def run():
+        conn = await connect(client_context)
+        type_name = f"PyAsyncJsonTvp_{uuid.uuid4().hex}"
+        cursor = conn.cursor()
+        text = "\u4e2d\U0001f600" * 4096
+        pulled = []
+        loop = asyncio.get_running_loop()
+        thread = threading.get_ident()
+
+        def rows():
+            assert asyncio.get_running_loop() is loop
+            assert threading.get_ident() == thread
+            pulled.append(1)
+            yield (1, mssql_py_core._JsonSnapshot('{"text":"' + text + '"}'))
+            pulled.append(2)
+            yield (2, None)
+
+        try:
+            await cursor.execute(
+                f"CREATE TYPE dbo.[{type_name}] AS TABLE (id INT, doc JSON)"
+            )
+            tvp = mssql_py_core._StreamingTableValuedParameter(
+                f"dbo.{type_name}", [4, mssql_py_core.SQL_JSON], rows()
+            )
+            assert pulled == []
+            await cursor.execute(
+                "SELECT id, doc FROM ? ORDER BY id", tvp, use_prepare=use_prepare
+            )
+            assert cursor.native_column_type_ids[1] == mssql_py_core.SQL_JSON
+            result = await cursor.fetchall()
+            assert len(result) == 2
+            assert result[0][0] == 1
+            assert json.loads(result[0][1]) == {"text": text}
+            assert result[1] == (2, None)
+            assert pulled == [1, 2]
         finally:
             try:
                 await cursor.execute(f"DROP TYPE IF EXISTS dbo.[{type_name}]")

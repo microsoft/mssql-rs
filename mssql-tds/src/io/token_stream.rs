@@ -8,15 +8,17 @@ use crate::datatypes::row_writer::{DiscardRowWriter, RowWriter, write_column_val
 use crate::io::packet_reader::TdsPacketReader;
 use crate::query::metadata::ColumnMetadata;
 use crate::security::cell_decryptor::CellDecryptor;
+use crate::token::data_classification::DataClassificationMetadata;
 use crate::token::parsers::TokenParser;
 use crate::token::parsers::done_parser::{DONE_PAYLOAD_LEN, buffered_done_token, read_done_token};
 use crate::token::parsers::returnstatus_parser::{RETURN_STATUS_PAYLOAD_LEN, read_return_status};
 use crate::token::parsers::{
-    ColInfoTokenParser, ColMetadataTokenParser, DoneInProcTokenParser, DoneProcTokenParser,
-    DoneTokenParser, EnvChangeTokenParser, ErrorTokenParser, FeatureExtAckTokenParser,
-    FedAuthInfoTokenParser, InfoTokenParser, LoginAckTokenParser, NbcRowTokenParser,
-    OrderTokenParser, ReturnStatusTokenParser, ReturnValueTokenParser, RowTokenParser,
-    SessionStateTokenParser, SspiTokenParser, TabNameTokenParser,
+    ColInfoTokenParser, ColMetadataTokenParser, DataClassificationTokenParser,
+    DoneInProcTokenParser, DoneProcTokenParser, DoneTokenParser, EnvChangeTokenParser,
+    ErrorTokenParser, FeatureExtAckTokenParser, FedAuthInfoTokenParser, InfoTokenParser,
+    LoginAckTokenParser, NbcRowTokenParser, OrderTokenParser, ReturnStatusTokenParser,
+    ReturnValueTokenParser, RowTokenParser, SessionStateTokenParser, SspiTokenParser,
+    TabNameTokenParser,
 };
 use crate::token::tokens::{ColMetadataToken, TokenType, Tokens};
 use async_trait::async_trait;
@@ -24,6 +26,7 @@ use core::convert::From;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::ReadBuf;
 use tracing::debug;
 
 #[cfg(fuzzing)]
@@ -236,6 +239,20 @@ pub(crate) trait TdsTokenStreamReader {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Tokens>;
 
+    /// Reads a DATACLASSIFICATION token when it is the next token, leaving any
+    /// other token unread. Called directly after the COLMETADATA it
+    /// classifies, so `context` carries that metadata. Transports that cannot
+    /// look ahead leave the token to the next read.
+    #[cfg_attr(not(any(test, feature = "test-util", fuzzing)), allow(dead_code))]
+    async fn receive_data_classification(
+        &mut self,
+        _context: &ParserContext,
+        _remaining_request_timeout: Option<Duration>,
+        _cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<Option<DataClassificationMetadata>> {
+        Ok(None)
+    }
+
     // Object-safe fallbacks for cfg-gated dynamic transports. Production calls
     // the native inherent methods on its concrete transport representation.
     #[cfg_attr(not(any(test, feature = "test-util", fuzzing)), allow(dead_code))]
@@ -283,7 +300,7 @@ pub(crate) trait TdsTokenStreamReader {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize>;
 }
 
@@ -320,6 +337,17 @@ pub trait TdsTokenStreamReader {
         cancel_handle: Option<&CancelHandle>,
     ) -> TdsResult<Tokens>;
 
+    /// Reads a DATACLASSIFICATION token when it is the next token, leaving any
+    /// other token unread.
+    async fn receive_data_classification(
+        &mut self,
+        _context: &ParserContext,
+        _remaining_request_timeout: Option<Duration>,
+        _cancel_handle: Option<&CancelHandle>,
+    ) -> TdsResult<Option<DataClassificationMetadata>> {
+        Ok(None)
+    }
+
     async fn receive_row_into(
         &mut self,
         context: &ParserContext,
@@ -350,7 +378,7 @@ pub trait TdsTokenStreamReader {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize>;
 }
 
@@ -430,6 +458,18 @@ fn extract_row_context(context: &ParserContext) -> TdsResult<RowDecodeContext<'_
     }
 }
 
+/// Reads a DONE or DONEPROC and reports one that ends the response (see
+/// `DoneToken::ends_response`) to the reader. DONEINPROC never ends one.
+async fn read_response_done<R: TdsPacketReader + Send + Sync>(
+    reader: &mut R,
+) -> TdsResult<crate::token::tokens::DoneToken> {
+    let done = read_done_token(reader).await?;
+    if done.ends_response() {
+        reader.note_response_done();
+    }
+    Ok(done)
+}
+
 pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     registry: &impl TokenParserRegistry,
@@ -438,11 +478,7 @@ pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
 ) -> TdsResult<Tokens> {
     let parser = match registry.get_parser(&token_type) {
         Some(parser) => parser,
-        None => {
-            return Err(crate::error::Error::ProtocolError(format!(
-                "No parser implemented for token type: {token_type:?}. This token type is not supported yet."
-            )));
-        }
+        None => return Err(crate::token::tokens::no_parser_error(&token_type)),
     };
 
     debug!("Parsing token type: {:?}", &token_type);
@@ -450,14 +486,15 @@ pub(crate) async fn dispatch_token<R: TdsPacketReader + Send + Sync>(
     match parser {
         TokenParsers::EnvChange(parser) => parser.parse(reader, context).await,
         TokenParsers::LoginAck(parser) => parser.parse(reader, context).await,
-        TokenParsers::Done(_) => read_done_token(reader).await.map(Tokens::Done),
+        TokenParsers::Done(_) => read_response_done(reader).await.map(Tokens::Done),
         TokenParsers::DoneInProc(_) => read_done_token(reader).await.map(Tokens::DoneInProc),
-        TokenParsers::DoneProc(_) => read_done_token(reader).await.map(Tokens::DoneProc),
+        TokenParsers::DoneProc(_) => read_response_done(reader).await.map(Tokens::DoneProc),
         TokenParsers::Info(parser) => parser.parse(reader, context).await,
         TokenParsers::Error(parser) => parser.parse(reader, context).await,
         TokenParsers::FedAuthInfo(parser) => parser.parse(reader, context).await,
         TokenParsers::FeatureExtAck(parser) => parser.parse(reader, context).await,
         TokenParsers::ColMetadata(parser) => parser.parse(reader, context).await,
+        TokenParsers::DataClassification(parser) => parser.parse(reader, context).await,
         TokenParsers::Row(parser) => parser.parse(reader, context).await,
         TokenParsers::Order(parser) => parser.parse(reader, context).await,
         TokenParsers::ReturnStatus(_) => read_return_status(reader).await.map(Tokens::from),
@@ -494,6 +531,62 @@ pub(crate) fn buffered_control_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
     Some((token, 1 + DONE_PAYLOAD_LEN))
 }
 
+/// [`buffered_control_token`], plus an INFO token held whole in `bytes`; see
+/// [`buffered_info_token`](crate::token::parsers::info_parser::buffered_info_token).
+pub(crate) fn buffered_tail_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
+    if let Some((&kind, payload)) = bytes.split_first()
+        && kind == TokenType::Info as u8
+    {
+        let (token, length) = crate::token::parsers::info_parser::buffered_info_token(payload)?;
+        return Some((Tokens::Info(token), 1 + length));
+    }
+    buffered_control_token(bytes)
+}
+
+/// How much of the next token the buffered bytes hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BufferedToken {
+    /// None of it has arrived.
+    Absent,
+    /// A token of this type has arrived whole.
+    Whole(u8),
+    /// A token of this type has begun to arrive.
+    Partial(u8),
+    /// A token of this type has begun; only parsing it finds its end.
+    Unsized(u8),
+}
+
+/// Measures the next token in `bytes` from its header, without parsing it.
+/// Only the tokens that end a procedure, and the connection state that can
+/// arrive among them, are measured; any other type is
+/// [`BufferedToken::Unsized`].
+pub(crate) fn measure_buffered_token(bytes: &[u8]) -> BufferedToken {
+    let Some(&kind) = bytes.first() else {
+        return BufferedToken::Absent;
+    };
+    let length = match kind {
+        kind if kind == TokenType::Done as u8
+            || kind == TokenType::DoneProc as u8
+            || kind == TokenType::DoneInProc as u8 =>
+        {
+            Some(1 + DONE_PAYLOAD_LEN)
+        }
+        kind if kind == TokenType::ReturnStatus as u8 => Some(1 + RETURN_STATUS_PAYLOAD_LEN),
+        kind if kind == TokenType::EnvChange as u8 => bytes
+            .get(1..3)
+            .map(|length| 3 + usize::from(u16::from_le_bytes([length[0], length[1]]))),
+        kind if kind == TokenType::SessionState as u8 => bytes.get(1..5).map(|length| {
+            let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]);
+            usize::try_from(length).map_or(usize::MAX, |length| length.saturating_add(5))
+        }),
+        _ => return BufferedToken::Unsized(kind),
+    };
+    match length {
+        Some(length) if bytes.len() >= length => BufferedToken::Whole(kind),
+        _ => BufferedToken::Partial(kind),
+    }
+}
+
 pub(crate) fn log_received_token(token_type: &TokenType, token_type_byte: u8) {
     debug!(
         "Received token type: {:?} ({})",
@@ -501,14 +594,22 @@ pub(crate) fn log_received_token(token_type: &TokenType, token_type_byte: u8) {
     );
 }
 
+/// Reads the next token's type byte.
+pub(crate) async fn read_token_type<R: TdsPacketReader + Send + Sync>(
+    reader: &mut R,
+) -> TdsResult<TokenType> {
+    let token_type_byte = reader.read_byte().await?;
+    let token_type: TokenType = token_type_byte.try_into()?;
+    log_received_token(&token_type, token_type_byte);
+    Ok(token_type)
+}
+
 pub(crate) async fn receive_token_internal<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     registry: &impl TokenParserRegistry,
     context: &ParserContext,
 ) -> TdsResult<Tokens> {
-    let token_type_byte = reader.read_byte().await?;
-    let token_type: TokenType = token_type_byte.try_into()?;
-    log_received_token(&token_type, token_type_byte);
+    let token_type = read_token_type(reader).await?;
     dispatch_token(reader, registry, token_type, context).await
 }
 
@@ -884,7 +985,7 @@ pub(crate) async fn resume_row_into_internal<
 pub(crate) async fn read_active_plp_bytes_internal<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     plp_state: &mut PlpPauseState,
-    out: &mut [u8],
+    out: &mut ReadBuf<'_>,
 ) -> TdsResult<usize> {
     plp_state.plp_stream.read_into(reader, out).await
 }
@@ -1078,7 +1179,7 @@ where
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         let cancellable = CancelHandle::run_until_cancelled(
             cancel_handle,
@@ -1159,6 +1260,10 @@ impl Default for GenericTokenParserRegistry {
             TokenParsers::from(ColMetadataTokenParser),
         );
         internal_registry.insert(
+            TokenType::DataClassification,
+            TokenParsers::from(DataClassificationTokenParser),
+        );
+        internal_registry.insert(
             TokenType::Row,
             TokenParsers::from(RowTokenParser::default()),
         );
@@ -1209,6 +1314,7 @@ pub enum TokenParsers {
     FedAuthInfo(FedAuthInfoTokenParser),
     FeatureExtAck(FeatureExtAckTokenParser),
     ColMetadata(ColMetadataTokenParser),
+    DataClassification(DataClassificationTokenParser),
     Row(RowTokenParser<GenericDecoder>),
     Order(OrderTokenParser),
     ReturnStatus(ReturnStatusTokenParser),
@@ -1243,6 +1349,7 @@ impl_from_token_parser!(
     FedAuthInfoTokenParser => FedAuthInfo,
     FeatureExtAckTokenParser => FeatureExtAck,
     ColMetadataTokenParser => ColMetadata,
+    DataClassificationTokenParser => DataClassification,
     RowTokenParser<GenericDecoder> => Row,
     OrderTokenParser => Order,
     ReturnStatusTokenParser => ReturnStatus,
@@ -1444,6 +1551,7 @@ mod tests {
         buffered: bool,
         buffered_limit: Option<usize>,
         async_scalar_reads: usize,
+        response_done_notes: usize,
         /// When set, the next `read_bytes` fills only this many bytes and
         /// reports that count, modelling a reader that does not fully fill.
         short_read: Option<usize>,
@@ -1457,6 +1565,7 @@ mod tests {
                 buffered: false,
                 buffered_limit: None,
                 async_scalar_reads: 0,
+                response_done_notes: 0,
                 short_read: None,
             }
         }
@@ -1500,6 +1609,10 @@ mod tests {
             } else {
                 None
             }
+        }
+
+        fn note_response_done(&mut self) {
+            self.response_done_notes += 1;
         }
 
         async fn read_byte(&mut self) -> TdsResult<u8> {
@@ -1783,6 +1896,49 @@ mod tests {
                 assert_eq!(reader.read_byte().await.unwrap(), 0xa5);
             }
         }
+    }
+
+    /// Every prefix of a token that can end a procedure, or of connection state
+    /// among them, measures as partial until the token is whole; any other type
+    /// is unsized from its first byte.
+    #[test]
+    fn measuring_a_buffered_token_finds_where_it_ends() {
+        let tokens = [
+            [vec![TokenType::DoneProc as u8], vec![0; DONE_PAYLOAD_LEN]].concat(),
+            [
+                vec![TokenType::ReturnStatus as u8],
+                vec![0; RETURN_STATUS_PAYLOAD_LEN],
+            ]
+            .concat(),
+            vec![TokenType::EnvChange as u8, 3, 0, 1, 2, 3],
+            vec![TokenType::SessionState as u8, 2, 0, 0, 0, 7, 8],
+        ];
+        for token in tokens {
+            let kind = token[0];
+            for prefix in 1..token.len() {
+                assert_eq!(
+                    measure_buffered_token(&token[..prefix]),
+                    BufferedToken::Partial(kind)
+                );
+            }
+            assert_eq!(measure_buffered_token(&token), BufferedToken::Whole(kind));
+            let followed = [token, vec![0xa5]].concat();
+            assert_eq!(
+                measure_buffered_token(&followed),
+                BufferedToken::Whole(kind)
+            );
+        }
+        assert_eq!(measure_buffered_token(&[]), BufferedToken::Absent);
+        let metadata = TokenType::ColMetadata as u8;
+        assert_eq!(
+            measure_buffered_token(&[metadata]),
+            BufferedToken::Unsized(metadata)
+        );
+        let session = TokenType::SessionState as u8;
+        assert_eq!(
+            measure_buffered_token(&[session, 0xff, 0xff, 0xff, 0xff]),
+            BufferedToken::Partial(session)
+        );
     }
 
     #[tokio::test]
@@ -2293,7 +2449,7 @@ mod tests {
     #[test]
     fn test_parser_registry_count() {
         let registry = GenericTokenParserRegistry::default();
-        let expected_count = 15; // Number of token types registered in default()
+        let expected_count = 16; // Number of token types registered in default()
 
         let token_types = [
             TokenType::EnvChange,
@@ -2306,6 +2462,7 @@ mod tests {
             TokenType::FeatureExtAck,
             TokenType::FedAuthInfo,
             TokenType::ColMetadata,
+            TokenType::DataClassification,
             TokenType::Row,
             TokenType::Order,
             TokenType::ReturnStatus,
@@ -2318,5 +2475,191 @@ mod tests {
             .filter(|tt| registry.get_parser(tt).is_some())
             .count();
         assert_eq!(count, expected_count);
+    }
+
+    #[tokio::test]
+    async fn data_classification_token_is_recognized_but_rejected_until_negotiated() {
+        use crate::token::parsers::common::test_utils::MockReader;
+
+        let mut reader = MockReader::new(vec![
+            TokenType::DataClassification as u8,
+            0,
+            0, // sensitivity-label count
+            0,
+            0, // information-type count
+            0,
+            0, // result-set column count
+        ]);
+        let registry = GenericTokenParserRegistry::default();
+
+        let error = receive_token_internal(&mut reader, &registry, &ParserContext::default())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("DATACLASSIFICATION"), "{error}");
+        assert!(error.contains("not negotiated"), "{error}");
+        assert!(!error.contains("Unknown token type"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn data_classification_token_is_parsed_with_the_negotiated_version() {
+        use crate::token::data_classification::DataClassificationVersion;
+        use crate::token::parsers::common::test_utils::MockReader;
+
+        let mut reader = MockReader::new(vec![
+            TokenType::DataClassification as u8,
+            0,
+            0, // sensitivity-label count
+            0,
+            0, // information-type count
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF, // result-set rank: NotDefined (v2 only)
+            0,
+            0, // result-set column count
+            TokenType::Done as u8,
+        ])
+        .with_data_classification_version(DataClassificationVersion::Version2);
+        let registry = GenericTokenParserRegistry::default();
+
+        let token = receive_token_internal(&mut reader, &registry, &ParserContext::default())
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(&token, Tokens::DataClassification(metadata)
+                if metadata.version == DataClassificationVersion::Version2),
+            "{token:?}"
+        );
+        assert_eq!(reader.remaining(), 1, "the next token must be left unread");
+    }
+
+    /// A token with no parser ends the read. Its class bits cannot be trusted
+    /// for a length (MS-TDS 2.2.4.2 lists exceptions, DATACLASSIFICATION among
+    /// them), so only the type byte is consumed and nothing after it skipped.
+    #[tokio::test]
+    async fn tokens_without_a_parser_are_fatal_on_every_read_path() {
+        use crate::token::parsers::common::test_utils::MockReader;
+
+        let registry = GenericTokenParserRegistry::default();
+        let row_context = ParserContext::ColumnMetadata(two_int4_metadata(), None);
+        let payload = [0x02, 0x00, 0xAA, 0xBB];
+        let cases = [
+            (0xA6, "Unknown token type: 0xA6"),
+            (0x88, "No parser implemented for token type: AltMetadata"),
+            (0xD3, "No parser implemented for token type: AltRow"),
+            (0x78, "No parser implemented for token type: Offset"),
+        ];
+        for (byte, expected) in cases {
+            let bytes = || [&[byte][..], &payload].concat();
+            let check = |error: crate::error::Error, reader: &MockReader, path: &str| {
+                assert!(
+                    matches!(&error, crate::error::Error::ProtocolError(message)
+                        if message.contains(expected)),
+                    "{path} 0x{byte:02X}: {error}"
+                );
+                assert_eq!(reader.remaining(), payload.len(), "{path} 0x{byte:02X}");
+            };
+
+            let mut reader = MockReader::new(bytes());
+            let error = receive_token_internal(&mut reader, &registry, &ParserContext::default())
+                .await
+                .unwrap_err();
+            check(error, &reader, "token");
+
+            let mut reader = MockReader::new(bytes());
+            let error = receive_row_into_internal(
+                &mut reader,
+                &registry,
+                &row_context,
+                ColumnPolicy::SkipAll,
+                &mut DiscardRowWriter,
+                &mut None,
+            )
+            .await
+            .unwrap_err();
+            check(error, &reader, "row");
+
+            let mut reader = MockReader::new(bytes());
+            let Err(error) =
+                receive_row_header_internal(&mut reader, &registry, &row_context, &mut None).await
+            else {
+                panic!("row header 0x{byte:02X}: read succeeded");
+            };
+            check(error, &reader, "row header");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_notifies_reader_only_on_response_ending_done_and_doneproc() {
+        use crate::token::tokens::DoneStatus;
+
+        fn encode_done(token_type_byte: u8, status: DoneStatus) -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(13);
+            bytes.push(token_type_byte);
+            bytes.extend_from_slice(&status.bits().to_le_bytes());
+            bytes.extend_from_slice(&0x00C1u16.to_le_bytes()); // SELECT
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes
+        }
+
+        let registry = GenericTokenParserRegistry::default();
+        let statuses = [
+            (DoneStatus::FINAL, true),
+            (DoneStatus::COUNT, true),
+            (DoneStatus::ERROR, true),
+            (DoneStatus::ATTN, true),
+            (DoneStatus::MORE, false),
+            (DoneStatus::MORE | DoneStatus::ATTN, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::MORE | DoneStatus::RPC_IN_BATCH, false),
+        ];
+
+        for (label, token_byte, is_done_in_proc) in [
+            ("DONE", TokenType::Done as u8, false),
+            ("DONEPROC", TokenType::DoneProc as u8, false),
+            ("DONEINPROC", TokenType::DoneInProc as u8, true),
+        ] {
+            for (status, ends_if_done_or_doneproc) in statuses {
+                let mut reader = TestByteReader::new(encode_done(token_byte, status));
+                let token =
+                    receive_token_internal(&mut reader, &registry, &ParserContext::default())
+                        .await
+                        .unwrap();
+                let expected = if is_done_in_proc {
+                    0
+                } else {
+                    usize::from(ends_if_done_or_doneproc)
+                };
+                assert_eq!(
+                    reader.response_done_notes, expected,
+                    "token_type={label} status={status:?} parsed={token:?}"
+                );
+            }
+        }
+
+        // Stream sequence: only final DONEPROC and DONE(ATTN) increment the counter.
+        let mut stream = Vec::new();
+        for (token_byte, status) in [
+            (TokenType::DoneInProc as u8, DoneStatus::FINAL),
+            (TokenType::DoneInProc as u8, DoneStatus::ATTN),
+            (TokenType::Done as u8, DoneStatus::MORE),
+            (TokenType::DoneProc as u8, DoneStatus::RPC_IN_BATCH),
+            (TokenType::DoneProc as u8, DoneStatus::FINAL),
+            (TokenType::Done as u8, DoneStatus::ATTN),
+        ] {
+            stream.extend_from_slice(&encode_done(token_byte, status));
+        }
+        let mut reader = TestByteReader::new(stream);
+        let mut observed = Vec::new();
+        for _ in 0..6 {
+            receive_token_internal(&mut reader, &registry, &ParserContext::default())
+                .await
+                .unwrap();
+            observed.push(reader.response_done_notes);
+        }
+        assert_eq!(observed, vec![0, 0, 0, 0, 1, 2]);
     }
 }

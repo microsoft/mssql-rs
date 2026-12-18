@@ -24,7 +24,7 @@ use crate::api::odbc_types::{
     SqlWChar,
 };
 use crate::api::util::{copy_with_nul, write_if_some};
-use crate::error::{DiagRecord, HasDiagnostics};
+use crate::error::{DiagRecord, HasDiagnostics, sort_diagnostics};
 use crate::handles::{DbcHandle, DescHandle, EnvHandle, HandleType, StmtHandle, handle_from_raw};
 
 /// Implementation of [`SQLGetDiagRecW`](super::exports::SQLGetDiagRecW).
@@ -42,47 +42,50 @@ pub(crate) unsafe fn sql_get_diag_rec_w(
     buffer_length: SqlSmallInt,
     text_length_ptr: *mut SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        handle_type,
-        ?handle,
-        rec_number,
-        ?sql_state,
-        ?native_error_ptr,
-        ?message_text,
-        buffer_length,
-        ?text_length_ptr,
-        "SQLGetDiagRecW called",
-    );
+    crate::ffi_entry!(
+        "SQLGetDiagRecW",
+        handle,
+        debug!(
+            handle_type,
+            ?handle,
+            rec_number,
+            ?sql_state,
+            ?native_error_ptr,
+            ?message_text,
+            buffer_length,
+            ?text_length_ptr,
+            "SQLGetDiagRecW called",
+        ),
+        {
+            if handle.is_null() {
+                error!("SQLGetDiagRecW: handle is null");
+                return SQL_INVALID_HANDLE;
+            }
+            if rec_number < 1 || buffer_length < 0 {
+                error!(
+                    rec_number,
+                    buffer_length, "SQLGetDiagRecW: invalid argument"
+                );
+                return SQL_ERROR;
+            }
 
-    crate::ffi_entry!("SQLGetDiagRecW", {
-        if handle.is_null() {
-            error!("SQLGetDiagRecW: handle is null");
-            return SQL_INVALID_HANDLE;
+            // Per spec, the text-length out-param is initialized to 0.
+            unsafe { write_if_some(text_length_ptr, 0) };
+
+            // TODO: Do we need to snapshot here? Copy to user buffer directly?
+            let snapshot = match unsafe { snapshot_record(handle_type, handle, rec_number) } {
+                Ok(s) => s,
+                Err(rc) => return rc,
+            };
+            let Some(rec) = snapshot else {
+                return SQL_NO_DATA;
+            };
+
+            unsafe { write_sql_state(sql_state, &rec.sql_state) };
+            unsafe { write_if_some(native_error_ptr, rec.native_error) };
+            unsafe { write_message(message_text, buffer_length, text_length_ptr, &rec.message) }
         }
-        if rec_number < 1 || buffer_length < 0 {
-            error!(
-                rec_number,
-                buffer_length, "SQLGetDiagRecW: invalid argument"
-            );
-            return SQL_ERROR;
-        }
-
-        // Per spec, the text-length out-param is initialized to 0.
-        unsafe { write_if_some(text_length_ptr, 0) };
-
-        // TODO: Do we need to snapshot here? Copy to user buffer directly?
-        let snapshot = match unsafe { snapshot_record(handle_type, handle, rec_number) } {
-            Ok(s) => s,
-            Err(rc) => return rc,
-        };
-        let Some(rec) = snapshot else {
-            return SQL_NO_DATA;
-        };
-
-        unsafe { write_sql_state(sql_state, &rec.sql_state) };
-        unsafe { write_if_some(native_error_ptr, rec.native_error) };
-        unsafe { write_message(message_text, buffer_length, text_length_ptr, &rec.message) }
-    })
+    )
 }
 
 /// Implementation of [`SQLGetDiagFieldW`](super::exports::SQLGetDiagFieldW).
@@ -108,47 +111,50 @@ pub(crate) unsafe fn sql_get_diag_field_w(
     buffer_length: SqlSmallInt,
     string_length_ptr: *mut SqlSmallInt,
 ) -> SqlReturn {
-    debug!(
-        handle_type,
-        ?handle,
-        rec_number,
-        diag_identifier,
-        ?diag_info_ptr,
-        buffer_length,
-        ?string_length_ptr,
-        "SQLGetDiagFieldW called",
-    );
-
-    crate::ffi_entry!("SQLGetDiagFieldW", {
-        if handle.is_null() {
-            error!("SQLGetDiagFieldW: handle is null");
-            return SQL_INVALID_HANDLE;
-        }
-
-        if is_diag_header_field(diag_identifier) {
-            unsafe {
-                handle_header_field(
-                    handle_type,
-                    handle,
-                    rec_number,
-                    diag_identifier,
-                    diag_info_ptr,
-                )
+    crate::ffi_entry!(
+        "SQLGetDiagFieldW",
+        handle,
+        debug!(
+            handle_type,
+            ?handle,
+            rec_number,
+            diag_identifier,
+            ?diag_info_ptr,
+            buffer_length,
+            ?string_length_ptr,
+            "SQLGetDiagFieldW called",
+        ),
+        {
+            if handle.is_null() {
+                error!("SQLGetDiagFieldW: handle is null");
+                return SQL_INVALID_HANDLE;
             }
-        } else {
-            unsafe {
-                handle_record_field(
-                    handle_type,
-                    handle,
-                    rec_number,
-                    diag_identifier,
-                    diag_info_ptr,
-                    buffer_length,
-                    string_length_ptr,
-                )
+
+            if is_diag_header_field(diag_identifier) {
+                unsafe {
+                    handle_header_field(
+                        handle_type,
+                        handle,
+                        rec_number,
+                        diag_identifier,
+                        diag_info_ptr,
+                    )
+                }
+            } else {
+                unsafe {
+                    handle_record_field(
+                        handle_type,
+                        handle,
+                        rec_number,
+                        diag_identifier,
+                        diag_info_ptr,
+                        buffer_length,
+                        string_length_ptr,
+                    )
+                }
             }
         }
-    })
+    )
 }
 
 /// Returns `true` if `diag_identifier` is a header diagnostic field. Header
@@ -359,16 +365,17 @@ unsafe fn diag_record_count(
     handle_type: SqlSmallInt,
     handle: SqlHandle,
 ) -> Result<SqlInteger, SqlReturn> {
-    unsafe { with_locked_diag_records(handle_type, handle, |records| records.len() as SqlInteger) }
+    unsafe {
+        with_locked_diag_records(handle_type, handle, |state| {
+            state.diag_records().len() as SqlInteger
+        })
+    }
 }
 
 /// Clones the requested record out from under the handle's diag mutex.
 /// Returns `Ok(None)` if the index is past the end of the list.
 /// Returns `Err(SQL_INVALID_HANDLE)` for unsupported handle types.
 ///
-/// TODO: For ODBC 3.x parity with msodbcsql, diagnostic records should be
-/// sorted by priority before indexing (as msodbcsql does). We currently
-/// return in posting order.
 /// TODO: Add an OOM-resilient fallback diagnostic path for out-of-memory:
 /// store a non-allocating OOM flag on the handle and return
 /// static HY001 text for record 1 without heap allocation.
@@ -382,7 +389,12 @@ unsafe fn snapshot_record(
     rec_number: SqlSmallInt,
 ) -> Result<Option<DiagRecord>, SqlReturn> {
     let idx = (rec_number - 1) as usize;
-    unsafe { with_locked_diag_records(handle_type, handle, |records| records.get(idx).cloned()) }
+    unsafe {
+        with_locked_diag_records(handle_type, handle, |state| {
+            sort_diagnostics(state);
+            state.diag_records().get(idx).cloned()
+        })
+    }
 }
 
 /// Dispatches to the correct handle type, locks its state, and passes the
@@ -394,7 +406,7 @@ unsafe fn snapshot_record(
 unsafe fn with_locked_diag_records<T>(
     handle_type: SqlSmallInt,
     handle: SqlHandle,
-    f: impl Fn(&[DiagRecord]) -> T,
+    mut f: impl FnMut(&mut dyn HasDiagnostics) -> T,
 ) -> Result<T, SqlReturn> {
     match handle_type {
         SQL_HANDLE_ENV => {
@@ -404,11 +416,11 @@ unsafe fn with_locked_diag_records<T>(
                 HandleType::Env,
                 "with_locked_diag_records: handle is not ENV"
             );
-            let guard = h.inner.lock().map_err(|_| {
+            let mut guard = h.inner.lock().map_err(|_| {
                 error!("with_locked_diag_records: ENV mutex poisoned");
                 SQL_ERROR
             })?;
-            Ok(f(guard.diag_records()))
+            Ok(f(&mut *guard))
         }
         SQL_HANDLE_DBC => {
             let h = unsafe { handle_from_raw::<DbcHandle>(handle) };
@@ -417,11 +429,11 @@ unsafe fn with_locked_diag_records<T>(
                 HandleType::Dbc,
                 "with_locked_diag_records: handle is not DBC"
             );
-            let guard = h.inner.lock().map_err(|_| {
+            let mut guard = h.inner.lock().map_err(|_| {
                 error!("with_locked_diag_records: DBC mutex poisoned");
                 SQL_ERROR
             })?;
-            Ok(f(guard.diag_records()))
+            Ok(f(&mut *guard))
         }
         SQL_HANDLE_STMT => {
             let h = unsafe { handle_from_raw::<StmtHandle>(handle) };
@@ -430,11 +442,11 @@ unsafe fn with_locked_diag_records<T>(
                 HandleType::Stmt,
                 "with_locked_diag_records: handle is not STMT"
             );
-            let guard = h.inner.lock().map_err(|_| {
+            let mut guard = h.inner.lock().map_err(|_| {
                 error!("with_locked_diag_records: STMT mutex poisoned");
                 SQL_ERROR
             })?;
-            Ok(f(guard.diag_records()))
+            Ok(f(&mut *guard))
         }
         SQL_HANDLE_DESC => {
             let h = unsafe { handle_from_raw::<DescHandle>(handle) };
@@ -443,11 +455,11 @@ unsafe fn with_locked_diag_records<T>(
                 HandleType::Desc,
                 "with_locked_diag_records: handle is not DESC"
             );
-            let guard = h.inner.lock().map_err(|_| {
+            let mut guard = h.inner.lock().map_err(|_| {
                 error!("with_locked_diag_records: DESC mutex poisoned");
                 SQL_ERROR
             })?;
-            Ok(f(guard.diag_records()))
+            Ok(f(&mut *guard))
         }
         _ => {
             error!(
@@ -535,7 +547,7 @@ mod tests {
             .lock()
             .unwrap()
             .diag_records
-            .push(DiagRecord::new(sql_state, native, msg));
+            .push(DiagRecord::new(sql_state, native, msg.to_owned()));
     }
 
     fn utf16_to_string(buf: &[u16]) -> String {
@@ -616,6 +628,58 @@ mod tests {
         assert_eq!(utf16_to_string(&msg), "Invalid attribute value");
         assert_eq!(text_len, "Invalid attribute value".len() as SqlSmallInt);
         unsafe { sql_free_handle(SQL_HANDLE_ENV, env) };
+    }
+
+    #[test]
+    fn record_reads_sort_lazily_by_resource_priority() {
+        let handles = crate::test_support::TestHandles::with_env();
+        let env = handles.env;
+        let env_ref = unsafe { handle_from_raw::<EnvHandle>(env) };
+        {
+            let mut state = env_ref.inner.lock().unwrap();
+            state.diag_records.push(DiagRecord::with_sort_key(
+                *b"42000",
+                50000,
+                SQL_NO_ROW_NUMBER,
+                40136,
+                "server error",
+            ));
+            state.diag_records.push(DiagRecord::with_sort_key(
+                *b"01003",
+                8153,
+                SQL_NO_ROW_NUMBER,
+                0,
+                "server warning",
+            ));
+        }
+        assert_eq!(
+            unsafe { diag_record_count(SQL_HANDLE_ENV, env) }.unwrap(),
+            2
+        );
+        assert_eq!(
+            env_ref.inner.lock().unwrap().diag_records[0].native_error,
+            50000
+        );
+
+        let mut state = [0u16; 6];
+        let mut native: SqlInteger = 0;
+        let mut msg = [0u16; 64];
+        let mut text_len: SqlSmallInt = 0;
+        let ret = unsafe {
+            sql_get_diag_rec_w(
+                SQL_HANDLE_ENV,
+                env,
+                1,
+                state.as_mut_ptr(),
+                &mut native,
+                msg.as_mut_ptr(),
+                msg.len() as SqlSmallInt,
+                &mut text_len,
+            )
+        };
+        assert_eq!(ret, SQL_SUCCESS);
+        assert_eq!(utf16_to_string(&state), "01003");
+        assert_eq!(native, 8153);
     }
 
     #[test]
@@ -1361,5 +1425,96 @@ mod tests {
             assert_eq!(buf[0], 0); // NUL-terminated empty string
         }
         unsafe { sql_free_handle(SQL_HANDLE_ENV, env) };
+    }
+
+    const TRUNCATION_TEXT: &str =
+        "[Microsoft][ODBC Driver 18 for SQL Server]String data, right truncation";
+
+    fn stmt_with_truncation_warning() -> crate::test_support::TestHandles {
+        use crate::api::sqlstate::{WARN_STRING_TRUNCATION, post_diag};
+        use crate::handles::StmtHandle;
+
+        let h = crate::test_support::TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        post_diag(&mut stmt.inner.lock().unwrap(), WARN_STRING_TRUNCATION);
+        h
+    }
+
+    #[test]
+    fn diag_rec_round_trips_driver_warning_at_every_buffer_size() {
+        let h = stmt_with_truncation_warning();
+        let expected: Vec<u16> = TRUNCATION_TEXT.encode_utf16().collect();
+        let len = expected.len();
+
+        for buffer_chars in [256, len + 1, len, 1] {
+            let mut state = [0u16; 6];
+            let mut native: SqlInteger = -1;
+            let mut msg = [0xFFFFu16; 256];
+            let mut text_len: SqlSmallInt = -1;
+            let ret = unsafe {
+                sql_get_diag_rec_w(
+                    SQL_HANDLE_STMT,
+                    h.stmt,
+                    1,
+                    state.as_mut_ptr(),
+                    &mut native,
+                    msg.as_mut_ptr(),
+                    buffer_chars as SqlSmallInt,
+                    &mut text_len,
+                )
+            };
+            let copied = len.min(buffer_chars - 1);
+            let want = if copied == len {
+                SQL_SUCCESS
+            } else {
+                SQL_SUCCESS_WITH_INFO
+            };
+            assert_eq!(ret, want, "buffer {buffer_chars}");
+            assert_eq!(utf16_to_string(&state), "01004");
+            assert_eq!(native, 0);
+            assert_eq!(text_len as usize, len, "buffer {buffer_chars}");
+            assert_eq!(&msg[..copied], &expected[..copied], "buffer {buffer_chars}");
+            assert_eq!(msg[copied], 0, "buffer {buffer_chars}");
+            assert!(msg[buffer_chars..].iter().all(|&c| c == 0xFFFF));
+        }
+    }
+
+    #[test]
+    fn diag_field_round_trips_driver_warning_at_every_buffer_size() {
+        let h = stmt_with_truncation_warning();
+        let expected: Vec<u16> = TRUNCATION_TEXT.encode_utf16().collect();
+        let len = expected.len();
+        let char_size = mem::size_of::<SqlWChar>();
+
+        for buffer_chars in [256, len + 1, len, 1] {
+            let mut msg = [0xFFFFu16; 256];
+            let mut string_len: SqlSmallInt = -1;
+            let ret = unsafe {
+                sql_get_diag_field_w(
+                    SQL_HANDLE_STMT,
+                    h.stmt,
+                    1,
+                    SQL_DIAG_MESSAGE_TEXT,
+                    msg.as_mut_ptr() as SqlPointer,
+                    (buffer_chars * char_size) as SqlSmallInt,
+                    &mut string_len,
+                )
+            };
+            let copied = len.min(buffer_chars - 1);
+            let want = if copied == len {
+                SQL_SUCCESS
+            } else {
+                SQL_SUCCESS_WITH_INFO
+            };
+            assert_eq!(ret, want, "buffer {buffer_chars}");
+            assert_eq!(
+                string_len as usize,
+                len * char_size,
+                "buffer {buffer_chars}"
+            );
+            assert_eq!(&msg[..copied], &expected[..copied], "buffer {buffer_chars}");
+            assert_eq!(msg[copied], 0, "buffer {buffer_chars}");
+            assert!(msg[buffer_chars..].iter().all(|&c| c == 0xFFFF));
+        }
     }
 }

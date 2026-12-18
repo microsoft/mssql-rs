@@ -26,7 +26,8 @@
 //!
 //! ```rust,ignore
 //! let config = context.integrated_auth_config();
-//! let mut handler = SspiAuthHandler::new(&config, "server.domain.com", 1433)?;
+//! let mut handler =
+//!     SspiAuthHandler::new(&config, "server.domain.com", 1433, None, tracing::Span::none())?;
 //!
 //! // Get initial token for Login7
 //! let initial_token = handler.get_initial_token()?;
@@ -37,10 +38,12 @@
 //! }
 //! ```
 
+use crate::connection::connect_stage;
 use crate::core::TdsResult;
 use crate::error::Error;
 use crate::security::{
-    IntegratedAuthConfig, SecurityContext, SecurityError, create_security_context,
+    IntegratedAuthConfig, SecurityContext, SecurityContextProvider, SecurityError, SspiAuthToken,
+    create_security_context,
 };
 
 /// State machine for SSPI authentication
@@ -67,9 +70,11 @@ pub(crate) struct SspiAuthHandler {
     security_context: Box<dyn SecurityContext>,
     /// Current authentication state
     state: SspiAuthState,
-    /// Target SPN (for debugging/logging)
-    #[allow(dead_code)] // read via target_spn() in tests
+    /// Target SPN, recorded on the login's connect stage.
     target_spn: String,
+    /// The login's connect stage, on which each round records what the
+    /// context negotiated.
+    stage: tracing::Span,
 }
 
 impl SspiAuthHandler {
@@ -80,19 +85,31 @@ impl SspiAuthHandler {
     /// * `config` - The integrated authentication configuration
     /// * `server` - The server hostname or IP address
     /// * `port` - The server port
+    /// * `provider` - Custom context provider; `None` uses the platform one
+    /// * `stage` - The login's connect stage
     ///
     /// # Returns
     ///
     /// A new handler ready to generate the initial token, or an error
     /// if the security context could not be created.
-    pub(crate) fn new(config: &IntegratedAuthConfig, server: &str, port: u16) -> TdsResult<Self> {
-        let security_context = create_security_context(config, server, port)?;
-        let target_spn = security_context.spn().to_string();
+    pub(crate) fn new(
+        config: &IntegratedAuthConfig,
+        server: &str,
+        port: u16,
+        provider: Option<&dyn SecurityContextProvider>,
+        stage: tracing::Span,
+    ) -> TdsResult<Self> {
+        let security_context = match provider {
+            Some(provider) => provider.create_context(config, server, port)?,
+            None => create_security_context(config, server, port)?,
+        };
+        let target_spn = security_context.imported_name().to_string();
 
         Ok(Self {
             security_context,
             state: SspiAuthState::Initial,
             target_spn,
+            stage,
         })
     }
 
@@ -108,7 +125,30 @@ impl SspiAuthHandler {
             security_context,
             state: SspiAuthState::Initial,
             target_spn,
+            stage: tracing::Span::none(),
         }
+    }
+
+    /// Generates the next token, then records on the login's stage what the
+    /// context negotiated: after a failed round too, which it may explain.
+    fn generate_token(
+        &mut self,
+        server_token: Option<&[u8]>,
+    ) -> Result<SspiAuthToken, SecurityError> {
+        let result = self.security_context.generate_token(server_token);
+        if !self.stage.is_disabled() {
+            let negotiation = self.security_context.negotiation();
+            if let Some(package) = &negotiation.package {
+                self.stage
+                    .record(connect_stage::NEGOTIATED_PACKAGE, package.as_str());
+                self.stage
+                    .record(connect_stage::NEGOTIATION_COMPLETE, negotiation.complete);
+            }
+            if negotiation.retried_without_spn {
+                self.stage.record(connect_stage::SPN_RETRY, true);
+            }
+        }
+        result
     }
 
     /// Generates the initial SSPI token to include in the Login7 packet.
@@ -127,7 +167,7 @@ impl SspiAuthHandler {
             }));
         }
 
-        let result = self.security_context.generate_token(None)?;
+        let result = self.generate_token(None)?;
 
         if result.is_complete {
             // Single-round authentication (possible with Kerberos)
@@ -170,7 +210,7 @@ impl SspiAuthHandler {
 
         self.state = SspiAuthState::SendingResponse;
 
-        let result = match self.security_context.generate_token(Some(challenge)) {
+        let result = match self.generate_token(Some(challenge)) {
             Ok(r) => r,
             Err(e) => {
                 self.state = SspiAuthState::Failed;
@@ -189,6 +229,19 @@ impl SspiAuthHandler {
         Ok(Some(result.data))
     }
 
+    /// [`Self::process_challenge`] on a blocking thread, so a security context
+    /// that blocks cannot stall the login's timeout and cancellation.
+    pub(crate) async fn process_challenge_off_runtime(
+        mut self,
+        challenge: Vec<u8>,
+    ) -> TdsResult<(Self, Option<Vec<u8>>)> {
+        crate::connection::blocking::off_runtime_thread(move || {
+            let response = self.process_challenge(&challenge)?;
+            Ok((self, response))
+        })
+        .await
+    }
+
     /// Returns true if authentication is complete.
     #[cfg(test)]
     pub(crate) fn is_complete(&self) -> bool {
@@ -202,7 +255,6 @@ impl SspiAuthHandler {
     }
 
     /// Returns the target SPN being used for authentication.
-    #[cfg(test)]
     pub(crate) fn target_spn(&self) -> &str {
         &self.target_spn
     }
@@ -272,5 +324,141 @@ mod tests {
 
         assert_eq!(handler.target_spn(), "MSSQLSvc/server:1433");
         assert!(!handler.package_name().is_empty());
+    }
+
+    struct MockProvider;
+
+    impl SecurityContextProvider for MockProvider {
+        fn create_context(
+            &self,
+            _config: &IntegratedAuthConfig,
+            _server: &str,
+            _port: u16,
+        ) -> Result<Box<dyn SecurityContext>, SecurityError> {
+            Ok(Box::new(MockSecurityContext::single_round(
+                b"custom".to_vec(),
+            )))
+        }
+    }
+
+    #[test]
+    fn test_sspi_handler_uses_custom_provider() {
+        let config = IntegratedAuthConfig::new();
+        let mut handler = SspiAuthHandler::new(
+            &config,
+            "host",
+            1433,
+            Some(&MockProvider),
+            tracing::Span::none(),
+        )
+        .unwrap();
+
+        assert_eq!(handler.get_initial_token().unwrap(), b"custom");
+    }
+
+    /// What the context negotiated is on the login's stage after each round,
+    /// a failed one included: Negotiate's fallback to NTLM explains a refused
+    /// login only if it survives the failure.
+    #[test]
+    fn each_round_records_what_the_context_negotiated() {
+        use crate::connection::connect_stage::tests::StageLog;
+        use crate::security::Negotiation;
+
+        let login = || {
+            tracing::info_span!(
+                target: connect_stage::TARGET,
+                connect_stage::LOGIN,
+                negotiated_package = tracing::field::Empty,
+                negotiation_complete = tracing::field::Empty,
+                spn_retry = tracing::field::Empty
+            )
+        };
+        let ntlm = Negotiation {
+            package: Some("NTLM".to_string()),
+            complete: false,
+            retried_without_spn: true,
+        };
+
+        let log = StageLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            let mock = MockSecurityContext::multi_round(b"t1".to_vec(), b"t3".to_vec())
+                .with_negotiation(ntlm.clone())
+                .with_error_on_round(1, SecurityError::InvalidToken);
+            let mut handler =
+                SspiAuthHandler::with_context(Box::new(mock), "MSSQLSvc/server:1433".to_string());
+            handler.stage = login();
+            handler.get_initial_token().unwrap();
+            assert!(handler.process_challenge(b"t2").is_err());
+        });
+        let stage = &log.named(connect_stage::LOGIN)[0];
+        assert_eq!(stage.field(connect_stage::NEGOTIATED_PACKAGE), Some("NTLM"));
+        assert_eq!(
+            stage.field(connect_stage::NEGOTIATION_COMPLETE),
+            Some("false")
+        );
+        assert_eq!(stage.field(connect_stage::SPN_RETRY), Some("true"));
+
+        // A context that reports nothing records nothing.
+        let log = StageLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            let mut handler = SspiAuthHandler::with_context(
+                Box::new(MockSecurityContext::single_round(b"t".to_vec())),
+                "MSSQLSvc/server:1433".to_string(),
+            );
+            handler.stage = login();
+            handler.get_initial_token().unwrap();
+        });
+        let stage = &log.named(connect_stage::LOGIN)[0];
+        assert_eq!(stage.field(connect_stage::NEGOTIATED_PACKAGE), None);
+        assert_eq!(stage.field(connect_stage::SPN_RETRY), None);
+    }
+
+    /// Records the thread each challenge round runs on.
+    struct ThreadRecordingContext(
+        MockSecurityContext,
+        std::sync::mpsc::Sender<std::thread::ThreadId>,
+    );
+
+    impl SecurityContext for ThreadRecordingContext {
+        fn package_name(&self) -> &str {
+            self.0.package_name()
+        }
+        fn generate_token(
+            &mut self,
+            server_token: Option<&[u8]>,
+        ) -> Result<crate::security::SspiAuthToken, SecurityError> {
+            if server_token.is_some() {
+                self.1.send(std::thread::current().id()).unwrap();
+            }
+            self.0.generate_token(server_token)
+        }
+        fn is_complete(&self) -> bool {
+            self.0.is_complete()
+        }
+        fn spn(&self) -> &str {
+            self.0.spn()
+        }
+    }
+
+    /// A provider's challenge round can block, so it must not run on the
+    /// thread polling the login's timeout and cancellation.
+    #[tokio::test]
+    async fn test_challenge_runs_off_the_runtime_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mock = MockSecurityContext::multi_round(b"t1".to_vec(), b"t3".to_vec());
+        let mut handler = SspiAuthHandler::with_context(
+            Box::new(ThreadRecordingContext(mock, tx)),
+            "MSSQLSvc/server:1433".to_string(),
+        );
+        handler.get_initial_token().unwrap();
+
+        let (handler, response) = handler
+            .process_challenge_off_runtime(b"t2".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(response.as_deref(), Some(&b"t3"[..]));
+        assert!(handler.is_complete());
+        assert_ne!(rx.recv().unwrap(), std::thread::current().id());
     }
 }

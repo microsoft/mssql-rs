@@ -36,6 +36,31 @@ parameters:
   type: boolean
   default: true
 
+- name: runSqlPoolKeyTests
+  displayName: Run SQL-auth pool-key contracts
+  type: boolean
+  default: false
+
+# Compiles the test binaries in their own step so beforeTestSteps can run
+# between compiling and executing them; the test run then reuses the build.
+- name: prebuildTests
+  type: boolean
+  default: false
+
+# Steps to run after the test binaries are built and before they run, for
+# example joining a SQL Server that was started in the background.
+- name: beforeTestSteps
+  type: stepList
+  default: []
+
+# Starts the Cobertura report detached instead of waiting for it, and skips
+# publishing it. The caller must join it with `background-step.sh wait
+# "$(Agent.TempDirectory)/rust-cobertura"` and publish target/cobertura.xml as
+# CoberturaCoverageRust_<osType>_$(coverageAttempt.value).
+- name: backgroundCoverageReport
+  type: boolean
+  default: false
+
 - name: enableClippy
   displayName: Enable Rust Clippy lint step
   type: boolean
@@ -46,7 +71,26 @@ parameters:
   type: boolean
   default: false
 
+- name: runRecoveryAuthTests
+  displayName: Run Python recovery authentication tests
+  type: boolean
+  default: false
+
+# Requires runRecoveryAuthTests and a job with live SQL Server.
+- name: includePythonLifecycleTests
+  type: boolean
+  default: false
+
 steps:
+- template: coverage-attempt-template.yml
+  parameters:
+    osType: ${{ parameters.osType }}
+
+- ${{ if eq(parameters.osType, 'MacOS') }}:
+  - bash: |
+      echo "##vso[task.setvariable variable=MACOSX_DEPLOYMENT_TARGET]${MACOSX_DEPLOYMENT_TARGET:-10.15}"
+    displayName: Set macOS deployment target
+
 - template: generate-sql-password-template.yml
   parameters:
     osType: ${{ parameters.osType }}
@@ -62,17 +106,23 @@ steps:
 
 - ${{ if and(eq(parameters.enableClippy, true), eq(parameters.osType, 'Windows')) }}:
   - pwsh: ./scripts/bclippy.ps1
-    displayName: Rust Clippy Lint (workspace + mssql-py-core)
+    displayName: Rust Clippy Lint (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
+
+- ${{ if and(eq(parameters.enableClippy, true), eq(parameters.osType, 'MacOS')) }}:
+  - script: rustup component add clippy
+    displayName: Install Rust Clippy
+    condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
+    retryCountOnTaskFailure: 3
 
 - ${{ if and(eq(parameters.enableClippy, true), ne(parameters.osType, 'Windows')) }}:
   - script: ./scripts/bclippy.sh
-    displayName: Rust Clippy Lint (workspace + mssql-py-core)
+    displayName: Rust Clippy Lint (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Release'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.osType, 'Windows') }}:
   - pwsh: ./scripts/bfmt.ps1
-    displayName: Check Format (workspace + mssql-py-core)
+    displayName: Check Format (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Debug'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if ne(parameters.osType, 'Windows') }}:
@@ -84,7 +134,7 @@ steps:
     retryCountOnTaskFailure: 3
 
   - script: ./scripts/bfmt.sh
-    displayName: Check Format (workspace + mssql-py-core)
+    displayName: Check Format (workspace, mssql-py-core, mssql-mock-tds-py)
     condition: and(succeeded(), or(eq('${{parameters.buildType}}', 'Debug'), eq('${{parameters.buildType}}', 'Both')), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if eq(parameters.osType, 'Linux') }}:
@@ -112,6 +162,10 @@ steps:
     displayName: Build ODBC Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
+- ${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.enableTests, false), eq(parameters.runSqlPoolKeyTests, true)) }}:
+  - script: ./.pipeline/scripts/install-coverage-tools-macos.sh --nextest-only
+    displayName: Install nextest (SQL-auth pool-key contracts)
+
 - ${{ if eq(parameters.enableTests, true) }}:
   # The hosted macOS agent took up to ~10 minutes to compile these from source
   # and would sometimes time out, so install the published prebuilt binaries
@@ -119,12 +173,18 @@ steps:
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - script: ./.pipeline/scripts/install-coverage-tools-macos.sh
       displayName: Install llvm-cov and nextest
-      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+      ${{ if eq(parameters.runSqlPoolKeyTests, false) }}:
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ if ne(parameters.osType, 'MacOS') }}:
     - script: cargo install cargo-llvm-cov --version 0.6.16 --locked && cargo install cargo-nextest --version 0.9.99 --locked
       displayName: Install llvm-cov and nextest 
       condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+
+    - ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+      - script: cargo install cargo-nextest --version 0.9.99 --locked
+        displayName: Install nextest (SQL-auth pool-key contracts)
+        condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
 
   # Generate test certificates for mock TDS server TLS tests
   - ${{ if eq(parameters.osType, 'Windows') }}:
@@ -139,10 +199,19 @@ steps:
     displayName: Clean up old coverage files
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
+  # `none()` builds and lists every test binary without running any. With
+  # --no-report, cargo-llvm-cov keeps the build for the run step.
+  - ${{ if eq(parameters.prebuildTests, true) }}:
+    - script: cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --profile ci
+      displayName: Build tests (Rust workspace driver packages)
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+
+  - ${{ parameters.beforeTestSteps }}
+
   - script: |
         export CERT_HOST_NAME="sql1"
-        cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssqlodbc --no-fail-fast --profile ci --success-output immediate
-    displayName: Run tests (mssql-tds and mssqlodbc packages)
+        cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
+    displayName: Run tests (Rust workspace driver packages)
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
@@ -157,14 +226,70 @@ steps:
       testResultsFiles: $(Build.SourcesDirectory)/target/nextest/ci/junit.xml
       testRunTitle: $(System.PhaseName)
 
-  # `test_client_support.rs` is test-only scaffolding (gated behind the
-  # `test-util` feature) used to drive a `TdsClient` from scripted tokens in
-  # unit tests; it is not product code, so it is excluded from coverage.
-  - script: cargo llvm-cov report --package mssql-tds --package mssqlodbc --ignore-filename-regex 'test_client_support\.rs' --lcov --output-path "$(Build.SourcesDirectory)/target/lcov.info"
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-    workingDirectory: "$(Build.SourcesDirectory)"
-    displayName: Save code coverage in lcov format (mssql-tds and mssqlodbc)
+- ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+  # When both suites run in one job, share the interpreter to reuse the Rust build.
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pool-key-venv'
+        python -m venv $venv
+        if ($LASTEXITCODE -ne 0) { throw "Python virtualenv creation failed (exit $LASTEXITCODE)" }
+        $python = Join-Path $venv 'Scripts\python.exe'
+        & $python -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        if ($LASTEXITCODE -ne 0) { throw "mssql-python install failed (exit $LASTEXITCODE)" }
+        Write-Host "##vso[task.setvariable variable=POOL_KEY_PYTHON]$python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
+  - ${{ else }}:
+    - script: |
+        set -euo pipefail
+        venv="$(Agent.TempDirectory)/pool-key-venv"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
+        echo "##vso[task.setvariable variable=POOL_KEY_PYTHON]$venv/bin/python"
+      displayName: Install latest supported Python consumer (pool-key contracts)
 
+- ${{ if eq(parameters.enableTests, true) }}:
+  - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql --no-fail-fast
+    workingDirectory: "$(Build.SourcesDirectory)/mssql-py-core"
+    displayName: Run pool contracts, stack regression and live SQL tests (mssql-py-core)
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    env:
+      ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+        PYO3_PYTHON: $(POOL_KEY_PYTHON)
+      SQL_PASSWORD: $(SQL_PASSWORD)
+      DB_HOST: localhost
+      DB_PORT: '1433'
+      DB_USERNAME: sa
+      TRUST_SERVER_CERTIFICATE: 'true'
+
+  - task: PublishTestResults@2
+    displayName: Publish pool test results (mssql-py-core)
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: |
+        $(Build.SourcesDirectory)/mssql-py-core/target/nextest/ci/junit.xml
+        $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-sql/junit.xml
+      testRunTitle: $(System.PhaseName)-PyCore-Pool
+      failTaskOnFailedTests: true
+
+- ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
+  # Runs on PR and CI builds; it needs no SQL Server.
+  - script: $(POOL_KEY_PYTHON) .pipeline/scripts/run-sql-pool-keys.py
+    displayName: Run SQL-auth pool-key contracts (mssql-py-core)
+    condition: succeeded()
+
+  - task: PublishTestResults@2
+    displayName: Publish SQL-auth pool-key contract results (mssql-py-core)
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/nextest/pool-key/junit.xml
+      testRunTitle: $(System.PhaseName)-PyCore-PoolKey
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+
+- ${{ if eq(parameters.enableTests, true) }}:
   - ${{ if eq(parameters.osType, 'Linux') }}:
     - bash: |
         echo "Running Python tests for mssql-py-core..."
@@ -175,22 +300,32 @@ steps:
         SQL_PASSWORD: $(SQL_PASSWORD)
 
   # Coverage is not published to the ADO coverage tab from the individual OS
-  # jobs. Each OS produces its own mssql-tds Rust Cobertura report as a per-OS
+  # jobs. Each OS produces its own Rust Cobertura report as a per-OS
   # artifact; the Coverage stage merges the Windows/Linux/macOS Rust reports
   # with the mssql-py-core Python report and publishes the single combined
   # report to the ADO coverage tab, because ADO does not merge coverage across
   # stages/jobs. The merged report is what the GitHub diff-cover workflow uses.
-  - script: cargo llvm-cov report --package mssql-tds --package mssqlodbc --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-    workingDirectory: "$(Build.SourcesDirectory)"
-    displayName: Save code coverage in Cobertura format (mssql-tds and mssqlodbc)
+  # `test_client_support.rs` is test-only scaffolding (gated behind the
+  # `test-util` feature) used to drive a `TdsClient` from scripted tokens in
+  # unit tests; it is not product code, so it is excluded from coverage.
+  - ${{ if eq(parameters.backgroundCoverageReport, false) }}:
+    - script: cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      workingDirectory: "$(Build.SourcesDirectory)"
+      displayName: Save Rust coverage in Cobertura format
 
-  - task: PublishPipelineArtifact@1
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-    displayName: "Publish Cobertura coverage artifact"
-    inputs:
-      targetPath: "$(Build.SourcesDirectory)/target/cobertura.xml"
-      artifactName: "CoberturaCoverageRust_${{ parameters.osType }}"
+    - task: PublishPipelineArtifact@1
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      displayName: "Publish Cobertura coverage artifact"
+      inputs:
+        targetPath: "$(Build.SourcesDirectory)/target/cobertura.xml"
+        artifactName: "CoberturaCoverageRust_${{ parameters.osType }}_$(coverageAttempt.value)"
+
+  - ${{ if eq(parameters.backgroundCoverageReport, true) }}:
+    - script: bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/rust-cobertura" cargo llvm-cov report --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --ignore-filename-regex 'test_client_support\.rs' --cobertura --output-path "$(Build.SourcesDirectory)/target/cobertura.xml"
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      workingDirectory: "$(Build.SourcesDirectory)"
+      displayName: Start Rust coverage report in the background
 
 # ODBC C++ e2e suite (Windows only). The gtest suite loads the Rust ODBC driver
 # DLL through the Windows Driver Manager as separate processes, so its execution
@@ -220,10 +355,12 @@ steps:
       $env:ODBC_TEST_TRUST_CERT = 'Yes'
       # Explicit -CoverageOutput under $(Build.SourcesDirectory)/target keeps the
       # publish path deterministic regardless of the job's CARGO_TARGET_DIR.
-      # -CompareWithMsodbcsql reruns the suite against the driver installed
-      # above; the script fails on any parity divergence.
+      # Bound build/test workers independently of CTest's environment defaults.
+      # The legs remain sequential, with CTest enforcing resource exclusions.
+      $buildJobs = [Environment]::ProcessorCount
+      $testJobs = [Math]::Min(8, [Environment]::ProcessorCount)
       ./mssql-odbc/tests/e2e/run_e2e.ps1 -Retries 3 -Coverage `
-        -CompareWithMsodbcsql `
+        -CompareWithMsodbcsql -BuildJobs $buildJobs -TestJobs $testJobs `
         -CoverageOutput "$(Build.SourcesDirectory)/target/cobertura-odbc-e2e.xml"
     displayName: Run ODBC C++ e2e tests (Windows) with coverage and msodbcsql parity comparison
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -258,10 +395,26 @@ steps:
     continueOnError: true
     inputs:
       targetPath: "$(Build.SourcesDirectory)/target/cobertura-odbc-e2e.xml"
-      artifactName: "CoberturaCoverageOdbcE2E_Windows"
+      artifactName: "CoberturaCoverageOdbcE2E_Windows_$(coverageAttempt.value)"
 
 - ${{ if eq(parameters.enableJsBuild, true) }}:
+  - ${{ if eq(parameters.osType, 'Windows') }}:
+    - pwsh: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $cmake = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.CMake.Project -find 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' | Select-Object -First 1
+          if (-not $cmake) { throw 'CMake not found on PATH or in Visual Studio.' }
+          Write-Host "##vso[task.prependpath]$(Split-Path $cmake)"
+        }
+      displayName: Expose CMake for JS source dependencies
+  - ${{ if eq(parameters.osType, 'MacOS') }}:
+    - bash: |
+        set -euo pipefail
+        bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
+      displayName: Install CMake for JS source dependencies
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -269,23 +422,30 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm install 22.23.5 || exit $?
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       pwd
-      yarn install
-      yarn build
+      corepack yarn install --immutable
+      corepack yarn build
       echo "Generated files:"
       ls lib/generated
       echo "Check for formatting"
-      yarn format:check
+      corepack yarn format:check
       echo "Compiling Typescript files"
-      yarn buildapi 
+      corepack yarn buildapi
+      corepack yarn exec ava __test__/unittests/dependency_tooling.spec.mjs
     displayName: Build JS Integration
     env:
       RUST_BACKTRACE: full
+      ${{ if eq(parameters.osType, 'Windows') }}:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.longpaths
+        GIT_CONFIG_VALUE_0: 'true'
 
 - ${{ if eq(parameters.enableJsTest, true) }}:
   - bash: |
+      set -e
       export DB_USER=sa
       if [ -f "$HOME/.bashrc" ]; then
         . $HOME/.bashrc
@@ -293,10 +453,10 @@ steps:
       export FNM_PATH="$HOME/.local/share/fnm"
       export PATH="$FNM_PATH:$PATH"
       eval "`fnm env`"
-      fnm use 20
+      fnm use 22.23.5 || exit $?
       cd mssql-js 
       echo "Run Tests"
-      yarn testci > junit.xml 
+      corepack yarn testci > junit.xml
     displayName: Test JS Integration
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
@@ -310,3 +470,45 @@ steps:
       testResultsFormat: "JUnit"
       testResultsFiles: $(Build.SourcesDirectory)/mssql-js/junit.xml
       testRunTitle: $(System.PhaseName)-Js
+
+- ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.13'
+      addToPath: true
+    displayName: Use Python 3.13 for recovery authentication tests
+
+  - pwsh: |
+      $ErrorActionPreference = 'Stop'
+      python .pipeline/scripts/run_recovery_auth_tests.py
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ${{ if eq(parameters.osType, 'Windows') }}:
+      timeoutInMinutes: 20
+    ${{ if and(eq(parameters.includePythonLifecycleTests, true), eq(variables['Build.Reason'], 'PullRequest')) }}:
+      displayName: Build extensions and run Python recovery and lifecycle tests
+      env:
+        RUN_PLATFORM_LIFECYCLE_TESTS: 'true'
+        LIFECYCLE_SQL_PASSWORD: $(SQL_PASSWORD)
+    ${{ else }}:
+      displayName: Build extensions and verify Python recovery authentication
+
+  - task: PublishTestResults@2
+    condition: succeededOrFailed()
+    displayName: Publish Python recovery-authentication results
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/target/recovery-auth-junit.xml
+      testRunTitle: $(System.PhaseName)-PythonRecoveryAuth
+      failTaskOnFailedTests: true
+      failTaskOnMissingResultsFile: true
+
+  - ${{ if eq(parameters.includePythonLifecycleTests, true) }}:
+    - task: PublishTestResults@2
+      displayName: Publish Python lifecycle test results
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
+        testRunTitle: $(System.PhaseName)-PythonLifecycle
+        failTaskOnFailedTests: true
+        failTaskOnMissingResultsFile: false

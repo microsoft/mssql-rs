@@ -16,8 +16,13 @@ use tokio::time::error::Elapsed;
 /// SQL Server can return multiple errors for a single batch execution.
 /// This struct represents one error from the stream. The full collection
 /// is available via [`SqlServerDiagnostics`] inside `Error::SqlServerError`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SqlErrorInfo {
+    /// Arrival order among SQL Server ERROR and INFO tokens for this command.
+    pub diagnostic_ordinal: u64,
+    /// Zero-based parameter set of the prepared batch whose RPC raised it, or
+    /// `None` outside a batch.
+    pub parameter_set: Option<usize>,
     /// Error message text returned by the server.
     pub message: String,
     /// Error state, used by the server to indicate specific error conditions.
@@ -53,6 +58,8 @@ impl std::fmt::Display for SqlErrorInfo {
 impl From<&crate::token::tokens::ErrorToken> for SqlErrorInfo {
     fn from(token: &crate::token::tokens::ErrorToken) -> Self {
         Self {
+            diagnostic_ordinal: 0,
+            parameter_set: None,
             message: token.message.clone(),
             state: token.state,
             class: token.severity as i32,
@@ -69,8 +76,13 @@ impl From<&crate::token::tokens::ErrorToken> for SqlErrorInfo {
 /// SQL Server can return multiple INFO tokens for one request. These tokens
 /// carry warning or informational messages such as PRINT output, database or
 /// language changes, and low-severity RAISERROR output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SqlInfoMessage {
+    /// Arrival order among SQL Server ERROR and INFO tokens for this command.
+    pub diagnostic_ordinal: u64,
+    /// Zero-based parameter set of the prepared batch whose RPC raised it, or
+    /// `None` outside a batch.
+    pub parameter_set: Option<usize>,
     /// Message text returned by the server.
     pub message: String,
     /// Message state, used by the server to indicate specific conditions.
@@ -90,6 +102,8 @@ pub struct SqlInfoMessage {
 impl From<&crate::token::tokens::InfoToken> for SqlInfoMessage {
     fn from(token: &crate::token::tokens::InfoToken) -> Self {
         Self {
+            diagnostic_ordinal: 0,
+            parameter_set: None,
             message: token.message.clone(),
             state: token.state,
             class: token.severity as i32,
@@ -148,6 +162,63 @@ pub enum TimeoutErrorType {
     String(String),
 }
 
+/// Identifies a TVP parameter in a serialization diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TvpParameterRef {
+    /// One-based parameter ordinal in the ODBC statement.
+    OdbcOrdinal(usize),
+    /// One-based position in the TDS RPC request.
+    RpcPosition(usize),
+    /// Name of a named TDS RPC parameter.
+    Name(String),
+    /// No parameter identity was available at the serialization layer.
+    Unknown,
+}
+
+impl std::fmt::Display for TvpParameterRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OdbcOrdinal(ordinal) => write!(f, "ODBC ordinal {ordinal}"),
+            Self::RpcPosition(position) => write!(f, "RPC position {position}"),
+            Self::Name(name) => write!(f, "name {name}"),
+            Self::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// The kind of send that needed vector v2 for FLOAT16 data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorOperation {
+    /// RPC parameters, including table-valued parameter cells.
+    Parameters,
+    /// Bulk copy into a FLOAT16 destination column.
+    BulkCopy,
+}
+
+impl std::fmt::Display for VectorOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Parameters => "parameters require",
+            Self::BulkCopy => "bulk copy requires",
+        })
+    }
+}
+
+/// The first property that prevented adoption of a replacement session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectionValidationKind {
+    /// The server did not acknowledge session recovery on the new login.
+    NotAcknowledged,
+    /// The negotiated TDS version changed.
+    TdsVersion,
+    /// The server's major version changed.
+    ServerMajorVersion,
+    /// The negotiated encryption level changed.
+    Encryption,
+    /// Multiple Active Result Sets support changed.
+    Mars,
+}
+
 /// All errors produced by the TDS client.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -162,6 +233,8 @@ pub enum Error {
         host: String,
         /// Target port.
         port: u16,
+        /// Database to log in to on the target, set by Enhanced Routing.
+        database: Option<String>,
     },
 
     /// Failed to establish a connection.
@@ -176,17 +249,13 @@ pub enum Error {
     #[error("TLS Error: {0}")]
     TlsError(#[from] native_tls::Error),
 
-    /// TLS handshake failed with host/SAN details.
-    #[error(
-        "TLS handshake failed while connecting to '{expected_host}': {source}. Certificate SANs: {cert_sans}"
-    )]
+    /// A TLS engine could not complete its handshake.
+    #[error("TLS handshake failed for '{expected_host}': {source}")]
     TlsHandshakeError {
-        /// Inner TLS error.
-        source: native_tls::Error,
-        /// Hostname the client tried to connect to.
+        /// Engine-specific cause of the failure.
+        source: Box<dyn std::error::Error + Send + Sync>,
+        /// Hostname used for TLS server identity validation.
         expected_host: String,
-        /// Subject Alternative Names found on the certificate.
-        cert_sans: String,
     },
 
     /// Operation exceeded its deadline.
@@ -196,6 +265,11 @@ pub enum Error {
     /// Operation was cancelled via a `CancelHandle`.
     #[error("Operation Cancelled Error: {0}")]
     OperationCancelledError(String),
+
+    /// An Entra token provider cancelled acquisition independently of the
+    /// command's `CancelHandle`. Recovery must not retry this acquisition.
+    #[error("Entra token acquisition cancelled")]
+    TokenAcquisitionCancelled,
 
     /// One or more errors returned by SQL Server, plus any informational
     /// messages that accompanied them.
@@ -216,6 +290,18 @@ pub enum Error {
     #[error("Usage Error: {0}")]
     UsageError(String),
 
+    /// FLOAT16 vectors require the server's vector v2 acknowledgment. Displays
+    /// as the usage error it replaced so caller-visible text is unchanged.
+    #[error(
+        "Usage Error: Vector float16 {operation} negotiated vector version 2; current version is {version}."
+    )]
+    VectorVersionUnsupported {
+        /// Negotiated vector feature version, or zero when disabled.
+        version: u8,
+        /// The send that carried FLOAT16 data.
+        operation: VectorOperation,
+    },
+
     /// Internal logic error that should not occur.
     #[error("Unexpected Implementation Error: {0}")]
     ImplementationError(String),
@@ -232,6 +318,29 @@ pub enum Error {
     /// Value could not be converted to the target SQL type.
     #[error("Type Conversion Error: {0}")]
     TypeConversionError(String),
+
+    /// A value's encoded bytes exceed the caller's declared limit.
+    #[error("Encoded value length {actual} bytes exceeds the maximum {maximum} bytes")]
+    EncodedValueTooLong {
+        /// Encoded byte length of the value.
+        actual: usize,
+        /// Maximum encoded byte length accepted by the caller.
+        maximum: usize,
+    },
+
+    /// A TVP cell failed while being serialized.
+    #[error("TVP parameter {parameter}, row {row}, column {column} serialization failed: {source}")]
+    TvpCellSerialization {
+        /// Parameter identity.
+        parameter: TvpParameterRef,
+        /// One-based row containing the cell.
+        row: usize,
+        /// One-based column containing the cell.
+        column: usize,
+        /// The underlying cell serialization error.
+        #[source]
+        source: Box<Error>,
+    },
 
     /// Connection was closed by server or transport.
     #[error("Connection closed: {0}")]
@@ -313,8 +422,17 @@ pub enum Error {
     SessionNotRecoverable(String),
 
     /// Reconnected server properties don't match original.
-    #[error("Reconnection validation failed: {0}")]
-    ReconnectionValidationFailed(String),
+    #[error("Reconnection validation failed: {message}")]
+    ReconnectionValidationFailed {
+        /// The property that failed validation.
+        kind: ReconnectionValidationKind,
+        /// Details of the mismatch, including original and replacement values when available.
+        message: String,
+    },
+
+    /// An earlier replacement login failed validation; no further login is attempted.
+    #[error("Session recovery disabled after a previous reconnection validation failure")]
+    SessionRecoveryDisabled,
 
     /// Cryptographic failure in the Always Encrypted column-encryption data path.
     #[error("Column encryption error: {0}")]
@@ -327,6 +445,44 @@ pub enum Error {
         "The connection reset was not acknowledged by the server, so the session was not returned to its login defaults"
     )]
     ConnectionResetNotAcknowledged,
+}
+
+impl Error {
+    pub(crate) fn with_tvp_cell_context(self, row: usize, column: usize) -> Self {
+        if !matches!(
+            &self,
+            Self::UsageError(_)
+                | Self::VectorVersionUnsupported { .. }
+                | Self::TypeConversionError(_)
+                | Self::EncodedValueTooLong { .. }
+                | Self::UnsupportedEncoding { .. }
+        ) {
+            return self;
+        }
+        Self::TvpCellSerialization {
+            parameter: TvpParameterRef::Unknown,
+            row: row + 1,
+            column: column + 1,
+            source: Box::new(self),
+        }
+    }
+
+    pub(crate) fn with_tvp_parameter_context(self, parameter: TvpParameterRef) -> Self {
+        match self {
+            Self::TvpCellSerialization {
+                row,
+                column,
+                source,
+                ..
+            } => Self::TvpCellSerialization {
+                parameter,
+                row,
+                column,
+                source,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Helper for `SqlServerError` display formatting.
@@ -430,6 +586,27 @@ mod tests {
     use std::io;
 
     #[test]
+    fn tls_handshake_error_displays_host_and_preserves_source() {
+        let error = Error::TlsHandshakeError {
+            source: Box::new(io::Error::other("peer rejected handshake")),
+            expected_host: "db.example.com".to_string(),
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "TLS handshake failed for 'db.example.com': peer rejected handshake"
+        );
+        let source = std::error::Error::source(&error).expect("TLS source");
+        assert_eq!(
+            source
+                .downcast_ref::<io::Error>()
+                .expect("original I/O error")
+                .to_string(),
+            "peer rejected handshake"
+        );
+    }
+
+    #[test]
     fn test_timeout_error_type_string() {
         let error = TimeoutErrorType::String("Test timeout".to_string());
         assert_eq!(error.to_string(), "Test timeout");
@@ -465,6 +642,7 @@ mod tests {
         let error = Error::Redirection {
             host: "example.com".to_string(),
             port: 1433,
+            database: None,
         };
         assert!(error.to_string().contains("example.com"));
         assert!(error.to_string().contains("1433"));
@@ -499,6 +677,7 @@ mod tests {
             server_name: Some("SQLSERVER01".to_string()),
             proc_name: Some("sp_login".to_string()),
             line_number: Some(42),
+            ..Default::default()
         });
         let err_str = error.to_string();
         assert!(err_str.contains("18456"));
@@ -518,6 +697,7 @@ mod tests {
             server_name: None,
             proc_name: None,
             line_number: None,
+            ..Default::default()
         });
         let err_str = error.to_string();
         assert!(err_str.contains("50000"));
@@ -536,6 +716,7 @@ mod tests {
                 server_name: Some("SRV".to_string()),
                 proc_name: None,
                 line_number: Some(1),
+                ..Default::default()
             },
             SqlErrorInfo {
                 message: "Second error".to_string(),
@@ -545,6 +726,7 @@ mod tests {
                 server_name: Some("SRV".to_string()),
                 proc_name: None,
                 line_number: Some(2),
+                ..Default::default()
             },
         ]);
         let err_str = error.to_string();
@@ -552,6 +734,29 @@ mod tests {
         assert!(err_str.contains("Second error"));
         assert!(err_str.contains("50000"));
         assert!(err_str.contains("50001"));
+    }
+
+    #[test]
+    fn vector_version_error_keeps_previous_usage_error_text() {
+        for (operation, text) in [
+            (
+                VectorOperation::Parameters,
+                "Vector float16 parameters require negotiated vector version 2; current version is 1.",
+            ),
+            (
+                VectorOperation::BulkCopy,
+                "Vector float16 bulk copy requires negotiated vector version 2; current version is 1.",
+            ),
+        ] {
+            assert_eq!(
+                Error::VectorVersionUnsupported {
+                    version: 1,
+                    operation
+                }
+                .to_string(),
+                Error::UsageError(text.to_string()).to_string()
+            );
+        }
     }
 
     #[test]
@@ -633,6 +838,7 @@ mod tests {
             server_name: None,
             proc_name: None,
             line_number: None,
+            ..Default::default()
         });
         assert!(!err.is_transient_connect_error());
     }
@@ -651,6 +857,7 @@ mod tests {
                 server_name: None,
                 proc_name: None,
                 line_number: None,
+                ..Default::default()
             });
             assert!(
                 err.is_transient_connect_error(),
@@ -671,6 +878,7 @@ mod tests {
                 server_name: None,
                 proc_name: None,
                 line_number: None,
+                ..Default::default()
             },
             SqlErrorInfo {
                 message: "Service busy".to_string(),
@@ -680,6 +888,7 @@ mod tests {
                 server_name: None,
                 proc_name: None,
                 line_number: None,
+                ..Default::default()
             },
         ]);
         assert!(err.is_transient_connect_error());
@@ -730,6 +939,7 @@ mod tests {
             server_name: None,
             proc_name: None,
             line_number: None,
+            ..Default::default()
         }
     }
 
@@ -742,6 +952,7 @@ mod tests {
             server_name: None,
             proc_name: None,
             line_number: None,
+            ..Default::default()
         }
     }
 

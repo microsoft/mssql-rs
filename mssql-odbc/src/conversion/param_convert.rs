@@ -25,7 +25,10 @@ use mssql_tds::datatypes::column_values::{
     SqlDate, SqlDateTime2, SqlDateTimeOffset, SqlTime, SqlXml,
 };
 use mssql_tds::datatypes::decoder::DecimalParts;
+use mssql_tds::datatypes::sql_json::SqlJson;
 use mssql_tds::datatypes::sql_string::{EncodingType, SqlString, encode_narrow};
+use mssql_tds::datatypes::sql_tvp::{TvpColumnDef, TvpTableData, TvpTypeName};
+use mssql_tds::datatypes::sql_udt::UdtTypeName;
 use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
 use mssql_tds::datatypes::sqltypes::SqlType;
 use mssql_tds::message::parameters::rpc_parameters::{
@@ -35,36 +38,44 @@ use mssql_tds::token::tokens::SqlCollation;
 use uuid::Uuid;
 
 use crate::api::odbc_types::{
-    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_WCHAR, SQL_CHAR,
-    SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DOUBLE, SQL_FLOAT, SQL_GUID, SQL_INTEGER,
-    SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY, SQL_LONGVARCHAR, SQL_NULL_DATA, SQL_NUMERIC,
-    SQL_REAL, SQL_SMALLINT, SQL_SS_TIME2, SQL_SS_TIMESTAMPOFFSET, SQL_SS_VARIANT, SQL_SS_VECTOR,
-    SQL_SS_VECTOR_ELEMENT_SIZE, SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME,
-    SQL_TYPE_TIMESTAMP, SQL_VARBINARY, SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR,
-    SqlGuid, SqlLen, SqlNumericStruct, SqlSmallInt, SqlSsVectorLayout,
+    SQL_BIGINT, SQL_BINARY, SQL_BIT, SQL_C_BINARY, SQL_C_CHAR, SQL_C_NUMERIC, SQL_C_SS_VECTOR,
+    SQL_C_WCHAR, SQL_CHAR, SQL_DATA_AT_EXEC, SQL_DECIMAL, SQL_DEFAULT_PARAM, SQL_DOUBLE, SQL_FLOAT,
+    SQL_GUID, SQL_INTEGER, SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_LONGVARBINARY, SQL_LONGVARCHAR,
+    SQL_NULL_DATA, SQL_NUMERIC, SQL_REAL, SQL_SMALLINT, SQL_SS_JSON, SQL_SS_TIME2,
+    SQL_SS_TIMESTAMPOFFSET, SQL_SS_UDT, SQL_SS_VARIANT, SQL_SS_VECTOR, SQL_SS_VECTOR_ELEMENT_SIZE,
+    SQL_SS_XML, SQL_TINYINT, SQL_TYPE_DATE, SQL_TYPE_TIME, SQL_TYPE_TIMESTAMP, SQL_VARBINARY,
+    SQL_VARCHAR, SQL_WCHAR, SQL_WLONGVARCHAR, SQL_WVARCHAR, SqlGuid, SqlLen, SqlNumericStruct,
+    SqlSmallInt, SqlSsVectorLayout, SqlULen,
 };
 use crate::api::sqlstate::{
     DiagMsg, ERR_DATA_AT_EXEC_NOT_STAGED, ERR_DATETIME_FIELD_OVERFLOW, ERR_INTERNAL_CONVERSION,
-    ERR_INVALID_CHARACTER_VALUE, ERR_INVALID_DATETIME_FORMAT, ERR_INVALID_NULL_POINTER,
-    ERR_INVALID_PARAM_PRECISION_OR_SCALE, ERR_INVALID_STRING_OR_BUFFER_LENGTH,
-    ERR_INVALID_USE_OF_DEFAULT_PARAM, ERR_MEMORY_ALLOCATION, ERR_NUMERIC_OUT_OF_RANGE,
-    ERR_PARAM_C_TYPE_NOT_IMPLEMENTED, ERR_PARAM_CONVERSION_NOT_IMPLEMENTED,
-    ERR_PARAM_SQL_TYPE_NOT_IMPLEMENTED, ERR_PARAM_STRING_TRUNCATION, ERR_RESTRICTED_DATA_TYPE,
+    ERR_INVALID_ATTRIBUTE_VALUE, ERR_INVALID_CHARACTER_VALUE, ERR_INVALID_DATETIME_FORMAT,
+    ERR_INVALID_NULL_POINTER, ERR_INVALID_PARAM_PRECISION_OR_SCALE,
+    ERR_INVALID_STRING_OR_BUFFER_LENGTH, ERR_INVALID_USE_OF_DEFAULT_PARAM, ERR_MEMORY_ALLOCATION,
+    ERR_MISSING_TVP_TYPE_NAME, ERR_MISSING_UDT_TYPE_NAME, ERR_NUMERIC_OUT_OF_RANGE,
+    ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED, ERR_PARAM_C_TYPE_NOT_IMPLEMENTED,
+    ERR_PARAM_CONVERSION_NOT_IMPLEMENTED, ERR_PARAM_SQL_TYPE_NOT_IMPLEMENTED,
+    ERR_PARAM_STRING_TRUNCATION, ERR_RESTRICTED_DATA_TYPE, ERR_UNBOUND_PARAMETER,
 };
 use crate::api::type_rules::{
     SQL_PREC_BIGCHARBINARY, SQL_PREC_NCHAR, SQL_PREC_NTEXT, SQL_PREC_NUMERIC, SQL_PREC_TEXTIMAGE,
-    is_wide_character_sql_type,
+    SQL_PREC_UDT, SQL_PREC_UNLIMITED, is_wide_character_sql_type,
 };
+use crate::conversion::client_encoding::ClientEncoding;
 use crate::conversion::datetime::{
     DateTimeParts, MAX_DAYS_SINCE_0001, TICKS_PER_DAY, civil_from_days_since_0001,
     days_since_0001_from_civil, is_valid_timezone_offset, parse_datetime_literal,
 };
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::numeric::{
-    NumericSource, narrow_f64_to_f32, narrow_i128, parse_numeric_text,
+    NumericSource, UnderflowPolicy, narrow_f64_to_f32, narrow_i128, parse_numeric_text,
+    parse_numeric_text_with_policy,
 };
 use crate::conversion::param_buffer::{AppValue, Indicator, read_indicator, read_param_value};
-use crate::params::BoundParam;
+use crate::handles::desc::UdtNames;
+use crate::params::{
+    BoundParam, ParamArrayLayoutError, conversion_matrix::is_supported_conversion,
+};
 
 /// Why a bound parameter could not be turned into an RPC parameter.
 ///
@@ -114,8 +125,30 @@ pub(crate) enum ParamBuildError {
     /// Backstop only: the C and SQL families are both known but the pairing
     /// between them is not built yet, so the matrix and this module disagree.
     ConversionNotImplemented,
+    /// A `SQL_SS_UDT` parameter with no `SQL_CA_SS_UDT_TYPE_NAME` on its IPD
+    /// record. The server cannot resolve the type without it.
+    MissingUdtTypeName,
+    /// A `SQL_SS_TABLE` parameter with no table type name on its IPD record.
+    /// The server cannot resolve the table type without it.
+    MissingTableTypeName,
+    /// A TVP row count is negative (other than SQL_DEFAULT_PARAM) or exceeds
+    /// the bound row capacity.
+    InvalidTvpRowCount,
+    /// The materialized TVP path encountered a DAE column without a
+    /// table-level DAE sequence.
+    TvpColumnDataAtExec(usize),
+    /// A TVP cell could not be converted. The coordinates are zero-based.
+    TvpCellConversion {
+        row: usize,
+        column: usize,
+        diagnostic: DiagMsg,
+    },
+    /// A table-valued parameter has rows but one of its constituent columns
+    /// (0-based index) was never bound under `SQL_SOPT_SS_PARAM_FOCUS`.
+    TvpColumnUnbound(usize),
     /// The value could not be represented in the target SQL type.
     Value(ConvError),
+    Vector(crate::conversion::vector::VectorError),
 }
 
 impl ParamBuildError {
@@ -136,7 +169,14 @@ impl ParamBuildError {
             }
             Self::UnsupportedSqlType(_) => ERR_PARAM_SQL_TYPE_NOT_IMPLEMENTED,
             Self::ConversionNotImplemented => ERR_PARAM_CONVERSION_NOT_IMPLEMENTED,
+            Self::MissingUdtTypeName => ERR_MISSING_UDT_TYPE_NAME,
+            Self::MissingTableTypeName => ERR_MISSING_TVP_TYPE_NAME,
+            Self::InvalidTvpRowCount => ERR_INVALID_ATTRIBUTE_VALUE,
+            Self::TvpColumnDataAtExec(_) => ERR_OPTIONAL_FEATURE_NOT_IMPLEMENTED,
+            Self::TvpCellConversion { diagnostic, .. } => diagnostic,
+            Self::TvpColumnUnbound(_) => ERR_UNBOUND_PARAMETER,
             Self::Value(ConvError::OutOfRange) => ERR_NUMERIC_OUT_OF_RANGE,
+            Self::Vector(error) => error.diag(),
             // Exhaustiveness backstop; parameters use Self::DateTimeFieldOverflow.
             Self::Value(ConvError::DatetimeFieldOverflow) => ERR_DATETIME_FIELD_OVERFLOW,
             Self::Value(ConvError::InvalidDatetimeFormat) => ERR_INVALID_DATETIME_FORMAT,
@@ -192,17 +232,64 @@ pub(crate) unsafe fn data_at_exec_indicator(param: &BoundParam) -> Option<SqlLen
     is_data_at_exec_indicator(indicator).then_some(indicator)
 }
 
+/// # Safety
+/// The binding's non-null indicator pointers must remain readable.
+pub(crate) unsafe fn tvp_cell_data_at_exec_indicator(param: &BoundParam) -> Option<SqlLen> {
+    if !param.strlen_or_ind_ptr.is_null()
+        && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA
+    {
+        return None;
+    }
+    unsafe { data_at_exec_indicator(param) }
+}
+
 /// Converts a bound parameter into an RPC parameter, optionally named
 /// (`@P1`-style).
 ///
 /// # Safety
 /// See [`bound_param_to_value_with_outcome`].
 #[inline]
+#[cfg(any(test, fuzzing))]
 pub(crate) unsafe fn bound_param_to_rpc(
     name: impl Into<Option<String>>,
     param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
-    let ((value, type_metadata), outcome) = unsafe { bound_param_to_value_with_outcome(param) }?;
+    unsafe { bound_param_to_rpc_encoded(name, param, udt_names, long_as_max, ClientEncoding::UTF8) }
+}
+
+/// # Safety
+/// Same buffer contract as [`bound_param_to_rpc`].
+pub(crate) unsafe fn bound_param_to_rpc_encoded(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+    encoding: ClientEncoding,
+) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
+    unsafe { bound_param_to_rpc_inner(name, param, udt_names, long_as_max, encoding, true) }
+}
+
+/// # Safety
+/// Same buffer contract as [`bound_param_to_rpc_encoded`].
+unsafe fn bound_param_to_rpc_inner(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+    encoding: ClientEncoding,
+    ordinary_input: bool,
+) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
+    let ((value, type_metadata), outcome) =
+        if ordinary_input && unsafe { is_untyped_vector_null(param) } {
+            ((SqlType::VarcharMax(None), None), ConvOk::Exact)
+        } else {
+            match unsafe { vector_struct_shape(param) }? {
+                Some(value) => ((value, None), ConvOk::Exact),
+                None => unsafe { bound_param_to_value_encoded(param, udt_names, encoding) }?,
+            }
+        };
     // BY_REF_VALUE is what makes the server send a RETURNVALUE token back for
     // this parameter; without it an OUTPUT binding would be sent as a plain
     // input and silently produce nothing.
@@ -211,11 +298,20 @@ pub(crate) unsafe fn bound_param_to_rpc(
     } else {
         StatusFlags::NONE
     };
+    let value = if long_as_max {
+        legacy_lob_to_max(value)
+    } else {
+        value
+    };
     let parameter = RpcParameter::new(name.into(), status, value);
     let mut parameter = match type_metadata {
         Some(metadata) => parameter.with_type_metadata(metadata),
         None => parameter,
     };
+    if param.sql_type == SQL_LONGVARCHAR {
+        parameter =
+            parameter.with_narrow_string_byte_limit(param.column_size.min(SQL_PREC_TEXTIMAGE));
+    }
     if matches!(param.sql_type, SQL_NUMERIC | SQL_DECIMAL) {
         // The IPD defines @params; the numeric fast path can retain a different
         // precision/scale in the incoming SQL_NUMERIC_STRUCT wire value.
@@ -238,6 +334,88 @@ pub(crate) unsafe fn bound_param_to_rpc(
     Ok((parameter, outcome))
 }
 
+/// Builds the declaration template for a buffered data-at-execution parameter.
+///
+/// The application value is not read: the typed NULL supplies the target SQL
+/// type and metadata, while the actual value is converted after `SQLPutData`.
+///
+/// # Safety
+/// The binding's metadata must be valid; its value buffer is never accessed.
+pub(crate) unsafe fn buffered_dae_template(
+    name: impl Into<Option<String>>,
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    long_as_max: bool,
+) -> Result<RpcParameter, ParamBuildError> {
+    let mut null_indicator = SQL_NULL_DATA;
+    let mut template = *param;
+    template.strlen_or_ind_ptr = &mut null_indicator;
+    template.octet_length_ptr = std::ptr::null_mut();
+    // The value pointer is an application token here, not a vector struct.
+    template.parameter_value_ptr = std::ptr::null_mut();
+    let (parameter, _) = unsafe {
+        bound_param_to_rpc_inner(
+            name,
+            &template,
+            udt_names,
+            long_as_max,
+            ClientEncoding::UTF8,
+            false,
+        )
+    }?;
+    parameter
+        .into_deferred_data_at_exec()
+        .map_err(|_| ParamBuildError::Value(ConvError::Internal))
+}
+
+/// # Safety
+/// Each non-null indicator or octet-length pointer must address a readable `SqlLen`.
+pub(crate) unsafe fn is_untyped_vector_null(param: &BoundParam) -> bool {
+    param.sql_type == SQL_SS_VECTOR
+        && !is_output_only(param.input_output_type)
+        && param.parameter_value_ptr.is_null()
+        && !param.strlen_or_ind_ptr.is_null()
+        && unsafe { param.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA
+        && unsafe { data_at_exec_indicator(param) }.is_none()
+}
+
+/// msodbcsql checks an input vector's bound struct against `BufferLength`
+/// before converting the value (`sqlccmd.cpp:7743-7773`): the size first
+/// (`22027`), then the dimension (`22028`) and base type (`22029`). The value's
+/// own conversion repeats the checks on its length (`VerifyVectorStruct`). A
+/// NULL is declared from the same struct, so the declaration matches the
+/// dimension `SQL_CA_SS_VECTOR_DIMENSION` reports. Neither reads `ColumnSize`
+/// or `DecimalDigits` (`CheckSqlPrecScale` has no vector check,
+/// `sqlcdesc.cpp:11834`).
+///
+/// Returns the NULL's declaration, or `None` to convert the value. Bindings
+/// without a struct are not checked: ordinary NULL pointers are handled by
+/// the RPC caller; data-at-execution takes its shape from `ColumnSize` as
+/// msodbcsql does (`:7698`), and TVP cells are fixed by their column
+/// definitions.
+///
+/// # Safety
+/// A non-null value pointer must address a readable vector struct.
+unsafe fn vector_struct_shape(param: &BoundParam) -> Result<Option<SqlType>, ParamBuildError> {
+    let with_struct = param.sql_type == SQL_SS_VECTOR
+        && !is_output_only(param.input_output_type)
+        && matches!(param.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
+        && !param.parameter_value_ptr.is_null();
+    if !with_struct {
+        return Ok(None);
+    }
+    let indicator = (!param.strlen_or_ind_ptr.is_null())
+        .then(|| unsafe { param.strlen_or_ind_ptr.read_unaligned() });
+    if indicator.is_some_and(is_data_at_exec_indicator) {
+        return Ok(None);
+    }
+    let (dimensions, base_type) = unsafe {
+        crate::conversion::vector::read_struct_shape(param.parameter_value_ptr, param.buffer_length)
+    }
+    .map_err(ParamBuildError::Vector)?;
+    Ok((indicator == Some(SQL_NULL_DATA)).then_some(SqlType::Vector(None, dimensions, base_type)))
+}
+
 /// Reads the application's value buffer and produces the corresponding
 /// [`SqlType`].
 ///
@@ -247,7 +425,19 @@ pub(crate) unsafe fn bound_param_to_rpc(
 pub(crate) unsafe fn bound_param_to_value(
     param: &BoundParam,
 ) -> Result<TypedValue, ParamBuildError> {
-    unsafe { bound_param_to_value_with_outcome(param) }.map(|(value, _)| value)
+    unsafe { bound_param_to_value_with_outcome(param, None) }.map(|(value, _)| value)
+}
+
+/// Same, for the UDT cases that need an identity the binding no longer carries.
+///
+/// # Safety
+/// See [`bound_param_to_value_with_outcome`].
+#[cfg(test)]
+pub(crate) unsafe fn bound_param_to_value_named(
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+) -> Result<TypedValue, ParamBuildError> {
+    unsafe { bound_param_to_value_with_outcome(param, udt_names) }.map(|(value, _)| value)
 }
 
 /// # Safety
@@ -257,26 +447,82 @@ pub(crate) unsafe fn bound_param_to_value(
 #[inline]
 unsafe fn bound_param_to_value_with_outcome(
     param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+) -> Result<(TypedValue, ConvOk), ParamBuildError> {
+    unsafe { bound_param_to_value_encoded(param, udt_names, ClientEncoding::UTF8) }
+}
+
+/// # Safety
+/// Same application-buffer contract as [`bound_param_to_value_with_outcome`].
+unsafe fn bound_param_to_value_encoded(
+    param: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    encoding: ClientEncoding,
 ) -> Result<(TypedValue, ConvOk), ParamBuildError> {
     if is_output_only(param.input_output_type) {
-        return typed_null(param.sql_type, param.column_size, param.decimal_digits)
-            .map(|value| (value, ConvOk::Exact));
+        return typed_null(
+            param.sql_type,
+            param.column_size,
+            param.decimal_digits,
+            udt_names,
+        )
+        .map(|value| (value, ConvOk::Exact));
     }
     // NULL is settled from the indicator alone, so a typed NULL never reads the
     // value buffer.
     let len_spec = match unsafe { read_indicator(param) }? {
         Indicator::Null => {
-            return typed_null(param.sql_type, param.column_size, param.decimal_digits)
-                .map(|value| (value, ConvOk::Exact));
+            return typed_null(
+                param.sql_type,
+                param.column_size,
+                param.decimal_digits,
+                udt_names,
+            )
+            .map(|value| (value, ConvOk::Exact));
         }
         Indicator::Length(len) => len,
     };
 
-    let app_value = unsafe { read_param_value(param, len_spec) }?;
+    if param.sql_type == SQL_SS_JSON
+        && param.c_type == SQL_C_WCHAR
+        && len_spec >= 0
+        && len_spec % 2 != 0
+    {
+        return Err(ParamBuildError::InvalidBufferLength);
+    }
+    let app_value = if param.c_type == SQL_C_BINARY && param.sql_type == SQL_SS_VECTOR {
+        let length = if len_spec == SqlLen::from(crate::api::odbc_types::SQL_NTS) {
+            param.buffer_length
+        } else {
+            len_spec
+        };
+        AppValue::Vector(
+            unsafe { crate::conversion::vector::read(param.parameter_value_ptr, length) }
+                .map_err(ParamBuildError::Vector)?,
+        )
+    } else {
+        unsafe { read_param_value(param, len_spec) }?
+    };
     let family =
         sql_family(param.sql_type).ok_or(ParamBuildError::UnsupportedSqlType(param.sql_type))?;
 
     let value = match (app_value, family) {
+        (AppValue::Vector(value), SqlFamily::Vector) => {
+            let dimensions = value.dimension_count();
+            let base_type = value.base_type();
+            SqlType::Vector(Some(value), dimensions, base_type)
+        }
+        (AppValue::NarrowText(_) | AppValue::WideText(_), SqlFamily::Vector) => {
+            return Err(ParamBuildError::Value(ConvError::Restricted));
+        }
+        // Binary native JSON is opaque UTF-8 wire data; SQL Server validates it.
+        (AppValue::Binary(bytes), SqlFamily::Json) => SqlType::Json(Some(SqlJson::new(bytes))),
+        (AppValue::NarrowText(bytes), SqlFamily::Json) if encoding.is_utf8() => {
+            SqlType::Json(Some(SqlJson::new(bytes)))
+        }
+        (text @ (AppValue::NarrowText(_) | AppValue::WideText(_)), SqlFamily::Json) => {
+            SqlType::Json(Some(SqlJson::new(json_input_text(text, encoding)?)))
+        }
         (AppValue::Integer(v), SqlFamily::Integer) => convert_integer_sql(param.sql_type, v)?,
         (AppValue::NarrowText(bytes), SqlFamily::Character) => {
             convert_character_sql(param.sql_type, param.column_size, AppText::Utf8(bytes))?
@@ -342,6 +588,61 @@ unsafe fn bound_param_to_value_with_outcome(
             variant_column_size(param.column_size, SQL_WVARCHAR),
             AppText::Utf16(bytes),
         )?),
+        // msodbcsql picks a variant's inner type from the C type alone:
+        // `CTypeToSqlType` (`sqlcprot.h`) answers `SQL_VARBINARY` for a binary
+        // buffer.
+        (AppValue::Binary(bytes), SqlFamily::Variant) => variant_of(convert_binary_sql(
+            SQL_VARBINARY,
+            variant_column_size(param.column_size, SQL_VARBINARY),
+            bytes,
+        )?),
+        // A UDT's payload is its `IBinarySerialize` form, which the driver
+        // passes through untouched - there is nothing to convert, only to name.
+        //
+        // Binary only. `fValidConversion` also admits `SQL_C_CHAR` and
+        // `SQL_C_WCHAR`, but msodbcsql hex-decodes those rather than passing
+        // them through - `rgbTRANSTYPE*` gives `SQL_UDT_MAPPED` a
+        // `SQL_C_BINARY` transfer type (`sqlcmisc.cpp:67`, `:178`, `:217`), so
+        // `ConvertLongData` misses its pass-through guard
+        // (`sqlccnvt.cpp:874-877`) and reaches the character-to-binary
+        // conversion at `sqlccnvt.cpp:1014-1016`, which treats the buffer as
+        // hex text and folds each two characters into one byte - the `cbMax*2`
+        // checks at `sqlcfunc.cpp:3048-3063` corroborate that ratio. Sending
+        // the buffer verbatim instead would put different bytes on the wire
+        // for the same binding, so those rows stay out of the conversion
+        // matrix and are refused at bind rather than shipped divergent.
+        //
+        // Source reading only, unmeasured on retail. Closing it needs a
+        // both-legs run binding `SQL_C_CHAR` against a `hierarchyid` with
+        // `SQL_DRIVER_VER` recorded, which decides whether to implement the
+        // decode here or register the difference. Note `SQL_NTS` is unusable
+        // for that binding: a serialized `hierarchyid` contains embedded nulls,
+        // so the length must be explicit. AB#48815.
+        // A bounded declaration bounds the payload. msodbcsql checks
+        // `cbData > min(cbColDef, SQL_PREC_UDT)` and raises `22001`
+        // (`sqlcfunc.cpp:2681-2696`), skipping the check entirely when
+        // `ColumnSize` is `SQL_SS_LENGTH_UNLIMITED` - which is what `fIsVarMax`
+        // means for a UDT (`sqlcfunc.cpp:2577-2584`).
+        //
+        // Hard reject, deliberately unlike the `varbinary` arm right above it
+        // in the reference: that one calls `CheckTrailingZeros` and trims a
+        // zero-only overflow (`sqlcfunc.cpp:2606-2616`), the behaviour this
+        // driver mirrors in `trim_zero_overflow`. The UDT arm has no such call,
+        // so trimming here would accept a payload msodbcsql refuses.
+        //
+        // The data-at-execution path does the opposite and that is correct:
+        // `ValidatePutDataLength` routes a UDT through `IsSQLBinary`
+        // (`sqlcprot.h:1294`) and does trim there (`sqlccmd.cpp:11192-11215`).
+        // msodbcsql is asymmetric between its two paths, so `dae_length_limit`
+        // is too rather than being made to agree with this arm.
+        (AppValue::Binary(bytes), SqlFamily::Udt) => {
+            if param.column_size != SQL_PREC_UNLIMITED
+                && bytes.len() > param.column_size.min(SQL_PREC_UDT)
+            {
+                return Err(ParamBuildError::StringTruncation);
+            }
+            SqlType::Udt(udt_type_name(udt_names)?, Some(bytes))
+        }
         _ => return Err(ParamBuildError::ConversionNotImplemented),
     };
 
@@ -389,13 +690,11 @@ pub(crate) enum DaeBound {
     /// Application-buffer bytes. Binary counts them directly, and a
     /// `SQL_C_WCHAR` character is a fixed two of them, so both are exact.
     Bytes(usize),
-    /// UTF-16 code units of a UTF-8 buffer. `SQL_C_CHAR` bytes are not
-    /// characters, and the materialized path measures every character input in
-    /// UTF-16 units (`trim_blank_overflow`), so counting bytes here would reject
-    /// a value -- one non-ASCII character against `varchar(1)` -- that the same
-    /// binding materialized accepts. The unit is an approximation of collation
-    /// bytes on both paths; making it exact is AB#47584.
+    /// UTF-16 code units of a UTF-8 buffer for a wide SQL target.
     Utf16Units(usize),
+    /// Bytes after the value has been transcoded into the narrow target's
+    /// collation encoding.
+    EncodedBytes(usize),
 }
 
 /// How much a buffered parameter may accept, and what its overflow is allowed
@@ -410,6 +709,15 @@ pub(crate) struct DaeLengthLimit {
     bound: DaeBound,
     /// One unit of padding whose overflow is dropped rather than reported:
     /// `0x00` for binary, a blank for character, in the buffer's own encoding.
+    ///
+    /// A UDT trims here even though the materialized path refuses: msodbcsql
+    /// is itself asymmetric between the two. `ValidatePutDataLength`'s
+    /// `SQL_C_BINARY` arm tests `IsSQLBinary`, which includes `SQL_UDT_MAPPED`
+    /// (`sqlcprot.h:1294`), and trims a zero-only overflow via
+    /// `CheckTrailingZeros` (`sqlccmd.cpp:11192-11215`) - where
+    /// `ParamToSQLType`'s `SQL_UDT_MAPPED` arm has no such call
+    /// (`sqlcfunc.cpp:2681-2696`). Source reading only; a retail measurement
+    /// recording `SQL_DRIVER_VER` would close it.
     pad_unit: &'static [u8],
 }
 
@@ -417,7 +725,11 @@ impl DaeLengthLimit {
     /// `true` when a chunk can end part-way through this bound's unit, so
     /// `fit_chunk` may hold bytes back between calls.
     pub(crate) fn carries_partial_units(&self) -> bool {
-        self.pad_unit.len() > 1
+        !self.requires_encoded_input() && self.pad_unit.len() > 1
+    }
+
+    pub(crate) fn requires_encoded_input(&self) -> bool {
+        matches!(self.bound, DaeBound::EncodedBytes(_))
     }
 
     /// Applies the limit to one chunk of a multi-call sequence, carrying a unit
@@ -498,7 +810,7 @@ impl DaeLengthLimit {
         };
 
         let (split, consumed) = match self.bound {
-            DaeBound::Bytes(max) => {
+            DaeBound::Bytes(max) | DaeBound::EncodedBytes(max) => {
                 let keep = max.saturating_sub(already);
                 if chunk.len() <= keep {
                     return Ok((chunk, chunk.len()));
@@ -545,6 +857,9 @@ pub(crate) fn dae_length_limit(
     sql_type: SqlSmallInt,
     column_size: usize,
 ) -> Result<Option<DaeLengthLimit>, ParamBuildError> {
+    if sql_type == SQL_SS_VECTOR && matches!(c_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+        return Ok(None);
+    }
     /// UTF-16LE blank, the pad unit for a `SQL_C_WCHAR` buffer.
     const BLANK_UTF16: &[u8] = &[b' ', 0];
 
@@ -555,25 +870,25 @@ pub(crate) fn dae_length_limit(
         other => return Err(ParamBuildError::UnsupportedCType(other)),
     };
 
-    // A pairing can be measured here when the declaration's unit and the
-    // buffer's unit are the same thing. Within the character family they always
-    // are, whatever the wideness: `convert_character_sql` derives its limit from
-    // `sql_type` and `ColumnSize` alone and hands it to `trim_blank_overflow`,
-    // which measures the *source* in UTF-16 units -- the C type never enters
-    // into the unit. So `varchar(n)` and `nvarchar(n)` both bound n UTF-16 units
-    // of whatever buffer was bound, and a wideness mismatch is measurable on
-    // exactly the same terms as a matched pair.
+    // A character pairing can be measured as chunks arrive. Wide targets use
+    // UTF-16 units, while narrow targets are transcoded first and measured in
+    // their collation encoding.
     //
     // Cross-*family* is the case that genuinely does not correspond: a binary
     // byte is not a character, so its bound is left to the close-time
     // conversion.
     //
-    // The unit is an approximation of collation bytes on both paths -- msodbcsql
-    // converts to the server code page to measure exactly
-    // (`ValidatePutDataLength`, `odbc/sqlccmd.cpp:10931`), and closing that gap
-    // is AB#47584. Agreeing with the materialized path is what matters here.
     let same_unit = match c_type {
-        SQL_C_BINARY => sql_family(sql_type) == Some(SqlFamily::Binary),
+        // A UDT's payload is bytes the driver passes through untouched, so a
+        // binary buffer's unit is already the declaration's unit - the same
+        // correspondence `SqlFamily::Binary` has. Without this the bound went
+        // unmeasured until close, letting a bounded UDT accumulate without
+        // limit and reporting `22001` on `SQLParamData` instead of on the
+        // `SQLPutData` that overflowed.
+        SQL_C_BINARY => matches!(
+            sql_family(sql_type),
+            Some(SqlFamily::Binary) | Some(SqlFamily::Udt)
+        ),
         SQL_C_CHAR | SQL_C_WCHAR => sql_family(sql_type) == Some(SqlFamily::Character),
         _ => false,
     };
@@ -603,19 +918,30 @@ pub(crate) fn dae_length_limit(
         SQL_LONGVARCHAR => Some(column_size.min(SQL_PREC_TEXTIMAGE)),
         SQL_WLONGVARCHAR => Some(column_size.min(SQL_PREC_NTEXT)),
         SQL_LONGVARBINARY => Some(column_size.min(SQL_PREC_TEXTIMAGE)),
+        // Same rule as the materialized arm: bounded by the declaration, and
+        // unbounded at `SQL_SS_LENGTH_UNLIMITED`.
+        SQL_SS_UDT => (column_size != SQL_PREC_UNLIMITED).then(|| column_size.min(SQL_PREC_UDT)),
         other => return Err(ParamBuildError::UnsupportedSqlType(other)),
     };
 
-    Ok(units.map(|units| DaeLengthLimit {
-        // `SQL_C_CHAR` is the one buffer whose bytes are not its units: it holds
-        // UTF-8, so the declaration's character count is measured in UTF-16
-        // units to agree with the materialized path. The other two have a fixed
-        // byte width per unit and stay exact.
-        bound: match c_type {
-            SQL_C_CHAR => DaeBound::Utf16Units(units),
-            _ => DaeBound::Bytes(units.saturating_mul(unit_bytes)),
-        },
-        pad_unit,
+    let narrow_character_target =
+        sql_family(sql_type) == Some(SqlFamily::Character) && !is_wide_character_sql_type(sql_type);
+
+    Ok(units.map(|units| {
+        if narrow_character_target {
+            DaeLengthLimit {
+                bound: DaeBound::EncodedBytes(units),
+                pad_unit: b" ",
+            }
+        } else {
+            DaeLengthLimit {
+                bound: match c_type {
+                    SQL_C_CHAR => DaeBound::Utf16Units(units),
+                    _ => DaeBound::Bytes(units.saturating_mul(unit_bytes)),
+                },
+                pad_unit,
+            }
+        }
     }))
 }
 
@@ -626,23 +952,115 @@ pub(crate) fn dae_length_limit(
 /// collected buffer, so a streamed value is declared and converted by exactly
 /// the code a materialized one is: `ParameterType` picks the declaration,
 /// `ColumnSize` bounds it with the same trim-or-`22001` rule, and a cross-family
-/// pairing transcodes instead of being refused (AB#47590).
+/// pairing transcodes instead of being refused (AB#47590). XML remains
+/// unlimited because collecting a DAE value to preserve bind order does not
+/// change the application's execution-time indicator.
 ///
 /// `is_null` carries a parameter that `SQLPutData` marked `SQL_NULL_DATA`, which
 /// must produce a typed NULL rather than an empty value.
+///
+/// LONG values keep the MAX/PLP framing they would have streamed with, as
+/// msodbcsql's `PutParamData` does; LongAsMax selects only their declaration.
+#[cfg(test)]
 pub(crate) fn buffered_dae_to_rpc(
     name: String,
     binding: &BoundParam,
+    udt_names: Option<&UdtNames>,
     buffer: &[u8],
     is_null: bool,
+    long_as_max: bool,
+) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
+    buffered_dae_to_rpc_encoded(
+        name,
+        binding,
+        udt_names,
+        buffer,
+        is_null,
+        long_as_max,
+        ClientEncoding::UTF8,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buffered_dae_to_rpc_encoded(
+    name: String,
+    binding: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    buffer: &[u8],
+    is_null: bool,
+    long_as_max: bool,
+    encoding: ClientEncoding,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
     let mut indicator: SqlLen = if is_null {
         SQL_NULL_DATA
     } else {
         SqlLen::try_from(buffer.len()).map_err(|_| ParamBuildError::StringTruncation)?
     };
-    let synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
-    unsafe { bound_param_to_rpc(name, &synthetic) }
+    let mut vector_header = buffered_vector_header(binding, buffer, is_null)?;
+    if let Some(header) = vector_header.as_ref() {
+        check_put_vector_shape(binding, header)?;
+    }
+    let mut synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    if let Some(header) = vector_header.as_mut() {
+        synthetic.parameter_value_ptr = (&raw mut *header).cast();
+    }
+    let (parameter, outcome) =
+        unsafe { bound_param_to_rpc_inner(name, &synthetic, udt_names, true, encoding, false) }?;
+    let declaration = match binding.sql_type {
+        SQL_LONGVARCHAR | SQL_WLONGVARCHAR | SQL_LONGVARBINARY => {
+            dae_streamed_declaration(binding.sql_type, binding.column_size, long_as_max)?
+        }
+        _ => None,
+    };
+    let parameter = match declaration {
+        Some(declaration) => parameter.with_streamed_declaration(declaration),
+        None => parameter,
+    };
+    Ok((parameter, outcome))
+}
+
+pub(crate) fn buffered_dae_to_value(
+    binding: &BoundParam,
+    buffer: &mut Vec<u8>,
+    is_null: bool,
+    client_encoding: ClientEncoding,
+) -> Result<(SqlType, ConvOk), ParamBuildError> {
+    if binding.sql_type == SQL_SS_JSON {
+        if is_null {
+            return Ok((SqlType::NVarcharMax(None), ConvOk::Exact));
+        }
+        let value = match binding.c_type {
+            SQL_C_CHAR => AppValue::NarrowText(std::mem::take(buffer)),
+            SQL_C_WCHAR => AppValue::WideText(std::mem::take(buffer)),
+            SQL_C_BINARY => AppValue::Binary(std::mem::take(buffer)),
+            other => return Err(ParamBuildError::UnsupportedCType(other)),
+        };
+        return json_tvp_input_text(value, client_encoding)
+            .map(|text| (SqlType::NVarcharMax(Some(text)), ConvOk::Exact));
+    }
+    if !is_null
+        && crate::conversion::parameter_value_stride(binding.c_type, 0)
+            .is_some_and(|width| buffer.len() < width)
+    {
+        return Err(ParamBuildError::InvalidBufferLength);
+    }
+    let mut indicator: SqlLen = if is_null {
+        SQL_NULL_DATA
+    } else {
+        SqlLen::try_from(buffer.len()).map_err(|_| ParamBuildError::StringTruncation)?
+    };
+    let mut vector_header = buffered_vector_header(binding, buffer, is_null)?;
+    let mut synthetic = buffered_dae_binding(binding, buffer, &mut indicator);
+    if let Some(header) = vector_header.as_mut() {
+        synthetic.parameter_value_ptr = (&raw mut *header).cast();
+    }
+    if synthetic.c_type == SQL_C_NUMERIC
+        && matches!(sql_family(synthetic.sql_type), Some(SqlFamily::Decimal))
+    {
+        return unsafe { numeric_tvp_cell_value(&synthetic) }.map(|value| (value, ConvOk::Exact));
+    }
+    let ((value, _), outcome) = unsafe { bound_param_to_value_with_outcome(&synthetic, None) }?;
+    Ok((value, outcome))
 }
 
 fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut SqlLen) -> BoundParam {
@@ -658,9 +1076,88 @@ fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut Sql
     // reject the value as unstaged.
     synthetic.parameter_value_ptr = buffer.as_ptr().cast_mut().cast();
     synthetic.buffer_length = (*indicator).max(0);
+    if *indicator == SQL_NULL_DATA {
+        // A NULL put collected nothing to point at. msodbcsql declares a DAE
+        // vector from `ColumnSize` (`sqlccmd.cpp:7700-7725`), not a struct.
+        synthetic.parameter_value_ptr = std::ptr::null_mut();
+    }
     synthetic.strlen_or_ind_ptr = &raw mut *indicator;
     synthetic.octet_length_ptr = &raw mut *indicator;
     synthetic
+}
+
+/// The shape msodbcsql declares a data-at-execution vector with: its
+/// `ColumnSize` and `DecimalDigits` (`sqlccmd.cpp:7704-7708`, `:7725`). A
+/// `SQL_LEN_DATA_AT_EXEC(n)` length must imply the same dimension, or the
+/// execute fails with `22027` before asking for data (`:7712-7723`). The
+/// comparison is strict there, so `SQL_LEN_DATA_AT_EXEC(0)` is not checked;
+/// unlike msodbcsql, it does not read the value pointer as a struct either
+/// (parity registry entry 52).
+pub(crate) fn dae_vector_shape(
+    binding: &BoundParam,
+    indicator: SqlLen,
+) -> Result<(u16, VectorBaseType), ParamBuildError> {
+    let (dimensions, base_type) = vector_metadata(binding.column_size, binding.decimal_digits)?;
+    if indicator < SQL_LEN_DATA_AT_EXEC_OFFSET {
+        let length = usize::try_from(SQL_LEN_DATA_AT_EXEC_OFFSET - indicator).ok();
+        let from_length = length
+            .and_then(|length| length.checked_sub(size_of::<SqlSsVectorLayout>()))
+            .map(|payload| payload / SQL_SS_VECTOR_ELEMENT_SIZE);
+        if from_length != Some(usize::from(dimensions)) {
+            return Err(ParamBuildError::Vector(
+                crate::conversion::vector::VectorError::BufferSize,
+            ));
+        }
+    }
+    Ok((dimensions, base_type))
+}
+
+/// A data-at-execution vector is declared from its binding, so the struct
+/// `SQLPutData` delivered must have that shape. msodbcsql sends it anyway and
+/// the server refuses the mismatch; mssql-tds checks every vector against its
+/// declaration before sending, so this driver refuses it first (parity
+/// registry entry 52).
+fn check_put_vector_shape(
+    binding: &BoundParam,
+    header: &SqlSsVectorLayout,
+) -> Result<(), ParamBuildError> {
+    use crate::conversion::vector::VectorError;
+    let (dimensions, base_type) = vector_metadata(binding.column_size, binding.decimal_digits)?;
+    if i32::from(header.dimensions) != i32::from(dimensions) {
+        return Err(ParamBuildError::Vector(VectorError::BufferSize));
+    }
+    if crate::conversion::vector::base_type(header.base_type) != Ok(base_type) {
+        return Err(ParamBuildError::Vector(VectorError::BaseType));
+    }
+    Ok(())
+}
+
+fn buffered_vector_header(
+    binding: &BoundParam,
+    buffer: &[u8],
+    is_null: bool,
+) -> Result<Option<SqlSsVectorLayout>, ParamBuildError> {
+    if is_null
+        || binding.sql_type != SQL_SS_VECTOR
+        || !matches!(binding.c_type, SQL_C_SS_VECTOR | SQL_C_BINARY)
+    {
+        return Ok(None);
+    }
+    if buffer.len() < size_of::<SqlSsVectorLayout>() {
+        return Err(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::BufferSize,
+        ));
+    }
+    // SAFETY: SQLPutData retained a complete struct followed by its owned float array.
+    let mut header = unsafe { buffer.as_ptr().cast::<SqlSsVectorLayout>().read_unaligned() };
+    header.data = unsafe {
+        buffer
+            .as_ptr()
+            .add(size_of::<SqlSsVectorLayout>())
+            .cast_mut()
+            .cast()
+    };
+    Ok(Some(header))
 }
 
 /// How a data-at-execution parameter reaches the wire.
@@ -673,7 +1170,7 @@ fn buffered_dae_binding(binding: &BoundParam, buffer: &[u8], indicator: &mut Sql
 /// alone* - `ColumnSize` does not enter into it, because a bounded declaration
 /// is carried in the `@params` string while the value body stays a `max`
 /// (AB#47590).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DaePlan {
     /// Streamed as PLP chunks, each transcoded on the way out.
     Stream(StreamedSqlType),
@@ -684,7 +1181,7 @@ pub(crate) enum DaePlan {
 }
 
 impl DaePlan {
-    pub(crate) fn is_buffered(self) -> bool {
+    pub(crate) fn is_buffered(&self) -> bool {
         matches!(self, Self::Buffer)
     }
 }
@@ -698,8 +1195,12 @@ impl DaePlan {
 pub(crate) fn dae_plan(
     c_type: SqlSmallInt,
     sql_type: SqlSmallInt,
+    udt_names: Option<&UdtNames>,
 ) -> Result<DaePlan, ParamBuildError> {
-    if !matches!(c_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY) {
+    if !matches!(
+        c_type,
+        SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY | SQL_C_SS_VECTOR
+    ) {
         return Err(ParamBuildError::UnsupportedCType(c_type));
     }
     sql_family(sql_type).ok_or(ParamBuildError::UnsupportedSqlType(sql_type))?;
@@ -708,6 +1209,15 @@ pub(crate) fn dae_plan(
         SQL_VARCHAR | SQL_LONGVARCHAR => DaePlan::Stream(StreamedSqlType::VarcharMax),
         SQL_WVARCHAR | SQL_WLONGVARCHAR => DaePlan::Stream(StreamedSqlType::NVarcharMax),
         SQL_VARBINARY | SQL_LONGVARBINARY => DaePlan::Stream(StreamedSqlType::VarBinaryMax),
+        SQL_SS_XML if is_supported_conversion(c_type, sql_type) => {
+            DaePlan::Stream(StreamedSqlType::Xml)
+        }
+        SQL_SS_JSON if is_supported_conversion(c_type, sql_type) => {
+            DaePlan::Stream(StreamedSqlType::Json)
+        }
+        SQL_SS_UDT if is_supported_conversion(c_type, sql_type) => {
+            DaePlan::Stream(StreamedSqlType::Udt(udt_type_name(udt_names)?))
+        }
         _ => DaePlan::Buffer,
     })
 }
@@ -716,12 +1226,12 @@ pub(crate) fn dae_plan(
 /// `ColumnSize` names the `max` spelling and the declaration the streamed type
 /// already carries is right.
 ///
-/// The value body stays PLP-framed either way: only the variable it is assigned
-/// to narrows. `text`/`ntext`/`image` keep their `max` substitution for the same
-/// reason the materialized path does (AB#47592).
+/// The value body stays PLP-framed even for a legacy LOB declaration, matching
+/// msodbcsql's PutParamData substitution independently of LongAsMax.
 pub(crate) fn dae_streamed_declaration(
     sql_type: SqlSmallInt,
     column_size: usize,
+    long_as_max: bool,
 ) -> Result<Option<SqlType>, ParamBuildError> {
     Ok(match sql_type {
         SQL_VARCHAR => variable_length(column_size, SQL_PREC_BIGCHARBINARY)
@@ -730,7 +1240,10 @@ pub(crate) fn dae_streamed_declaration(
             .map(|length| SqlType::NVarchar(None, length)),
         SQL_VARBINARY => variable_length(column_size, SQL_PREC_BIGCHARBINARY)
             .map(|length| SqlType::VarBinary(None, length)),
-        SQL_LONGVARCHAR | SQL_WLONGVARCHAR | SQL_LONGVARBINARY => None,
+        SQL_LONGVARCHAR => (!long_as_max).then_some(SqlType::Text(None)),
+        SQL_WLONGVARCHAR => (!long_as_max).then_some(SqlType::NText(None)),
+        SQL_LONGVARBINARY => (!long_as_max).then_some(SqlType::Image(None)),
+        SQL_SS_XML | SQL_SS_JSON | SQL_SS_UDT => None,
         other => return Err(ParamBuildError::UnsupportedSqlType(other)),
     })
 }
@@ -770,6 +1283,7 @@ pub(crate) enum DaeTarget {
 pub(crate) struct DaeTranscode {
     source: DaeSource,
     target: DaeTarget,
+    validate_passthrough: bool,
 }
 
 impl DaeTranscode {
@@ -779,15 +1293,26 @@ impl DaeTranscode {
     pub(crate) fn new(c_type: SqlSmallInt, sql_type: SqlSmallInt, collation: SqlCollation) -> Self {
         let source = match c_type {
             SQL_C_WCHAR => DaeSource::Utf16,
+            SQL_C_CHAR if sql_type == SQL_SS_JSON => DaeSource::Raw,
             SQL_C_CHAR => DaeSource::Utf8,
             _ => DaeSource::Raw,
         };
         let target = match sql_family(sql_type) {
+            Some(SqlFamily::Xml) => DaeTarget::Utf16,
             Some(SqlFamily::Character) if is_wide_character_sql_type(sql_type) => DaeTarget::Utf16,
             Some(SqlFamily::Character) => DaeTarget::Narrow(collation),
             _ => DaeTarget::Raw,
         };
-        Self { source, target }
+        Self {
+            source,
+            target,
+            validate_passthrough: false,
+        }
+    }
+
+    pub(crate) fn with_passthrough_validation(mut self) -> Self {
+        self.validate_passthrough = true;
+        self
     }
 
     /// `true` when the buffer's bytes are already the wire's bytes, so a chunk
@@ -805,10 +1330,16 @@ impl DaeTranscode {
 
     /// Converts everything in `chunk` that completes a character, moving a
     /// trailing partial one into `carry` for the next call.
-    pub(crate) fn push(&self, carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<u8> {
-        if self.is_passthrough() {
-            return chunk.to_vec();
+    ///
+    /// [`DaeChunk::had_loss`] reports a character the narrow target's collation
+    /// could not represent. The caller must surface that itself: a streamed
+    /// chunk goes straight to the wire, so there is no later message-level flag
+    /// to carry it the way the materialized path has (AB#47598).
+    pub(crate) fn push(&self, carry: &mut Vec<u8>, chunk: &[u8]) -> DaeChunk {
+        if self.is_passthrough() && !self.validate_passthrough {
+            return DaeChunk::exact(chunk.to_vec());
         }
+
         let mut buf = std::mem::take(carry);
         buf.extend_from_slice(chunk);
         let split = buf.len() - self.incomplete_tail(&buf);
@@ -818,12 +1349,13 @@ impl DaeTranscode {
 
     /// Converts what a value ended part-way through. The bytes cannot be
     /// completed, so they decode lossily, as the materialized path would.
-    pub(crate) fn finish(&self, carry: &mut Vec<u8>) -> Vec<u8> {
+    ///
+    /// Reports loss as [`Self::push`] does.
+    pub(crate) fn finish(&self, carry: &[u8]) -> DaeChunk {
         if carry.is_empty() {
-            return Vec::new();
+            return DaeChunk::exact(Vec::new());
         }
-        let tail = std::mem::take(carry);
-        self.encode(&self.decode(&tail))
+        self.encode(&self.decode(carry))
     }
 
     /// How many trailing bytes begin a character that is not finished yet.
@@ -842,13 +1374,44 @@ impl DaeTranscode {
         }
     }
 
-    fn encode(&self, text: &str) -> Vec<u8> {
+    fn encode(&self, text: &str) -> DaeChunk {
         match self.target {
-            DaeTarget::Utf16 => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-            // The same helper the materialized narrow path uses, so an LCID
-            // this crate cannot map falls back identically on both.
-            DaeTarget::Narrow(collation) => encode_narrow(text, collation),
-            DaeTarget::Raw => text.as_bytes().to_vec(),
+            DaeTarget::Utf16 => {
+                DaeChunk::exact(text.encode_utf16().flat_map(u16::to_le_bytes).collect())
+            }
+            // The same helper the materialized `sql_variant` path uses, so an
+            // unmappable character is substituted identically on both. The
+            // unmapped-collation fallback is *not* identical to
+            // `serialize_string`'s narrow arm, which keeps a Latin-1 mapping
+            // where this defaults to Windows-1252 (parity-deviations entry 24).
+            DaeTarget::Narrow(collation) => {
+                let encoded = encode_narrow(text, collation);
+                DaeChunk {
+                    bytes: encoded.bytes,
+                    had_loss: encoded.had_loss,
+                }
+            }
+            DaeTarget::Raw => DaeChunk::exact(text.as_bytes().to_vec()),
+        }
+    }
+}
+
+/// One converted data-at-execution chunk, ready for the wire.
+pub(crate) struct DaeChunk {
+    /// Converted bytes.
+    pub(crate) bytes: Vec<u8>,
+    /// `true` when a character had no representation in the narrow target's
+    /// code page and was substituted. Surfaced as SQLSTATE `01000` under
+    /// `SQL_COPT_SS_WARN_ON_CP_ERROR`.
+    pub(crate) had_loss: bool,
+}
+
+impl DaeChunk {
+    /// Bytes that needed no substitution.
+    fn exact(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            had_loss: false,
         }
     }
 }
@@ -863,18 +1426,29 @@ fn incomplete_utf8_tail(buf: &[u8]) -> usize {
             // ASCII: a complete sequence on its own.
             return 0;
         }
-        if byte >= 0xC0 {
-            // A lead byte: complete only once all of its continuations landed.
-            let needed = if byte >= 0xF0 {
-                4
-            } else if byte >= 0xE0 {
-                3
-            } else {
-                2
-            };
-            return if back < needed { back } else { 0 };
+        let needed = match byte {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            0x80..=0xBF => continue,
+            _ => return 0,
+        };
+        let suffix = &buf[buf.len() - back..];
+        if !suffix[1..]
+            .iter()
+            .all(|continuation| matches!(continuation, 0x80..=0xBF))
+        {
+            return 0;
         }
-        // A continuation byte; keep walking back for the lead.
+        if let Some(first_continuation) = suffix.get(1)
+            && ((byte == 0xE0 && *first_continuation < 0xA0)
+                || (byte == 0xED && *first_continuation > 0x9F)
+                || (byte == 0xF0 && *first_continuation < 0x90)
+                || (byte == 0xF4 && *first_continuation > 0x8F))
+        {
+            return 0;
+        }
+        return if back < needed { back } else { 0 };
     }
     0
 }
@@ -882,7 +1456,7 @@ fn incomplete_utf8_tail(buf: &[u8]) -> usize {
 /// Length of the trailing bytes of `buf` that begin a UTF-16LE character which
 /// is not finished yet: half a code unit, and a high surrogate still waiting for
 /// its low half.
-fn incomplete_utf16_tail(buf: &[u8]) -> usize {
+pub(crate) fn incomplete_utf16_tail(buf: &[u8]) -> usize {
     let odd = buf.len() % 2;
     let units_end = buf.len() - odd;
     if units_end >= 2 {
@@ -912,9 +1486,14 @@ enum SqlFamily {
     /// `xml` takes the same UTF-16 payload as the wide character types but
     /// declares its own wire type, so it cannot ride the character converter.
     Xml,
+    Json,
     /// `sql_variant` wraps whatever the application supplied; the declaration is
     /// the inner type's, not a `sql_variant` of its own.
     Variant,
+    /// A CLR UDT takes opaque bytes; its identity comes from the descriptor
+    /// rather than from the value.
+    Udt,
+    Vector,
 }
 
 /// `None` for a SQL type no builder covers yet, which the bind-time matrix has
@@ -936,8 +1515,60 @@ fn sql_family(sql_type: SqlSmallInt) -> Option<SqlFamily> {
         | SQL_SS_TIME2
         | SQL_SS_TIMESTAMPOFFSET => Some(SqlFamily::DateTime),
         SQL_SS_XML => Some(SqlFamily::Xml),
+        SQL_SS_JSON => Some(SqlFamily::Json),
         SQL_SS_VARIANT => Some(SqlFamily::Variant),
+        SQL_SS_UDT => Some(SqlFamily::Udt),
+        SQL_SS_VECTOR => Some(SqlFamily::Vector),
         _ => None,
+    }
+}
+
+/// Native JSON text conversion. Syntax validation belongs to SQL Server.
+fn json_input_text(value: AppValue, encoding: ClientEncoding) -> Result<Vec<u8>, ParamBuildError> {
+    let text = match value {
+        AppValue::WideText(bytes) => decode_utf16le(&bytes),
+        AppValue::NarrowText(bytes) => {
+            if encoding
+                .prefix_len(&bytes, bytes.len())
+                .map_err(ParamBuildError::Value)?
+                != bytes.len()
+            {
+                return Err(ParamBuildError::Value(ConvError::InvalidCharacterValue));
+            }
+            encoding
+                .decode(&bytes)
+                .map_err(ParamBuildError::Value)?
+                .into_owned()
+        }
+        _ => return Err(ParamBuildError::ConversionNotImplemented),
+    };
+    Ok(text.into_bytes())
+}
+
+fn json_tvp_input_text(
+    value: AppValue,
+    encoding: ClientEncoding,
+) -> Result<SqlString, ParamBuildError> {
+    let to_utf16 = |text: &str| {
+        SqlString::new(
+            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            EncodingType::Utf16,
+        )
+    };
+    match value {
+        AppValue::WideText(mut bytes) => {
+            bytes.truncate(bytes.len() & !1);
+            Ok(SqlString::new(bytes, EncodingType::Utf16))
+        }
+        AppValue::NarrowText(bytes) => encoding
+            .decode_lossy(&bytes)
+            .map(|text| to_utf16(&text))
+            .map_err(ParamBuildError::Value),
+        AppValue::Binary(bytes) => ClientEncoding::UTF8
+            .decode(&bytes)
+            .map(|text| to_utf16(&text))
+            .map_err(ParamBuildError::Value),
+        _ => Err(ParamBuildError::ConversionNotImplemented),
     }
 }
 
@@ -972,9 +1603,9 @@ impl AppText {
         match (self, wide_target) {
             (Self::Utf16(bytes), true) => Self::Utf16(bytes),
             (Self::Utf8(bytes), false) => {
-                // Not a no-op: `SqlString`'s UTF-8 decode unwraps, so only hand
-                // it checked bytes. Removable once that decode stops panicking
-                // (AB#47576). Valid input keeps its allocation to the wire.
+                // `SqlString`'s UTF-8 decode now replaces invalid sequences too,
+                // so this repair is redundant; AB#47576 removes it with the other
+                // narrow-text copies. Valid input keeps its allocation to the wire.
                 match String::from_utf8(bytes) {
                     Ok(text) => Self::Utf8(text.into_bytes()),
                     Err(e) => Self::Utf8(
@@ -1026,8 +1657,10 @@ impl AppText {
 fn decode_utf16le(bytes: &[u8]) -> String {
     char::decode_utf16(
         bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair)),
     )
     .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
     .collect()
@@ -1079,37 +1712,23 @@ fn convert_character_sql(
         (SQL_VARCHAR, None) => SqlType::VarcharMax(value),
         (SQL_WVARCHAR, Some(length)) => SqlType::NVarchar(value, length),
         (SQL_WVARCHAR, None) => SqlType::NVarcharMax(value),
-        // `text` / `ntext` would be the msodbcsql default, but `mssql-tds`
-        // serializes them in bulk-copy ROW format and the server rejects the
-        // RPC (AB#47591). `max` is what msodbcsql itself sends under
-        // `SQL_COPT_SS_LONGASMAX`, and the `ColumnSize` bound above still
-        // applies, so only the declaration differs. Restoring it is AB#47592.
-        (SQL_LONGVARCHAR, _) => SqlType::VarcharMax(value),
-        (SQL_WLONGVARCHAR, _) => SqlType::NVarcharMax(value),
+        (SQL_LONGVARCHAR, _) => SqlType::Text(value),
+        (SQL_WLONGVARCHAR, _) => SqlType::NText(value),
         // Unreachable: the match above already rejected everything else.
         (other, _) => return Err(ParamBuildError::UnsupportedSqlType(other)),
     })
 }
 
-/// Trims `text` to `limit` units, or reports `22001`.
+/// Trims `text` to `limit` UTF-16 units, or reports `22001`.
 ///
-/// The unit is an approximation on purpose: `varchar(n)` bounds *collation*
-/// bytes and the collation is only applied downstream by `serialize_string`, so
-/// the exact count is unknowable here. Every source is measured in UTF-16 units
-/// instead - msodbcsql's own unit in three of its four arms
-/// (`sqlcfunc.cpp:2946`, `:2935`). Holding the fourth to it too is a registered
-/// deviation; see `.github/instructions/mssql-odbc.instructions.md`.
+/// Wide targets are bounded in these units. Narrow targets also pass through
+/// this early check, then the RPC layer applies their exact collation-byte
+/// bound once the live database collation is available.
 ///
 /// Overflowing *blanks* are dropped silently, anything else is `22001` -
 /// msodbcsql checks the overflow with `CheckTrailingChars` first
 /// (`sqlcfunc.cpp:2957`), and inbound truncation is an error unlike the benign
 /// outbound `01004`.
-///
-/// TODO: the count errs low, so an over-long value can still reach the wire.
-/// `serialize_string` can grow it - GB18030 emits 4 bytes where UTF-8 uses 2 -
-/// and `serialize_char_varchar_direct` then reports an opaque `UsageError`
-/// rather than `22001`, the `max` and `text`/`ntext` types not even that.
-/// Exactness needs the collation at this layer (AB#47584).
 ///
 /// TODO: msodbcsql's narrow-to-wide arm never reaches this logic - its walk
 /// tests `cchDest > cchMax` before incrementing and `break`s past the trim
@@ -1149,8 +1768,10 @@ fn trim_blank_overflow(text: AppText, limit: usize) -> Result<AppText, ParamBuil
         AppText::Utf16(mut bytes) => {
             let keep = bytes.len().saturating_sub(overflow * size_of::<u16>());
             if bytes[keep..]
-                .chunks_exact(size_of::<u16>())
-                .any(|unit| unit != BLANK_UTF16)
+                .as_chunks::<{ size_of::<u16>() }>()
+                .0
+                .iter()
+                .any(|unit| *unit != BLANK_UTF16)
             {
                 return Err(ParamBuildError::StringTruncation);
             }
@@ -1192,11 +1813,7 @@ fn convert_binary_sql(
         (SQL_BINARY, Some(length)) => SqlType::Binary(Some(bytes), length),
         (SQL_VARBINARY, Some(length)) => SqlType::VarBinary(Some(bytes), length),
         (SQL_VARBINARY, None) => SqlType::VarBinaryMax(Some(bytes)),
-        // `image` would be the msodbcsql default; `mssql-tds` serializes it in
-        // bulk-copy ROW format and the server rejects the RPC, so `max` goes out
-        // instead - the same substitution `text`/`ntext` carry (AB#47592). The
-        // `ColumnSize` bound above still applies, so only the declaration differs.
-        (SQL_LONGVARBINARY, _) => SqlType::VarBinaryMax(Some(bytes)),
+        (SQL_LONGVARBINARY, _) => SqlType::Image(Some(bytes)),
         // Unreachable: the match above already rejected everything else.
         (other, _) => return Err(ParamBuildError::UnsupportedSqlType(other)),
     })
@@ -1340,7 +1957,8 @@ fn character_max_length(sql_type: SqlSmallInt) -> usize {
 ///
 /// The ceiling comes from [`character_max_length`], the one
 /// [`convert_character_sql`] applies, so the two cannot drift apart and put
-/// `max` back inside a variant.
+/// `max` back inside a variant. A `SQL_VARBINARY` target takes the narrow
+/// branch of that helper, which is also `varbinary`'s own non-`max` bound.
 ///
 /// Measured on retail 18.6.2.1 at representative sizes through 100000: a wide
 /// variant binding executes without landing on a `max` inner type.
@@ -1353,19 +1971,20 @@ fn variant_column_size(column_size: usize, sql_type: SqlSmallInt) -> usize {
     }
 }
 
-/// Builds `decimal`/`numeric` from a character buffer, reusing the fetch
-/// direction's literal parser so both directions accept exactly the same forms.
+/// Builds `decimal`/`numeric` from a character buffer using the shared literal
+/// parser, but rejects exponent underflow on every platform.
 ///
-/// Rescaling follows msodbcsql rather than `DecimalParts::from_string`, which
-/// rejects *any* input scale past the target. msodbcsql drops the excess digits
-/// and only errors when one of them is non-zero - `if (c != '0') Error =
-/// CVT_FRACT_TRUNC` (`sqlccnvt.cpp:7823`) - and `ParamToSQLType` rewrites that
-/// warning to `22001` for a non-2.x application (`sqlcfunc.cpp:3348`). So
-/// `"1.50"` into `decimal(5,1)` is `1.5`, and `"1.55"` is `22001`.
+/// Unlike `DecimalParts::from_string`, an excess input scale alone is not an
+/// error. `ConvertToNumeric` calls `stringtonumeric` (`sqlccnvt.cpp:7101`), which
+/// strips insignificant fractional zeros via `FindSigNumber` (:8389, :7995-8008)
+/// before reporting `CVT_FRACT_TRUNC` for excess scale (:8433-8437).
+/// `ParamToSQLType` maps that warning to `22001` for ODBC 3.x character input
+/// (`sqlcfunc.cpp:3350-3370`).
 fn decimal_from_text(param: &BoundParam, text: AppText) -> Result<TypedValue, ParamBuildError> {
     let metadata = decimal_metadata(param.column_size, param.decimal_digits)?;
     let (precision, scale) = (metadata.precision.unwrap_or(0), metadata.scale.unwrap_or(0));
-    let parsed = parse_numeric_text(&text.into_string()).map_err(ParamBuildError::Value)?;
+    let parsed = parse_numeric_text_with_policy(&text.into_string(), UnderflowPolicy::Reject)
+        .map_err(ParamBuildError::Value)?;
     let (mantissa, source_scale) = match parsed {
         NumericSource::Int(v) => (v, 0u32),
         NumericSource::Scaled { mantissa, scale } => (mantissa, scale),
@@ -1381,8 +2000,11 @@ fn decimal_from_text(param: &BoundParam, text: AppText) -> Result<TypedValue, Pa
                 .map_err(|_| ParamBuildError::Value(ConvError::OutOfRange))?;
             return Ok((decimal_of(param.sql_type, value), Some(metadata)));
         }
-        // Exponent literals have no exact form to rescale and reach the wire
-        // through the f64 approximation (`sqlccnvt.cpp:5118`).
+        // Our parser represents exponent literals as f64. The reference uses
+        // ConvertToNumeric/stringtonumeric (sqlccnvt.cpp:7101), not the integer
+        // target's CharToDouble path (:5118). This existing approximation rounds
+        // excess fractional digits instead of reporting 22001 as plain literals
+        // do. That spelling-dependent behavior is outside this underflow fix.
         NumericSource::Float(approx) => {
             let value = DecimalParts::from_f64(approx, precision, scale)
                 .map_err(|_| ParamBuildError::Value(ConvError::OutOfRange))?;
@@ -1390,14 +2012,10 @@ fn decimal_from_text(param: &BoundParam, text: AppText) -> Result<TypedValue, Pa
         }
     };
 
-    // Truncation is checked before the precision/magnitude bound below, not
-    // after: `sqlccnvt.cpp:7823` sets `CVT_FRACT_TRUNC` and returns without
-    // ever reaching the whole-number overflow check, so a dropped fractional
-    // digit is always `22001` here, even when the truncated result would also
-    // overflow `precision`. `decimal_from_numeric` does not get this early
-    // return - its source is `SQL_C_NUMERIC`, not `SQL_C_CHAR`/`SQL_C_WCHAR`,
-    // so `CVT_FRACT_TRUNC` is never rewritten to `22001` for it
-    // (`sqlcfunc.cpp:3348`) and the overflow check applies unconditionally.
+    // Keep the existing Rust truncation-before-overflow ordering, not a parity claim.
+    // ParamToSQLType rewrites fractional truncation to 22001 for ODBC 3.x
+    // character input, but not SQL_C_NUMERIC (sqlcfunc.cpp:3350-3370), hence
+    // decimal_from_numeric does not use this character-only early return.
     let (scaled, outcome) = rescale_mantissa(mantissa, i64::from(source_scale), scale)?;
     if outcome == ConvOk::Truncated {
         return Err(ParamBuildError::StringTruncation);
@@ -1406,26 +2024,57 @@ fn decimal_from_text(param: &BoundParam, text: AppText) -> Result<TypedValue, Pa
     Ok((decimal_of(param.sql_type, value), Some(metadata)))
 }
 
+fn numeric_apd_matches_ipd(param: &BoundParam) -> bool {
+    matches!(param.sql_type, SQL_NUMERIC | SQL_DECIMAL)
+        && usize::try_from(param.app_precision) == Ok(param.column_size)
+        && param.app_scale == param.decimal_digits
+}
+
+/// msodbcsql writes the APD precision and scale into the application's
+/// `SQL_NUMERIC_STRUCT` whenever it converts one (`sqlcfunc.cpp:3165-3176`).
+/// A later execution that takes the fast path then forwards those fields, so
+/// skipping the write would send a different value.
+///
+/// Not gated on the IPD type: retail writes for every IPD outside
+/// NUMERIC/DECIMAL too (`sqlcfunc.cpp:3168`), before conversion, so a target
+/// this driver cannot yet convert to still gets the write.
+///
+/// # Safety
+/// `param` must address the application's own buffer under the
+/// `SQLBindParameter` contract - never a driver-owned copy such as the
+/// data-at-execution staging buffer.
+pub(crate) unsafe fn stamp_numeric_apd(param: &BoundParam) {
+    if param.c_type != SQL_C_NUMERIC
+        || is_output_only(param.input_output_type)
+        || numeric_apd_matches_ipd(param)
+        || !matches!(unsafe { read_indicator(param) }, Ok(Indicator::Length(_)))
+    {
+        return;
+    }
+    let numeric = param.parameter_value_ptr.cast::<u8>();
+    // `precision` and `scale` are the struct's first two bytes; truncating to
+    // a byte matches retail's `(BYTE)` casts.
+    unsafe {
+        numeric.write(param.app_precision as u8);
+        numeric.add(1).write(param.app_scale as u8);
+    }
+}
+
 fn decimal_from_numeric(
     param: &BoundParam,
     source: SqlNumericStruct,
 ) -> Result<(TypedValue, ConvOk), ParamBuildError> {
     let magnitude = u128::from_le_bytes(source.val);
-    // msodbcsql's FastDescribeRPCParam copies a matching non-NULL
-    // SQL_NUMERIC_STRUCT whole, including its wire precision and scale
-    // (`sqlcmisc.cpp:7014`).
-    // Additionally requires an application-authored APD precision/scale
-    // (`SQLSetDescField`/`SQLSetDescRec`), not merely a coincidental match
-    // with this driver's own default-fill (`SQLBindParameter`'s
-    // `SQL_PREC_NUMERIC`/scale-0 reset, or a `SQL_DESC_TYPE` rewrite):
-    // msodbcsql's parity-comparison harness shows a bare `SQLBindParameter`
-    // whose IPD happens to be `(precision, scale=0)` does NOT take this fast
-    // path in retail — it still rescales the embedded struct to the IPD's
-    // scale, unlike an app that explicitly wrote matching APD fields.
-    if param.precision_scale_explicit
-        && usize::try_from(param.app_precision) == Ok(param.column_size)
-        && param.app_scale == param.decimal_digits
-    {
+    // msodbcsql decides from the current APD and IPD values alone
+    // (`sqlcfunc.cpp:3165-3176`). When they match, FastDescribeRPCParam
+    // copies the struct whole, including its own precision and scale
+    // (`sqlcmisc.cpp:7014`), and SQL Server converts it to the declared type.
+    // Otherwise the APD precision/scale describe `val[]`, and execution has
+    // already written them into the struct (`stamp_numeric_apd`). Measured on
+    // Driver 18.6.2.1 (`SQL_DRIVER_VER` 18.06.0002): a bare `(38, 0)` bind of
+    // `12.5` (embedded scale 1) into `decimal(38,0)` returns `13`, and a bare
+    // bind of embedded `12.345` into `decimal(10,2)` returns `12345.00`.
+    if numeric_apd_matches_ipd(param) {
         let metadata = RpcTypeMetadata {
             precision: Some(source.precision),
             scale: Some(source.scale as u8),
@@ -1451,19 +2100,7 @@ fn decimal_from_numeric(
     } else {
         magnitude
     };
-    // When the application never explicitly wrote the APD's precision/scale,
-    // there is no APD-declared scale to trust as a description of `val[]`'s
-    // layout - it is only this driver's own default-fill. Fall back to the
-    // struct's own embedded scale instead, matching retail: a bare
-    // `SQLBindParameter` bind still rescales the struct's *own* claimed scale
-    // to the IPD's target scale (verified against msodbcsql's parity-
-    // comparison harness), rather than assuming an unset APD scale of 0.
-    let source_scale = if param.precision_scale_explicit {
-        i64::from(param.app_scale)
-    } else {
-        i64::from(source.scale)
-    };
-    let (scaled, outcome) = rescale_mantissa(mantissa, source_scale, scale)?;
+    let (scaled, outcome) = rescale_mantissa(mantissa, i64::from(param.app_scale), scale)?;
     let value = decimal_from_magnitude(scaled, precision, scale)?;
     Ok(((decimal_of(param.sql_type, value), Some(metadata)), outcome))
 }
@@ -1737,9 +2374,15 @@ fn reject_fraction_past_scale(
 /// from `lpparam->fSqlType` and never consults the bound C type.
 ///
 /// `column_size` and `decimal_digits` come straight from the application, so
-/// every value that participates in the `@P1 <type>` declaration is validated
-/// here: emitting `decimal(0,0)` or `char(0)` would otherwise fail server-side
-/// with an opaque syntax error instead of `HY104` at execute time.
+/// every value that participates in the `@P1 <type>` declaration is checked
+/// before it is rendered: emitting `decimal(0,0)` or `char(0)` would otherwise
+/// fail server-side with an opaque syntax error. The two reach here with
+/// different histories, though. `SQLBindParameter` has already screened
+/// `column_size` with `parameter_column_size_is_valid`, so that half is a
+/// backstop - see [`fixed_length`]. Scale is not screened there, so for
+/// `decimal_digits` this is the primary check and its `HY104` really is
+/// reported later than msodbcsql's `CheckSqlScale`; the parameter plan records
+/// that timing as an accepted divergence.
 ///
 /// The returned [`RpcTypeMetadata`] is the *only* place precision and scale are
 /// carried. [`RpcParameter`] uses it to render the declaration and to write the
@@ -1748,6 +2391,7 @@ fn typed_null(
     sql_type: SqlSmallInt,
     column_size: usize,
     decimal_digits: SqlSmallInt,
+    udt_names: Option<&UdtNames>,
 ) -> Result<TypedValue, ParamBuildError> {
     let value = match sql_type {
         SQL_BIT => SqlType::Bit(None),
@@ -1770,21 +2414,19 @@ fn typed_null(
             Some(length) => SqlType::Varchar(None, length),
             None => SqlType::VarcharMax(None),
         },
-        // TODO: AB#47592
-        SQL_LONGVARCHAR => SqlType::VarcharMax(None),
+        SQL_LONGVARCHAR => SqlType::Text(None),
         SQL_WCHAR => SqlType::NChar(None, fixed_length(column_size, SQL_PREC_NCHAR)?),
         SQL_WVARCHAR => match variable_length(column_size, SQL_PREC_NCHAR) {
             Some(length) => SqlType::NVarchar(None, length),
             None => SqlType::NVarcharMax(None),
         },
-        // TODO: AB#47592
-        SQL_WLONGVARCHAR => SqlType::NVarcharMax(None),
+        SQL_WLONGVARCHAR => SqlType::NText(None),
         SQL_BINARY => SqlType::Binary(None, fixed_length(column_size, SQL_PREC_BIGCHARBINARY)?),
         SQL_VARBINARY => match variable_length(column_size, SQL_PREC_BIGCHARBINARY) {
             Some(length) => SqlType::VarBinary(None, length),
             None => SqlType::VarBinaryMax(None),
         },
-        SQL_LONGVARBINARY => SqlType::VarBinaryMax(None),
+        SQL_LONGVARBINARY => SqlType::Image(None),
         SQL_GUID => SqlType::Uuid(None),
         SQL_TYPE_DATE => SqlType::Date(None),
         SQL_TYPE_TIME | SQL_SS_TIME2 => {
@@ -1800,6 +2442,7 @@ fn typed_null(
             return Ok((SqlType::DateTimeOffset(None), Some(metadata)));
         }
         SQL_SS_XML => SqlType::Xml(None),
+        SQL_SS_JSON => SqlType::Json(None),
         // A NULL `sql_variant` carries no payload, so the inner type only has to
         // be a legal one - it never reaches the wire.
         SQL_SS_VARIANT => SqlType::Variant(Box::new(SqlType::Varchar(None, 1))),
@@ -1807,9 +2450,12 @@ fn typed_null(
             let (dimensions, base_type) = vector_metadata(column_size, decimal_digits)?;
             SqlType::Vector(None, dimensions, base_type)
         }
-        // `SQL_SS_UDT` and `SQL_SS_TABLE` need the fully qualified server type
-        // name, which `SQLDescribeParam` does not report and this driver has no
-        // other way to obtain, so they are rejected up front at bind time.
+        // A NULL UDT still names its type: the server resolves the parameter
+        // from the header, which carries the name whether or not there is a
+        // payload.
+        SQL_SS_UDT => SqlType::Udt(udt_type_name(udt_names)?, None),
+        // `SQL_SS_TABLE` is a separate feature (AB#48148) and has no binding
+        // here, so it is rejected up front.
         other => return Err(ParamBuildError::UnsupportedSqlType(other)),
     };
     Ok((value, None))
@@ -1821,7 +2467,9 @@ fn typed_null(
 /// Matches msodbcsql for ODBC 3.x applications: `CheckSqlPrec`
 /// (`Sql/Ntdbms/sqlncli/odbc/sqlcdesc.cpp`) rejects a zero `ColumnSize` on these
 /// types with `HY104`, and only clamps it to the maximum for a 2.x application
-/// (`IS2xAPP`). We report the same `HY104`, at execute rather than at bind.
+/// (`IS2xAPP`). `SQLBindParameter` reports the same `HY104` in the same phase
+/// msodbcsql does, through `parameter_column_size_is_valid`, so this is a
+/// backstop rather than the primary check.
 /// `varchar`/`nvarchar` differ deliberately -- see [`variable_length`].
 fn fixed_length(column_size: usize, max: usize) -> Result<u16, ParamBuildError> {
     u16::try_from(column_size)
@@ -1900,6 +2548,451 @@ fn datetime_metadata(
     ))
 }
 
+/// Builds the wire name for a UDT parameter from the IPD's `SQL_CA_SS_UDT_*`
+/// fields.
+///
+/// Those fields have two sources: the application, via `SQLSetDescField`, and
+/// the server, via the `suggested_user_type_*` columns that `SQLDescribeParam`
+/// copies into the IPD (see `refine_ipd`). An application-supplied identity
+/// wins. The type name itself is mandatory - with neither source the server
+/// cannot resolve the parameter. msodbcsql refuses the same binding
+/// (`sqlccmd.cpp:9977`).
+fn udt_type_name(names: Option<&UdtNames>) -> Result<UdtTypeName, ParamBuildError> {
+    let names = names.filter(|n| !n.type_name.is_empty());
+    let Some(names) = names else {
+        return Err(ParamBuildError::MissingUdtTypeName);
+    };
+    Ok(UdtTypeName::new(
+        Some(names.catalog.clone()).filter(|s| !s.is_empty()),
+        Some(names.schema.clone()).filter(|s| !s.is_empty()),
+        names.type_name.clone(),
+    ))
+}
+
+/// Builds the RPC parameter for a table-valued parameter.
+///
+/// The top-level binding supplies the three-part type name (from the IPD's
+/// `SQL_CA_SS_*` name fields, threaded here as `udt_names`) and the row count
+/// (its octet-length slot: a non-negative count, or `SQL_DEFAULT_PARAM`/absent for an
+/// empty table). Each constituent column — captured while the TVP was the
+/// parameter focus — supplies one `SqlType` per row through the same scalar
+/// conversion a top-level parameter uses. JSON is the exception: its descriptor
+/// remains native JSON while its TVP metadata and cells use `nvarchar(max)`.
+///
+/// # Safety
+/// `tvp` and every column in `columns` must satisfy the `SQLBindParameter`
+/// contract for the duration of this call; their value and indicator buffers
+/// are read here. `bind_offset` positions the top-level table binding;
+/// `column_bind_offset` and `column_bind_type` describe its independent child layout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn build_tvp_param(
+    name: Option<String>,
+    tvp: &BoundParam,
+    udt_names: Option<&UdtNames>,
+    columns: &[Option<BoundParam>],
+    bind_offset: isize,
+    column_bind_offset: isize,
+    column_bind_type: SqlULen,
+    client_encoding: ClientEncoding,
+) -> Result<RpcParameter, ParamBuildError> {
+    let type_name = tvp_type_name(udt_names)?;
+
+    // A null length pointer or SQL_DEFAULT_PARAM means an empty table. Other
+    // negative indicators are not row counts and must not silently become an
+    // empty/default TVP.
+    let row_count = unsafe { tvp_row_count(tvp, bind_offset) }?;
+    let Some(row_count) = row_count.filter(|&n| n > 0) else {
+        return Ok(RpcParameter::new(
+            name,
+            StatusFlags::DEFAULT_VALUE,
+            SqlType::Table(type_name, None),
+        ));
+    };
+
+    if row_count > tvp.column_size {
+        return Err(ParamBuildError::InvalidTvpRowCount);
+    }
+
+    // Column templates (type only), with precision/scale for the types whose
+    // metadata lives inside the value.
+    let mut column_defs = Vec::new();
+    column_defs
+        .try_reserve(columns.len())
+        .map_err(|_| ParamBuildError::MemoryAllocation)?;
+    for (index, column) in columns.iter().enumerate() {
+        let column = column
+            .as_ref()
+            .ok_or(ParamBuildError::TvpColumnUnbound(index))?;
+        column_defs.push(tvp_column_def(column)?);
+    }
+
+    // Rows, built column-major from the captured column arrays and transposed.
+    let mut rows = Vec::new();
+    rows.try_reserve(row_count)
+        .map_err(|_| ParamBuildError::MemoryAllocation)?;
+    for row in 0..row_count {
+        let mut cells = Vec::new();
+        cells
+            .try_reserve(columns.len())
+            .map_err(|_| ParamBuildError::MemoryAllocation)?;
+        for (index, column) in columns.iter().enumerate() {
+            let column = column
+                .as_ref()
+                .ok_or(ParamBuildError::TvpColumnUnbound(index))?;
+            let positioned = column
+                .for_row(row, column_bind_offset, column_bind_type)
+                .map_err(|ParamArrayLayoutError::InvalidValueStride { .. }| {
+                    ParamBuildError::InvalidBufferLength
+                })?;
+            if unsafe { tvp_cell_data_at_exec_indicator(&positioned) }.is_some() {
+                return Err(ParamBuildError::TvpColumnDataAtExec(index));
+            }
+            let value = unsafe { bound_tvp_cell_to_value(&positioned, client_encoding) }.map_err(
+                |error| ParamBuildError::TvpCellConversion {
+                    row,
+                    column: index,
+                    diagnostic: error.diag(),
+                },
+            )?;
+            cells.push(value);
+        }
+        rows.push(cells);
+    }
+
+    Ok(RpcParameter::new(
+        name,
+        StatusFlags::NONE,
+        SqlType::Table(type_name, Some(TvpTableData::new(column_defs, rows))),
+    ))
+}
+
+pub(crate) fn build_tvp_param_from_dae(
+    name: Option<String>,
+    udt_names: Option<&UdtNames>,
+    columns: &[Option<BoundParam>],
+    tvp_index: usize,
+    row_count: usize,
+    buffered_cells: &mut [crate::handles::stmt::BufferedTvpCell],
+    client_encoding: ClientEncoding,
+) -> Result<RpcParameter, ParamBuildError> {
+    let type_name = tvp_type_name(udt_names)?;
+    if row_count == 0 {
+        return Ok(RpcParameter::new(
+            name,
+            StatusFlags::DEFAULT_VALUE,
+            SqlType::Table(type_name, None),
+        ));
+    }
+
+    let mut column_defs = Vec::new();
+    column_defs
+        .try_reserve(columns.len())
+        .map_err(|_| ParamBuildError::MemoryAllocation)?;
+    for (index, column) in columns.iter().enumerate() {
+        let column = column
+            .as_ref()
+            .ok_or(ParamBuildError::TvpColumnUnbound(index))?;
+        column_defs.push(tvp_column_def(column)?);
+    }
+
+    let expected_cells = row_count
+        .checked_mul(columns.len())
+        .ok_or(ParamBuildError::MemoryAllocation)?;
+    let mut cells = Vec::new();
+    cells
+        .try_reserve_exact(expected_cells)
+        .map_err(|_| ParamBuildError::MemoryAllocation)?;
+    for cell in buffered_cells
+        .iter_mut()
+        .filter(|cell| cell.tvp_index == tvp_index)
+    {
+        cells.push(cell);
+    }
+    if cells.len() != expected_cells {
+        return Err(ParamBuildError::InvalidBufferLength);
+    }
+
+    let mut rows = Vec::new();
+    rows.try_reserve(row_count)
+        .map_err(|_| ParamBuildError::MemoryAllocation)?;
+    let mut cells = cells.into_iter();
+    for row_index in 0..row_count {
+        let mut row = Vec::new();
+        row.try_reserve(columns.len())
+            .map_err(|_| ParamBuildError::MemoryAllocation)?;
+        for (column_index, column) in columns.iter().enumerate() {
+            let cell = cells.next().ok_or(ParamBuildError::InvalidBufferLength)?;
+            if cell.row_index != row_index || cell.column_index != column_index {
+                return Err(ParamBuildError::InvalidBufferLength);
+            }
+            let column = column
+                .as_ref()
+                .ok_or(ParamBuildError::TvpColumnUnbound(column_index))?;
+            let value = match cell.value.take() {
+                Some(value) => normalize_tvp_cell(column, value),
+                None => buffered_tvp_cell_to_value(
+                    column,
+                    &mut cell.bytes,
+                    cell.is_null,
+                    client_encoding,
+                ),
+            }
+            .map_err(
+                |error: ParamBuildError| ParamBuildError::TvpCellConversion {
+                    row: row_index,
+                    column: column_index,
+                    diagnostic: error.diag(),
+                },
+            )?;
+            row.push(value);
+        }
+        rows.push(row);
+    }
+
+    Ok(RpcParameter::new(
+        name,
+        StatusFlags::NONE,
+        SqlType::Table(type_name, Some(TvpTableData::new(column_defs, rows))),
+    ))
+}
+
+/// Converts a TVP cell `SQLPutData` collected, exactly as the materialized
+/// table converts it.
+pub(crate) fn buffered_tvp_cell_to_value(
+    column: &BoundParam,
+    bytes: &mut Vec<u8>,
+    is_null: bool,
+    client_encoding: ClientEncoding,
+) -> Result<SqlType, ParamBuildError> {
+    normalize_tvp_cell(
+        column,
+        buffered_dae_to_value(column, bytes, is_null, client_encoding)?.0,
+    )
+}
+
+/// The type name and column definitions a data-at-execution TVP streams with:
+/// its header goes out when the RPC opens and its rows follow as the
+/// application supplies them.
+///
+/// `None` when the type name or a column's metadata cannot be resolved up
+/// front. Such a table is collected instead, and the problem is reported when
+/// it is materialized.
+pub(crate) fn streamed_tvp_definition(
+    udt_names: Option<&UdtNames>,
+    columns: &[Option<BoundParam>],
+) -> Option<(TvpTypeName, Vec<TvpColumnDef>)> {
+    let type_name = tvp_type_name(udt_names).ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let mut definitions = Vec::new();
+    definitions.try_reserve_exact(columns.len()).ok()?;
+    for column in columns {
+        definitions.push(tvp_column_def(column.as_ref()?).ok()?);
+    }
+    Some((type_name, definitions))
+}
+
+/// Whether a TVP cell supplied at execution can go to the wire chunk by chunk.
+///
+/// Only an unbounded MAX column with a C type of the same family qualifies:
+/// there the materialized conversion applies no length bound and the
+/// per-chunk [`DaeTranscode`] produces the bytes it would. Every other cell is
+/// collected and converted whole, so its truncation and conversion rules are
+/// unchanged; it is bounded by one cell, not the table.
+pub(crate) fn tvp_cell_streams(column: &BoundParam) -> bool {
+    let same_family = match column.sql_type {
+        SQL_VARCHAR | SQL_WVARCHAR => matches!(column.c_type, SQL_C_CHAR | SQL_C_WCHAR),
+        SQL_VARBINARY => column.c_type == SQL_C_BINARY,
+        _ => false,
+    };
+    same_family
+        && tvp_column_def(column).is_ok_and(|definition| {
+            matches!(
+                definition.column_type,
+                SqlType::VarcharMax(_) | SqlType::NVarcharMax(_) | SqlType::VarBinaryMax(_)
+            )
+        })
+}
+
+/// # Safety
+/// The binding's buffers must remain valid through this row's collection.
+pub(crate) unsafe fn bound_tvp_cell_to_value(
+    column: &BoundParam,
+    client_encoding: ClientEncoding,
+) -> Result<SqlType, ParamBuildError> {
+    if column.sql_type == SQL_SS_JSON {
+        let length = match unsafe { read_indicator(column) }? {
+            Indicator::Null => return Ok(SqlType::NVarcharMax(None)),
+            Indicator::Length(length) => length,
+        };
+        let value = unsafe { read_param_value(column, length) }?;
+        return json_tvp_input_text(value, client_encoding)
+            .map(|text| SqlType::NVarcharMax(Some(text)));
+    }
+    unsafe { stamp_numeric_apd(column) };
+    if column.c_type == SQL_C_NUMERIC
+        && matches!(sql_family(column.sql_type), Some(SqlFamily::Decimal))
+    {
+        return unsafe { numeric_tvp_cell_value(column) };
+    }
+    let ((value, _), _) = unsafe { bound_param_to_value_with_outcome(column, None) }?;
+    normalize_tvp_cell(column, value)
+}
+
+/// # Safety
+/// The binding's buffers must remain valid through this conversion.
+unsafe fn numeric_tvp_cell_value(column: &BoundParam) -> Result<SqlType, ParamBuildError> {
+    if is_output_only(column.input_output_type) {
+        return typed_null(
+            column.sql_type,
+            column.column_size,
+            column.decimal_digits,
+            None,
+        )
+        .map(|value| value.0);
+    }
+    let len_spec = match unsafe { read_indicator(column) }? {
+        Indicator::Null => {
+            return typed_null(
+                column.sql_type,
+                column.column_size,
+                column.decimal_digits,
+                None,
+            )
+            .map(|value| value.0);
+        }
+        Indicator::Length(len) => len,
+    };
+    let AppValue::Numeric(source) = unsafe { read_param_value(column, len_spec) }? else {
+        return Err(ParamBuildError::ConversionNotImplemented);
+    };
+    let source_scale = if numeric_apd_matches_ipd(column) {
+        i64::from(source.scale)
+    } else {
+        i64::from(column.app_scale)
+    };
+    let magnitude = i128::try_from(u128::from_le_bytes(source.val))
+        .map_err(|_| ParamBuildError::Value(ConvError::OutOfRange))?;
+    let mantissa = if source.sign == 0 {
+        -magnitude
+    } else {
+        magnitude
+    };
+    normalize_tvp_decimal(column, mantissa, source_scale)
+}
+
+fn legacy_lob_to_max(value: SqlType) -> SqlType {
+    match value {
+        SqlType::Text(value) => SqlType::VarcharMax(value),
+        SqlType::NText(value) => SqlType::NVarcharMax(value),
+        SqlType::Image(value) => SqlType::VarBinaryMax(value),
+        other => other,
+    }
+}
+
+fn normalize_tvp_cell(column: &BoundParam, value: SqlType) -> Result<SqlType, ParamBuildError> {
+    let mut value = legacy_lob_to_max(value);
+    if column.sql_type == SQL_LONGVARCHAR
+        && let SqlType::VarcharMax(Some(string)) = &mut value
+    {
+        let maximum = column.column_size.min(SQL_PREC_TEXTIMAGE);
+        string.set_narrow_string_byte_limit(maximum);
+    }
+
+    let parts = match &value {
+        SqlType::Decimal(Some(parts)) | SqlType::Numeric(Some(parts)) => parts,
+        _ => return Ok(value),
+    };
+    let magnitude = i128::try_from(parts.magnitude())
+        .map_err(|_| ParamBuildError::Value(ConvError::OutOfRange))?;
+    let mantissa = if parts.is_positive {
+        magnitude
+    } else {
+        -magnitude
+    };
+    normalize_tvp_decimal(column, mantissa, i64::from(parts.scale))
+}
+
+fn normalize_tvp_decimal(
+    column: &BoundParam,
+    mantissa: i128,
+    source_scale: i64,
+) -> Result<SqlType, ParamBuildError> {
+    let metadata = decimal_metadata(column.column_size, column.decimal_digits)?;
+    let precision = metadata.precision.unwrap_or(0);
+    let scale = metadata.scale.unwrap_or(0);
+    let (scaled, _) = rescale_mantissa(mantissa, source_scale, scale)?;
+    Ok(decimal_of(
+        column.sql_type,
+        decimal_from_magnitude(scaled, precision, scale)?,
+    ))
+}
+
+/// The three-part table type name for a TVP, from its IPD name fields. The
+/// type name is required; the schema is optional (the server resolves an
+/// unqualified name against the default schema), and the catalog is omitted —
+/// SQL Server forbids a cross-database TVP type.
+fn tvp_type_name(names: Option<&UdtNames>) -> Result<TvpTypeName, ParamBuildError> {
+    let names = names.filter(|n| !n.tvp_type_name.is_empty());
+    let Some(names) = names else {
+        return Err(ParamBuildError::MissingTableTypeName);
+    };
+    Ok(TvpTypeName::new(
+        Some(names.schema.clone()).filter(|s| !s.is_empty()),
+        names.tvp_type_name.clone(),
+    ))
+}
+
+/// A column definition from a captured column binding: its type template plus
+/// precision/scale for the types whose wire metadata is not carried by a
+/// `None`-valued template (`Decimal`/`Numeric`/`Time`/`DateTime2`/
+/// `DateTimeOffset`).
+fn tvp_column_def(column: &BoundParam) -> Result<TvpColumnDef, ParamBuildError> {
+    // JSON TVP columns always use text transport, even after JSON negotiation.
+    if column.sql_type == SQL_SS_JSON {
+        return Ok(TvpColumnDef::new(SqlType::NVarcharMax(None)));
+    }
+    let (template, metadata) = typed_null(
+        column.sql_type,
+        column.column_size,
+        column.decimal_digits,
+        None,
+    )?;
+    let mut def = TvpColumnDef::new(legacy_lob_to_max(template));
+    if let Some(metadata) = metadata {
+        def.precision = metadata.precision;
+        def.scale = metadata.scale;
+    }
+    Ok(def)
+}
+
+/// The row count from the TVP's octet-length slot, or `None` for an empty table.
+///
+/// # Safety
+/// Both indicator pointers, after `bind_offset`, must be null or address a readable `SqlLen`.
+pub(crate) unsafe fn tvp_row_count(
+    tvp: &BoundParam,
+    bind_offset: isize,
+) -> Result<Option<usize>, ParamBuildError> {
+    let positioned = tvp.with_bind_offset(bind_offset);
+    if !positioned.strlen_or_ind_ptr.is_null()
+        && unsafe { positioned.strlen_or_ind_ptr.read_unaligned() } == SQL_NULL_DATA
+    {
+        return Err(ParamBuildError::InvalidTvpRowCount);
+    }
+    if positioned.octet_length_ptr.is_null() {
+        return Ok(None);
+    }
+    let indicator = unsafe { positioned.octet_length_ptr.read_unaligned() };
+    if indicator == SQL_DEFAULT_PARAM {
+        return Ok(None);
+    }
+    usize::try_from(indicator)
+        .map(Some)
+        .map_err(|_| ParamBuildError::InvalidTvpRowCount)
+}
+
 /// Recovers a vector's dimension count and base type from the `ColumnSize` and
 /// `DecimalDigits` that `SQLDescribeParam` reported.
 ///
@@ -1909,36 +3002,42 @@ fn datetime_metadata(
 /// server-side base type, so the element width is
 /// [`SQL_SS_VECTOR_ELEMENT_SIZE`] and not the base type's own width.
 /// `DecimalDigits` carries the base type (`0` = float32, `1` = float16),
-/// mirroring `SQL_SS_VECTOR`'s `SQL_CA_SS_VECTOR_BASE_TYPE` descriptor field.
+/// mirroring `SQL_SS_VECTOR`'s scale descriptor field. A partial element
+/// rounds down, as msodbcsql's integer division does for output and
+/// data-at-execution parameters (`sqlccmd.cpp:7685`, `:7707-7708`).
 fn vector_metadata(
     column_size: usize,
     base_type: SqlSmallInt,
 ) -> Result<(u16, VectorBaseType), ParamBuildError> {
     let payload_size = column_size
         .checked_sub(std::mem::size_of::<SqlSsVectorLayout>())
-        .filter(|size| size % SQL_SS_VECTOR_ELEMENT_SIZE == 0)
-        .ok_or(ParamBuildError::InvalidParameterSize(column_size))?;
+        .ok_or(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::BufferSize,
+        ))?;
     let dimensions = u16::try_from(payload_size / SQL_SS_VECTOR_ELEMENT_SIZE)
-        .map_err(|_| ParamBuildError::InvalidParameterSize(column_size))?;
-    let base_type = match base_type {
-        0 => VectorBaseType::Float32,
-        1 => VectorBaseType::Float16,
-        _ => return Err(ParamBuildError::InvalidDecimalDigits(base_type)),
-    };
+        .map_err(|_| ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension))?;
+    let base_type = crate::conversion::vector::base_type(i32::from(base_type))
+        .map_err(ParamBuildError::Vector)?;
+    if dimensions == 0 || dimensions > base_type.max_dimensions() {
+        return Err(ParamBuildError::Vector(
+            crate::conversion::vector::VectorError::Dimension,
+        ));
+    }
     Ok((dimensions, base_type))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::odbc_types::SQL_BIND_BY_COLUMN;
     use crate::api::odbc_types::{
         SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID, SQL_C_LONG,
         SQL_C_NUMERIC, SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET,
-        SQL_C_SS_VECTOR, SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME,
-        SQL_C_TYPE_TIMESTAMP, SQL_C_UBIGINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM,
-        SQL_NO_TOTAL, SQL_NTS, SQL_NULL_DATA, SQL_PARAM_INPUT, SQL_SS_UDT, SqlULen,
+        SQL_C_STINYINT, SQL_C_TINYINT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIME, SQL_C_TYPE_TIMESTAMP,
+        SQL_C_UBIGINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, SQL_NO_TOTAL, SQL_NTS,
+        SQL_NULL_DATA, SQL_PARAM_INPUT, SQL_SS_UDT, SqlULen,
     };
-    use crate::params::conversion_matrix::is_supported_conversion;
+    use crate::api::sqlstate::SQLSTATE_22018;
     use std::ffi::c_void;
 
     /// A `ColumnSize` past every non-`max` limit, as an application binding an
@@ -1953,9 +3052,10 @@ mod tests {
             sql_type: 0,
             column_size: 0,
             decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
             app_precision: 0,
             app_scale: 0,
-            precision_scale_explicit: false,
             parameter_value_ptr: ptr,
             buffer_length: 0,
             strlen_or_ind_ptr: ind,
@@ -2056,13 +3156,12 @@ mod tests {
             binding.column_size = 12;
             binding.decimal_digits = 2;
             binding.app_scale = 2;
-            binding.precision_scale_explicit = true;
 
             for (app_precision, source_precision) in [(8, 8), (12, 8), (12, 10)] {
                 binding.app_precision = app_precision;
                 source.precision = source_precision;
                 let ((_, wire_metadata), _) =
-                    unsafe { bound_param_to_value_with_outcome(&binding) }.unwrap();
+                    unsafe { bound_param_to_value_with_outcome(&binding, None) }.unwrap();
                 assert_eq!(
                     wire_metadata.unwrap().precision,
                     Some(if app_precision == 12 {
@@ -2072,7 +3171,8 @@ mod tests {
                     })
                 );
                 let (parameter, outcome) =
-                    unsafe { bound_param_to_rpc(Some("@P1".into()), &binding) }.unwrap();
+                    unsafe { bound_param_to_rpc(Some("@P1".into()), &binding, None, false) }
+                        .unwrap();
                 assert_eq!(outcome, ConvOk::Exact);
                 assert_eq!(
                     rpc_parameter_declaration(&parameter).unwrap(),
@@ -2082,12 +3182,8 @@ mod tests {
         }
     }
 
-    /// Simulates an application that explicitly wrote the APD's
-    /// `SQL_DESC_SCALE` (`app_scale`) via `SQLSetDescFieldW`/`SQLSetDescRec`,
-    /// distinct from a bare `SQLBindParameter` bind, where the driver's own
-    /// default-fill leaves nothing "explicit" to trust over the struct's own
-    /// embedded scale. See `a_numeric_without_explicit_apd_precision_scale_*`
-    /// below for the bare-bind case.
+    /// `app_precision` stays 0, so these never match the IPD and always read
+    /// `val[]` at `app_scale`.
     fn convert_numeric(
         source: SqlNumericStruct,
         app_scale: SqlSmallInt,
@@ -2101,7 +3197,6 @@ mod tests {
         p.column_size = precision;
         p.decimal_digits = scale;
         p.app_scale = app_scale;
-        p.precision_scale_explicit = true;
         decimal_from_numeric(&p, source)
     }
 
@@ -2187,7 +3282,6 @@ mod tests {
         p.decimal_digits = 0;
         p.app_precision = 38;
         p.app_scale = 0;
-        p.precision_scale_explicit = true;
 
         let ((value, metadata), outcome) = decimal_from_numeric(&p, source).unwrap();
         assert_eq!(outcome, ConvOk::Exact);
@@ -2204,39 +3298,13 @@ mod tests {
         );
     }
 
-    /// A bare `SQLBindParameter` bind with no `SQLSetDescField` call: the APD
-    /// precision/scale numerically match the IPD's only because
-    /// `write_to_records` defaults `SQL_C_NUMERIC` to `(SQL_PREC_NUMERIC, 0)`
-    /// and the IPD also declares scale 0. msodbcsql's own parity-comparison
-    /// harness confirms retail does NOT take the fast path here - it still
-    /// rescales the embedded struct to the IPD's scale/precision, unlike an
-    /// app that explicitly wrote a matching APD precision/scale. A struct
-    /// whose embedded metadata would be rejected by the fast path's
-    /// overflow-tolerant copy (`1u128 << 127`, matching the sibling test
-    /// above) must instead go through the normal bounded rescale here.
+    /// The fast path is keyed on values alone, so a bare `(38, 0)` bind into
+    /// `decimal(38,0)` forwards the struct's own scale for SQL Server to
+    /// convert, and a mismatched bind reads `val[]` at the APD scale rather
+    /// than the struct's. Measured on Driver 18.6.2.1: embedded `12.345`
+    /// returns `12` and `12345.00` respectively.
     #[test]
-    fn a_numeric_without_explicit_apd_precision_scale_still_rescales() {
-        let source = numeric_struct(1u128 << 127, 1, 0);
-        let mut ind = std::mem::size_of::<SqlNumericStruct>() as SqlLen;
-        let mut p = param(SQL_C_NUMERIC, std::ptr::null_mut(), &mut ind);
-        p.sql_type = SQL_DECIMAL;
-        p.column_size = 38;
-        p.decimal_digits = 0;
-        p.app_precision = 38;
-        p.app_scale = 0;
-        p.precision_scale_explicit = false;
-
-        assert_eq!(
-            decimal_from_numeric(&p, source).unwrap_err(),
-            ParamBuildError::Value(ConvError::OutOfRange)
-        );
-    }
-
-    /// Same as above but with a value that fits the target: proves the
-    /// non-fast path really does forward the correctly-rescaled value rather
-    /// than merely rejecting the oversized case above by coincidence.
-    #[test]
-    fn a_numeric_without_explicit_apd_precision_scale_rescales_in_bounds_value() {
+    fn a_numeric_fast_path_depends_only_on_apd_and_ipd_values() {
         let source = numeric_struct(12345, 1, 3);
         let mut ind = std::mem::size_of::<SqlNumericStruct>() as SqlLen;
         let mut p = param(SQL_C_NUMERIC, std::ptr::null_mut(), &mut ind);
@@ -2245,13 +3313,75 @@ mod tests {
         p.decimal_digits = 0;
         p.app_precision = 38;
         p.app_scale = 0;
-        p.precision_scale_explicit = false;
 
-        let ((value, _), outcome) = decimal_from_numeric(&p, source).unwrap();
-        assert_eq!(outcome, ConvOk::Truncated);
+        let ((value, metadata), outcome) = decimal_from_numeric(&p, source).unwrap();
+        assert_eq!(outcome, ConvOk::Exact);
         assert_eq!(
             value,
-            SqlType::Decimal(Some(DecimalParts::new(true, 38, 0, 12)))
+            SqlType::Decimal(Some(DecimalParts::new(true, 38, 3, 12345)))
+        );
+        assert_eq!(metadata.unwrap().scale, Some(3));
+
+        p.column_size = 10;
+        p.decimal_digits = 2;
+        let ((value, _), outcome) = decimal_from_numeric(&p, source).unwrap();
+        assert_eq!(outcome, ConvOk::Exact);
+        assert_eq!(
+            value,
+            SqlType::Decimal(Some(DecimalParts::new(true, 10, 2, 1_234_500)))
+        );
+    }
+
+    /// Off the fast path the APD metadata lands in the application's struct, so
+    /// re-executing after aligning the APD with the IPD forwards `(38, 0)` and
+    /// sends `12345`, as msodbcsql does, rather than the original `12.345`.
+    #[test]
+    fn a_numeric_off_the_fast_path_writes_apd_metadata_into_the_struct() {
+        use crate::api::odbc_types::SQL_PARAM_OUTPUT;
+
+        fn mismatched(source: &mut SqlNumericStruct, ind: &mut SqlLen) -> BoundParam {
+            *source = SqlNumericStruct {
+                precision: 5,
+                ..numeric_struct(12345, 1, 3)
+            };
+            let mut p = param(SQL_C_NUMERIC, (source as *mut SqlNumericStruct).cast(), ind);
+            p.sql_type = SQL_DECIMAL;
+            p.column_size = 10;
+            p.decimal_digits = 2;
+            p.app_precision = 38;
+            p.app_scale = 0;
+            p
+        }
+        fn align(p: &mut BoundParam) {
+            p.app_precision = 10;
+            p.app_scale = 2;
+        }
+        let size = std::mem::size_of::<SqlNumericStruct>() as SqlLen;
+        let mut source = numeric_struct(0, 1, 0);
+
+        for (ind, configure, expected) in [
+            (size, (|_| {}) as fn(&mut BoundParam), (38, 0)),
+            (SQL_NTS as SqlLen, |_| {}, (38, 0)),
+            (size, align, (5, 3)),
+            (SQL_NULL_DATA, |_| {}, (5, 3)),
+            (size, |p| p.input_output_type = SQL_PARAM_OUTPUT, (5, 3)),
+            (size, |p| p.c_type = SQL_C_BINARY, (5, 3)),
+        ] {
+            let mut ind = ind;
+            let mut p = mismatched(&mut source, &mut ind);
+            configure(&mut p);
+            unsafe { stamp_numeric_apd(&p) };
+            assert_eq!((source.precision, source.scale), expected);
+        }
+
+        let mut ind = size;
+        let mut p = mismatched(&mut source, &mut ind);
+        unsafe { stamp_numeric_apd(&p) };
+        align(&mut p);
+        let ((value, _), _) = decimal_from_numeric(&p, source).unwrap();
+        assert_eq!(
+            value,
+            SqlType::Decimal(Some(DecimalParts::new(true, 38, 0, 12345)))
         );
     }
 
@@ -2459,12 +3589,8 @@ mod tests {
         assert!(convert_decimal(SQL_DECIMAL, 38, 1, &trailing_zeros).is_ok());
     }
 
-    /// A dropped fractional digit is `22001` even when the truncated result
-    /// would also overflow `precision`: `sqlccnvt.cpp:7823` sets
-    /// `CVT_FRACT_TRUNC` and returns immediately, never reaching the
-    /// whole-number overflow check below it. `"1234.55"` into `decimal(3,1)`
-    /// drops the trailing `5` (non-zero) before the rescaled `1234.5` ever
-    /// gets compared against `10^3`.
+    /// Pins the existing Rust error precedence, not reference parity:
+    /// a dropped fraction wins over whole-number overflow.
     #[test]
     fn a_dropped_fraction_is_22001_even_when_the_result_also_overflows() {
         let err = convert_decimal(SQL_DECIMAL, 3, 1, "1234.55").unwrap_err();
@@ -2584,11 +3710,8 @@ mod tests {
         );
     }
 
-    /// The excess-fraction rule is msodbcsql's, not `DecimalParts::from_string`'s:
-    /// digits past the declared scale are dropped when they are zero and are
-    /// `22001` when they are not - `if (c != '0') Error = CVT_FRACT_TRUNC`
-    /// (`sqlccnvt.cpp:7823`), rewritten to `IDS_22_001` inbound
-    /// (`sqlcfunc.cpp:3348`). `from_string` would reject both.
+    /// Pins the zero-stripping and scale-check behavior cited in
+    /// [`decimal_from_text`], unlike `DecimalParts::from_string`'s scale rejection.
     #[test]
     fn a_decimal_fraction_past_the_scale_is_dropped_only_when_zero() {
         let (value, _) = convert_decimal(SQL_DECIMAL, 5, 1, "1.50").unwrap();
@@ -2613,6 +3736,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decimal_exponent_rounding_is_unchanged_by_the_underflow_fix() {
+        assert_eq!(
+            convert_decimal(SQL_DECIMAL, 10, 2, "1.235").unwrap_err(),
+            ParamBuildError::StringTruncation
+        );
+        for text in ["1.235e0", "12.35e-1"] {
+            let (value, _) = convert_decimal(SQL_DECIMAL, 10, 2, text).unwrap();
+            assert_eq!(
+                value,
+                SqlType::Decimal(Some(DecimalParts::new(true, 10, 2, 124))),
+                "{text}"
+            );
+        }
+    }
+
     /// More integer digits than the declaration holds is a range error, not a
     /// truncation: `decimal(3,0)` cannot carry 1000 however small the mantissa.
     #[test]
@@ -2628,6 +3767,13 @@ mod tests {
             convert_decimal(SQL_DECIMAL, 3, 2, "10").unwrap_err(),
             ParamBuildError::Value(ConvError::OutOfRange)
         );
+        for text in ["1e-999", "-1e-999"] {
+            assert_eq!(
+                convert_decimal(SQL_DECIMAL, 10, 2, text).unwrap_err(),
+                ParamBuildError::Value(ConvError::OutOfRange)
+            );
+        }
+        assert!(convert_decimal(SQL_DECIMAL, 10, 2, "0e-999").is_ok());
     }
 
     /// An unparseable literal is `22018`, the same state and the same parser the
@@ -3544,6 +4690,154 @@ mod tests {
         }
     }
 
+    #[test]
+    fn json_input_preserves_utf8_and_ignores_column_size() {
+        let expected = "{\"v\":\"\u{e9}\u{1f600}\",\"nul\":\"\\u0000\"}";
+        for (c_type, mut bytes) in [
+            (SQL_C_CHAR, expected.as_bytes().to_vec()),
+            (SQL_C_BINARY, expected.as_bytes().to_vec()),
+            (
+                SQL_C_WCHAR,
+                expected.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            ),
+        ] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            let mut binding = param(c_type, bytes.as_mut_ptr().cast(), &mut length);
+            binding.sql_type = SQL_SS_JSON;
+            binding.column_size = 1;
+            assert_eq!(
+                unsafe { bound_param_to_value(&binding) }.unwrap().0,
+                SqlType::Json(Some(SqlJson::new(expected.as_bytes().to_vec())))
+            );
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc(Some("@P1".into()), &binding, None, false) }.unwrap();
+            assert_eq!(
+                mssql_tds::test_client_support::rpc_parameter_declaration(&rpc).unwrap(),
+                "json"
+            );
+        }
+    }
+
+    #[test]
+    fn json_null_and_output_only_never_read_value_buffers() {
+        for c_type in [SQL_C_CHAR, SQL_C_WCHAR, SQL_C_BINARY] {
+            let mut indicator = SQL_NULL_DATA;
+            let mut binding = param(c_type, std::ptr::null_mut(), &mut indicator);
+            binding.sql_type = SQL_SS_JSON;
+            assert_eq!(
+                unsafe { bound_param_to_value(&binding) }.unwrap().0,
+                SqlType::Json(None)
+            );
+            binding.input_output_type = crate::api::odbc_types::SQL_PARAM_OUTPUT;
+            unsafe { binding.strlen_or_ind_ptr.write_unaligned(123) };
+            assert_eq!(
+                unsafe { bound_param_to_value(&binding) }.unwrap().0,
+                SqlType::Json(None)
+            );
+        }
+    }
+
+    #[test]
+    fn json_input_uses_client_code_page_and_preserves_utf8_client_bytes() {
+        let cp1252 = ClientEncoding::for_code_page(1252).unwrap();
+        let mut bytes = b"{\"v\":\"\xe9\"}".to_vec();
+        let mut length = SqlLen::try_from(bytes.len()).unwrap();
+        let mut binding = param(SQL_C_CHAR, bytes.as_mut_ptr().cast(), &mut length);
+        binding.sql_type = SQL_SS_JSON;
+        assert_eq!(
+            unsafe { bound_param_to_value_encoded(&binding, None, cp1252) }
+                .unwrap()
+                .0
+                .0,
+            SqlType::Json(Some(SqlJson::new("{\"v\":\"\u{e9}\"}".as_bytes().to_vec())))
+        );
+        bytes = vec![0xc3];
+        binding.parameter_value_ptr = bytes.as_mut_ptr().cast();
+        unsafe { binding.strlen_or_ind_ptr.write_unaligned(1) };
+        assert_eq!(
+            unsafe { bound_param_to_value(&binding) }.unwrap().0,
+            SqlType::Json(Some(SqlJson::new(vec![0xc3])))
+        );
+        binding.c_type = SQL_C_WCHAR;
+        assert_eq!(
+            unsafe { bound_param_to_value(&binding) }.unwrap_err(),
+            ParamBuildError::InvalidBufferLength
+        );
+        binding.c_type = SQL_C_BINARY;
+        assert_eq!(
+            unsafe { bound_param_to_value(&binding) }.unwrap().0,
+            SqlType::Json(Some(SqlJson::new(vec![0xc3])))
+        );
+    }
+
+    #[test]
+    fn json_bound_code_page_tail_is_not_replaced() {
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        for mut bytes in [vec![0x82], b"[1]\x82".to_vec()] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            let mut binding = param(SQL_C_CHAR, bytes.as_mut_ptr().cast(), &mut length);
+            binding.sql_type = SQL_SS_JSON;
+            let error =
+                unsafe { bound_param_to_value_encoded(&binding, None, encoding) }.unwrap_err();
+            assert_eq!(
+                error,
+                ParamBuildError::Value(ConvError::InvalidCharacterValue)
+            );
+            assert_eq!(error.diag().state, SQLSTATE_22018);
+        }
+        let mut bytes = *b"[\"\x82\xa0\"]";
+        let mut length = SqlLen::try_from(bytes.len()).unwrap();
+        let mut binding = param(SQL_C_CHAR, bytes.as_mut_ptr().cast(), &mut length);
+        binding.sql_type = SQL_SS_JSON;
+        assert_eq!(
+            unsafe { bound_param_to_value_encoded(&binding, None, encoding) }
+                .unwrap()
+                .0
+                .0,
+            SqlType::Json(Some(SqlJson::new("[\"\u{3042}\"]".as_bytes().to_vec())))
+        );
+    }
+
+    #[test]
+    fn json_dae_reassembles_every_utf8_and_utf16_split() {
+        let text = "[\"\u{e9}\u{1f600}\"]";
+        for (c_type, bytes) in [
+            (SQL_C_CHAR, text.as_bytes().to_vec()),
+            (
+                SQL_C_WCHAR,
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            ),
+        ] {
+            assert_eq!(
+                dae_plan(c_type, SQL_SS_JSON, None).unwrap(),
+                DaePlan::Stream(StreamedSqlType::Json)
+            );
+            for split in 0..=bytes.len() {
+                let transcoder = DaeTranscode::new(c_type, SQL_SS_JSON, SqlCollation::default());
+                let mut carry = Vec::new();
+                let mut wire = transcoder.push(&mut carry, &bytes[..split]).bytes;
+                wire.extend(transcoder.push(&mut carry, &bytes[split..]).bytes);
+                assert!(carry.is_empty(), "split {split}");
+                assert_eq!(wire, text.as_bytes());
+            }
+        }
+        let transcoder = DaeTranscode::new(SQL_C_CHAR, SQL_SS_JSON, SqlCollation::default());
+        for bytes in [
+            &[0xff][..],
+            &[0xc0, 0xaf],
+            &[0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80],
+            &[0xf0, 0x9f],
+        ] {
+            for split in 0..=bytes.len() {
+                let mut carry = Vec::new();
+                let mut wire = transcoder.push(&mut carry, &bytes[..split]).bytes;
+                wire.extend(transcoder.push(&mut carry, &bytes[split..]).bytes);
+                assert_eq!(wire, bytes);
+                assert!(carry.is_empty());
+            }
+        }
+    }
+
     /// `sql_variant` wraps the inner declaration rather than declaring itself,
     /// and cannot hold a `max` type - server error 529 - so a `ColumnSize` of 0
     /// is read as "unstated" and a `ColumnSize` past the target's ceiling is
@@ -3640,6 +4934,100 @@ mod tests {
         }
     }
 
+    /// `SQL_C_BINARY` -> `SQL_SS_VARIANT` wraps `varbinary`, the inner type
+    /// msodbcsql's `CTypeToSqlType` (`sqlcprot.h`) names for a binary buffer.
+    /// Same clamp as the character cases, counted in bytes rather than
+    /// characters.
+    #[test]
+    fn a_binary_variant_wraps_a_bounded_varbinary_declaration() {
+        let cases: &[(usize, u16)] = &[
+            (8, 8),
+            // Unstated: the byte ceiling, not `max`.
+            (0, SQL_PREC_BIGCHARBINARY as u16),
+            // Past the ceiling: clamped, not `max`.
+            (SQL_PREC_BIGCHARBINARY + 1, SQL_PREC_BIGCHARBINARY as u16),
+            (usize::MAX, SQL_PREC_BIGCHARBINARY as u16),
+        ];
+
+        for &(column_size, expected) in cases {
+            let mut bytes = vec![0xDEu8, 0xAD];
+            let mut ind: SqlLen = 2;
+            let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+            p.sql_type = SQL_SS_VARIANT;
+            p.column_size = column_size;
+            let (value, _) = unsafe { bound_param_to_value(&p) }.unwrap();
+            match value {
+                SqlType::Variant(inner) => assert!(
+                    matches!(*inner, SqlType::VarBinary(Some(_), n) if n == expected),
+                    "column_size {column_size}: got {inner:?}"
+                ),
+                other => panic!("column_size {column_size}: expected Variant, got {other:?}"),
+            }
+        }
+    }
+
+    /// A binary payload past the variant's 8000-byte limit is refused during
+    /// parameter conversion - `SQLExecute`, not `SQLBindParameter`, which only
+    /// records the binding - matching the character variants. A zero-only
+    /// overflow still trims, since the clamp hands `convert_binary_sql` the
+    /// same `CheckTrailingZeros` rule a bounded `varbinary` target gets.
+    #[test]
+    fn a_binary_variant_payload_past_the_byte_ceiling_is_truncation() {
+        let mut bytes = vec![0xFFu8; SQL_PREC_BIGCHARBINARY + 1];
+        let mut ind: SqlLen = SqlLen::try_from(bytes.len()).unwrap();
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_VARIANT;
+        p.column_size = 0;
+
+        let err = unsafe { bound_param_to_value(&p) }.unwrap_err();
+        assert_eq!(err, ParamBuildError::StringTruncation);
+        assert_eq!(err.diag().state, *b"22001");
+
+        // The accept side of the same boundary: a payload exactly at the
+        // ceiling converts intact. Pins the ceiling itself - shortening it by
+        // one byte fails here - which the reject case above cannot show.
+        let mut at_limit = vec![0xFFu8; SQL_PREC_BIGCHARBINARY];
+        let mut ind: SqlLen = SqlLen::try_from(at_limit.len()).unwrap();
+        let mut p = param(SQL_C_BINARY, at_limit.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_VARIANT;
+        p.column_size = 0;
+
+        let (value, _) = unsafe { bound_param_to_value(&p) }.unwrap();
+        let SqlType::Variant(inner) = value else {
+            panic!("expected Variant, got {value:?}");
+        };
+        assert!(
+            matches!(*inner, SqlType::VarBinary(Some(ref b), _) if b.len() == SQL_PREC_BIGCHARBINARY),
+            "a payload exactly at the ceiling must convert intact, got {inner:?}"
+        );
+
+        // Zero-only overflow: padding rather than data, so it is trimmed and
+        // sent instead of refused. This is the leg parity deviation 21 cites -
+        // the reject case above uses `0xFF` and cannot show it, and
+        // `an_all_zero_binary_overflow_is_trimmed_silently` covers the plain
+        // `varbinary`/`binary`/`image` targets rather than a variant.
+        let mut zero_padded = vec![0xFFu8; SQL_PREC_BIGCHARBINARY];
+        zero_padded.push(0x00);
+        let mut ind: SqlLen = SqlLen::try_from(zero_padded.len()).unwrap();
+        let mut p = param(
+            SQL_C_BINARY,
+            zero_padded.as_mut_ptr() as *mut c_void,
+            &mut ind,
+        );
+        p.sql_type = SQL_SS_VARIANT;
+        p.column_size = 0;
+
+        let (value, _) = unsafe { bound_param_to_value(&p) }
+            .expect("an all-zero overflow is padding, so it trims rather than failing");
+        let SqlType::Variant(inner) = value else {
+            panic!("expected Variant, got {value:?}");
+        };
+        assert!(
+            matches!(*inner, SqlType::VarBinary(Some(ref b), _) if b.len() == SQL_PREC_BIGCHARBINARY),
+            "the zero padding is dropped, leaving the payload at the ceiling, got {inner:?}"
+        );
+    }
+
     /// Every newly bound row must produce a typed NULL from `ParameterType`
     /// alone, since a defaulted binding of these types is the common case and a
     /// NULL has no buffer to read.
@@ -3673,6 +5061,1087 @@ mod tests {
                 !matches!(value, SqlType::VarcharMax(_)),
                 "sql_type {sql_type} fell back to varchar(max)"
             );
+        }
+    }
+
+    /// `tvp_type_name` keeps the schema and type but drops the catalog (SQL
+    /// Server forbids a cross-database TVP type), and an unqualified name
+    /// leaves the schema unset for the server to resolve.
+    #[test]
+    fn tvp_type_name_keeps_schema_and_type_but_drops_catalog() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            catalog: "mydb".into(),
+            schema: "sales".into(),
+            type_name: String::new(),
+            tvp_type_name: "OrderList".into(),
+            assembly_type_name: String::new(),
+        };
+        let name = tvp_type_name(Some(&names)).unwrap();
+        assert_eq!(name.type_name, "OrderList");
+        assert_eq!(name.schema_name.as_deref(), Some("sales"));
+        assert_eq!(name.db_name, None);
+
+        let unqualified = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let name = tvp_type_name(Some(&unqualified)).unwrap();
+        assert_eq!(name.schema_name, None);
+    }
+
+    /// A TVP with no type name cannot be resolved by the server.
+    #[test]
+    fn tvp_type_name_requires_a_name() {
+        assert!(matches!(
+            tvp_type_name(None),
+            Err(ParamBuildError::MissingTableTypeName)
+        ));
+    }
+
+    #[test]
+    fn tvp_longvarchar_cell_defers_byte_limit_until_collation_encoding() {
+        let mut column = param(SQL_C_CHAR, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_LONGVARCHAR;
+        column.column_size = 2;
+
+        let value = SqlType::VarcharMax(Some(SqlString::new(
+            "éé".as_bytes().to_vec(),
+            EncodingType::Utf8,
+        )));
+        let SqlType::VarcharMax(Some(value)) = normalize_tvp_cell(&column, value).unwrap() else {
+            panic!("expected varchar(max) cell");
+        };
+        assert_eq!(value.bytes, "éé".as_bytes());
+    }
+
+    #[test]
+    fn tvp_longvarchar_cell_preserves_trailing_space_until_collation_encoding() {
+        let mut column = param(SQL_C_CHAR, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_LONGVARCHAR;
+        column.column_size = 3;
+
+        let value = SqlType::VarcharMax(Some(SqlString::new(
+            "€ ".as_bytes().to_vec(),
+            EncodingType::Utf8,
+        )));
+        let SqlType::VarcharMax(Some(value)) = normalize_tvp_cell(&column, value).unwrap() else {
+            panic!("expected varchar(max) cell");
+        };
+        assert_eq!(value.bytes, "€ ".as_bytes());
+    }
+
+    /// The TVP octet-length slot carries the row count; `SQL_DEFAULT_PARAM` or a null
+    /// pointer means an empty table. Other negative values are rejected.
+    #[test]
+    fn tvp_row_count_reads_the_octet_length_slot() {
+        let mut count: SqlLen = 3;
+        let p = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        assert_eq!(unsafe { tvp_row_count(&p, 0) }, Ok(Some(3)));
+
+        let mut default: SqlLen = SQL_DEFAULT_PARAM;
+        let p = param(SQL_C_BINARY, std::ptr::null_mut(), &mut default);
+        assert_eq!(unsafe { tvp_row_count(&p, 0) }, Ok(None));
+
+        let mut null: SqlLen = SQL_NULL_DATA;
+        let p = param(SQL_C_BINARY, std::ptr::null_mut(), &mut null);
+        assert_eq!(
+            unsafe { tvp_row_count(&p, 0) },
+            Err(ParamBuildError::InvalidTvpRowCount)
+        );
+
+        let p = param(SQL_C_BINARY, std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(unsafe { tvp_row_count(&p, 0) }, Ok(None));
+    }
+
+    /// An empty TVP builds without reading any column, carries no rows, and
+    /// still needs its type name.
+    #[test]
+    fn tvp_row_count_preserves_separate_indicator_and_length_pointers() {
+        let mut indicator = 0;
+        let mut count = 2;
+        let mut binding = param(SQL_C_BINARY, std::ptr::null_mut(), &mut indicator);
+        binding.octet_length_ptr = &mut count;
+        assert_eq!(unsafe { tvp_row_count(&binding, 0) }, Ok(Some(2)));
+        binding.strlen_or_ind_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { tvp_row_count(&binding, 0) }, Ok(Some(2)));
+        indicator = SQL_NULL_DATA;
+        binding.strlen_or_ind_ptr = &mut indicator;
+        assert_eq!(
+            unsafe { tvp_row_count(&binding, 0) },
+            Err(ParamBuildError::InvalidTvpRowCount)
+        );
+    }
+
+    #[test]
+    fn tvp_build_reads_row_count_after_outer_bind_offset_once() {
+        let names = UdtNames {
+            tvp_type_name: "Rows".into(),
+            ..Default::default()
+        };
+        let mut row_counts: [SqlLen; 3] = [0, 1, 0];
+        let mut parent = param(SQL_C_BINARY, std::ptr::null_mut(), row_counts.as_mut_ptr())
+            .with_bind_offset(std::mem::size_of::<SqlLen>() as isize);
+        parent.column_size = 1;
+        assert_eq!(unsafe { tvp_row_count(&parent, 0) }, Ok(Some(1)));
+        assert_eq!(
+            unsafe { tvp_row_count(&parent, std::mem::size_of::<SqlLen>() as isize) },
+            Ok(Some(0))
+        );
+        assert!(matches!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &parent,
+                    Some(&names),
+                    &[None],
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            },
+            Err(ParamBuildError::TvpColumnUnbound(0))
+        ));
+    }
+
+    #[test]
+    fn buffered_tvp_cells_validate_fixed_width_payloads() {
+        use crate::api::odbc_types::{SQL_C_GUID, SQL_C_SLONG, SQL_C_TYPE_DATE};
+        for (c_type, sql_type) in [
+            (SQL_C_SLONG, SQL_INTEGER),
+            (SQL_C_GUID, SQL_GUID),
+            (SQL_C_TYPE_DATE, SQL_TYPE_DATE),
+            (SQL_C_NUMERIC, SQL_DECIMAL),
+        ] {
+            let mut binding = param(c_type, std::ptr::null_mut(), std::ptr::null_mut());
+            binding.sql_type = sql_type;
+            binding.column_size = 10;
+            let width = crate::conversion::parameter_value_stride(c_type, 0).unwrap();
+            for length in [0, width - 1] {
+                assert!(matches!(
+                    buffered_dae_to_value(
+                        &binding,
+                        &mut vec![0; length],
+                        false,
+                        ClientEncoding::UTF8
+                    ),
+                    Err(ParamBuildError::InvalidBufferLength)
+                ));
+            }
+            assert!(
+                buffered_dae_to_value(&binding, &mut Vec::new(), true, ClientEncoding::UTF8)
+                    .is_ok()
+            );
+        }
+        let mut binding = param(SQL_C_SLONG, std::ptr::null_mut(), std::ptr::null_mut());
+        binding.sql_type = SQL_INTEGER;
+        assert_eq!(
+            buffered_dae_to_value(
+                &binding,
+                &mut 42i32.to_ne_bytes().to_vec(),
+                false,
+                ClientEncoding::UTF8
+            )
+            .unwrap()
+            .0,
+            SqlType::Int(Some(42))
+        );
+    }
+
+    #[test]
+    fn build_tvp_param_handles_an_empty_table() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut default: SqlLen = SQL_DEFAULT_PARAM;
+        let tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut default);
+        assert!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &tvp,
+                    Some(&names),
+                    &[],
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            }
+            .is_ok()
+        );
+
+        let err = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                None,
+                &[],
+                0,
+                0,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, ParamBuildError::MissingTableTypeName));
+    }
+
+    /// A non-empty TVP assembles one SqlType per row from each column's array
+    /// buffer; an unbound column is rejected.
+    #[test]
+    fn build_tvp_param_assembles_rows_and_rejects_unbound_columns() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+
+        let mut col_values: [i32; 2] = [10, 20];
+        let mut col_indicators: [SqlLen; 2] = [0, 0];
+        let column = int_param(
+            SQL_C_SLONG,
+            SQL_INTEGER,
+            col_values.as_mut_ptr() as *mut c_void,
+            col_indicators.as_mut_ptr(),
+        );
+        let columns = vec![Some(column)];
+
+        let mut count: SqlLen = 2;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        tvp.column_size = 2;
+        assert!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &tvp,
+                    Some(&names),
+                    &columns,
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            }
+            .is_ok()
+        );
+
+        let unbound = vec![None];
+        let err = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                Some(&names),
+                &unbound,
+                0,
+                0,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(err, ParamBuildError::TvpColumnUnbound(0)));
+    }
+
+    #[test]
+    fn json_tvp_streamed_definition_uses_text_metadata() {
+        let names = UdtNames {
+            tvp_type_name: "JsonList".into(),
+            ..Default::default()
+        };
+        let mut bytes = [b'[', 0, b'1', 0, b']', 0];
+        let mut length = SqlLen::try_from(bytes.len()).unwrap();
+        let mut column = param(SQL_C_WCHAR, bytes.as_mut_ptr().cast(), &mut length);
+        column.sql_type = SQL_SS_JSON;
+        let columns = [Some(column)];
+        let (_, definitions) = streamed_tvp_definition(Some(&names), &columns).unwrap();
+        assert_eq!(
+            definitions,
+            vec![TvpColumnDef::new(SqlType::NVarcharMax(None))]
+        );
+        assert!(!tvp_cell_streams(&column));
+    }
+
+    #[test]
+    fn tvp_long_columns_normalize_templates_and_nulls_to_max() {
+        for (sql_type, c_type) in [
+            (SQL_LONGVARCHAR, SQL_C_CHAR),
+            (SQL_WLONGVARCHAR, SQL_C_WCHAR),
+            (SQL_LONGVARBINARY, SQL_C_BINARY),
+        ] {
+            let mut column = param(c_type, std::ptr::null_mut(), std::ptr::null_mut());
+            column.sql_type = sql_type;
+            column.column_size = 10;
+            let (null, _) = typed_null(sql_type, 10, 0, None).unwrap();
+            let expected = match sql_type {
+                SQL_LONGVARCHAR => SqlType::VarcharMax(None),
+                SQL_WLONGVARCHAR => SqlType::NVarcharMax(None),
+                _ => SqlType::VarBinaryMax(None),
+            };
+            assert_eq!(normalize_tvp_cell(&column, null).unwrap(), expected);
+            assert_eq!(
+                tvp_column_def(&column).unwrap(),
+                TvpColumnDef::new(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn json_tvp_bound_and_buffered_rows_have_nvarchar_max_wire_bytes() {
+        use crate::handles::stmt::BufferedTvpCell;
+        use mssql_tds::test_client_support::serialized_rpc_parameter_wire_bytes;
+
+        let text = "{\"k\":\"\u{e9}\u{20ac}\"}";
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let cp1252 = ClientEncoding::for_code_page(1252).unwrap();
+        let names = UdtNames {
+            tvp_type_name: "JsonRows".into(),
+            ..Default::default()
+        };
+        for (c_type, encoding, bytes) in [
+            (SQL_C_CHAR, ClientEncoding::UTF8, text.as_bytes()),
+            (SQL_C_CHAR, cp1252, &b"{\"k\":\"\xe9\x80\"}"[..]),
+            (SQL_C_BINARY, cp1252, text.as_bytes()),
+            (SQL_C_WCHAR, cp1252, wide.as_slice()),
+        ] {
+            for column_size in [0, 4, SQL_PREC_UNLIMITED] {
+                let mut values = bytes.repeat(2);
+                let mut lengths = [SqlLen::try_from(bytes.len()).unwrap(), SQL_NULL_DATA];
+                let mut column = param(c_type, values.as_mut_ptr().cast(), lengths.as_mut_ptr());
+                column.sql_type = SQL_SS_JSON;
+                column.column_size = column_size;
+                column.buffer_length = SqlLen::try_from(bytes.len()).unwrap();
+                let mut count = 2;
+                let mut parent = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+                parent.column_size = 2;
+                let bound = unsafe {
+                    build_tvp_param(
+                        None,
+                        &parent,
+                        Some(&names),
+                        &[Some(column)],
+                        0,
+                        0,
+                        SQL_BIND_BY_COLUMN,
+                        encoding,
+                    )
+                }
+                .unwrap();
+                let expected = RpcParameter::new(
+                    None,
+                    StatusFlags::NONE,
+                    SqlType::Table(
+                        tvp_type_name(Some(&names)).unwrap(),
+                        Some(TvpTableData::new(
+                            vec![TvpColumnDef::new(SqlType::NVarcharMax(None))],
+                            vec![
+                                vec![SqlType::NVarcharMax(Some(SqlString::new(
+                                    wide.clone(),
+                                    EncodingType::Utf16,
+                                )))],
+                                vec![SqlType::NVarcharMax(None)],
+                            ],
+                        )),
+                    ),
+                );
+                let collation = SqlCollation::default();
+                let expected_bytes =
+                    serialized_rpc_parameter_wire_bytes(&expected, &collation).unwrap();
+                let actual_bytes = serialized_rpc_parameter_wire_bytes(&bound, &collation).unwrap();
+                assert!(
+                    actual_bytes
+                        .windows(3)
+                        .any(|bytes| bytes == [0xe7, 0xff, 0xff])
+                );
+                assert_eq!(actual_bytes, expected_bytes);
+
+                let mut cells = [
+                    BufferedTvpCell {
+                        tvp_index: 0,
+                        row_index: 0,
+                        column_index: 0,
+                        bytes: bytes.to_vec(),
+                        is_null: false,
+                        value: None,
+                    },
+                    BufferedTvpCell {
+                        tvp_index: 0,
+                        row_index: 1,
+                        column_index: 0,
+                        bytes: Vec::new(),
+                        is_null: true,
+                        value: None,
+                    },
+                ];
+                let buffered = build_tvp_param_from_dae(
+                    None,
+                    Some(&names),
+                    &[Some(column)],
+                    0,
+                    2,
+                    &mut cells,
+                    encoding,
+                )
+                .unwrap();
+                assert_eq!(
+                    serialized_rpc_parameter_wire_bytes(&buffered, &collation).unwrap(),
+                    expected_bytes
+                );
+                assert_eq!(column.sql_type, SQL_SS_JSON);
+            }
+        }
+    }
+
+    #[test]
+    fn json_tvp_large_utf16_value_keeps_its_buffer_and_text_wire_format() {
+        use mssql_tds::test_client_support::serialized_rpc_parameter_wire_bytes;
+
+        let text = format!(
+            "{{\"k\":\"{}\"}}",
+            "\u{e9}\u{20ac}\u{1f600}".repeat(200_000)
+        );
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let pointer = bytes.as_ptr();
+        let string = json_tvp_input_text(AppValue::WideText(bytes), ClientEncoding::UTF8).unwrap();
+        assert_eq!(string.bytes.as_ptr(), pointer);
+        let mut length = SqlLen::try_from(string.bytes.len()).unwrap();
+        assert!(length > 1024 * 1024);
+        let mut column = param(
+            SQL_C_WCHAR,
+            string.bytes.as_ptr().cast_mut().cast(),
+            &mut length,
+        );
+        column.sql_type = SQL_SS_JSON;
+        column.column_size = 1;
+        column.buffer_length = length;
+        let json = unsafe { bound_tvp_cell_to_value(&column, ClientEncoding::UTF8) }.unwrap();
+        let mut buffered = string.bytes.clone();
+        let buffered_pointer = buffered.as_ptr();
+        let (buffered_value, _) =
+            buffered_dae_to_value(&column, &mut buffered, false, ClientEncoding::UTF8).unwrap();
+        let SqlType::NVarcharMax(Some(buffered_text)) = &buffered_value else {
+            panic!("expected a wide DAE table cell");
+        };
+        assert_eq!(buffered_text.bytes.as_ptr(), buffered_pointer);
+        assert!(buffered.is_empty());
+        let expected =
+            RpcParameter::new(None, StatusFlags::NONE, SqlType::NVarcharMax(Some(string)));
+        let actual = RpcParameter::new(None, StatusFlags::NONE, json);
+        let buffered = RpcParameter::new(None, StatusFlags::NONE, buffered_value);
+        let collation = SqlCollation::default();
+        let expected_bytes = serialized_rpc_parameter_wire_bytes(&expected, &collation).unwrap();
+        assert!(expected_bytes.len() > usize::try_from(length).unwrap());
+        assert_eq!(
+            serialized_rpc_parameter_wire_bytes(&actual, &collation).unwrap(),
+            expected_bytes
+        );
+        assert_eq!(
+            serialized_rpc_parameter_wire_bytes(&buffered, &collation).unwrap(),
+            expected_bytes
+        );
+    }
+
+    #[test]
+    fn json_tvp_rejects_invalid_binary_but_uses_ordinary_text_conversion() {
+        for bytes in [
+            &b"\xff"[..],
+            &b"\xe2"[..],
+            &b"\xed\xa0\x80"[..],
+            &b"\xf4\x90\x80\x80"[..],
+        ] {
+            let mut column = param(
+                SQL_C_BINARY,
+                bytes.as_ptr().cast_mut().cast(),
+                std::ptr::null_mut(),
+            );
+            column.sql_type = SQL_SS_JSON;
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            column.strlen_or_ind_ptr = &raw mut length;
+            column.octet_length_ptr = &raw mut length;
+            assert_eq!(
+                unsafe { bound_tvp_cell_to_value(&column, ClientEncoding::UTF8) },
+                Err(ParamBuildError::Value(ConvError::InvalidCharacterValue))
+            );
+            assert_eq!(
+                buffered_dae_to_value(&column, &mut bytes.to_vec(), false, ClientEncoding::UTF8),
+                Err(ParamBuildError::Value(ConvError::InvalidCharacterValue))
+            );
+        }
+        for bytes in [vec![b'{'], vec![b'{', 0, 0xff], vec![0x3d, 0xd8]] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            let mut column = param(SQL_C_WCHAR, bytes.as_ptr().cast_mut().cast(), &mut length);
+            column.sql_type = SQL_SS_JSON;
+            let expected = SqlType::NVarcharMax(Some(SqlString::new(
+                bytes[..bytes.len() & !1].to_vec(),
+                EncodingType::Utf16,
+            )));
+            assert_eq!(
+                unsafe { bound_tvp_cell_to_value(&column, ClientEncoding::UTF8) }.unwrap(),
+                expected
+            );
+            assert_eq!(
+                buffered_dae_to_value(&column, &mut bytes.clone(), false, ClientEncoding::UTF8)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+        let mut column = param(SQL_C_CHAR, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_SS_JSON;
+        for bytes in [b"{\"\xe2".as_slice(), b"\xff".as_slice()] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            column.parameter_value_ptr = bytes.as_ptr().cast_mut().cast();
+            column.strlen_or_ind_ptr = &raw mut length;
+            column.octet_length_ptr = &raw mut length;
+            let expected = SqlType::NVarcharMax(Some(SqlString::new(
+                String::from_utf8_lossy(bytes)
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                EncodingType::Utf16,
+            )));
+            assert_eq!(
+                unsafe { bound_tvp_cell_to_value(&column, ClientEncoding::UTF8) }.unwrap(),
+                expected
+            );
+            assert_eq!(
+                buffered_dae_to_value(&column, &mut bytes.to_vec(), false, ClientEncoding::UTF8)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+        column.c_type = SQL_C_BINARY;
+        assert!(
+            buffered_dae_to_value(
+                &column,
+                &mut b"{\"k\":".to_vec(),
+                false,
+                ClientEncoding::UTF8
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn json_tvp_cp932_substitutes_incomplete_text_and_preserves_internal_errors() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        let mut column = param(SQL_C_CHAR, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_SS_JSON;
+        let replacement = "\u{30fb}";
+        for (bytes, expected) in [
+            (b"\x82".as_slice(), replacement.to_owned()),
+            (
+                b"{\"k\":\"\x82\xa0\x82".as_slice(),
+                format!("{{\"k\":\"\u{3042}{replacement}"),
+            ),
+        ] {
+            let mut length = SqlLen::try_from(bytes.len()).unwrap();
+            column.parameter_value_ptr = bytes.as_ptr().cast_mut().cast();
+            column.strlen_or_ind_ptr = &raw mut length;
+            column.octet_length_ptr = &raw mut length;
+            let expected = SqlType::NVarcharMax(Some(SqlString::new(
+                expected.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                EncodingType::Utf16,
+            )));
+            assert_eq!(
+                unsafe { bound_tvp_cell_to_value(&column, encoding) }.unwrap(),
+                expected
+            );
+            assert_eq!(
+                buffered_dae_to_value(&column, &mut bytes.to_vec(), false, encoding)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+
+        let mut buffer = b"{\"k\":\"\x82\xa0\"}".to_vec();
+        let error = with_failure(Call::Decode, 0, || {
+            buffered_dae_to_value(&column, &mut buffer, false, encoding)
+        })
+        .unwrap_err();
+        assert_eq!(error, ParamBuildError::Value(ConvError::Internal));
+
+        let mut buffer = b"{\"k\":\"\x82\xa0\"}".to_vec();
+        assert_eq!(
+            buffered_dae_to_value(&column, &mut buffer, false, encoding)
+                .unwrap()
+                .0,
+            SqlType::NVarcharMax(Some(SqlString::new(
+                "{\"k\":\"\u{3042}\"}"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                EncodingType::Utf16,
+            )))
+        );
+    }
+
+    #[test]
+    fn tvp_numeric_normalization_truncates_and_checks_column_precision() {
+        let mut column = param(SQL_C_NUMERIC, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_NUMERIC;
+        column.column_size = 2;
+        column.decimal_digits = 0;
+        for (mantissa, expected) in [(120, 12), (124, 12), (125, 12), (-125, -12), (995, 99)] {
+            let value = SqlType::Numeric(Some(decimal_from_magnitude(mantissa, 3, 1).unwrap()));
+            let actual = normalize_tvp_cell(&column, value).unwrap();
+            assert_eq!(
+                actual,
+                SqlType::Numeric(Some(decimal_from_magnitude(expected, 2, 0).unwrap()))
+            );
+        }
+        let overflow = SqlType::Numeric(Some(decimal_from_magnitude(1005, 4, 1).unwrap()));
+        assert!(matches!(
+            normalize_tvp_cell(&column, overflow),
+            Err(ParamBuildError::Value(ConvError::OutOfRange))
+        ));
+        column.column_size = 5;
+        column.decimal_digits = 2;
+        let value = SqlType::Numeric(Some(decimal_from_magnitude(12, 2, 0).unwrap()));
+        assert_eq!(
+            normalize_tvp_cell(&column, value).unwrap(),
+            SqlType::Numeric(Some(decimal_from_magnitude(1200, 5, 2).unwrap()))
+        );
+    }
+
+    #[test]
+    fn tvp_numeric_bound_cells_truncate_from_application_scale() {
+        use crate::handles::desc::UdtNames;
+        use mssql_tds::test_client_support::rpc_parameter_value;
+
+        let mut source = numeric_struct(1235, 1, 1);
+        let mut indicator = std::mem::size_of::<SqlNumericStruct>() as SqlLen;
+        let mut column = param(SQL_C_NUMERIC, (&raw mut source).cast(), &mut indicator);
+        column.sql_type = SQL_DECIMAL;
+        column.column_size = 10;
+        column.decimal_digits = 2;
+        column.app_precision = 10;
+        column.app_scale = 3;
+
+        assert_eq!(
+            unsafe { bound_param_to_value(&column) }.unwrap().0,
+            SqlType::Decimal(Some(DecimalParts::new(true, 10, 2, 123)))
+        );
+
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut row_count: SqlLen = 1;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut row_count);
+        tvp.column_size = 1;
+        let rpc = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                Some(&names),
+                &[Some(column)],
+                0,
+                0,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        }
+        .unwrap();
+        let SqlType::Table(_, Some(data)) = rpc_parameter_value(&rpc).unwrap() else {
+            panic!("expected a materialized TVP");
+        };
+        assert_eq!(
+            data.rows,
+            vec![vec![SqlType::Decimal(Some(DecimalParts::new(
+                true, 10, 2, 123
+            )))]]
+        );
+        assert_eq!(source.scale, 3);
+    }
+
+    #[test]
+    fn tvp_numeric_dae_cells_truncate_from_application_scale() {
+        use crate::handles::desc::UdtNames;
+        use crate::handles::stmt::BufferedTvpCell;
+        use mssql_tds::test_client_support::rpc_parameter_value;
+
+        let source = numeric_struct(1235, 1, 1);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const source).cast::<u8>(),
+                std::mem::size_of::<SqlNumericStruct>(),
+            )
+        }
+        .to_vec();
+        let mut column = param(SQL_C_NUMERIC, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_DECIMAL;
+        column.column_size = 10;
+        column.decimal_digits = 2;
+        column.app_precision = 10;
+        column.app_scale = 3;
+        let mut cells = [BufferedTvpCell {
+            tvp_index: 0,
+            row_index: 0,
+            column_index: 0,
+            bytes,
+            is_null: false,
+            value: None,
+        }];
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+
+        let rpc = build_tvp_param_from_dae(
+            None,
+            Some(&names),
+            &[Some(column)],
+            0,
+            1,
+            &mut cells,
+            ClientEncoding::UTF8,
+        )
+        .unwrap();
+        let SqlType::Table(_, Some(data)) = rpc_parameter_value(&rpc).unwrap() else {
+            panic!("expected a materialized TVP");
+        };
+        assert_eq!(
+            data.rows,
+            vec![vec![SqlType::Decimal(Some(DecimalParts::new(
+                true, 10, 2, 123
+            )))]]
+        );
+    }
+
+    #[test]
+    fn tvp_numeric_bound_cells_reject_precision_overflow() {
+        use crate::handles::desc::UdtNames;
+
+        let mut source = numeric_struct(10005, 1, 3);
+        let mut indicator = std::mem::size_of::<SqlNumericStruct>() as SqlLen;
+        let mut column = param(SQL_C_NUMERIC, (&raw mut source).cast(), &mut indicator);
+        column.sql_type = SQL_DECIMAL;
+        column.column_size = 3;
+        column.decimal_digits = 2;
+        column.app_precision = 3;
+        column.app_scale = 3;
+
+        assert!(matches!(
+            unsafe { bound_tvp_cell_to_value(&column, ClientEncoding::UTF8) },
+            Err(ParamBuildError::Value(ConvError::OutOfRange))
+        ));
+
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut row_count: SqlLen = 1;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut row_count);
+        tvp.column_size = 1;
+        let result = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                Some(&names),
+                &[Some(column)],
+                0,
+                0,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        };
+        assert!(matches!(
+            result,
+            Err(ParamBuildError::TvpCellConversion {
+                row: 0,
+                column: 0,
+                diagnostic
+            }) if diagnostic.state == ERR_NUMERIC_OUT_OF_RANGE.state
+        ));
+    }
+
+    #[test]
+    fn tvp_numeric_dae_cells_reject_precision_overflow() {
+        use crate::handles::desc::UdtNames;
+        use crate::handles::stmt::BufferedTvpCell;
+
+        let source = numeric_struct(10005, 1, 3);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const source).cast::<u8>(),
+                std::mem::size_of::<SqlNumericStruct>(),
+            )
+        }
+        .to_vec();
+        let mut column = param(SQL_C_NUMERIC, std::ptr::null_mut(), std::ptr::null_mut());
+        column.sql_type = SQL_DECIMAL;
+        column.column_size = 3;
+        column.decimal_digits = 2;
+        column.app_precision = 3;
+        column.app_scale = 3;
+        let mut cells = [BufferedTvpCell {
+            tvp_index: 0,
+            row_index: 0,
+            column_index: 0,
+            bytes,
+            is_null: false,
+            value: None,
+        }];
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+
+        let result = build_tvp_param_from_dae(
+            None,
+            Some(&names),
+            &[Some(column)],
+            0,
+            1,
+            &mut cells,
+            ClientEncoding::UTF8,
+        );
+        assert!(matches!(
+            result,
+            Err(ParamBuildError::TvpCellConversion {
+                row: 0,
+                column: 0,
+                diagnostic
+            }) if diagnostic.state == ERR_NUMERIC_OUT_OF_RANGE.state
+        ));
+    }
+
+    #[test]
+    fn empty_dae_tvp_has_the_same_default_status_as_a_bound_empty_table() {
+        let names = crate::handles::desc::UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut count: SqlLen = 0;
+        let tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        let bound = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                Some(&names),
+                &[],
+                0,
+                0,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        }
+        .unwrap();
+        let dae =
+            build_tvp_param_from_dae(None, Some(&names), &[], 0, 0, &mut [], ClientEncoding::UTF8)
+                .unwrap();
+        use mssql_tds::test_client_support::{rpc_parameter_status, rpc_parameter_value};
+        assert_eq!(
+            rpc_parameter_status(&dae).bits(),
+            StatusFlags::DEFAULT_VALUE.bits()
+        );
+        assert_eq!(
+            rpc_parameter_status(&bound).bits(),
+            rpc_parameter_status(&dae).bits()
+        );
+        assert_eq!(
+            rpc_parameter_value(&bound).unwrap(),
+            rpc_parameter_value(&dae).unwrap()
+        );
+    }
+
+    #[test]
+    fn build_tvp_param_from_dae_assembles_buffered_cells() {
+        use crate::handles::desc::UdtNames;
+        use crate::handles::stmt::BufferedTvpCell;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let column = int_param(
+            SQL_C_SLONG,
+            SQL_INTEGER,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let mut cells = [BufferedTvpCell {
+            tvp_index: 0,
+            row_index: 0,
+            column_index: 0,
+            bytes: 42_i32.to_ne_bytes().to_vec(),
+            is_null: false,
+            value: None,
+        }];
+
+        let rpc = build_tvp_param_from_dae(
+            None,
+            Some(&names),
+            &[Some(column)],
+            0,
+            1,
+            &mut cells,
+            ClientEncoding::UTF8,
+        )
+        .unwrap();
+        match mssql_tds::test_client_support::rpc_parameter_value(&rpc).unwrap() {
+            SqlType::Table(_, Some(data)) => {
+                assert_eq!(data.rows, vec![vec![SqlType::Int(Some(42))]]);
+            }
+            other => panic!("expected a materialized TVP, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tvp_row_count_cannot_exceed_bound_capacity() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut count: SqlLen = 2;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        tvp.column_size = 1;
+        assert!(matches!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &tvp,
+                    Some(&names),
+                    &[],
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            },
+            Err(ParamBuildError::InvalidTvpRowCount)
+        ));
+    }
+
+    #[test]
+    fn materialized_tvp_builder_requires_dae_cells_to_be_staged() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut count: SqlLen = 1;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        tvp.column_size = 1;
+
+        let mut value = 42_i32;
+        let mut indicator = SQL_DATA_AT_EXEC;
+        let column = int_param(
+            SQL_C_SLONG,
+            SQL_INTEGER,
+            (&mut value as *mut i32).cast(),
+            &mut indicator,
+        );
+        assert!(matches!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &tvp,
+                    Some(&names),
+                    &[Some(column)],
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            },
+            Err(ParamBuildError::TvpColumnDataAtExec(0))
+        ));
+    }
+
+    #[test]
+    fn tvp_row_reservation_fails_without_aborting_for_extreme_counts() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+        let mut count = SqlLen::MAX;
+        let mut tvp = param(SQL_C_BINARY, std::ptr::null_mut(), &mut count);
+        tvp.column_size = SqlULen::MAX;
+        assert!(matches!(
+            unsafe {
+                build_tvp_param(
+                    None,
+                    &tvp,
+                    Some(&names),
+                    &[],
+                    0,
+                    0,
+                    SQL_BIND_BY_COLUMN,
+                    ClientEncoding::UTF8,
+                )
+            },
+            Err(ParamBuildError::MemoryAllocation)
+        ));
+    }
+
+    #[test]
+    fn tvp_bind_offset_applies_to_top_level_and_column_indicators_and_values() {
+        use crate::handles::desc::UdtNames;
+        let names = UdtNames {
+            tvp_type_name: "OrderList".into(),
+            ..Default::default()
+        };
+
+        let mut row_count_buffer = [0u8; 16];
+        unsafe {
+            row_count_buffer
+                .as_mut_ptr()
+                .add(4)
+                .cast::<SqlLen>()
+                .write_unaligned(1);
+        }
+        let mut tvp = param(
+            SQL_C_BINARY,
+            std::ptr::null_mut(),
+            row_count_buffer.as_mut_ptr().cast(),
+        );
+        tvp.column_size = 1;
+
+        let mut values = [10i32, 42];
+        let mut indicator_buffer = [0u8; 16];
+        unsafe {
+            indicator_buffer
+                .as_mut_ptr()
+                .add(4)
+                .cast::<SqlLen>()
+                .write_unaligned(0);
+        }
+        let mut column = int_param(
+            SQL_C_SLONG,
+            SQL_INTEGER,
+            values.as_mut_ptr().cast(),
+            indicator_buffer.as_mut_ptr().cast(),
+        );
+        column.buffer_length = size_of::<i32>() as SqlLen;
+
+        let rpc = unsafe {
+            build_tvp_param(
+                None,
+                &tvp,
+                Some(&names),
+                &[Some(column)],
+                4,
+                4,
+                SQL_BIND_BY_COLUMN,
+                ClientEncoding::UTF8,
+            )
+        }
+        .unwrap();
+        match mssql_tds::test_client_support::rpc_parameter_value(&rpc).unwrap() {
+            SqlType::Table(_, Some(data)) => {
+                assert_eq!(data.rows, vec![vec![SqlType::Int(Some(42))]]);
+            }
+            other => panic!("expected a materialized TVP, got {other:?}"),
         }
     }
 
@@ -3765,7 +6234,7 @@ mod tests {
             checked += 1;
             assert!(
                 !matches!(
-                    typed_null(sql_type, 10, 0),
+                    typed_null(sql_type, 10, 0, None),
                     Err(ParamBuildError::UnsupportedSqlType(_))
                 ),
                 "no typed NULL for supported SQL type {sql_type}"
@@ -3822,9 +6291,8 @@ mod tests {
         }
     }
 
-    /// Non-ASCII must survive the narrow path. `SqlString`'s UTF-8 decode
-    /// carries a TODO claiming UTF-16 decode "works better"; this pins that the
-    /// UTF-8 tag round-trips so the claim cannot silently become true.
+    /// Non-ASCII must survive the narrow path through `SqlString`'s UTF-8 tag,
+    /// which AB#47576 relies on when it drops the UTF-16 transcode.
     #[test]
     fn char_round_trips_non_ascii_utf8() {
         let mut buf: Vec<u8> = "caf\u{e9} \u{2615}\0".as_bytes().to_vec();
@@ -3907,19 +6375,19 @@ mod tests {
     #[test]
     fn dae_plan_covers_the_supported_c_types() {
         assert_eq!(
-            dae_plan(SQL_C_CHAR, SQL_VARCHAR),
+            dae_plan(SQL_C_CHAR, SQL_VARCHAR, None),
             Ok(DaePlan::Stream(StreamedSqlType::VarcharMax))
         );
         assert_eq!(
-            dae_plan(SQL_C_WCHAR, SQL_WVARCHAR),
+            dae_plan(SQL_C_WCHAR, SQL_WVARCHAR, None),
             Ok(DaePlan::Stream(StreamedSqlType::NVarcharMax))
         );
         assert_eq!(
-            dae_plan(SQL_C_BINARY, SQL_VARBINARY),
+            dae_plan(SQL_C_BINARY, SQL_VARBINARY, None),
             Ok(DaePlan::Stream(StreamedSqlType::VarBinaryMax))
         );
 
-        let err = dae_plan(SQL_C_LONG, SQL_VARCHAR).unwrap_err();
+        let err = dae_plan(SQL_C_LONG, SQL_VARCHAR, None).unwrap_err();
         assert!(matches!(err, ParamBuildError::UnsupportedCType(SQL_C_LONG)));
         assert_eq!(err.diag().state, ERR_PARAM_C_TYPE_NOT_IMPLEMENTED.state);
     }
@@ -3938,9 +6406,10 @@ mod tests {
             (SQL_C_WCHAR, SQL_WLONGVARCHAR),
             (SQL_C_BINARY, SQL_VARBINARY),
             (SQL_C_BINARY, SQL_LONGVARBINARY),
+            (SQL_C_WCHAR, SQL_SS_XML),
         ] {
             assert!(
-                matches!(dae_plan(c_type, sql_type), Ok(DaePlan::Stream(_))),
+                matches!(dae_plan(c_type, sql_type, None), Ok(DaePlan::Stream(_))),
                 "{c_type}/{sql_type} is PLP-framable and should stream"
             );
         }
@@ -3955,11 +6424,14 @@ mod tests {
             (SQL_C_CHAR, SQL_CHAR),
             (SQL_C_WCHAR, SQL_WCHAR),
             (SQL_C_BINARY, SQL_BINARY),
+            (SQL_C_BINARY, SQL_SS_XML),
+            (SQL_C_CHAR, SQL_SS_UDT),
+            (SQL_C_WCHAR, SQL_SS_UDT),
             (SQL_C_CHAR, SQL_INTEGER),
             (SQL_C_WCHAR, SQL_BIGINT),
         ] {
             assert_eq!(
-                dae_plan(c_type, sql_type),
+                dae_plan(c_type, sql_type, None),
                 Ok(DaePlan::Buffer),
                 "{c_type}/{sql_type} cannot be PLP-framed"
             );
@@ -3970,22 +6442,108 @@ mod tests {
     /// stays PLP; `ColumnSize` 0 is the `max` spelling and needs none.
     #[test]
     fn dae_streamed_declaration_narrows_only_a_bounded_parameter() {
-        assert_eq!(dae_streamed_declaration(SQL_VARCHAR, 0), Ok(None));
+        assert_eq!(dae_streamed_declaration(SQL_VARCHAR, 0, false), Ok(None));
         assert_eq!(
-            dae_streamed_declaration(SQL_VARCHAR, 10),
+            dae_streamed_declaration(SQL_VARCHAR, 10, false),
             Ok(Some(SqlType::Varchar(None, 10)))
         );
         assert_eq!(
-            dae_streamed_declaration(SQL_WVARCHAR, 10),
+            dae_streamed_declaration(SQL_WVARCHAR, 10, false),
             Ok(Some(SqlType::NVarchar(None, 10)))
         );
         assert_eq!(
-            dae_streamed_declaration(SQL_VARBINARY, 10),
+            dae_streamed_declaration(SQL_VARBINARY, 10, false),
             Ok(Some(SqlType::VarBinary(None, 10)))
         );
-        // `text`/`ntext`/`image` keep the `max` substitution they get on the
-        // materialized path (AB#47592).
-        assert_eq!(dae_streamed_declaration(SQL_LONGVARCHAR, 10), Ok(None));
+        for (sql_type, legacy) in [
+            (SQL_LONGVARCHAR, SqlType::Text(None)),
+            (SQL_WLONGVARCHAR, SqlType::NText(None)),
+            (SQL_LONGVARBINARY, SqlType::Image(None)),
+        ] {
+            assert_eq!(
+                dae_streamed_declaration(sql_type, 10, false),
+                Ok(Some(legacy))
+            );
+            assert_eq!(dae_streamed_declaration(sql_type, 10, true), Ok(None));
+        }
+    }
+
+    #[test]
+    fn long_as_max_controls_values_nulls_and_buffered_dae_without_changing_bounds() {
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+
+        for (sql_type, c_type, legacy, max, wire) in [
+            (
+                SQL_LONGVARCHAR,
+                SQL_C_CHAR,
+                "text",
+                "varchar(max)",
+                "VarcharMax",
+            ),
+            (
+                SQL_WLONGVARCHAR,
+                SQL_C_CHAR,
+                "ntext",
+                "nvarchar(max)",
+                "NVarcharMax",
+            ),
+            (
+                SQL_LONGVARBINARY,
+                SQL_C_BINARY,
+                "image",
+                "varbinary(max)",
+                "VarBinaryMax",
+            ),
+        ] {
+            for long_as_max in [false, true] {
+                let expected = if long_as_max { max } else { legacy };
+                for length in [3, 0, SQL_NULL_DATA] {
+                    let mut bytes = *b"abc";
+                    let mut indicator = length;
+                    let mut binding = param(c_type, bytes.as_mut_ptr().cast(), &mut indicator);
+                    binding.sql_type = sql_type;
+                    binding.column_size = 3;
+                    let (rpc, _) = unsafe {
+                        bound_param_to_rpc(Some("@P1".into()), &binding, None, long_as_max)
+                    }
+                    .unwrap();
+                    assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), expected);
+                    let data = if length == 0 {
+                        b"".as_slice()
+                    } else {
+                        b"abc".as_slice()
+                    };
+                    let (buffered, _) = buffered_dae_to_rpc(
+                        "@P1".into(),
+                        &binding,
+                        None,
+                        data,
+                        length == SQL_NULL_DATA,
+                        long_as_max,
+                    )
+                    .unwrap();
+                    assert_eq!(rpc_parameter_declaration(&buffered).unwrap(), expected);
+                    let framing = format!("{buffered:?}");
+                    assert!(
+                        framing.contains(&format!("Materialized({wire}(")),
+                        "buffered DAE must keep PLP framing: {framing}"
+                    );
+                }
+                let mut bytes = *b"abcd";
+                let mut indicator = 4;
+                let mut binding = param(c_type, bytes.as_mut_ptr().cast(), &mut indicator);
+                binding.sql_type = sql_type;
+                binding.column_size = 3;
+                assert!(matches!(
+                    unsafe { bound_param_to_rpc(None, &binding, None, long_as_max) },
+                    Err(ParamBuildError::StringTruncation)
+                ));
+                assert!(matches!(
+                    buffered_dae_to_rpc("@P1".into(), &binding, None, b"abcd", false, long_as_max),
+                    Err(ParamBuildError::StringTruncation)
+                ));
+            }
+        }
     }
 
     /// A UTF-8 sequence split across two chunks is reassembled rather than
@@ -3996,15 +6554,32 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
         // "caf" + the first byte of U+00E9.
-        let first = transcode.push(&mut carry, &[b'c', b'a', b'f', 0xC3]);
+        let first = transcode.push(&mut carry, &[b'c', b'a', b'f', 0xC3]).bytes;
         assert_eq!(
             first,
             b"c\0a\0f\0".to_vec(),
             "the partial byte is held back"
         );
-        let second = transcode.push(&mut carry, &[0xA9]);
+        let second = transcode.push(&mut carry, &[0xA9]).bytes;
         assert_eq!(second, vec![0xE9, 0x00], "the completed sequence follows");
-        assert!(transcode.finish(&mut carry).is_empty());
+        assert!(transcode.finish(&carry).bytes.is_empty());
+    }
+
+    /// Drives a whole streamed value through `transcode`, chunk by chunk, and
+    /// returns its wire bytes plus whether any chunk substituted a character.
+    fn run_transcode(transcode: &DaeTranscode, chunks: &[&[u8]]) -> (Vec<u8>, bool) {
+        let mut carry = Vec::new();
+        let mut out = Vec::new();
+        let mut had_loss = false;
+        for chunk in chunks {
+            let pushed = transcode.push(&mut carry, chunk);
+            had_loss |= pushed.had_loss;
+            out.extend(pushed.bytes);
+        }
+        let tail = transcode.finish(&carry);
+        had_loss |= tail.had_loss;
+        out.extend(tail.bytes);
+        (out, had_loss)
     }
 
     /// Every UTF-8 sequence width can straddle a boundary, including a 4-byte
@@ -4013,17 +6588,25 @@ mod tests {
     fn transcode_carries_every_utf8_sequence_width() {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         for split in 1..4 {
-            let mut carry = Vec::new();
             // U+1F600, four bytes, one surrogate pair.
             let full = "\u{1F600}".as_bytes();
-            let mut out = transcode.push(&mut carry, &full[..split]);
-            out.extend(transcode.push(&mut carry, &full[split..]));
-            out.extend(transcode.finish(&mut carry));
+            let (out, _) = run_transcode(&transcode, &[&full[..split], &full[split..]]);
             assert_eq!(
                 out,
                 vec![0x3D, 0xD8, 0x00, 0xDE],
                 "split after {split} byte(s)"
             );
+        }
+    }
+
+    #[test]
+    fn transcode_does_not_carry_invalid_utf8_prefixes() {
+        let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
+        for prefix in [[0xF0, 0x80], [0xED, 0xA0]] {
+            let mut carry = Vec::new();
+            let output = transcode.push(&mut carry, &prefix).bytes;
+            assert!(carry.is_empty(), "invalid prefix must not be carried");
+            assert_eq!(output, vec![0xFD, 0xFF, 0xFD, 0xFF]);
         }
     }
 
@@ -4039,20 +6622,21 @@ mod tests {
         let transcode = DaeTranscode::new(SQL_C_WCHAR, SQL_VARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
         // U+00E9 as UTF-16LE, split between its two bytes.
-        assert!(transcode.push(&mut carry, &[0xE9]).is_empty());
-        assert_eq!(transcode.push(&mut carry, &[0x00]), vec![0xE9]);
-        assert!(transcode.finish(&mut carry).is_empty());
+        assert!(transcode.push(&mut carry, &[0xE9]).bytes.is_empty());
+        assert_eq!(transcode.push(&mut carry, &[0x00]).bytes, vec![0xE9]);
+        assert!(transcode.finish(&carry).bytes.is_empty());
 
-        // A surrogate pair, whole and then split at every offset.
+        // A surrogate pair, whole and then split at every offset. U+1F600 has
+        // no representation in this collation's code page, so every split must
+        // produce the same substitution *and* the same loss verdict
+        // (AB#47598) rather than one of them slipping through unreported.
+        // Two bytes, not one: the substitute is per UTF-16 code unit, matching
+        // `WideCharToMultiByte` and the engine.
         let pair = [0x3D, 0xD8, 0x00, 0xDE];
-        let mut whole_carry = Vec::new();
-        let whole = transcode.push(&mut whole_carry, &pair);
-        assert!(transcode.finish(&mut whole_carry).is_empty());
+        let whole = run_transcode(&transcode, &[&pair]);
+        assert_eq!(whole, (b"??".to_vec(), true));
         for split in 1..pair.len() {
-            let mut carry = Vec::new();
-            let mut out = transcode.push(&mut carry, &pair[..split]);
-            out.extend(transcode.push(&mut carry, &pair[split..]));
-            out.extend(transcode.finish(&mut carry));
+            let out = run_transcode(&transcode, &[&pair[..split], &pair[split..]]);
             assert_eq!(out, whole, "split after {split} byte(s) changed the value");
         }
     }
@@ -4063,8 +6647,53 @@ mod tests {
     fn transcode_flushes_a_truncated_tail_as_a_replacement() {
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, SqlCollation::default());
         let mut carry = Vec::new();
-        assert!(transcode.push(&mut carry, &[0xC3]).is_empty());
-        assert_eq!(transcode.finish(&mut carry), vec![0xFD, 0xFF], "U+FFFD");
+        assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
+        assert_eq!(transcode.finish(&carry).bytes, vec![0xFD, 0xFF], "U+FFFD");
+    }
+
+    /// The same truncated tail against a *narrow* target is the one
+    /// substitution site nothing else reaches: every other narrow test feeds
+    /// whole characters through `push`, leaving the carry empty by the time
+    /// `finish` runs, and the sibling test above targets `SQL_WVARCHAR`, where
+    /// U+FFFD is representable and `finish` reports no loss.
+    ///
+    /// Pins `finish`'s verdict only. It does *not* pin `SQLParamData`'s
+    /// `note_code_page_conversion_loss` call on the tail — deleting that line
+    /// leaves this green, since this drives the helper directly. The
+    /// entry-point half is `DataAtExecutionTruncatedTailWarnsWhenAsked` in the
+    /// e2e suite (AB#47598).
+    #[test]
+    fn transcode_reports_loss_when_flushing_a_truncated_tail_to_a_narrow_target() {
+        let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
+        let mut carry = Vec::new();
+        assert!(transcode.push(&mut carry, &[0xC3]).bytes.is_empty());
+        let tail = transcode.finish(&carry);
+        assert_eq!(tail.bytes, b"?", "U+FFFD has no CP1252 representation");
+        assert!(tail.had_loss);
+    }
+
+    /// A streamed chunk carrying a character the target collation cannot
+    /// represent is substituted with `?` -- not the numeric character reference
+    /// `encoding_rs` would emit -- and reports the loss, which the caller hands
+    /// to the connection for the statement to report (AB#47598).
+    #[test]
+    fn transcode_substitutes_a_chunk_the_narrow_target_cannot_represent() {
+        let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
+        assert_eq!(
+            run_transcode(&transcode, &["caf\u{65e5}".as_bytes()]),
+            (b"caf?".to_vec(), true)
+        );
+    }
+
+    /// A chunk that encodes cleanly reports no loss, or every streamed
+    /// statement would warn once the attribute is on.
+    #[test]
+    fn transcode_reports_no_loss_for_a_representable_chunk() {
+        let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
+        assert_eq!(
+            run_transcode(&transcode, &["caf\u{e9}".as_bytes()]),
+            (b"caf\xe9".to_vec(), false)
+        );
     }
 
     /// A pairing whose buffer bytes are already the wire's bytes copies rather
@@ -4073,9 +6702,12 @@ mod tests {
     fn transcode_passes_matching_encodings_through() {
         let collation = SqlCollation::default();
         assert!(DaeTranscode::new(SQL_C_BINARY, SQL_VARBINARY, collation).is_passthrough());
+        assert!(DaeTranscode::new(SQL_C_BINARY, SQL_SS_UDT, collation).is_passthrough());
         assert!(DaeTranscode::new(SQL_C_WCHAR, SQL_WVARCHAR, collation).is_passthrough());
+        assert!(DaeTranscode::new(SQL_C_WCHAR, SQL_SS_XML, collation).is_passthrough());
         // A narrow buffer into a wide target always re-encodes.
         assert!(!DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, collation).is_passthrough());
+        assert!(!DaeTranscode::new(SQL_C_CHAR, SQL_SS_XML, collation).is_passthrough());
     }
 
     /// `ColumnSize` bounds a streamed parameter as the chunks arrive, rather
@@ -4094,12 +6726,11 @@ mod tests {
         assert_eq!(limit.bound, DaeBound::Bytes(2));
         assert_eq!(limit.pad_unit, [0u8]);
 
-        // A narrow character buffer is measured in the UTF-16 units the
-        // materialized path uses, not in its UTF-8 bytes.
+        // A narrow target is measured after transcoding into wire bytes.
         let limit = dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 4)
             .unwrap()
             .expect("a bounded varchar is limited");
-        assert_eq!(limit.bound, DaeBound::Utf16Units(4));
+        assert_eq!(limit.bound, DaeBound::EncodedBytes(4));
         assert_eq!(limit.pad_unit, *b" ");
 
         // Four characters of nvarchar are eight bytes of SQL_C_WCHAR buffer.
@@ -4144,7 +6775,7 @@ mod tests {
         let limit = dae_length_limit(SQL_C_CHAR, SQL_LONGVARCHAR, 3)
             .unwrap()
             .expect("text is bounded by ColumnSize");
-        assert_eq!(limit.bound, DaeBound::Utf16Units(3));
+        assert_eq!(limit.bound, DaeBound::EncodedBytes(3));
     }
 
     /// A zero `ColumnSize` is the `max` spelling for the variable-width types
@@ -4217,44 +6848,37 @@ mod tests {
         );
     }
 
-    /// A `SQL_C_CHAR` buffer holds UTF-8, so its bytes are not its units. The
-    /// materialized path measures every character input in UTF-16 units
-    /// (`trim_blank_overflow`), and counting bytes here instead would reject a
-    /// value the same binding materialized accepts -- one non-ASCII character
-    /// against `varchar(1)` is two bytes but one unit.
+    /// A narrow target is bounded by its encoded wire bytes.
     #[test]
-    fn dae_limit_fit_measures_a_narrow_buffer_in_utf16_units() {
+    fn dae_limit_fit_measures_encoded_narrow_bytes() {
         let limit = dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 1)
             .unwrap()
             .unwrap();
-        // U+00E9, two UTF-8 bytes, one UTF-16 unit: it fits `varchar(1)`.
-        assert_eq!(limit.fit("é".as_bytes(), 0).unwrap(), ("é".as_bytes(), 1));
+        assert_eq!(limit.fit(&[0xE9], 0).unwrap(), (&[0xE9][..], 1));
+        assert_eq!(
+            limit.fit("é".as_bytes(), 0).unwrap_err(),
+            ParamBuildError::StringTruncation
+        );
 
         let limit = dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 4)
             .unwrap()
             .unwrap();
-        // Four characters, six bytes: a byte count would have rejected these.
-        assert_eq!(limit.fit("café".as_bytes(), 0).unwrap().1, 4);
-        // U+1D11E is four UTF-8 bytes and a surrogate pair, so it costs two of
-        // the four units, exactly as the materialized path counts it.
-        assert_eq!(limit.fit("𝄞ab".as_bytes(), 0).unwrap().1, 4);
+        assert_eq!(limit.fit(b"caf\xe9", 0).unwrap().1, 4);
+        assert_eq!(
+            limit.fit("café".as_bytes(), 0).unwrap_err(),
+            ParamBuildError::StringTruncation
+        );
     }
 
-    /// The unit count is taken from each byte on its own, so a character split
-    /// across two `SQLPutData` calls is counted once, at its lead, without the
-    /// limit carrying any decode state between chunks.
+    /// Split source characters are carried by `DaeTranscode`; the length limit
+    /// only sees completed encoded bytes.
     #[test]
-    fn dae_limit_fit_counts_a_split_character_once() {
+    fn encoded_dae_limit_needs_no_partial_source_units() {
         let limit = dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 2)
             .unwrap()
             .unwrap();
-        // "é" arrives as its lead byte and then its continuation byte.
-        let (_, first) = limit.fit(&[0xC3], 0).unwrap();
-        assert_eq!(first, 1, "the lead pays for the character");
-        let (_, second) = limit.fit(&[0xA9], first).unwrap();
-        assert_eq!(second, 0, "the continuation is already paid for");
-        // One unit consumed in total, so a second character still fits.
-        assert_eq!(limit.fit(b"z", first + second).unwrap().1, 1);
+        assert!(limit.requires_encoded_input());
+        assert!(!limit.carries_partial_units());
     }
 
     /// The pairings `park_dae_client` leaves without a transcode, so
@@ -4302,16 +6926,16 @@ mod tests {
             );
         }
 
-        // UTF-16 source against a narrow declaration: a unit is a fixed two
-        // bytes, so the byte bound is exact.
+        // UTF-16 source against a narrow declaration is measured after
+        // transcoding, so its source width is irrelevant.
         for sql_type in [SQL_VARCHAR, SQL_CHAR, SQL_LONGVARCHAR] {
             assert_eq!(
                 dae_length_limit(SQL_C_WCHAR, sql_type, 10).unwrap(),
                 Some(DaeLengthLimit {
-                    bound: DaeBound::Bytes(20),
-                    pad_unit: &[b' ', 0],
+                    bound: DaeBound::EncodedBytes(10),
+                    pad_unit: b" ",
                 }),
-                "SQL_C_WCHAR -> {sql_type} bounds 10 units as 20 buffer bytes"
+                "SQL_C_WCHAR -> {sql_type} bounds 10 encoded bytes"
             );
         }
     }
@@ -4333,6 +6957,54 @@ mod tests {
                 "{c_type} -> {sql_type} counts different things on each side"
             );
         }
+    }
+
+    /// A buffered UDT is measured as its chunks arrive, not at close. Before
+    /// this, `same_unit` recognised only `SqlFamily::Binary`, so the bound went
+    /// unmeasured: a bounded UDT could accumulate without limit across
+    /// `SQLPutData` calls and only learn of the overflow at `SQLParamData`.
+    ///
+    /// A zero-only overflow is *trimmed* here, unlike the materialized path,
+    /// because msodbcsql is asymmetric between the two: `ValidatePutDataLength`
+    /// routes a UDT through its `IsSQLBinary` arm and calls
+    /// `CheckTrailingZeros` (`sqlccmd.cpp:11192-11215`), where `ParamToSQLType`
+    /// has no such call for `SQL_UDT_MAPPED` (`sqlcfunc.cpp:2681-2696`).
+    #[test]
+    fn dae_limit_measures_a_bounded_udt() {
+        let limit = dae_length_limit(SQL_C_BINARY, SQL_SS_UDT, 3)
+            .unwrap()
+            .expect("a bounded UDT must be measurable per chunk");
+        assert_eq!(limit.bound, DaeBound::Bytes(3));
+
+        // Within the declaration.
+        assert_eq!(limit.fit(&[1, 2, 3], 0).unwrap().0, &[1, 2, 3]);
+        // One byte past it, reported on this call rather than at close.
+        assert_eq!(
+            limit.fit(&[1, 2, 3, 4], 0).unwrap_err(),
+            ParamBuildError::StringTruncation
+        );
+        // Zero padding past it is trimmed, matching the reference's DAE arm.
+        assert_eq!(limit.fit(&[1, 2, 3, 0], 0).unwrap().0, &[1, 2, 3]);
+        // The bound is against the accumulated total, not the chunk alone.
+        assert_eq!(
+            limit.fit(&[4], 3).unwrap_err(),
+            ParamBuildError::StringTruncation
+        );
+
+        // `SQL_SS_LENGTH_UNLIMITED` leaves it unbounded, as on the
+        // materialized path.
+        assert_eq!(dae_length_limit(SQL_C_BINARY, SQL_SS_UDT, 0).unwrap(), None);
+
+        // The declaration is still capped at `SQL_PREC_UDT`, which matters
+        // because `SQL_DESC_LENGTH` can be written straight onto the IPD
+        // without passing `parameter_column_size_is_valid`.
+        assert_eq!(
+            dae_length_limit(SQL_C_BINARY, SQL_SS_UDT, 20_000)
+                .unwrap()
+                .expect("still bounded")
+                .bound,
+            DaeBound::Bytes(8000)
+        );
     }
 
     /// Once the budget is spent every later chunk must be padding, and the
@@ -4474,7 +7146,7 @@ mod tests {
             (SQL_C_CHAR, SQL_VARBINARY),
         ] {
             assert!(
-                matches!(dae_plan(c_type, sql_type), Ok(DaePlan::Stream(_))),
+                matches!(dae_plan(c_type, sql_type, None), Ok(DaePlan::Stream(_))),
                 "{c_type} -> {sql_type} should stream"
             );
         }
@@ -4488,16 +7160,16 @@ mod tests {
             (SQL_C_WCHAR, SQL_BIGINT),
         ] {
             assert_eq!(
-                dae_plan(c_type, sql_type),
+                dae_plan(c_type, sql_type, None),
                 Ok(DaePlan::Buffer),
                 "{c_type} -> {sql_type} should buffer"
             );
         }
 
-        // An unsupported wire type is still refused, since no conversion exists
-        // for it on either path.
-        let err = dae_plan(SQL_C_CHAR, SQL_SS_VECTOR).unwrap_err();
-        assert_eq!(err.diag().state, ERR_PARAM_SQL_TYPE_NOT_IMPLEMENTED.state);
+        assert_eq!(
+            dae_plan(SQL_C_CHAR, SQL_SS_VECTOR, None),
+            Ok(DaePlan::Buffer)
+        );
     }
 
     /// The pairing this driver used to reject with `HYC00`: a wide C type
@@ -4517,7 +7189,7 @@ mod tests {
             (SQL_C_CHAR, SQL_WLONGVARCHAR, StreamedSqlType::NVarcharMax),
         ] {
             assert_eq!(
-                dae_plan(c_type, sql_type),
+                dae_plan(c_type, sql_type, None),
                 Ok(DaePlan::Stream(streamed)),
                 "{c_type} -> {sql_type}"
             );
@@ -4538,18 +7210,16 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let transcode = DaeTranscode::new(SQL_C_WCHAR, SQL_VARCHAR, utf8_collation());
-        let mut carry = Vec::new();
-        let mut narrow = transcode.push(&mut carry, &wide_bytes);
-        narrow.extend(transcode.finish(&mut carry));
+        let narrow = run_transcode(&transcode, &[&wide_bytes]).0;
         assert_eq!(String::from_utf8(narrow).unwrap(), "caf\u{e9}");
 
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_WVARCHAR, utf8_collation());
-        let mut carry = Vec::new();
-        let mut wide = transcode.push(&mut carry, "caf\u{e9}".as_bytes());
-        wide.extend(transcode.finish(&mut carry));
+        let wide = run_transcode(&transcode, &["caf\u{e9}".as_bytes()]).0;
         let wide_units: Vec<u16> = wide
-            .chunks_exact(2)
-            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_le_bytes(*p))
             .collect();
         assert_eq!(String::from_utf16(&wide_units).unwrap(), "caf\u{e9}");
     }
@@ -4567,17 +7237,13 @@ mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         let transcode = DaeTranscode::new(SQL_C_WCHAR, SQL_VARCHAR, windows_1252_collation());
-        let mut carry = Vec::new();
-        let mut narrow = transcode.push(&mut carry, &wide_bytes);
-        narrow.extend(transcode.finish(&mut carry));
+        let narrow = run_transcode(&transcode, &[&wide_bytes]).0;
         assert_eq!(narrow, b"caf\xe9");
 
         // Same for a narrow C buffer: `SQL_C_CHAR` is UTF-8 by this driver's
         // convention, which is not a wire encoding.
         let transcode = DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, windows_1252_collation());
-        let mut carry = Vec::new();
-        let mut narrow = transcode.push(&mut carry, "caf\u{e9}".as_bytes());
-        narrow.extend(transcode.finish(&mut carry));
+        let narrow = run_transcode(&transcode, &["caf\u{e9}".as_bytes()]).0;
         assert_eq!(narrow, b"caf\xe9");
     }
 
@@ -4660,9 +7326,8 @@ mod tests {
         let value = convert_binary(SQL_VARBINARY, 0, &[1, 2]).unwrap();
         assert_eq!(value, SqlType::VarBinaryMax(Some(vec![1, 2])));
 
-        // `image` has no declared length; AB#47592 sends it as `max`.
         let value = convert_binary(SQL_LONGVARBINARY, 16, &[1, 2]).unwrap();
-        assert_eq!(value, SqlType::VarBinaryMax(Some(vec![1, 2])));
+        assert_eq!(value, SqlType::Image(Some(vec![1, 2])));
     }
 
     /// Overflow that is entirely `0x00` is padding and is dropped silently -
@@ -4680,7 +7345,7 @@ mod tests {
         // enforced bound is not, so the trim has to be asserted separately from
         // the declaration.
         let value = convert_binary(SQL_LONGVARBINARY, 2, &[1, 2, 0, 0]).unwrap();
-        assert_eq!(value, SqlType::VarBinaryMax(Some(vec![1, 2])));
+        assert_eq!(value, SqlType::Image(Some(vec![1, 2])));
     }
 
     /// Any non-zero byte past the declared length is data, so it is `22001`
@@ -4749,7 +7414,7 @@ mod tests {
         assert_eq!(value, SqlType::VarBinary(Some(Vec::new()), 4));
 
         let value = convert_binary(SQL_LONGVARBINARY, 0, &[]).unwrap();
-        assert_eq!(value, SqlType::VarBinaryMax(Some(Vec::new())));
+        assert_eq!(value, SqlType::Image(Some(Vec::new())));
     }
 
     /// `ColumnSize` past the non-`max` bound widens to `max` here, matching
@@ -4818,10 +7483,10 @@ mod tests {
         let cases: &[(SqlSmallInt, SqlType)] = &[
             (SQL_CHAR, SqlType::Char(None, 8)),
             (SQL_VARCHAR, SqlType::Varchar(None, 8)),
-            (SQL_LONGVARCHAR, SqlType::VarcharMax(None)),
+            (SQL_LONGVARCHAR, SqlType::Text(None)),
             (SQL_WCHAR, SqlType::NChar(None, 8)),
             (SQL_WVARCHAR, SqlType::NVarchar(None, 8)),
-            (SQL_WLONGVARCHAR, SqlType::NVarcharMax(None)),
+            (SQL_WLONGVARCHAR, SqlType::NText(None)),
         ];
         for c_type in [SQL_C_CHAR, SQL_C_WCHAR] {
             for (sql_type, expected) in cases {
@@ -4928,11 +7593,8 @@ mod tests {
         }
     }
 
-    /// An astral character is two UTF-16 units and four UTF-8 bytes, so a wide
-    /// source measured against a narrow target passes at two units and ships
-    /// four bytes. Harmless under a single-byte collation, which cannot encode
-    /// it anyway, but on a `_UTF8` database the value the server sizes is twice
-    /// what was validated (AB#47584).
+    /// The early conversion check uses UTF-16 units. RPC preflight later
+    /// applies the narrow target's exact collation-byte bound.
     #[test]
     fn an_astral_char_costs_two_units_but_four_bytes() {
         let emoji = "\u{1F600}";
@@ -4949,16 +7611,14 @@ mod tests {
         );
     }
 
-    /// Malformed narrow input is repaired before it is measured, so the count
-    /// covers the U+FFFD it will become - but a value that fits in units can
-    /// still exceed the declared length in collation bytes, since each U+FFFD
-    /// occupies three. The narrow mirror of
-    /// `a_lone_surrogate_is_measured_before_repair` (AB#47584).
+    /// Malformed narrow input is repaired before the early unit check. RPC
+    /// preflight later measures the repaired value in collation bytes.
     #[test]
     fn invalid_utf8_at_the_limit_grows_past_it() {
         // Three bytes into a limit of three never reaches the measurement: the
         // byte-count short-circuit settles it, because no UTF-8 buffer yields
-        // more UTF-16 units than bytes. The growth still happens on the wire.
+        // more UTF-16 units than bytes. RPC preflight catches any encoded-byte
+        // growth before the value reaches the wire.
         let mut buf: Vec<u8> = vec![b'a', b'b', 0xFF];
         let mut ind: SqlLen = buf.len() as SqlLen;
         let mut p = param(SQL_C_CHAR, buf.as_mut_ptr() as *mut c_void, &mut ind);
@@ -5200,10 +7860,10 @@ mod tests {
         let cases: &[(SqlSmallInt, SqlType)] = &[
             (SQL_CHAR, SqlType::Char(None, 4)),
             (SQL_VARCHAR, SqlType::Varchar(None, 4)),
-            (SQL_LONGVARCHAR, SqlType::VarcharMax(None)),
+            (SQL_LONGVARCHAR, SqlType::Text(None)),
             (SQL_WCHAR, SqlType::NChar(None, 4)),
             (SQL_WVARCHAR, SqlType::NVarchar(None, 4)),
-            (SQL_WLONGVARCHAR, SqlType::NVarcharMax(None)),
+            (SQL_WLONGVARCHAR, SqlType::NText(None)),
         ];
         for (sql_type, expected) in cases {
             let got = convert_int_to_char(SQL_C_SLONG, 12, *sql_type, 4).unwrap();
@@ -5406,12 +8066,24 @@ mod tests {
             convert_char(SQL_C_CHAR, SQL_INTEGER, 0, "-1.5E2").unwrap(),
             SqlType::Int(Some(-150))
         );
-        // An exponent past the `f64` range parses as infinity, which is an
-        // overflow rather than a syntax error.
-        assert_eq!(
-            convert_char(SQL_C_CHAR, SQL_BIGINT, 0, "1e400"),
-            Err(ParamBuildError::Value(ConvError::OutOfRange))
-        );
+        for c_type in [SQL_C_CHAR, SQL_C_WCHAR] {
+            assert_eq!(
+                convert_char(c_type, SQL_BIGINT, 0, "1e400"),
+                Err(ParamBuildError::Value(ConvError::OutOfRange))
+            );
+            for text in ["1e-999", "-1e-999"] {
+                let expected = if cfg!(windows) {
+                    Ok(SqlType::BigInt(Some(0)))
+                } else {
+                    Err(ParamBuildError::Value(ConvError::OutOfRange))
+                };
+                assert_eq!(convert_char(c_type, SQL_BIGINT, 0, text), expected);
+            }
+            assert_eq!(
+                convert_char(c_type, SQL_BIGINT, 0, "0e-999").unwrap(),
+                SqlType::BigInt(Some(0))
+            );
+        }
     }
 
     /// The wide arm decodes UTF-16 rather than narrowing through the ANSI code
@@ -5688,7 +8360,8 @@ mod tests {
             p.column_size = 8;
             p.buffer_length = 8;
             assert!(unsafe { data_at_exec_indicator(&p) }.is_none());
-            let (rpc, outcome) = unsafe { bound_param_to_rpc(Some("@P1".into()), &p) }.unwrap();
+            let (rpc, outcome) =
+                unsafe { bound_param_to_rpc(Some("@P1".into()), &p, None, false) }.unwrap();
             assert!(
                 mssql_tds::test_client_support::rpc_parameter_status(&rpc)
                     .contains(StatusFlags::BY_REF_VALUE)
@@ -5720,7 +8393,7 @@ mod tests {
                 let mut p = param(SQL_C_CHAR, value.as_mut_ptr().cast(), &mut length);
                 p.input_output_type = direction;
                 p.sql_type = SQL_INTEGER;
-                let (rpc, _) = unsafe { bound_param_to_rpc(name, &p) }.unwrap();
+                let (rpc, _) = unsafe { bound_param_to_rpc(name, &p, None, false) }.unwrap();
                 assert_eq!(
                     rpc_parameter_status(&rpc).bits(),
                     expected.bits(),
@@ -5742,7 +8415,7 @@ mod tests {
             p.decimal_digits = 3;
             assert!(unsafe { data_at_exec_indicator(&p) }.is_none());
             let ((value, metadata), outcome) =
-                unsafe { bound_param_to_value_with_outcome(&p) }.unwrap();
+                unsafe { bound_param_to_value_with_outcome(&p, None) }.unwrap();
             assert!(matches!(value, SqlType::Decimal(None)));
             assert_eq!(metadata.unwrap().precision, Some(12));
             assert_eq!(metadata.unwrap().scale, Some(3));
@@ -5757,15 +8430,13 @@ mod tests {
         ));
     }
 
-    /// `SQL_C_SS_VECTOR` is a real ODBC C type with no matrix row yet
-    /// (AB#47790), so it is the one that still reaches this backstop.
     #[test]
     fn unsupported_c_type_is_rejected() {
         let mut ind: SqlLen = 4;
         let mut val: [u8; 8] = [0; 8];
-        let p = param(SQL_C_SS_VECTOR, val.as_mut_ptr() as *mut c_void, &mut ind);
+        let p = param(12345, val.as_mut_ptr() as *mut c_void, &mut ind);
         let err = unsafe { bound_param_to_value(&p) }.unwrap_err();
-        assert_eq!(err, ParamBuildError::UnsupportedCType(SQL_C_SS_VECTOR));
+        assert_eq!(err, ParamBuildError::UnsupportedCType(12345));
     }
 
     #[test]
@@ -5816,13 +8487,282 @@ mod tests {
         assert!(matches!(value, SqlType::NVarcharMax(None)));
     }
 
+    /// A UDT binding with no `SQL_CA_SS_UDT_TYPE_NAME` cannot be declared: the
+    /// server resolves the type from the name, so there is nothing to send.
+    /// msodbcsql refuses the same binding before execute.
     #[test]
-    fn null_indicator_unsupported_sql_type_is_rejected() {
+    fn a_udt_without_a_type_name_is_rejected() {
         let mut ind: SqlLen = SQL_NULL_DATA;
         let mut p = param(SQL_C_CHAR, std::ptr::null_mut(), &mut ind);
         p.sql_type = SQL_SS_UDT;
         let err = unsafe { bound_param_to_value(&p) }.unwrap_err();
-        assert_eq!(err, ParamBuildError::UnsupportedSqlType(SQL_SS_UDT));
+        assert_eq!(err, ParamBuildError::MissingUdtTypeName);
+    }
+
+    fn udt_binding(type_name: &str, catalog: &str, schema: &str) -> Option<Box<UdtNames>> {
+        Some(Box::new(UdtNames {
+            catalog: catalog.to_string(),
+            schema: schema.to_string(),
+            type_name: type_name.to_string(),
+            tvp_type_name: String::new(),
+            assembly_type_name: String::new(),
+        }))
+    }
+
+    /// The payload reaches the wire untouched: a UDT's bytes are its own
+    /// serialized form, so there is nothing to convert, only to name.
+    #[test]
+    fn a_udt_passes_its_payload_through_unchanged() {
+        let mut bytes = vec![0x01u8, 0x02, 0xFE];
+        let mut ind: SqlLen = 3;
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_UDT;
+        let names = udt_binding("hierarchyid", "", "");
+
+        let (value, _) = unsafe { bound_param_to_value_named(&p, names.as_deref()) }.unwrap();
+        match value {
+            SqlType::Udt(name, Some(payload)) => {
+                assert_eq!(payload, vec![0x01, 0x02, 0xFE]);
+                assert_eq!(name.type_name, "hierarchyid");
+                assert_eq!(name.db_name, None);
+                assert_eq!(name.schema_name, None);
+            }
+            other => panic!("expected a UDT, got {other:?}"),
+        }
+    }
+
+    /// A character buffer does not reach a UDT: msodbcsql hex-decodes one,
+    /// two characters to the byte, rather than passing it through, so
+    /// admitting the row while sending the buffer verbatim would put different
+    /// bytes on the wire for the same binding. Refused past the bind gate the
+    /// same way, via the `_ =>` unsupported-conversion arm.
+    ///
+    /// Source reading only - see the citation chain on the `SqlFamily::Udt`
+    /// arm in `bound_param_to_value`. A measured retail run may turn this into
+    /// an implemented decode (AB#48815).
+    #[test]
+    fn a_character_buffer_does_not_reach_a_udt() {
+        for c_type in [SQL_C_WCHAR, SQL_C_CHAR] {
+            // UTF-16LE 'A' - even length so a wide read would be well-formed.
+            let mut bytes = vec![0x41u8, 0x00];
+            let mut ind: SqlLen = 2;
+            let mut p = param(c_type, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+            p.sql_type = SQL_SS_UDT;
+            let names = udt_binding("hierarchyid", "", "");
+
+            let err = unsafe { bound_param_to_value_named(&p, names.as_deref()) }.unwrap_err();
+            assert_eq!(err, ParamBuildError::ConversionNotImplemented, "{c_type}");
+        }
+    }
+
+    /// Catalog and schema are optional and only sent when the application set
+    /// them; an empty part is absent rather than an empty name.
+    #[test]
+    fn a_udt_carries_the_qualification_the_application_supplied() {
+        let mut bytes = vec![0u8];
+        let mut ind: SqlLen = 1;
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_UDT;
+        let names = udt_binding("Point", "mydb", "dbo");
+
+        let (value, _) = unsafe { bound_param_to_value_named(&p, names.as_deref()) }.unwrap();
+        match value {
+            SqlType::Udt(name, _) => {
+                assert_eq!(name.db_name.as_deref(), Some("mydb"));
+                assert_eq!(name.schema_name.as_deref(), Some("dbo"));
+                assert_eq!(name.type_name, "Point");
+            }
+            other => panic!("expected a UDT, got {other:?}"),
+        }
+    }
+
+    /// A NULL UDT still declares its type: the header carries the name whether
+    /// or not there is a payload.
+    #[test]
+    fn a_null_udt_still_names_its_type() {
+        let mut ind: SqlLen = SQL_NULL_DATA;
+        let mut p = param(SQL_C_BINARY, std::ptr::null_mut(), &mut ind);
+        p.sql_type = SQL_SS_UDT;
+        let names = udt_binding("hierarchyid", "", "");
+
+        let (value, _) = unsafe { bound_param_to_value_named(&p, names.as_deref()) }.unwrap();
+        match value {
+            SqlType::Udt(name, None) => assert_eq!(name.type_name, "hierarchyid"),
+            other => panic!("expected a NULL UDT, got {other:?}"),
+        }
+    }
+
+    /// A UDT streams through data-at-execution with its identity in `TYPE_INFO`.
+    #[test]
+    fn a_udt_supplied_at_execution_keeps_its_name() {
+        let names = udt_binding("hierarchyid", "", "dbo");
+
+        match dae_plan(SQL_C_BINARY, SQL_SS_UDT, names.as_deref()).unwrap() {
+            DaePlan::Stream(StreamedSqlType::Udt(name)) => {
+                assert_eq!(name.type_name, "hierarchyid");
+                assert_eq!(name.schema_name.as_deref(), Some("dbo"));
+            }
+            other => panic!("expected a streamed UDT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_streamed_udt_requires_its_type_name() {
+        assert_eq!(
+            dae_plan(SQL_C_BINARY, SQL_SS_UDT, None),
+            Err(ParamBuildError::MissingUdtTypeName)
+        );
+    }
+
+    /// A bounded `ColumnSize` bounds the payload: msodbcsql raises `22001`
+    /// when `cbData > min(cbColDef, SQL_PREC_UDT)` (`sqlcfunc.cpp:2681-2696`).
+    ///
+    /// The zero-overflow case is asserted too, and it is the one that is easy
+    /// to get wrong: the `varbinary` arm immediately above in the reference
+    /// trims a zero-only overflow via `CheckTrailingZeros`
+    /// (`sqlcfunc.cpp:2606-2616`), which is what `trim_zero_overflow` mirrors
+    /// here - but the UDT arm has no such call, so a zero-padded payload past
+    /// the declaration is refused rather than trimmed.
+    #[test]
+    fn a_udt_payload_past_a_bounded_column_size_is_refused() {
+        let names = udt_binding("hierarchyid", "", "");
+        for (payload, column_size, expected) in [
+            // Exactly at the declaration, and under it: both fit.
+            (vec![1u8, 2, 3], 3usize, true),
+            (vec![1u8, 2], 3, true),
+            // One byte past a bounded declaration.
+            (vec![1u8, 2, 3, 4], 3, false),
+            // Past it, but the overflow is zeros - trimmed for `varbinary`,
+            // refused for a UDT.
+            (vec![1u8, 2, 3, 0], 3, false),
+            // `SQL_SS_LENGTH_UNLIMITED`: no ceiling is applied at all.
+            (vec![1u8, 2, 3, 4], 0, true),
+            // Past `SQL_PREC_UDT` even though the declaration says otherwise.
+            // `SQLBindParameter` caps `ColumnSize` at 8000, but that is not the
+            // only way into `ipd.length`: `SQL_DESC_LENGTH` is writable on an
+            // IPD (`classify_field`) and `set_desc_field` stores it without
+            // consulting `parameter_column_size_is_valid`. The `min` is what
+            // keeps that route matching `min(cbColDef, SQL_PREC_UDT)`.
+            (vec![7u8; 9000], 20_000, false),
+        ] {
+            let mut bytes = payload.clone();
+            let mut ind: SqlLen = bytes.len() as SqlLen;
+            let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr().cast(), &mut ind);
+            p.sql_type = SQL_SS_UDT;
+            p.column_size = column_size;
+            let result = unsafe { bound_param_to_value_named(&p, names.as_deref()) };
+            if expected {
+                assert!(
+                    result.is_ok(),
+                    "payload {payload:?} with ColumnSize {column_size} should bind"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    ParamBuildError::StringTruncation,
+                    "payload {payload:?} with ColumnSize {column_size}"
+                );
+            }
+        }
+    }
+
+    /// Each parameter carries its own identity: msodbcsql sets
+    /// `SQL_CA_SS_UDT_TYPE_NAME` per IPD record, so two UDT parameters in one
+    /// statement must not share a name.
+    #[test]
+    fn each_udt_parameter_carries_its_own_type_name() {
+        let mut first_bytes = vec![1u8];
+        let mut second_bytes = vec![2u8];
+        let mut first_ind: SqlLen = 1;
+        let mut second_ind: SqlLen = 1;
+
+        let mut first = param(
+            SQL_C_BINARY,
+            first_bytes.as_mut_ptr() as *mut c_void,
+            &mut first_ind,
+        );
+        first.sql_type = SQL_SS_UDT;
+        let first_names = udt_binding("hierarchyid", "", "");
+
+        let mut second = param(
+            SQL_C_BINARY,
+            second_bytes.as_mut_ptr() as *mut c_void,
+            &mut second_ind,
+        );
+        second.sql_type = SQL_SS_UDT;
+        let second_names = udt_binding("Point", "mydb", "dbo");
+
+        let (first_value, _) =
+            unsafe { bound_param_to_value_named(&first, first_names.as_deref()) }.unwrap();
+        let (second_value, _) =
+            unsafe { bound_param_to_value_named(&second, second_names.as_deref()) }.unwrap();
+        match (first_value, second_value) {
+            (SqlType::Udt(a, _), SqlType::Udt(b, _)) => {
+                assert_eq!(a.type_name, "hierarchyid");
+                assert_eq!(a.db_name, None);
+                assert_eq!(b.type_name, "Point");
+                assert_eq!(b.db_name.as_deref(), Some("mydb"));
+            }
+            other => panic!("expected two UDTs, got {other:?}"),
+        }
+    }
+
+    /// A zero-length payload is a legal UDT value and distinct from NULL: the
+    /// header declares a present value of length zero.
+    #[test]
+    fn an_empty_udt_payload_is_not_null() {
+        let mut bytes = vec![0u8];
+        let mut ind: SqlLen = 0;
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_UDT;
+        let names = udt_binding("hierarchyid", "", "");
+
+        let (value, _) = unsafe { bound_param_to_value_named(&p, names.as_deref()) }.unwrap();
+        match value {
+            SqlType::Udt(_, Some(payload)) => assert!(payload.is_empty()),
+            other => panic!("expected an empty UDT payload, got {other:?}"),
+        }
+    }
+
+    /// msodbcsql binds a binary variant with an explicit `ColumnSize` - 16 for
+    /// a `SQL_SS_TIME2_STRUCT` in its own datetime suite - so the declared
+    /// inner length follows `ColumnSize` when the application states one,
+    /// rather than always landing on the ceiling.
+    #[test]
+    fn a_binary_variant_honours_an_explicit_column_size() {
+        let mut bytes = vec![0xABu8; 12];
+        let mut ind: SqlLen = 12;
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_VARIANT;
+        p.column_size = 16;
+
+        let (value, _) = unsafe { bound_param_to_value(&p) }.unwrap();
+        match value {
+            SqlType::Variant(inner) => assert!(
+                matches!(*inner, SqlType::VarBinary(Some(ref b), 16) if b.len() == 12),
+                "got {inner:?}"
+            ),
+            other => panic!("expected a Variant, got {other:?}"),
+        }
+    }
+
+    /// A zero-length binary variant is a present value, not NULL, and still
+    /// declares a usable inner length.
+    #[test]
+    fn an_empty_binary_variant_is_not_null() {
+        let mut bytes = vec![0u8];
+        let mut ind: SqlLen = 0;
+        let mut p = param(SQL_C_BINARY, bytes.as_mut_ptr() as *mut c_void, &mut ind);
+        p.sql_type = SQL_SS_VARIANT;
+
+        let (value, _) = unsafe { bound_param_to_value(&p) }.unwrap();
+        match value {
+            SqlType::Variant(inner) => assert!(
+                matches!(*inner, SqlType::VarBinary(Some(ref b), _) if b.is_empty()),
+                "got {inner:?}"
+            ),
+            other => panic!("expected a Variant, got {other:?}"),
+        }
     }
 
     /// A NULL is still declared with its SQL type, so a fixed-length one needs a
@@ -5893,7 +8833,7 @@ mod tests {
                     continue;
                 }
                 assert!(
-                    typed_null(sql_type, column_size, 0).is_ok(),
+                    typed_null(sql_type, column_size, 0, None).is_ok(),
                     "sql_type {sql_type}: bind accepts ColumnSize {column_size} \
                      but the declaration cannot be built"
                 );
@@ -6043,12 +8983,7 @@ mod tests {
                 -1,
                 ParamBuildError::InvalidDecimalDigits(-1),
             ),
-            (
-                SQL_SS_UDT,
-                0,
-                0,
-                ParamBuildError::UnsupportedSqlType(SQL_SS_UDT),
-            ),
+            (SQL_SS_UDT, 0, 0, ParamBuildError::MissingUdtTypeName),
         ];
         for &(sql_type, column_size, decimal_digits, expected) in cases {
             let mut ind: SqlLen = SQL_NULL_DATA;
@@ -6074,19 +9009,522 @@ mod tests {
             vector_metadata(header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE, 1).unwrap(),
             (3, VectorBaseType::Float16)
         );
-        // Too small for the header, and a payload that is not a whole number of
-        // elements, are both rejected.
+        // Too small for the header is rejected; a partial element rounds down,
+        // so 3 payload bytes are no element at all.
         assert_eq!(
             vector_metadata(1, 0).unwrap_err(),
-            ParamBuildError::InvalidParameterSize(1)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::BufferSize)
         );
+        for extra in 1..SQL_SS_VECTOR_ELEMENT_SIZE {
+            assert_eq!(
+                vector_metadata(header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE + extra, 0).unwrap(),
+                (3, VectorBaseType::Float32)
+            );
+        }
         assert_eq!(
             vector_metadata(header + 3, 0).unwrap_err(),
-            ParamBuildError::InvalidParameterSize(header + 3)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension)
         );
         assert_eq!(
             vector_metadata(header, 2).unwrap_err(),
-            ParamBuildError::InvalidDecimalDigits(2)
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::BaseType)
+        );
+        // msodbcsql truncates the size to 16 bits, so 65,564 declares
+        // vector(3) there; parity registry entry 51.
+        assert_eq!(
+            vector_metadata(65_536 + header + 3 * SQL_SS_VECTOR_ELEMENT_SIZE, 0).unwrap_err(),
+            ParamBuildError::Vector(crate::conversion::vector::VectorError::Dimension)
+        );
+    }
+
+    #[test]
+    fn vector_parameter_arrays_use_struct_stride_with_null_rows() {
+        use mssql_tds::test_client_support::rpc_parameter_value;
+        for c_type in [SQL_C_SS_VECTOR, SQL_C_BINARY] {
+            let mut values = [[1.0f32, -2.0], [99.0, 99.0], [3.5, 4.0]];
+            let mut headers = values.each_mut().map(|data| SqlSsVectorLayout {
+                dimensions: 2,
+                base_type: 1,
+                data: data.as_mut_ptr(),
+            });
+            let size = crate::conversion::vector::buffer_size(2);
+            let mut indicators = [size as SqlLen, SQL_NULL_DATA, size as SqlLen];
+            let mut binding = param(c_type, headers.as_mut_ptr().cast(), indicators.as_mut_ptr());
+            binding.sql_type = SQL_SS_VECTOR;
+            // A different shape from the structs: every row, the NULL included,
+            // must be declared from its struct, as msodbcsql does.
+            binding.column_size = crate::conversion::vector::buffer_size(3);
+            binding.decimal_digits = 0;
+            binding.buffer_length = size as SqlLen;
+            for (row, expected) in values.iter().enumerate() {
+                let positioned = binding.for_row(row, 0, SQL_BIND_BY_COLUMN).unwrap();
+                let (rpc, _) =
+                    unsafe { bound_param_to_rpc(None::<String>, &positioned, None, false) }
+                        .unwrap_or_else(|error| panic!("row {row}: {error:?}"));
+                let Ok(SqlType::Vector(value, dimensions, base)) = rpc_parameter_value(&rpc) else {
+                    panic!("expected vector parameter");
+                };
+                assert_eq!(
+                    (*dimensions, *base),
+                    (2, VectorBaseType::Float16),
+                    "row {row}"
+                );
+                if row == 1 {
+                    assert!(value.is_none());
+                } else {
+                    assert_eq!(value.as_ref().unwrap().as_f32(), Some(expected.as_slice()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_native_parameters_use_source_shape_and_typed_null_definition() {
+        use crate::api::odbc_types::SQL_C_DEFAULT;
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::{DbcHandle, DescHandle, OdbcVersion, handle_from_raw};
+        use crate::test_support::TestHandles;
+        for (c_type, subtype, base) in [
+            (SQL_C_DEFAULT, 0, VectorBaseType::Float32),
+            (SQL_C_SS_VECTOR, 1, VectorBaseType::Float16),
+            (SQL_C_BINARY, 1, VectorBaseType::Float16),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<DbcHandle>(h.dbc) }.publish_vector_version(2);
+            let mut values = [1.0f32, -2.0, 3.5];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 3,
+                base_type: subtype,
+                data: values.as_mut_ptr(),
+            };
+            let mut indicator = buffer_size(3) as SqlLen;
+            assert_eq!(
+                unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        c_type,
+                        SQL_SS_VECTOR,
+                        buffer_size(3),
+                        subtype as SqlSmallInt,
+                        (&raw mut header).cast(),
+                        indicator,
+                        &raw mut indicator,
+                    )
+                },
+                crate::api::odbc_types::SQL_SUCCESS
+            );
+            let apd = unsafe { handle_from_raw::<DescHandle>(h.apd()) };
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            let snapshots = BoundParam::all_from_descriptor_states(
+                &apd.inner.lock().unwrap(),
+                &ipd.inner.lock().unwrap(),
+                OdbcVersion::Odbc3_80,
+                false,
+            );
+            let binding = snapshots[0].as_ref().unwrap().param;
+            let (value, _) = unsafe { bound_param_to_value(&binding) }.unwrap();
+            match value {
+                SqlType::Vector(Some(value), dimensions, actual_base) => {
+                    assert_eq!(dimensions, 3);
+                    assert_eq!(actual_base, base);
+                    assert_eq!(value.as_f32(), Some(&values[..]));
+                }
+                _ => panic!("expected vector parameter"),
+            }
+            indicator = SQL_NULL_DATA;
+            assert!(matches!(
+                unsafe { bound_param_to_value(&binding) }.unwrap().0,
+                SqlType::Vector(None, 3, actual_base) if actual_base == base
+            ));
+            assert_eq!(indicator, SQL_NULL_DATA);
+        }
+    }
+
+    #[test]
+    fn null_pointer_vector_rpc_ignores_shape_but_dae_remains_typed() {
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        let mut indicator = SQL_NULL_DATA;
+        let mut binding = default_param(SQL_SS_VECTOR, &mut indicator);
+        binding.c_type = SQL_C_SS_VECTOR;
+        binding.parameter_value_ptr = std::ptr::null_mut();
+        for (size, subtype) in [(0, 0), (buffer_size(3), 0), (buffer_size(3), 7)] {
+            binding.column_size = size;
+            binding.decimal_digits = subtype;
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc("@P1".to_string(), &binding, None, false) }.unwrap();
+            assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), "varchar(max)");
+        }
+        binding.column_size = buffer_size(3);
+        for (subtype, declaration) in [(0, "vector(3)"), (1, "vector(3, float16)")] {
+            binding.decimal_digits = subtype;
+            let (rpc, _) =
+                buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
+            assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
+            let template =
+                unsafe { buffered_dae_template("@P1".to_string(), &binding, None, false) }.unwrap();
+            assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
+        }
+    }
+
+    #[test]
+    fn a_null_data_at_execution_vector_is_declared_from_column_size() {
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        for (c_type, base, declared) in [
+            (SQL_C_SS_VECTOR, 0, "vector(3)"),
+            (SQL_C_BINARY, 1, "vector(3, float16)"),
+        ] {
+            let mut token = [0u8; 4];
+            let mut indicator: SqlLen = SQL_DATA_AT_EXEC;
+            let binding = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type,
+                sql_type: SQL_SS_VECTOR,
+                column_size: buffer_size(3),
+                decimal_digits: base,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: token.as_mut_ptr().cast(),
+                buffer_length: 0,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            let (rpc, _) =
+                buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
+            assert_eq!(
+                rpc_parameter_declaration(&rpc).unwrap(),
+                declared,
+                "{c_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buffered_vector_template_never_reads_the_data_at_execution_token() {
+        use crate::conversion::vector::buffer_size;
+        let mut token = [0xFFu8; 32];
+        let mut indicator: SqlLen = SQL_DATA_AT_EXEC;
+        let param = BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: token.as_mut_ptr().cast(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: &raw mut indicator,
+            octet_length_ptr: &raw mut indicator,
+        };
+        assert!(unsafe { buffered_dae_template("@P1".to_string(), &param, None, false) }.is_ok());
+    }
+
+    /// msodbcsql declares a data-at-execution vector from `ColumnSize` and
+    /// refuses a `SQL_LEN_DATA_AT_EXEC(n)` that implies another dimension
+    /// (`sqlccmd.cpp:7704-7725`), comparing strictly below the offset.
+    #[test]
+    fn a_data_at_exec_vector_is_shaped_by_its_binding() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let mut binding = BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: std::ptr::null_mut(),
+            buffer_length: 0,
+            strlen_or_ind_ptr: std::ptr::null_mut(),
+            octet_length_ptr: std::ptr::null_mut(),
+        };
+        let len = |n: usize| SQL_LEN_DATA_AT_EXEC_OFFSET - n as SqlLen;
+        for (indicator, expected) in [
+            (SQL_DATA_AT_EXEC, Ok((3, VectorBaseType::Float32))),
+            (
+                SQL_LEN_DATA_AT_EXEC_OFFSET,
+                Ok((3, VectorBaseType::Float32)),
+            ),
+            (len(buffer_size(3)), Ok((3, VectorBaseType::Float32))),
+            (len(buffer_size(3) + 3), Ok((3, VectorBaseType::Float32))),
+            (len(buffer_size(4)), Err(VectorError::BufferSize)),
+            (len(10), Err(VectorError::BufferSize)),
+        ] {
+            let result = dae_vector_shape(&binding, indicator).map_err(|error| match error {
+                ParamBuildError::Vector(error) => error,
+                other => panic!("unexpected {other:?}"),
+            });
+            assert_eq!(result, expected, "indicator {indicator}");
+        }
+
+        let put = |dimensions: i16, base_type: i32| {
+            let mut bytes = vec![0u8; buffer_size(4)];
+            unsafe {
+                bytes
+                    .as_mut_ptr()
+                    .cast::<SqlSsVectorLayout>()
+                    .write_unaligned(SqlSsVectorLayout {
+                        dimensions,
+                        base_type,
+                        data: std::ptr::null_mut(),
+                    })
+            };
+            bytes.truncate(buffer_size(dimensions as usize));
+            bytes
+        };
+        for (buffer, expected) in [
+            (put(3, 0), Ok("vector(3)")),
+            (put(4, 0), Err(VectorError::BufferSize)),
+            (put(3, 1), Err(VectorError::BaseType)),
+        ] {
+            let result = buffered_dae_to_rpc("@P1".into(), &binding, None, &buffer, false, false)
+                .map(|(rpc, _)| {
+                    mssql_tds::test_client_support::rpc_parameter_declaration(&rpc).unwrap()
+                })
+                .map_err(|error| match error {
+                    ParamBuildError::Vector(error) => error,
+                    other => panic!("unexpected {other:?}"),
+                });
+            assert_eq!(result, expected.map(String::from));
+        }
+        binding.decimal_digits = 1;
+        assert!(
+            buffered_dae_to_rpc("@P1".into(), &binding, None, &put(3, 1), false, false).is_ok(),
+            "a FLOAT16 binding takes a FLOAT16 struct"
+        );
+    }
+
+    /// msodbcsql takes a data-at-execution vector's shape from `ColumnSize`
+    /// and never reads the bound struct (`sqlccmd.cpp:7698-7700`), for both
+    /// `SQL_DATA_AT_EXEC` and `SQL_LEN_DATA_AT_EXEC(n)`. The value pointer is
+    /// an application token there, so checking it as a struct against a
+    /// `BufferLength` of 0 would report `22027` instead.
+    #[test]
+    fn a_data_at_exec_vector_skips_the_struct_check() {
+        use crate::conversion::vector::buffer_size;
+        let mut token = SqlSsVectorLayout {
+            dimensions: 0,
+            base_type: 0,
+            data: std::ptr::null_mut(),
+        };
+        for indicator in [
+            SQL_DATA_AT_EXEC,
+            SQL_LEN_DATA_AT_EXEC_OFFSET,
+            SQL_LEN_DATA_AT_EXEC_OFFSET - 28,
+        ] {
+            let mut indicator = indicator;
+            let param = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type: SQL_C_SS_VECTOR,
+                sql_type: SQL_SS_VECTOR,
+                column_size: buffer_size(3),
+                decimal_digits: 0,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: (&raw mut token).cast(),
+                buffer_length: 0,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            assert!(
+                matches!(unsafe { vector_struct_shape(&param) }, Ok(None)),
+                "indicator {indicator}"
+            );
+            assert!(
+                matches!(
+                    unsafe { bound_param_to_rpc(Some("@P1".into()), &param, None, false) },
+                    Err(ParamBuildError::DataAtExecNotStaged)
+                ),
+                "indicator {indicator}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_vector_value_checks_buffer_length_before_its_shape() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        let mut values = [1.0f32; 3];
+        let data = values.as_mut_ptr();
+        // (dimensions, data, BufferLength, indicator, expected): msodbcsql
+        // compares `BufferLength` with the size the struct needs before it
+        // checks the dimension or the element array (`sqlccmd.cpp:7745-7773`).
+        let cases = [
+            (
+                0,
+                data,
+                buffer_size(3),
+                buffer_size(3),
+                Err(VectorError::BufferSize),
+            ),
+            (
+                3,
+                std::ptr::null_mut(),
+                buffer_size(3),
+                buffer_size(3),
+                Err(VectorError::BufferSize),
+            ),
+            (
+                0,
+                data,
+                buffer_size(0),
+                buffer_size(0),
+                Err(VectorError::Dimension),
+            ),
+            (
+                3,
+                data,
+                buffer_size(3),
+                buffer_size(2),
+                Err(VectorError::BufferSize),
+            ),
+            (3, data, buffer_size(3), buffer_size(3), Ok(())),
+        ];
+        for (dimensions, data, buffer_length, length, expected) in cases {
+            let mut header = SqlSsVectorLayout {
+                dimensions,
+                base_type: 0,
+                data,
+            };
+            let mut indicator = length as SqlLen;
+            let param = BoundParam {
+                input_output_type: SQL_PARAM_INPUT,
+                c_type: SQL_C_SS_VECTOR,
+                sql_type: SQL_SS_VECTOR,
+                column_size: 0,
+                decimal_digits: 0,
+                app_datetime_interval_code: None,
+                sql_datetime_interval_code: None,
+                app_precision: 0,
+                app_scale: 0,
+                parameter_value_ptr: (&raw mut header).cast(),
+                buffer_length: buffer_length as SqlLen,
+                strlen_or_ind_ptr: &raw mut indicator,
+                octet_length_ptr: &raw mut indicator,
+            };
+            let result = unsafe { bound_param_to_rpc(Some("@P1".into()), &param, None, false) }
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ParamBuildError::Vector(error) => error,
+                    other => panic!("unexpected {other:?}"),
+                });
+            assert_eq!(
+                result, expected,
+                "dimensions {dimensions}, BufferLength {buffer_length}, length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_vector_with_a_struct_is_declared_from_the_struct() {
+        use crate::conversion::vector::{VectorError, buffer_size};
+        use mssql_tds::test_client_support::rpc_parameter_declaration;
+        let mut values = [0.0f32; 4];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 1,
+            data: values.as_mut_ptr(),
+        };
+        let mut indicator: SqlLen = SQL_NULL_DATA;
+        let header_ptr = &raw mut header;
+        let indicator_ptr = &raw mut indicator;
+        let param = move |buffer_length: usize| BoundParam {
+            input_output_type: SQL_PARAM_INPUT,
+            c_type: SQL_C_SS_VECTOR,
+            sql_type: SQL_SS_VECTOR,
+            column_size: buffer_size(3),
+            decimal_digits: 0,
+            app_datetime_interval_code: None,
+            sql_datetime_interval_code: None,
+            app_precision: 0,
+            app_scale: 0,
+            parameter_value_ptr: header_ptr.cast(),
+            buffer_length: buffer_length as SqlLen,
+            strlen_or_ind_ptr: indicator_ptr,
+            octet_length_ptr: indicator_ptr,
+        };
+        let declare = |param: &BoundParam| unsafe {
+            match vector_struct_shape(param)? {
+                Some(value) => Ok(value),
+                None => typed_null(param.sql_type, param.column_size, 0, None).map(|v| v.0),
+            }
+        };
+        let shape = |result: Result<SqlType, ParamBuildError>| match result {
+            Ok(SqlType::Vector(None, dimensions, base)) => Ok((dimensions, base)),
+            Ok(other) => panic!("unexpected {other:?}"),
+            Err(ParamBuildError::Vector(error)) => Err(error),
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+
+        assert_eq!(
+            shape(declare(&param(buffer_size(4)))),
+            Ok((4, VectorBaseType::Float16))
+        );
+        for (column_size, decimal_digits) in [(0, 0), (17, 0), (buffer_size(4), 5)] {
+            let mut binding = param(buffer_size(4));
+            binding.column_size = column_size;
+            binding.decimal_digits = decimal_digits;
+            let (rpc, _) =
+                unsafe { bound_param_to_rpc(Some("@P1".into()), &binding, None, false) }.unwrap();
+            assert_eq!(
+                rpc_parameter_declaration(&rpc).unwrap(),
+                "vector(4, float16)",
+                "ColumnSize {column_size} / DecimalDigits {decimal_digits} are not read"
+            );
+        }
+        assert_eq!(
+            shape(declare(&param(buffer_size(3)))),
+            Err(VectorError::BufferSize)
+        );
+        let mut null_pointer = param(buffer_size(4));
+        null_pointer.parameter_value_ptr = std::ptr::null_mut();
+        assert_eq!(
+            shape(declare(&null_pointer)),
+            Ok((3, VectorBaseType::Float32)),
+            "a NULL value pointer keeps the ColumnSize shape"
+        );
+
+        unsafe { (*header_ptr).data = std::ptr::null_mut() };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Ok((4, VectorBaseType::Float16))
+        );
+        unsafe { (*header_ptr).dimensions = 0 };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::Dimension)
+        );
+        unsafe { (*header_ptr).dimensions = -1 };
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::Dimension),
+            "without an element array, msodbcsql's size check passes and the dimension fails"
+        );
+        unsafe { (*header_ptr).data = values.as_mut_ptr() };
+        assert_eq!(
+            shape(declare(&param(buffer_size(4)))),
+            Err(VectorError::BufferSize),
+            "with an element array, msodbcsql's size check fails first"
+        );
+        unsafe {
+            (*header_ptr).data = std::ptr::null_mut();
+            (*header_ptr).dimensions = 4;
+            (*header_ptr).base_type = 7;
+        }
+        assert_eq!(
+            shape(declare(&param(size_of::<SqlSsVectorLayout>()))),
+            Err(VectorError::BaseType)
         );
     }
 }

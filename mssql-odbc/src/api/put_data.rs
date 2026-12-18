@@ -8,20 +8,25 @@
 //! `SQLParamData` calls.  Each call appends bytes to the streaming PLP value
 //! on the TDS wire.  A `strlen_or_ind` of `SQL_NULL_DATA` marks the entire
 //! parameter as SQL `NULL` (no chunks); any other valid value is a byte count
-//! for `data_ptr`.
+//! for `data_ptr`. For a TVP row-control token, the sentinel pointer `1` with
+//! a positive `strlen_or_ind` declares that many rows in the current batch;
+//! null with zero ends the table, and `SQL_DEFAULT_PARAM` on the first
+//! row-control token declares an empty table.
 
 use std::borrow::Cow;
+use std::mem::size_of;
 
 use tracing::{debug, error};
 
 use super::exec_common::{abort_dae_with_diag, fail_with_tds, return_client_idle};
 use super::sqlstate::*;
 use crate::api::odbc_types::{
-    SQL_C_WCHAR, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS, SQL_NULL_DATA, SQL_SUCCESS, SqlHandle,
-    SqlLen, SqlPointer, SqlReturn,
+    SQL_C_CHAR, SQL_C_WCHAR, SQL_DEFAULT_PARAM, SQL_ERROR, SQL_INVALID_HANDLE, SQL_NTS,
+    SQL_NULL_DATA, SQL_SS_JSON, SQL_SUCCESS, SqlHandle, SqlLen, SqlPointer, SqlReturn,
 };
 use crate::conversion::param_convert::reserve_dae_buffer;
-use crate::error::free_errors;
+use crate::error::{free_errors, post_sql_error};
+use crate::handles::stmt::{DaeTarget, TvpBatchStageError};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
 /// Supplies a data chunk for the current data-at-execution parameter.
@@ -31,7 +36,8 @@ use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 ///   `SQLAllocHandle`.
 /// - `data_ptr`, when `strlen_or_ind` is a positive byte count, must be
 ///   readable for that many bytes and must remain valid for the duration of
-///   this call.
+///   this call, except for a TVP row-control token, where pointer `1` is a
+///   sentinel and the length is the row count.
 /// - `data_ptr`, when `strlen_or_ind` is `SQL_NTS`, must be non-null and
 ///   NUL-terminated within an allocation it owns: the terminator search
 ///   reads potentially unaligned `u16` units for `SQL_C_WCHAR` and `u8` units
@@ -42,22 +48,25 @@ pub(crate) unsafe fn sql_put_data(
     data_ptr: SqlPointer,
     strlen_or_ind: SqlLen,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        ?data_ptr,
-        strlen_or_ind,
-        "SQLPutData called"
-    );
-    crate::ffi_entry!("SQLPutData", unsafe {
-        sql_put_data_impl(statement_handle, data_ptr, strlen_or_ind)
-    })
+    crate::ffi_entry!(
+        "SQLPutData",
+        statement_handle,
+        debug!(
+            ?statement_handle,
+            ?data_ptr,
+            strlen_or_ind,
+            "SQLPutData called"
+        ),
+        unsafe { sql_put_data_impl(statement_handle, data_ptr, strlen_or_ind) }
+    )
 }
 
 /// # Safety
 /// `statement_handle` must be null or point to a live `StmtHandle`. For a
-/// positive `strlen_or_ind`, `data_ptr` must be readable for that many bytes.
-/// For `SQL_NTS`, it must be non-null and readable through a NUL terminator as
-/// the bound C type.
+/// positive byte count, `data_ptr` must be readable for that many bytes,
+/// except for a TVP row-control token, where pointer `1` is a sentinel and the
+/// count is the number of rows. For `SQL_NTS`, it must be non-null and readable
+/// through a NUL terminator as the bound C type.
 unsafe fn sql_put_data_impl(
     statement_handle: SqlHandle,
     data_ptr: SqlPointer,
@@ -102,10 +111,27 @@ unsafe fn nts_byte_count(data_ptr: SqlPointer, c_type: i16) -> usize {
 
 /// # Safety
 /// `statement_handle` must identify the live `stmt`. For a positive
-/// `strlen_or_ind`, `data_ptr` must be readable for that many bytes. For
-/// `SQL_NTS`, it must be non-null and readable through a NUL terminator as the
-/// currently bound C type.
+/// byte count, `data_ptr` must be readable for that many bytes, except for a
+/// TVP row-control token, where pointer `1` is a sentinel and the count is the
+/// number of rows. For `SQL_NTS`, it must be non-null and readable through a
+/// NUL terminator as the currently bound C type.
 unsafe fn sql_put_data_safe(
+    statement_handle: SqlHandle,
+    stmt: &StmtHandle,
+    data_ptr: SqlPointer,
+    strlen_or_ind: SqlLen,
+) -> SqlReturn {
+    let operation = match stmt.begin_operation() {
+        Ok(operation) => operation,
+        Err(rc) => return rc,
+    };
+    let rc = unsafe { sql_put_data_operation(statement_handle, stmt, data_ptr, strlen_or_ind) };
+    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+}
+
+/// # Safety
+/// The handle and application buffer satisfy `sql_put_data_safe`'s contract.
+unsafe fn sql_put_data_operation(
     statement_handle: SqlHandle,
     stmt: &StmtHandle,
     data_ptr: SqlPointer,
@@ -132,6 +158,90 @@ unsafe fn sql_put_data_safe(
             post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
             return SQL_ERROR;
         }
+    }
+
+    let tvp_row_control = {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLPutData: stmt mutex poisoned checking TVP row control");
+            return SQL_ERROR;
+        };
+        let (target, call_in_flight, put_data_called) = {
+            let Some(dae) = stmt_state.dae.as_ref() else {
+                error!("SQLPutData: DAE sequence ended before TVP row control");
+                return SQL_ERROR;
+            };
+            (
+                dae.current_param().map(|param| param.target),
+                dae.call_in_flight(),
+                dae.progress.put_data_called,
+            )
+        };
+        match target {
+            Some(DaeTarget::TvpRowControl {
+                tvp_index,
+                row_index,
+            }) => {
+                if call_in_flight {
+                    error!("SQLPutData: DAE sequence is in use by another call");
+                    post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+                    return SQL_ERROR;
+                }
+                if put_data_called {
+                    drop(stmt_state);
+                    error!("SQLPutData: multiple writes to a TVP row-control token");
+                    return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_FUNCTION_SEQUENCE);
+                }
+                let batch_count = if row_index == 0 && strlen_or_ind == SQL_DEFAULT_PARAM {
+                    Some(0)
+                } else if data_ptr as usize == 1 && strlen_or_ind > 0 {
+                    usize::try_from(strlen_or_ind).ok()
+                } else if data_ptr.is_null() && strlen_or_ind == 0 {
+                    Some(0)
+                } else {
+                    error!("SQLPutData: invalid TVP row-control marker");
+                    post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                    return SQL_ERROR;
+                };
+                let Some(batch_count) = batch_count else {
+                    error!("SQLPutData: TVP row batch count is not representable");
+                    post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                    return SQL_ERROR;
+                };
+                let Some(dae) = stmt_state.dae.as_mut() else {
+                    error!("SQLPutData: DAE sequence vanished extending TVP row batch");
+                    return SQL_ERROR;
+                };
+                if let Err(stage_error) = dae.stage_tvp_batch(tvp_index, row_index, batch_count) {
+                    match stage_error {
+                        TvpBatchStageError::CapacityExceeded | TvpBatchStageError::Overflow => {
+                            error!("SQLPutData: TVP row count exceeds the bound capacity");
+                            post_diag(&mut stmt_state, ERR_INVALID_STRING_OR_BUFFER_LENGTH);
+                        }
+                        TvpBatchStageError::MemoryAllocation => {
+                            error!("SQLPutData: failed to extend TVP row batch tokens");
+                            post_diag(&mut stmt_state, ERR_MEMORY_ALLOCATION);
+                        }
+                        TvpBatchStageError::InvalidState => {
+                            error!("SQLPutData: failed to extend TVP row batch tokens");
+                            post_sql_error(
+                                &mut stmt_state,
+                                SQLSTATE_HY000,
+                                0,
+                                "Internal error extending table-valued parameter data-at-execution batch",
+                            );
+                        }
+                    }
+                    return SQL_ERROR;
+                }
+                dae.progress.put_data_called = true;
+                dae.progress.tvp_row_batch_count = Some(batch_count);
+                true
+            }
+            _ => false,
+        }
+    };
+    if tvp_row_control {
+        return SQL_SUCCESS;
     }
 
     let is_null_put = strlen_or_ind == SQL_NULL_DATA || (data_ptr.is_null() && strlen_or_ind == 0);
@@ -164,16 +274,17 @@ unsafe fn sql_put_data_safe(
             }
         }
 
-        // A deferred sequence has no open request to signal NULL on: the flag is
-        // recorded and `SQLParamData` builds a typed NULL from it, exactly as a
-        // materialized parameter with a `SQL_NULL_DATA` indicator produces one.
+        // A collected value has no open request position to signal NULL on: the
+        // flag is recorded and `SQLParamData` builds a typed NULL from it,
+        // exactly as a materialized parameter with a `SQL_NULL_DATA` indicator
+        // produces one.
         {
             let Ok(mut stmt_state) = stmt.inner.lock() else {
                 error!("SQLPutData: stmt mutex poisoned marking a buffered parameter NULL");
                 return SQL_ERROR;
             };
             if let Some(dae) = stmt_state.dae.as_mut()
-                && dae.deferred
+                && dae.current_collects()
             {
                 if dae.call_in_flight() {
                     error!("SQLPutData: DAE sequence is in use by another call");
@@ -243,6 +354,31 @@ unsafe fn sql_put_data_safe(
         };
     }
 
+    // Vector DAE copies the external array now, before the application can release it.
+    {
+        let Ok(state) = stmt.inner.lock() else {
+            error!("SQLPutData: stmt mutex poisoned reading vector binding");
+            return SQL_ERROR;
+        };
+        let vector_binding = state
+            .dae
+            .as_ref()
+            .and_then(|dae| dae.current_param())
+            .is_some_and(|param| {
+                param.binding.sql_type == crate::api::odbc_types::SQL_SS_VECTOR
+                    && matches!(
+                        param.binding.c_type,
+                        crate::api::odbc_types::SQL_C_SS_VECTOR
+                            | crate::api::odbc_types::SQL_C_BINARY
+                    )
+            });
+        if vector_binding {
+            return unsafe {
+                put_vector_contribution(stmt, statement_handle, data_ptr, strlen_or_ind, state)
+            };
+        }
+    }
+
     // ── Positive (or zero) length: stream the bytes ─────────────────────────
     let byte_count = if strlen_or_ind == SQL_NTS as SqlLen {
         if data_ptr.is_null() {
@@ -304,6 +440,12 @@ unsafe fn sql_put_data_safe(
     // The client is checked out in the same lock as the counter update, and
     // before it, so a call that cannot write leaves the parameter's byte total
     // where it was. A zero-length chunk writes nothing and needs no client.
+    //
+    // `chunk_had_loss` records a character the narrow target's code page could
+    // not hold. The materialized path carries that on the message and reports it
+    // at execute; a streamed chunk goes straight to the wire, so it is reported
+    // from here instead (AB#47598).
+    let mut chunk_had_loss = false;
     let checked_out = {
         let Ok(mut stmt_state) = stmt.inner.lock() else {
             error!("SQLPutData: stmt mutex poisoned updating DAE byte count");
@@ -325,7 +467,18 @@ unsafe fn sql_put_data_safe(
                 ERR_ATTEMPT_TO_CONCATENATE_NULL,
             );
         }
+        // Native sqlccmd.cpp::PutParamData counts cbDataAppGiven before
+        // ValidatePutDataLength floors WCHAR contributions to whole units.
         let app_total = dae.progress.bytes_sent.saturating_add(byte_count);
+        let byte_count = if dae.current_param().is_some_and(|param| {
+            matches!(param.target, DaeTarget::TvpCell { .. })
+                && param.binding.sql_type == SQL_SS_JSON
+                && param.binding.c_type == SQL_C_WCHAR
+        }) {
+            byte_count & !1
+        } else {
+            byte_count
+        };
         if let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
             && app_total > expected
         {
@@ -334,14 +487,12 @@ unsafe fn sql_put_data_safe(
             return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_DAE_LENGTH_MISMATCH);
         }
 
-        let plan = dae.current_param().map(|param| param.plan);
-        let Some(plan) = plan else {
-            error!("SQLPutData: open data-at-execution parameter has no plan");
+        let will_buffer = dae.current_collects();
+        if dae.current_param().is_none() {
+            error!("SQLPutData: no open data-at-execution parameter");
             post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
             return SQL_ERROR;
-        };
-
-        let will_buffer = plan.is_buffered() || dae.deferred;
+        }
 
         // `SQL_DATA_AT_EXEC` declares no total, so nothing bounds how large a
         // chunk can claim to be, and every allocation that follows --
@@ -411,6 +562,65 @@ unsafe fn sql_put_data_safe(
             unsafe { std::slice::from_raw_parts(data_ptr as *const u8, byte_count) }
         };
 
+        let encoded_length_limit = dae
+            .current_param()
+            .and_then(|param| param.length_limit)
+            .filter(|limit| limit.requires_encoded_input());
+        if will_buffer && let Some(limit) = encoded_length_limit {
+            if dae.call_in_flight() {
+                error!("SQLPutData: DAE sequence is in use by another call");
+                post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            }
+
+            let measured = match dae.current_param().and_then(|param| param.transcode) {
+                Some(transcode) => {
+                    let mut carry = std::mem::take(&mut dae.progress.carry);
+                    let output = transcode.push(&mut carry, chunk);
+                    dae.progress.carry = carry;
+                    output.bytes
+                }
+                None => chunk.to_vec(),
+            };
+            let mut no_carry = Vec::new();
+            let retained_before = dae.progress.retained_units;
+            let (kept, consumed) = match limit.fit_chunk(&mut no_carry, &measured, retained_before)
+            {
+                Ok(fitted) => fitted,
+                Err(error) => {
+                    drop(stmt_state);
+                    return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+                }
+            };
+            let Some(c_type) = dae.current_param().map(|param| param.binding.c_type) else {
+                error!("SQLPutData: open data-at-execution parameter has no binding");
+                post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+                return SQL_ERROR;
+            };
+            dae.progress.buffer.extend_from_slice(chunk);
+            let trimmed_spaces = measured.len().saturating_sub(kept.len());
+            if trim_buffered_encoded_spaces(
+                &mut dae.progress.buffer,
+                c_type,
+                trimmed_spaces,
+                dae.progress.carry.len(),
+            )
+            .is_err()
+            {
+                drop(stmt_state);
+                return abort_dae_with_diag(
+                    dbc,
+                    stmt,
+                    statement_handle,
+                    ERR_PARAM_STRING_TRUNCATION,
+                );
+            }
+            dae.progress.bytes_sent = app_total;
+            dae.progress.retained_units = retained_before.saturating_add(consumed);
+            dae.progress.put_data_called = true;
+            return SQL_SUCCESS;
+        }
+
         // `ColumnSize` bounds the accumulated value, and it is applied here -
         // before the streamed/buffered split and against the *application*
         // buffer - exactly where msodbcsql applies `ValidatePutDataLength`
@@ -431,7 +641,10 @@ unsafe fn sql_put_data_safe(
         // rather than measured or dropped: dropping it would shift every later
         // chunk off the application's code-unit grid and silently change the
         // value, and measuring it would misread a split pad unit as overflow.
-        let limit = dae.current_param().and_then(|param| param.length_limit);
+        let limit = dae
+            .current_param()
+            .and_then(|param| param.length_limit)
+            .filter(|limit| !limit.requires_encoded_input());
         let mut unit_carry = std::mem::take(&mut dae.progress.unit_carry);
         // `fit_chunk` consumes the carry it is handed, so the retriable failures
         // below can run after this call's realignment is already folded in.
@@ -441,7 +654,7 @@ unsafe fn sql_put_data_safe(
         // diagnostic. Keeping the entry state costs at most one unit.
         let unit_carry_restore = unit_carry.clone();
         let fitted: Cow<'_, [u8]>;
-        let consumed: usize;
+        let mut consumed: usize;
         match limit {
             Some(limit) => match limit.fit_chunk(&mut unit_carry, chunk, retained_before) {
                 Ok((kept, used)) => {
@@ -464,7 +677,6 @@ unsafe fn sql_put_data_safe(
             return SQL_ERROR;
         };
         dae.progress.unit_carry = unit_carry;
-        let retained_total = retained_before.saturating_add(consumed);
 
         // A buffered parameter never touches the wire here: it accumulates and
         // is converted whole when `SQLParamData` closes it. In a deferred
@@ -490,7 +702,7 @@ unsafe fn sql_put_data_safe(
             }
             dae.progress.buffer.extend_from_slice(&fitted);
             dae.progress.bytes_sent = app_total;
-            dae.progress.retained_units = retained_total;
+            dae.progress.retained_units = retained_before.saturating_add(consumed);
             dae.progress.put_data_called = true;
             return SQL_SUCCESS;
         }
@@ -507,14 +719,15 @@ unsafe fn sql_put_data_safe(
         // across the checkout costs a few bytes and makes the failure free of
         // side effects.
         let mut carry_restore: Option<Vec<u8>> = None;
-        let outgoing: Cow<'_, [u8]> = match transcode {
+        let mut outgoing: Cow<'_, [u8]> = match transcode {
             Some(transcode) => match stmt_state.dae.as_mut() {
                 Some(dae) => {
                     let mut carry = std::mem::take(&mut dae.progress.carry);
                     carry_restore = Some(carry.clone());
                     let out = transcode.push(&mut carry, &fitted);
                     dae.progress.carry = carry;
-                    Cow::Owned(out)
+                    chunk_had_loss = out.had_loss;
+                    Cow::Owned(out.bytes)
                 }
                 None => {
                     error!("SQLPutData: DAE sequence ended between locks");
@@ -523,6 +736,21 @@ unsafe fn sql_put_data_safe(
             },
             None => fitted,
         };
+
+        if let Some(limit) = encoded_length_limit {
+            let mut no_carry = Vec::new();
+            match limit.fit_chunk(&mut no_carry, &outgoing, retained_before) {
+                Ok((kept, used)) => {
+                    outgoing = Cow::Owned(kept);
+                    consumed = used;
+                }
+                Err(error) => {
+                    drop(stmt_state);
+                    return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+                }
+            }
+        }
+        let retained_total = retained_before.saturating_add(consumed);
 
         let client = if outgoing.is_empty() {
             None
@@ -560,9 +788,18 @@ unsafe fn sql_put_data_safe(
     let Some((mut client, outgoing)) = checked_out else {
         // Zero-length chunk with a non-null pointer supplies an empty value, as
         // does one held entirely in the transcoder pending its continuation.
-        // NULL/0 is handled above as SQL NULL to match msodbcsql.
+        // NULL/0 is handled above as SQL NULL to match msodbcsql. Such a chunk
+        // wrote nothing, so it also substituted nothing.
+        debug_assert!(!chunk_had_loss, "an empty chunk cannot have substituted");
         return SQL_SUCCESS;
     };
+
+    // Reported once the statement completes rather than from this call: a
+    // diagnostic posted here would be cleared by the next `SQLPutData` /
+    // `SQLParamData` on the handle, so the application would never see it.
+    if chunk_had_loss {
+        client.note_code_page_conversion_loss();
+    }
 
     let write_result = dbc.runtime.block_on(client.write_streamed_chunk(&outgoing));
 
@@ -611,11 +848,131 @@ unsafe fn sql_put_data_safe(
     }
 }
 
+fn trim_buffered_encoded_spaces(
+    buffer: &mut Vec<u8>,
+    c_type: i16,
+    encoded_spaces: usize,
+    carry_len: usize,
+) -> Result<(), ()> {
+    if encoded_spaces == 0 {
+        return Ok(());
+    }
+    let source_bytes = match c_type {
+        SQL_C_CHAR => encoded_spaces,
+        SQL_C_WCHAR => encoded_spaces.saturating_mul(size_of::<u16>()),
+        _ => return Err(()),
+    };
+    let completed_end = buffer.len().checked_sub(carry_len).ok_or(())?;
+    let keep = completed_end.checked_sub(source_bytes).ok_or(())?;
+    let is_padding = match c_type {
+        SQL_C_CHAR => buffer[keep..completed_end].iter().all(|byte| *byte == b' '),
+        SQL_C_WCHAR => buffer[keep..completed_end]
+            .as_chunks::<{ size_of::<u16>() }>()
+            .0
+            .iter()
+            .all(|unit| *unit == [b' ', 0]),
+        _ => false,
+    };
+    if !is_padding {
+        return Err(());
+    }
+    buffer.drain(keep..completed_end);
+    Ok(())
+}
+
+/// # Safety
+/// `data_ptr` must address the vector struct and external array supplied to SQLPutData.
+unsafe fn put_vector_contribution(
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    data_ptr: SqlPointer,
+    strlen_or_ind: SqlLen,
+    mut state: std::sync::MutexGuard<'_, crate::handles::stmt::StmtState>,
+) -> SqlReturn {
+    let dbc = stmt.parent_dbc();
+    let Some(dae) = state.dae.as_mut() else {
+        post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
+        return SQL_ERROR;
+    };
+    if dae.call_in_flight() {
+        post_diag(&mut state, ERR_FUNCTION_SEQUENCE);
+        return SQL_ERROR;
+    }
+    if dae.progress.is_null {
+        drop(state);
+        return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_ATTEMPT_TO_CONCATENATE_NULL);
+    }
+    // PutParamData checks the declared total before the pieces check
+    // (sqlccmd.cpp:4539-4553), so overflow is 22026 rather than HY019.
+    // A Driver Manager ends the sequence after either error, so the driver
+    // ends it too (parity registry entry 54).
+    if strlen_or_ind > 0
+        && let Some(expected) = dae.current_param().and_then(|param| param.expected_len)
+        && dae
+            .progress
+            .bytes_sent
+            .saturating_add(strlen_or_ind.unsigned_abs())
+            > expected
+    {
+        drop(state);
+        return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_DAE_LENGTH_MISMATCH);
+    }
+    if dae.progress.put_data_called {
+        drop(state);
+        return abort_dae_with_diag(
+            dbc,
+            stmt,
+            statement_handle,
+            ERR_NON_CHARACTER_DATA_IN_PIECES,
+        );
+    }
+    // SAFETY: the SQLPutData contract supplies the readable struct and array.
+    let header = match unsafe { crate::conversion::vector::read_header(data_ptr, strlen_or_ind) } {
+        Ok(header) => header,
+        Err(error) => {
+            drop(state);
+            return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+        }
+    };
+    let byte_count = match usize::try_from(strlen_or_ind) {
+        Ok(byte_count) => byte_count,
+        Err(_) => {
+            drop(state);
+            return abort_dae_with_diag(dbc, stmt, statement_handle, ERR_VECTOR_BUFFER_SIZE);
+        }
+    };
+    if let Err(error) = reserve_dae_buffer(&mut dae.progress.buffer, byte_count) {
+        drop(state);
+        return abort_dae_with_diag(dbc, stmt, statement_handle, error.diag());
+    }
+    let header_size = size_of::<crate::api::odbc_types::SqlSsVectorLayout>();
+    dae.progress.buffer.resize(header_size, 0);
+    // SAFETY: the buffer has room for the unaligned struct, with initialized padding.
+    unsafe {
+        crate::conversion::vector::write_header(
+            dae.progress.buffer.as_mut_ptr().cast(),
+            crate::api::odbc_types::SqlSsVectorLayout {
+                dimensions: header.dimensions,
+                base_type: header.base_type,
+                data: std::ptr::null_mut(),
+            },
+        );
+    }
+    for index in 0..header.dimensions as usize {
+        // SAFETY: read_header validated the external array's dimension contract.
+        let value = unsafe { header.data.add(index).read_unaligned() };
+        dae.progress.buffer.extend_from_slice(&value.to_ne_bytes());
+    }
+    dae.progress.bytes_sent = dae.progress.buffer.len();
+    dae.progress.put_data_called = true;
+    SQL_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::odbc_types::{SQL_C_CHAR, SQL_NULL_HANDLE, SQL_VARCHAR};
-    use crate::handles::stmt::{DaeParam, DaeState};
+    use crate::handles::stmt::{DaeParam, DaeState, DaeTarget};
     use crate::test_support::TestHandles;
 
     /// A sequence with one parameter, already opened by `SQLParamData`.
@@ -631,6 +988,161 @@ mod tests {
             ],
             Some(0),
         )
+    }
+
+    #[test]
+    fn vector_dae_owns_external_elements_until_conversion() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        for c_type in [SQL_C_BINARY, SQL_C_SS_VECTOR] {
+            for subtype in [0, 1] {
+                let h = TestHandles::with_env_dbc_stmt();
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                    .with_binding_types(c_type, SQL_SS_VECTOR);
+                param.set_buffered(true);
+                stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
+                let length = crate::conversion::vector::buffer_size(3) as SqlLen;
+                let mut elements = vec![1.0f32, -2.0, 3.5];
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 3,
+                    base_type: subtype,
+                    data: elements.as_mut_ptr(),
+                };
+                assert_eq!(
+                    unsafe { sql_put_data(h.stmt, (&raw mut header).cast(), length) },
+                    SQL_SUCCESS
+                );
+                elements.fill(99.0);
+                drop(elements);
+                header.data = std::ptr::null_mut();
+                assert!(header.data.is_null());
+                let mut state = stmt.inner.lock().unwrap();
+                let dae = state.dae.as_mut().unwrap();
+                let param = dae.current_param().unwrap();
+                let (binding, client_encoding) = (param.binding, param.client_encoding);
+                let (value, _) = crate::conversion::param_convert::buffered_dae_to_value(
+                    &binding,
+                    &mut dae.progress.buffer,
+                    false,
+                    client_encoding,
+                )
+                .unwrap();
+                let mssql_tds::datatypes::sqltypes::SqlType::Vector(Some(value), dimensions, base) =
+                    value
+                else {
+                    panic!("expected native vector");
+                };
+                assert_eq!(dimensions, 3);
+                assert_eq!(base, crate::conversion::vector::base_type(subtype).unwrap());
+                assert_eq!(value.as_f32(), Some(&[1.0, -2.0, 3.5][..]));
+            }
+        }
+    }
+
+    #[test]
+    fn vector_dae_rejects_null_concatenation_and_excess_declared_length() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout};
+        for (mark_null, expected_len, expected_diag) in [
+            (true, None, ERR_ATTEMPT_TO_CONCATENATE_NULL),
+            (false, Some(1), ERR_DAE_LENGTH_MISMATCH),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), expected_len)
+                .with_binding_types(SQL_C_SS_VECTOR, SQL_SS_VECTOR);
+            param.set_buffered(true);
+            let mut dae = DaeState::for_test(vec![param], Some(0));
+            dae.progress.is_null = mark_null;
+            dae.progress.put_data_called = mark_null;
+            stmt.inner.lock().unwrap().dae = Some(dae);
+            let mut elements = [1.0f32];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 1,
+                base_type: 0,
+                data: elements.as_mut_ptr(),
+            };
+            assert_eq!(
+                unsafe {
+                    sql_put_data(
+                        h.stmt,
+                        (&raw mut header).cast(),
+                        crate::conversion::vector::buffer_size(1) as SqlLen,
+                    )
+                },
+                SQL_ERROR
+            );
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records[0].sql_state, expected_diag.state);
+            assert!(state.dae.is_none());
+        }
+    }
+
+    /// A second contribution to a vector is HY019, as in msodbcsql
+    /// (`sqlccmd.cpp:4731-4738`, `:11220-11225`). Under
+    /// `SQL_LEN_DATA_AT_EXEC(n)` the running total is checked first, so it is
+    /// 22026 instead (`:4539-4553`). Either error ends the sequence, as a
+    /// Driver Manager does, so the statement and connection stay usable.
+    #[test]
+    fn a_second_vector_put_fails_and_ends_the_sequence() {
+        use crate::api::odbc_types::{
+            SQL_C_BINARY, SQL_C_SS_VECTOR, SQL_SS_VECTOR, SqlSsVectorLayout,
+        };
+        let length = crate::conversion::vector::buffer_size(3);
+        for (c_type, declared, target) in [
+            (SQL_C_SS_VECTOR, None, DaeTarget::Parameter),
+            (SQL_C_BINARY, None, DaeTarget::Parameter),
+            (SQL_C_SS_VECTOR, Some(length), DaeTarget::Parameter),
+            (SQL_C_BINARY, Some(length), DaeTarget::Parameter),
+            (
+                SQL_C_SS_VECTOR,
+                Some(length),
+                DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 0,
+                    column_index: 0,
+                },
+            ),
+            (
+                SQL_C_BINARY,
+                Some(length),
+                DaeTarget::TvpCell {
+                    tvp_index: 0,
+                    row_index: 0,
+                    column_index: 0,
+                },
+            ),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), declared)
+                .with_binding_types(c_type, SQL_SS_VECTOR)
+                .with_target(target);
+            param.set_buffered(true);
+            stmt.inner.lock().unwrap().dae = Some(DaeState::for_test(vec![param], Some(0)));
+            let length = length as SqlLen;
+            let mut first = [1.0f32, 2.0, 3.0];
+            let mut second = [7.0f32, 8.0, 9.0];
+            let put = |elements: &mut [f32; 3]| {
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 3,
+                    base_type: 0,
+                    data: elements.as_mut_ptr(),
+                };
+                unsafe { sql_put_data(h.stmt, (&raw mut header).cast(), length) }
+            };
+            assert_eq!(put(&mut first), SQL_SUCCESS);
+            assert_eq!(put(&mut second), SQL_ERROR, "C type {c_type}");
+            let state = stmt.inner.lock().unwrap();
+            let expected = if declared.is_some() {
+                ERR_DAE_LENGTH_MISMATCH.state
+            } else {
+                ERR_NON_CHARACTER_DATA_IN_PIECES.state
+            };
+            assert_eq!(state.diag_records[0].sql_state, expected, "{declared:?}");
+            assert!(state.dae.is_none(), "{declared:?}");
+        }
     }
 
     #[test]
@@ -663,6 +1175,151 @@ mod tests {
         assert_eq!(ret, SQL_ERROR);
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.diag_records[0].sql_state, ERR_FUNCTION_SEQUENCE.state);
+    }
+
+    #[test]
+    fn tvp_row_control_sentinel_is_captured_without_dereferencing_it() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        let end = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 1,
+            },
+        );
+        let mut control = control;
+        control.binding.column_size = 1;
+        control.set_buffered(true);
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.dae = Some(DaeState::for_test(vec![control, end], Some(0)));
+        }
+
+        let ret = unsafe { sql_put_data(h.stmt, 1usize as SqlPointer, 1) };
+        assert_eq!(ret, SQL_SUCCESS);
+
+        let state = stmt.inner.lock().unwrap();
+        let progress = &state.dae.as_ref().unwrap().progress;
+        assert!(progress.put_data_called);
+        assert_eq!(progress.tvp_row_batch_count, Some(1));
+        assert!(progress.buffer.is_empty());
+    }
+
+    #[test]
+    fn tvp_row_control_batch_cannot_exceed_reusable_capacity() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        control.binding.column_size = 1;
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.dae = Some(DaeState::for_test(vec![control], Some(0)));
+        }
+
+        assert_eq!(
+            unsafe { sql_put_data(h.stmt, 1usize as SqlPointer, 2) },
+            SQL_ERROR
+        );
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INVALID_STRING_OR_BUFFER_LENGTH.state
+        );
+    }
+
+    #[test]
+    fn null_zero_tvp_row_control_marker_stops_the_table() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        let end = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 1,
+            },
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.dae = Some(DaeState::for_test(vec![control, end], Some(0)));
+        }
+
+        let ret = unsafe { sql_put_data(h.stmt, std::ptr::null_mut(), 0) };
+        assert_eq!(ret, SQL_SUCCESS);
+
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.dae.as_ref().unwrap().progress.tvp_row_batch_count,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn default_parameter_marker_declares_an_empty_tvp_on_the_first_row_control() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 0,
+            },
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.dae = Some(DaeState::for_test(vec![control], Some(0)));
+        }
+
+        let ret = unsafe { sql_put_data(h.stmt, std::ptr::null_mut(), SQL_DEFAULT_PARAM) };
+        assert_eq!(ret, SQL_SUCCESS);
+
+        let state = stmt.inner.lock().unwrap();
+        let progress = &state.dae.as_ref().unwrap().progress;
+        assert!(progress.put_data_called);
+        assert_eq!(progress.tvp_row_batch_count, Some(0));
+        assert!(progress.buffer.is_empty());
+    }
+
+    #[test]
+    fn default_parameter_marker_is_rejected_after_the_first_row_control() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let later_control = DaeParam::unbounded(0, std::ptr::null_mut(), None).with_target(
+            DaeTarget::TvpRowControl {
+                tvp_index: 0,
+                row_index: 1,
+            },
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.dae = Some(DaeState::for_test(vec![later_control], Some(0)));
+        }
+
+        let ret = unsafe { sql_put_data(h.stmt, std::ptr::null_mut(), SQL_DEFAULT_PARAM) };
+        assert_eq!(ret, SQL_ERROR);
+
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_INVALID_STRING_OR_BUFFER_LENGTH.state
+        );
+        let progress = &state.dae.as_ref().unwrap().progress;
+        assert!(!progress.put_data_called);
+        assert_eq!(progress.tvp_row_batch_count, None);
     }
 
     /// The hazard the missing-binding guard exists to prevent: a defaulted C
@@ -898,6 +1555,41 @@ mod tests {
         assert!(!dae.progress.put_data_called);
     }
 
+    #[test]
+    fn plp_targets_do_not_retain_the_supplied_chunk() {
+        for (c_type, sql_type) in [
+            (
+                crate::api::odbc_types::SQL_C_WCHAR,
+                crate::api::odbc_types::SQL_SS_XML,
+            ),
+            (
+                crate::api::odbc_types::SQL_C_BINARY,
+                crate::api::odbc_types::SQL_SS_UDT,
+            ),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            {
+                let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                    .with_binding_types(c_type, sql_type);
+                param.set_buffered(false);
+                let mut state = stmt.inner.lock().unwrap();
+                state.dae = Some(DaeState::for_test(vec![param], Some(0)));
+            }
+
+            let mut chunk = vec![0x5Au8; 1024 * 1024];
+            let ret =
+                unsafe { sql_put_data(h.stmt, chunk.as_mut_ptr().cast(), chunk.len() as SqlLen) };
+            assert_eq!(ret, SQL_ERROR, "the test has no parked client");
+
+            let state = stmt.inner.lock().unwrap();
+            let dae = state.dae.as_ref().expect("sequence still active");
+            assert_eq!(dae.progress.buffer.capacity(), 0, "{sql_type}");
+            assert_eq!(dae.progress.carry.capacity(), 0, "{sql_type}");
+            assert_eq!(dae.progress.unit_carry.capacity(), 0, "{sql_type}");
+        }
+    }
+
     /// A parameter whose C type and SQL type disagree on wideness still needs
     /// the checked-out client as this sequence's only mutual-exclusion signal
     /// against a concurrent `SQLParamData` -- the transcoded write still needs
@@ -958,6 +1650,143 @@ mod tests {
             "the ColumnSize budget counts only what survived trimming"
         );
         assert_eq!(dae.progress.buffer, b"ab", "the blanks were trimmed away");
+    }
+
+    #[test]
+    fn buffered_narrow_length_uses_collation_bytes_not_utf8_source_bytes() {
+        let limit = crate::conversion::param_convert::dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 1)
+            .unwrap()
+            .unwrap();
+        let collation = mssql_tds::token::tokens::SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let transcode =
+            crate::conversion::param_convert::DaeTranscode::new(SQL_C_CHAR, SQL_VARCHAR, collation);
+        let mut carry = Vec::new();
+        assert_eq!(transcode.push(&mut carry, &[0xC3, 0xA9]).bytes, [0xE9]);
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(SQL_C_CHAR, SQL_VARCHAR)
+                .with_length_limit(limit);
+            param.transcode = Some(transcode);
+            let mut dae = DaeState::for_test(vec![param], Some(0));
+            dae.deferred = true;
+            state.dae = Some(dae);
+            let stored = state
+                .dae
+                .as_ref()
+                .unwrap()
+                .current_param()
+                .unwrap()
+                .transcode
+                .unwrap();
+            let mut carry = Vec::new();
+            assert_eq!(stored.push(&mut carry, &[0xC3, 0xA9]).bytes, [0xE9]);
+        }
+
+        let mut value = [0xC3u8, 0xA9];
+        assert_eq!(
+            unsafe { sql_put_data(h.stmt, value.as_mut_ptr().cast(), 2) },
+            SQL_SUCCESS
+        );
+
+        let state = stmt.inner.lock().unwrap();
+        let dae = state.dae.as_ref().unwrap();
+        assert_eq!(dae.progress.bytes_sent, 2);
+        assert_eq!(dae.progress.retained_units, 1);
+        assert_eq!(dae.progress.buffer, "é".as_bytes());
+    }
+
+    #[test]
+    fn buffered_narrow_trimming_preserves_partial_utf16_carry() {
+        let limit = crate::conversion::param_convert::dae_length_limit(
+            crate::api::odbc_types::SQL_C_WCHAR,
+            SQL_VARCHAR,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        let collation = mssql_tds::token::tokens::SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(crate::api::odbc_types::SQL_C_WCHAR, SQL_VARCHAR)
+                .with_length_limit(limit);
+            param.transcode = Some(crate::conversion::param_convert::DaeTranscode::new(
+                crate::api::odbc_types::SQL_C_WCHAR,
+                SQL_VARCHAR,
+                collation,
+            ));
+            let mut dae = DaeState::for_test(vec![param], Some(0));
+            dae.deferred = true;
+            state.dae = Some(dae);
+        }
+
+        let mut value = [b'a', 0, b' ', 0, b'x'];
+        assert_eq!(
+            unsafe { sql_put_data(h.stmt, value.as_mut_ptr().cast(), value.len() as SqlLen) },
+            SQL_SUCCESS
+        );
+
+        let state = stmt.inner.lock().unwrap();
+        let dae = state.dae.as_ref().unwrap();
+        assert_eq!(dae.progress.retained_units, 1);
+        assert_eq!(dae.progress.buffer, [b'a', 0, b'x']);
+        assert_eq!(dae.progress.carry, [b'x']);
+    }
+
+    #[test]
+    fn streamed_narrow_overflow_reports_22001_after_transcoding() {
+        let limit = crate::conversion::param_convert::dae_length_limit(SQL_C_CHAR, SQL_VARCHAR, 1)
+            .unwrap()
+            .unwrap();
+        let collation = mssql_tds::token::tokens::SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0x40,
+            sort_id: 0,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            let mut param = DaeParam::unbounded(0, std::ptr::null_mut(), None)
+                .with_binding_types(SQL_C_CHAR, SQL_VARCHAR)
+                .with_length_limit(limit);
+            param.transcode = Some(crate::conversion::param_convert::DaeTranscode::new(
+                SQL_C_CHAR,
+                SQL_VARCHAR,
+                collation,
+            ));
+            state.dae = Some(DaeState::for_test(vec![param], Some(0)));
+        }
+
+        let mut value = [0xC3u8, 0xA9];
+        assert_eq!(
+            unsafe { sql_put_data(h.stmt, value.as_mut_ptr().cast(), 2) },
+            SQL_ERROR
+        );
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            state.diag_records[0].sql_state,
+            ERR_PARAM_STRING_TRUNCATION.state
+        );
     }
 
     #[test]

@@ -14,9 +14,9 @@ use crate::datatypes::column_values::ColumnValues;
 use crate::datatypes::sqldatatypes::TdsDataType;
 use crate::datatypes::tds_value_serializer::{TdsTypeContext, TdsValueSerializer};
 use crate::error::Error;
-use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
+use crate::io::packet_writer::{PacketWriter, SuspendedMessage, TdsPacketWriter};
 use crate::sql_identifier::{
-    TABLE_INDEX, build_multipart_name, escape_identifier, parse_multipart_identifier,
+    TABLE_INDEX, build_multipart_name, escape_identifier, parse_bulk_copy_target_identifier,
 };
 use crate::token::tokens::SqlCollation;
 use tracing::{debug, trace};
@@ -96,6 +96,11 @@ pub struct StreamingBulkLoadWriter<'a> {
 }
 
 impl<'a> StreamingBulkLoadWriter<'a> {
+    /// Metadata for a destination column in the current bulk stream.
+    pub fn column_metadata(&self, column_index: usize) -> Option<&BulkCopyColumnMetadata> {
+        self.column_metadata.get(column_index)
+    }
+
     /// Create a new streaming bulk load writer.
     ///
     /// # Arguments
@@ -240,7 +245,7 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// Write a single column value directly (for zero-copy bulk load).
     ///
     /// This is used by the `BulkLoadRow` trait to write columns one at a time
-    /// without allocating a Vec<ColumnValues>.
+    /// without allocating a `Vec<ColumnValues>`.
     ///
     /// # Arguments
     ///
@@ -313,6 +318,34 @@ impl<'a> StreamingBulkLoadWriter<'a> {
                 self.column_contexts.len()
             ))
         })?;
+
+        if let ColumnValues::Vector(vector) = value {
+            let col_meta = &self.column_metadata[column_index];
+            if ctx.tds_type != TdsDataType::Vector as u8 {
+                return Err(Error::TypeConversionError(format!(
+                    "Vector value cannot be written to non-vector column '{}'",
+                    col_meta.column_name
+                )));
+            }
+            let base_type =
+                crate::datatypes::sqldatatypes::VectorBaseType::try_from(col_meta.scale)?;
+            let actual_base_type = vector.base_type();
+            if actual_base_type != base_type {
+                return Err(Error::TypeConversionError(format!(
+                    "Vector base type mismatch for column '{}': declared {:?}, but vector has {:?}; \
+                     all vectors in a bulk-copy column must use the same base type",
+                    col_meta.column_name, base_type, actual_base_type
+                )));
+            }
+            let dimensions = col_meta.vector_dimensions()?;
+            let actual_dimensions = vector.element_count();
+            if actual_dimensions != dimensions {
+                return Err(Error::TypeConversionError(format!(
+                    "Vector dimension mismatch: declared {}, but vector has {}",
+                    dimensions, actual_dimensions
+                )));
+            }
+        }
 
         TdsValueSerializer::serialize_value(self.packet_writer, value, ctx).await?;
 
@@ -474,6 +507,34 @@ impl<'a> StreamingBulkLoadWriter<'a> {
         Ok(())
     }
 
+    /// Whether any value written into this bulk-load message lost a character
+    /// to the target collation's code page.
+    ///
+    /// A bulk row goes through the same `TdsValueSerializer` as an RPC
+    /// parameter, so a narrow value can be substituted here too. Read this
+    /// *before* [`Self::end`], which consumes the writer along with its borrow
+    /// of the `PacketWriter` the flag lives on; `end` writes only the DONE
+    /// token, so no value can be substituted after this point.
+    ///
+    /// **Not reported for an Always Encrypted column.**
+    /// [`Self::write_column_value`] encrypts the cell before the plaintext
+    /// serializer runs, and `normalize_column_value` hands
+    /// `ColumnValues::String` to the cipher as its existing bytes, so the
+    /// narrow encoder never sees the value: nothing is substituted and this
+    /// stays `false`. That path also assumes the caller already encoded to the
+    /// column's code page — `SqlString::from_utf8_string` produces UTF-16LE, so
+    /// an encrypted `varchar` can be sealed over the wrong plaintext. Both are
+    /// pre-existing in the cell-encryption path rather than consequences of the
+    /// substitution work; tracked separately from AB#47598.
+    pub fn code_page_conversion_loss(&self) -> bool {
+        self.packet_writer.code_page_conversion_loss()
+    }
+
+    /// The message state, for settling a load that failed partway.
+    pub(crate) fn take_message(&mut self) -> SuspendedMessage {
+        self.packet_writer.take_message()
+    }
+
     /// End streaming - write DONE token and finalize packet.
     ///
     /// This consumes the writer and returns the number of rows written.
@@ -487,6 +548,11 @@ impl<'a> StreamingBulkLoadWriter<'a> {
     /// Returns an error if:
     /// - Network errors occur during transmission
     pub async fn end(mut self) -> TdsResult<u64> {
+        self.finish().await
+    }
+
+    /// Retains access to packet state so the caller can choose safe error cleanup.
+    pub(crate) async fn finish(&mut self) -> TdsResult<u64> {
         if !self.metadata_written {
             return Err(Error::ProtocolError(
                 "Must call begin() before end()".to_string(),
@@ -1044,7 +1110,7 @@ pub(crate) fn build_insert_bulk_command(
     column_metadata: &[BulkCopyColumnMetadata],
     options: &BulkCopyOptions,
 ) -> crate::core::TdsResult<String> {
-    let parts = parse_multipart_identifier(table_name, true)?;
+    let parts = parse_bulk_copy_target_identifier(table_name, true)?;
     if parts[TABLE_INDEX]
         .as_ref()
         .is_none_or(|part| part.is_empty())
@@ -1124,6 +1190,190 @@ pub(crate) fn build_insert_bulk_command(
 #[cfg(test)]
 #[path = "bulk_load_tests.rs"]
 mod bulk_load_tests;
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+    use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+    use crate::datatypes::sql_vector::SqlVector;
+    use crate::datatypes::sqldatatypes::{VECTOR_HEADER_SIZE, VectorBaseType};
+    use crate::io::packet_writer::tests::MockNetworkWriter;
+    use crate::message::messages::PacketType;
+
+    async fn write_vector_column(
+        base_type: VectorBaseType,
+        dimensions: u16,
+        value: ColumnValues,
+    ) -> (TdsResult<()>, Vec<u8>) {
+        let length =
+            (VECTOR_HEADER_SIZE + usize::from(dimensions) * base_type.element_size_bytes()) as i32;
+        let column = BulkCopyColumnMetadata::new("v", SqlDbType::Vector, TdsDataType::Vector as u8)
+            .with_length(length, TypeLength::Variable(length))
+            .with_scale(base_type as u8);
+        write_column(column, value).await
+    }
+
+    async fn write_column(
+        column: BulkCopyColumnMetadata,
+        value: ColumnValues,
+    ) -> (TdsResult<()>, Vec<u8>) {
+        let mut mock = MockNetworkWriter::new(512);
+        let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+        let mut writer = StreamingBulkLoadWriter::new(
+            &mut packet_writer,
+            "T".to_string(),
+            vec![column],
+            SqlCollation::default(),
+        );
+        writer.begin().await.unwrap();
+        let before = writer.packet_writer.get_payload().into_inner().to_vec();
+        let result = writer.write_column_value(0, &value).await;
+        let after = writer.packet_writer.get_payload().into_inner().to_vec();
+        assert_eq!(&after[..before.len()], before.as_slice());
+        (result, after[before.len()..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn vector_float16_matching_metadata() {
+        let value = SqlVector::try_from_f16(vec![1.0, 2.0]).unwrap();
+        let (result, bytes) =
+            write_vector_column(VectorBaseType::Float16, 2, ColumnValues::Vector(value)).await;
+        result.unwrap();
+        assert_eq!(bytes, [12, 0, 0xA9, 1, 2, 0, 1, 0, 0, 0, 0, 0x3C, 0, 0x40]);
+    }
+
+    #[tokio::test]
+    async fn vector_rejected_for_non_vector_column() {
+        for value in [
+            SqlVector::try_from_f16(vec![1.0, 2.0]).unwrap(),
+            SqlVector::try_from_f32(vec![1.0, 2.0]).unwrap(),
+        ] {
+            let column = BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, 0xA7)
+                .with_length(8000, TypeLength::Variable(8000));
+            let (result, bytes) = write_column(column, ColumnValues::Vector(value)).await;
+            assert!(matches!(
+                result,
+                Err(Error::TypeConversionError(message))
+                    if message == "Vector value cannot be written to non-vector column 'v'"
+            ));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_float32_rejected_for_float16_column() {
+        let value = SqlVector::try_from_f32(vec![1.0, 2.0]).unwrap();
+        let (result, bytes) =
+            write_vector_column(VectorBaseType::Float16, 2, ColumnValues::Vector(value)).await;
+        assert!(matches!(
+            result,
+            Err(Error::TypeConversionError(message))
+                if message.starts_with("Vector base type mismatch for column 'v': declared Float16, but vector has Float32;")
+        ));
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vector_float16_rejected_for_float32_column() {
+        let value = SqlVector::try_from_f16(vec![1.0, 2.0]).unwrap();
+        let (result, bytes) =
+            write_vector_column(VectorBaseType::Float32, 2, ColumnValues::Vector(value)).await;
+        assert!(matches!(
+            result,
+            Err(Error::TypeConversionError(message))
+                if message.starts_with("Vector base type mismatch for column 'v': declared Float32, but vector has Float16;")
+        ));
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn vector_same_byte_size_base_type_mismatch() {
+        for (base_type, dimensions, value) in [
+            (
+                VectorBaseType::Float16,
+                2,
+                SqlVector::try_from_f32(vec![1.0]).unwrap(),
+            ),
+            (
+                VectorBaseType::Float32,
+                1,
+                SqlVector::try_from_f16(vec![1.0, 2.0]).unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                value.total_size(),
+                VECTOR_HEADER_SIZE + usize::from(dimensions) * base_type.element_size_bytes()
+            );
+            let (result, bytes) =
+                write_vector_column(base_type, dimensions, ColumnValues::Vector(value)).await;
+            assert!(matches!(
+                result,
+                Err(Error::TypeConversionError(message))
+                    if message.starts_with("Vector base type mismatch for column 'v':")
+            ));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_dimension_mismatch() {
+        for value in [
+            SqlVector::try_from_f16(vec![1.0]).unwrap(),
+            SqlVector::try_from_f16(vec![1.0, 2.0, 3.0]).unwrap(),
+            SqlVector::try_from_f32(vec![1.0]).unwrap(),
+            SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap(),
+        ] {
+            let expected = format!(
+                "Vector dimension mismatch: declared 2, but vector has {}",
+                value.dimension_count()
+            );
+            let (result, bytes) =
+                write_vector_column(value.base_type(), 2, ColumnValues::Vector(value)).await;
+            assert!(matches!(
+                result,
+                Err(Error::TypeConversionError(message)) if message == expected
+            ));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_wrapped_dimension_count_rejected() {
+        use crate::datatypes::sql_vector::VectorData;
+
+        // 65,538 elements wrap to 2 as a u16 and a 12-byte total size.
+        for (base_type, data) in [
+            (
+                VectorBaseType::Float16,
+                VectorData::Float16(vec![0.0; 65_538]),
+            ),
+            (
+                VectorBaseType::Float32,
+                VectorData::Float32(vec![0.0; 65_538]),
+            ),
+        ] {
+            let value = SqlVector { base_type, data };
+            assert_eq!(value.dimension_count(), 2);
+            let (result, bytes) =
+                write_vector_column(base_type, 2, ColumnValues::Vector(value)).await;
+            assert!(matches!(
+                result,
+                Err(Error::TypeConversionError(message))
+                    if message == "Vector dimension mismatch: declared 2, but vector has 65538"
+            ));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn vector_null_uses_destination_metadata() {
+        for base_type in [VectorBaseType::Float16, VectorBaseType::Float32] {
+            let (result, bytes) = write_vector_column(base_type, 2, ColumnValues::Null).await;
+            result.unwrap();
+            assert_eq!(bytes, [0xFF, 0xFF]);
+        }
+    }
+}
 
 /// Always Encrypted COLMETADATA serialization tests.
 ///
@@ -1544,5 +1794,231 @@ mod ae_colmetadata_tests {
             format!("{err}").to_lowercase().contains("out of bounds"),
             "expected an out-of-bounds error, got: {err}"
         );
+    }
+
+    /// A bulk row goes through the same `TdsValueSerializer` as an RPC
+    /// parameter, so a narrow value carrying a character the target collation's
+    /// code page cannot hold is substituted with `?` here too, and the message
+    /// must record it — `TdsClient::take_code_page_conversion_loss` promises a
+    /// bulk substitution is reported, and this accessor is how the client
+    /// learns of it (AB#47598).
+    ///
+    /// Read before `end()`, which consumes the writer; `end()` writes only the
+    /// DONE token, so nothing can be substituted after that point.
+    #[tokio::test]
+    async fn bulk_row_reports_a_code_page_substitution() {
+        // Windows-1252 via LCID 0x0409: U+65E5 has no representation.
+        let latin1 = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let column =
+            BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
+                .with_length(8, TypeLength::Variable(8))
+                .with_collation(latin1);
+
+        for (text, expected_loss) in [("caf\u{e9}", false), ("caf\u{65e5}", true)] {
+            let mut net = CapturingWriter { buffer: Vec::new() };
+            let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut net, None, None);
+            let mut writer = StreamingBulkLoadWriter::new(
+                &mut packet_writer,
+                "T".to_string(),
+                vec![column.clone()],
+                latin1,
+            );
+            writer.begin().await.unwrap();
+
+            let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+                text.as_bytes().to_vec(),
+                crate::datatypes::sql_string::EncodingType::Utf8,
+            ));
+            writer.write_column_value(0, &value).await.unwrap();
+
+            assert_eq!(
+                writer.code_page_conversion_loss(),
+                expected_loss,
+                "text {text:?}"
+            );
+        }
+    }
+
+    /// A bulk-copy cell is encoded for its *column's* collation, which
+    /// `begin()` copies out of `BulkCopyColumnMetadata` into `column_contexts`
+    /// and hands to `TdsValueSerializer::serialize_value`.
+    ///
+    /// Before AB#48437 that arm resolved the LCID alone, so a column declared
+    /// `_UTF8` or with a CP437/CP850 sort ID in COLMETADATA was sent the LCID's
+    /// single-byte encoding instead -- the server stored a corrupt cell rather
+    /// than a mis-framed one, since the declared collation and the bytes
+    /// disagreed. Asserting the bytes on the wire, rather than the loss flag,
+    /// is what distinguishes the two.
+    ///
+    /// Driven through `begin()` and `write_column_value` so it also pins
+    /// `column_contexts` carrying the per-column collation; a context built by
+    /// hand would pass even if that copy were dropped. The source is UTF-16 so
+    /// the `_UTF8` case reaches the resolver instead of the UTF-8 passthrough.
+    #[tokio::test]
+    async fn bulk_row_encodes_for_the_column_collation() {
+        fn collation(col_flags: u8, sort_id: u8) -> SqlCollation {
+            SqlCollation {
+                info: 0x0409,
+                lcid_language_id: 0,
+                col_flags,
+                sort_id,
+            }
+        }
+
+        // U+00E9 under LCID 0x0409: `C3 A9` as UTF-8, `82` under CP437, `E9`
+        // under the Windows-1252 the LCID alone would select. The connection
+        // default is Windows-1252 throughout, so the first two cases also fail
+        // if `begin()` stops propagating the column's own collation; the third
+        // is the control where the two agree.
+        let connection_default = collation(0, 0);
+        for (what, column_collation, expected) in [
+            ("_UTF8", collation(0x40, 0), b"\xc3\xa9".as_slice()),
+            ("CP437", collation(0, 32), b"\x82".as_slice()),
+            ("CP1252", connection_default, b"\xe9".as_slice()),
+        ] {
+            let column =
+                BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
+                    .with_length(8, TypeLength::Variable(8))
+                    .with_collation(column_collation);
+
+            let mut net = CapturingWriter { buffer: Vec::new() };
+            {
+                let mut packet_writer =
+                    PacketWriter::new(PacketType::BulkLoad, &mut net, None, None);
+                let mut writer = StreamingBulkLoadWriter::new(
+                    &mut packet_writer,
+                    "T".to_string(),
+                    vec![column],
+                    connection_default,
+                );
+                writer.begin().await.unwrap();
+
+                let value = ColumnValues::String(crate::datatypes::sql_string::SqlString::new(
+                    "\u{e9}".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                    crate::datatypes::sql_string::EncodingType::Utf16,
+                ));
+                writer.write_column_value(0, &value).await.unwrap();
+                let _ = writer.end().await.unwrap();
+            }
+
+            // `end()` appends a nine-byte DONE token, and the `varchar(n)` cell
+            // is the last thing before it: a two-byte little-endian length
+            // prefix and that many encoded bytes. Asserting the prefix as well
+            // as the bytes is what makes a mis-encoded cell fail here rather
+            // than merely shift.
+            let done = 9;
+            let mut cell = (expected.len() as u16).to_le_bytes().to_vec();
+            cell.extend_from_slice(expected);
+            assert_eq!(
+                &net.buffer[net.buffer.len() - done - cell.len()..net.buffer.len() - done],
+                cell.as_slice(),
+                "{what} column, full packet {:02x?}",
+                net.buffer
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dropped_send_tests {
+    use super::*;
+    use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType, TypeLength};
+    use crate::datatypes::sqldatatypes::TdsDataType;
+    use crate::io::packet_writer::tests::{CommitStall, MockNetworkWriter};
+    use crate::message::messages::PacketType;
+    use crate::token::tokens::SqlCollation;
+
+    /// Dropping a pending `StreamingBulkLoadWriter` future mid-stream or during
+    /// `finish()` must propagate `PacketWriter`'s drop-safe commit reconciliation
+    /// through `take_message()` for atomic transports while preserving
+    /// `send_incomplete()` on non-atomic byte streams.
+    #[tokio::test]
+    async fn streaming_bulk_load_writer_take_message_reconciles_dropped_sends() {
+        fn poll_pending_then_drop<F: std::future::Future>(fut: F) {
+            let mut fut = Box::pin(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+        }
+
+        let collation = SqlCollation {
+            info: 0x0409,
+            lcid_language_id: 0,
+            col_flags: 0,
+            sort_id: 0,
+        };
+        let column = BulkCopyColumnMetadata::new(
+            "payload",
+            SqlDbType::VarBinary,
+            TdsDataType::BigVarBinary as u8,
+        )
+        .with_length(128, TypeLength::Variable(128));
+
+        // 1. Mid-stream overflow during `write_column_value` on an atomic transport.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(64, stall);
+            let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+            let mut writer = StreamingBulkLoadWriter::new(
+                &mut packet_writer,
+                "T".to_string(),
+                vec![column.clone()],
+                collation,
+            );
+            writer.begin().await.unwrap();
+            let big_cell = ColumnValues::Bytes(vec![0xAB; 80]);
+            poll_pending_then_drop(writer.write_column_value(0, &big_cell));
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert!(!message.message_complete(), "{stall:?}");
+        }
+
+        // 2. Final EOM packet during `finish()` on an atomic transport.
+        for stall in [CommitStall::BeforeCommit, CommitStall::AfterCommit] {
+            let committed = matches!(stall, CommitStall::AfterCommit);
+            let mut mock = MockNetworkWriter::atomic(256, stall);
+            let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+            let mut writer = StreamingBulkLoadWriter::new(
+                &mut packet_writer,
+                "T".to_string(),
+                vec![column.clone()],
+                collation,
+            );
+            writer.begin().await.unwrap();
+            let small_cell = ColumnValues::Bytes(vec![0xCD; 4]);
+            writer.write_column_value(0, &small_cell).await.unwrap();
+            poll_pending_then_drop(writer.finish());
+            let message = writer.take_message();
+            drop(writer);
+            assert!(!message.send_incomplete(), "{stall:?}");
+            assert_eq!(message.nothing_sent(), !committed, "{stall:?}");
+            assert_eq!(message.message_complete(), committed, "{stall:?}");
+        }
+
+        // 3. Non-atomic byte stream stalled during `finish()` still reports `send_incomplete()`.
+        let mut mock = MockNetworkWriter::pending_non_atomic(256);
+        let mut packet_writer = PacketWriter::new(PacketType::BulkLoad, &mut mock, None, None);
+        let mut writer = StreamingBulkLoadWriter::new(
+            &mut packet_writer,
+            "T".to_string(),
+            vec![column],
+            collation,
+        );
+        writer.begin().await.unwrap();
+        let small_cell = ColumnValues::Bytes(vec![0xEF; 4]);
+        writer.write_column_value(0, &small_cell).await.unwrap();
+        poll_pending_then_drop(writer.finish());
+        let message = writer.take_message();
+        drop(writer);
+        assert!(message.send_incomplete());
+        assert!(!message.nothing_sent());
+        assert!(!message.message_complete());
     }
 }

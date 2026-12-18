@@ -8,55 +8,98 @@
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use mssql_tds::connection::bulk_copy::{BulkCopy, BulkCopyRow};
+//! ```rust,no_run
+//! use async_trait::async_trait;
+//! use mssql_tds::connection::bulk_copy::{BulkCopy, BulkLoadRow};
+//! use mssql_tds::connection::tds_client::TdsClient;
+//! use mssql_tds::core::TdsResult;
 //! use mssql_tds::datatypes::column_values::ColumnValues;
+//! use mssql_tds::datatypes::sql_string::SqlString;
+//! use mssql_tds::message::bulk_load::StreamingBulkLoadWriter;
+//! use std::time::Duration;
 //!
-//! // Define a struct to represent your data
 //! struct User {
 //!     id: i32,
 //!     name: String,
-//!     email: String,
 //! }
 //!
-//! // Implement BulkCopyRow for your struct
-//! impl BulkCopyRow for User {
-//!     fn to_column_values(&self) -> Vec<ColumnValues> {
-//!         vec![
-//!             ColumnValues::Int(self.id),
-//!             ColumnValues::String(self.name.clone().into()),
-//!             ColumnValues::String(self.email.clone().into()),
-//!         ]
+//! // Columns are written in destination-table order.
+//! #[async_trait]
+//! impl BulkLoadRow for User {
+//!     async fn write_to_packet(
+//!         &self,
+//!         writer: &mut StreamingBulkLoadWriter<'_>,
+//!         column_index: &mut usize,
+//!     ) -> TdsResult<()> {
+//!         writer.write_column_value(*column_index, &ColumnValues::Int(self.id)).await?;
+//!         *column_index += 1;
+//!         writer
+//!             .write_column_value(
+//!                 *column_index,
+//!                 &ColumnValues::String(SqlString::from_utf8_string(self.name.clone())),
+//!             )
+//!             .await?;
+//!         *column_index += 1;
+//!         Ok(())
 //!     }
 //! }
 //!
-//! // Use bulk copy - metadata is automatically retrieved from SQL Server
-//! let users = vec![
-//!     User { id: 1, name: "Alice".to_string(), email: "alice@example.com".to_string() },
-//!     User { id: 2, name: "Bob".to_string(), email: "bob@example.com".to_string() },
-//! ];
-//! let mut bulk_copy = BulkCopy::new(&mut client, "Users");
-//! bulk_copy
-//!     .batch_size(5000)
-//!     .timeout(30);
-//!
-//! let result = bulk_copy.write_to_server(users.into_iter()).await?;
-//! println!("Copied {} rows", result.rows_affected);
+//! async fn copy_users(client: &mut TdsClient) -> TdsResult<()> {
+//!     let users = vec![
+//!         User { id: 1, name: "Alice".to_string() },
+//!         User { id: 2, name: "Bob".to_string() },
+//!     ];
+//!     // Destination metadata is retrieved from SQL Server automatically.
+//!     let mut bulk_copy = BulkCopy::new(client, "Users")
+//!         .batch_size(5000)
+//!         .timeout(Duration::from_secs(30));
+//!     let result = bulk_copy.write_to_server_zerocopy(users).await?;
+//!     println!("Copied {} rows", result.rows_affected);
+//!     Ok(())
+//! }
 //! ```
 
 use crate::connection::bulk_copy_state::{ATTENTION_TIMEOUT_SECONDS, BulkCopyTimeoutState};
 use crate::connection::metadata_retriever::{FmtOnlyMetadataRetriever, MetadataRetriever};
 use crate::connection::tds_client::TdsClient;
 use crate::core::TdsResult;
-use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType};
+use crate::datatypes::bulk_copy_metadata::{BulkCopyColumnMetadata, SqlDbType, VectorBulkInput};
 use crate::error::Error;
 use crate::error::SqlInfoMessage;
 use crate::error::bulk_copy_errors::{
     BulkCopyAttentionTimeoutError, BulkCopyError, BulkCopyTimeoutError,
 };
-use crate::message::transaction_management::TransactionIsolationLevel;
+use crate::message::transaction_management::{
+    CreateTxnParams, TransactionIsolationLevel, TransactionManagementType,
+};
+use crate::sql_identifier::parse_bulk_copy_target_identifier;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+// A named adapter preserves Send for futures consuming borrowed rows; Map<_, Ok>
+// can introduce an insufficiently general function lifetime in spawned futures.
+struct InfallibleRows<I>(I);
+
+impl<I: Iterator> Iterator for InfallibleRows<I> {
+    type Item = TdsResult<I::Item>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Ok)
+    }
+}
+
+fn check_source_error<I, R>(rows: &mut std::iter::Peekable<I>) -> TdsResult<()>
+where
+    I: Iterator<Item = TdsResult<R>>,
+{
+    if matches!(rows.peek(), Some(Err(_)))
+        && let Some(Err(error)) = rows.next()
+    {
+        return Err(error);
+    }
+    Ok(())
+}
 
 /// Options for configuring bulk copy operations.
 ///
@@ -189,6 +232,10 @@ pub struct ColumnMapping {
 
 impl ColumnMapping {
     /// Create a mapping from source column name to destination column name.
+    ///
+    /// [`BulkCopy::write_to_server_zerocopy`] rejects name-based source
+    /// mappings, because [`BulkLoadRow`] rows have no column names; use
+    /// [`by_ordinal`](Self::by_ordinal) there.
     pub fn by_name(source: impl Into<String>, destination: impl Into<String>) -> Self {
         Self {
             source: ColumnMappingSource::Name(source.into()),
@@ -306,18 +353,18 @@ impl BulkCopyResult {
 /// # Example
 ///
 /// ```rust,ignore
-/// use mssql_tds::connection::bulk_copy::{BulkCopy, BulkCopyRow, ColumnMapping};
+/// use mssql_tds::connection::bulk_copy::{BulkCopy, ColumnMapping};
 /// use std::time::Duration;
 ///
 /// let mut bulk_copy = BulkCopy::new(&mut client, "Users")
 ///     .batch_size(5000)
 ///     .timeout(Duration::from_secs(60))
 ///     .keep_identity(true)
-///     .add_column_mapping(ColumnMapping::by_name("SourceId", "Id"))
-///     .add_column_mapping(ColumnMapping::by_name("SourceName", "Name"));
+///     .add_column_mapping(ColumnMapping::by_ordinal(0, "Id"))
+///     .add_column_mapping(ColumnMapping::by_ordinal(1, "Name"));
 ///
-/// let rows = vec![/* your data */];
-/// let result = bulk_copy.write_to_server(rows.into_iter()).await?;
+/// let rows = vec![/* values implementing BulkLoadRow */];
+/// let result = bulk_copy.write_to_server_zerocopy(rows).await?;
 /// println!("Copied {} rows in {:?}", result.rows_affected, result.elapsed);
 /// ```
 pub struct BulkCopy<'a> {
@@ -339,11 +386,16 @@ pub struct BulkCopy<'a> {
     /// Cached destination table metadata (retrieved from server)
     destination_metadata: Option<Vec<BulkCopyColumnMetadata>>,
 
+    /// Original metadata of vector columns whose bulk input was redeclared, by column index
+    vector_destination_metadata: HashMap<usize, BulkCopyColumnMetadata>,
     /// Metadata retriever strategy
     metadata_retriever: Box<dyn MetadataRetriever + 'a>,
 
     /// Timeout state for tracking operation timeout and attention handling
     timeout_state: Option<BulkCopyTimeoutState>,
+
+    /// Whether `start_timeout` started `timeout_state` for the next write
+    timeout_started: bool,
 }
 
 impl<'a> BulkCopy<'a> {
@@ -367,8 +419,10 @@ impl<'a> BulkCopy<'a> {
             column_mappings: Vec::new(),
             progress_callback: None,
             destination_metadata: None,
+            vector_destination_metadata: HashMap::new(),
             metadata_retriever: Box::new(FmtOnlyMetadataRetriever::new()),
             timeout_state: None,
+            timeout_started: false,
         }
     }
 
@@ -402,8 +456,10 @@ impl<'a> BulkCopy<'a> {
             column_mappings: Vec::new(),
             progress_callback: None,
             destination_metadata: None,
+            vector_destination_metadata: HashMap::new(),
             metadata_retriever: retriever,
             timeout_state: None,
+            timeout_started: false,
         }
     }
 
@@ -418,7 +474,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.batch_size(5000); // Process 5000 rows at a time
+    /// let bulk_copy = bulk_copy.batch_size(5000); // Process 5000 rows at a time
     /// ```
     pub fn batch_size(mut self, size: usize) -> Self {
         self.options.batch_size = size;
@@ -455,7 +511,7 @@ impl<'a> BulkCopy<'a> {
     ///
     /// ```rust,ignore
     /// use std::time::Duration;
-    /// bulk_copy.timeout(Duration::from_secs(120)); // 2 minute timeout
+    /// let bulk_copy = bulk_copy.timeout(Duration::from_secs(120)); // 2 minute timeout
     /// ```
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.options.timeout_sec = Self::duration_to_timeout_seconds(timeout);
@@ -473,7 +529,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.check_constraints(true);
+    /// let bulk_copy = bulk_copy.check_constraints(true);
     /// ```
     pub fn check_constraints(mut self, enabled: bool) -> Self {
         self.options.check_constraints = enabled;
@@ -491,7 +547,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.fire_triggers(true);
+    /// let bulk_copy = bulk_copy.fire_triggers(true);
     /// ```
     pub fn fire_triggers(mut self, enabled: bool) -> Self {
         self.options.fire_triggers = enabled;
@@ -509,7 +565,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.keep_identity(true); // Preserve source identity values
+    /// let bulk_copy = bulk_copy.keep_identity(true); // Preserve source identity values
     /// ```
     pub fn keep_identity(mut self, enabled: bool) -> Self {
         self.options.keep_identity = enabled;
@@ -527,7 +583,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.keep_nulls(true);
+    /// let bulk_copy = bulk_copy.keep_nulls(true);
     /// ```
     pub fn keep_nulls(mut self, enabled: bool) -> Self {
         self.options.keep_nulls = enabled;
@@ -547,7 +603,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.allow_encrypted_value_modifications(true);
+    /// let bulk_copy = bulk_copy.allow_encrypted_value_modifications(true);
     /// ```
     pub fn allow_encrypted_value_modifications(mut self, enabled: bool) -> Self {
         self.options.allow_encrypted_value_modifications = enabled;
@@ -565,7 +621,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.table_lock(true); // Lock the table during bulk copy
+    /// let bulk_copy = bulk_copy.table_lock(true); // Lock the table during bulk copy
     /// ```
     pub fn table_lock(mut self, enabled: bool) -> Self {
         self.options.table_lock = enabled;
@@ -594,7 +650,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.use_internal_transaction(true); // Use internal transaction per batch
+    /// let bulk_copy = bulk_copy.use_internal_transaction(true); // Use internal transaction per batch
     /// ```
     pub fn use_internal_transaction(mut self, enabled: bool) -> Self {
         self.options.use_internal_transaction = enabled;
@@ -612,7 +668,7 @@ impl<'a> BulkCopy<'a> {
     /// # Example
     ///
     /// ```rust,ignore
-    /// bulk_copy.notification_interval(1000); // Report progress every 1000 rows
+    /// let bulk_copy = bulk_copy.notification_interval(1000); // Report progress every 1000 rows
     /// ```
     pub fn notification_interval(mut self, interval: usize) -> Self {
         self.options.notification_interval = interval;
@@ -632,8 +688,8 @@ impl<'a> BulkCopy<'a> {
     /// ```rust,ignore
     /// use mssql_tds::connection::bulk_copy::ColumnMapping;
     ///
-    /// bulk_copy
-    ///     .add_column_mapping(ColumnMapping::by_name("SourceId", "Id"))
+    /// let bulk_copy = bulk_copy
+    ///     .add_column_mapping(ColumnMapping::by_ordinal(0, "Id"))
     ///     .add_column_mapping(ColumnMapping::by_ordinal(1, "Name"));
     /// ```
     pub fn add_column_mapping(mut self, mapping: ColumnMapping) -> Self {
@@ -760,6 +816,51 @@ impl<'a> BulkCopy<'a> {
         self.resolve_column_mappings(&destination_metadata)
     }
 
+    /// Declare how a destination vector column's values are transmitted.
+    ///
+    /// By default a vector column is sent with the destination's base type. Call
+    /// this after [`Self::retrieve_destination_metadata`] and before writing rows
+    /// to send native vectors of another base type or UTF-8 JSON text instead;
+    /// SQL Server converts them to the destination column, matching
+    /// Microsoft.Data.SqlClient. Every value written to the column must then use
+    /// the declared representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata has not been retrieved, the column does not
+    /// exist, or it is not an unencrypted vector column.
+    pub fn set_vector_bulk_input(
+        &mut self,
+        destination_column: &str,
+        input: VectorBulkInput,
+    ) -> TdsResult<()> {
+        let metadata = self.destination_metadata.as_mut().ok_or_else(|| {
+            Error::UsageError(
+                "Retrieve destination metadata before declaring vector bulk input".to_string(),
+            )
+        })?;
+        let index = metadata
+            .iter()
+            .position(|column| column.column_name == destination_column)
+            .ok_or_else(|| {
+                Error::UsageError(format!(
+                    "Destination column '{destination_column}' does not exist"
+                ))
+            })?;
+        // Derive every declaration from the destination column, so a later
+        // declaration still sees its vector type after a JSON declaration.
+        let original = self
+            .vector_destination_metadata
+            .get(&index)
+            .unwrap_or(&metadata[index])
+            .clone();
+        metadata[index] = original.with_vector_bulk_input(input)?;
+        self.vector_destination_metadata
+            .entry(index)
+            .or_insert(original);
+        Ok(())
+    }
+
     /// Set a progress callback to receive notifications during the operation.
     ///
     /// The callback is invoked every `notification_interval` rows (if set).
@@ -819,6 +920,8 @@ impl<'a> BulkCopy<'a> {
             return Ok(metadata.clone());
         }
 
+        parse_bulk_copy_target_identifier(&self.table_name, true)?;
+
         // Use the metadata retriever strategy
         let metadata = self
             .metadata_retriever
@@ -838,8 +941,8 @@ impl<'a> BulkCopy<'a> {
     ///
     /// # Performance
     ///
-    /// This method provides superior performance compared to `write_to_server` by:
-    /// - Eliminating the `dest_buffer.clone()` allocation per row (0 allocations vs 1)
+    /// This method avoids per-row allocation by:
+    /// - Not building a per-row `Vec<ColumnValues>`
     /// - Writing columns directly to the TDS packet without intermediate buffering
     /// - Reusing column contexts across all rows (created once during metadata phase)
     ///
@@ -909,12 +1012,39 @@ impl<'a> BulkCopy<'a> {
         I: IntoIterator<Item = R>,
         R: BulkLoadRow,
     {
+        self.try_write_to_server_zerocopy(InfallibleRows(rows.into_iter()))
+            .await
+    }
+
+    /// Write a fallible source without treating a source error as end-of-input.
+    ///
+    /// A source error aborts the current batch through the normal bulk cleanup
+    /// path. Previously committed internal batches are not rolled back.
+    pub async fn try_write_to_server_zerocopy<I, R>(&mut self, rows: I) -> TdsResult<BulkCopyResult>
+    where
+        I: IntoIterator<Item = TdsResult<R>>,
+        R: BulkLoadRow,
+    {
         let start_time = Instant::now();
         let mut total_rows = 0u64;
 
-        // Initialize timeout state for this operation
-        // A timeout of 0 means infinite (no timeout)
-        self.timeout_state = Some(BulkCopyTimeoutState::from_seconds(self.options.timeout_sec));
+        // The whole operation's substitution accounting starts clean, and it has
+        // to be cleared *here* rather than in `write_rows_to_server_zerocopy`:
+        // that helper is only reached when there is at least one row, so an empty
+        // bulk copy would otherwise leave a previous operation's verdict standing
+        // on a reused client and report it as this one's (AB#47598).
+        self.client.set_code_page_conversion_loss(false);
+
+        // Initialize timeout state for this operation, unless `start_timeout`
+        // already started it. A timeout of 0 means infinite (no timeout).
+        let started_early = std::mem::take(&mut self.timeout_started);
+        if started_early {
+            // No request is active yet, so report an expired deadline locally
+            // instead of sending ATTENTION.
+            self.check_timeout()?;
+        } else {
+            self.timeout_state = Some(BulkCopyTimeoutState::from_seconds(self.options.timeout_sec));
+        }
 
         // ═══════════════════════════════════════════════════════════════════════
         // VALIDATION: Check for conflicting transaction states
@@ -934,6 +1064,10 @@ impl<'a> BulkCopy<'a> {
             .destination_metadata
             .as_ref()
             .ok_or_else(|| Error::UsageError("Destination metadata not available".to_string()))?;
+        check_source_error(&mut rows)?;
+        if started_early {
+            self.check_timeout()?;
+        }
 
         // If no column mappings are configured, peek at first row to determine source column count
         // and create ordinal mappings for min(source_columns, destination_columns)
@@ -1001,6 +1135,7 @@ impl<'a> BulkCopy<'a> {
                 dest_column_metadata,
                 &mut total_rows,
                 start_time,
+                started_early,
             )
             .await?;
         }
@@ -1022,9 +1157,10 @@ impl<'a> BulkCopy<'a> {
         dest_column_metadata: Vec<BulkCopyColumnMetadata>,
         total_rows: &mut u64,
         start_time: Instant,
+        started_early: bool,
     ) -> TdsResult<()>
     where
-        I: Iterator<Item = R>,
+        I: Iterator<Item = TdsResult<R>>,
         R: BulkLoadRow,
     {
         // Determine batch size (0 means all rows in one batch)
@@ -1051,53 +1187,77 @@ impl<'a> BulkCopy<'a> {
         // once the loop completes.
         let mut accumulated_info: Vec<SqlInfoMessage> = Vec::new();
 
+        // Accumulated for the same reason, and by the same means: each batch is a
+        // complete message of its own, so `execute_bulk_load_streaming_zerocopy`
+        // *assigns* the flag per batch rather than OR-ing it, exactly as
+        // `finish_send` does for a request. Without draining it per batch the
+        // second batch's verdict would overwrite the first's, and a bulk copy
+        // whose only substitution happened early would report none (AB#47598).
+        //
+        // Mirror after each batch and BEGIN, which overwrite the flag.
+        // Commit and rollback preserve it themselves. Restoring only at the
+        // epilogue would lose earlier batches' substitutions on a BEGIN failure
+        // or an inter-batch timeout.
+        let mut accumulated_cp_loss = false;
+
         loop {
-            if rows.peek().is_none() {
+            if let Err(error) = check_source_error(&mut rows) {
+                let _ = self.client.take_info_messages();
+                self.client.extend_info_messages(accumulated_info);
+                return Err(error);
+            }
+            let at_eof = rows.peek().is_none();
+            if at_eof && !started_early {
                 break;
             }
 
-            // Check timeout before starting next batch
             if let Some(ref mut state) = self.timeout_state
                 && state.is_expired()
                 && !state.is_attention_sent()
             {
-                // Mark that we're sending attention due to timeout
-                state.mark_bulk_copy_write_timeout();
-                state.begin_sending_attention();
-
-                // Send attention and wait for ACK with ATTENTION_TIMEOUT_SECONDS timeout
-                // per SqlClient behavior
-                let attention_timeout = Duration::from_secs(ATTENTION_TIMEOUT_SECONDS);
-                let ack_received = self
-                    .client
-                    .send_attention_with_timeout(attention_timeout)
-                    .await
-                    .unwrap_or(false);
-
-                state.mark_attention_sent();
-
-                if ack_received {
-                    state.mark_attention_received();
-                    // Attention acknowledged - return timeout error
-                    let err = BulkCopyTimeoutError::new(
+                let timeout_error = || {
+                    Error::BulkCopyError(BulkCopyError::Timeout(BulkCopyTimeoutError::new(
                         *total_rows,
                         self.options.timeout_sec,
                         Some("Bulk copy operation timed out".to_string()),
-                    );
-                    return Err(Error::BulkCopyError(BulkCopyError::Timeout(err)));
-                } else {
-                    // No attention ACK within 5 seconds - connection is broken
-                    // Close the connection to ensure it can't be reused
-                    let _ = self.client.close_connection().await;
-
-                    let err = BulkCopyAttentionTimeoutError::new(true);
-                    return Err(Error::BulkCopyError(BulkCopyError::AttentionTimeout(err)));
+                    )))
+                };
+                // Any previous batch has finished and its response was drained.
+                // There is no active batch to cancel, even after the first batch.
+                if started_early {
+                    self.client.extend_info_messages(accumulated_info);
+                    return Err(timeout_error());
                 }
+                state.mark_bulk_copy_write_timeout();
+                state.begin_sending_attention();
+                let ack_received = self
+                    .client
+                    .send_attention_with_timeout(Duration::from_secs(ATTENTION_TIMEOUT_SECONDS))
+                    .await
+                    .unwrap_or(false);
+                state.mark_attention_sent();
+                self.client.extend_info_messages(accumulated_info);
+                if ack_received {
+                    state.mark_attention_received();
+                    return Err(timeout_error());
+                }
+                let _ = self.client.close_connection().await;
+                return Err(Error::BulkCopyError(BulkCopyError::AttentionTimeout(
+                    BulkCopyAttentionTimeoutError::new(true),
+                )));
+            }
+            if at_eof {
+                break;
             }
 
             // Create a batch iterator that yields up to batch_size rows
             // The take() adaptor just sets an upper bound, but the actual iteration ends when the input is finished.
             let batch_iter = (&mut rows).take(batch_size);
+            let operation_deadline = self
+                .timeout_state
+                .as_ref()
+                .filter(|_| started_early)
+                .and_then(BulkCopyTimeoutState::deadline);
 
             // ═══════════════════════════════════════════════════════════════════
             // BEGIN TRANSACTION: Start internal transaction before each batch
@@ -1105,19 +1265,39 @@ impl<'a> BulkCopy<'a> {
             // This mirrors .NET SqlBulkCopy.CopyBatchesAsync behavior
             // ═══════════════════════════════════════════════════════════════════
             if use_internal_transaction {
+                let result = self
+                    .client
+                    .execute_transaction_request(
+                        TransactionManagementType::Begin(CreateTxnParams {
+                            level: TransactionIsolationLevel::ReadCommitted,
+                            name: None,
+                        }),
+                        ().into(),
+                        operation_deadline,
+                    )
+                    .await;
                 self.client
-                    .begin_transaction(TransactionIsolationLevel::ReadCommitted, None)
-                    .await?;
+                    .set_code_page_conversion_loss(accumulated_cp_loss);
+                if let Err(error) = result {
+                    if operation_deadline.is_some() {
+                        accumulated_info.extend(self.client.take_info_messages());
+                        self.rollback_internal_batch(operation_deadline).await;
+                        let _ = self.client.take_info_messages();
+                    }
+                    self.client.extend_info_messages(accumulated_info);
+                    return Err(error);
+                }
             }
 
             // Execute streaming bulk load with zero-copy path
             let batch_result = self
                 .client
-                .execute_bulk_load_streaming_zerocopy(
+                .try_execute_bulk_load_streaming_zerocopy(
                     self.table_name.clone(),
                     dest_column_metadata.clone(),
                     self.options.clone(),
                     timeout_sec,
+                    operation_deadline,
                     None,
                     batch_iter,
                     resolved_mappings,
@@ -1130,14 +1310,32 @@ impl<'a> BulkCopy<'a> {
                     // Drain this batch's INFO messages before the internal commit (which
                     // resets the client's buffer) can clear them.
                     accumulated_info.extend(self.client.take_info_messages());
+                    accumulated_cp_loss |= self.client.take_code_page_conversion_loss();
+                    self.client
+                        .set_code_page_conversion_loss(accumulated_cp_loss);
 
                     // ═══════════════════════════════════════════════════════════
                     // COMMIT TRANSACTION: Commit on successful batch completion
                     // This mirrors .NET SqlBulkCopy.CommitTransaction() behavior
                     // ═══════════════════════════════════════════════════════════
-                    if use_internal_transaction
-                        && let Err(e) = self.client.commit_transaction(None, None).await
-                    {
+                    let commit_result = if use_internal_transaction {
+                        self.client
+                            .execute_transaction_request(
+                                TransactionManagementType::Commit {
+                                    name: None,
+                                    create_txn_params: None,
+                                },
+                                ().into(),
+                                operation_deadline,
+                            )
+                            .await
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = commit_result {
+                        if operation_deadline.is_some() {
+                            self.rollback_internal_batch(operation_deadline).await;
+                        }
                         // The commit itself failed. Restore the INFO accumulated up to
                         // and including this batch before propagating the error, so it
                         // stays retrievable via `client.info_messages()` — consistent
@@ -1156,15 +1354,17 @@ impl<'a> BulkCopy<'a> {
                     // the client's buffer via begin_command) can clear it, so it is
                     // retained alongside the already-accumulated prior batches' INFO.
                     accumulated_info.extend(self.client.take_info_messages());
+                    accumulated_cp_loss |= self.client.take_code_page_conversion_loss();
+                    self.client
+                        .set_code_page_conversion_loss(accumulated_cp_loss);
 
                     // ═══════════════════════════════════════════════════════════
                     // ROLLBACK TRANSACTION: Rollback on batch failure
                     // This mirrors .NET SqlBulkCopy.AbortTransaction() behavior
                     // Note: Only rollback if we have an active internal transaction
                     // ═══════════════════════════════════════════════════════════
-                    if use_internal_transaction && self.client.has_active_transaction() {
-                        // Attempt rollback, but don't mask the original error
-                        let _ = self.client.rollback_transaction(None, None).await;
+                    if use_internal_transaction {
+                        self.rollback_internal_batch(operation_deadline).await;
                     }
 
                     // Restore the INFO accumulated up to the failure so a mid-stream
@@ -1209,6 +1409,9 @@ impl<'a> BulkCopy<'a> {
         // buffer left by the final internal commit first, so only bulk-load INFO remains.
         let _ = self.client.take_info_messages();
         self.client.extend_info_messages(accumulated_info);
+        // The empty-copy case is reset in `write_to_server_zerocopy`.
+        self.client
+            .set_code_page_conversion_loss(accumulated_cp_loss);
 
         Ok(())
     }
@@ -1228,6 +1431,31 @@ impl<'a> BulkCopy<'a> {
             .is_some_and(|state| state.is_expired())
     }
 
+    async fn rollback_internal_batch(&mut self, operation_deadline: Option<Instant>) {
+        if !self.client.has_active_transaction() {
+            return;
+        }
+        let cleanup_deadline = operation_deadline
+            .map(|_| Instant::now() + Duration::from_secs(ATTENTION_TIMEOUT_SECONDS));
+        let result = self
+            .client
+            .execute_transaction_request(
+                TransactionManagementType::Rollback {
+                    name: None,
+                    create_txn_params: None,
+                },
+                ().into(),
+                cleanup_deadline,
+            )
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "Internal bulk-copy rollback failed");
+            if cleanup_deadline.is_some() {
+                self.client.retire_without_writing();
+            }
+        }
+    }
+
     /// Get the remaining timeout in milliseconds.
     ///
     /// # Returns
@@ -1239,13 +1467,50 @@ impl<'a> BulkCopy<'a> {
             .as_ref()
             .and_then(|state| state.remaining_ms())
     }
+
+    /// Start the operation timeout now rather than when writing begins.
+    ///
+    /// Call this before reading source rows ahead of
+    /// [`Self::write_to_server_zerocopy`] (for example to inspect values), so
+    /// the time spent producing them counts toward the timeout. The next write
+    /// keeps this deadline instead of starting a new one.
+    pub fn start_timeout(&mut self) {
+        self.start_timeout_at(Instant::now());
+    }
+
+    /// Like [`Self::start_timeout`], but includes time already spent reading a
+    /// source whose first row was needed to determine whether look-ahead applies.
+    pub fn start_timeout_at(&mut self, started_at: Instant) {
+        let seconds = self.options.timeout_sec;
+        self.timeout_state = Some(BulkCopyTimeoutState::with_deadline(
+            (seconds != 0).then(|| started_at + Duration::from_secs(u64::from(seconds))),
+        ));
+        self.timeout_started = true;
+    }
+
+    /// Return a bulk copy timeout error if the configured timeout has expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkCopyError::Timeout`] once the deadline has passed.
+    pub fn check_timeout(&self) -> TdsResult<()> {
+        if self.is_timed_out() {
+            return Err(Error::BulkCopyError(BulkCopyError::Timeout(
+                BulkCopyTimeoutError::new(
+                    0,
+                    self.options.timeout_sec,
+                    Some("Bulk copy operation timed out".to_string()),
+                ),
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Zero-copy bulk copy trait for direct serialization to TDS packets.
 ///
 /// This trait enables true zero-copy bulk insert by allowing rows to write
-/// directly to the packet writer without allocating intermediate Vec<ColumnValues>.
-/// This eliminates the per-row allocation overhead present in the `BulkCopyRow` trait.
+/// directly to the packet writer without allocating intermediate `Vec<ColumnValues>`.
 ///
 /// # Performance Benefits
 ///
@@ -1330,6 +1595,374 @@ mod tests {
     use crate::datatypes::bulk_copy_metadata::SystemTypeId;
 
     use super::*;
+
+    struct LossyTextRow;
+
+    #[tokio::test]
+    async fn source_error_before_first_row_sends_nothing() {
+        let (mut client, sent) =
+            crate::test_client_support::tds_client_from_tokens_capturing(vec![]);
+        let mut copy = BulkCopy::new(&mut client, "#source_error").use_internal_transaction(true);
+        copy.destination_metadata = Some(vec![BulkCopyColumnMetadata::new(
+            "id",
+            SqlDbType::Int,
+            SqlDbType::Int.to_tds_type(),
+        )]);
+        let error = copy
+            .try_write_to_server_zerocopy([Err::<LossyTextRow, _>(Error::UsageError(
+                "source failed".into(),
+            ))])
+            .await
+            .unwrap_err();
+        drop(copy);
+        assert!(error.to_string().contains("source failed"));
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(!client.has_active_transaction());
+    }
+
+    #[async_trait::async_trait]
+    impl BulkLoadRow for LossyTextRow {
+        async fn write_to_packet(
+            &self,
+            writer: &mut crate::message::bulk_load::StreamingBulkLoadWriter<'_>,
+            column_index: &mut usize,
+        ) -> TdsResult<()> {
+            writer
+                .write_column_value(
+                    *column_index,
+                    &crate::datatypes::column_values::ColumnValues::String(
+                        crate::datatypes::sql_string::SqlString::from_utf8_string(
+                            "caf\u{65e5}".to_string(),
+                        ),
+                    ),
+                )
+                .await?;
+            *column_index += 1;
+            Ok(())
+        }
+    }
+
+    async fn assert_conversion_loss_survives_internal_transaction_error(
+        commit_fails: bool,
+        rollback_fails: bool,
+    ) {
+        use crate::datatypes::bulk_copy_metadata::{SqlDbType, TypeLength};
+        use crate::datatypes::sqldatatypes::TdsDataType;
+        use crate::test_client_support::{
+            done_no_more, env_change_begin_transaction, env_change_rollback_transaction, sql_error,
+            tds_client_from_tokens,
+        };
+        use crate::token::tokens::SqlCollation;
+
+        let mut tokens = vec![
+            env_change_begin_transaction(1),
+            done_no_more(),
+            done_no_more(),
+        ];
+        if commit_fails {
+            tokens.extend([
+                done_no_more(),
+                sql_error(50001, 16, "internal commit failed"),
+                done_no_more(),
+            ]);
+        } else {
+            tokens.extend([sql_error(50002, 16, "bulk batch failed"), done_no_more()]);
+            if rollback_fails {
+                tokens.push(sql_error(50003, 16, "internal rollback failed"));
+            } else {
+                tokens.push(env_change_rollback_transaction());
+            }
+            tokens.push(done_no_more());
+        }
+        let mut client = tds_client_from_tokens(tokens);
+        let result = {
+            let mut copy = BulkCopy::new(&mut client, "#cp_loss").use_internal_transaction(true);
+            if rollback_fails {
+                copy = copy.timeout(Duration::from_secs(30));
+                copy.start_timeout();
+            }
+            copy.destination_metadata = Some(vec![
+                BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
+                    .with_length(8, TypeLength::Variable(8))
+                    .with_collation(SqlCollation {
+                        info: 0x0409,
+                        lcid_language_id: 0,
+                        col_flags: 0,
+                        sort_id: 0,
+                    }),
+            ]);
+            copy.write_to_server_zerocopy([LossyTextRow]).await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains(if commit_fails {
+                "internal commit failed"
+            } else {
+                "bulk batch failed"
+            }),
+            "{error}"
+        );
+        if rollback_fails {
+            assert!(
+                client.is_connection_dead(),
+                "failed cleanup must retire the client"
+            );
+        } else if !commit_fails {
+            assert!(
+                !client.has_active_transaction(),
+                "the internal rollback must run"
+            );
+        }
+        assert!(
+            client.take_code_page_conversion_loss(),
+            "transaction completion must preserve the failed bulk operation's substitution"
+        );
+        assert!(!client.take_code_page_conversion_loss());
+    }
+
+    #[tokio::test]
+    async fn bulk_conversion_loss_survives_a_failed_internal_commit() {
+        assert_conversion_loss_survives_internal_transaction_error(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_conversion_loss_survives_rollback_after_batch_failure() {
+        assert_conversion_loss_survives_internal_transaction_error(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_failed_bounded_rollback_retires_connection_and_preserves_batch_error() {
+        assert_conversion_loss_survives_internal_transaction_error(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn bulk_rollback_can_finish_after_operation_deadline_expires() {
+        use crate::test_client_support::{
+            done_no_more, env_change_rollback_transaction, tds_client_from_tokens_in_transaction,
+        };
+        let mut client = tds_client_from_tokens_in_transaction(
+            vec![env_change_rollback_transaction(), done_no_more()],
+            1,
+        );
+        assert!(client.has_active_transaction());
+        BulkCopy::new(&mut client, "#cleanup")
+            .rollback_internal_batch(Some(Instant::now() - Duration::from_secs(1)))
+            .await;
+        assert!(!client.has_active_transaction());
+        assert!(!client.is_connection_dead());
+    }
+
+    #[tokio::test]
+    async fn started_timeout_between_batches_leaves_connection_usable() {
+        assert_started_timeout_after_batch(false).await;
+    }
+
+    #[tokio::test]
+    async fn started_timeout_checks_slow_eof_after_completed_batch() {
+        assert_started_timeout_after_batch(true).await;
+    }
+
+    async fn assert_started_timeout_after_batch(eof: bool) {
+        use crate::datatypes::bulk_copy_metadata::TypeLength;
+        use crate::datatypes::sqldatatypes::TdsDataType;
+        use crate::test_client_support::{done_no_more, info, tds_client_from_tokens};
+        use crate::token::tokens::SqlCollation;
+
+        let mut client = tds_client_from_tokens(vec![
+            done_no_more(),
+            info(50001, 0, "first batch"),
+            done_no_more(),
+            done_no_more(),
+        ]);
+        let mut bulk_copy = BulkCopy::new(&mut client, "#bulk_deadline")
+            .batch_size(1)
+            .timeout(Duration::from_secs(1));
+        bulk_copy.destination_metadata = Some(vec![
+            BulkCopyColumnMetadata::new("v", SqlDbType::VarChar, TdsDataType::BigVarChar as u8)
+                .with_length(8, TypeLength::Variable(8))
+                .with_collation(SqlCollation {
+                    info: 0x0409,
+                    lcid_language_id: 0,
+                    col_flags: 0,
+                    sort_id: 0,
+                }),
+        ]);
+        bulk_copy.start_timeout();
+        let mut first = true;
+        let rows = std::iter::from_fn(|| {
+            if std::mem::take(&mut first) {
+                Some(LossyTextRow)
+            } else {
+                std::thread::sleep(Duration::from_millis(1100));
+                (!eof).then_some(LossyTextRow)
+            }
+        });
+        let result = bulk_copy.write_to_server_zerocopy(rows).await;
+        drop(bulk_copy);
+        assert!(matches!(
+            result,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(error))) if error.rows_copied == 1
+        ));
+        assert!(!client.is_connection_dead());
+        assert_eq!(client.info_messages().len(), 1);
+        assert_eq!(client.info_messages()[0].message, "first batch");
+        client
+            .execute(
+                "SELECT 1".to_string(),
+                crate::connection::tds_client::ExecuteOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn started_timeout_checks_slow_initial_eof() {
+        let mut client = crate::test_client_support::tds_client_from_tokens(Vec::new());
+        let mut bulk_copy =
+            BulkCopy::with_retriever(&mut client, "dbo.t", Box::new(UnreachableMetadataRetriever))
+                .timeout(Duration::from_secs(1));
+        bulk_copy.destination_metadata = Some(Vec::new());
+        bulk_copy.start_timeout();
+        let rows = std::iter::from_fn(|| {
+            std::thread::sleep(Duration::from_millis(1100));
+            None::<LossyTextRow>
+        });
+        assert!(matches!(
+            bulk_copy.write_to_server_zerocopy(rows).await,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(error))) if error.rows_copied == 0
+        ));
+        drop(bulk_copy);
+        assert!(!client.is_connection_dead());
+    }
+
+    #[tokio::test]
+    async fn started_timeout_is_checked_and_kept_by_the_next_write() {
+        let mut client = crate::test_client_support::tds_client_from_tokens(Vec::new());
+        let mut bulk_copy =
+            BulkCopy::with_retriever(&mut client, "dbo.t", Box::new(UnreachableMetadataRetriever))
+                .timeout(Duration::from_secs(1));
+        bulk_copy.destination_metadata = Some(Vec::new());
+        bulk_copy.check_timeout().unwrap();
+
+        bulk_copy.start_timeout();
+        bulk_copy.check_timeout().unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(matches!(
+            bulk_copy.check_timeout(),
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(_)))
+        ));
+
+        // A write after an early-started deadline expired fails locally; the next
+        // write starts a fresh deadline.
+        assert!(matches!(
+            bulk_copy
+                .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
+                .await,
+            Err(Error::BulkCopyError(BulkCopyError::Timeout(_)))
+        ));
+        bulk_copy
+            .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
+            .await
+            .unwrap();
+        assert!(!bulk_copy.is_timed_out());
+
+        // A write keeps an unexpired deadline started before it.
+        bulk_copy.start_timeout();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        bulk_copy
+            .write_to_server_zerocopy(Vec::<LossyTextRow>::new())
+            .await
+            .unwrap();
+        assert!(bulk_copy.remaining_timeout_ms().unwrap() <= 400);
+    }
+
+    struct UnreachableMetadataRetriever;
+
+    #[async_trait::async_trait]
+    impl MetadataRetriever for UnreachableMetadataRetriever {
+        async fn retrieve_metadata(
+            &mut self,
+            _client: &mut TdsClient,
+            _table_name: &str,
+            _timeout_sec: u32,
+        ) -> TdsResult<Vec<BulkCopyColumnMetadata>> {
+            panic!("invalid bulk-copy target reached metadata retriever")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bulk_copy_rejects_server_qualified_target_before_metadata_retrieval() {
+        let mut client = crate::test_client_support::tds_client_from_tokens(Vec::new());
+        let mut bulk_copy = BulkCopy::with_retriever(
+            &mut client,
+            "server.db.schema.table",
+            Box::new(UnreachableMetadataRetriever),
+        );
+
+        assert!(matches!(
+            bulk_copy.retrieve_destination_metadata().await,
+            Err(Error::UsageError(message))
+                if message == "Too many identifier parts: 4 (maximum is 3)"
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_vector_bulk_input_rewrites_cached_destination_metadata() {
+        use crate::datatypes::bulk_copy_metadata::TypeLength;
+        use crate::datatypes::sqldatatypes::{VECTOR_HEADER_SIZE, VectorBaseType};
+
+        let mut client = crate::test_client_support::tds_client_from_tokens(Vec::new());
+        let mut bulk_copy = BulkCopy::with_retriever(
+            &mut client,
+            "dbo.vectors",
+            Box::new(UnreachableMetadataRetriever),
+        );
+        let native = VectorBulkInput::Native(VectorBaseType::Float32);
+        assert!(bulk_copy.set_vector_bulk_input("v", native).is_err());
+
+        let length = (VECTOR_HEADER_SIZE + 3 * 2) as i32;
+        bulk_copy.destination_metadata = Some(vec![
+            BulkCopyColumnMetadata::new("id", SqlDbType::Int, 0x26)
+                .with_length(4, TypeLength::Fixed(4)),
+            BulkCopyColumnMetadata::new("v", SqlDbType::Vector, 0xF5)
+                .with_length(length, TypeLength::Variable(length))
+                .with_scale(VectorBaseType::Float16 as u8),
+        ]);
+        assert!(bulk_copy.set_vector_bulk_input("missing", native).is_err());
+        assert!(bulk_copy.set_vector_bulk_input("id", native).is_err());
+
+        bulk_copy.set_vector_bulk_input("v", native).unwrap();
+        let metadata = bulk_copy.retrieve_destination_metadata().await.unwrap();
+        assert_eq!(metadata[1].get_sql_type_definition().unwrap(), "vector(3)");
+        assert_eq!(metadata[0].sql_type, SqlDbType::Int);
+
+        bulk_copy
+            .set_vector_bulk_input("v", VectorBulkInput::Utf8Json)
+            .unwrap();
+        let metadata = bulk_copy.retrieve_destination_metadata().await.unwrap();
+        assert_eq!(
+            metadata[1].get_sql_type_definition().unwrap(),
+            "varchar(max)"
+        );
+
+        // Later declarations derive from the destination vector column, not the JSON one.
+        bulk_copy
+            .set_vector_bulk_input("v", VectorBulkInput::Utf8Json)
+            .unwrap();
+        let metadata = bulk_copy.retrieve_destination_metadata().await.unwrap();
+        assert_eq!(metadata[1].sql_type, SqlDbType::VarChar);
+        bulk_copy
+            .set_vector_bulk_input("v", VectorBulkInput::Native(VectorBaseType::Float16))
+            .unwrap();
+        let metadata = bulk_copy.retrieve_destination_metadata().await.unwrap();
+        assert_eq!(metadata[1].sql_type, SqlDbType::Vector);
+        assert_eq!(metadata[1].scale, VectorBaseType::Float16 as u8);
+        assert_eq!(metadata[1].length, length);
+        bulk_copy.set_vector_bulk_input("v", native).unwrap();
+        let metadata = bulk_copy.retrieve_destination_metadata().await.unwrap();
+        assert_eq!(metadata[1].scale, VectorBaseType::Float32 as u8);
+        assert_eq!(metadata[1].length, (VECTOR_HEADER_SIZE + 3 * 4) as i32);
+    }
 
     #[test]
     fn test_bulk_copy_options_default() {

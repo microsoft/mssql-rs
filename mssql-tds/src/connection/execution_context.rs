@@ -28,6 +28,12 @@ impl ExecutionContext {
         }
     }
 
+    // Consumed by MARS session-cache reuse in a follow-up PR (#953).
+    #[allow(dead_code)]
+    pub(crate) fn reset_for_mars_reuse(&mut self) {
+        *self = Self::new();
+    }
+
     pub(crate) fn get_transaction_descriptor(&self) -> u64 {
         self.transaction_descriptor
     }
@@ -45,7 +51,7 @@ impl ExecutionContext {
         self.outstanding_requests
     }
 
-    #[instrument(skip(self))]
+    // No span: a MARS primary checks this on every public call's return.
     pub fn has_open_batch(&self) -> bool {
         self.has_open_batch
     }
@@ -105,10 +111,31 @@ impl ExecutionContext {
                     )))
                 }
             }
+            EnvChangeTokenSubType::TransactionEnded => {
+                // Always clears the descriptor whichever side (OLDVALUE or NEWVALUE)
+                // carried the ended descriptor (see docs/protocols/spec-ambiguities.md,
+                // MS-TDS 2.2.7.9).
+                if let EnvChangeContainer::UInt64(_) = change_type {
+                    self.transaction_descriptor = 0;
+                    Ok(())
+                } else {
+                    Err(crate::error::Error::ProtocolError(format!(
+                        "Expected UInt64 change container, but got: {change_token:?}",
+                    )))
+                }
+            }
             EnvChangeTokenSubType::Database => {
                 if let EnvChangeContainer::String(string_change) = change_type {
                     info!("Database change detected: {}", string_change.new_value());
                     negotiated_settings.database = string_change.new_value().clone();
+                    // Counted on every token, not only when the name differs:
+                    // `USE [master]` while already in `master` still reports a
+                    // change, and it is the only signal a per-database cache
+                    // gets that the principal may have changed under an
+                    // `EXECUTE AS`. msodbcsql flags its own refresh the same
+                    // unconditional way (`sqlctokn.cpp:2866-2882`).
+                    negotiated_settings.database_change_count =
+                        negotiated_settings.database_change_count.wrapping_add(1);
                     Ok(())
                 } else {
                     Err(crate::error::Error::ProtocolError(format!(
@@ -142,10 +169,21 @@ impl ExecutionContext {
             EnvChangeTokenSubType::PacketSize => Err(crate::error::Error::ProtocolError(
                 "packet_size change unexpected".to_string(),
             )),
-            EnvChangeTokenSubType::CharacterSet => Err(crate::error::Error::UnimplementedFeature {
-                feature: "CharacterSet environment change".to_string(),
-                context: "capture_change_property".to_string(),
-            }),
+            EnvChangeTokenSubType::CharacterSet => {
+                if let EnvChangeContainer::String(string_change) = change_type {
+                    let new_char_set = string_change.new_value();
+                    negotiated_settings.char_set = if new_char_set.is_empty() {
+                        None
+                    } else {
+                        Some(new_char_set.clone())
+                    };
+                    Ok(())
+                } else {
+                    Err(crate::error::Error::ProtocolError(format!(
+                        "Expected String change container, but got: {change_token:?}",
+                    )))
+                }
+            }
             EnvChangeTokenSubType::UnicodeDataSortingLocalId => {
                 Err(crate::error::Error::UnimplementedFeature {
                     feature: "UnicodeDataSortingLocalId environment change".to_string(),
@@ -176,12 +214,6 @@ impl ExecutionContext {
                     context: "capture_change_property".to_string(),
                 })
             }
-            EnvChangeTokenSubType::TransactionEnded => {
-                Err(crate::error::Error::UnimplementedFeature {
-                    feature: "TransactionEnded environment change".to_string(),
-                    context: "capture_change_property".to_string(),
-                })
-            }
             EnvChangeTokenSubType::ResetConnection => {
                 // Server acknowledgement that the connection was reset to login
                 // defaults (in response to a RESETCONNECTION / RESETCONNECTIONSKIPTRAN
@@ -199,10 +231,12 @@ impl ExecutionContext {
                     context: "capture_change_property".to_string(),
                 })
             }
-            EnvChangeTokenSubType::Routing => Err(crate::error::Error::UnimplementedFeature {
-                feature: "Routing environment change".to_string(),
-                context: "capture_change_property".to_string(),
-            }),
+            EnvChangeTokenSubType::Routing | EnvChangeTokenSubType::EnhancedRouting => {
+                Err(crate::error::Error::UnimplementedFeature {
+                    feature: "Routing environment change".to_string(),
+                    context: "capture_change_property".to_string(),
+                })
+            }
             EnvChangeTokenSubType::Unknown(value) => {
                 // Log unknown environment change subtypes but don't fail
                 info!("Unknown environment change subtype: {}", value);
@@ -337,8 +371,36 @@ mod tests {
             sub_type: EnvChangeTokenSubType::Database,
             change_type: EnvChangeContainer::from(("OldDB".to_string(), "NewDB".to_string())),
         };
+        let before = ns.database_change_count;
         ctx.capture_change_property(&change_token, &mut ns).unwrap();
         assert_eq!(ns.database, "NewDB");
+        assert_eq!(ns.database_change_count, before.wrapping_add(1));
+    }
+
+    /// `USE [X]` while already in `X` reports an `ENV_DATABASE` whose old and
+    /// new names are equal. The name alone therefore cannot tell a consumer
+    /// anything changed, which is why the count advances regardless — msodbcsql
+    /// flags its `USER_NAME()` refresh on any such token without comparing
+    /// names (`sqlctokn.cpp:2866-2882`), and combined with an `EXECUTE AS` this
+    /// is the only signal that the database principal moved.
+    #[test]
+    fn test_capture_database_change_counts_a_same_name_event() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = new_ns();
+        let change_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::Database,
+            change_type: EnvChangeContainer::from(("master".to_string(), "master".to_string())),
+        };
+        let before = ns.database_change_count;
+
+        ctx.capture_change_property(&change_token, &mut ns).unwrap();
+
+        assert_eq!(ns.database, "master", "the name is unchanged, as expected");
+        assert_eq!(
+            ns.database_change_count,
+            before.wrapping_add(1),
+            "a same-name database change must still be counted; the name cannot carry this"
+        );
     }
 
     #[test]
@@ -481,6 +543,7 @@ mod tests {
             EnvChangeTokenSubType::RollbackTransaction,
             EnvChangeTokenSubType::EnlistDtcTransaction,
             EnvChangeTokenSubType::DefectTransaction,
+            EnvChangeTokenSubType::TransactionEnded,
         ] {
             let token = EnvChangeToken {
                 sub_type,
@@ -541,6 +604,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_character_set_env_change_updates_and_clears() {
+        let mut ctx = ExecutionContext::new();
+        let mut ns = new_ns();
+        let set_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::CharacterSet,
+            change_type: EnvChangeContainer::from((String::new(), "iso_1".to_string())),
+        };
+        ctx.capture_change_property(&set_token, &mut ns).unwrap();
+        assert_eq!(ns.char_set.as_deref(), Some("iso_1"));
+
+        let clear_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::CharacterSet,
+            change_type: EnvChangeContainer::from(("iso_1".to_string(), String::new())),
+        };
+        ctx.capture_change_property(&clear_token, &mut ns).unwrap();
+        assert_eq!(ns.char_set, None);
+
+        let bad_token = EnvChangeToken {
+            sub_type: EnvChangeTokenSubType::CharacterSet,
+            change_type: EnvChangeContainer::from((0_u64, 1_u64)),
+        };
+        let err = ctx
+            .capture_change_property(&bad_token, &mut ns)
+            .unwrap_err();
+        assert!(matches!(err, crate::error::Error::ProtocolError(_)));
+    }
+
+    #[test]
+    fn test_reset_for_mars_reuse_restores_initial_state() {
+        let mut ctx = ExecutionContext::new();
+        ctx.set_transaction_descriptor(0xDEAD_BEEF);
+        ctx.set_has_open_batch(true);
+        ctx.set_has_open_result_set(true);
+        ctx.reset_for_mars_reuse();
+        assert_eq!(ctx.get_transaction_descriptor(), 0);
+        assert!(!ctx.has_open_batch());
+        assert!(!ctx.has_open_result_set());
+        assert_eq!(ctx.get_outstanding_requests(), 1);
+    }
+
+    #[test]
+    fn test_transaction_ended_env_change_clears_descriptor() {
+        for (old_val, new_val) in [
+            (0x1122_3344_5566_7788_u64, 0_u64),
+            (0_u64, 0x1122_3344_5566_7788_u64),
+        ] {
+            let mut ctx = ExecutionContext::new();
+            let mut ns = new_ns();
+            ctx.set_transaction_descriptor(0x1122_3344_5566_7788);
+            let token = EnvChangeToken {
+                sub_type: EnvChangeTokenSubType::TransactionEnded,
+                change_type: EnvChangeContainer::from((old_val, new_val)),
+            };
+            ctx.capture_change_property(&token, &mut ns).unwrap();
+            assert_eq!(
+                ctx.get_transaction_descriptor(),
+                0,
+                "old={old_val:#x} new={new_val:#x}"
+            );
+        }
+    }
+
     // --- Unimplemented feature tests ---
 
     #[test]
@@ -548,15 +674,14 @@ mod tests {
         let mut ctx = ExecutionContext::new();
         let dummy = EnvChangeContainer::from((0_u64, 0_u64));
         let unimplemented_subtypes = [
-            EnvChangeTokenSubType::CharacterSet,
             EnvChangeTokenSubType::UnicodeDataSortingLocalId,
             EnvChangeTokenSubType::UnicodeDataSortingComparisonFlags,
             EnvChangeTokenSubType::DatabaseMirroringPartner,
             EnvChangeTokenSubType::PromoteTransaction,
             EnvChangeTokenSubType::TransactionManagerAddress,
-            EnvChangeTokenSubType::TransactionEnded,
             EnvChangeTokenSubType::UserInstanceName,
             EnvChangeTokenSubType::Routing,
+            EnvChangeTokenSubType::EnhancedRouting,
         ];
         for sub_type in unimplemented_subtypes {
             let token = EnvChangeToken {

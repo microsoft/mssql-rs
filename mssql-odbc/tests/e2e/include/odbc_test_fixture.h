@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "odbc_diagnostics_mutex.h"
+
 #include <gtest/gtest.h>
 
 #ifdef _WIN32
@@ -20,10 +22,16 @@
 #define SQL_OV_ODBC3_80 380UL
 #endif
 
+#ifndef SQL_COPT_SS_WARN_ON_CP_ERROR
+#define SQL_COPT_SS_WARN_ON_CP_ERROR 1243
+#endif
+
 #include <string>
 #include <vector>
 #include <chrono>
 #include <cstdlib>
+#include <mutex>
+#include <shared_mutex>
 
 /// SQLTCHAR-based string type for ODBC API calls.
 using SqlTString = std::basic_string<SQLTCHAR>;
@@ -90,37 +98,6 @@ constexpr SQLINTEGER kUnknownAttribute = 99999;
         }                                                                      \
     } while (0)
 
-// Skip on the msodbcsql leg of a comparison run, but only on Windows, for a
-// test that asserts UTF-8 SQL_C_CHAR output.
-//
-// msodbcsql converts SQL_C_CHAR to the client's ANSI code page on Windows, so a
-// CP1252 'e-acute' arrives as the single byte E9 rather than the two UTF-8
-// bytes C3 A9. On Linux and macOS msodbcsql delivers UTF-8 and agrees with this
-// driver, so the comparison is kept there instead of being skipped on every
-// platform: that agreement is real and is the parity claim worth measuring.
-// Tracked as AB#47564 (client code page support for SQL_C_CHAR on the fetch
-// path).
-//
-// Measured, not assumed: build 173873 (Linux) passed these cases on both
-// drivers; build 173890 (Windows) failed them on the msodbcsql leg only, e.g.
-// `ABoundVarcharMaxUsesItsCollationForChar` got "\xE9" where "\xC3\xA9" was
-// expected, with indicator 1 rather than 2.
-#ifdef _WIN32
-#define SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS()                                \
-    do {                                                                       \
-        const char* _target = std::getenv("ODBC_TEST_TARGET");                 \
-        if (_target && std::string(_target) == "msodbcsql") {                  \
-            GTEST_SKIP() << "msodbcsql delivers SQL_C_CHAR in the client ANSI " \
-                            "code page on Windows (AB#47564); the UTF-8 "      \
-                            "comparison is measured on the Linux leg";         \
-        }                                                                      \
-    } while (0)
-#else
-#define SKIP_IF_COMPARING_MSODBCSQL_ON_WINDOWS()                                \
-    do {                                                                       \
-    } while (0)
-#endif
-
 // ---------------------------------------------------------------------------
 // Forward declarations
 // ---------------------------------------------------------------------------
@@ -157,6 +134,25 @@ public:
 
     /// Convert SQLTCHAR string to narrow string (for logging).
     static std::string ToNarrow(const SqlTString& s);
+
+    /// Expected SQL_C_CHAR output, not parameter input: Windows ACP or the
+    /// supported Unix LC_CTYPE encoding (UTF-8 fallback for C/unknown locales).
+    /// Throws on invalid UTF-8 or a failed platform conversion.
+    static std::string Utf8ToNativeClient(const std::string& utf8,
+                                          bool* usedDefault = nullptr);
+
+    /// Convert UTF-8 test text to an explicit Windows code page or supported iconv code page.
+    static std::string Utf8ToCodePage(const std::string& utf8, unsigned codePage,
+                                      bool* usedDefault = nullptr);
+
+    /// Decode complete client bytes independently of the driver. Zero uses the
+    /// native client code page; explicit code pages support isolated test overrides.
+    static std::string ClientBytesToUtf8(const std::string& bytes, unsigned codePage = 0);
+
+    /// True when the host can produce |codePage| bytes for Utf8ToCodePage. Unix
+    /// iconv converters vary by libc and package: musl before 1.2.5 has no
+    /// cp932, and RHEL needs glibc-gconv-extra for CP932 and CP1251.
+    static bool HasCodePageConverter(unsigned codePage);
 };
 
 // ---------------------------------------------------------------------------
@@ -251,6 +247,12 @@ protected:
     /// Execute a SQL statement, ignoring errors (useful for DROP IF EXISTS).
     void ExecDirectIgnoreError(const std::string& sql);
 
+    /// Whether the server has the native `json` type, probed on stmt_. Only
+    /// error 243 ("Type json is not a defined system type") means no; any
+    /// other failure, such as a busy shared connection, is reported with its
+    /// diagnostic, so a /SharedDbc attempt retries rather than skipping.
+    bool ServerSupportsNativeJson();
+
     // --- Logging ------------------------------------------------------------
     /// Print a timestamped, indented log message to stdout.
     void Log(const std::string& msg);
@@ -264,7 +266,50 @@ protected:
         return ODBCTestUtils::GetDiagState(SQL_HANDLE_DBC, dbc_);
     }
 
+    /// Lends handles owned by another fixture, before SetUp(). SetUp() then
+    /// adopts |env| instead of allocating one, and Connect() adopts |dbc|
+    /// (when non-null) instead of connecting; only the statement is new.
+    /// TearDown() never frees lent handles. Used by odbc_concurrent_test.h.
+    void LendHandles(SQLHENV env, SQLHDBC dbc) {
+        lent_env_ = env;
+        lent_dbc_ = dbc;
+    }
+
+    // Only idle cancellation uses this gate; running-command cancellation must
+    // remain concurrent with the executing call. The Driver Manager lets
+    // SQLCancel through its per-handle lock, so without the gate it can overlap
+    // an observer's STMT diagnostic read inside the driver. msodbcsql holds
+    // csStmt for that read, and SQLCancel decides idle vs cross-thread with
+    // TryEnter on csStmt (sqlcmisc.cpp:754), so the idle cancel leaves the
+    // cursor open and the next command finds the connection busy. Both drivers
+    // take the gate so the legs run the same interleavings.
+    SQLRETURN CancelIdleStatement() {
+        const auto requested = std::chrono::steady_clock::now();
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        const auto locked = std::chrono::steady_clock::now();
+        const SQLRETURN rc = SQLCancel(stmt_);
+        idle_cancel_lock_wait_ = locked - requested;
+        idle_cancel_call_ = std::chrono::steady_clock::now() - locked;
+        return rc;
+    }
+    // A slow idle cancel under SharedStmt can be time spent waiting for the
+    // observers' shared locks rather than in SQLCancel; add this to timing
+    // assertions so a failure says which.
+    std::string IdleCancelTiming() const {
+        using std::chrono::duration_cast;
+        using std::chrono::milliseconds;
+        return "idle cancel: lock_wait_ms=" +
+               std::to_string(duration_cast<milliseconds>(idle_cancel_lock_wait_).count()) +
+               " sqlcancel_ms=" +
+               std::to_string(duration_cast<milliseconds>(idle_cancel_call_).count());
+    }
+    OdbcDiagnosticsMutex diagnostics_mutex_;
+
 private:
+    SQLHENV lent_env_ = SQL_NULL_HENV;
+    SQLHDBC lent_dbc_ = SQL_NULL_HDBC;
     std::vector<SQLHSTMT> extra_stmts_;
     std::chrono::steady_clock::time_point test_start_;
+    std::chrono::steady_clock::duration idle_cancel_lock_wait_{};
+    std::chrono::steady_clock::duration idle_cancel_call_{};
 };

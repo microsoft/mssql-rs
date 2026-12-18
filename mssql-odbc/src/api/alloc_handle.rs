@@ -12,8 +12,9 @@ use crate::api::odbc_types::{
     SQL_HANDLE_STMT, SQL_INVALID_HANDLE, SQL_NULL_HANDLE, SQL_SUCCESS, SqlHandle, SqlReturn,
     SqlSmallInt,
 };
-use crate::api::sqlstate::{ERR_ODBC_VERSION_NOT_SET, post_diag};
-use crate::error::free_errors;
+use crate::api::sqlstate::{ERR_ODBC_VERSION_NOT_SET, SQLSTATE_HY000, post_diag};
+use crate::conversion::client_encoding::ClientEncoding;
+use crate::error::{free_errors, post_sql_error};
 use crate::handles::desc::DescKind;
 use crate::handles::{
     DbcHandle, DescHandle, EnvHandle, HandleType, OdbcVersion, StmtHandle, handle_from_raw,
@@ -29,33 +30,36 @@ pub(crate) unsafe fn sql_alloc_handle(
     input_handle: SqlHandle,
     output_handle: *mut SqlHandle,
 ) -> SqlReturn {
-    debug!(
-        handle_type,
-        ?input_handle,
-        ?output_handle,
-        "SQLAllocHandle called"
-    );
+    crate::ffi_entry!(
+        "SQLAllocHandle",
+        input_handle,
+        debug!(
+            handle_type,
+            ?input_handle,
+            ?output_handle,
+            "SQLAllocHandle called"
+        ),
+        {
+            if output_handle.is_null() {
+                error!("SQLAllocHandle: output_handle is null");
+                return SQL_INVALID_HANDLE;
+            }
 
-    crate::ffi_entry!("SQLAllocHandle", {
-        if output_handle.is_null() {
-            error!("SQLAllocHandle: output_handle is null");
-            return SQL_INVALID_HANDLE;
-        }
+            // Per ODBC spec, initialize output to null before attempting allocation.
+            unsafe { output_handle.write(SQL_NULL_HANDLE) };
 
-        // Per ODBC spec, initialize output to null before attempting allocation.
-        unsafe { output_handle.write(SQL_NULL_HANDLE) };
-
-        match handle_type {
-            SQL_HANDLE_ENV => unsafe { alloc_env(input_handle, output_handle) },
-            SQL_HANDLE_DBC => unsafe { alloc_dbc(input_handle, output_handle) },
-            SQL_HANDLE_STMT => unsafe { alloc_stmt(input_handle, output_handle) },
-            SQL_HANDLE_DESC => unsafe { alloc_desc(input_handle, output_handle) },
-            _ => {
-                error!(handle_type, "SQLAllocHandle: unknown handle type");
-                SQL_INVALID_HANDLE
+            match handle_type {
+                SQL_HANDLE_ENV => unsafe { alloc_env(input_handle, output_handle) },
+                SQL_HANDLE_DBC => unsafe { alloc_dbc(input_handle, output_handle) },
+                SQL_HANDLE_STMT => unsafe { alloc_stmt(input_handle, output_handle) },
+                SQL_HANDLE_DESC => unsafe { alloc_desc(input_handle, output_handle) },
+                _ => {
+                    error!(handle_type, "SQLAllocHandle: unknown handle type");
+                    SQL_INVALID_HANDLE
+                }
             }
         }
-    })
+    )
 }
 
 /// Allocates an environment handle.
@@ -74,7 +78,8 @@ unsafe fn alloc_env(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
 
     let env = match EnvHandle::new() {
         Ok(e) => Box::new(e),
-        Err(_) => {
+        Err(e) => {
+            error!(%e, "SQLAllocHandle(ENV): environment initialization failed");
             return SQL_ERROR;
         }
     };
@@ -82,7 +87,7 @@ unsafe fn alloc_env(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
 
     unsafe { output_handle.write(raw) };
 
-    debug!(?raw, "Allocated ENV handle");
+    debug!(henv = ?raw, "Allocated ENV handle");
     SQL_SUCCESS
 }
 
@@ -98,6 +103,25 @@ unsafe fn alloc_env(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
 /// `output_handle` must be a valid, aligned, writable pointer (validated by caller).
 /// `input_handle` must be a live `EnvHandle` created by `alloc_env`.
 unsafe fn alloc_dbc(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> SqlReturn {
+    unsafe {
+        alloc_dbc_with_encoding(
+            input_handle,
+            output_handle,
+            ClientEncoding::for_new_connection,
+        )
+    }
+}
+
+/// [`alloc_dbc`] with the client-encoding source injected, so tests can reach
+/// the invalid-override failure without mutating the process environment.
+///
+/// # Safety
+/// Same as [`alloc_dbc`].
+unsafe fn alloc_dbc_with_encoding(
+    input_handle: SqlHandle,
+    output_handle: *mut SqlHandle,
+    resolve_encoding: impl FnOnce() -> Result<ClientEncoding, String>,
+) -> SqlReturn {
     if input_handle.is_null() {
         error!("SQLAllocHandle(DBC): input_handle (ENV) must not be null");
         return SQL_INVALID_HANDLE;
@@ -140,13 +164,30 @@ unsafe fn alloc_dbc(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> S
         return SQL_ERROR;
     }
 
-    let dbc = Box::new(DbcHandle::new(input_handle, Arc::clone(&env.runtime)));
+    // Resolve before constructing the handle: nothing below may unwind while
+    // the ENV lock is held, or the poisoned lock fails every later allocation.
+    let client_encoding = match resolve_encoding() {
+        Ok(encoding) => encoding,
+        Err(message) => {
+            error!("SQLAllocHandle(DBC): {message}");
+            post_sql_error(&mut env_state, SQLSTATE_HY000, 0, message);
+            return SQL_ERROR;
+        }
+    };
+    let dbc = Box::new(DbcHandle::new(
+        input_handle,
+        Arc::clone(&env.runtime),
+        client_encoding,
+        env_state.odbc_version,
+    ));
     let raw = handle_to_raw(dbc);
     env_state.connections.push(raw);
 
     unsafe { output_handle.write(raw) };
 
-    debug!(?raw, ?input_handle, "Allocated DBC handle");
+    let _trace_scope = mssql_tds::trace_context::enabled()
+        .then(|| unsafe { crate::tracing_init::context_for(raw, "SQLAllocHandle") }.enter());
+    debug!(hdbc = ?raw, created_by_henv = ?input_handle, "Allocated DBC handle");
     SQL_SUCCESS
 }
 
@@ -180,13 +221,24 @@ unsafe fn alloc_stmt(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> 
     };
     free_errors(&mut dbc_state);
 
-    let stmt = Box::new(StmtHandle::new(input_handle, dbc_state.stmt_query_timeout));
+    let mut stmt = Box::new(StmtHandle::new(input_handle, dbc_state.stmt_query_timeout));
+    *stmt.max_length.get_mut() = dbc_state.stmt_max_length;
+    let Ok(stmt_state) = stmt.inner.get_mut() else {
+        error!("SQLAllocHandle(STMT): new statement mutex poisoned");
+        return SQL_ERROR;
+    };
+    stmt_state.text_output = crate::conversion::fetch_convert::TextOutput {
+        encoding: dbc_state.client_encoding,
+        warn_on_loss: dbc_state.warn_on_cp_error,
+    };
     let raw = handle_to_raw(stmt);
     dbc_state.statements.push(raw);
 
     unsafe { output_handle.write(raw) };
 
-    debug!(?raw, ?input_handle, "Allocated STMT handle");
+    let _trace_scope = mssql_tds::trace_context::enabled()
+        .then(|| unsafe { crate::tracing_init::context_for(raw, "SQLAllocHandle") }.enter());
+    debug!(hstmt = ?raw, created_by_hdbc = ?input_handle, "Allocated STMT handle");
     SQL_SUCCESS
 }
 
@@ -248,7 +300,7 @@ unsafe fn alloc_desc(input_handle: SqlHandle, output_handle: *mut SqlHandle) -> 
 
     unsafe { output_handle.write(raw) };
 
-    debug!(?raw, ?input_handle, "Allocated DESC handle");
+    debug!(hdesc = ?raw, created_by_hdbc = ?input_handle, "Allocated DESC handle");
     SQL_SUCCESS
 }
 
@@ -307,6 +359,35 @@ mod tests {
         );
     }
 
+    /// An unusable client encoding must surface as a diagnostic rather than
+    /// unwind under the ENV lock, which would refuse every later connection.
+    #[test]
+    fn alloc_dbc_reports_client_encoding_failure_and_keeps_env_usable() {
+        let mut h = TestHandles::with_env();
+        let mut dbc: SqlHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                alloc_dbc_with_encoding(h.env, &mut dbc, || Err("unsupported code page".into()))
+            },
+            SQL_ERROR
+        );
+        assert!(dbc.is_null(), "no connection handle may be handed back");
+        let env = unsafe { handle_from_raw::<EnvHandle>(h.env) };
+        {
+            let state = env.inner.lock().expect("ENV lock must not be poisoned");
+            assert!(state.connections.is_empty());
+            let diag = state.diag_records.last().expect("expected a diagnostic");
+            assert_eq!(diag.sql_state, *b"HY000");
+            assert!(diag.message.contains("unsupported code page"));
+        }
+
+        assert_eq!(
+            unsafe { sql_alloc_handle(SQL_HANDLE_DBC, h.env, &mut dbc) },
+            SQL_SUCCESS
+        );
+        h.dbc = dbc;
+    }
+
     /// The refusal above must be keyed on the declared version, not on the
     /// environment being fresh: both supported versions still allocate.
     #[test]
@@ -315,6 +396,27 @@ mod tests {
             let h = TestHandles::with_env_dbc_version(version);
             assert!(!h.dbc.is_null(), "{version} must allocate a connection");
         }
+    }
+
+    /// Each connection keeps the version declared when it was allocated, so
+    /// connections under one ENV can hold different versions at once, as with
+    /// msodbcsql's per-connection copy in `wStatus` (`sqlcconn.cpp:618`).
+    #[test]
+    fn connections_on_one_env_keep_their_own_odbc_version() {
+        let h = TestHandles::with_env_dbc_version(SQL_OV_ODBC3);
+        h.declare_odbc_version(SQL_OV_ODBC3_80);
+        let other = h.alloc_other_connection();
+
+        assert_eq!(
+            unsafe { handle_from_raw::<DbcHandle>(h.dbc) }.odbc_version(),
+            OdbcVersion::Odbc3,
+            "allocated under 3.0"
+        );
+        assert_eq!(
+            unsafe { handle_from_raw::<DbcHandle>(other.dbc) }.odbc_version(),
+            OdbcVersion::Odbc3_80,
+            "allocated under 3.8"
+        );
     }
 
     #[test]
@@ -393,6 +495,10 @@ mod tests {
         let dbc = unsafe { &*(dbc_handle as *const DbcHandle) };
         let state = dbc.inner.lock().unwrap();
         assert_eq!(state.connection_state, ConnectionState::Disconnected);
+        assert_eq!(
+            state.client_encoding,
+            crate::conversion::client_encoding::ClientEncoding::system_default()
+        );
         drop(state);
 
         unsafe { sql_free_handle(SQL_HANDLE_DBC, dbc_handle) };

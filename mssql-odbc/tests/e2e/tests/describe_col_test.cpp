@@ -3,7 +3,7 @@
 //
 // Verifies:
 //   1.  NullHandle                          - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2.  FreshStatementReturnsSequenceError  - no active stmt → HY010
+//   2.  FreshStatementReturnsSequenceError  - no active stmt → DM HY010
 //   3.  BasicMetadata                       - INT/VARCHAR/NVARCHAR cols → name + type + size
 //   4.  NameTruncationReturnsInfo           - short name buf → SUCCESS_WITH_INFO + 01004 + full length
 //   5.  InvalidColumnOrdinal                - column 0 (bookmark) and past-end → 07009
@@ -12,17 +12,32 @@
 //   8.  DateTime2AndDateTimeOffset          - datetime2 → SQL_TYPE_TIMESTAMP, datetimeoffset → -155
 //   9.  NVarCharColumnSizeIsCharCount       - NVARCHAR(100) → colSize=100 (chars, not bytes)
 //  10.  ClrUdtColumnsReportSqlSsUdt          - CLR UDT type, size, scale, and nullability
+//  11.  UnicodeNamesAndSurrogateTruncation  - BMP/supplementary names and UTF-16 truncation
+//  12.  NoColumnResultIsNotCursorSpecification - result without columns, ordinals 1 and 2 → 07005
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
+#include "odbc_sql_server_types.h"
 
-// SQL Server-specific types not in standard <sqlext.h>.
-#ifndef SQL_SS_TIMESTAMPOFFSET
-#define SQL_SS_TIMESTAMPOFFSET (-155)
-#endif
+#include <algorithm>
+#include <iterator>
+#include <string>
 
-#ifndef SQL_SS_UDT
-#define SQL_SS_UDT (-151)
-#endif
+namespace {
+
+std::basic_string<SQLWCHAR> ToSqlWString(const std::u16string& value) {
+    return {value.begin(), value.end()};
+}
+
+std::u16string FromSqlWString(const SQLWCHAR* value, size_t capacity) {
+    std::u16string result;
+    for (size_t i = 0; i < capacity && value[i] != 0; ++i) {
+        result.push_back(static_cast<char16_t>(value[i]));
+    }
+    return result;
+}
+
+} // namespace
 
 // SQLDescribeColW with SQL_NULL_HSTMT — DM rejects before driver.
 TEST(DescribeColTest, NullHandle) {
@@ -54,12 +69,18 @@ protected:
     }
 };
 
-TEST_F(DescribeColLiveTest, FreshStatementReturnsSequenceError) {
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report 07005; the unit tests in
+// src/api/describe_col.rs and src/api/cancel.rs cover that path.
+ODBC_TEST_F_MODES(DescribeColLiveTest, FreshStatementReturnsSequenceError,
+                  odbc_concurrency::kAllModes) {
     SQLSMALLINT dataType = 0;
     SQLULEN colSize = 0;
     SQLSMALLINT decDigits = 0;
     SQLSMALLINT nullable = 0;
 
+    // The DM's HY010 is cleaned up before unixODBC takes its statement lock.
+    std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
     SQLRETURN rc = SQLDescribeCol(
         stmt_, 1, nullptr, 0, nullptr, &dataType, &colSize, &decDigits, &nullable);
     EXPECT_SQL_ERROR(rc);
@@ -67,9 +88,12 @@ TEST_F(DescribeColLiveTest, FreshStatementReturnsSequenceError) {
         std::string state = ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_);
         EXPECT_TRUE(state == "HY010") << "state=" << state;
     }
+    SQLULEN timeout = 0;
+    ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(DescribeColLiveTest, BasicMetadata) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, BasicMetadata, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(1 AS INT) AS i, CAST('abc' AS VARCHAR(10)) AS v, CAST(N'xy' AS NVARCHAR(12)) AS n");
 
     SQLTCHAR name[32] = {};
@@ -105,7 +129,7 @@ TEST_F(DescribeColLiveTest, BasicMetadata) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(DescribeColLiveTest, NameTruncationReturnsInfo) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, NameTruncationReturnsInfo, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS this_is_a_long_column_name");
 
     SQLTCHAR name[8] = {};
@@ -125,10 +149,59 @@ TEST_F(DescribeColLiveTest, NameTruncationReturnsInfo) {
     SQLCloseCursor(stmt_);
 }
 
+// Benefits-from-mock-tds: a mock could inject COLMETADATA names directly and
+// verify the wide metadata path independently of SQL Server's identifier parser.
+ODBC_TEST_F_MODES(DescribeColLiveTest, UnicodeNamesAndSurrogateTruncation,
+                  odbc_concurrency::kAllModes) {
+    const std::u16string sql =
+        u"SELECT 1 AS [a\u4E2D\u6587], 2 AS [x\U0001F600z]";
+    std::basic_string<SQLWCHAR> wide_sql = ToSqlWString(sql);
+    ASSERT_SQL_OK(SQLExecDirectW(stmt_, wide_sql.data(), SQL_NTS), SQL_HANDLE_STMT, stmt_);
+
+    SQLSMALLINT dataType = 0;
+    SQLULEN colSize = 0;
+    SQLSMALLINT decDigits = 0;
+    SQLSMALLINT nullable = 0;
+    SQLSMALLINT nameLength = 0;
+    SQLWCHAR name[8] = {};
+
+    ASSERT_SQL_OK(SQLDescribeColW(stmt_, 1, name, 8, &nameLength, &dataType, &colSize,
+                                  &decDigits, &nullable),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(u"a\u4E2D\u6587", FromSqlWString(name, std::size(name)));
+    EXPECT_EQ(3, nameLength);
+
+    std::fill(std::begin(name), std::end(name), 0);
+    ASSERT_SQL_OK(SQLDescribeColW(stmt_, 2, name, 8, &nameLength, &dataType, &colSize,
+                                  &decDigits, &nullable),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(u"x\U0001F600z", FromSqlWString(name, std::size(name)));
+    EXPECT_EQ(4, nameLength);
+
+    SQLWCHAR shortBmpName[2] = {};
+    SQLRETURN rc = SQLDescribeColW(stmt_, 1, shortBmpName, 2, &nameLength, &dataType,
+                                   &colSize, &decDigits, &nullable);
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+    EXPECT_EQ(u"a", FromSqlWString(shortBmpName, std::size(shortBmpName)));
+    EXPECT_EQ(3, nameLength);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+
+    SQLWCHAR splitPairName[3] = {};
+    rc = SQLDescribeColW(stmt_, 2, splitPairName, 3, &nameLength, &dataType, &colSize,
+                         &decDigits, &nullable);
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+    EXPECT_EQ(u"x", FromSqlWString(splitPairName, std::size(splitPairName)).substr(0, 1));
+    EXPECT_EQ(static_cast<SQLWCHAR>(0xD83D), splitPairName[1]);
+    EXPECT_EQ(4, nameLength);
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+
+    SQLCloseCursor(stmt_);
+}
+
 // Both column 0 (reserved as the bookmark column without bookmarks enabled)
 // and ordinals past the last column must be rejected with 07009
 // (invalid descriptor index).
-TEST_F(DescribeColLiveTest, InvalidColumnOrdinal) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, InvalidColumnOrdinal, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT 1 AS i");
 
     SQLSMALLINT dataType = 0;
@@ -136,18 +209,48 @@ TEST_F(DescribeColLiveTest, InvalidColumnOrdinal) {
     SQLSMALLINT decDigits = 0;
     SQLSMALLINT nullable = 0;
 
-    for (SQLUSMALLINT ordinal : {SQLUSMALLINT{0}, SQLUSMALLINT{2}}) {
-        SCOPED_TRACE("ordinal=" + std::to_string(ordinal));
-        SQLRETURN rc = SQLDescribeCol(
-            stmt_, ordinal, nullptr, 0, nullptr, &dataType, &colSize, &decDigits, &nullable);
-        EXPECT_SQL_ERROR(rc);
-        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+    {
+        // unixODBC posts ordinal 0's 07009 itself; see FreshStatementReturnsSequenceError.
+        std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+        for (SQLUSMALLINT ordinal : {SQLUSMALLINT{0}, SQLUSMALLINT{2}}) {
+            SCOPED_TRACE("ordinal=" + std::to_string(ordinal));
+            SQLRETURN rc = SQLDescribeCol(stmt_, ordinal, nullptr, 0, nullptr, &dataType,
+                                          &colSize, &decDigits, &nullable);
+            EXPECT_SQL_ERROR(rc);
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07009");
+        }
+        SQLULEN timeout = 0;
+        ASSERT_SQL_OK(SQLGetStmtAttr(stmt_, SQL_ATTR_QUERY_TIMEOUT, &timeout, 0, nullptr),
+                      SQL_HANDLE_STMT, stmt_);
     }
 
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(DescribeColLiveTest, DecimalAndNumericPrecisionAndScale) {
+// A result without columns is not a cursor specification, so ordinals past
+// zero report 07005 from both drivers (msodbcsql's GetIRDRec finds no
+// selection). Both Driver Managers pass these calls to the driver: unixODBC
+// leaves a statement executed successfully in S5 (DriverManager/SQLExecDirect.c).
+ODBC_TEST_F_MODES(DescribeColLiveTest, NoColumnResultIsNotCursorSpecification,
+                  odbc_concurrency::kAllModes) {
+    ExecDirect("DECLARE @unused INT");
+
+    SQLSMALLINT dataType = 0;
+    SQLULEN colSize = 0;
+    SQLSMALLINT decDigits = 0;
+    SQLSMALLINT nullable = 0;
+
+    for (SQLUSMALLINT ordinal : {SQLUSMALLINT{1}, SQLUSMALLINT{2}}) {
+        SCOPED_TRACE("ordinal=" + std::to_string(ordinal));
+        SQLRETURN rc = SQLDescribeCol(stmt_, ordinal, nullptr, 0, nullptr, &dataType, &colSize,
+                                      &decDigits, &nullable);
+        EXPECT_SQL_ERROR(rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "07005");
+    }
+}
+
+ODBC_TEST_F_MODES(DescribeColLiveTest, DecimalAndNumericPrecisionAndScale,
+                  odbc_concurrency::kAllModes) {
     ExecDirect(
         "SELECT CAST(3.14 AS DECIMAL(10,2)) AS d, CAST(6.28 AS NUMERIC(12,3)) AS n, 1.5 AS "
         "literal");
@@ -181,7 +284,7 @@ TEST_F(DescribeColLiveTest, DecimalAndNumericPrecisionAndScale) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(DescribeColLiveTest, NullableFlag) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, NullableFlag, odbc_concurrency::kAllModes) {
     // Use sys.objects: `name` is NVARCHAR(128) NOT NULL, `principal_id` is INT NULL.
     // Stable across SQL Server versions, no DDL needed.
     ExecDirect("SELECT TOP 1 name, principal_id FROM sys.objects");
@@ -208,7 +311,7 @@ TEST_F(DescribeColLiveTest, NullableFlag) {
 
 // datetime2 has no ODBC core equivalent for sub-second precision, but maps to
 // SQL_TYPE_TIMESTAMP. datetimeoffset is SQL Server-specific → SQL_SS_TIMESTAMPOFFSET (-155).
-TEST_F(DescribeColLiveTest, DateTime2AndDateTimeOffset) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, DateTime2AndDateTimeOffset, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(SYSDATETIME() AS DATETIME2) AS dt2, "
                "CAST(SYSDATETIMEOFFSET() AS DATETIMEOFFSET) AS dto");
 
@@ -232,7 +335,7 @@ TEST_F(DescribeColLiveTest, DateTime2AndDateTimeOffset) {
 
 // ColumnSize for character types is in characters, not bytes. NVARCHAR(100) on the wire
 // occupies 200 bytes but must be reported as 100.
-TEST_F(DescribeColLiveTest, NVarCharColumnSizeIsCharCount) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, NVarCharColumnSizeIsCharCount, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(N'x' AS NVARCHAR(100)) AS n");
 
     SQLSMALLINT dataType = 0;
@@ -249,7 +352,7 @@ TEST_F(DescribeColLiveTest, NVarCharColumnSizeIsCharCount) {
     SQLCloseCursor(stmt_);
 }
 
-TEST_F(DescribeColLiveTest, ClrUdtColumnsReportSqlSsUdt) {
+ODBC_TEST_F_MODES(DescribeColLiveTest, ClrUdtColumnsReportSqlSsUdt, odbc_concurrency::kAllModes) {
     ExecDirect("SELECT CAST(NULL AS geography) AS geography_col, "
                "CAST(NULL AS geometry) AS geometry_col, "
                "CAST(NULL AS hierarchyid) AS hierarchyid_col");

@@ -55,7 +55,7 @@
 //   34. StatementAttributesRoundTrip                   - written values survive
 //   34b.MetadataIdTrueIsNotImplemented                 - HYC00, state stays false
 //   35. RowsetSizeIsIndependentOfRowArraySize          - 9 and 27 are not aliases
-//   36. MaxLengthIsSubstitutedWithAWarning             - non-zero -> 8000 + 01S02
+//   36. MaxLengthIsSubstitutedWithAWarning             - below minimum -> 8000 + 01S02
 //   37. KeysetSizeIsRefusedWithAWarning                - non-zero -> 01S02, stays 0
 //   38. SimulateCursorOnlyAcceptsUnique                - anything else -> 01S02
 //   39. CursorSensitivityUnspecifiedNormalisesToInsensitive - silent normalisation
@@ -72,7 +72,7 @@
 //   48. VendorBooleanAttributesRejectOutOfRangeValues  - driver-sourced HY024
 //   49. VendorRangeAttributesAcceptTheirWholeRange     - masks, not enumerations
 //   50. QueryNotificationTimeoutRejectsZeroAndKeepsItsValue - 0 is not "no limit"
-//   51. VendorUnsupportedFeatureAttributesRefuseEveryValue - HY024, not HY092
+//   51. ColumnEncryptionRefusesEveryValue              - HY024, not HY092
 //   52. VendorGetOnlyAttributesAreNotSettable          - HY092, not HY024
 //   53. CurrentCommandTracksTheResultSetOrdinal        - per execute, not a flag
 //   54. QueryNotificationStringsFollowTheByteLengthContract - bytes, not chars
@@ -83,10 +83,13 @@
 //   58. QueryNotificationTimeoutCeilingIsIntMax        - INT_MAX, not SQLULEN
 
 #include "odbc_test_fixture.h"
+#include "odbc_concurrent_test.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
+#include <random>
 #include <vector>
 #include <string>
 
@@ -154,6 +157,77 @@ constexpr SQLINTEGER kMarsEnabledAttr = 1224;
 // faults the process. This driver must refuse it cleanly instead. The get path
 // is safe on both and answers HY010 there, so it is asserted on both drivers.
 constexpr SQLINTEGER kCekeystoreDataAttr = 1252;
+
+SQLRETURN SetAccessMode(SQLHDBC dbc, SQLUINTEGER mode) {
+    return SQLSetConnectAttr(dbc, SQL_ATTR_ACCESS_MODE,
+                             reinterpret_cast<SQLPOINTER>(
+                                 static_cast<uintptr_t>(mode)), 0);
+}
+
+// Reads into an SQLULEN: before connect the Windows Driver Manager answers
+// itself and writes 8 bytes once the application has set the attribute.
+SQLUINTEGER GetAccessMode(SQLHDBC dbc) {
+    SQLULEN mode = 0xdeadbeef;
+    EXPECT_SQL_OK(SQLGetConnectAttr(dbc, SQL_ATTR_ACCESS_MODE, &mode,
+                                    sizeof(mode), nullptr),
+                  SQL_HANDLE_DBC, dbc);
+    return static_cast<SQLUINTEGER>(mode);
+}
+
+std::string GetDataSourceReadOnly(SQLHDBC dbc) {
+    SQLTCHAR value[2] = {};
+    SQLSMALLINT length = -1;
+    EXPECT_SQL_OK(SQLGetInfo(dbc, SQL_DATA_SOURCE_READ_ONLY, value,
+                             sizeof(value), &length),
+                  SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(static_cast<SQLSMALLINT>(sizeof(SQLTCHAR)), length);
+    return ODBCTestUtils::ToNarrow(SqlTString(value));
+}
+
+SQLRETURN ExecAccessModeSql(SQLHSTMT stmt, const std::string& sql) {
+    SqlTString text = ODBCTestUtils::ToSqlTStr(sql);
+    return SQLExecDirect(stmt, text.data(), SQL_NTS);
+}
+
+struct AccessModeConnection {
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    SQLHSTMT stmt = SQL_NULL_HSTMT;
+
+    ~AccessModeConnection() {
+        if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+        if (dbc != SQL_NULL_HDBC) {
+            SQLDisconnect(dbc);
+            SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+        }
+    }
+};
+
+// Only a successfully created, randomly named database is ever dropped.
+struct AccessModeDatabase {
+    SQLHSTMT admin;
+    std::string name;
+    bool created = false;
+
+    explicit AccessModeDatabase(SQLHSTMT stmt) : admin(stmt) {
+        std::random_device rd;
+        std::mt19937_64 generator(rd());
+        char suffix[17] = {};
+        std::snprintf(suffix, sizeof(suffix), "%016llx",
+                      static_cast<unsigned long long>(generator()));
+        name = "odbc_access_mode_" + std::string(suffix);
+    }
+
+    ~AccessModeDatabase() {
+        if (!created) return;
+        SQLFreeStmt(admin, SQL_CLOSE);
+        EXPECT_SQL_OK(ExecAccessModeSql(admin, "USE [master]"),
+                      SQL_HANDLE_STMT, admin);
+        SQLFreeStmt(admin, SQL_CLOSE);
+        EXPECT_SQL_OK(ExecAccessModeSql(admin, "DROP DATABASE [" + name + "]"),
+                      SQL_HANDLE_STMT, admin);
+        SQLFreeStmt(admin, SQL_CLOSE);
+    }
+};
 
 } // namespace
 
@@ -293,7 +367,279 @@ protected:
         SQLCloseCursor(stmt_);
         return rows;
     }
+
+    void CheckReadOnlyDatabaseAndRawUse(bool streaming);
+
+    void CheckAccessModeDuringStream(bool infoFirst, const std::string& token) {
+        ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "USE [tempdb]"),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SetAccessMode(dbc_, SQL_MODE_READ_ONLY),
+                      SQL_HANDLE_DBC, dbc_);
+        ASSERT_SQL_OK(ExecAccessModeSql(
+                          stmt_, "WITH access_rows(n) AS (SELECT 1 UNION ALL "
+                                 "SELECT n + 1 FROM access_rows WHERE n < 256) "
+                                 "SELECT n, '" + token +
+                                     "', REPLICATE(CAST('x' AS varchar(max)), 8000) "
+                                     "FROM access_rows OPTION (MAXRECURSION 0)"),
+                      SQL_HANDLE_STMT, stmt_);
+        if (infoFirst) {
+            EXPECT_EQ("N", GetDataSourceReadOnly(dbc_));
+            EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(dbc_));
+        } else {
+            EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(dbc_));
+            EXPECT_EQ("N", GetDataSourceReadOnly(dbc_));
+        }
+        for (SQLINTEGER expected = 1; expected <= 256; ++expected) {
+            ASSERT_EQ(SQL_SUCCESS, SQLFetch(stmt_));
+            SQLINTEGER row = 0;
+            SQLLEN length = 0;
+            ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &row,
+                                     sizeof(row), &length),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(expected, row);
+            SQLCHAR value[128] = {};
+            ASSERT_SQL_OK(SQLGetData(stmt_, 2, SQL_C_CHAR, value,
+                                     sizeof(value), &length),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(token, reinterpret_cast<const char*>(value));
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        EXPECT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
 };
+
+ODBC_TEST_F(AttributesTest, AccessModeReadOnlyHintAllowsDml) {
+    ASSERT_SQL_OK(SetAccessMode(dbc_, SQL_MODE_READ_ONLY),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(dbc_));
+    EXPECT_EQ("N", GetDataSourceReadOnly(dbc_));
+
+    const std::string token = WorkerToken("access-mode");
+    ASSERT_SQL_OK(ExecAccessModeSql(
+                      stmt_, "SET NOCOUNT ON; CREATE TABLE #access_mode_hint "
+                             "(value varchar(128)); INSERT INTO #access_mode_hint "
+                             "VALUES ('before'); UPDATE #access_mode_hint SET value = '" +
+                                 token + "'"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(token, ScalarString("SELECT value FROM #access_mode_hint"));
+    ASSERT_SQL_OK(ExecAccessModeSql(
+                      stmt_, "DELETE FROM #access_mode_hint; DROP TABLE #access_mode_hint"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SetAccessMode(dbc_, SQL_MODE_READ_WRITE),
+                  SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(SQL_MODE_READ_WRITE, GetAccessMode(dbc_));
+    EXPECT_EQ("N", GetDataSourceReadOnly(dbc_));
+}
+
+ODBC_TEST_F(AttributesTest, AccessModeInvalidValuePreservesMode) {
+    ASSERT_SQL_OK(SetAccessMode(dbc_, SQL_MODE_READ_ONLY),
+                  SQL_HANDLE_DBC, dbc_);
+    std::unique_lock<OdbcDiagnosticsMutex> lock(diagnostics_mutex_);
+    EXPECT_EQ(SQL_ERROR, SetAccessMode(dbc_, 2));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY024");
+    EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(dbc_));
+}
+
+// Benefits-from-mock-tds: pin the secondary metadata connection and absence of
+// metadata SQL on the occupied session; live E2E proves uninterrupted fetching.
+ODBC_TEST_F(AttributesTest, AccessModeColdGetPreservesStreamingCursor) {
+    // SpawnConnection omits the session's trust settings (deviation 31).
+    SKIP_IF_COMPARING_MSODBCSQL();
+    CheckAccessModeDuringStream(false, WorkerToken("access-attr"));
+}
+
+// Benefits-from-mock-tds: pin that SQLGetInfo and SQLGetConnectAttr share one
+// database-read-only lookup rather than opening two secondary connections.
+ODBC_TEST_F(AttributesTest, AccessModeColdGetInfoPreservesStreamingCursor) {
+    // SpawnConnection omits the session's trust settings (deviation 31).
+    SKIP_IF_COMPARING_MSODBCSQL();
+    CheckAccessModeDuringStream(true, WorkerToken("access-info"));
+}
+
+// Connect/disconnect scenarios deliberately stay out of ODBC_TEST_F modes.
+TEST_F(AttributesTest, AccessModePreConnectRoundTripsAndSurvivesConnect) {
+    for (SQLUINTEGER mode : {SQL_MODE_READ_WRITE, SQL_MODE_READ_ONLY}) {
+        SCOPED_TRACE(mode);
+        AccessModeConnection connection;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc),
+                      SQL_HANDLE_ENV, env_);
+        EXPECT_EQ(SQL_MODE_READ_WRITE, GetAccessMode(connection.dbc));
+        ASSERT_SQL_OK(SetAccessMode(connection.dbc, mode),
+                      SQL_HANDLE_DBC, connection.dbc);
+        EXPECT_EQ(mode, GetAccessMode(connection.dbc));
+        SqlTString connstr = ODBCTestUtils::BuildConnectionString();
+        ASSERT_SQL_OK(SQLDriverConnect(connection.dbc, nullptr, connstr.data(),
+                                       SQL_NTS, nullptr, 0, nullptr,
+                                       SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, connection.dbc);
+        EXPECT_EQ(mode, GetAccessMode(connection.dbc));
+        EXPECT_EQ("N", GetDataSourceReadOnly(connection.dbc));
+    }
+}
+
+// Creates only a private database, and skips when provisioning is unavailable.
+// Connection and database guards unwind on fatal assertions as well as skips.
+void AttributesTest::CheckReadOnlyDatabaseAndRawUse(bool streaming) {
+    const auto& config = ODBCTestConfig::Instance();
+    if (config.HasConnStr() || config.HasDSN()) {
+        GTEST_SKIP() << "Read-only login probe needs generated DSN-less settings";
+    }
+    ASSERT_SQL_OK(ExecAccessModeSql(stmt_, "USE [master]"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    AccessModeDatabase database(stmt_);
+    SQLRETURN rc = ExecAccessModeSql(stmt_, "CREATE DATABASE [" + database.name + "]");
+    if (!SQL_SUCCEEDED(rc)) {
+        const std::string reason = ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        GTEST_SKIP() << "CREATE DATABASE unavailable: " << reason;
+    }
+    database.created = true;
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    rc = ExecAccessModeSql(stmt_, "ALTER DATABASE [" + database.name + "] SET READ_ONLY");
+    if (!SQL_SUCCEEDED(rc)) {
+        const std::string reason = ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        SQLFreeStmt(stmt_, SQL_CLOSE);
+        GTEST_SKIP() << "Private READ_ONLY database unavailable: " << reason;
+    }
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+
+    std::string base = ODBCTestUtils::ToNarrow(ODBCTestUtils::BuildConnectionString());
+    const size_t start = base.find("Database=");
+    ASSERT_NE(std::string::npos, start);
+    const size_t end = base.find(';', start);
+    ASSERT_NE(std::string::npos, end);
+    base.replace(start, end - start, "Database=" + database.name);
+
+    for (SQLUINTEGER requested : {SQL_MODE_READ_WRITE, SQL_MODE_READ_ONLY}) {
+        SCOPED_TRACE(requested);
+        AccessModeConnection connection;
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc),
+                      SQL_HANDLE_ENV, env_);
+        ASSERT_SQL_OK(SetAccessMode(connection.dbc, requested),
+                      SQL_HANDLE_DBC, connection.dbc);
+        EXPECT_EQ(requested, GetAccessMode(connection.dbc));
+        SqlTString connstr = ODBCTestUtils::ToSqlTStr(base);
+        ASSERT_SQL_OK(SQLDriverConnect(connection.dbc, nullptr, connstr.data(),
+                                       SQL_NTS, nullptr, 0, nullptr,
+                                       SQL_DRIVER_NOPROMPT),
+                      SQL_HANDLE_DBC, connection.dbc);
+        ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_STMT, connection.dbc, &connection.stmt),
+                      SQL_HANDLE_DBC, connection.dbc);
+        if (streaming) {
+            ASSERT_SQL_OK(ExecAccessModeSql(
+                              connection.stmt,
+                              "WITH access_rows(n) AS (SELECT 1 UNION ALL "
+                              "SELECT n + 1 FROM access_rows WHERE n < 256) "
+                              "SELECT n, REPLICATE(CAST('x' AS varchar(max)), 8000) "
+                              "FROM access_rows OPTION (MAXRECURSION 0)"),
+                          SQL_HANDLE_STMT, connection.stmt);
+        }
+        if (requested == SQL_MODE_READ_WRITE) {
+            EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(connection.dbc));
+            EXPECT_EQ("Y", GetDataSourceReadOnly(connection.dbc));
+        } else {
+            EXPECT_EQ("Y", GetDataSourceReadOnly(connection.dbc));
+            EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(connection.dbc));
+        }
+        if (streaming) {
+            for (SQLINTEGER expected = 1; expected <= 256; ++expected) {
+                ASSERT_EQ(SQL_SUCCESS, SQLFetch(connection.stmt));
+                SQLINTEGER row = 0;
+                SQLLEN length = 0;
+                ASSERT_SQL_OK(SQLGetData(connection.stmt, 1, SQL_C_SLONG, &row,
+                                         sizeof(row), &length),
+                              SQL_HANDLE_STMT, connection.stmt);
+                EXPECT_EQ(expected, row);
+            }
+            EXPECT_EQ(SQL_NO_DATA, SQLFetch(connection.stmt));
+            ASSERT_SQL_OK(SQLFreeStmt(connection.stmt, SQL_CLOSE),
+                          SQL_HANDLE_STMT, connection.stmt);
+        }
+        EXPECT_EQ(SQL_ERROR, SetAccessMode(connection.dbc, SQL_MODE_READ_WRITE));
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, connection.dbc, "HY024");
+        EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(connection.dbc));
+
+        ASSERT_SQL_OK(ExecAccessModeSql(connection.stmt, "USE [master]"),
+                      SQL_HANDLE_STMT, connection.stmt);
+        ASSERT_SQL_OK(SQLFreeStmt(connection.stmt, SQL_CLOSE),
+                      SQL_HANDLE_STMT, connection.stmt);
+        EXPECT_EQ(requested, GetAccessMode(connection.dbc));
+        EXPECT_EQ("N", GetDataSourceReadOnly(connection.dbc));
+
+        ASSERT_SQL_OK(ExecAccessModeSql(connection.stmt, "USE [" + database.name + "]"),
+                      SQL_HANDLE_STMT, connection.stmt);
+        ASSERT_SQL_OK(SQLFreeStmt(connection.stmt, SQL_CLOSE),
+                      SQL_HANDLE_STMT, connection.stmt);
+        EXPECT_EQ("Y", GetDataSourceReadOnly(connection.dbc));
+        EXPECT_EQ(SQL_MODE_READ_ONLY, GetAccessMode(connection.dbc));
+        ASSERT_SQL_OK(SetAccessMode(connection.dbc, SQL_MODE_READ_ONLY),
+                      SQL_HANDLE_DBC, connection.dbc);
+    }
+}
+
+TEST_F(AttributesTest, AccessModeTracksReadOnlyDatabaseAndRawUse) {
+    CheckReadOnlyDatabaseAndRawUse(false);
+}
+
+// Benefits-from-mock-tds: verify the cold secondary lookup targets the read-only
+// catalog without sending metadata SQL on the original streaming session.
+TEST_F(AttributesTest, AccessModeTracksReadOnlyDatabaseDuringStream) {
+    // Keep idle-session and USE coverage on both legs; isolate deviation 31.
+    SKIP_IF_COMPARING_MSODBCSQL();
+    CheckReadOnlyDatabaseAndRawUse(true);
+}
+
+TEST_F(AttributesTest, ClientConnectionIdIsAStringAndStableWithinTheConnection) {
+    constexpr SQLINTEGER clientConnectionId = 1233;
+    SQLWCHAR first[37] = {};
+    SQLINTEGER bytes = 0;
+    ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrW(dbc_, clientConnectionId, first,
+                                             sizeof(first), &bytes));
+    ASSERT_EQ(72, bytes);
+    EXPECT_EQ(0, first[36]);
+    for (size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            EXPECT_EQ('-', first[i]);
+        } else {
+            EXPECT_TRUE((first[i] >= '0' && first[i] <= '9') ||
+                        (first[i] >= 'A' && first[i] <= 'F'));
+        }
+    }
+    SQLWCHAR second[37] = {};
+    ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrW(dbc_, clientConnectionId, second,
+                                             sizeof(second), &bytes));
+    EXPECT_EQ(0, std::memcmp(first, second, sizeof(first)));
+}
+
+TEST_F(AttributesTest, ClientConnectionIdSupportsLengthAndTruncationAndRejectsSet) {
+    constexpr SQLINTEGER clientConnectionId = 1233;
+    SQLINTEGER bytes = 0;
+    ASSERT_EQ(SQL_SUCCESS, SQLGetConnectAttrW(dbc_, clientConnectionId, nullptr, 0, &bytes));
+    EXPECT_EQ(72, bytes);
+    SQLWCHAR shortBuffer[4] = {};
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO,
+              SQLGetConnectAttrW(dbc_, clientConnectionId, shortBuffer,
+                                 sizeof(shortBuffer), &bytes));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "01004");
+    EXPECT_EQ(72, bytes);
+    EXPECT_EQ(0, shortBuffer[3]);
+    EXPECT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc_, clientConnectionId, nullptr, 0));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY092");
+}
+
+TEST_F(AttributesTest, ClientConnectionIdNegativeLengthReportsTruncation) {
+    constexpr SQLINTEGER clientConnectionId = 1233;
+    SQLWCHAR buffer[37] = {};
+    SQLINTEGER bytes = -1;
+    EXPECT_EQ(SQL_SUCCESS_WITH_INFO,
+              SQLGetConnectAttrW(dbc_, clientConnectionId, buffer, -2, &bytes));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "01004");
+    EXPECT_EQ(72, bytes);
+}
 
 // ===========================================================================
 // SQL_ATTR_QUERY_TIMEOUT
@@ -968,9 +1314,7 @@ TEST_F(AttributesTest, RowsetSizeIsIndependentOfRowArraySize) {
 }
 
 // -------------------------------------------------------------------
-// Variation 36 - SQL_ATTR_MAX_LENGTH is not honoured, so msodbcsql
-// substitutes its own limit and says so rather than accepting a cap it
-// will not apply. Zero means "no limit" and passes silently.
+// Variation 36 - zero is unlimited; 8000 is the smallest non-zero cap.
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, MaxLengthIsSubstitutedWithAWarning) {
     EXPECT_EQ(SQL_SUCCESS, SetStmtULen(SQL_ATTR_MAX_LENGTH, 0));
@@ -1425,22 +1769,15 @@ TEST_F(AttributesTest, QueryNotificationTimeoutRejectsZeroAndKeepsItsValue) {
 }
 
 // -------------------------------------------------------------------
-// Variation 51 - PARAM_FOCUS and COLUMN_ENCRYPTION are recognized
-// identifiers whose features are unavailable, so every value is refused
-// with HY024 rather than the identifier being refused with HY092. The
-// distinction matters: a caller probing for Always Encrypted must be able
-// to tell "this driver knows the attribute but cannot honour it" from
-// "this is not an attribute".
+// Variation 51 - COLUMN_ENCRYPTION remains unavailable. PARAM_FOCUS is
+// covered by tvp_test now that focused TVP binding is supported.
 // -------------------------------------------------------------------
-TEST_F(AttributesTest, VendorUnsupportedFeatureAttributesRefuseEveryValue) {
-    for (SQLINTEGER attribute : {kSsParamFocus, kSsColumnEncryption}) {
-        SCOPED_TRACE(attribute);
-        for (SQLULEN value : {SQLULEN{0}, SQLULEN{1}, SQLULEN{2}}) {
-            EXPECT_EQ(SQL_ERROR, SetStmtULen(attribute, value));
-            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY024");
-        }
-        EXPECT_EQ(SQLULEN{0}, GetStmtULen(attribute));
+TEST_F(AttributesTest, ColumnEncryptionRefusesEveryValue) {
+    for (SQLULEN value : {SQLULEN{0}, SQLULEN{1}, SQLULEN{2}}) {
+        EXPECT_EQ(SQL_ERROR, SetStmtULen(kSsColumnEncryption, value));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY024");
     }
+    EXPECT_EQ(SQLULEN{0}, GetStmtULen(kSsColumnEncryption));
 }
 
 // -------------------------------------------------------------------
@@ -1828,10 +2165,11 @@ TEST_F(AttributesTest, MaxRowsTruncatesARowsetRatherThanRoundingIt) {
 // Vendor connection attributes (spec 4.2.2 / 4.10)
 //
 // mssql-python applies `attrs_before` unfiltered at connect, so the attribute
-// forms of Encrypt / TrustServerCertificate / Trusted_Connection can arrive
-// alongside -- or instead of -- the keywords that mean the same thing. That
-// makes two things part of the contract: which one wins when they disagree,
-// and what a later get reports.
+// forms of Encrypt / TrustServerCertificate / Trusted_Connection /
+// MultiSubnetFailover / TransparentNetworkIPResolution can arrive alongside --
+// or instead of -- the keywords that mean the same thing. That makes two
+// things part of the contract: which one wins when they disagree, and what a
+// later get reports.
 //
 // Both were measured against msodbcsql rather than read off a header, because
 // the ranking is not uniform: these attributes beat their keyword, while
@@ -1840,7 +2178,11 @@ TEST_F(AttributesTest, MaxRowsTruncatesARowsetRatherThanRoundingIt) {
 
 #define SQL_COPT_SS_INTEGRATED_SECURITY 1203
 #define SQL_COPT_SS_ENCRYPT 1223
+#define SQL_COPT_SS_TXN_ISOLATION 1227
 #define SQL_COPT_SS_TRUST_SERVER_CERTIFICATE 1228
+#define SQL_COPT_SS_WARN_ON_CP_ERROR 1243
+#define SQL_COPT_SS_MULTISUBNET_FAILOVER 1248
+#define SQL_COPT_SS_TNIR 1249
 
 namespace {
 
@@ -1993,15 +2335,17 @@ TEST_F(AttributesTest, OutOfRangeEncryptValueNormalizesToOn) {
 }
 
 // -------------------------------------------------------------------
-// Variation 61 - all three select something the handshake fixes: the
-// transport, the certificate policy, and the credential. A late set could
-// never apply, and both drivers reject it with HY011 rather than accepting it
-// and silently doing nothing.
+// Variation 61 - each selects something the handshake fixes: the transport,
+// the certificate policy, the credential, or how the TCP connect walks the
+// server's addresses. A late set could never apply, and both drivers reject
+// it with HY011 rather than accepting it and silently doing nothing.
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, VendorConnectionAttributesAreRejectedAfterConnect) {
     for (SQLINTEGER attribute : {SQL_COPT_SS_ENCRYPT,
                                  SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
-                                 SQL_COPT_SS_INTEGRATED_SECURITY}) {
+                                 SQL_COPT_SS_INTEGRATED_SECURITY,
+                                 SQL_COPT_SS_MULTISUBNET_FAILOVER,
+                                 SQL_COPT_SS_TNIR}) {
         SCOPED_TRACE(attribute);
 
         SQLHDBC dbc = SQL_NULL_HDBC;
@@ -2112,7 +2456,7 @@ constexpr SQLULEN kHighFill = ~static_cast<SQLULEN>(0xFFFF);
 }  // namespace
 
 // -------------------------------------------------------------------
-// Variation 63 - the retry getters report the keyword values (or the
+// The retry getters report the keyword values (or the
 // defaults) as a 16-bit value with StringLength 2. Only the low two bytes of
 // a SQLULEN buffer change.
 // -------------------------------------------------------------------
@@ -2161,7 +2505,70 @@ TEST_F(AttributesTest, ConnectRetryGettersReportTheKeywordValues) {
 }
 
 // -------------------------------------------------------------------
-// Variation 64 - without a live connection the getters fail with 08003, both
+// Variation 63 - explicit MSF values and attribute precedence agree.
+// The inherited default differs (parity-deviations entry 34). TNIR Disabled
+// is not an MSF opt-out in either driver.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, MultiSubnetFailoverReportsTheEffectiveSetting) {
+    const auto& cfg = ODBCTestConfig::Instance();
+    if (cfg.HasConnStr() || cfg.HasDSN() || cfg.Server().empty()) {
+        GTEST_SKIP() << "Requires ODBC_TEST_SERVER to select an explicit TCP endpoint";
+    }
+    std::string server = cfg.Server();
+    if (server.find(',') == std::string::npos) {
+        if (server.find('\\') != std::string::npos) {
+            GTEST_SKIP() << "MSF requires an explicit TCP port for a named instance";
+        }
+        server += ",1433";
+    }
+    // Address outranks Server; an explicit port avoids the local Windows
+    // shared-memory exemption without changing the inherited MSF value.
+    const std::string tcp_address = "Address=" + server + ";";
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool comparing_msodbcsql = target && std::string(target) == "msodbcsql";
+    constexpr SQLUINTEGER kUnset = 0xFFFFFFFFu;
+    struct Case {
+        const char* keyword;
+        SQLUINTEGER attr;
+        SQLUINTEGER expected_msf;
+    };
+    const Case cases[] = {
+        {"", kUnset, comparing_msodbcsql ? 0u : 1u},
+        {"MultiSubnetFailover=No;", kUnset, 0},
+        {"MultiSubnetFailover=Yes;", kUnset, 1},
+        {"MultiSubnetFailover=Yes;", 0, 0},
+        {"MultiSubnetFailover=No;", 1, 1},
+        {"TransparentNetworkIPResolution=Disabled;", kUnset,
+         comparing_msodbcsql ? 0u : 1u},
+    };
+
+    for (const Case& c : cases) {
+        SCOPED_TRACE(std::string(c.keyword) + " attr=" +
+                     (c.attr == kUnset ? std::string("unset")
+                                       : std::to_string(c.attr)));
+
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        if (c.attr != kUnset) {
+            EXPECT_TRUE(
+                SQL_SUCCEEDED(SetVendorAttr(dbc, SQL_COPT_SS_MULTISUBNET_FAILOVER,
+                                           c.attr)));
+        }
+        ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, tcp_address + c.keyword)))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+
+        SQLRETURN rc = SQL_ERROR;
+        EXPECT_EQ(c.expected_msf,
+                  GetVendorAttr(dbc, SQL_COPT_SS_MULTISUBNET_FAILOVER, &rc));
+        EXPECT_TRUE(SQL_SUCCEEDED(rc));
+
+        SQLDisconnect(dbc);
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+// -------------------------------------------------------------------
+// Without a live connection the getters fail with 08003, both
 // before the first connect and after SQLDisconnect on a reusable handle.
 // -------------------------------------------------------------------
 TEST_F(AttributesTest, ConnectRetryGettersRequireAConnection) {
@@ -2198,7 +2605,7 @@ TEST_F(AttributesTest, ConnectRetryGettersRequireAConnection) {
 }
 
 // -------------------------------------------------------------------
-// Variation 65 - the retry attributes are get-only. Setting either one on a
+// The retry attributes are get-only. Setting either one on a
 // live connection fails with HY092; the keywords are the only way to
 // configure them. (Before connect the Driver Manager may cache driver-specific
 // attributes rather than forwarding them, so that case is unit-tested.)
@@ -2217,4 +2624,74 @@ TEST_F(AttributesTest, ConnectRetryAttributesAreNotSettable) {
 
     SQLDisconnect(dbc);
     SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
+// -------------------------------------------------------------------
+// Variation 64 - TNIR is deliberately omitted (parity-deviations entry 35).
+// OFF is accepted for compatibility; ON is HYC00 rather than silently ignored.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, TnirOffIsAcceptedAndOnIsUnsupported) {
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    const bool comparing_msodbcsql = target && std::string(target) == "msodbcsql";
+
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+    // The DM can cache pre-connect setters even after SQLDisconnect.
+    // Exercise OFF through connect; direct exported-API tests pin ON's HYC00.
+    EXPECT_TRUE(SQL_SUCCEEDED(SetVendorAttr(dbc, SQL_COPT_SS_TNIR, 0)));
+    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "MultiSubnetFailover=Yes;")))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+    SQLRETURN rc = SQL_ERROR;
+    EXPECT_EQ(0u, GetVendorAttr(dbc, SQL_COPT_SS_TNIR, &rc));
+    EXPECT_TRUE(SQL_SUCCEEDED(rc));
+    EXPECT_EQ(1u, GetVendorAttr(dbc, SQL_COPT_SS_MULTISUBNET_FAILOVER, &rc));
+    EXPECT_TRUE(SQL_SUCCEEDED(rc));
+    EXPECT_TRUE(SQL_SUCCEEDED(SQLDisconnect(dbc)));
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+    rc = ConnectWith(dbc, "TransparentNetworkIPResolution=Enabled;");
+    if (comparing_msodbcsql) {
+        EXPECT_TRUE(SQL_SUCCEEDED(rc))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+        SQLDisconnect(dbc);
+    } else {
+        EXPECT_EQ(SQL_ERROR, rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HYC00");
+    }
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
+// -------------------------------------------------------------------
+// Variation 65 - the connection-attribute twin of variation 55: a
+// successful integer get writes the value's four-byte width into
+// StringLength. msodbcsql does for every one of these (GetParamValue and
+// the getter's shared tail, sqlcmisc.cpp); GetVendorAttr passes a null
+// length, so the variations above cannot see it.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, ConnectionIntegerGetsReportTheValueWidth) {
+    const SQLINTEGER attributes[] = {
+        SQL_ATTR_ACCESS_MODE,
+        SQL_ATTR_AUTOCOMMIT,
+        SQL_ATTR_CONNECTION_TIMEOUT,
+        SQL_ATTR_PACKET_SIZE,
+        SQL_ATTR_TXN_ISOLATION,
+        SQL_COPT_SS_TXN_ISOLATION,
+        SQL_COPT_SS_WARN_ON_CP_ERROR,
+        SQL_COPT_SS_ENCRYPT,
+        SQL_COPT_SS_TRUST_SERVER_CERTIFICATE,
+        SQL_COPT_SS_INTEGRATED_SECURITY,
+        SQL_COPT_SS_MULTISUBNET_FAILOVER,
+        SQL_COPT_SS_TNIR,
+    };
+
+    for (SQLINTEGER attribute : attributes) {
+        SCOPED_TRACE(attribute);
+        SQLUINTEGER value = 0;
+        SQLINTEGER written = -1;
+        EXPECT_SQL_OK(
+            SQLGetConnectAttr(dbc_, attribute, &value, sizeof(value), &written),
+            SQL_HANDLE_DBC, dbc_);
+        EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
+    }
 }

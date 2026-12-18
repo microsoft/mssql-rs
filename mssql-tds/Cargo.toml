@@ -1,6 +1,6 @@
 [package]
 name = "mssql-tds"
-version = "0.2.0"
+version = "0.6.0"
 edition = "2024"
 description = "Rust implementation of the TDS (Tabular Data Stream) protocol for SQL Server"
 license = "MIT"
@@ -12,7 +12,7 @@ categories = ["database", "network-programming"]
 exclude = ["**/.env*", "tests/**", "benches/**"]
 
 [features]
-default = ["integrated-auth", "tls-schannel-direct-on-windows"]
+default = ["integrated-auth", "tls-schannel-direct-on-windows", "tls-network-framework-on-macos"]
 # Windows SSPI (Security Support Provider Interface) for integrated authentication
 sspi = []
 # Unix GSSAPI (Kerberos) for integrated authentication
@@ -29,11 +29,46 @@ tls-schannel-direct = []
 # unconditionally — useful as an escape hatch if the rewrite needs to
 # be temporarily disabled in production.
 tls-schannel-direct-on-windows = ["tls-schannel-direct"]
-# Exposes in-process key-provisioning helpers used only by tests and tooling
-# (RSA key generation / PKCS#8 export and RsaKeyStoreProvider::generate_and_add_key).
+# Open TDS 8.0 (Strict) TCP connections through Apple's Network.framework on
+# macOS (no effect on other targets), adding TLS 1.3 and post-quantum key
+# exchange, neither of which Secure Transport (native-tls on macOS) supports.
+# TDS 7.x handshakes stay on native-tls.
+tls-network-framework = ["dep:block2"]
+# Default-on bundle for `tls-network-framework`. Disable with
+# `default-features = false` to fall back to a socket and native-tls (Secure
+# Transport, TLS 1.2 maximum).
+tls-network-framework-on-macos = ["tls-network-framework"]
+# Ready-made Azure authentication token factories (`security::azure_authentication`):
+# service principal, managed identity, and integrated/interactive sign-in.
+# Off by default; the optional dependencies below exist only for this feature.
+# The Windows bindings are the `windows` features `msqa` (OneAuth) needs.
+# Enabling it registers nothing: the application chooses a factory per connection.
+azure-authentication = [
+    "dep:azure_core",
+    "dep:azure_identity",
+    "dep:reqwest",
+    "dep:url",
+    "dep:sha2",
+    "dep:base64",
+    "dep:serde_json",
+    "dep:percent-encoding",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Threading",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
+# Exposes in-process test helpers used only by tests and tooling: key
+# provisioning (RSA generation / PKCS#8 export, `RsaKeyStoreProvider`) and
+# serializer wire-byte capture (`test_client_support`).
 # Not part of the shipped API surface. Enabled for this crate's own tests via the
 # self dev-dependency below.
 test-util = []
+
+[package.metadata.docs.rs]
+# docs.rs builds only the default target unless told otherwise. Add Windows so
+# the SSPI and LocalDB surface is documented too.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+features = ["azure-authentication"]
 
 
 [lints]
@@ -70,6 +105,28 @@ dns-lookup = "2.0"
 # Required to deserialize Vector(Float16) values from the TDS stream (Vector feature v2)
 half = "2.7.1"
 
+# Optional: only compiled for the `azure-authentication` feature.
+# The azure SDK only ships a rustls-based reqwest transport (its `reqwest_rustls`
+# default), which drags in the vulnerable `ring` crate. Disable those defaults and
+# force reqwest onto native-tls (OpenSSL/Schannel), matching this crate's TLS stack.
+azure_identity = { version = "1.0", default-features = false, features = ["tokio"], optional = true }
+azure_core = { version = "1.1", default-features = false, features = [
+    "reqwest",
+    "reqwest_deflate",
+    "reqwest_gzip",
+    "tokio",
+], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"], optional = true }
+url = { version = "2", optional = true }
+# Collision-resistant digest for the Entra credential cache key (AB#46409): a
+# SipHash/DefaultHasher digest is only DoS-resistant, and a collision would let a
+# connection reuse a stale credential built from a different secret.
+sha2 = { version = "0.11.0", optional = true }
+# Entra integrated auth off Windows (ADFS WS-Trust): the SPNEGO header and the
+# SAML-bearer assertion are base64, and the realm/token responses are JSON.
+base64 = { version = "0.22", optional = true }
+serde_json = { version = "1", optional = true }
+percent-encoding = { version = "2.3", optional = true }
 
 
 [target.'cfg(windows)'.dependencies]
@@ -77,12 +134,17 @@ winapi = { version = "0.3", features = ["namedpipeapi", "winerror", "winbase"] }
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
 # Low-level raw SSPI / Schannel / CryptoAPI bindings for the win_tls module.
 # Pulled in directly because the `windows` crate's safe wrappers don't expose
-# the SecBuffer / InitializeSecurityContextW shapes we need verbatim.
+# the SecBuffer / InitializeSecurityContextW shapes we need verbatim. Also the
+# thread-token calls that carry a caller's impersonation to a blocking thread,
+# and GetACP, the code page of SQL Server Browser requests.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -104,6 +166,9 @@ openssl = { version = "0.10.66" }
 security-framework = { version = "3.7.0" }
 security-framework-sys = { version = "2.17.0" }
 core-foundation = { version = "0.10.1" }
+# Objective-C blocks, the callback type Network.framework's C API takes. The TLS
+# itself is Apple's; this crate only builds the closures the framework calls.
+block2 = { version = "0.6.2", optional = true }
 
 [dependencies.uuid]
 version = "1.19.0"
@@ -119,6 +184,10 @@ harness = false
 
 [[bench]]
 name = "decimal"
+harness = false
+
+[[bench]]
+name = "data_classification"
 harness = false
 
 [dev-dependencies]
@@ -150,5 +219,5 @@ mssql-mock-tds = { path = "../mssql-mock-tds" }
 tempfile = "3.13"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 # Self dev-dependency: enables the `test-util` feature when building this crate's
-# integration tests (which use the in-process key-provisioning helpers).
-mssql-tds = { path = ".", features = ["test-util"] }
+# integration tests (which use the in-process test helpers above).
+mssql-tds = { path = ".", features = ["test-util", "azure-authentication"] }

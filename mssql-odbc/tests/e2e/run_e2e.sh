@@ -11,9 +11,37 @@
 # Usage:
 #   ./run_e2e.sh [--release] [--verbose] [--retries=N] [--coverage[=OUTPUT]]
 #                [--compare-with-msodbcsql] [--msodbcsql-ini=PATH]
-#                [--skip-build] [--driver=PATH]
+#                [--skip-build] [--driver=PATH] [--test-jobs=N]
+#                [--filter=REGEX] [--exclude=REGEX] [--mt-profile=pr|weekly]
 #
 # Default: runs the e2e suite against mssql-odbc only.
+#
+# --test-jobs=N (1-64, default 1) bounds parallel ctest entries within each
+# driver leg. The legs stay sequential, and the CMake resource locks keep an
+# executable's entries, and RUN_SERIAL entries, from overlapping.
+#
+# --filter and --exclude select ctest entries by name (ctest -R and -E), like
+# run_e2e.ps1 -FilterTests and -ExcludeTests. The stress pipeline uses them to
+# split the <name>_mt entries into suite groups that run as parallel jobs.
+#
+# --mt-profile selects how the ODBC_TEST_F concurrent variants run (ctest
+# registers them as a separate <name>_mt entry per converted executable):
+#   pr       (default) every ctest entry except those labelled mt_weekly; every
+#            mode except /SharedStmt, at the harness default of 2 threads x 1
+#            iteration. Linux and macOS build no <name>_mt entries unless
+#            ODBC_E2E_CONCURRENT=ON (CMakeLists.txt).
+#   weekly   only the <name>_mt entries, 16 x 25, every mode except /SharedStmt;
+#            the only profile that runs mt_weekly entries. It builds with
+#            ODBC_E2E_CONCURRENT=ON.
+# weekly ignores --retries (an intermittent failure is what it looks for) and
+# runs each entry under gdb through run_mt_test.sh when gdb is
+# installed, so a crash or a watchdog abort prints every thread's stack. With
+# --compare-with-msodbcsql the msodbcsql leg runs at 2 x 1: it checks that the
+# tests suit the modes, not msodbcsql's thread safety. /SharedStmt is left out
+# of all Unix profiles because unixODBC releases up to 2.3.14 corrupt their
+# own diagnostic list when two threads use one statement (unixODBC #243, fixed
+# on master in ea454e49). Already-set MSSQL_ODBC_MT_THREADS, MSSQL_ODBC_MT_ITERS
+# and MSSQL_ODBC_MT_SKIP_MODES ("none" skips nothing) override a profile.
 #
 # --skip-build reuses a driver and CMake `build/` produced earlier by
 # build_e2e.sh (no cargo/cmake needed — only the unixODBC runtime). Combine
@@ -45,6 +73,15 @@
 # run unchanged against both. Setting ODBC_TEST_CONNSTR overrides the whole
 # connection string and would pin both legs to one driver; the script rejects
 # that in comparison mode.
+#
+# Both legs run with unixODBC Threading=1, registered in one temporary
+# odbcinst.ini (the msodbcsql section is copied from --msodbcsql-ini, which is
+# not modified). Level 1 takes a lock per handle for most of each call, but
+# unixODBC clears a handle's diagnostics on entry before taking it, so two
+# threads on one statement can still corrupt that list (unixODBC #243; the
+# /SharedStmt variants crash inside libodbc). SQLCancel is locked only at level
+# 3, so a cross-thread cancel still reaches the driver while another call runs
+# on that statement. The unixODBC default, 0, takes no lock at all.
 #
 # Rust driver logs are controlled by MSSQL_TDS_TRACE and
 # MSSQL_TDS_TRACE_LEVEL.
@@ -131,10 +168,18 @@ COVERAGE_OUTPUT="${COVERAGE_OUTPUT:-$ODBC_CRATE_DIR/../target/cobertura-odbc-e2e
 MSODBCSQL_INI="/etc/odbcinst.ini"
 SKIP_BUILD=0
 DRIVER_OVERRIDE=""
+TEST_FILTER=""
+TEST_EXCLUDE=""
+MT_PROFILE="pr"
+TEST_JOBS=1
+# Extra environment for the msodbcsql leg only (see apply_mt_profile).
+MS_LEG_ENV=()
 
 CTEST_ARGS=(--output-on-failure)
 RUST_INI_DIR=""    # tempdir holding our generated odbcinst.ini
 RUST_DRIVER_PATH=""
+# unixODBC thread-protection level for both legs; see the header.
+UNIXODBC_THREADING=1
 
 # ----------------------------------------------------------------------------
 # CLI parsing / help
@@ -160,10 +205,59 @@ parse_args() {
             --msodbcsql-ini=*) MSODBCSQL_INI="${arg#--msodbcsql-ini=}" ;;
             --skip-build) SKIP_BUILD=1 ;;
             --driver=*) DRIVER_OVERRIDE="${arg#--driver=}" ;;
+            --filter=*) TEST_FILTER="${arg#--filter=}" ;;
+            --exclude=*) TEST_EXCLUDE="${arg#--exclude=}" ;;
+            --mt-profile=*) MT_PROFILE="${arg#--mt-profile=}" ;;
+            --test-jobs=*) TEST_JOBS="${arg#--test-jobs=}" ;;
             -h|--help) usage; exit 0 ;;
             *) echo "Unknown argument: $arg" >&2; usage >&2; exit 2 ;;
         esac
     done
+    if [[ ! $TEST_JOBS =~ ^0*([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+        echo "--test-jobs must be an integer from 1 to 64" >&2
+        exit 2
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# --mt-profile: sizes and modes for the ODBC_TEST_F concurrent variants (see the
+# header). Settings already in the environment win over the profile.
+# ----------------------------------------------------------------------------
+apply_mt_profile() {
+    # AB#49575: restore SharedStmt after CI adopts the diagnostic-list fix.
+    export MSSQL_ODBC_MT_SKIP_MODES="${MSSQL_ODBC_MT_SKIP_MODES:-SharedStmt}"
+    case "$MT_PROFILE" in
+        pr)
+            ;;
+        weekly)
+            export ODBC_E2E_CONCURRENT=ON
+            export MSSQL_ODBC_MT_THREADS="${MSSQL_ODBC_MT_THREADS:-16}"
+            export MSSQL_ODBC_MT_ITERS="${MSSQL_ODBC_MT_ITERS:-25}"
+            # run_mt_test.sh runs each <name>_mt entry under gdb; the watchdog must
+            # still end a hang inside the traced process.
+            export MSSQL_ODBC_MT_GDB="${MSSQL_ODBC_MT_GDB:-1}"
+            export MSSQL_ODBC_MT_TERMINATE_UNDER_DEBUGGER=1
+            if [ "$MSSQL_ODBC_MT_GDB" = 1 ] && ! command -v gdb >/dev/null 2>&1; then
+                echo "Warning: gdb is not installed; a crash in a stress run will leave no stacks." >&2
+            fi
+            # The watchdog ends a hung phase after MSSQL_ODBC_MT_TIMEOUT_SECONDS;
+            # this only bounds an entry whose many phases all progress slowly.
+            CTEST_ARGS+=(-L mt --timeout 10800)
+            if [ "$RETRIES" -gt 0 ] 2>/dev/null; then
+                echo "--mt-profile=$MT_PROFILE ignores --retries=$RETRIES: an intermittent failure is the signal."
+                RETRIES=0
+            fi
+            MS_LEG_ENV=(MSSQL_ODBC_MT_THREADS=2 MSSQL_ODBC_MT_ITERS=1)
+            ;;
+        *)
+            echo "Unknown --mt-profile '$MT_PROFILE' (expected pr or weekly)" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$MT_PROFILE" != weekly ]; then
+        CTEST_ARGS+=(-LE mt_weekly)
+    fi
+    echo "MT profile: $MT_PROFILE (threads=${MSSQL_ODBC_MT_THREADS:-2} iterations=${MSSQL_ODBC_MT_ITERS:-1} skip_modes='${MSSQL_ODBC_MT_SKIP_MODES:-}')"
 }
 
 # ----------------------------------------------------------------------------
@@ -235,9 +329,9 @@ build_rust_driver() {
         (
             cd "$ODBC_CRATE_DIR"
             if [ "$BUILD_TYPE" = "release" ]; then
-                cargo build --release
+                cargo build --release --features e2e-test-client-code-page
             else
-                cargo build
+                cargo build --features e2e-test-client-code-page
             fi
         )
         RUST_DRIVER_PATH="$(bash "$ODBC_CRATE_DIR/scripts/finalize-artifact.sh" "$BUILD_TYPE")"
@@ -286,6 +380,7 @@ register_rust_driver() {
 [$RUST_DRIVER_SECTION]
 Description=Microsoft ODBC Driver 18 for SQL Server (Rust)
 Driver=$RUST_DRIVER_PATH
+Threading=$UNIXODBC_THREADING
 UsageCount=1
 EOF
     echo "Rust driver registered at: $RUST_INI_DIR/odbcinst.ini"
@@ -322,6 +417,17 @@ validate_compare_preconditions() {
     # Resolve to absolute path so subprocesses see the same file regardless of cwd.
     MSODBCSQL_INI="$(cd "$(dirname "$MSODBCSQL_INI")" && pwd)/$(basename "$MSODBCSQL_INI")"
     echo "msodbcsql ini: $MSODBCSQL_INI"
+    # Copy the reference registration next to ours with the same Threading
+    # level (see the header); the installed file is left untouched.
+    printf '\n' >> "$RUST_INI_DIR/odbcinst.ini"
+    awk -v section="[$MSODBCSQL_DRIVER_SECTION]" -v level="$UNIXODBC_THREADING" '
+        /^\[/ {
+            selected = index($0, section) == 1
+            if (selected) { print; print "Threading=" level }
+            next
+        }
+        selected && tolower($0) !~ /^[[:space:]]*threading[[:space:]]*=/ { print }
+    ' "$MSODBCSQL_INI" >> "$RUST_INI_DIR/odbcinst.ini"
 }
 
 # ----------------------------------------------------------------------------
@@ -336,7 +442,6 @@ setup_dev_sql_env() {
     fi
 
     export ODBC_TEST_SERVER="localhost"
-    export ODBC_TEST_UID="${ODBC_TEST_UID:-sa}"
     export ODBC_TEST_TRUST_CERT="${ODBC_TEST_TRUST_CERT:-Yes}"
 
     if [ -z "${ODBC_TEST_PWD:-}" ]; then
@@ -352,10 +457,16 @@ setup_dev_sql_env() {
     fi
 
     if [ -n "${ODBC_TEST_PWD:-}" ]; then
-        echo "Auto-detected dev SQL Server at localhost:1433 (sa login)"
+        # Default the SQL login only once a password exists; a UID without one
+        # makes the fixture attempt SQL auth with an empty password.
+        export ODBC_TEST_UID="${ODBC_TEST_UID:-sa}"
+        echo "Auto-detected dev SQL Server at localhost:1433 (${ODBC_TEST_UID} login)"
+    elif [ -n "${ODBC_TEST_UID:-}" ]; then
+        echo "Warning: SQL Server detected on localhost:1433 but no password found for ODBC_TEST_UID=${ODBC_TEST_UID}."
+        echo "  Set SQL_PASSWORD or ODBC_TEST_PWD, or unset ODBC_TEST_UID to use integrated auth."
     else
-        echo "Warning: SQL Server detected on localhost:1433 but no password found."
-        echo "  Set SQL_PASSWORD, ODBC_TEST_PWD, or run dev/dev-launchsql.sh first."
+        echo "Warning: SQL Server detected on localhost:1433 but no password found; using integrated auth."
+        echo "  Set SQL_PASSWORD, ODBC_TEST_PWD, or run dev/dev-launchsql.sh first, to use SQL auth."
     fi
 }
 
@@ -380,9 +491,14 @@ configure_and_build_tests() {
 
     echo ""
     echo "=== Configuring e2e tests (CMake) ==="
+    local release_driver=OFF
+    if [ "$BUILD_TYPE" = "release" ]; then
+        release_driver=ON
+    fi
     # Linux/macOS default to platform TCHAR mode unless explicitly overridden.
     cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Debug \
-        -DODBC_E2E_FORCE_UNICODE="${ODBC_E2E_FORCE_UNICODE:-OFF}"
+        -DODBC_E2E_FORCE_UNICODE="${ODBC_E2E_FORCE_UNICODE:-OFF}" \
+        -DODBC_E2E_RELEASE_DRIVER="$release_driver"
 
     echo ""
     echo "=== Building e2e tests ==="
@@ -396,14 +512,19 @@ configure_and_build_tests() {
 #   $2 = ODBCSYSINI directory
 #   $3 = absolute path to JUnit XML output
 #   $4 = odbcinst.ini section name the tests should connect through
+#   $5... = extra NAME=VALUE environment for this leg only
 # Returns ctest's exit code (does not abort the script).
 # ----------------------------------------------------------------------------
 run_tests() {
     local label="$1" ini_dir="$2" junit_out="$3" driver_name="$4"
+    shift 4
     echo ""
     echo "=== Running e2e tests against $label ==="
     echo "ODBCSYSINI=$ini_dir"
     echo "ODBC_TEST_DRIVER=$driver_name"
+    if [ "$#" -gt 0 ]; then
+        echo "Leg environment: $*"
+    fi
 
     local rc=0
     (
@@ -412,8 +533,8 @@ run_tests() {
         # against ("mssql-odbc" or "msodbcsql") so mssql-odbc-specific tests can
         # SKIP_IF_COMPARING_MSODBCSQL() on the reference-driver leg.
         # ODBC_TEST_DRIVER selects the driver by name in the connection string.
-        ODBC_TEST_TARGET="$label" ODBC_TEST_DRIVER="$driver_name" \
-            ODBCSYSINI="$ini_dir" ctest "${CTEST_ARGS[@]}" --output-junit "$junit_out"
+        env ODBC_TEST_TARGET="$label" ODBC_TEST_DRIVER="$driver_name" \
+            ODBCSYSINI="$ini_dir" "$@" ctest "${CTEST_ARGS[@]}" --output-junit "$junit_out"
     ) || rc=$?
     return $rc
 }
@@ -473,6 +594,17 @@ generate_coverage_report() {
 # ----------------------------------------------------------------------------
 main() {
     parse_args "$@"
+    apply_mt_profile
+    if [ "${ODBC_E2E_FULL_TEST_OUTPUT:-0}" = 1 ]; then
+        CTEST_ARGS+=(--test-output-size-passed 0)
+    fi
+    CTEST_ARGS+=(--parallel "$TEST_JOBS")
+    if [ -n "$TEST_FILTER" ]; then
+        CTEST_ARGS+=(-R "$TEST_FILTER")
+    fi
+    if [ -n "$TEST_EXCLUDE" ]; then
+        CTEST_ARGS+=(-E "$TEST_EXCLUDE")
+    fi
     if [ "$RETRIES" -gt 0 ] 2>/dev/null; then
         # until-pass:N runs a failing test up to N times total, so N retries = N+1.
         CTEST_ARGS+=(--repeat "until-pass:$((RETRIES + 1))")
@@ -515,9 +647,8 @@ main() {
     fi
 
     # Comparison mode: also run against the C++ driver, then print the table.
-    local ms_ini_dir
-    ms_ini_dir="$(dirname "$MSODBCSQL_INI")"
-    run_tests "msodbcsql"  "$ms_ini_dir"  "$ms_junit" "$MSODBCSQL_DRIVER_SECTION" || ms_rc=$?
+    run_tests "msodbcsql" "$RUST_INI_DIR" "$ms_junit" "$MSODBCSQL_DRIVER_SECTION" \
+        ${MS_LEG_ENV[@]+"${MS_LEG_ENV[@]}"} || ms_rc=$?
     assert_tests_executed "$ms_junit" "msodbcsql"
 
     local parity_rc=0

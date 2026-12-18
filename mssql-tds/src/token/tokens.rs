@@ -24,6 +24,7 @@ pub(crate) enum TokenType {
     AltRow = 0xD3,
     ColMetadata = 0x81,
     ColInfo = 0xA5,
+    DataClassification = 0xA3,
     Done = 0xFD,
     DoneProc = 0xFE,
     DoneInProc = 0xFF,
@@ -53,6 +54,7 @@ impl TryFrom<u8> for TokenType {
             0xD3 => Ok(TokenType::AltRow),
             0x81 => Ok(TokenType::ColMetadata),
             0xA5 => Ok(TokenType::ColInfo),
+            0xA3 => Ok(TokenType::DataClassification),
             0xFD => Ok(TokenType::Done),
             0xFE => Ok(TokenType::DoneProc),
             0xFF => Ok(TokenType::DoneInProc),
@@ -72,10 +74,29 @@ impl TryFrom<u8> for TokenType {
             0xED => Ok(TokenType::SSPI),
             0xA4 => Ok(TokenType::TabName),
             _ => Err(crate::error::Error::ProtocolError(format!(
-                "Unknown token type: {value:#X}"
+                "{UNKNOWN_TOKEN_PREFIX}{value:#X}"
             ))),
         }
     }
+}
+
+const UNKNOWN_TOKEN_PREFIX: &str = "Unknown token type: ";
+const NO_PARSER_PREFIX: &str = "No parser implemented for token type: ";
+
+/// The error for a known token type this client has no parser for.
+pub(crate) fn no_parser_error(token_type: &TokenType) -> crate::error::Error {
+    crate::error::Error::ProtocolError(format!(
+        "{NO_PARSER_PREFIX}{token_type:?}. This token type is not supported yet."
+    ))
+}
+
+/// Whether `error` reports a token the client could not read past: an
+/// unknown token type, or a known one without a parser. Its payload is left
+/// unread, and [MS-TDS] gives no reliable way to find where it ends, so those
+/// bytes can pass for other tokens, a final DONE among them.
+pub(crate) fn is_unreadable_token_error(error: &crate::error::Error) -> bool {
+    matches!(error, crate::error::Error::ProtocolError(message)
+        if message.starts_with(UNKNOWN_TOKEN_PREFIX) || message.starts_with(NO_PARSER_PREFIX))
 }
 
 /// A parsed TDS token.
@@ -98,7 +119,9 @@ pub(crate) enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
+    #[allow(dead_code)] // Metadata is read once it is attached to result sets.
+    DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
     ReturnStatus(ReturnStatusToken),
     ReturnValue(ReturnValueToken),
@@ -123,7 +146,9 @@ pub enum Tokens {
     SessionState(SessionStateToken),
     Sspi(SspiToken),
     Row(RowToken),
-    ColMetadata(ColMetadataToken),
+    ColMetadata(std::sync::Arc<ColMetadataToken>),
+    /// Parsed `DATACLASSIFICATION` (0xA3) metadata.
+    DataClassification(crate::token::data_classification::DataClassificationMetadata),
     Order(OrderToken),
     ReturnStatus(ReturnStatusToken),
     ReturnValue(ReturnValueToken),
@@ -149,11 +174,16 @@ impl_from_token!(FeatureExtAckToken, FeatureExtAck);
 impl_from_token!(FedAuthInfoToken, FedAuthInfo);
 impl_from_token!(SspiToken, Sspi);
 impl_from_token!(RowToken, Row);
-impl_from_token!(ColMetadataToken, ColMetadata);
 impl_from_token!(OrderToken, Order);
 impl_from_token!(ReturnStatusToken, ReturnStatus);
 impl_from_token!(ReturnValueToken, ReturnValue);
 impl_from_token!(SessionStateToken, SessionState);
+
+impl From<ColMetadataToken> for Tokens {
+    fn from(token: ColMetadataToken) -> Self {
+        Tokens::ColMetadata(std::sync::Arc::new(token))
+    }
+}
 
 impl Token for Tokens {
     fn token_type(&self) -> TokenType {
@@ -170,6 +200,7 @@ impl Token for Tokens {
             Tokens::Sspi(token) => token.token_type(),
             Tokens::Row(token) => token.token_type(),
             Tokens::ColMetadata(token) => token.token_type(),
+            Tokens::DataClassification(_) => TokenType::DataClassification,
             Tokens::Order(token) => token.token_type(),
             Tokens::ReturnStatus(token) => token.token_type(),
             Tokens::ReturnValue(token) => token.token_type(),
@@ -185,7 +216,10 @@ pub(crate) enum EnvChangeContainer {
     String(EnvChangeTokenValuePairs<String>),
     SqlCollation(EnvChangeTokenValuePairs<Option<SqlCollation>>),
     UInt32(EnvChangeTokenValuePairs<u32>),
-    RoutingType(EnvChangeTokenValuePairs<Option<RoutingInfo>>),
+    /// Boxed: routing arrives at most once per login, and inline it would be the
+    /// largest token, growing every future that holds one
+    /// (`row_fetch_futures_stay_small`).
+    RoutingType(EnvChangeTokenValuePairs<Option<Box<RoutingInfo>>>),
     BytesType(EnvChangeTokenValuePairs<Vec<u8>>),
     UInt64(EnvChangeTokenValuePairs<u64>),
 }
@@ -212,8 +246,9 @@ impl From<(u32, u32)> for EnvChangeContainer {
 
 impl From<(Option<RoutingInfo>, Option<RoutingInfo>)> for EnvChangeContainer {
     fn from(value: (Option<RoutingInfo>, Option<RoutingInfo>)) -> Self {
-        EnvChangeContainer::RoutingType(EnvChangeTokenValuePairs::<Option<RoutingInfo>>::new(
-            value.0, value.1,
+        EnvChangeContainer::RoutingType(EnvChangeTokenValuePairs::new(
+            value.0.map(Box::new),
+            value.1.map(Box::new),
         ))
     }
 }
@@ -397,6 +432,17 @@ impl SqlCollation {
     /// Returns the collation version nibble (bits 28–31).
     pub fn version(&self) -> u8 {
         (self.info >> 28) as u8
+    }
+
+    /// Returns the Windows code page this collation selects, as msodbcsql
+    /// derives it with `CodePageFromTDSCollation`: `65001` for a UTF-8
+    /// collation, else the SQL sort ID's code page, else the LCID's ANSI code
+    /// page. `None` when neither maps to a known code page.
+    ///
+    /// Unlike the encoding used to decode values, this has no Windows-1252
+    /// fallback, so callers can tell an exact code page from an unmapped one.
+    pub fn code_page(&self) -> Option<u16> {
+        crate::datatypes::sql_string::collation_code_page(*self)
     }
 
     /// Returns `true` if the `fIgnoreCase` flag is set.
@@ -934,6 +980,15 @@ impl DoneToken {
     pub fn has_count(&self) -> bool {
         self.status.contains(DoneStatus::COUNT)
     }
+
+    /// As the status of a DONE or DONEPROC, ends the response: neither MORE nor
+    /// `DONE_RPCINBATCH`, which marks an RPC that is not its batch's last
+    /// (MS-TDS 2.2.7.8), is set.
+    pub(crate) fn ends_response(&self) -> bool {
+        !self
+            .status
+            .intersects(DoneStatus::MORE | DoneStatus::RPC_IN_BATCH)
+    }
 }
 
 /// RETURNSTATUS Token - Return value from a stored procedure
@@ -1156,6 +1211,7 @@ pub(crate) enum EnvChangeTokenSubType {
     ResetConnection,
     UserInstanceName,
     Routing,
+    EnhancedRouting,
     Unknown(u8),
 }
 
@@ -1183,6 +1239,7 @@ impl TryFrom<u8> for EnvChangeTokenSubType {
             18 => EnvChangeTokenSubType::ResetConnection,
             19 => EnvChangeTokenSubType::UserInstanceName,
             20 => EnvChangeTokenSubType::Routing,
+            21 => EnvChangeTokenSubType::EnhancedRouting,
             unknown => EnvChangeTokenSubType::Unknown(unknown),
         })
     }
@@ -1211,6 +1268,7 @@ impl EnvChangeTokenSubType {
             EnvChangeTokenSubType::ResetConnection => 18,
             EnvChangeTokenSubType::UserInstanceName => 19,
             EnvChangeTokenSubType::Routing => 20,
+            EnvChangeTokenSubType::EnhancedRouting => 21,
             EnvChangeTokenSubType::Unknown(val) => *val,
         }
     }
@@ -1231,6 +1289,10 @@ mod env_change_tests {
             EnvChangeTokenSubType::try_from(20).unwrap(),
             EnvChangeTokenSubType::Routing
         ));
+        assert!(matches!(
+            EnvChangeTokenSubType::try_from(21).unwrap(),
+            EnvChangeTokenSubType::EnhancedRouting
+        ));
 
         // Test invalid values (should not panic, should return Unknown)
         assert!(matches!(
@@ -1247,6 +1309,7 @@ mod env_change_tests {
     fn test_env_change_token_subtype_as_u8() {
         assert_eq!(EnvChangeTokenSubType::Database.as_u8(), 1);
         assert_eq!(EnvChangeTokenSubType::Routing.as_u8(), 20);
+        assert_eq!(EnvChangeTokenSubType::EnhancedRouting.as_u8(), 21);
         assert_eq!(EnvChangeTokenSubType::Unknown(30).as_u8(), 30);
     }
 }
@@ -1292,6 +1355,7 @@ mod coverage_tests {
             (0xD3, TokenType::AltRow),
             (0x81, TokenType::ColMetadata),
             (0xA5, TokenType::ColInfo),
+            (0xA3, TokenType::DataClassification),
             (0xFD, TokenType::Done),
             (0xFE, TokenType::DoneProc),
             (0xFF, TokenType::DoneInProc),
@@ -1317,8 +1381,14 @@ mod coverage_tests {
 
     #[test]
     fn token_type_try_from_invalid() {
-        assert!(TokenType::try_from(0x00).is_err());
-        assert!(TokenType::try_from(0x42).is_err());
+        let zero_error = TokenType::try_from(0x00).unwrap_err();
+        let unrelated_error = TokenType::try_from(0x42).unwrap_err();
+        assert!(zero_error.to_string().contains("Unknown token type: 0x0"));
+        assert!(
+            unrelated_error
+                .to_string()
+                .contains("Unknown token type: 0x42")
+        );
     }
 
     // ── SqlCollation accessors ──
@@ -1404,6 +1474,7 @@ mod coverage_tests {
             protocol: 0,
             port: 1433,
             server: "host.example.com".into(),
+            database: None,
         };
         let container: EnvChangeContainer = (Some(routing), None).into();
         let dbg = format!("{container:?}");
@@ -1504,6 +1575,32 @@ mod coverage_tests {
         };
         assert!(!token2.has_more());
         assert!(!token2.has_error());
+    }
+
+    #[test]
+    fn done_token_ends_response_classifies_status_flags() {
+        let cases = [
+            (DoneStatus::FINAL, true),
+            (DoneStatus::COUNT, true),
+            (DoneStatus::ERROR, true),
+            (DoneStatus::ATTN, true),
+            (DoneStatus::SERVER_ERROR, true),
+            (DoneStatus::MORE, false),
+            (DoneStatus::MORE | DoneStatus::ATTN, false),
+            (DoneStatus::MORE | DoneStatus::COUNT, false),
+            (DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::COUNT, false),
+            (DoneStatus::MORE | DoneStatus::RPC_IN_BATCH, false),
+            (DoneStatus::RPC_IN_BATCH | DoneStatus::ATTN, false),
+        ];
+        for (status, expected) in cases {
+            let token = DoneToken {
+                status,
+                cur_cmd: CurrentCommand::None,
+                row_count: 0,
+            };
+            assert_eq!(token.ends_response(), expected, "status={status:?}");
+        }
     }
 
     // ── CurrentCommand::try_from ──

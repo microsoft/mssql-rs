@@ -8,6 +8,7 @@ use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::{fmt::Debug, io::Error, vec};
+use tokio::io::ReadBuf;
 
 use super::{
     sql_string::{SqlString, get_encoding_type},
@@ -193,6 +194,15 @@ const MAX_PLP_SIZE: usize = i32::MAX as usize;
 /// words), so anything longer is malformed.
 const MAX_DECIMAL_INT_PARTS: usize = 4;
 const MAX_DECIMAL_PRECISION: u8 = 38;
+
+fn sql_variant_scalar_length(data_length: u32, tds_type: TdsDataType) -> TdsResult<u8> {
+    u8::try_from(data_length).map_err(|_| {
+        crate::error::Error::ProtocolError(format!(
+            "SQL_VARIANT data length {data_length} exceeds {} for base type {tds_type:?}",
+            u8::MAX
+        ))
+    })
+}
 
 pub(crate) const fn decimal_metadata_is_valid(precision: u8, scale: u8) -> bool {
     precision > 0 && precision <= MAX_DECIMAL_PRECISION && scale <= precision
@@ -659,7 +669,7 @@ impl PlpChunkStreamReader {
     fn try_read_buffered_inner(
         &mut self,
         bytes: &[u8],
-        mut out: Option<&mut [u8]>,
+        mut out: Option<&mut ReadBuf<'_>>,
         out_len: usize,
     ) -> TdsResult<Option<(usize, usize)>> {
         let mut position = 0;
@@ -689,12 +699,12 @@ impl PlpChunkStreamReader {
                 return Ok(None);
             };
             if let Some(output) = out.as_deref_mut() {
-                let Some(target) = output.get_mut(written..written + to_read) else {
+                if output.remaining() < to_read {
                     return Err(crate::error::Error::ProtocolError(
                         "Buffered PLP output range was unavailable".to_string(),
                     ));
-                };
-                target.copy_from_slice(payload);
+                }
+                output.put_slice(payload);
             }
             position = end;
             self.chunk_remaining -= to_read;
@@ -722,9 +732,9 @@ impl PlpChunkStreamReader {
     fn try_read_buffered(
         &mut self,
         bytes: &[u8],
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<(usize, usize)>> {
-        let out_len = out.len();
+        let out_len = out.remaining();
         let mut probe = self.clone();
         if probe
             .try_read_buffered_inner(bytes, None, out_len)?
@@ -769,45 +779,53 @@ impl PlpChunkStreamReader {
         self.accept_chunk_length(chunk_len)
     }
 
-    pub(crate) async fn read_into<T>(&mut self, reader: &mut T, out: &mut [u8]) -> TdsResult<usize>
+    pub(crate) async fn read_into<T>(
+        &mut self,
+        reader: &mut T,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<usize>
     where
         T: TdsPacketReader + Send + Sync,
     {
         // Supports the msodbcsql-style cbRequest==0 pattern to consume a
         // pending terminator after all data bytes were already read.
-        if out.is_empty() {
+        if out.remaining() == 0 {
             let _ = self.ensure_active_chunk(reader).await?;
             return Ok(0);
         }
 
-        let mut written = 0;
-        while written < out.len() {
+        let initial = out.filled().len();
+        while out.remaining() > 0 {
             if !self.ensure_active_chunk(reader).await? {
                 break;
             }
 
-            let to_read = std::cmp::min(out.len() - written, self.chunk_remaining);
-            let slice = &mut out[written..written + to_read];
-            let bytes_read = reader.read_bytes(slice).await?;
+            let to_read = out.remaining().min(self.chunk_remaining);
+            // SAFETY: read_bytes_uninit only writes initialized bytes and never
+            // de-initializes any previously initialized part of the buffer.
+            let slice = unsafe { &mut out.unfilled_mut()[..to_read] };
+            let bytes_read = reader.read_bytes_uninit(slice).await?;
 
-            if to_read > 0 && bytes_read == 0 {
+            if bytes_read == 0 {
                 return Err(crate::error::Error::ProtocolError(
                     "PLP stream read made no progress while bytes were requested".to_string(),
                 ));
             }
 
+            // SAFETY: read_bytes_uninit guarantees this prefix on success.
+            unsafe { out.assume_init(bytes_read) };
+            out.advance(bytes_read);
             self.chunk_remaining -= bytes_read;
             self.total_read += bytes_read;
-            written += bytes_read;
         }
 
         // If we ended exactly on a chunk boundary after filling caller buffer,
         // consume a pending zero-length terminator now to align with msodbcsql.
-        if written == out.len() && self.chunk_remaining == 0 && !self.reached_end {
+        if out.remaining() == 0 && self.chunk_remaining == 0 && !self.reached_end {
             let _ = self.ensure_active_chunk(reader).await?;
         }
 
-        Ok(written)
+        Ok(out.filled().len() - initial)
     }
 
     pub(crate) async fn skip_to_end<T>(&mut self, reader: &mut T) -> TdsResult<()>
@@ -851,7 +869,7 @@ impl PlpChunkStreamReader {
 ///     Some(mut s) => {
 ///         let mut buf = [0u8; 4096];
 ///         while !s.reached_end() {
-///             let n = s.read_into(&mut tds_reader, &mut buf).await?;
+///             let n = s.read_into(&mut tds_reader, &mut ReadBuf::new(&mut buf)).await?;
 ///             // use s.plp_type() and s.collation() for type/encoding decisions
 ///         }
 ///     }
@@ -933,7 +951,7 @@ impl PlpColumnStream {
     pub(crate) fn try_read_buffered(
         &mut self,
         bytes: &[u8],
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<(usize, usize)>> {
         self.inner.try_read_buffered(bytes, out)
     }
@@ -965,7 +983,11 @@ impl PlpColumnStream {
     }
 
     /// Incrementally reads PLP payload bytes into `out`.
-    pub(crate) async fn read_into<T>(&mut self, reader: &mut T, out: &mut [u8]) -> TdsResult<usize>
+    pub(crate) async fn read_into<T>(
+        &mut self,
+        reader: &mut T,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<usize>
     where
         T: TdsPacketReader + Send + Sync,
     {
@@ -1885,8 +1907,14 @@ impl GenericDecoder {
             _ => {
                 // If the type is not a fixed length type, we should not reach here.
                 match tds_type {
-                    TdsDataType::Guid => Self::read_guid(reader, data_length as u8).await,
-                    TdsDataType::DateN => Self::read_daten(reader, data_length as u8).await,
+                    TdsDataType::Guid => {
+                        Self::read_guid(reader, sql_variant_scalar_length(data_length, tds_type)?)
+                            .await
+                    }
+                    TdsDataType::DateN => {
+                        Self::read_daten(reader, sql_variant_scalar_length(data_length, tds_type)?)
+                            .await
+                    }
                     _ => Err(crate::error::Error::ProtocolError(format!(
                         "For 0 byte property, only Guid and DateN are expected, but got: {tds_type:?}"
                     ))),
@@ -1905,17 +1933,15 @@ impl GenericDecoder {
         T: TdsPacketReader + Send + Sync,
     {
         let scale = read_sync_first!(reader, try_read_byte, read_byte);
+        let data_length = sql_variant_scalar_length(data_length, tds_type)?;
         Ok(match tds_type {
             TdsDataType::TimeN => {
-                let time_nanos = self.read_time(reader, data_length as u8, scale).await?;
+                let time_nanos = self.read_time(reader, data_length, scale).await?;
                 ColumnValues::Time(time_nanos)
             }
-            TdsDataType::DateTime2N => {
-                self.read_datetime2(reader, data_length as u8, scale)
-                    .await?
-            }
+            TdsDataType::DateTime2N => self.read_datetime2(reader, data_length, scale).await?,
             TdsDataType::DateTimeOffsetN => {
-                self.read_datetime_offset(reader, data_length as u8, scale)
+                self.read_datetime_offset(reader, data_length, scale)
                     .await?
             }
             _ => {
@@ -3063,20 +3089,16 @@ impl SqlTypeDecode for GenericDecoder {
                 }
             }?,
             TdsDataType::Image => {
+                // Only a zero text-pointer length means NULL. A present pointer
+                // with zero data bytes is empty, as in the TEXT/NTEXT branch.
                 let text_ptr_len = read_sync_first!(reader, try_read_byte, read_byte) as usize;
-
-                let length = if text_ptr_len > 0 {
+                if text_ptr_len == 0 {
+                    ColumnValues::Null
+                } else {
                     const TIMESTAMP_BYTE_COUNT: usize = 8;
                     reader.skip_bytes(text_ptr_len).await?;
                     reader.skip_bytes(TIMESTAMP_BYTE_COUNT).await?;
-                    read_sync_first!(reader, try_read_uint32, read_uint32) as usize
-                } else {
-                    0
-                };
-
-                if length == 0 {
-                    ColumnValues::Null
-                } else {
+                    let length = read_sync_first!(reader, try_read_uint32, read_uint32) as usize;
                     if length > MAX_ALLOC_SIZE {
                         return Err(crate::error::Error::ProtocolError(format!(
                             "Image length {length} exceeds maximum allowed size of {MAX_ALLOC_SIZE} bytes"
@@ -3366,7 +3388,7 @@ impl DecimalParts {
     /// Create a DecimalParts from a decimal string using BigDecimal.
     ///
     /// Supports SQL Server's full 38-digit precision using arbitrary-precision arithmetic.
-    /// More efficient and robust than manual parsing.
+    /// Rejects inputs with more fractional digits than `scale`.
     ///
     /// # Arguments
     /// * `s` - String like "123.45", "-0.01", "99999999999999999999999999999999999999"
@@ -3376,8 +3398,18 @@ impl DecimalParts {
     /// # Returns
     /// DecimalParts or Error if parsing fails or precision/scale validation fails
     pub fn from_string(s: &str, precision: u8, scale: u8) -> TdsResult<Self> {
+        Self::parse_string(s, precision, scale, false)
+    }
+
+    /// Parses at the destination scale, rounding ties away from zero as SQL Server
+    /// does for DECIMAL/NUMERIC conversions. Precision is checked after rounding.
+    pub fn from_string_rounded(s: &str, precision: u8, scale: u8) -> TdsResult<Self> {
+        Self::parse_string(s, precision, scale, true)
+    }
+
+    fn parse_string(s: &str, precision: u8, scale: u8, round: bool) -> TdsResult<Self> {
         use bigdecimal::num_bigint::{BigInt, Sign};
-        use bigdecimal::{BigDecimal, Zero};
+        use bigdecimal::{BigDecimal, RoundingMode, Zero};
         use std::str::FromStr;
 
         let trimmed = s.trim();
@@ -3397,7 +3429,7 @@ impl DecimalParts {
         // Check if input has more fractional digits than target scale
         // Get the scale of the input decimal
         let input_scale = decimal.fractional_digit_count();
-        if input_scale > scale as i64 {
+        if !round && input_scale > scale as i64 {
             return Err(crate::error::Error::TypeConversionError(format!(
                 "Input decimal scale {} exceeds target scale {}",
                 input_scale, scale
@@ -3418,7 +3450,7 @@ impl DecimalParts {
         let scaled = abs_decimal * scale_factor;
 
         // Round to nearest integer
-        let rounded = scaled.round(0);
+        let rounded = scaled.with_scale_round(0, RoundingMode::HalfUp);
 
         // Extract as BigInt, handling any remaining exponent
         let (bigint, exponent) = rounded.into_bigint_and_exponent();
@@ -3687,9 +3719,9 @@ where
         TdsDataType::NumericN | TdsDataType::DecimalN => {
             let precision = read_sync_first!(reader, try_read_byte, read_byte);
             let scale = read_sync_first!(reader, try_read_byte, read_byte);
+            let data_length = sql_variant_scalar_length(data_length, tds_type)?;
             let decimal_parts =
-                GenericDecoder::read_decimal_data(reader, data_length as u8, precision, scale)
-                    .await?;
+                GenericDecoder::read_decimal_data(reader, data_length, precision, scale).await?;
 
             if matches!(tds_type, TdsDataType::NumericN) {
                 match decimal_parts {
@@ -3759,6 +3791,16 @@ mod test {
         },
         sqldatatypes::TdsDataType,
     };
+    use tokio::io::ReadBuf;
+
+    fn legacy_lob_wire(payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![16u8];
+        wire.extend_from_slice(&[0u8; 16]); // textptr
+        wire.extend_from_slice(&[0u8; 8]); // timestamp
+        wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        wire.extend_from_slice(payload);
+        wire
+    }
 
     #[test]
     fn test_f64_conversion() {
@@ -3815,7 +3857,9 @@ mod test {
 
         let mut out = [0_u8; 4];
         assert_eq!(
-            stream.try_read_buffered(&first, &mut out).unwrap(),
+            stream
+                .try_read_buffered(&first, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((8, 4))
         );
         assert_eq!(out, [0, 1, 2, 3]);
@@ -3824,13 +3868,17 @@ mod test {
 
         let remaining = &first[8..];
         assert_eq!(
-            stream.try_read_buffered(remaining, &mut out).unwrap(),
+            stream
+                .try_read_buffered(remaining, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((4, 4))
         );
         assert_eq!(out, [4, 5, 6, 7]);
 
         assert_eq!(
-            stream.try_read_buffered(&remaining[4..], &mut out).unwrap(),
+            stream
+                .try_read_buffered(&remaining[4..], &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((6, 2))
         );
         assert_eq!(&out[..2], &[8, 9]);
@@ -3845,14 +3893,21 @@ mod test {
         bytes.extend([1, 2]);
         let mut out = [0_u8; 4];
 
-        assert_eq!(stream.try_read_buffered(&bytes, &mut out).unwrap(), None);
+        assert_eq!(
+            stream
+                .try_read_buffered(&bytes, &mut ReadBuf::new(&mut out))
+                .unwrap(),
+            None
+        );
         assert_eq!(stream.total_read(), 0);
         assert!(!stream.reached_end());
 
         bytes.extend([3, 4]);
         bytes.extend(0_u32.to_le_bytes());
         assert_eq!(
-            stream.try_read_buffered(&bytes, &mut out).unwrap(),
+            stream
+                .try_read_buffered(&bytes, &mut ReadBuf::new(&mut out))
+                .unwrap(),
             Some((12, 4))
         );
         assert_eq!(out, [1, 2, 3, 4]);
@@ -4340,6 +4395,83 @@ mod test {
         assert!(result.is_err());
         let error_msg = format!("{:?}", result.unwrap_err());
         assert!(error_msg.contains("scale") && error_msg.contains("exceeds"));
+    }
+
+    #[test]
+    fn test_from_string_rounded_destination_scale() {
+        for (input, scale, expected) in [
+            ("123.456", 2, "123.46"),
+            ("123.455", 2, "123.46"),
+            ("123.454", 2, "123.45"),
+            ("-123.456", 2, "-123.46"),
+            ("-123.455", 2, "-123.46"),
+            ("-123.454", 2, "-123.45"),
+            ("2.5", 0, "3"),
+            ("-2.5", 0, "-3"),
+            ("2.49", 0, "2"),
+            ("-2.49", 0, "-2"),
+            ("99.995", 2, "100.00"),
+            ("1.23000", 2, "1.23"),
+            ("1.23", 2, "1.23"),
+            ("1.2", 4, "1.2000"),
+            ("1E+2", 2, "100.00"),
+            ("5E-3", 2, "0.01"),
+            ("-5E-3", 2, "-0.01"),
+            ("0.000", 2, "0.00"),
+            ("-0.000", 2, "-0.00"),
+            ("-0.004", 2, "-0.00"),
+        ] {
+            let parts = DecimalParts::from_string_rounded(input, 10, scale).unwrap();
+            assert_eq!(parts.to_string(), expected, "{input}");
+            assert_eq!(parts.scale, scale);
+        }
+    }
+
+    #[test]
+    fn test_from_string_rounded_full_precision() {
+        for (input, scale, expected) in [
+            (
+                "123456789012345678901234567890123456.785",
+                2,
+                "123456789012345678901234567890123456.79",
+            ),
+            (
+                "-123456789012345678901234567890123456.785",
+                2,
+                "-123456789012345678901234567890123456.79",
+            ),
+            (
+                "99999999999999999999999999999999999999.4",
+                0,
+                "99999999999999999999999999999999999999",
+            ),
+            (
+                "0.999999999999999999999999999999999999994",
+                38,
+                "0.99999999999999999999999999999999999999",
+            ),
+        ] {
+            let parts = DecimalParts::from_string_rounded(input, 38, scale).unwrap();
+            assert_eq!(parts.to_string(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_from_string_rounded_precision_overflow() {
+        for (input, precision, scale) in [
+            ("999.995", 5, 2),
+            ("-999.995", 5, 2),
+            ("99999999999999999999999999999999999999.5", 38, 0),
+            ("0.999999999999999999999999999999999999995", 38, 38),
+        ] {
+            let error = DecimalParts::from_string_rounded(input, precision, scale).unwrap_err();
+            assert!(
+                error.to_string().contains("exceeds target precision"),
+                "{input}"
+            );
+        }
+        assert!(DecimalParts::from_string_rounded("NaN", 10, 2).is_err());
+        assert!(DecimalParts::from_string_rounded("Infinity", 10, 2).is_err());
     }
 
     #[test]
@@ -4854,6 +4986,7 @@ mod test {
     }
 
     mod decode_into_tests {
+        use tokio::io::ReadBuf;
 
         use byteorder::{ByteOrder, LittleEndian};
         use std::borrow::Cow;
@@ -6053,16 +6186,25 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 2];
-            let n1 = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n1 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n1, 2);
             assert_eq!(&out, b"ab");
 
-            let n2 = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n2 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n2, 2);
             assert_eq!(&out, b"cd");
 
             let mut out_last = [0u8; 2];
-            let n3 = stream.read_into(&mut reader, &mut out_last).await.unwrap();
+            let n3 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out_last))
+                .await
+                .unwrap();
             assert_eq!(n3, 1);
             assert_eq!(out_last[0], b'e');
             assert_eq!(stream.total_read(), 5);
@@ -6070,7 +6212,10 @@ mod test {
 
             // cbRequest == 0 style call should consume pending terminator.
             let mut empty: [u8; 0] = [];
-            let n4 = stream.read_into(&mut reader, &mut empty).await.unwrap();
+            let n4 = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut empty))
+                .await
+                .unwrap();
             assert_eq!(n4, 0);
             assert!(stream.reached_end());
         }
@@ -6092,7 +6237,10 @@ mod test {
                 .expect("not null");
 
             let mut one = [0u8; 1];
-            let n = stream.read_into(&mut reader, &mut one).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut one))
+                .await
+                .unwrap();
             assert_eq!(n, 1);
             assert_eq!(one[0], b'a');
 
@@ -6116,7 +6264,10 @@ mod test {
                 .expect("not null");
 
             let mut partial = [0u8; 3];
-            let n = stream.read_into(&mut reader, &mut partial).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut partial))
+                .await
+                .unwrap();
             assert_eq!(n, 3);
             assert_eq!(&partial, b"012");
             assert!(!stream.reached_end());
@@ -6143,7 +6294,10 @@ mod test {
             let mut collected = Vec::new();
             let mut chunk = [0u8; 4];
             loop {
-                let n = stream.read_into(&mut reader, &mut chunk).await.unwrap();
+                let n = stream
+                    .read_into(&mut reader, &mut ReadBuf::new(&mut chunk))
+                    .await
+                    .unwrap();
                 if n == 0 {
                     break;
                 }
@@ -6310,7 +6464,7 @@ mod test {
             bytes.extend(0u32.to_le_bytes());
             let mut out = [0u8; 2];
             let err = stream
-                .try_read_buffered_inner(&bytes, Some(&mut out), 4)
+                .try_read_buffered_inner(&bytes, Some(&mut ReadBuf::new(&mut out)), 4)
                 .unwrap_err();
             assert!(matches!(err, crate::error::Error::ProtocolError(_)));
         }
@@ -6323,7 +6477,7 @@ mod test {
             let mut out = [0u8; 4];
             assert_eq!(
                 stream
-                    .try_read_buffered_inner(&bytes, Some(&mut out), 4)
+                    .try_read_buffered_inner(&bytes, Some(&mut ReadBuf::new(&mut out)), 4)
                     .unwrap(),
                 None
             );
@@ -6411,7 +6565,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::BigVarBinary);
             let mut out = vec![0u8; payload.len()];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, payload.len());
             assert_eq!(&out, payload);
             assert!(stream.reached_end());
@@ -6428,7 +6585,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::NVarChar);
             let mut out = vec![0u8; 2];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 2);
             assert!(stream.reached_end());
         }
@@ -6455,7 +6615,10 @@ mod test {
             assert_eq!(stream.plp_type(), PartialLengthType::BigVarChar);
             assert!(stream.collation().is_some());
             let mut out = vec![0u8; 5];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 5);
             assert_eq!(&out, b"hello");
             assert!(stream.reached_end());
@@ -6487,7 +6650,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::Json);
             let mut out = vec![0u8; 2];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 2);
             assert!(stream.reached_end());
         }
@@ -6503,7 +6669,10 @@ mod test {
                 .unwrap();
             assert_eq!(stream.plp_type(), PartialLengthType::Udt);
             let mut out = vec![0u8; 3];
-            let n = stream.read_into(&mut reader, &mut out).await.unwrap();
+            let n = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap();
             assert_eq!(n, 3);
             assert!(stream.reached_end());
         }
@@ -6572,7 +6741,10 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 1];
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("PLP chunk exceeds declared length"),
@@ -6595,7 +6767,10 @@ mod test {
                 .expect("not null");
 
             let mut out = [0u8; 4];
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string()
                     .contains("PLP stream ended before declared length was reached"),
@@ -6619,10 +6794,13 @@ mod test {
             let mut total = 0usize;
             let mut out = [0u8; 1];
             loop {
-                let read = stream.read_into(&mut reader, &mut out).await.expect(
-                    "streaming past the removed chunk-count cap must not fail: a chunk count \
+                let read = stream
+                    .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                    .await
+                    .expect(
+                        "streaming past the removed chunk-count cap must not fail: a chunk count \
                      limit rejects large LOBs that the protocol allows",
-                );
+                    );
                 if read == 0 {
                     break;
                 }
@@ -6643,7 +6821,10 @@ mod test {
             let mut reader = ByteReader::new(vec![1, 0, 0, 0]);
             let mut out = [0u8; 1];
 
-            let err = stream.read_into(&mut reader, &mut out).await.unwrap_err();
+            let err = stream
+                .read_into(&mut reader, &mut ReadBuf::new(&mut out))
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string().contains("PLP accumulated size"),
                 "unexpected error: {err}"
@@ -6904,6 +7085,104 @@ mod test {
         }
 
         // ── SQL_VARIANT tests ──────────────────────────────────────────
+
+        #[tokio::test]
+        async fn ssvariant_valid_lengths_preserve_following_field() {
+            let cases: [(TdsDataType, &[u8], usize); 15] = [
+                (TdsDataType::Guid, &[], 16),
+                (TdsDataType::DateN, &[], 3),
+                (TdsDataType::TimeN, &[0], 3),
+                (TdsDataType::TimeN, &[4], 4),
+                (TdsDataType::TimeN, &[7], 5),
+                (TdsDataType::DateTime2N, &[0], 6),
+                (TdsDataType::DateTime2N, &[4], 7),
+                (TdsDataType::DateTime2N, &[7], 8),
+                (TdsDataType::DateTimeOffsetN, &[0], 8),
+                (TdsDataType::DateTimeOffsetN, &[4], 9),
+                (TdsDataType::DateTimeOffsetN, &[7], 10),
+                (TdsDataType::NumericN, &[18, 0], 5),
+                (TdsDataType::DecimalN, &[38, 0], 17),
+                (TdsDataType::BigVarBinary, &[0, 1], 256),
+                (TdsDataType::NVarChar, &[0, 0, 0, 0, 0, 0, 1], 256),
+            ];
+            let md = ssvariant_metadata();
+            let decoder = GenericDecoder::default();
+            let trailing = 0x5A5A_5A5Ai32;
+
+            for (base, properties, data_length) in cases {
+                let mut wire = ((data_length + 2 + properties.len()) as u32)
+                    .to_le_bytes()
+                    .to_vec();
+                wire.extend_from_slice(&[base as u8, properties.len() as u8]);
+                wire.extend_from_slice(properties);
+                wire.resize(wire.len() + data_length, 1);
+                let expected = assert_decode_equivalence(wire.clone(), &md).await;
+                assert_ne!(expected, ColumnValues::Null, "{base:?}");
+                wire.extend_from_slice(&trailing.to_le_bytes());
+
+                for buffered in [false, true] {
+                    let mut reader = if buffered {
+                        ByteReader::new(wire.clone())
+                    } else {
+                        ByteReader::new_unbuffered(wire.clone())
+                    };
+                    assert_eq!(decoder.decode(&mut reader, &md).await.unwrap(), expected);
+                    assert_eq!(reader.read_int32().await.unwrap(), trailing, "{base:?}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn ssvariant_scalar_lengths_do_not_wrap() {
+            let cases: [(TdsDataType, &[u8], u32); 10] = [
+                (TdsDataType::NumericN, &[18, 0], 65539),
+                (TdsDataType::NumericN, &[18, 0], 256),
+                (TdsDataType::DecimalN, &[18, 0], 261),
+                (TdsDataType::Guid, &[], 272),
+                (TdsDataType::DateN, &[], 256),
+                (TdsDataType::DateN, &[], 259),
+                (TdsDataType::TimeN, &[7], 256),
+                (TdsDataType::TimeN, &[7], 261),
+                (TdsDataType::DateTime2N, &[7], 264),
+                (TdsDataType::DateTimeOffsetN, &[7], 266),
+            ];
+            let decoder = GenericDecoder::default();
+            let md = ssvariant_metadata();
+            let trailing = 0x5A5A_5A5Ai32;
+
+            for (base, properties, data_length) in cases {
+                let mut wire = (data_length + 2 + properties.len() as u32)
+                    .to_le_bytes()
+                    .to_vec();
+                wire.extend_from_slice(&[base as u8, properties.len() as u8]);
+                wire.extend_from_slice(properties);
+                let payload = vec![1; data_length as usize];
+                wire.extend_from_slice(&payload);
+                wire.extend_from_slice(&trailing.to_le_bytes());
+                let mut writer_reader = ByteReader::new_unbuffered(wire.clone());
+                let mut writer = DefaultRowWriter::new(1);
+                assert!(matches!(
+                    decoder
+                        .decode_into(&mut writer_reader, &md, 0, &mut writer)
+                        .await,
+                    Err(crate::error::Error::ProtocolError(_))
+                ));
+                assert!(writer.take_row().is_empty());
+                let mut reader = ByteReader::new(wire);
+
+                let result = decoder.decode(&mut reader, &md).await;
+                assert!(
+                    matches!(&result, Err(crate::error::Error::ProtocolError(message))
+                        if message.contains(&format!("data length {data_length}"))
+                            && message.contains(&format!("{base:?}"))),
+                    "{base:?}, data length {data_length}: {result:?}"
+                );
+                let mut unread = vec![0; payload.len()];
+                reader.read_bytes(&mut unread).await.unwrap();
+                assert_eq!(unread, payload, "{base:?}, data length {data_length}");
+                assert_eq!(reader.read_int32().await.unwrap(), trailing);
+            }
+        }
 
         #[tokio::test]
         async fn ssvariant_length_underflow() {
@@ -7225,6 +7504,19 @@ mod test {
             }
         }
 
+        #[tokio::test]
+        async fn time_scale_7() {
+            let md = scale_metadata(TdsDataType::TimeN, 5, 7);
+            let buf = vec![5, 1, 0, 0, 0, 0]; // length + one 100-ns tick
+            match assert_decode_equivalence(buf, &md).await {
+                ColumnValues::Time(t) => {
+                    assert_eq!(t.time_nanoseconds, 1);
+                    assert_eq!(t.scale, 7);
+                }
+                other => panic!("expected Time, got {other:?}"),
+            }
+        }
+
         // ── DateTime2 / DateTimeOffset error paths ─────────────────────
 
         #[tokio::test]
@@ -7355,6 +7647,31 @@ mod test {
         // ── BigBinary empty ────────────────────────────────────────────
 
         #[tokio::test]
+        async fn ntext_with_text_pointer_and_zero_length_is_empty_not_null() {
+            let md = varlen_metadata(TdsDataType::NText, 0x7FFFFFFF);
+            let value = assert_decode_equivalence(super::legacy_lob_wire(&[]), &md).await;
+            let ColumnValues::String(value) = value else {
+                panic!("empty NTEXT must decode as a string, got {value:?}");
+            };
+            assert!(value.to_utf8_string().is_empty());
+        }
+
+        #[tokio::test]
+        async fn text_with_text_pointer_and_zero_length_is_empty_not_null() {
+            let mut md = varlen_metadata(TdsDataType::Text, 0x7FFFFFFF);
+            md.type_info.type_info_variant = TypeInfoVariant::VarLenString(
+                VariableLengthTypes::Text,
+                0x7FFFFFFF,
+                Some(SqlCollation::default()),
+            );
+            let value = assert_decode_equivalence(super::legacy_lob_wire(&[]), &md).await;
+            let ColumnValues::String(value) = value else {
+                panic!("empty TEXT must decode as a string, got {value:?}");
+            };
+            assert!(value.to_utf8_string().is_empty());
+        }
+
+        #[tokio::test]
         async fn bigbinary_empty() {
             let md = varlen_metadata(TdsDataType::BigBinary, 100);
             let val = assert_decode_equivalence(vec![0x00, 0x00], &md).await;
@@ -7404,7 +7721,9 @@ mod test {
         use crate::datatypes::sql_json::SqlJson;
         use crate::datatypes::sql_string::EncodingType;
         use crate::datatypes::sql_vector::SqlVector;
-        use crate::datatypes::sqldatatypes::{PartialLengthType, TdsDataType};
+        use crate::datatypes::sqldatatypes::{
+            PartialLengthType, TdsDataType, TypeInfoVariant, VariableLengthTypes,
+        };
         use crate::query::metadata::ColumnMetadata;
         use crate::token::tokens::SqlCollation;
         use std::borrow::Cow;
@@ -7687,6 +8006,35 @@ mod test {
             );
         }
 
+        /// AB#49220: a present text pointer with a zero data length is an empty
+        /// value, not NULL.
+        #[tokio::test]
+        async fn image_with_text_pointer_and_zero_length_is_empty_not_null() {
+            let md = varlen_metadata(TdsDataType::Image, 0x7FFFFFFF);
+            assert_eq!(
+                decode_generic(super::legacy_lob_wire(&[]), &md, true).await,
+                vec![Event::OwnedBytes(Vec::new())]
+            );
+        }
+
+        #[tokio::test]
+        async fn image_null_text_pointer_is_null() {
+            let md = varlen_metadata(TdsDataType::Image, 0x7FFFFFFF);
+            assert_eq!(
+                decode_generic(vec![0u8], &md, true).await,
+                vec![Event::Null]
+            );
+        }
+
+        #[tokio::test]
+        async fn image_with_payload_returns_its_bytes() {
+            let md = varlen_metadata(TdsDataType::Image, 0x7FFFFFFF);
+            assert_eq!(
+                decode_generic(super::legacy_lob_wire(&[1, 2, 3]), &md, true).await,
+                vec![Event::OwnedBytes(vec![1, 2, 3])]
+            );
+        }
+
         // ---------------------------------------------------------------
         // Strings — raw wire bytes are handed over without transcoding
         // ---------------------------------------------------------------
@@ -7738,14 +8086,32 @@ mod test {
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            let mut wire = vec![16u8];
-            wire.extend_from_slice(&[0u8; 16]); // textptr
-            wire.extend_from_slice(&[0u8; 8]); // timestamp
-            wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            wire.extend_from_slice(&payload);
             assert_eq!(
-                decode_string(wire, &md, true).await,
+                decode_string(super::legacy_lob_wire(&payload), &md, true).await,
                 vec![Event::OwnedString(payload)]
+            );
+        }
+
+        #[tokio::test]
+        async fn ntext_with_text_pointer_and_zero_length_is_empty_not_null() {
+            let md = varlen_metadata(TdsDataType::NText, 0x7FFFFFFF);
+            assert_eq!(
+                decode_string(super::legacy_lob_wire(&[]), &md, true).await,
+                vec![Event::OwnedString(Vec::new())]
+            );
+        }
+
+        #[tokio::test]
+        async fn text_with_text_pointer_and_zero_length_is_empty_not_null() {
+            let mut md = varlen_metadata(TdsDataType::Text, 0x7FFFFFFF);
+            md.type_info.type_info_variant = TypeInfoVariant::VarLenString(
+                VariableLengthTypes::Text,
+                0x7FFFFFFF,
+                Some(SqlCollation::default()),
+            );
+            assert_eq!(
+                decode_string(super::legacy_lob_wire(&[]), &md, true).await,
+                vec![Event::OwnedString(Vec::new())]
             );
         }
 

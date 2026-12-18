@@ -3,22 +3,24 @@
 
 //! SQLGetData implementation with incremental row materialization.
 
-use tracing::{debug, error};
+use tokio::io::ReadBuf;
+use tracing::{debug, error, trace};
 
 use std::sync::MutexGuard;
 
 use super::odbc_types::{
     SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DEFAULT, SQL_C_DOUBLE, SQL_C_FLOAT, SQL_C_GUID,
-    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SSHORT,
-    SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
+    SQL_C_SBIGINT, SQL_C_SLONG, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_SS_VECTOR,
+    SQL_C_SSHORT, SQL_C_TYPE_DATE, SQL_C_TYPE_TIMESTAMP, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_ERROR,
     SQL_INVALID_HANDLE, SQL_NO_DATA, SQL_NO_TOTAL, SQL_NULL_DATA, SQL_SUCCESS,
     SQL_SUCCESS_WITH_INFO, SqlDateStruct, SqlGuid, SqlHandle, SqlLen, SqlPointer, SqlReturn,
     SqlSmallInt, SqlSsTime2Struct, SqlSsTimestampoffsetStruct, SqlTimestampStruct, SqlUSmallInt,
 };
 use super::sqlstate::*;
 use crate::api::describe_col::odbc_sql_type;
-use crate::api::exec_common::release_busy_if_row_exhausted;
-use crate::api::fetch_scroll::element_stride;
+use crate::api::exec_common::post_claim_error;
+use crate::api::exec_common::{finish_cancelled_cursor, release_busy_if_row_exhausted};
+use crate::api::fetch_scroll::{element_stride, typed_plp_chunk_fits};
 use crate::api::odbc_types::SqlWChar;
 use crate::api::type_rules::{canonical_c_type, is_valid_c_type, resolve_default_c_type};
 use crate::api::util::{
@@ -26,29 +28,36 @@ use crate::api::util::{
     write_if_some,
 };
 use crate::error::{free_errors, post_sql_error};
-use crate::handles::stmt::{ActivePlpStream, STMT_STATE_CURSOR_OPEN, StmtState};
+use crate::handles::stmt::{ActivePlpStream, CapturedPlpWire, STMT_STATE_CURSOR_OPEN, StmtState};
+use crate::handles::wire::{ClaimPolicy, LeaseReturn, WireOwner};
 use crate::handles::{HandleType, OdbcVersion, StmtHandle, handle_from_raw};
 use mssql_tds::connection::tds_client::{CursorColumn, CursorPoll, PlpChunk};
 use mssql_tds::core::TdsResult;
 use mssql_tds::encoding_rs;
 
+use crate::conversion::client_encoding::ClientEncoding;
 use crate::conversion::error::{ConvError, ConvOk};
 use crate::conversion::fetch_convert::{
-    convert_datetime_c, convert_float_c, convert_guid_c, convert_integer_c, date_parts,
+    TextOutput, convert_datetime_c, convert_float_c, convert_guid_c, convert_integer_c, date_parts,
     datetime2_parts, datetimeoffset_parts, extract_datetime_parts, format_datetime_parts,
-    is_float_c_target, is_integer_c_target, is_typed_c_target, money_scaled, sql_string_to_text,
-    time_parts,
+    is_float_c_target, is_integer_c_target, is_typed_c_target, money_scaled, time_parts,
 };
 use mssql_tds::datatypes::column_values::ColumnValues;
 use mssql_tds::datatypes::decoder::DECIMAL_STR_LEN;
-use mssql_tds::datatypes::sql_string::{EncodingType, ResolvedDecoder, ResolvedEncoding};
+use mssql_tds::datatypes::sql_string::{
+    EncodingType, ResolvedDecoder, ResolvedEncoding, SqlString,
+};
+use mssql_tds::datatypes::sqldatatypes::TdsDataType;
 use mssql_tds::query::metadata::PlpEncoding;
+use mssql_tds::token::tokens::SqlCollation;
 
 /// Maximum speculative PLP read-ahead retained by one `SQLGetData` stream.
 ///
 /// Larger tails remain on the wire so one call cannot allocate in proportion
 /// to an arbitrarily large MAX value.
 const MAX_PLP_PREFETCH_BYTES: usize = 64 * 1024;
+
+const TYPED_PLP_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Implements SQLGetData for current-row retrieval.
 ///
@@ -73,26 +82,29 @@ pub(crate) unsafe fn sql_get_data(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        column_number,
-        target_type,
-        ?target_value_ptr,
-        buffer_length,
-        ?strlen_or_ind_ptr,
-        "SQLGetData called",
-    );
-
-    crate::ffi_entry!("SQLGetData", unsafe {
-        sql_get_data_impl(
-            statement_handle,
+    crate::ffi_entry!(
+        "SQLGetData",
+        statement_handle,
+        debug!(
+            ?statement_handle,
             column_number,
             target_type,
-            target_value_ptr,
+            ?target_value_ptr,
             buffer_length,
-            strlen_or_ind_ptr,
-        )
-    })
+            ?strlen_or_ind_ptr,
+            "SQLGetData called",
+        ),
+        unsafe {
+            sql_get_data_impl(
+                statement_handle,
+                column_number,
+                target_type,
+                target_value_ptr,
+                buffer_length,
+                strlen_or_ind_ptr,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -142,28 +154,40 @@ fn sql_get_data_safe(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
+    let operation = match stmt.begin_operation() {
+        Ok(operation) => operation,
+        Err(rc) => return rc,
+    };
+    let rc = sql_get_data_operation(
+        statement_handle,
+        stmt,
+        column_number,
+        target_type,
+        target_value_ptr,
+        buffer_length,
+        strlen_or_ind_ptr,
+    );
+    super::exec_common::finish_operation(operation, stmt, statement_handle, rc)
+}
+
+fn sql_get_data_operation(
+    statement_handle: SqlHandle,
+    stmt: &StmtHandle,
+    column_number: SqlUSmallInt,
+    target_type: SqlSmallInt,
+    target_value_ptr: SqlPointer,
+    buffer_length: SqlLen,
+    strlen_or_ind_ptr: *mut SqlLen,
+) -> SqlReturn {
     debug_assert!(
         buffer_length >= 0,
         "SQLGetData: DM should reject negative buffer_length (HY090)"
     );
 
     // The declared ODBC version selects the SQL_C_DEFAULT table, so it is only
-    // read for a defaulted retrieval — and before the STMT lock, to preserve
-    // parent-before-child lock ordering (the same order as `bind_param.rs`,
-    // `catalog.rs`, and `fetch_scroll.rs`). Gating costs nothing here, unlike
-    // on the fetch path: the placeholder arrives as a scalar argument rather
-    // than having to be read out of the bindings first, so there is no
-    // lock-order inversion to avoid.
-    let default_odbc_version = if target_type == SQL_C_DEFAULT {
-        let env = stmt.parent_dbc().parent_env();
-        let Ok(env_state) = env.inner.lock() else {
-            error!("SQLGetData: env mutex poisoned");
-            return SQL_ERROR;
-        };
-        Some(env_state.odbc_version)
-    } else {
-        None
-    };
+    // needed for a defaulted retrieval.
+    let default_odbc_version =
+        (target_type == SQL_C_DEFAULT).then(|| stmt.parent_dbc().odbc_version());
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLGetData: stmt mutex poisoned");
@@ -171,9 +195,14 @@ fn sql_get_data_safe(
     };
 
     free_errors(&mut stmt_state);
+    let text_output = stmt_state.text_output;
 
     if !stmt_state.has_state(STMT_STATE_CURSOR_OPEN) {
         post_diag(&mut stmt_state, ERR_INVALID_CURSOR_STATE);
+        return SQL_ERROR;
+    }
+    if stmt_state.error_result {
+        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
         return SQL_ERROR;
     }
 
@@ -213,10 +242,37 @@ fn sql_get_data_safe(
     // Resolved once, ahead of every dispatch below, so the captured, PLP, and
     // continuation paths all see a concrete C type and cannot disagree about
     // what the placeholder meant for this column.
+    let requested_type = target_type;
     let target_type = match default_odbc_version {
         Some(version) => resolve_default_target(&stmt_state, col_index, version, buffer_length),
         None => target_type,
     };
+
+    if stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .is_some_and(|meta| meta.data_type == TdsDataType::Json)
+        && !matches!(target_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY)
+    {
+        post_diag(
+            &mut stmt_state,
+            crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+        );
+        return SQL_ERROR;
+    }
+    // msodbcsql makes these checks on the requested C type (`sqlcdata.cpp:269`,
+    // `:521`), so a `SQL_C_DEFAULT` request skips them: a NULL then returns
+    // `SQL_NULL_DATA`, and an undersized value fails in the conversion.
+    if let Some(diagnostic) = stmt_state
+        .column_metadata
+        .get(col_index - 1)
+        .and_then(|meta| {
+            crate::conversion::vector::column_target_error(meta, requested_type, buffer_length)
+        })
+    {
+        post_diag(&mut stmt_state, diagnostic);
+        return SQL_ERROR;
+    }
 
     // Continuation: app is calling SQLGetData again on the same PLP column to
     // get the next chunk from the active wire stream.
@@ -225,12 +281,13 @@ fn sql_get_data_safe(
         .as_ref()
         .filter(|stream| stream.column == col_index)
     {
-        let prepared_stream = (
-            active_plp.encoding,
-            active_plp.pending_units.len(),
-            active_plp.pending_bytes.len(),
-            active_plp.narrow_encoding,
-        );
+        let prepared_stream = PreparedPlpStream {
+            encoding: active_plp.encoding,
+            widen_carry_len: active_plp.pending_units.len(),
+            utf8_carry_len: active_plp.pending_bytes.len(),
+            narrow_encoding: active_plp.narrow_encoding,
+            narrow_verbatim: active_plp.narrow_verbatim,
+        };
         return stream_active_plp_chunk(
             stmt,
             statement_handle,
@@ -285,6 +342,7 @@ fn sql_get_data_safe(
         );
         return finish_get_data(stmt, statement_handle, stmt_state, col_index, rc);
     }
+    stmt_state.captured_plp_wire = None;
 
     let mut try_complete_buffered_plp = false;
     if let Some(row) = stmt_state.buffered_get_data_row.as_mut() {
@@ -302,7 +360,7 @@ fn sql_get_data_safe(
             row.values
                 .get(col_index - 1)
                 .and_then(Option::as_ref)
-                .filter(|value| !matches!(value, ColumnValues::Null))
+                .filter(|value| !matches!(value, ColumnValues::Null | ColumnValues::Vector(_)))
                 .map(|value| {
                     (
                         binary_length(value),
@@ -358,13 +416,14 @@ fn sql_get_data_safe(
                     // bytes and `strlen_or_ind_ptr` null or writable for one
                     // `SqlLen`. `value` is borrowed from the buffered row, which
                     // the application buffer cannot alias.
-                    try_write_complete_buffered_string(
-                        value,
-                        target_type,
-                        target_value_ptr,
-                        buffer_length,
-                        strlen_or_ind_ptr,
-                    )
+                    (target_type != SQL_C_CHAR || can_copy_narrow_value(text_output, value))
+                        && try_write_complete_buffered_string(
+                            value,
+                            target_type,
+                            target_value_ptr,
+                            buffer_length,
+                            strlen_or_ind_ptr,
+                        )
                 });
         if direct_string {
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
@@ -376,6 +435,7 @@ fn sql_get_data_safe(
         }
         let direct_decimal = direct_buffered
             && target_type == SQL_C_CHAR
+            && text_output.encoding.is_ascii_compatible()
             && row
                 .values
                 .get(col_index - 1)
@@ -465,6 +525,7 @@ fn sql_get_data_safe(
             row.consumed = row.consumed.max(col_index);
             let variant_base = row.variant_bases.get(col_index - 1).copied().flatten();
             stmt_state.last_captured = Some((col_index, value));
+            stmt_state.captured_narrow_copy = None;
             stmt_state.last_variant_base = variant_base.map(|base| (col_index, base));
             let rc = write_captured_column(
                 &mut stmt_state,
@@ -544,6 +605,49 @@ fn sql_get_data_safe(
     finish_get_data(stmt, statement_handle, reopened_stmt_state, col_index, rc)
 }
 
+fn can_copy_narrow_value(output: TextOutput, value: &ColumnValues) -> bool {
+    output.encoding.is_utf8()
+        || matches!(
+            value,
+            ColumnValues::String(value)
+                if output.can_copy_utf8(&value.bytes)
+                    || (output.encoding.is_ascii_compatible()
+                        && matches!(value.encoding_type(), EncodingType::Utf16)
+                        && is_utf16_ascii(&value.bytes))
+        )
+}
+
+fn captured_can_copy_narrow(state: &mut StmtState) -> bool {
+    let encoding = state.text_output.encoding;
+    if encoding.is_utf8() {
+        return true;
+    }
+    if let Some((cached_encoding, direct)) = state.captured_narrow_copy
+        && cached_encoding == encoding
+    {
+        return direct;
+    }
+    let direct = state
+        .last_captured
+        .as_ref()
+        .is_some_and(|(_, value)| can_copy_narrow_value(state.text_output, value));
+    state.captured_narrow_copy = Some((encoding, direct));
+    #[cfg(test)]
+    {
+        state.captured_narrow_copy_scans += 1;
+    }
+    direct
+}
+
+fn is_utf16_ascii(bytes: &[u8]) -> bool {
+    bytes.len().is_multiple_of(2)
+        && bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|&[low, high]| low.is_ascii() && high == 0)
+}
+
 /// Delivers a buffered string straight into the application buffer when the
 /// stored encoding matches `target_type` or is CP1252 widened to UTF-16,
 /// skipping the intermediate allocations of the general conversion path.
@@ -590,10 +694,7 @@ unsafe fn try_write_complete_buffered_string(
 
     let utf16_ascii = target_type == SQL_C_CHAR
         && matches!(value.encoding_type(), EncodingType::Utf16)
-        && bytes.len().is_multiple_of(2)
-        && bytes
-            .chunks_exact(2)
-            .all(|unit| unit[1] == 0 && unit[0].is_ascii());
+        && is_utf16_ascii(bytes);
     let utf16_ascii_len = bytes.len() / 2;
     if utf16_ascii && (buffer_length as usize) > utf16_ascii_len {
         // SAFETY: same caller contract; `buffer_length > utf16_ascii_len` leaves
@@ -605,7 +706,7 @@ unsafe fn try_write_complete_buffered_string(
             );
             if !target_value_ptr.is_null() {
                 let target = target_value_ptr.cast::<u8>();
-                for (index, unit) in bytes.chunks_exact(2).enumerate() {
+                for (index, unit) in bytes.as_chunks::<2>().0.iter().enumerate() {
                     target.add(index).write_unaligned(unit[0]);
                 }
                 target.add(utf16_ascii_len).write_unaligned(0);
@@ -823,7 +924,7 @@ unsafe fn try_write_exact_buffered_scalar(
 /// Returns `None` when the value is not fully buffered or the connection cannot
 /// be used synchronously, leaving the caller to resume normal PLP streaming.
 /// `Some` means the column was consumed, including SQL NULL (reported through
-/// `strlen_or_ind_ptr` and terminated as an empty wide string).
+/// `strlen_or_ind_ptr` without modifying the destination buffer).
 ///
 /// The caller guarantees room for at least one `SqlWChar` terminator and a
 /// non-null indicator pointer before selecting this path.
@@ -841,22 +942,20 @@ fn try_deliver_complete_buffered_unicode_plp(
     let out_len = payload_capacity.min(payload.len()) & !1;
     let dbc = stmt.parent_dbc();
     let mut dbc_state = dbc.inner.lock().ok()?;
-    if dbc_state
-        .active_stmt
-        .is_some_and(|busy_stmt| busy_stmt != statement_handle)
-    {
-        return None;
-    }
     let poll = dbc_state
-        .client
-        .as_mut()?
+        .wire
+        .parked_client_mut(
+            WireOwner::Statement(statement_handle),
+            ClaimPolicy::IdleOrOwn,
+        )
+        .ok()?
         .try_read_row_plp_complete(col_index - 1, &mut payload[..out_len])
         .ok()?;
     let value = match poll {
         CursorPoll::Pending => return None,
         CursorPoll::Ready(value) => value,
     };
-    dbc_state.active_stmt = Some(statement_handle);
+    dbc_state.wire.reserve(statement_handle);
     drop(dbc_state);
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
@@ -886,14 +985,8 @@ fn try_deliver_complete_buffered_unicode_plp(
         unsafe { write_if_some(strlen_or_ind_ptr, chunk.read as SqlLen) };
         SQL_SUCCESS
     } else {
-        // SAFETY: as above for the indicator; the caller also guarantees room
-        // for at least one `SqlWChar`, so the empty-string terminator fits.
-        unsafe {
-            write_if_some(strlen_or_ind_ptr, SQL_NULL_DATA);
-            if !target_value_ptr.is_null() {
-                target_value_ptr.cast::<SqlWChar>().write_unaligned(0);
-            }
-        }
+        // SAFETY: as above for the indicator. NULL leaves the data buffer untouched.
+        unsafe { write_if_some(strlen_or_ind_ptr, SQL_NULL_DATA) };
         SQL_SUCCESS
     };
     stmt_state.current_row_last_col = col_index;
@@ -923,15 +1016,10 @@ fn try_deliver_complete_buffered_unicode_plp(
 /// not have reached the wire's end yet; the peek only runs once it completes
 /// naturally on a later `SQLGetData` call.
 ///
-/// `ready` alone decides whether to peek — there is no separate `rc ==
-/// SQL_ERROR` bail. Every `write_captured_column` path that returns
-/// `SQL_ERROR` deliberately leaves `current_row_last_col` unadvanced (a
-/// truncated read, an unconvertible type, a malformed payload — all keep the
-/// column resident and re-readable), so `ready` already reads false for
-/// every current error outcome. That also makes this correct for a future
-/// error outcome that legitimately does finish delivering the column (e.g. a
-/// NULL surfaced through an error indicator): `ready` still reflects the true
-/// delivery state instead of a blanket rc check overriding it.
+/// `ready` alone decides whether to peek, not `rc`. Captured-conversion errors
+/// keep the column resident and re-readable. A rejected typed PLP value,
+/// however, is drained: stream initialization already advanced the column,
+/// so clearing `active_plp` makes a terminal error eligible to release busy.
 fn finish_get_data(
     stmt: &StmtHandle,
     statement_handle: SqlHandle,
@@ -939,33 +1027,84 @@ fn finish_get_data(
     col_index: usize,
     rc: SqlReturn,
 ) -> SqlReturn {
+    if stmt_state.current_row_last_col >= col_index
+        || stmt_state
+            .last_captured
+            .as_ref()
+            .is_none_or(|(column, _)| *column != col_index)
+    {
+        stmt_state.captured_plp_wire = None;
+    }
     let ready = stmt_state.current_row_last_col == col_index
         && col_index == stmt_state.column_metadata.len()
         && stmt_state.active_plp.is_none();
-    if ready {
+    // A buffered fetch deferred the set's completion; msodbcsql reads its DONE
+    // once SQLGetData reaches the last column, unless an ERROR token follows
+    // the row, which it leaves for the next fetch (measured on 18.6.2.1).
+    let deferred_array_update = if ready {
         stmt_state.spare_get_data_row = stmt_state.buffered_get_data_row.take();
-    }
+        if stmt_state
+            .deferred_array_update
+            .as_ref()
+            .is_some_and(|update| !update.has_failed_set())
+        {
+            stmt_state.deferred_array_update.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     drop(stmt_state);
     if !ready {
         return rc;
     }
+    let rc = match deferred_array_update {
+        None => rc,
+        Some(update) => {
+            match super::execute::publish_deferred_parameter_array(stmt, Some(update)) {
+                Err(_) => return SQL_ERROR,
+                Ok(SQL_SUCCESS) => rc,
+                Ok(_) if rc == SQL_SUCCESS => SQL_SUCCESS_WITH_INFO,
+                Ok(_) => rc,
+            }
+        }
+    };
 
     let dbc = stmt.parent_dbc();
     let Ok(mut dbc_state) = dbc.inner.lock() else {
         return rc;
     };
-    if dbc_state.active_stmt != Some(statement_handle) {
+    if dbc_state.wire.statement_owner() != Some(statement_handle) {
         return rc;
     }
-    let Some(client) = dbc_state.client.take() else {
+    let Ok(client) = dbc_state.wire.claim(
+        WireOwner::Statement(statement_handle),
+        ClaimPolicy::IdleOrOwn,
+    ) else {
         return rc;
     };
     drop(dbc_state);
     // A row's column was genuinely captured to reach this point (`ready`
     // requires it), so a row was always delivered here — unlike
     // `fetch_scroll.rs`'s zero-row fetch case.
-    release_busy_if_row_exhausted(dbc, stmt, statement_handle, client, true);
-    rc
+    let Ok((has_server_info, _, cancelled, _)) = release_busy_if_row_exhausted(
+        dbc,
+        stmt,
+        statement_handle,
+        client,
+        super::exec_common::RowDelivery::Read,
+        |_| false,
+    ) else {
+        return SQL_ERROR;
+    };
+    if cancelled {
+        SQL_ERROR
+    } else if rc == SQL_SUCCESS && has_server_info {
+        SQL_SUCCESS_WITH_INFO
+    } else {
+        rc
+    }
 }
 
 /// The C type a `SQL_C_DEFAULT` retrieval of `col_index` names, taken from the
@@ -1040,9 +1179,14 @@ fn resolve_default_target(
         return SQL_C_DEFAULT;
     };
 
-    // Zero for a character or binary target, which the application sizes.
+    // Zero for a character or binary target, which the application sizes. A
+    // vector target checks its own capacity before writing (`22027`, as in
+    // msodbcsql's conversion).
     let fixed_width = element_stride(target_type, 0);
-    if fixed_width > 0 && (buffer_length.max(0) as usize) < fixed_width {
+    if target_type != SQL_C_SS_VECTOR
+        && fixed_width > 0
+        && (buffer_length.max(0) as usize) < fixed_width
+    {
         error!(
             col_index,
             target_type,
@@ -1056,6 +1200,116 @@ fn resolve_default_target(
     target_type
 }
 
+fn prepare_captured_plp_text(
+    state: &mut StmtState,
+    col_index: usize,
+    target_type: SqlSmallInt,
+) -> Result<(), DiagMsg> {
+    normalize_captured_plp_suffix(state, col_index, target_type)?;
+    if state
+        .captured_plp_wire
+        .as_ref()
+        .is_none_or(|wire| wire.column != col_index)
+    {
+        return Ok(());
+    }
+    let encoding = match target_type {
+        SQL_C_WCHAR => EncodingType::Utf16,
+        SQL_C_CHAR => EncodingType::Utf8,
+        _ => return Ok(()),
+    };
+    let Some((_, ColumnValues::String(value))) = state.last_captured.as_mut() else {
+        return Err(ERR_INTERNAL_CONVERSION);
+    };
+    if value.encoding_type() == &encoding {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    if target_type == SQL_C_WCHAR {
+        let text = std::str::from_utf8(&value.bytes).map_err(|_| ERR_INVALID_CHARACTER_VALUE)?;
+        reserve_typed_plp_bytes(&mut bytes, text.encode_utf16().count() * 2)?;
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    } else {
+        let units = value
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair));
+        let chars = char::decode_utf16(units).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER));
+        reserve_typed_plp_bytes(&mut bytes, chars.clone().map(char::len_utf8).sum())?;
+        for ch in chars {
+            bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    *value = SqlString::new(bytes, encoding);
+    state.captured_narrow_copy = None;
+    state.direct_text_target = Some((col_index, target_type));
+    Ok(())
+}
+
+fn normalize_captured_plp_suffix(
+    state: &mut StmtState,
+    col_index: usize,
+    target_type: SqlSmallInt,
+) -> Result<(), DiagMsg> {
+    let Some(previous_target) = state
+        .captured_plp_wire
+        .as_ref()
+        .filter(|wire| wire.column == col_index)
+        .and_then(|wire| wire.text_target)
+    else {
+        return Ok(());
+    };
+    if target_type == SQL_C_BINARY || target_type == previous_target {
+        return Ok(());
+    }
+    let offset = state
+        .partial_text_offset
+        .filter(|(column, _)| *column == col_index)
+        .map_or(0, |(_, offset)| offset);
+    let Some((_, ColumnValues::String(value))) = state.last_captured.as_mut() else {
+        return Err(ERR_INTERNAL_CONVERSION);
+    };
+    // Normalize only on a target switch; same-target chunking keeps its offset
+    // and avoids repeatedly moving the remainder of a large value.
+    if offset != 0 {
+        let encoding = if previous_target == SQL_C_WCHAR {
+            EncodingType::Utf16
+        } else {
+            EncodingType::Utf8
+        };
+        if value.encoding_type() != &encoding {
+            return Err(ERR_INTERNAL_CONVERSION);
+        }
+        let byte_offset = if previous_target == SQL_C_WCHAR {
+            offset.saturating_mul(2)
+        } else {
+            offset
+        };
+        if previous_target == SQL_C_CHAR && !state.text_output.encoding.is_utf8() {
+            let text =
+                std::str::from_utf8(&value.bytes).map_err(|_| ERR_INVALID_CHARACTER_VALUE)?;
+            let source_offset = state
+                .text_output
+                .encoding
+                .utf8_offset_for_client_bytes(text, byte_offset)?;
+            value.bytes.drain(..source_offset);
+        } else {
+            value.bytes.drain(..byte_offset.min(value.bytes.len()));
+        }
+        // A byte/surrogate fragment is still readable in its original target.
+        // A different encoding or typed conversion must validate that fragment.
+        state.direct_text_target = Some((col_index, previous_target));
+        state.captured_narrow_copy = None;
+    }
+    state.partial_text_offset = None;
+    if let Some(wire) = state.captured_plp_wire.as_mut() {
+        wire.text_target = None;
+    }
+    Ok(())
+}
+
 fn write_captured_column(
     stmt_state: &mut crate::handles::stmt::StmtState,
     col_index: usize,
@@ -1064,16 +1318,6 @@ fn write_captured_column(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    // Codepage note: SQL_C_CHAR output is UTF-8, unconditionally. msodbcsql
-    // instead converts to the client codepage, which it derives per platform:
-    // `GetACP()` on Windows, `nl_langinfo(CODESET)` mapped to a codepage on
-    // Linux/macOS, defaulting to UTF-8 (`Sql/Common/include/Localization.hpp`,
-    // `LocalizationImpl.hpp`). So the two agree under a UTF-8 locale and
-    // diverge under any other -- notably on Windows, where the ANSI codepage is
-    // single-byte and unrepresentable characters are best-fit away. This
-    // driver is codepage-agnostic by design; callers wanting the client
-    // codepage must transcode. SQL_C_WCHAR is UTF-16LE on both drivers.
-
     // C-type legality (HY003) is settled by the caller before dispatch; what is
     // left here is whether this driver can deliver a value into a valid target.
 
@@ -1084,6 +1328,11 @@ fn write_captured_column(
             0,
             "Requested column is not available in the current row",
         );
+        return SQL_ERROR;
+    }
+
+    if let Err(diag) = prepare_captured_plp_text(stmt_state, col_index, target_type) {
+        post_diag(stmt_state, diag);
         return SQL_ERROR;
     }
 
@@ -1112,18 +1361,9 @@ fn write_captured_column(
             post_diag(stmt_state, ERR_INDICATOR_REQUIRED);
             return SQL_ERROR;
         }
+        // msodbcsql's InternalGetColData (sqlcdata.h) skips character termination
+        // on fIsNullData by jumping to Return2, not Return3.
         unsafe { write_if_some(strlen_or_ind_ptr, SQL_NULL_DATA) };
-        // Only character targets get a terminator; a fixed-width target's
-        // buffer is left untouched on NULL.
-        if target_type == SQL_C_WCHAR {
-            unsafe {
-                copy_with_nul(target_value_ptr as *mut SqlWChar, buf_elements, &[]);
-            }
-        } else if target_type == SQL_C_CHAR {
-            unsafe {
-                copy_with_nul(target_value_ptr as *mut u8, buf_elements, &[]);
-            }
-        }
         stmt_state.last_captured = None;
         stmt_state.partial_text_offset = None;
         stmt_state.current_row_last_col = col_index;
@@ -1138,6 +1378,7 @@ fn write_captured_column(
     let binary_probe = target_type == SQL_C_BINARY && buffer_length == 0;
     let typed_target = is_typed_c_target(target_type);
     let deliverable_target = typed_target
+        || target_type == SQL_C_SS_VECTOR
         || target_type == SQL_C_CHAR
         || target_type == SQL_C_WCHAR
         || target_type == SQL_C_BINARY;
@@ -1158,6 +1399,7 @@ fn write_captured_column(
     // column type leaves the value resident and re-readable on the next call.
     // The presence check above already returned 24000; repeating it here keeps
     // the failure a diagnostic rather than a panic across the FFI boundary.
+    let direct = target_type != SQL_C_CHAR || captured_can_copy_narrow(stmt_state);
     let Some((_, value)) = stmt_state.last_captured.as_ref() else {
         post_sql_error(
             stmt_state,
@@ -1168,6 +1410,34 @@ fn write_captured_column(
         return SQL_ERROR;
     };
 
+    if let ColumnValues::Vector(value) = value {
+        if !matches!(target_type, SQL_C_SS_VECTOR | SQL_C_BINARY) {
+            post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+            return SQL_ERROR;
+        }
+        // SAFETY: SQLGetData retains the application buffers through this call.
+        if let Err(error) = unsafe {
+            crate::conversion::vector::write(
+                value,
+                target_type,
+                target_value_ptr,
+                buffer_length,
+                strlen_or_ind_ptr,
+            )
+        } {
+            post_diag(stmt_state, error.diag());
+            return SQL_ERROR;
+        }
+        stmt_state.current_row_last_col = col_index;
+        stmt_state.last_captured = None;
+        stmt_state.partial_text_offset = None;
+        return SQL_SUCCESS;
+    }
+    if target_type == SQL_C_SS_VECTOR {
+        post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
+        return SQL_ERROR;
+    }
+
     // Fixed / typed C targets deliver the whole value in one call through the
     // shared conversion core; only the character targets chunk.
     if binary_probe {
@@ -1175,12 +1445,11 @@ fn write_captured_column(
         // `SQLGetData(SQL_C_BINARY, NULL, 0)` with `SQL_SUCCESS_WITH_INFO` /
         // `01004` / indicator 9, while an empty `varbinary` answers
         // `SQL_SUCCESS` and reports `SQL_NO_DATA` on a repeat.
-        let offset = stmt_state
-            .partial_text_offset
-            .filter(|(column, _)| *column == col_index)
-            .map(|(_, offset)| offset)
-            .unwrap_or(0);
-        let available = remaining_binary_length(value, offset);
+        let offset = captured_binary_offset(stmt_state, col_index);
+        let available = captured_column_bytes(stmt_state, col_index).map_or_else(
+            || remaining_binary_length(value, offset),
+            |bytes| SqlLen::try_from(bytes.len().saturating_sub(offset)).unwrap_or(SqlLen::MAX),
+        );
         // SAFETY: `strlen_or_ind_ptr` is null or valid for one `SqlLen` write
         // per the SQLGetData contract.
         let rc = unsafe { answer_binary_probe(stmt_state, available, strlen_or_ind_ptr) };
@@ -1229,22 +1498,29 @@ fn write_captured_column(
         .filter(|(c, _)| *c == col_index)
         .map(|(_, o)| o)
         .unwrap_or(0);
-    let direct_validated = stmt_state.direct_text_target == Some((col_index, target_type));
+    let direct_validated = stmt_state.direct_text_target == Some((col_index, target_type))
+        || stmt_state
+            .captured_plp_wire
+            .as_ref()
+            .is_some_and(|wire| wire.column == col_index);
     // SAFETY: `buf_elements` is `buffer_length` converted to the element unit of
     // `target_type`, so `target_value_ptr` is null or writable for that many
     // elements; `strlen_or_ind_ptr` is null or writable for one `SqlLen`.
     // `value` is a captured column that neither pointer aliases.
-    if let Some((truncated, consumed, remaining)) = unsafe {
-        try_write_direct_captured_string_chunk(
-            value,
-            target_type,
-            target_value_ptr,
-            buf_elements,
-            strlen_or_ind_ptr,
-            offset,
-            direct_validated,
-        )
-    } {
+    if let Some((truncated, consumed, remaining)) = direct
+        .then(|| unsafe {
+            try_write_direct_captured_string_chunk(
+                value,
+                target_type,
+                target_value_ptr,
+                buf_elements,
+                strlen_or_ind_ptr,
+                offset,
+                direct_validated,
+            )
+        })
+        .flatten()
+    {
         let rc = if truncated {
             post_diag(stmt_state, WARN_STRING_TRUNCATION);
             SQL_SUCCESS_WITH_INFO
@@ -1254,6 +1530,9 @@ fn write_captured_column(
         if truncated && consumed < remaining {
             stmt_state.partial_text_offset = Some((col_index, offset + consumed));
             stmt_state.direct_text_target = Some((col_index, target_type));
+            if let Some(wire) = stmt_state.captured_plp_wire.as_mut() {
+                wire.text_target = Some(target_type);
+            }
         } else {
             stmt_state.current_row_last_col = col_index;
             retain_completed_buffered_value(stmt_state, col_index);
@@ -1271,7 +1550,11 @@ fn write_captured_column(
             // Leave the value resident so the column stays re-readable. A caller
             // that wants the undecodable bytes can re-read the column as
             // SQL_C_BINARY, which delivers them verbatim.
-            error!("SQLGetData: column payload could not be decoded as text");
+            // `trace!`, not `error!`: this is a per-value failure on a path
+            // called once per column per row, so malformed data in a large
+            // result set would emit it for every row at the default level.
+            // `post_diag` below is the bounded, caller-facing channel.
+            trace!("SQLGetData: column payload could not be decoded as text");
             post_diag(stmt_state, ERR_INVALID_CHARACTER_VALUE);
             return SQL_ERROR;
         }
@@ -1289,7 +1572,20 @@ fn write_captured_column(
     };
     // `value` borrow ends here — `as_text` is owned.
 
-    let buf_elements = if hex_rendered {
+    let buf_elements = if hex_rendered && target_type == SQL_C_CHAR {
+        let pair_bytes = match stmt_state.text_output.encoding.encode("00") {
+            Ok(encoded) => encoded.bytes.len(),
+            Err(diag) => {
+                post_diag(stmt_state, diag.into());
+                return SQL_ERROR;
+            }
+        };
+        if buf_elements == 0 {
+            0
+        } else {
+            (buf_elements - 1) / pair_bytes * pair_bytes + 1
+        }
+    } else if hex_rendered {
         hex_buffer_elements(buf_elements)
     } else {
         buf_elements
@@ -1310,7 +1606,14 @@ fn write_captured_column(
         );
         (rc, consumed, utf16.len())
     } else {
-        let all = as_text.as_bytes();
+        let encoded = match stmt_state.text_output.encoding.encode(&as_text) {
+            Ok(encoded) => encoded,
+            Err(diag) => {
+                post_diag(stmt_state, diag.into());
+                return SQL_ERROR;
+            }
+        };
+        let all = encoded.bytes.as_ref();
         let bytes = &all[offset.min(all.len())..];
         let consumed = buf_elements.saturating_sub(1).min(bytes.len());
         let rc = write_string_result(
@@ -1320,6 +1623,19 @@ fn write_captured_column(
             buf_elements,
             strlen_or_ind_ptr,
         );
+        if encoded.had_loss && stmt_state.text_output.warn_on_loss && rc == SQL_SUCCESS_WITH_INFO {
+            match stmt_state
+                .text_output
+                .range_has_loss(&as_text, offset, consumed)
+            {
+                Ok(true) => post_diag(stmt_state, WARN_CODE_PAGE_CONVERSION_LOSS),
+                Ok(false) => {}
+                Err(diag) => {
+                    post_diag(stmt_state, diag.into());
+                    return SQL_ERROR;
+                }
+            }
+        }
         (rc, consumed, bytes.len())
     };
 
@@ -1327,6 +1643,9 @@ fn write_captured_column(
         // Truncated: remember where to resume and keep the column addressable —
         // do NOT mark it consumed, so the next SQLGetData continues it.
         stmt_state.partial_text_offset = Some((col_index, offset + consumed));
+        if let Some(wire) = stmt_state.captured_plp_wire.as_mut() {
+            wire.text_target = Some(target_type);
+        }
     } else if rc != SQL_ERROR {
         // Fully delivered: the column is done.
         stmt_state.current_row_last_col = col_index;
@@ -1492,28 +1811,19 @@ fn resume_row_to_column(
         return SQL_ERROR;
     };
 
-    if let Some(busy_stmt) = dbc_state.active_stmt
-        && busy_stmt != statement_handle
+    let owner = WireOwner::Statement(statement_handle);
+    let cursor_poll = match dbc_state
+        .wire
+        .parked_client_mut(owner, ClaimPolicy::IdleOrOwn)
     {
-        drop(dbc_state);
-        if let Ok(mut stmt_state) = stmt.inner.lock() {
-            post_diag(&mut stmt_state, ERR_CONNECTION_BUSY);
-        }
-        return SQL_ERROR;
-    }
-
-    let cursor_poll = {
-        let Some(client) = dbc_state.client.as_mut() else {
-            drop(dbc_state);
-            if let Ok(mut stmt_state) = stmt.inner.lock() {
-                post_diag(&mut stmt_state, ERR_NO_ACTIVE_TDS_CLIENT);
-            }
+        Ok(client) => client.try_read_row_column(target),
+        Err(claim_error) => {
+            post_claim_error(dbc_state, stmt, claim_error);
             return SQL_ERROR;
-        };
-        client.try_read_row_column(target)
+        }
     };
 
-    dbc_state.active_stmt = Some(statement_handle);
+    dbc_state.wire.reserve(statement_handle);
     let cursor_result = match cursor_poll {
         Ok(CursorPoll::Ready(column)) => {
             drop(dbc_state);
@@ -1524,29 +1834,25 @@ fn resume_row_to_column(
             Err(error)
         }
         Ok(CursorPoll::Pending) => {
-            let Some(mut client) = dbc_state.client.take() else {
-                drop(dbc_state);
-                if let Ok(mut stmt_state) = stmt.inner.lock() {
-                    post_diag(&mut stmt_state, ERR_NO_ACTIVE_TDS_CLIENT);
+            let mut client = match dbc_state.wire.claim(owner, ClaimPolicy::IdleOrOwn) {
+                Ok(lease) => lease,
+                Err(claim_error) => {
+                    post_claim_error(dbc_state, stmt, claim_error);
+                    return SQL_ERROR;
                 }
-                return SQL_ERROR;
             };
             drop(dbc_state);
 
             let result = dbc.runtime.block_on(client.read_row_column(target));
 
-            let Ok(mut dbc_state) = dbc.inner.lock() else {
-                error!("SQLGetData: dbc mutex poisoned after row resume");
+            if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
                 return SQL_ERROR;
-            };
-            dbc_state.client = Some(client);
-            dbc_state.active_stmt = Some(statement_handle);
-            drop(dbc_state);
+            }
             result
         }
     };
 
-    apply_cursor_result(stmt, column_number, cursor_result)
+    apply_cursor_result(stmt, statement_handle, column_number, cursor_result)
 }
 
 /// Applies one TDS cursor result to the statement's `SQLGetData` state.
@@ -1556,6 +1862,7 @@ fn resume_row_to_column(
 /// row-exhaustion bookkeeping.
 fn apply_cursor_result(
     stmt: &StmtHandle,
+    statement_handle: SqlHandle,
     column_number: usize,
     cursor_result: TdsResult<CursorColumn>,
 ) -> SqlReturn {
@@ -1566,6 +1873,7 @@ fn apply_cursor_result(
         }) => {
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 stmt_state.last_captured = Some((column_number, value));
+                stmt_state.captured_narrow_copy = None;
                 stmt_state.last_variant_base = variant_base.map(|base| (column_number, base));
                 stmt_state.row_exhausted = false;
                 stmt_state.partial_text_offset = None;
@@ -1606,6 +1914,9 @@ fn apply_cursor_result(
             SQL_ERROR
         }
         Err(e) => {
+            if matches!(e, mssql_tds::error::Error::OperationCancelledError(_)) {
+                return finish_cancelled_cursor(stmt, statement_handle, &e);
+            }
             if let Ok(mut stmt_state) = stmt.inner.lock() {
                 stmt_state.reset_row_stream();
                 stmt_state.clear_state(STMT_STATE_CURSOR_OPEN);
@@ -1616,14 +1927,53 @@ fn apply_cursor_result(
     }
 }
 
+/// Continuation state of an open stream, read under the statement lock.
+struct PreparedPlpStream {
+    encoding: PlpEncoding,
+    /// Pending UTF-16 units from a wide conversion.
+    widen_carry_len: usize,
+    /// Pending converted bytes.
+    utf8_carry_len: usize,
+    narrow_encoding: Option<ResolvedEncoding>,
+    /// Narrow `SQL_C_CHAR` delivery copies wire bytes unconverted.
+    narrow_verbatim: bool,
+}
+
+/// Whether a narrow PLP column's wire bytes can be delivered to `SQL_C_CHAR`
+/// unconverted. msodbcsql skips CHAR->CHAR conversion when the column's
+/// collation code page is the client's (`FIsConversionNeeded`,
+/// `sqlcdata.cpp`), comparing code pages rather than decoders: an unmapped
+/// collation does not qualify even though values decode as Windows-1252.
+///
+/// Limited to cp1252 on Windows, where Windows-1252 decoding followed by
+/// `WideCharToMultiByte` is already the identity for every byte. Elsewhere
+/// verbatim output differs from today's conversion (iconv's CP1252 has no
+/// 0x81, 0x8D, 0x8F, 0x90 or 0x9D; DBCS pages differ in unmapped and
+/// vendor-extension sequences), so those stay converted until that change is
+/// taken as a parity fix (AB#49624).
+fn narrow_plp_copies_verbatim(collation: Option<SqlCollation>, client: ClientEncoding) -> bool {
+    #[cfg(test)]
+    if tests::FORCE_NARROW_TRANSCODE.with(std::cell::Cell::get) {
+        return false;
+    }
+    cfg!(windows)
+        && client.code_page() == 1252
+        && collation.and_then(|collation| collation.code_page()) == Some(1252)
+}
+
 #[derive(Default)]
 struct PlpReadProgress {
     written: usize,
+    code_page_loss: bool,
     wire_read: usize,
     carry_before: usize,
     retry_bytes: usize,
     completing_surrogate: bool,
     completing_narrow: bool,
+    typed_bytes: Vec<u8>,
+    typed_wire: Vec<u8>,
+    typed_scratch: Vec<u8>,
+    typed_error: Option<DiagMsg>,
 }
 
 /// Reads and returns one SQLGetData chunk directly from the active PLP stream.
@@ -1641,7 +1991,7 @@ fn stream_active_plp_chunk<'a>(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
     mut starting_new_stream: bool,
-    mut prepared_stream: Option<(PlpEncoding, usize, usize, Option<ResolvedEncoding>)>,
+    mut prepared_stream: Option<PreparedPlpStream>,
     mut retained_stmt_state: Option<MutexGuard<'a, StmtState>>,
 ) -> SqlReturn {
     let mut progress = PlpReadProgress::default();
@@ -1676,14 +2026,43 @@ fn stream_active_plp_chunk_once<'a>(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
     starting_new_stream: bool,
-    prepared_stream: Option<(PlpEncoding, usize, usize, Option<ResolvedEncoding>)>,
+    prepared_stream: Option<PreparedPlpStream>,
     mut retained_stmt_state: Option<MutexGuard<'a, StmtState>>,
     progress: &mut PlpReadProgress,
 ) -> SqlReturn {
     let retry_bytes = std::mem::take(&mut progress.retry_bytes);
     let completing_surrogate = std::mem::take(&mut progress.completing_surrogate);
     let completing_narrow = std::mem::take(&mut progress.completing_narrow);
-    if target_type != SQL_C_CHAR && target_type != SQL_C_WCHAR && target_type != SQL_C_BINARY {
+    let text_output = if let Some(state) = retained_stmt_state.as_ref() {
+        state.text_output
+    } else {
+        let Ok(state) = stmt.inner.lock() else {
+            error!("SQLGetData: stmt mutex poisoned while reading output encoding");
+            return SQL_ERROR;
+        };
+        state.text_output
+    };
+    let narrow_hex_pair_bytes = if text_output.encoding.is_ascii_compatible() {
+        2
+    } else {
+        match text_output.encoding.encode("00") {
+            Ok(encoded) => encoded.bytes.len(),
+            Err(diag) => {
+                if let Some(state) = retained_stmt_state.as_mut() {
+                    post_diag(&mut **state, diag.into());
+                } else if let Ok(mut state) = stmt.inner.lock() {
+                    post_diag(&mut state, diag.into());
+                }
+                return SQL_ERROR;
+            }
+        }
+    };
+    let typed_target = is_typed_c_target(target_type);
+    if !typed_target
+        && target_type != SQL_C_CHAR
+        && target_type != SQL_C_WCHAR
+        && target_type != SQL_C_BINARY
+    {
         if let Some(mut state) = retained_stmt_state.take() {
             post_sql_error(
                 &mut state,
@@ -1702,11 +2081,19 @@ fn stream_active_plp_chunk_once<'a>(
         return SQL_ERROR;
     }
 
-    let (plp_encoding, widen_carry_len, utf8_carry_len, narrow_encoding) =
-        if let Some((encoding, widen_carry_len, utf8_carry_len, narrow_encoding)) = prepared_stream
+    let (plp_encoding, widen_carry_len, utf8_carry_len, narrow_encoding, narrow_verbatim) =
+        if let Some(PreparedPlpStream {
+            encoding,
+            widen_carry_len,
+            utf8_carry_len,
+            narrow_encoding,
+            narrow_verbatim,
+        }) = prepared_stream
         {
             let decoder_ready = narrow_encoding.is_some();
             let compatible = match (target_type, encoding) {
+                (_, PlpEncoding::Utf16Text | PlpEncoding::Utf8Text) if typed_target => true,
+                (_, PlpEncoding::SingleByteText) if typed_target => decoder_ready,
                 (SQL_C_WCHAR, PlpEncoding::Utf16Text) => true,
                 (SQL_C_WCHAR, PlpEncoding::SingleByteText | PlpEncoding::Utf8Text) => decoder_ready,
                 (
@@ -1744,6 +2131,7 @@ fn stream_active_plp_chunk_once<'a>(
                 widen_carry_len,
                 utf8_carry_len,
                 narrow_encoding,
+                narrow_verbatim,
             )
         } else {
             let mut stmt_state = match retained_stmt_state.take() {
@@ -1782,8 +2170,17 @@ fn stream_active_plp_chunk_once<'a>(
                         }),
                     _ => None,
                 };
-                stmt_state.active_plp =
-                    Some(ActivePlpStream::new(col_index, encoding, narrow_encoding));
+                let narrow_verbatim = encoding == PlpEncoding::SingleByteText
+                    && narrow_plp_copies_verbatim(
+                        column_meta.and_then(|m| m.get_collation()),
+                        text_output.encoding,
+                    );
+                // The TDS cursor is already paused inside this value. Preserve
+                // that position even if conversion is rejected, so a retry does
+                // not resume the row cursor and drain the unread value.
+                let mut stream = ActivePlpStream::new(col_index, encoding, narrow_encoding);
+                stream.narrow_verbatim = narrow_verbatim;
+                stmt_state.active_plp = Some(stream);
                 stmt_state.current_row_last_col = col_index;
             }
 
@@ -1805,14 +2202,13 @@ fn stream_active_plp_chunk_once<'a>(
             //   SQL_C_WCHAR  <- nvarchar(max)/xml, already UTF-16LE on the wire
             //   SQL_C_WCHAR  <- varchar(max)/json, widened through the column's
             //                   collation (or UTF-8 for json, which has none)
-            //   SQL_C_CHAR   <- any of the three, as UTF-8
+            //   SQL_C_CHAR   <- any of the three, encoded for the client
             // Binary columns stream through this same loop, with no terminator
             // and the raw wire bytes (AB#47239).
             //
-            // Codepage note: as in the non-PLP path, SQL_C_CHAR output is UTF-8
-            // unconditionally, where msodbcsql converts to the client codepage it
-            // derives from the platform -- so the two agree under a UTF-8 locale and
-            // diverge under any other. SQL_C_WCHAR is UTF-16LE on both drivers.
+            // Narrow output uses the client encoding. UTF-8 wire text is copied
+            // only when that encoding is UTF-8; otherwise it is transcoded like
+            // the other character sources.
             let stream = stmt_state.active_plp.as_ref();
             let encoding = stream.map(|s| s.encoding);
             // A narrow column can only be converted when its collation resolved to a
@@ -1823,6 +2219,8 @@ fn stream_active_plp_chunk_once<'a>(
             let narrow_encoding = stream.and_then(|s| s.narrow_encoding);
             let decoder_ready = narrow_encoding.is_some();
             let compatible = match (target_type, encoding) {
+                (_, Some(PlpEncoding::Utf16Text | PlpEncoding::Utf8Text)) if typed_target => true,
+                (_, Some(PlpEncoding::SingleByteText)) if typed_target => decoder_ready,
                 (SQL_C_WCHAR, Some(PlpEncoding::Utf16Text)) => true,
                 (SQL_C_WCHAR, Some(PlpEncoding::SingleByteText | PlpEncoding::Utf8Text)) => {
                     decoder_ready
@@ -1857,22 +2255,27 @@ fn stream_active_plp_chunk_once<'a>(
                 stream.map_or(0, |s| s.pending_units.len()),
                 stream.map_or(0, |s| s.pending_bytes.len()),
                 narrow_encoding,
+                stream.is_some_and(|s| s.narrow_verbatim),
             );
             retained_stmt_state = Some(stmt_state);
             stream_state
         };
     let is_unicode_plp = matches!(plp_encoding, Some(PlpEncoding::Utf16Text));
-    // SQL_C_CHAR delivery of a UTF-16 PLP column must transcode on the fly.
+    // Character delivery decodes the wire incrementally to Unicode, then
+    // encodes complete text into the client code page.
     let transcode_utf16_to_utf8 = target_type == SQL_C_CHAR && is_unicode_plp;
-    // SQL_C_CHAR delivery of a codepage-text PLP column must decode through the
-    // column's collation on the fly (AB#47566). A column already UTF-8 on the
-    // wire (json, or a UTF-8 collation) is excluded: it is already in the target
-    // encoding, so the verbatim copy below is both correct and cheaper, and
-    // running it through a decoder would only risk turning an invalid sequence
-    // into U+FFFD.
+    // UTF-8 wire text (including json) is verbatim only for a UTF-8 client.
+    // Other narrow sources still decode through their own collation (AB#47566)
+    // unless their code page is the client's.
     let transcode_narrow_to_utf8 = target_type == SQL_C_CHAR
-        && matches!(plp_encoding, Some(PlpEncoding::SingleByteText))
-        && narrow_encoding.is_some_and(|encoding| encoding != encoding_rs::UTF_8.into());
+        && !narrow_verbatim
+        && matches!(
+            plp_encoding,
+            Some(PlpEncoding::SingleByteText | PlpEncoding::Utf8Text)
+        )
+        && narrow_encoding.is_some_and(|encoding| {
+            encoding != encoding_rs::UTF_8.into() || !text_output.encoding.is_utf8()
+        });
     // SQL_C_WCHAR delivery of a narrow (codepage or UTF-8) PLP column must
     // widen on the fly. Mirrors the compatibility gate above so the two cannot
     // drift: a Binary column never reaches here.
@@ -1896,7 +2299,7 @@ fn stream_active_plp_chunk_once<'a>(
     } else if target_type == SQL_C_WCHAR {
         2 * std::mem::size_of::<SqlWChar>() as SqlLen
     } else {
-        2
+        narrow_hex_pair_bytes as SqlLen
     };
 
     let terminator_bytes = if target_type == SQL_C_WCHAR {
@@ -1917,7 +2320,11 @@ fn stream_active_plp_chunk_once<'a>(
             .wrapping_add(progress.written)
             .cast()
     };
-    let payload_capacity = (buffer_length as usize).saturating_sub(terminator_bytes);
+    let payload_capacity = if typed_target {
+        TYPED_PLP_CHUNK_BYTES
+    } else {
+        (buffer_length as usize).saturating_sub(terminator_bytes)
+    };
     let widen_out_units = if widen_narrow_to_utf16 {
         payload_capacity / std::mem::size_of::<SqlWChar>()
     } else {
@@ -1929,7 +2336,7 @@ fn stream_active_plp_chunk_once<'a>(
             if target_type == SQL_C_WCHAR {
                 payload_capacity / (2 * std::mem::size_of::<SqlWChar>())
             } else {
-                payload_capacity / 2
+                payload_capacity / narrow_hex_pair_bytes
             }
         } else if widen_narrow_to_utf16 {
             // Wire bytes in, UTF-16 code units out, so the caller's capacity does
@@ -1946,7 +2353,13 @@ fn stream_active_plp_chunk_once<'a>(
         } else if transcode_utf16_to_utf8 {
             utf16le_max_read(payload_capacity, utf8_carry_len)
         } else if transcode_narrow_to_utf8 {
-            narrow_max_read(payload_capacity, utf8_carry_len)
+            // Without carry, read the whole room: delivery decodes only what fits
+            // and returns the rest to the stream unconverted.
+            if utf8_carry_len == 0 {
+                payload_capacity
+            } else {
+                narrow_max_read(payload_capacity, utf8_carry_len)
+            }
         } else {
             payload_capacity
         }
@@ -2007,7 +2420,7 @@ fn stream_active_plp_chunk_once<'a>(
     if retry_bytes == 0 {
         progress.carry_before = carried_bytes;
     }
-    let prefix_bytes = if target_type != SQL_C_BINARY && carried_bytes > 0 {
+    let prefix_bytes = if !typed_target && target_type != SQL_C_BINARY && carried_bytes > 0 {
         let mut state = match retained_stmt_state.take() {
             Some(state) => state,
             None => {
@@ -2033,6 +2446,10 @@ fn stream_active_plp_chunk_once<'a>(
             carried_bytes.min(capacity)
         };
         if emit > 0 {
+            if !stream.pending_units.is_empty() {
+                debug_assert!(stream.pending_bytes.is_empty() || stream.pending_bytes_utf16);
+                stream.pending_bytes_utf16 = true;
+            }
             stream
                 .pending_bytes
                 .extend(stream.pending_units.drain(..).flat_map(u16::to_le_bytes));
@@ -2046,7 +2463,12 @@ fn stream_active_plp_chunk_once<'a>(
                     emit,
                 );
             }
-            stream.pending_bytes.drain(..emit);
+            let loss = stream.drain_pending_bytes(emit);
+            progress.code_page_loss |= target_type == SQL_C_CHAR && loss;
+            if stream.pending_bytes.is_empty() {
+                stream.pending_bytes_utf16 = false;
+                stream.pending_bytes_encoding = ClientEncoding::UTF8;
+            }
         }
         retained_stmt_state = Some(state);
         emit
@@ -2082,11 +2504,6 @@ fn stream_active_plp_chunk_once<'a>(
     let mut chunk_indicator: SqlLen = 0;
     let strlen_or_ind_ptr = &mut chunk_indicator as *mut SqlLen;
 
-    // The first binary read, or a switch from a text conversion with carry,
-    // may find no wire bytes. Stage those reads so an empty result leaves the
-    // caller's buffer untouched.
-    let staged_binary_read =
-        target_type == SQL_C_BINARY && (starting_new_stream || carried_bytes > 0);
     // Whether the wire bytes are already in the shape the caller asked for, so
     // the read can land straight in their buffer. A transcoding read never can:
     // the wire bytes are the decoder's input, not its output, so they need
@@ -2102,36 +2519,55 @@ fn stream_active_plp_chunk_once<'a>(
             )
             | (SQL_C_BINARY, Some(_))
     ) && !transcode_narrow_to_utf8;
-    let direct_wire_output =
-        max_read > 0 && !target_value_ptr.is_null() && !staged_binary_read && wire_shaped_output;
+    let direct_wire_output = max_read > 0 && !target_value_ptr.is_null() && wire_shaped_output;
+    // Keep binary read-ahead limited to continuations without text carry.
+    let read_ahead = direct_wire_output
+        && !(target_type == SQL_C_BINARY && (starting_new_stream || carried_bytes > 0));
     let mut inline_payload = [0_u8; 256];
-    let mut heap_payload = Vec::new();
-    let payload = if direct_wire_output {
-        // The application owns this writable buffer for the duration of the ODBC
-        // call. Initialize it before forming a byte slice because ODBC output
-        // buffers may contain uninitialized storage; `max_read` reserves the
-        // required terminator bytes.
-        //
-        // SAFETY: `direct_wire_output` required a non-null `target_value_ptr`,
-        // which the DM guarantees is writable for `buffer_length` bytes, and
-        // `max_read <= buffer_length - terminator_bytes`. The zeroing above
-        // initializes every byte the slice exposes, and the slice is the only
-        // live reference to that range for its lifetime.
-        unsafe {
-            std::ptr::write_bytes(target_value_ptr.cast::<u8>(), 0, max_read);
-            std::slice::from_raw_parts_mut(target_value_ptr.cast::<u8>(), max_read)
+    let mut heap_payload = if typed_target {
+        std::mem::take(&mut progress.typed_scratch)
+    } else {
+        Vec::new()
+    };
+    let mut payload = if typed_target {
+        if heap_payload.is_empty()
+            && progress
+                .typed_error
+                .is_none_or(|diag| diag.state != SQLSTATE_HY001)
+        {
+            if heap_payload
+                .try_reserve_exact(TYPED_PLP_CHUNK_BYTES)
+                .is_ok()
+            {
+                heap_payload.resize(TYPED_PLP_CHUNK_BYTES, 0);
+            } else {
+                progress.typed_error.get_or_insert(ERR_MEMORY_ALLOCATION);
+            }
         }
+        if heap_payload.is_empty() {
+            // Allocation failure must still drain without allocating again.
+            ReadBuf::new(&mut inline_payload)
+        } else {
+            ReadBuf::new(&mut heap_payload)
+        }
+    } else if direct_wire_output {
+        // SAFETY: the caller lends this non-null, writable range exclusively
+        // for the call. `max_read` excludes any prefix and terminator. The
+        // byte-aligned storage need not be initialized, even on a short read.
+        ReadBuf::uninit(unsafe {
+            std::slice::from_raw_parts_mut(target_value_ptr.cast(), max_read)
+        })
     } else if max_read <= inline_payload.len() {
-        &mut inline_payload[..max_read]
+        ReadBuf::new(&mut inline_payload[..max_read])
     } else {
         heap_payload.resize(max_read, 0);
-        heap_payload.as_mut_slice()
+        ReadBuf::new(&mut heap_payload)
     };
     let (prefetch_error, prefetched_read) = if let Some(stmt_state) = retained_stmt_state.as_mut() {
         if let Some(stream) = stmt_state.active_plp.as_mut() {
             (
                 stream.take_prefetch_error(),
-                stream.read_prefetched_wire(payload),
+                stream.read_prefetched_wire(&mut payload),
             )
         } else {
             (None, None)
@@ -2144,7 +2580,7 @@ fn stream_active_plp_chunk_once<'a>(
         if let Some(stream) = stmt_state.active_plp.as_mut() {
             (
                 stream.take_prefetch_error(),
-                stream.read_prefetched_wire(payload),
+                stream.read_prefetched_wire(&mut payload),
             )
         } else {
             (None, None)
@@ -2153,7 +2589,9 @@ fn stream_active_plp_chunk_once<'a>(
 
     let read_result = if let Some(error) = prefetch_error {
         Err(error)
-    } else if let Some((read, reached_end, known_total, total_read)) = prefetched_read {
+    } else if let Some((read, reached_end, known_total, total_read)) = prefetched_read
+        && (reached_end || payload.remaining() == 0)
+    {
         Ok(PlpChunk {
             read,
             reached_end,
@@ -2162,141 +2600,30 @@ fn stream_active_plp_chunk_once<'a>(
         })
     } else {
         drop(retained_stmt_state.take());
-        let dbc = stmt.parent_dbc();
-        let mut dbc_state = match dbc.inner.lock() {
-            Ok(state) => state,
-            Err(_) => {
-                error!("SQLGetData: dbc mutex poisoned while reading PLP stream");
-                return SQL_ERROR;
-            }
-        };
-        if let Some(busy_stmt) = dbc_state.active_stmt
-            && busy_stmt != statement_handle
-        {
-            drop(dbc_state);
-            if let Ok(mut s) = stmt.inner.lock() {
-                post_diag(&mut s, ERR_CONNECTION_BUSY);
-            }
-            return SQL_ERROR;
-        }
-        let buffered_read = {
-            let Some(client) = dbc_state.client.as_mut() else {
-                drop(dbc_state);
-                if let Ok(mut s) = stmt.inner.lock() {
-                    post_diag(&mut s, ERR_NO_ACTIVE_TDS_CLIENT);
-                }
-                return SQL_ERROR;
-            };
-            client.try_read_active_plp_chunk(payload)
-        };
-        dbc_state.active_stmt = Some(statement_handle);
-        match buffered_read {
-            Ok(CursorPoll::Ready(chunk)) => {
-                drop(dbc_state);
-                Ok(chunk)
-            }
-            Err(error) => {
-                drop(dbc_state);
-                Err(error)
-            }
-            Ok(CursorPoll::Pending) => {
-                let Some(mut client) = dbc_state.client.take() else {
-                    drop(dbc_state);
-                    if let Ok(mut s) = stmt.inner.lock() {
-                        post_diag(&mut s, ERR_NO_ACTIVE_TDS_CLIENT);
-                    }
-                    return SQL_ERROR;
-                };
-                drop(dbc_state);
-                let mut prefetch_scratch = {
-                    let Ok(mut stmt_state) = stmt.inner.lock() else {
-                        error!("SQLGetData: stmt mutex poisoned while taking PLP prefetch buffer");
-                        return SQL_ERROR;
-                    };
-                    std::mem::take(&mut stmt_state.plp_prefetch_scratch)
-                };
-                let result = dbc.runtime.block_on(async {
-                    let chunk = client.read_active_plp_chunk(payload).await?;
-                    let remaining = chunk
-                        .known_total
-                        .and_then(|total| total.checked_sub(chunk.total_read as u64))
-                        .and_then(|bytes| usize::try_from(bytes).ok());
-                    let prefetch_len = remaining.filter(|remaining| {
-                        direct_wire_output
-                            && *remaining > 0
-                            && *remaining <= MAX_PLP_PREFETCH_BYTES
-                            && !chunk.reached_end
-                    });
-                    let Some(prefetch_len) = prefetch_len else {
-                        return Ok((chunk, None, Some(prefetch_scratch), None));
-                    };
-
-                    prefetch_scratch.resize(prefetch_len, 0);
-                    match client.read_active_plp_chunk(&mut prefetch_scratch).await {
-                        Ok(tail) => {
-                            let carry = (prefetch_scratch, tail, chunk.total_read);
-                            Ok((chunk, Some(carry), None, None))
-                        }
-                        Err(error) => Ok((chunk, None, Some(prefetch_scratch), Some(error))),
-                    }
-                });
-                let Ok(mut dbc_state) = dbc.inner.lock() else {
-                    error!("SQLGetData: dbc mutex poisoned after PLP read");
-                    return SQL_ERROR;
-                };
-                dbc_state.client = Some(client);
-                dbc_state.active_stmt = Some(statement_handle);
-                drop(dbc_state);
-                match result {
-                    Ok((chunk, carry, unused_scratch, prefetch_error)) => {
-                        let Ok(mut stmt_state) = stmt.inner.lock() else {
-                            error!(
-                                "SQLGetData: stmt mutex poisoned while saving PLP prefetch buffer"
-                            );
-                            return SQL_ERROR;
-                        };
-                        if let Some((bytes, tail, total_read_before)) = carry {
-                            let Some(stream) = stmt_state.active_plp.as_mut() else {
-                                error!(
-                                    "SQLGetData: PLP stream vanished while saving prefetched bytes"
-                                );
-                                return SQL_ERROR;
-                            };
-                            stream.set_prefetched_wire(
-                                bytes,
-                                tail.read,
-                                total_read_before,
-                                tail.known_total,
-                                tail.reached_end,
-                            );
-                        } else if let Some(buffer) = unused_scratch {
-                            stmt_state.plp_prefetch_scratch = buffer;
-                        }
-                        if let Some(error) = prefetch_error {
-                            let Some(stream) = stmt_state.active_plp.as_mut() else {
-                                error!(
-                                    "SQLGetData: PLP stream vanished while saving prefetch error"
-                                );
-                                return SQL_ERROR;
-                            };
-                            stream.set_prefetch_error(error);
-                        }
-                        Ok(chunk)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+        // Read-ahead that ran dry short of the budget is topped up from the wire,
+        // as an unbuffered read would have been.
+        match read_plp_wire(stmt, statement_handle, &mut payload, read_ahead) {
+            Ok(Ok(chunk)) => Ok(PlpChunk {
+                read: payload.filled().len(),
+                ..chunk
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(rc) => return rc,
         }
     };
 
     let PlpChunk {
-        read,
-        reached_end,
+        mut read,
+        mut reached_end,
         known_total,
         mut total_read,
     } = match read_result {
         Ok(chunk) => chunk,
         Err(e) => {
+            if matches!(e, mssql_tds::error::Error::OperationCancelledError(_)) {
+                drop(retained_stmt_state.take());
+                return finish_cancelled_cursor(stmt, statement_handle, &e);
+            }
             if let Some(mut s) = retained_stmt_state.take() {
                 s.clear_state(STMT_STATE_CURSOR_OPEN);
                 post_tds_error(&mut s, &e, SQLSTATE_HY000);
@@ -2307,6 +2634,82 @@ fn stream_active_plp_chunk_once<'a>(
             return SQL_ERROR;
         }
     };
+
+    let payload = payload.filled();
+    if typed_target {
+        let mut state = match retained_stmt_state.take() {
+            Some(state) => state,
+            None => {
+                let Ok(state) = stmt.inner.lock() else {
+                    return SQL_ERROR;
+                };
+                state
+            }
+        };
+        if progress.typed_error.is_none() {
+            // The PLP header includes bytes consumed by earlier character reads.
+            let consumed_before = total_read
+                .saturating_sub(read)
+                .saturating_sub(progress.wire_read);
+            let remaining_total = known_total
+                .and_then(|total| total.checked_sub(u64::try_from(consumed_before).ok()?));
+            if typed_plp_chunk_fits(progress.wire_read, read, remaining_total) {
+                progress.wire_read += read;
+                let Some(stream) = state.active_plp.as_mut() else {
+                    post_diag(&mut state, ERR_INTERNAL_CONVERSION);
+                    return SQL_ERROR;
+                };
+                progress.typed_error = reserve_typed_plp_bytes(&mut progress.typed_wire, read)
+                    .and_then(|()| {
+                        progress.typed_wire.extend_from_slice(&payload[..read]);
+                        append_typed_plp_text(
+                            stream,
+                            &payload[..read],
+                            reached_end,
+                            &mut progress.typed_bytes,
+                        )
+                    })
+                    .err();
+            } else {
+                progress.typed_error = Some(ERR_PLP_TYPED_LIMIT);
+            }
+        }
+        progress.typed_scratch = heap_payload;
+        if !reached_end {
+            progress.retry_bytes = TYPED_PLP_CHUNK_BYTES;
+            return SQL_SUCCESS_WITH_INFO;
+        }
+        state.active_plp = None;
+        if let Some(diag) = progress.typed_error {
+            post_diag(&mut state, diag);
+            return finish_get_data(stmt, statement_handle, state, col_index, SQL_ERROR);
+        }
+        state.last_captured = Some((
+            col_index,
+            ColumnValues::String(SqlString::new(
+                std::mem::take(&mut progress.typed_bytes),
+                EncodingType::Utf8,
+            )),
+        ));
+        state.captured_narrow_copy = None;
+        state.captured_plp_wire = Some(CapturedPlpWire {
+            column: col_index,
+            bytes: std::mem::take(&mut progress.typed_wire),
+            offset: 0,
+            text_target: None,
+        });
+        state.current_row_last_col = col_index - 1;
+        state.partial_text_offset = None;
+        let rc = write_captured_column(
+            &mut state,
+            col_index,
+            target_type,
+            target_value_ptr,
+            buffer_length,
+            application_indicator,
+        );
+        return finish_get_data(stmt, statement_handle, state, col_index, rc);
+    }
 
     if widen_narrow_to_utf16 || transcode_utf16_to_utf8 || transcode_narrow_to_utf8 {
         drop(retained_stmt_state.take());
@@ -2329,6 +2732,7 @@ fn stream_active_plp_chunk_once<'a>(
             stream.ensure_narrow_decoder();
             let ActivePlpStream {
                 narrow_decoder,
+                narrow_decoder_finished,
                 pending_units,
                 ..
             } = stream;
@@ -2339,6 +2743,7 @@ fn stream_active_plp_chunk_once<'a>(
             let pending_before = pending_units.len();
             let emit = widen_into_pending(
                 decoder,
+                narrow_decoder_finished,
                 pending_units,
                 &payload[..read],
                 reached_end,
@@ -2398,13 +2803,9 @@ fn stream_active_plp_chunk_once<'a>(
         // writable for one `SqlLen`.
         unsafe { write_if_some(strlen_or_ind_ptr, usable as SqlLen) };
     } else if transcode_utf16_to_utf8 {
-        // The wire carries nvarchar as UTF-16; the caller asked for UTF-8
-        // (SQL_C_CHAR). A code unit or a surrogate pair split across a chunk
-        // boundary is carried on the input side (pending_byte /
-        // pending_high_surrogate). Output can overrun too: a surrogate pair
-        // becomes a 4-byte character, so a chunk may transcode to more UTF-8
-        // than the buffer holds. Transcode the whole chunk, copy only what
-        // fits, and keep the rest in pending_utf8 for the next call.
+        // Preserve split UTF-16 units/surrogates on input. The complete
+        // Unicode chunk is then encoded to client bytes; overflow stays in
+        // pending_bytes and is not encoded again on a continuation.
         {
             let Ok(mut ss) = stmt.inner.lock() else {
                 return SQL_ERROR;
@@ -2416,8 +2817,11 @@ fn stream_active_plp_chunk_once<'a>(
                 pending_byte,
                 pending_high_surrogate,
                 pending_bytes: pending_utf8,
+                pending_loss_ranges,
+                pending_narrow_source,
                 ..
             } = stream;
+            let pending_before = pending_utf8.len();
             let emit = transcode_utf16le_into_pending(
                 &payload[..read],
                 reached_end,
@@ -2426,18 +2830,41 @@ fn stream_active_plp_chunk_once<'a>(
                 pending_utf8,
                 payload_capacity,
             );
+            let emit = if text_output.encoding.is_utf8() {
+                emit
+            } else {
+                // Old carry was drained before reading wire bytes. Only this
+                // newly decoded, complete Unicode chunk is encoded here.
+                match encode_plp_pending_with_loss(
+                    pending_utf8,
+                    pending_loss_ranges,
+                    pending_narrow_source,
+                    pending_before,
+                    text_output.encoding,
+                    payload_capacity,
+                ) {
+                    Ok(()) => {
+                        stream.pending_bytes_encoding = text_output.encoding;
+                        payload_capacity.min(stream.pending_bytes.len())
+                    }
+                    Err(diag) => {
+                        post_diag(&mut ss, diag);
+                        return SQL_ERROR;
+                    }
+                }
+            };
             unsafe {
                 copy_with_nul(
                     target_value_ptr as *mut u8,
                     buffer_length as usize,
-                    &pending_utf8[..emit],
+                    &stream.pending_bytes[..emit],
                 );
                 write_if_some(
                     strlen_or_ind_ptr,
                     SqlLen::try_from(emit).unwrap_or(SqlLen::MAX),
                 );
             }
-            pending_utf8.drain(..emit);
+            progress.code_page_loss |= stream.drain_pending_bytes(emit);
             // Forward progress, mirroring the widening branch's guard. The
             // extra read > 0 term is the UTF-16 difference: a chunk can be a
             // lone carried high surrogate (the #211 straddle), consuming wire
@@ -2460,10 +2887,21 @@ fn stream_active_plp_chunk_once<'a>(
                     &units,
                 );
             } else {
+                let encoded = match text_output.encoding.encode(&hex) {
+                    Ok(encoded) => encoded,
+                    Err(diag) => {
+                        if let Some(state) = retained_stmt_state.as_mut() {
+                            post_diag(&mut **state, diag.into());
+                        } else if let Ok(mut state) = stmt.inner.lock() {
+                            post_diag(&mut state, diag.into());
+                        }
+                        return SQL_ERROR;
+                    }
+                };
                 copy_with_nul(
                     target_value_ptr as *mut u8,
                     buffer_length as usize,
-                    hex.as_bytes(),
+                    &encoded.bytes,
                 );
             }
             // Overwritten with the remaining count if this chunk truncates.
@@ -2473,36 +2911,18 @@ fn stream_active_plp_chunk_once<'a>(
             );
         }
     } else if target_type == SQL_C_BINARY {
-        // Binary delivery is a straight byte copy with no terminator, whatever
-        // the column's encoding. The first chunk uses temporary storage so an
-        // empty value leaves the caller's buffer untouched; subsequent chunks
-        // are read directly into that buffer.
+        // Binary payload lands directly in the caller's buffer without a terminator.
         debug_assert!(
-            direct_wire_output || (staged_binary_read && !target_value_ptr.is_null()) || read == 0,
+            direct_wire_output || read == 0,
             "binary chunk read {read} bytes without a caller buffer to put them in"
         );
         unsafe {
-            if !direct_wire_output && !target_value_ptr.is_null() {
-                std::ptr::copy_nonoverlapping(
-                    payload.as_ptr(),
-                    target_value_ptr.cast::<u8>(),
-                    read,
-                );
-            }
             write_if_some(strlen_or_ind_ptr, read as SqlLen);
         }
     } else if transcode_narrow_to_utf8 {
-        // varchar(max)/char/text under a non-UTF-8 collation. The wire carries
-        // codepage text and SQL_C_CHAR output is UTF-8, so the bytes must be
-        // decoded through the column's own collation — the same conversion
-        // `SqlString::to_utf8_string` performs on the non-PLP path, so a value
-        // delivered inline and the same value streamed agree byte for byte
-        // (AB#47566).
-        //
-        // The decoder carries a multi-byte sequence split across a chunk
-        // boundary (a DBCS collation puts two wire bytes on some characters),
-        // and pending_utf8 carries output the caller's buffer had no room for,
-        // since decoding expands: CP1252 0x80 is three UTF-8 bytes.
+        // The source decoder carries split wire characters. Only its newly
+        // produced Unicode suffix is encoded, leaving existing client-byte
+        // carry unchanged even when a caller buffer splits a DBCS character.
         {
             let Ok(mut ss) = stmt.inner.lock() else {
                 return SQL_ERROR;
@@ -2511,36 +2931,87 @@ fn stream_active_plp_chunk_once<'a>(
                 return SQL_ERROR;
             };
             stream.ensure_narrow_decoder();
-            let ActivePlpStream {
-                narrow_decoder,
-                pending_bytes: pending_utf8,
-                ..
-            } = stream;
-            let Some(decoder) = narrow_decoder.as_mut() else {
+            let finished = stream.narrow_decoder_finished;
+            let Some(held_partial) = stream
+                .narrow_decoder
+                .as_ref()
+                .map(|decoder| !finished && narrow_decoder_has_partial_character(decoder))
+            else {
                 error!("SQLGetData: narrow PLP stream has no encoding to convert through");
                 return SQL_ERROR;
             };
-            let pending_before = pending_utf8.len();
+            let pending_before = stream.pending_bytes.len();
+            let fit = narrow_source_fit(
+                &payload[..read],
+                payload_capacity.saturating_sub(pending_before),
+                held_partial,
+            );
+            if fit < read {
+                // Unconverted source stays on the stream so a target switch
+                // still finds it raw.
+                stream.restore_source_prefix(
+                    &payload[fit..read],
+                    total_read,
+                    known_total,
+                    reached_end,
+                );
+                total_read = total_read.saturating_sub(read - fit);
+                read = fit;
+                reached_end = false;
+            }
+            let ActivePlpStream {
+                narrow_decoder,
+                narrow_decoder_finished,
+                pending_bytes: pending_utf8,
+                pending_loss_ranges,
+                pending_narrow_source,
+                ..
+            } = stream;
+            let Some(decoder) = narrow_decoder.as_mut() else {
+                return SQL_ERROR;
+            };
             let emit = transcode_narrow_into_pending(
                 decoder,
+                narrow_decoder_finished,
                 pending_utf8,
                 &payload[..read],
                 reached_end,
                 payload_capacity,
             );
             decoded_output = pending_utf8.len() > pending_before;
+            let emit = if text_output.encoding.is_utf8() {
+                emit
+            } else {
+                match encode_plp_pending_with_loss(
+                    pending_utf8,
+                    pending_loss_ranges,
+                    pending_narrow_source,
+                    pending_before,
+                    text_output.encoding,
+                    payload_capacity,
+                ) {
+                    Ok(()) => {
+                        stream.pending_bytes_encoding = text_output.encoding;
+                        payload_capacity.min(stream.pending_bytes.len())
+                    }
+                    Err(diag) => {
+                        post_diag(&mut ss, diag);
+                        return SQL_ERROR;
+                    }
+                }
+            };
             unsafe {
                 copy_with_nul(
                     target_value_ptr as *mut u8,
                     buffer_length as usize,
-                    &pending_utf8[..emit],
+                    &stream.pending_bytes[..emit],
                 );
                 write_if_some(
                     strlen_or_ind_ptr,
                     SqlLen::try_from(emit).unwrap_or(SqlLen::MAX),
                 );
             }
-            pending_utf8.drain(..emit);
+            progress.code_page_loss |= stream.drain_pending_bytes(emit);
             // Same forward-progress guard as the widening branch: consuming wire
             // while emitting nothing is progress (the decoder is holding a
             // partial sequence); doing neither is a stalled stream.
@@ -2551,12 +3022,14 @@ fn stream_active_plp_chunk_once<'a>(
         }
     } else {
         // SQL_C_CHAR delivery of a text PLP column whose wire bytes are already
-        // UTF-8, copied verbatim. `SingleByteText` reaches here only when its
-        // collation is UTF-8 (or did not resolve, where there is nothing to
-        // decode through); anything else took the transcode branch above. The
-        // two arms are kept separate so the distinction stays recorded: `json`
-        // (`Utf8Text`) carries no collation at all and must never be folded into
-        // the codepage conversion, or non-ASCII json silently corrupts.
+        // in the client encoding, copied verbatim. `SingleByteText` reaches here
+        // only when its collation is UTF-8, its code page is the client's
+        // (`narrow_plp_copies_verbatim`), or it did not resolve, where there is
+        // nothing to decode through; anything else took the transcode branch
+        // above. The two arms are kept separate so the distinction stays
+        // recorded: `json` (`Utf8Text`) carries no collation at all and must
+        // never be folded into the conversion logic: it has no collation, but
+        // still needs transcoding when the client encoding is not UTF-8.
         let copy_verbatim = || unsafe {
             if direct_wire_output {
                 target_value_ptr.cast::<u8>().add(read).write_unaligned(0);
@@ -2570,11 +3043,11 @@ fn stream_active_plp_chunk_once<'a>(
             write_if_some(strlen_or_ind_ptr, read as SqlLen);
         };
         match plp_encoding {
-            // varchar(max)/char/text under a UTF-8 collation — already UTF-8 on
-            // the wire, so verbatim is the conversion.
+            // varchar(max)/char/text under a UTF-8 collation, or one whose code
+            // page is the client's -- already in the client encoding.
             Some(PlpEncoding::SingleByteText) => copy_verbatim(),
-            // json — UTF-8 on the wire; delivered verbatim to SQL_C_CHAR. Must
-            // stay distinct from SingleByteText (see above).
+            // json — UTF-8 on the wire with no collation; this branch is reached
+            // only when the client encoding also permits verbatim delivery.
             Some(PlpEncoding::Utf8Text) => copy_verbatim(),
             // Utf16Text/Binary/None never reach this branch: the compatibility
             // gate rejects them or an earlier arm handles them. Assert the
@@ -2774,12 +3247,180 @@ fn stream_active_plp_chunk_once<'a>(
     };
     unsafe { write_if_some(application_indicator, remaining_indicator) };
     post_diag(&mut stmt_state, WARN_STRING_TRUNCATION);
+    if progress.code_page_loss && text_output.warn_on_loss {
+        post_diag(&mut stmt_state, WARN_CODE_PAGE_CONVERSION_LOSS);
+    }
 
     SQL_SUCCESS_WITH_INFO
 }
 
+/// Reads the next PLP bytes for `statement_handle` from the connection into
+/// `payload`, filling the stream's read-ahead when the output is wire-shaped.
+///
+/// The outer `Err` is the return code after a diagnostic was posted; the inner
+/// result is the TDS read outcome.
+fn read_plp_wire(
+    stmt: &StmtHandle,
+    statement_handle: SqlHandle,
+    payload: &mut ReadBuf<'_>,
+    read_ahead: bool,
+) -> Result<TdsResult<PlpChunk>, SqlReturn> {
+    #[cfg(test)]
+    tests::PLP_WIRE_READS.with(|reads| reads.set(reads.get() + 1));
+    let dbc = stmt.parent_dbc();
+    let mut dbc_state = match dbc.inner.lock() {
+        Ok(state) => state,
+        Err(_) => {
+            error!("SQLGetData: dbc mutex poisoned while reading PLP stream");
+            return Err(SQL_ERROR);
+        }
+    };
+    let owner = WireOwner::Statement(statement_handle);
+    let buffered_read = match dbc_state
+        .wire
+        .parked_client_mut(owner, ClaimPolicy::IdleOrOwn)
+    {
+        Ok(client) => client.try_read_active_plp_chunk_into(payload),
+        Err(claim_error) => {
+            post_claim_error(dbc_state, stmt, claim_error);
+            return Err(SQL_ERROR);
+        }
+    };
+    dbc_state.wire.reserve(statement_handle);
+    Ok(match buffered_read {
+        Ok(CursorPoll::Ready(chunk)) => {
+            drop(dbc_state);
+            Ok(chunk)
+        }
+        Err(error) => {
+            drop(dbc_state);
+            Err(error)
+        }
+        Ok(CursorPoll::Pending) => {
+            let mut client = match dbc_state.wire.claim(owner, ClaimPolicy::IdleOrOwn) {
+                Ok(lease) => lease,
+                Err(claim_error) => {
+                    post_claim_error(dbc_state, stmt, claim_error);
+                    return Err(SQL_ERROR);
+                }
+            };
+            drop(dbc_state);
+            let mut prefetch_scratch = {
+                let Ok(mut stmt_state) = stmt.inner.lock() else {
+                    error!("SQLGetData: stmt mutex poisoned while taking PLP prefetch buffer");
+                    return Err(SQL_ERROR);
+                };
+                std::mem::take(&mut stmt_state.plp_prefetch_scratch)
+            };
+            let result = dbc.runtime.block_on(async {
+                let chunk = client.read_active_plp_chunk_into(payload).await?;
+                let remaining = chunk
+                    .known_total
+                    .and_then(|total| total.checked_sub(chunk.total_read as u64))
+                    .and_then(|bytes| usize::try_from(bytes).ok());
+                let prefetch_len = remaining.filter(|remaining| {
+                    read_ahead
+                        && *remaining > 0
+                        && *remaining <= MAX_PLP_PREFETCH_BYTES
+                        && !chunk.reached_end
+                });
+                let Some(prefetch_len) = prefetch_len else {
+                    return Ok((chunk, None, Some(prefetch_scratch), None));
+                };
+
+                prefetch_scratch.resize(prefetch_len, 0);
+                match client.read_active_plp_chunk(&mut prefetch_scratch).await {
+                    Ok(tail) => {
+                        let carry = (prefetch_scratch, tail, chunk.total_read);
+                        Ok((chunk, Some(carry), None, None))
+                    }
+                    Err(error @ mssql_tds::error::Error::OperationCancelledError(_)) => Err(error),
+                    Err(error) => Ok((chunk, None, Some(prefetch_scratch), Some(error))),
+                }
+            });
+            if !dbc.return_lease(client, LeaseReturn::KeepReservation) {
+                return Err(SQL_ERROR);
+            }
+            match result {
+                Ok((chunk, carry, unused_scratch, prefetch_error)) => {
+                    let Ok(mut stmt_state) = stmt.inner.lock() else {
+                        error!("SQLGetData: stmt mutex poisoned while saving PLP prefetch buffer");
+                        return Err(SQL_ERROR);
+                    };
+                    if let Some((bytes, tail, total_read_before)) = carry {
+                        let Some(stream) = stmt_state.active_plp.as_mut() else {
+                            error!("SQLGetData: PLP stream vanished while saving prefetched bytes");
+                            return Err(SQL_ERROR);
+                        };
+                        stream.set_prefetched_wire(
+                            bytes,
+                            tail.read,
+                            total_read_before,
+                            tail.known_total,
+                            tail.reached_end,
+                        );
+                    } else if let Some(buffer) = unused_scratch {
+                        stmt_state.plp_prefetch_scratch = buffer;
+                    }
+                    if let Some(error) = prefetch_error {
+                        let Some(stream) = stmt_state.active_plp.as_mut() else {
+                            error!("SQLGetData: PLP stream vanished while saving prefetch error");
+                            return Err(SQL_ERROR);
+                        };
+                        stream.set_prefetch_error(error);
+                    }
+                    Ok(chunk)
+                }
+                Err(error) => Err(error),
+            }
+        }
+    })
+}
+
 fn narrow_decoder_has_partial_character(decoder: &ResolvedDecoder) -> bool {
     decoder.has_pending_narrow_character()
+}
+
+fn encode_plp_pending_with_loss(
+    pending: &mut Vec<u8>,
+    loss_ranges: &mut Vec<std::ops::Range<usize>>,
+    source: &mut Option<(Vec<u8>, usize)>,
+    start: usize,
+    encoding: ClientEncoding,
+    payload_capacity: usize,
+) -> Result<(), DiagMsg> {
+    let text = std::str::from_utf8(&pending[start..]).map_err(|_| ERR_INVALID_CHARACTER_VALUE)?;
+    let encoded = encoding.encode(text)?;
+    if encoded.had_loss {
+        let mut offset = start;
+        let mut scalar = [0; 4];
+        for ch in text.chars() {
+            let character = encoding.encode(ch.encode_utf8(&mut scalar))?;
+            let end = offset.saturating_add(character.bytes.len());
+            if character.had_loss {
+                if let Some(previous) = loss_ranges.last_mut().filter(|range| range.end == offset) {
+                    previous.end = end;
+                } else {
+                    loss_ranges
+                        .try_reserve(1)
+                        .map_err(|_| ERR_MEMORY_ALLOCATION)?;
+                    loss_ranges.push(offset..end);
+                }
+            }
+            offset = end;
+        }
+    }
+    if let std::borrow::Cow::Owned(bytes) = encoded.bytes {
+        if start == 0 {
+            let retain_source = bytes.len() > payload_capacity;
+            let original = std::mem::replace(pending, bytes);
+            *source = retain_source.then_some((original, 0));
+        } else {
+            pending.truncate(start);
+            pending.extend_from_slice(&bytes);
+        }
+    }
+    Ok(())
 }
 
 /// Converted bytes include both emitted output and decoded bytes withheld by
@@ -2797,6 +3438,190 @@ pub(crate) fn converted_narrow_indicator(
     })
 }
 
+fn reserve_typed_plp_bytes(bytes: &mut Vec<u8>, additional: usize) -> Result<(), DiagMsg> {
+    #[cfg(test)]
+    let additional = tests::typed_plp_reserve_size(additional);
+    bytes
+        .try_reserve(additional)
+        .map_err(|_| ERR_MEMORY_ALLOCATION)
+}
+
+fn append_typed_plp_text(
+    stream: &mut ActivePlpStream,
+    payload: &[u8],
+    reached_end: bool,
+    bytes: &mut Vec<u8>,
+) -> Result<(), DiagMsg> {
+    if stream.pending_bytes_utf16 {
+        // An odd carry starts with the high byte of a unit whose low byte
+        // was already delivered. Do not pair it with the next code unit.
+        let partial_unit = stream.pending_bytes.len() % 2;
+        if partial_unit != 0 {
+            reserve_typed_plp_bytes(bytes, char::REPLACEMENT_CHARACTER.len_utf8())?;
+            bytes.extend_from_slice(
+                char::REPLACEMENT_CHARACTER
+                    .encode_utf8(&mut [0; 4])
+                    .as_bytes(),
+            );
+        }
+        append_typed_utf16(
+            &stream.pending_bytes[partial_unit..],
+            true,
+            &mut None,
+            &mut None,
+            bytes,
+        )?;
+    } else if !stream.pending_bytes_encoding.is_utf8() {
+        let skip = if let Some((source, delivered)) = stream.pending_narrow_source.as_ref() {
+            let text = std::str::from_utf8(source).map_err(|_| ERR_INVALID_CHARACTER_VALUE)?;
+            let offset = stream
+                .pending_bytes_encoding
+                .utf8_offset_for_client_bytes(text, *delivered)?;
+            stream
+                .pending_bytes_encoding
+                .encode(&text[..offset])?
+                .bytes
+                .len()
+                .saturating_sub(*delivered)
+                .min(stream.pending_bytes.len())
+        } else {
+            0
+        };
+        let text = stream
+            .pending_bytes_encoding
+            .decode(&stream.pending_bytes[skip..])?;
+        reserve_typed_plp_bytes(bytes, text.len())?;
+        bytes.extend_from_slice(text.as_bytes());
+    } else {
+        reserve_typed_plp_bytes(bytes, stream.pending_bytes.len())?;
+        bytes.extend_from_slice(&stream.pending_bytes);
+    }
+    stream.pending_bytes.clear();
+    stream.pending_loss_ranges.clear();
+    stream.pending_narrow_source = None;
+    stream.pending_bytes_utf16 = false;
+    stream.pending_bytes_encoding = ClientEncoding::UTF8;
+    if !stream.pending_units.is_empty() {
+        let bound = stream
+            .pending_units
+            .len()
+            .checked_mul(3)
+            .ok_or(ERR_MEMORY_ALLOCATION)?;
+        reserve_typed_plp_bytes(bytes, bound)?;
+        for ch in char::decode_utf16(stream.pending_units.iter().copied()) {
+            bytes.extend_from_slice(
+                ch.unwrap_or(char::REPLACEMENT_CHARACTER)
+                    .encode_utf8(&mut [0; 4])
+                    .as_bytes(),
+            );
+        }
+        stream.pending_units.clear();
+    }
+    match stream.encoding {
+        PlpEncoding::Utf16Text => {
+            append_typed_utf16(
+                payload,
+                reached_end,
+                &mut stream.pending_byte,
+                &mut stream.pending_high_surrogate,
+                bytes,
+            )?;
+        }
+        PlpEncoding::SingleByteText | PlpEncoding::Utf8Text => {
+            if stream.narrow_decoder.is_none() {
+                #[cfg(test)]
+                if tests::typed_plp_decoder_allocation_fails() {
+                    return Err(ERR_MEMORY_ALLOCATION);
+                }
+                stream.narrow_decoder = Some(
+                    stream
+                        .narrow_encoding
+                        .ok_or(ERR_INTERNAL_CONVERSION)?
+                        .try_new_decoder_without_bom_handling()
+                        .ok_or(ERR_MEMORY_ALLOCATION)?,
+                );
+                stream.narrow_decoder_finished = false;
+            }
+            if stream.narrow_decoder_finished {
+                return if payload.is_empty() && reached_end {
+                    Ok(())
+                } else {
+                    Err(ERR_INTERNAL_CONVERSION)
+                };
+            }
+            let decoder = stream
+                .narrow_decoder
+                .as_mut()
+                .ok_or(ERR_INTERNAL_CONVERSION)?;
+            let bound = decoder
+                .max_utf8_buffer_length(payload.len())
+                .ok_or(ERR_MEMORY_ALLOCATION)?;
+            reserve_typed_plp_bytes(bytes, bound)?;
+            let base = bytes.len();
+            bytes.resize(base + bound, 0);
+            let (result, consumed, written, _) =
+                decoder.decode_to_utf8(payload, &mut bytes[base..], reached_end);
+            bytes.truncate(base + written);
+            if result != encoding_rs::CoderResult::InputEmpty || consumed != payload.len() {
+                return Err(ERR_INTERNAL_CONVERSION);
+            }
+            // Unlike the character helpers, typed decoding flushes empty final
+            // input too; the guard above prevents finalizing that decoder twice.
+            stream.narrow_decoder_finished = reached_end;
+        }
+        PlpEncoding::Binary => return Err(ERR_INTERNAL_CONVERSION),
+    }
+    Ok(())
+}
+
+fn append_typed_utf16(
+    payload: &[u8],
+    reached_end: bool,
+    pending_byte: &mut Option<u8>,
+    pending_high: &mut Option<u16>,
+    output: &mut Vec<u8>,
+) -> Result<(), DiagMsg> {
+    let bound = payload
+        .len()
+        .checked_add(2)
+        .and_then(|len| len.checked_mul(3))
+        .ok_or(ERR_MEMORY_ALLOCATION)?;
+    reserve_typed_plp_bytes(output, bound)?;
+    let mut emit = |ch: char| {
+        output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+    };
+    for &byte in payload {
+        let Some(low) = pending_byte.take() else {
+            *pending_byte = Some(byte);
+            continue;
+        };
+        let unit = u16::from_le_bytes([low, byte]);
+        if let Some(high) = pending_high.take() {
+            if (0xdc00..=0xdfff).contains(&unit) {
+                let scalar =
+                    0x10000 + ((u32::from(high) - 0xd800) << 10) + u32::from(unit) - 0xdc00;
+                emit(char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER));
+                continue;
+            }
+            emit(char::REPLACEMENT_CHARACTER);
+        }
+        if is_high_surrogate(unit) {
+            *pending_high = Some(unit);
+        } else {
+            emit(char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    if reached_end {
+        if pending_high.take().is_some() {
+            emit(char::REPLACEMENT_CHARACTER);
+        }
+        if pending_byte.take().is_some() {
+            emit(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    Ok(())
+}
+
 /// Decodes one chunk of narrow PLP wire bytes to UTF-16 for `SQL_C_WCHAR`
 /// delivery, accumulating into `pending`, and returns how many code units the
 /// caller's buffer can take.
@@ -2809,8 +3634,11 @@ pub(crate) fn converted_narrow_indicator(
 /// carries code units the caller's buffer had no room for. Both are needed:
 /// the wire and the caller advance at rates that are unrelated when the
 /// encoding is variable-width.
+/// `decoder_finalized` is caller-owned state that must live with `decoder`; it
+/// is set once when `reached_end` first arrives and must not be reset.
 pub(crate) fn widen_into_pending(
     decoder: &mut ResolvedDecoder,
+    decoder_finalized: &mut bool,
     pending: &mut Vec<u16>,
     payload: &[u8],
     reached_end: bool,
@@ -2831,10 +3659,11 @@ pub(crate) fn widen_into_pending(
     // with one unit of room), and the caller's buffer may legitimately be that
     // small.
     //
-    // `reached_end` flushes any half-formed sequence to U+FFFD, and the decoder
-    // must not be used afterwards. Once the wire is exhausted there is nothing
-    // left to feed it, so later calls only drain what is already decoded.
-    if !(payload.is_empty() && reached_end) {
+    // `reached_end` flushes any half-formed sequence to U+FFFD. It can arrive
+    // with no payload, so finalization is tracked separately from pending
+    // output: later calls may still need to drain decoded units without using
+    // the decoder again.
+    if !*decoder_finalized && (!payload.is_empty() || reached_end) {
         let base = pending.len();
         let headroom = decoder
             .max_utf16_buffer_length(payload.len())
@@ -2848,6 +3677,12 @@ pub(crate) fn widen_into_pending(
             "widening output slice was too short, so input bytes were dropped"
         );
         pending.truncate(base + written);
+        *decoder_finalized = reached_end;
+    } else if *decoder_finalized {
+        debug_assert!(
+            payload.is_empty() && reached_end,
+            "widening decoder used after finalization: expected a drain-only call"
+        );
     }
     out_units.min(pending.len())
 }
@@ -2874,6 +3709,23 @@ fn narrow_max_read(payload_capacity: usize, pending_utf8_len: usize) -> usize {
     }
 }
 
+/// How many of `source`'s narrow bytes to decode into `room` UTF-8 bytes.
+///
+/// A leading ASCII run decodes one byte to one byte, so it is taken whole; the
+/// rest gets the worst-case budget of [`narrow_max_read`]. A decoder already
+/// holding part of a character may expand its first byte, so it gets only the
+/// worst-case budget. Never below one byte of non-empty input, so a call always
+/// makes progress.
+fn narrow_source_fit(source: &[u8], room: usize, held_partial: bool) -> usize {
+    let ascii = if held_partial {
+        0
+    } else {
+        encoding_rs::Encoding::ascii_valid_up_to(source).min(room)
+    };
+    let fit = ascii + narrow_max_read(room - ascii, 0);
+    fit.max(1).min(source.len())
+}
+
 /// Decodes one chunk of narrow PLP wire bytes to UTF-8 for `SQL_C_CHAR`
 /// delivery, accumulating into `pending`, and returns how many bytes the
 /// caller's buffer can take.
@@ -2886,24 +3738,27 @@ fn narrow_max_read(payload_capacity: usize, pending_utf8_len: usize) -> usize {
 /// carries bytes the caller's buffer had no room for. Both are needed: the wire
 /// and the caller advance at unrelated rates once the encoding is
 /// variable-width on either side.
+/// `decoder_finalized` is caller-owned state that must live with `decoder`; it
+/// is set once when `reached_end` first arrives and must not be reset.
 pub(crate) fn transcode_narrow_into_pending(
     decoder: &mut ResolvedDecoder,
+    decoder_finalized: &mut bool,
     pending: &mut Vec<u8>,
     payload: &[u8],
     reached_end: bool,
     out_bytes: usize,
 ) -> usize {
-    // `reached_end` flushes any half-formed sequence to U+FFFD, and the decoder
-    // must not be used afterwards. Once the wire is exhausted there is nothing
-    // left to feed it, so later calls only drain what is already decoded.
-    //
-    // The flush therefore only happens when the final wire bytes and
-    // `reached_end` arrive together. If `reached_end` first arrives on a call
-    // with no payload, a sequence the decoder is still holding is dropped rather
-    // than replaced. Same shape as `widen_into_pending` above, which has carried
-    // this guard since before this path existed; tracked in AB#48073.
-    if !(payload.is_empty() && reached_end) {
+    // `reached_end` can arrive with no payload. Finalize exactly once so an
+    // incomplete source character becomes U+FFFD, then let later calls drain
+    // pending output without reusing the decoder.
+    if !*decoder_finalized && (!payload.is_empty() || reached_end) {
         decode_narrow_into_pending(decoder, pending, payload, reached_end);
+        *decoder_finalized = reached_end;
+    } else if *decoder_finalized {
+        debug_assert!(
+            payload.is_empty() && reached_end,
+            "narrow decoder used after finalization: expected a drain-only call"
+        );
     }
     // A character may be split across two SQLGetData calls at the byte level,
     // exactly as the UTF-16 transcode does it: the application concatenates the
@@ -2995,8 +3850,8 @@ pub(crate) fn utf16le_chunk_to_utf8(
     if let Some(high) = pending_high_surrogate.take() {
         units.push(high);
     }
-    for pair in bytes[..even].chunks_exact(2) {
-        units.push(u16::from_le_bytes([pair[0], pair[1]]));
+    for pair in bytes[..even].as_chunks::<2>().0 {
+        units.push(u16::from_le_bytes(*pair));
     }
 
     // Hold back a trailing lone high surrogate so it can pair with the low
@@ -3074,6 +3929,35 @@ pub(crate) fn column_value_to_bytes(value: &ColumnValues) -> Option<&[u8]> {
     }
 }
 
+fn captured_column_bytes(stmt_state: &StmtState, col_index: usize) -> Option<&[u8]> {
+    if let Some(wire) = stmt_state
+        .captured_plp_wire
+        .as_ref()
+        .filter(|wire| wire.column == col_index)
+    {
+        return Some(&wire.bytes);
+    }
+    stmt_state
+        .last_captured
+        .as_ref()
+        .filter(|(column, _)| *column == col_index)
+        .and_then(|(_, value)| column_value_to_bytes(value))
+}
+
+fn captured_binary_offset(stmt_state: &StmtState, col_index: usize) -> usize {
+    if let Some(wire) = stmt_state
+        .captured_plp_wire
+        .as_ref()
+        .filter(|wire| wire.column == col_index)
+    {
+        return wire.offset;
+    }
+    stmt_state
+        .partial_text_offset
+        .filter(|(column, _)| *column == col_index)
+        .map_or(0, |(_, offset)| offset)
+}
+
 /// Byte count a value would occupy in its `SQL_C_BINARY` form, for the length
 /// probe. `SQL_NO_TOTAL` where the binary encoding is not fixed by the value
 /// alone, so there is no length to promise for those; `column_value_to_bytes`
@@ -3120,7 +4004,7 @@ unsafe fn deliver_captured_binary(
     buffer_length: SqlLen,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    let Some((_, value)) = stmt_state.last_captured.as_ref() else {
+    if stmt_state.last_captured.is_none() {
         post_sql_error(
             stmt_state,
             SQLSTATE_24000,
@@ -3128,8 +4012,8 @@ unsafe fn deliver_captured_binary(
             "Requested column is not available in the current row",
         );
         return SQL_ERROR;
-    };
-    let Some(bytes) = column_value_to_bytes(value) else {
+    }
+    let Some(bytes) = captured_column_bytes(stmt_state, col_index) else {
         // Left resident so a retry with a target this driver delivers can work.
         post_sql_error(
             stmt_state,
@@ -3140,12 +4024,7 @@ unsafe fn deliver_captured_binary(
         return SQL_ERROR;
     };
 
-    let offset = stmt_state
-        .partial_text_offset
-        .filter(|(c, _)| *c == col_index)
-        .map(|(_, o)| o)
-        .unwrap_or(0)
-        .min(bytes.len());
+    let offset = captured_binary_offset(stmt_state, col_index).min(bytes.len());
     let remaining = bytes.len() - offset;
     let capacity = usize::try_from(buffer_length).unwrap_or(0);
     let take = remaining.min(capacity);
@@ -3167,7 +4046,15 @@ unsafe fn deliver_captured_binary(
     };
 
     if take < remaining {
-        stmt_state.partial_text_offset = Some((col_index, offset + take));
+        if let Some(wire) = stmt_state
+            .captured_plp_wire
+            .as_mut()
+            .filter(|wire| wire.column == col_index)
+        {
+            wire.offset = offset + take;
+        } else {
+            stmt_state.partial_text_offset = Some((col_index, offset + take));
+        }
         stmt_state.direct_text_target = None;
         post_diag(stmt_state, WARN_STRING_TRUNCATION);
         return SQL_SUCCESS_WITH_INFO;
@@ -3229,6 +4116,14 @@ pub(crate) unsafe fn convert_typed_c(
     target_value_ptr: SqlPointer,
     strlen_or_ind_ptr: *mut SqlLen,
 ) -> Result<ConvOk, ConvError> {
+    if matches!(value, ColumnValues::String(text) if text.bytes.is_empty())
+        && (is_integer_c_target(target_type)
+            || is_float_c_target(target_type)
+            || target_type == SQL_C_GUID)
+    {
+        unsafe { write_if_some(strlen_or_ind_ptr, 0) };
+        return Ok(ConvOk::Exact);
+    }
     unsafe {
         if is_integer_c_target(target_type) {
             convert_integer_c(value, target_type, target_value_ptr, strlen_or_ind_ptr)
@@ -3254,37 +4149,8 @@ fn finish_typed_conv(
             post_diag(stmt_state, WARN_FRACTIONAL_TRUNCATION);
             SQL_SUCCESS_WITH_INFO
         }
-        Err(ConvError::OutOfRange) => {
-            post_diag(stmt_state, ERR_NUMERIC_OUT_OF_RANGE);
-            SQL_ERROR
-        }
-        Err(ConvError::InvalidDatetimeFormat) => {
-            post_diag(stmt_state, ERR_INVALID_DATETIME_FORMAT);
-            SQL_ERROR
-        }
-        Err(ConvError::DatetimeFieldOverflow) => {
-            post_diag(stmt_state, ERR_DATETIME_FIELD_OVERFLOW);
-            SQL_ERROR
-        }
-        Err(ConvError::Restricted) => {
-            post_diag(stmt_state, ERR_RESTRICTED_DATA_TYPE);
-            SQL_ERROR
-        }
-        Err(ConvError::InvalidCharacterValue) => {
-            post_diag(stmt_state, ERR_INVALID_CHARACTER_VALUE);
-            SQL_ERROR
-        }
-        Err(ConvError::Internal) => {
-            post_diag(stmt_state, ERR_INTERNAL_CONVERSION);
-            SQL_ERROR
-        }
-        Err(ConvError::NotHandledHere) => {
-            post_sql_error(
-                stmt_state,
-                SQLSTATE_HYC00,
-                0,
-                "Column type conversion not yet implemented",
-            );
+        Err(error) => {
+            post_diag(stmt_state, error.into());
             SQL_ERROR
         }
     }
@@ -3328,8 +4194,10 @@ fn xml_to_text(bytes: &[u8]) -> Result<String, TextError> {
         return Err(TextError::Malformed);
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     String::from_utf16(&units).map_err(|_| TextError::Malformed)
 }
@@ -3416,8 +4284,7 @@ pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError
         ColumnValues::SmallMoney(m) => Ok(strip_sub_one_leading_zero(money_scaled_to_string(
             i64::from(m.int_val),
         ))),
-        // `SqlString::to_utf8_string` unwraps on its UTF-8 branch; decode fallibly.
-        ColumnValues::String(s) => sql_string_to_text(s).ok_or(TextError::Malformed),
+        ColumnValues::String(s) => Ok(s.to_utf8_string()),
         ColumnValues::Xml(x) => xml_to_text(&x.bytes),
         // `SqlJson::as_string` unwraps; decode fallibly.
         ColumnValues::Json(j) => {
@@ -3448,28 +4315,50 @@ pub(crate) fn column_value_to_text(v: &ColumnValues) -> Result<String, TextError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::get_info::assert_getdata_extension_not_advertised;
+    use crate::api::odbc_types::{
+        SQL_ATTR_ROW_ARRAY_SIZE, SQL_GD_ANY_COLUMN, SQL_GD_ANY_ORDER, SQL_GD_BLOCK, SQL_GD_BOUND,
+        SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE, SqlInteger,
+    };
     use crate::api::odbc_types::{SQL_C_SLONG, SQL_C_TYPE_TIMESTAMP, SqlSsTime2Struct};
-    use crate::api::odbc_types::{SQL_NO_DATA, SQL_NTS, SQL_NULL_HANDLE};
-    use crate::error::diag::DiagRecord;
+    use crate::handles::DbcHandle;
     use crate::handles::stmt::BufferedGetDataRow;
-    use crate::handles::{DbcHandle, EnvHandle};
     use crate::test_support::TestHandles;
+    use crate::test_support::assert_last_diag;
     use mssql_tds::datatypes::sql_string::SqlString;
     use mssql_tds::datatypes::sqldatatypes::TdsDataType;
-    use mssql_tds::test_client_support::{int_columns, tds_client_from_int_rows};
+    use mssql_tds::test_client_support::{
+        done_select_no_more, info, int_columns, tds_client_from_int_rows,
+        tds_client_from_int_rows_with_trailing_tokens,
+    };
 
-    /// Assert the most recent diagnostic matches the expected canonical
-    /// SQLSTATE and message text (the message is prefixed by the driver, so we
-    /// match on a substring).
-    fn assert_last_diag(records: &[DiagRecord], expected: DiagMsg) {
-        let d = records.last().expect("expected a diagnostic record");
-        assert_eq!(d.sql_state, expected.state, "SQLSTATE mismatch");
-        assert!(
-            d.message.contains(expected.text),
-            "message {:?} did not contain {:?}",
-            d.message,
-            expected.text
-        );
+    thread_local! {
+        static FAIL_TYPED_PLP_RESERVE_AFTER: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+        static FAIL_TYPED_PLP_DECODER_ALLOCATION: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn typed_plp_decoder_allocation_fails() -> bool {
+        FAIL_TYPED_PLP_DECODER_ALLOCATION.replace(false)
+    }
+
+    pub(super) fn typed_plp_reserve_size(additional: usize) -> usize {
+        if additional == 0 {
+            return additional;
+        }
+        FAIL_TYPED_PLP_RESERVE_AFTER.with(|remaining| match remaining.get() {
+            Some(0) => {
+                remaining.set(None);
+                // Trigger a real TryReserveError without exhausting process memory.
+                usize::MAX
+            }
+            Some(count) => {
+                remaining.set(Some(count - 1));
+                additional
+            }
+            None => additional,
+        })
     }
 
     #[test]
@@ -3495,6 +4384,224 @@ mod tests {
             SQL_ERROR
         );
         assert_last_diag(&state.diag_records, ERR_INTERNAL_CONVERSION);
+    }
+
+    #[test]
+    fn unhandled_typed_conversion_preserves_unsupported_diagnostic() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut state = stmt.inner.lock().unwrap();
+        assert_eq!(
+            finish_typed_conv(&mut state, Err(ConvError::NotHandledHere)),
+            SQL_ERROR
+        );
+        assert_last_diag(&state.diag_records, ERR_COLUMN_CONVERSION_NOT_IMPLEMENTED);
+    }
+
+    #[test]
+    fn client_codec_failure_preserves_captured_data_for_retry() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 932, false);
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::new(utf16le("\u{3042}"), EncodingType::Utf16)),
+        );
+        let mut output = [0xcc; 8];
+        let mut length = -99;
+        let mut read = || unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                1,
+                SQL_C_CHAR,
+                output.as_mut_ptr().cast(),
+                8,
+                &mut length,
+            )
+        };
+        assert_eq!(with_failure(Call::Encode, 0, &mut read), SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_INTERNAL_CONVERSION,
+        );
+        assert_eq!(read(), SQL_SUCCESS);
+        assert_eq!(&output[..3], b"\x82\xa0\0");
+        assert_eq!(length, 2);
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn client_codec_failure_during_loss_reporting_is_not_a_truncation_success() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 1252, true);
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::new(
+                utf16le("\u{3042}\u{3044}"),
+                EncodingType::Utf16,
+            )),
+        );
+        let mut output = [0xcc; 4];
+        let mut length = -99;
+        let rc = with_failure(Call::Encode, 1, || unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                1,
+                SQL_C_CHAR,
+                output.as_mut_ptr().cast(),
+                2,
+                &mut length,
+            )
+        });
+        assert_eq!(rc, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_INTERNAL_CONVERSION,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_codec_hex_failures_report_hy000_for_captured_and_streamed_values() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+
+        for streamed in [false, true] {
+            for retained in [false, true] {
+                for after in 0..=usize::from(streamed) {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    client_code_page(&h, 12000, false);
+                    if streamed {
+                        prefetched_text_stream(&h, PlpEncoding::Binary, None, vec![0xab], Some(1));
+                    } else {
+                        stmt_with_captured(&h, ColumnValues::Bytes(vec![0xab]));
+                    }
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                    let mut output = [0xcc; 16];
+                    let mut length = -99;
+                    let rc = with_failure(Call::Encode, after, || {
+                        if !streamed || retained {
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    h.stmt,
+                                    1,
+                                    SQL_C_CHAR,
+                                    output.as_mut_ptr().cast(),
+                                    16,
+                                    &mut length,
+                                )
+                            }
+                        } else {
+                            stream_active_plp_chunk(
+                                stmt,
+                                h.stmt,
+                                1,
+                                SQL_C_CHAR,
+                                output.as_mut_ptr().cast(),
+                                16,
+                                &mut length,
+                                false,
+                                None,
+                                None,
+                            )
+                        }
+                    });
+                    assert_eq!(rc, SQL_ERROR);
+                    assert_eq!(output, [0xcc; 16]);
+                    assert_last_diag(
+                        &stmt.inner.lock().unwrap().diag_records,
+                        ERR_INTERNAL_CONVERSION,
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_codec_hex_failure_after_wire_read_reacquires_diagnostics() {
+        use crate::conversion::client_encoding::test_support::{Call, with_failure};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, SqlDataType};
+
+        let (h, _server) = open_mock_plp_column(
+            ColumnDefinition::new("value", SqlDataType::VarBinaryMax),
+            ColumnValue::VarBinaryMax(vec![vec![0xab]]),
+        );
+        client_code_page(&h, 12000, false);
+        let mut output = [0xcc_u8; 16];
+        let mut length = -99;
+        let rc = with_failure(Call::Encode, 1, || unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                1,
+                SQL_C_CHAR,
+                output.as_mut_ptr().cast(),
+                16,
+                &mut length,
+            )
+        });
+        assert_eq!(rc, SQL_ERROR);
+        assert_eq!(output, [0xcc; 16]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_INTERNAL_CONVERSION,
+        );
+        let mut following = 0_i32;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    2,
+                    SQL_C_SLONG,
+                    (&raw mut following).cast(),
+                    4,
+                    &mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(following, 42);
+        assert_eq!(length, 4);
+    }
+
+    #[test]
+    fn empty_text_typed_outputs_match_the_target_family() {
+        for encoding in [EncodingType::Utf8, EncodingType::Utf16] {
+            for target in [SQL_C_SLONG, SQL_C_DOUBLE, SQL_C_GUID, SQL_C_TYPE_TIMESTAMP] {
+                let handles = TestHandles::with_env_dbc_stmt();
+                stmt_with_buffered_string(&handles, SqlString::new(Vec::new(), encoding));
+                let mut output = [0xcc_u8; 32];
+                let mut indicator = -99;
+                let result = unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        0,
+                        &mut indicator,
+                    )
+                };
+                assert_eq!(output, [0xcc; 32]);
+                if target == SQL_C_TYPE_TIMESTAMP {
+                    assert_eq!(result, SQL_ERROR);
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                    assert_last_diag(
+                        &stmt.inner.lock().unwrap().diag_records,
+                        ERR_INVALID_CHARACTER_VALUE,
+                    );
+                } else {
+                    assert_eq!(result, SQL_SUCCESS);
+                    assert_eq!(indicator, 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3830,6 +4937,183 @@ mod tests {
         assert_last_diag(&s.diag_records, ERR_INVALID_DESCRIPTOR_INDEX);
     }
 
+    // AB#49810: `SQL_GETDATA_EXTENSIONS` advertises no `SQL_GD_*` extension.
+    // Each `getdata_extensions_*` test drives one through the exported API,
+    // pins the refusal, and checks that the reported mask leaves its bit clear,
+    // so the refusal and the mask can only change together. Every call returns
+    // from the statement or cursor state, so the mock answers only the one
+    // query.
+
+    const GETDATA_EXTENSIONS_QUERY: &str = "SELECT getdata_extensions";
+
+    /// Three int columns over two rows, `[10, 20, 30]` and `[11, 21, 31]`.
+    fn getdata_extensions_server(h: &TestHandles) -> crate::test_support::MockServer {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let columns = ["c1", "c2", "c3"]
+            .map(|name| ColumnDefinition::new(name, SqlDataType::Int))
+            .to_vec();
+        let rows = [[10, 20, 30], [11, 21, 31]]
+            .map(|row| Row::new(row.map(ColumnValue::Int).to_vec()))
+            .to_vec();
+        crate::test_support::connect_mock_server(
+            dbc,
+            GETDATA_EXTENSIONS_QUERY,
+            QueryResponse::new(columns, rows),
+        )
+    }
+
+    fn getdata_extensions_execute(h: &TestHandles) {
+        let sql: Vec<u16> = GETDATA_EXTENSIONS_QUERY.encode_utf16().collect();
+        let rc = unsafe {
+            crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len() as SqlInteger)
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    fn getdata_extensions_bind(
+        h: &TestHandles,
+        column: SqlUSmallInt,
+        values: &mut [i32],
+        indicators: &mut [SqlLen],
+    ) {
+        let rc = unsafe {
+            crate::api::exports::SQLBindCol(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                values.as_mut_ptr().cast(),
+                0,
+                indicators.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+    }
+
+    /// `SQLGetData` of one column as `SQL_C_SLONG` into sentinel-filled outputs.
+    fn getdata_extensions_read(h: &TestHandles, column: SqlUSmallInt) -> (SqlReturn, i32, SqlLen) {
+        let mut value = -1_i32;
+        let mut indicator: SqlLen = -99;
+        let rc = unsafe {
+            crate::api::exports::SQLGetData(
+                h.stmt,
+                column,
+                SQL_C_SLONG,
+                (&raw mut value).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        (rc, value, indicator)
+    }
+
+    fn getdata_extensions_last_state(h: &TestHandles) -> [u8; 5] {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner
+            .lock()
+            .unwrap()
+            .diag_records
+            .last()
+            .unwrap()
+            .sql_state
+    }
+
+    /// No `SQL_GD_ANY_ORDER`: unbound columns are read in increasing order.
+    /// Matches msodbcsql's default (`sqlcdata.cpp:415-430`).
+    #[test]
+    fn getdata_extensions_any_order_refuses_an_earlier_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_SUCCESS, 20, 4));
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_ORDER);
+    }
+
+    /// No `SQL_GD_ANY_COLUMN`: an unbound column before the last bound one is
+    /// refused, while one after it is still read. Matches msodbcsql's default.
+    #[test]
+    fn getdata_extensions_any_column_refuses_a_column_before_a_bound_one() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut bound, mut indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 2, &mut bound, &mut indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicator), ([20], [4]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_ANY_COLUMN);
+    }
+
+    /// No `SQL_GD_BOUND`: a bound column is not returned. A bound column
+    /// before the last one the fetch read is `07009`, as in msodbcsql. The last
+    /// bound column answers `SQL_NO_DATA`, as for a column `SQLGetData` already
+    /// finished; msodbcsql answers `07009` (AB#51614).
+    #[test]
+    fn getdata_extensions_bound_does_not_return_a_bound_column() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let (mut first, mut first_indicator) = ([-1_i32], [-99 as SqlLen]);
+        let (mut second, mut second_indicator) = ([-1_i32], [-99 as SqlLen]);
+        getdata_extensions_bind(&h, 1, &mut first, &mut first_indicator);
+        getdata_extensions_bind(&h, 2, &mut second, &mut second_indicator);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((first, second), ([10], [20]));
+
+        assert_eq!(getdata_extensions_read(&h, 1), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"07009");
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_NO_DATA, -1, -99));
+        assert_eq!(getdata_extensions_read(&h, 3), (SQL_SUCCESS, 30, 4));
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BOUND);
+    }
+
+    /// No `SQL_GD_BLOCK`: a multi-row rowset leaves no row for `SQLGetData`.
+    /// This driver answers `24000`; msodbcsql answers `HY109` for a
+    /// forward-only cursor (`sqlcdata.cpp:275-281`, AB#51614).
+    #[test]
+    fn getdata_extensions_block_refuses_a_multi_row_rowset() {
+        let h = TestHandles::with_env_dbc_stmt();
+        let _server = getdata_extensions_server(&h);
+        let rc = unsafe {
+            crate::api::exports::SQLSetStmtAttrW(
+                h.stmt,
+                SQL_ATTR_ROW_ARRAY_SIZE,
+                std::ptr::without_provenance_mut(2),
+                0,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        let (mut bound, mut indicators) = ([-1_i32; 2], [-99 as SqlLen; 2]);
+        getdata_extensions_bind(&h, 1, &mut bound, &mut indicators);
+        getdata_extensions_execute(&h);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!((bound, indicators), ([10, 11], [4, 4]));
+
+        assert_eq!(getdata_extensions_read(&h, 2), (SQL_ERROR, -1, -99));
+        assert_eq!(getdata_extensions_last_state(&h), *b"24000");
+        assert_getdata_extension_not_advertised(h.dbc, SQL_GD_BLOCK);
+    }
+
     /// Re-requesting the most recently retrieved column (cursor == its ordinal)
     /// reports end-of-data, matching the SQLGetData streaming contract. This is
     /// a clean SQL_NO_DATA — no diagnostic is posted.
@@ -3864,6 +5148,61 @@ mod tests {
             "SQL_NO_DATA must not post a diagnostic, got: {:?}",
             s.diag_records
         );
+    }
+
+    /// AB#49225: reading a column while another owner holds the wire is busy,
+    /// not a missing client.
+    #[test]
+    fn get_data_while_another_owner_holds_the_wire_is_busy() {
+        use crate::handles::wire::LeaseReturn;
+        use crate::test_support::connection_lease_for_test;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for connection_operation in [false, true] {
+            let mut h = TestHandles::with_env_dbc_stmt();
+            let other = h.alloc_extra_stmt();
+            let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            {
+                let mut s = stmt_handle.inner.lock().unwrap();
+                s.set_state(STMT_STATE_CURSOR_OPEN);
+                s.column_metadata = int_columns(1);
+                s.row_positioned = true;
+            }
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let lease = if connection_operation {
+                Some(connection_lease_for_test(
+                    dbc,
+                    tds_client_from_tokens(Vec::new()),
+                ))
+            } else {
+                let mut ds = dbc.inner.lock().unwrap();
+                ds.wire
+                    .put_client_for_test(tds_client_from_tokens(Vec::new()));
+                ds.wire.set_owner_for_test(Some(other));
+                None
+            };
+
+            let mut value: i32 = 0;
+            let mut ind: SqlLen = 0;
+            let ret = unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut ind,
+                )
+            };
+            assert_eq!(ret, SQL_ERROR);
+            assert_last_diag(
+                &stmt_handle.inner.lock().unwrap().diag_records,
+                ERR_CONNECTION_BUSY,
+            );
+            if let Some(lease) = lease {
+                dbc.return_lease(lease, LeaseReturn::Release);
+            }
+        }
     }
 
     /// Helper: transcode a full UTF-16LE buffer delivered in one chunk with no
@@ -4071,6 +5410,7 @@ mod tests {
         out_units: usize,
     ) -> (String, Vec<usize>) {
         let mut decoder = ResolvedEncoding::from(encoding).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending: Vec<u16> = Vec::new();
         let mut delivered: Vec<u16> = Vec::new();
         let mut per_call = Vec::new();
@@ -4082,8 +5422,14 @@ mod tests {
             let reached_end = end == wire.len();
             offset = end;
 
-            let emit =
-                widen_into_pending(&mut decoder, &mut pending, payload, reached_end, out_units);
+            let emit = widen_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                payload,
+                reached_end,
+                out_units,
+            );
             delivered.extend_from_slice(&pending[..emit]);
             pending.drain(..emit);
             per_call.push(emit);
@@ -4105,6 +5451,55 @@ mod tests {
         let wire = encoding_rs::GBK.encode("你好世界abc").0.into_owned();
         let (got, _) = drain_widening(encoding_rs::GBK, &wire, 3, 64);
         assert_eq!(got, "你好世界abc");
+    }
+
+    #[test]
+    fn widening_flushes_partial_character_on_empty_final_payload() {
+        let mut decoder =
+            ResolvedEncoding::from(encoding_rs::GBK).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
+        let mut pending = Vec::new();
+
+        assert_eq!(
+            widen_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                b"\xD0",
+                false,
+                usize::MAX,
+            ),
+            0
+        );
+        assert!(narrow_decoder_has_partial_character(&decoder));
+
+        assert_eq!(
+            widen_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                &[],
+                true,
+                usize::MAX,
+            ),
+            1
+        );
+        assert_eq!(pending, vec![0xFFFD]);
+        assert!(decoder_finalized);
+
+        pending.clear();
+        assert_eq!(
+            widen_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                &[],
+                true,
+                usize::MAX,
+            ),
+            0
+        );
+        assert!(pending.is_empty());
     }
 
     /// The caller's buffer does not bound the decode. `encoding_rs::GBK`
@@ -4130,20 +5525,42 @@ mod tests {
         let wire = b"abcdef";
         let mut decoder =
             ResolvedEncoding::from(encoding_rs::UTF_8).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending = Vec::new();
 
         // Whole value arrives at once, but the caller can only take two units.
-        let emit = widen_into_pending(&mut decoder, &mut pending, wire, true, 2);
+        let emit = widen_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            wire,
+            true,
+            2,
+        );
         assert_eq!(emit, 2);
         assert_eq!(pending.len(), 6, "the surplus must be held, not dropped");
         pending.drain(..emit);
 
         // No wire left: the decoder must not be flushed twice, and the rest is
         // still delivered.
-        let emit = widen_into_pending(&mut decoder, &mut pending, &[], true, 2);
+        let emit = widen_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            &[],
+            true,
+            2,
+        );
         assert_eq!(emit, 2);
         pending.drain(..emit);
-        let emit = widen_into_pending(&mut decoder, &mut pending, &[], true, 2);
+        let emit = widen_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            &[],
+            true,
+            2,
+        );
         assert_eq!(emit, 2);
         pending.drain(..emit);
         assert!(pending.is_empty());
@@ -4166,8 +5583,16 @@ mod tests {
     fn widening_emits_nothing_for_a_zero_capacity_buffer() {
         let mut decoder =
             ResolvedEncoding::from(encoding_rs::UTF_8).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending = Vec::new();
-        let emit = widen_into_pending(&mut decoder, &mut pending, b"abc", false, 0);
+        let emit = widen_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            b"abc",
+            false,
+            0,
+        );
         assert_eq!(emit, 0);
         assert_eq!(pending, vec![b'a' as u16, b'b' as u16, b'c' as u16]);
     }
@@ -4228,6 +5653,7 @@ mod tests {
         out_bytes: usize,
     ) -> (String, Vec<usize>) {
         let mut decoder = ResolvedEncoding::from(encoding).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending: Vec<u8> = Vec::new();
         let mut delivered: Vec<u8> = Vec::new();
         let mut per_call = Vec::new();
@@ -4241,6 +5667,7 @@ mod tests {
 
             let emit = transcode_narrow_into_pending(
                 &mut decoder,
+                &mut decoder_finalized,
                 &mut pending,
                 payload,
                 reached_end,
@@ -4266,20 +5693,21 @@ mod tests {
     /// `utf16_chunk_trailing_odd_byte_at_end_is_replacement`. A GBK lead byte
     /// with no trail byte is reachable from SQL: `CAST(0xD0 AS VARCHAR(MAX))`
     /// under a DBCS collation puts exactly that on the wire.
-    ///
-    /// Only covers the flush landing in the same call as the dangling bytes,
-    /// which is the shape the decode guard admits. When `reached_end` first
-    /// arrives on a call with no payload the decoder is never flushed and the
-    /// carry is dropped instead — pre-existing behaviour shared with
-    /// `widen_into_pending`, tracked in AB#48073.
     #[test]
     fn narrow_transcode_malformed_sequence_at_end_is_replacement() {
         let mut decoder =
             ResolvedEncoding::from(encoding_rs::GBK).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending: Vec<u8> = Vec::new();
 
-        let emit =
-            transcode_narrow_into_pending(&mut decoder, &mut pending, b"abc\xD0", true, usize::MAX);
+        let emit = transcode_narrow_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            b"abc\xD0",
+            true,
+            usize::MAX,
+        );
 
         assert_eq!(emit, pending.len());
         assert_eq!(
@@ -4287,6 +5715,55 @@ mod tests {
             "abc\u{FFFD}",
             "a dangling DBCS lead byte must become U+FFFD, not vanish"
         );
+    }
+
+    #[test]
+    fn narrow_transcode_flushes_partial_character_on_empty_final_payload() {
+        let mut decoder =
+            ResolvedEncoding::from(encoding_rs::GBK).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
+        let mut pending = Vec::new();
+
+        assert_eq!(
+            transcode_narrow_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                b"\xD0",
+                false,
+                usize::MAX,
+            ),
+            0
+        );
+        assert!(narrow_decoder_has_partial_character(&decoder));
+
+        assert_eq!(
+            transcode_narrow_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                &[],
+                true,
+                usize::MAX,
+            ),
+            "\u{FFFD}".len()
+        );
+        assert_eq!(pending, "\u{FFFD}".as_bytes());
+        assert!(decoder_finalized);
+
+        pending.clear();
+        assert_eq!(
+            transcode_narrow_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                &[],
+                true,
+                usize::MAX,
+            ),
+            0
+        );
+        assert!(pending.is_empty());
     }
 
     /// The regression this path exists for (AB#47566 / AB#47875): a CP1252
@@ -4363,15 +5840,30 @@ mod tests {
         let wire = encoding_rs::WINDOWS_1252.encode("abcdef").0.into_owned();
         let mut decoder =
             ResolvedEncoding::from(encoding_rs::WINDOWS_1252).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending = Vec::new();
 
-        let emit = transcode_narrow_into_pending(&mut decoder, &mut pending, &wire, true, 2);
+        let emit = transcode_narrow_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            &wire,
+            true,
+            2,
+        );
         assert_eq!(emit, 2);
         assert_eq!(pending.len(), 6, "the surplus must be held, not dropped");
         pending.drain(..emit);
 
         for _ in 0..2 {
-            let emit = transcode_narrow_into_pending(&mut decoder, &mut pending, &[], true, 2);
+            let emit = transcode_narrow_into_pending(
+                &mut decoder,
+                &mut decoder_finalized,
+                &mut pending,
+                &[],
+                true,
+                2,
+            );
             assert_eq!(emit, 2);
             pending.drain(..emit);
         }
@@ -4384,8 +5876,16 @@ mod tests {
     fn narrow_transcode_emits_nothing_for_a_zero_capacity_buffer() {
         let mut decoder =
             ResolvedEncoding::from(encoding_rs::WINDOWS_1252).new_decoder_without_bom_handling();
+        let mut decoder_finalized = false;
         let mut pending = Vec::new();
-        let emit = transcode_narrow_into_pending(&mut decoder, &mut pending, b"abc", false, 0);
+        let emit = transcode_narrow_into_pending(
+            &mut decoder,
+            &mut decoder_finalized,
+            &mut pending,
+            b"abc",
+            false,
+            0,
+        );
         assert_eq!(emit, 0);
         assert_eq!(pending, b"abc");
     }
@@ -4473,12 +5973,819 @@ mod tests {
     /// for column 1, which is the state `SQLGetData` sees after the row decoder
     /// has resumed to that column.
     fn stmt_with_captured(h: &TestHandles, value: ColumnValues) {
+        stmt_with_captured_columns(h, int_columns(2), value);
+    }
+
+    fn stmt_with_captured_columns(
+        h: &TestHandles,
+        columns: Vec<mssql_tds::query::metadata::ColumnMetadata>,
+        value: ColumnValues,
+    ) {
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let mut s = stmt_handle.inner.lock().unwrap();
         s.set_state(STMT_STATE_CURSOR_OPEN);
-        s.column_metadata = int_columns(2);
+        s.column_metadata = columns;
         s.row_positioned = true;
         s.last_captured = Some((1, value));
+        s.captured_narrow_copy = None;
+    }
+
+    #[test]
+    fn vector_get_data_uses_native_struct_and_retains_value_after_small_buffer() {
+        use crate::api::odbc_types::SqlSsVectorLayout;
+        use crate::conversion::vector::buffer_size;
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        for value in [
+            SqlVector::try_from_f32(vec![1.0, -2.0, 3.5]).unwrap(),
+            SqlVector::try_from_f16(vec![1.0, -2.0, 3.5]).unwrap(),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            stmt_with_captured_columns(
+                &h,
+                vec![crate::conversion::vector::vector_column(
+                    3,
+                    value.base_type(),
+                )],
+                ColumnValues::Vector(value.clone()),
+            );
+            let mut elements = [99.0f32; 3];
+            let mut header = SqlSsVectorLayout {
+                dimensions: 0,
+                base_type: 0,
+                data: elements.as_mut_ptr(),
+            };
+            let mut indicator = -1;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(2) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                ERR_VECTOR_BUFFER_SIZE,
+            );
+            assert_eq!(elements, [99.0; 3]);
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(elements, [1.0, -2.0, 3.5]);
+            assert_eq!(indicator, buffer_size(3) as SqlLen);
+            assert_eq!(header.dimensions, 3);
+            assert_eq!(
+                header.base_type,
+                i32::from(
+                    value.base_type()
+                        == mssql_tds::datatypes::sqldatatypes::VectorBaseType::Float16
+                )
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_SS_VECTOR,
+                        (&raw mut header).cast(),
+                        buffer_size(3) as SqlLen,
+                        &raw mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn vector_get_data_rejects_text_and_delivers_null_without_touching_struct() {
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let h = TestHandles::with_env_dbc_stmt();
+        let vector_column = || {
+            vec![crate::conversion::vector::vector_column(
+                1,
+                VectorBaseType::Float32,
+            )]
+        };
+        stmt_with_captured_columns(
+            &h,
+            vector_column(),
+            ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0]).unwrap()),
+        );
+        let mut buffer = [0xcc_u8; 32];
+        let mut indicator = -1;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_RESTRICTED_DATA_TYPE,
+        );
+        stmt_with_captured_columns(&h, vector_column(), ColumnValues::Null);
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_SS_VECTOR,
+                    buffer.as_mut_ptr().cast(),
+                    32,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(indicator, SQL_NULL_DATA);
+        assert_eq!(buffer, [0xcc; 32]);
+    }
+
+    /// msodbcsql checks the conversion and the vector buffer size from the
+    /// column's metadata before reading the value (`sqlcdata.cpp:269`, `:520`),
+    /// so a non-variant NULL row fails exactly as a value would. Variants defer
+    /// validation until the value is known (`sqlcresl.cpp:389-391`).
+    #[test]
+    fn vector_get_data_checks_a_null_row_from_column_metadata() {
+        use crate::api::sqlstate::SQLSTATE_07006;
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sqldatatypes::{TdsDataType, TypeInfo, VectorBaseType};
+        let cases = [
+            (
+                "vector as char",
+                1,
+                SQL_C_CHAR,
+                64,
+                ColumnValues::Null,
+                Some(SQLSTATE_07006),
+            ),
+            (
+                "undersized vector",
+                1,
+                SQL_C_SS_VECTOR,
+                4,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
+            (
+                "binary probe",
+                1,
+                SQL_C_BINARY,
+                0,
+                ColumnValues::Null,
+                Some(*b"22027"),
+            ),
+            (
+                "int as vector",
+                2,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Null,
+                Some(SQLSTATE_07006),
+            ),
+            (
+                "vector",
+                1,
+                SQL_C_SS_VECTOR,
+                buffer_size(3),
+                ColumnValues::Null,
+                None,
+            ),
+            (
+                "float16 sized by its wire length",
+                1,
+                SQL_C_SS_VECTOR,
+                22,
+                ColumnValues::Null,
+                None,
+            ),
+            (
+                "NULL variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Null,
+                None,
+            ),
+            (
+                "int variant as vector",
+                3,
+                SQL_C_SS_VECTOR,
+                64,
+                ColumnValues::Int(42),
+                Some(SQLSTATE_07006),
+            ),
+        ];
+        for (name, column, target, length, value, expected) in cases {
+            let h = TestHandles::with_env_dbc_stmt();
+            let base = if length == 22 {
+                VectorBaseType::Float16
+            } else {
+                VectorBaseType::Float32
+            };
+            let mut columns = vec![vector_column(3, base)];
+            columns.extend(int_columns(1));
+            let mut variant = int_columns(1).remove(0);
+            variant.data_type = TdsDataType::SsVariant;
+            variant.type_info = TypeInfo::var_len(TdsDataType::SsVariant, 8016).unwrap();
+            columns.push(variant);
+            stmt_with_captured_columns(&h, columns, value.clone());
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().last_captured = Some((column.into(), value));
+            let mut buffer = [0xccu8; 64];
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    column,
+                    target,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            match expected {
+                Some(state) => {
+                    assert_eq!(rc, SQL_ERROR, "{name}");
+                    assert_eq!(
+                        stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                        state,
+                        "{name}"
+                    );
+                    assert_eq!(indicator, -7, "{name}: nothing is written");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{name}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{name}");
+                }
+            }
+            assert_eq!(buffer, [0xcc; 64], "{name}: nothing is written");
+        }
+    }
+
+    /// msodbcsql makes the metadata checks on the requested C type, so a
+    /// `SQL_C_DEFAULT` read skips them: a NULL returns `SQL_NULL_DATA` whatever
+    /// the buffer, and an undersized value fails in the vector conversion with
+    /// `22027` (`VectorConverter.h:94-100`, `:119`) without writing anything.
+    #[test]
+    fn vector_get_data_default_target_checks_capacity_only_for_a_value() {
+        use crate::conversion::vector::{buffer_size, vector_column};
+        use mssql_tds::datatypes::sql_vector::SqlVector;
+        use mssql_tds::datatypes::sqldatatypes::VectorBaseType;
+        let value = ColumnValues::Vector(SqlVector::try_from_f32(vec![1.0, 2.0, 3.0]).unwrap());
+        for (row, length, expected) in [
+            (ColumnValues::Null, 4, None),
+            (ColumnValues::Null, 20, None),
+            (value.clone(), 4, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value.clone(), 20, Some(ERR_VECTOR_BUFFER_SIZE)),
+            (value, buffer_size(3), None),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let is_null = matches!(row, ColumnValues::Null);
+            stmt_with_captured_columns(&h, vec![vector_column(3, VectorBaseType::Float32)], row);
+            let mut elements = [99.0f32; 3];
+            let mut buffer = [0xccu8; 64];
+            unsafe {
+                buffer
+                    .as_mut_ptr()
+                    .cast::<crate::api::odbc_types::SqlSsVectorLayout>()
+                    .write_unaligned(crate::api::odbc_types::SqlSsVectorLayout {
+                        dimensions: 0,
+                        base_type: 0,
+                        data: elements.as_mut_ptr(),
+                    })
+            };
+            let before = buffer;
+            let mut indicator: SqlLen = -7;
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_DEFAULT,
+                    buffer.as_mut_ptr().cast(),
+                    length as SqlLen,
+                    &mut indicator,
+                )
+            };
+            let case = format!("null={is_null} length={length}");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            match expected {
+                Some(diagnostic) => {
+                    assert_eq!(rc, SQL_ERROR, "{case}");
+                    assert_last_diag(&stmt.inner.lock().unwrap().diag_records, diagnostic);
+                    assert_eq!(buffer, before, "{case}: nothing is written");
+                    assert_eq!(elements, [99.0; 3], "{case}");
+                }
+                None if is_null => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(indicator, SQL_NULL_DATA, "{case}");
+                }
+                None => {
+                    assert_eq!(rc, SQL_SUCCESS, "{case}");
+                    assert_eq!(elements, [1.0, 2.0, 3.0], "{case}");
+                }
+            }
+        }
+    }
+
+    fn client_code_page(h: &TestHandles, code_page: u32, warn: bool) {
+        let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut state = dbc.inner.lock().unwrap();
+        state.client_encoding = encoding;
+        state.warn_on_cp_error = warn;
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        stmt.inner.lock().unwrap().text_output = TextOutput {
+            encoding,
+            warn_on_loss: warn,
+        };
+    }
+
+    #[test]
+    fn client_pending_conversion_preserves_emitted_prefix_and_reports_bad_utf8() {
+        let encoding = ClientEncoding::for_code_page(932).unwrap();
+        let mut loss_ranges = Vec::new();
+        let mut source = None;
+        for start in [0, 2] {
+            let mut pending = b"OK".to_vec();
+            pending.extend_from_slice("あ".as_bytes());
+            encode_plp_pending_with_loss(
+                &mut pending,
+                &mut loss_ranges,
+                &mut source,
+                start,
+                encoding,
+                usize::MAX,
+            )
+            .unwrap();
+            assert!(loss_ranges.is_empty());
+            assert_eq!(pending, b"OK\x82\xa0");
+        }
+        let mut pending = b"OK\xff".to_vec();
+        assert_eq!(
+            encode_plp_pending_with_loss(
+                &mut pending,
+                &mut loss_ranges,
+                &mut source,
+                2,
+                encoding,
+                usize::MAX
+            )
+            .unwrap_err()
+            .state,
+            ERR_INVALID_CHARACTER_VALUE.state
+        );
+        assert_eq!(pending, b"OK\xff");
+        let mut pending = b"OK".to_vec();
+        encode_plp_pending_with_loss(
+            &mut pending,
+            &mut loss_ranges,
+            &mut source,
+            2,
+            encoding,
+            usize::MAX,
+        )
+        .unwrap();
+        assert_eq!(pending, b"OK");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_utf32_binary_hex_get_data_resumes_in_encoded_pairs() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 12000, false);
+        stmt_with_captured(&h, ColumnValues::Bytes(vec![0xab, 0xcd]));
+        let mut output = [0xcc; 11];
+        let mut indicator = -99;
+        for (expected, remaining, rc) in [
+            (b"A\0\0\0B\0\0\0".as_slice(), 16, SQL_SUCCESS_WITH_INFO),
+            (b"C\0\0\0D\0\0\0".as_slice(), 8, SQL_SUCCESS),
+        ] {
+            output.fill(0xcc);
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        10,
+                        &mut indicator,
+                    )
+                },
+                rc
+            );
+            assert_eq!(indicator, remaining);
+            assert_eq!(&output[..8], expected);
+            assert_eq!(output[8], 0);
+            assert_eq!(&output[9..], &[0xcc; 2]);
+        }
+    }
+
+    #[test]
+    fn client_code_page_applies_to_captured_and_direct_buffered_text() {
+        for buffered in [false, true] {
+            for source in [
+                SqlString::new("caf\u{e9} \u{20ac}".as_bytes().to_vec(), EncodingType::Utf8),
+                SqlString::new(utf16le("caf\u{e9} \u{20ac}"), EncodingType::Utf16),
+            ] {
+                let h = TestHandles::with_env_dbc_stmt();
+                client_code_page(&h, 1252, false);
+                if buffered {
+                    stmt_with_buffered_string(&h, source);
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                    let mut state = stmt.inner.lock().unwrap();
+                    state.column_metadata = int_columns(8);
+                    state
+                        .buffered_get_data_row
+                        .as_mut()
+                        .unwrap()
+                        .values
+                        .resize(8, None);
+                } else {
+                    stmt_with_captured(&h, ColumnValues::String(source));
+                }
+                let mut output = [0xcc; 16];
+                let mut indicator = -99;
+                assert_eq!(
+                    unsafe {
+                        sql_get_data(
+                            h.stmt,
+                            1,
+                            SQL_C_CHAR,
+                            output.as_mut_ptr().cast(),
+                            16,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!(indicator, 6);
+                assert_eq!(&output[..7], b"caf\xe9 \x80\0");
+                assert_eq!(output[7], 0xcc);
+            }
+        }
+    }
+
+    #[test]
+    fn client_code_page_lengths_and_offsets_are_output_bytes() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 932, false);
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::new(
+                utf16le("A\u{3042}B\u{3044}"),
+                EncodingType::Utf16,
+            )),
+        );
+        let expected = b"A\x82\xa0B\x82\xa2";
+        for (offset, &byte) in expected.iter().enumerate() {
+            let mut output = [0xcc; 3];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        2,
+                        &mut indicator,
+                    )
+                },
+                if offset + 1 == expected.len() {
+                    SQL_SUCCESS
+                } else {
+                    SQL_SUCCESS_WITH_INFO
+                }
+            );
+            assert_eq!(indicator, (expected.len() - offset) as SqlLen);
+            assert_eq!(output, [byte, 0, 0xcc]);
+        }
+    }
+
+    #[test]
+    fn client_code_page_chunk_warnings_only_cover_delivered_loss() {
+        for columns in [0, 2, 8] {
+            for warn in [false, true] {
+                for text in ["ABC你DEF", "A😀BC"] {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    client_code_page(&h, 1252, warn);
+                    let source = SqlString::new(utf16le(text), EncodingType::Utf16);
+                    if columns != 0 {
+                        stmt_with_buffered_string(&h, source);
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                        let mut state = stmt.inner.lock().unwrap();
+                        state.column_metadata = int_columns(columns);
+                        state
+                            .buffered_get_data_row
+                            .as_mut()
+                            .unwrap()
+                            .values
+                            .resize(columns, None);
+                    } else {
+                        stmt_with_captured(&h, ColumnValues::String(source));
+                    }
+                    let mut probe = [0xcc; 2];
+                    let mut probe_length = -99;
+                    assert_eq!(
+                        unsafe {
+                            sql_get_data(
+                                h.stmt,
+                                1,
+                                SQL_C_CHAR,
+                                probe.as_mut_ptr().cast(),
+                                1,
+                                &mut probe_length,
+                            )
+                        },
+                        SQL_SUCCESS_WITH_INFO
+                    );
+                    assert_eq!(probe, [0, 0xcc]);
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                    assert_eq!(stmt.inner.lock().unwrap().diag_records.len(), 1);
+                    let encoding = ClientEncoding::for_code_page(1252).unwrap();
+                    let expected = encoding.encode(text).unwrap();
+                    for (offset, &byte) in expected.bytes.iter().enumerate() {
+                        let mut output = [0xcc; 3];
+                        let mut indicator = -99;
+                        let truncated = offset + 1 < expected.bytes.len();
+                        assert_eq!(
+                            unsafe {
+                                sql_get_data(
+                                    h.stmt,
+                                    1,
+                                    SQL_C_CHAR,
+                                    output.as_mut_ptr().cast(),
+                                    2,
+                                    &mut indicator,
+                                )
+                            },
+                            if truncated {
+                                SQL_SUCCESS_WITH_INFO
+                            } else {
+                                SQL_SUCCESS
+                            }
+                        );
+                        assert_eq!(output, [byte, 0, 0xcc]);
+                        assert_eq!(
+                            indicator,
+                            SqlLen::try_from(expected.bytes.len() - offset).unwrap()
+                        );
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                        let state = stmt.inner.lock().unwrap();
+                        let losses = state
+                            .diag_records
+                            .iter()
+                            .filter(|d| d.sql_state == WARN_CODE_PAGE_CONVERSION_LOSS.state)
+                            .count();
+                        let loss_start = if text.starts_with("ABC") { 3 } else { 1 };
+                        let loss_end =
+                            expected.bytes.len() - if text.ends_with("DEF") { 3 } else { 2 };
+                        let expected_loss = warn
+                            && truncated
+                            && expected.had_loss
+                            && (loss_start..loss_end).contains(&offset);
+                        assert_eq!(
+                            losses,
+                            usize::from(expected_loss),
+                            "{text:?} at byte {offset}"
+                        );
+                        assert_eq!(
+                            state.diag_records.len(),
+                            usize::from(truncated) + usize::from(expected_loss)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn client_code_page_loss_is_silent_when_the_result_fits() {
+        for warn in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            client_code_page(&h, 1252, warn);
+            stmt_with_captured(
+                &h,
+                ColumnValues::String(SqlString::new(utf16le("\u{4f60}"), EncodingType::Utf16)),
+            );
+            let mut output = [0xcc; 8];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(indicator, 1);
+            #[cfg(target_env = "musl")]
+            assert_eq!(&output[..2], b"*\0");
+            #[cfg(not(target_env = "musl"))]
+            assert_eq!(&output[..2], b"?\0");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert!(state.diag_records.is_empty());
+            }
+            stmt_with_captured(
+                &h,
+                ColumnValues::String(SqlString::new(b"OK".to_vec(), EncodingType::Utf8)),
+            );
+            stmt.inner.lock().unwrap().current_row_last_col = 0;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+        }
+    }
+
+    // Retail Linux msodbcsql 18.7.1.1 reports only 01004 for successful
+    // ISO-8859-1 iconv substitution, even with WARN_ON_CP_ERROR enabled.
+    #[cfg(any(target_env = "gnu", target_env = "musl"))]
+    #[test]
+    fn successful_iconv_substitution_matches_native_get_data_diagnostics() {
+        for warn in [false, true] {
+            for text in ["ABCD", "éABC", "你ABC"] {
+                for capacity in [2, 16] {
+                    for plp in [false, true] {
+                        let h = TestHandles::with_env_dbc_stmt();
+                        client_code_page(&h, 28591, warn);
+                        if plp {
+                            prefetched_text_stream(
+                                &h,
+                                PlpEncoding::Utf16Text,
+                                None,
+                                utf16le(text),
+                                None,
+                            );
+                        } else {
+                            stmt_with_captured(
+                                &h,
+                                ColumnValues::String(SqlString::new(
+                                    utf16le(text),
+                                    EncodingType::Utf16,
+                                )),
+                            );
+                        }
+                        let mut output = [0xcc_u8; 17];
+                        let mut indicator = -99;
+                        let rc = unsafe {
+                            crate::api::exports::SQLGetData(
+                                h.stmt,
+                                1,
+                                SQL_C_CHAR,
+                                output.as_mut_ptr().cast(),
+                                capacity,
+                                &mut indicator,
+                            )
+                        };
+                        let expected: &[u8] = match text {
+                            "ABCD" => b"ABCD",
+                            "éABC" => b"\xe9ABC",
+                            #[cfg(target_env = "musl")]
+                            _ => b"*ABC",
+                            #[cfg(not(target_env = "musl"))]
+                            _ => b"?ABC",
+                        };
+                        let delivered = if capacity == 2 { 1 } else { 4 };
+                        assert_eq!(
+                            rc,
+                            if capacity == 2 {
+                                SQL_SUCCESS_WITH_INFO
+                            } else {
+                                SQL_SUCCESS
+                            }
+                        );
+                        assert_eq!(&output[..delivered], &expected[..delivered]);
+                        assert_eq!(output[delivered], 0);
+                        assert_eq!(output[capacity as usize], 0xcc);
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                        let state = stmt.inner.lock().unwrap();
+                        assert_eq!(
+                            state
+                                .diag_records
+                                .iter()
+                                .map(|diag| diag.sql_state)
+                                .collect::<Vec<_>>(),
+                            if capacity == 2 {
+                                vec![SQLSTATE_01004]
+                            } else {
+                                vec![]
+                            },
+                        );
+                        assert_eq!(
+                            indicator,
+                            if plp && capacity == 2 {
+                                SQL_NO_TOTAL
+                            } else {
+                                4
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 28591, true);
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::new(vec![0xff], EncodingType::Utf8)),
+        );
+        let mut output = [0xcc_u8; 4];
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    output.as_mut_ptr().cast(),
+                    4,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS,
+        );
+        // Invalid UTF-8 decodes to U+FFFD, which iconv then substitutes.
+        #[cfg(target_env = "musl")]
+        assert_eq!(&output[..2], b"*\0");
+        #[cfg(not(target_env = "musl"))]
+        assert_eq!(&output[..2], b"?\0");
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+    }
+
+    #[test]
+    fn client_code_page_does_not_change_wide_or_binary_fetches() {
+        for target in [SQL_C_WCHAR, SQL_C_BINARY] {
+            let h = TestHandles::with_env_dbc_stmt();
+            client_code_page(&h, 1252, true);
+            let wire = utf16le("\u{4f60}\u{1f600}");
+            stmt_with_captured(
+                &h,
+                ColumnValues::String(SqlString::new(wire.clone(), EncodingType::Utf16)),
+            );
+            let mut output = [0xcc; 16];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        16,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(indicator, wire.len() as SqlLen);
+            assert_eq!(&output[..wire.len()], wire.as_slice());
+        }
     }
 
     fn stmt_with_buffered_ints(h: &TestHandles, values: Vec<i32>) {
@@ -4497,8 +6804,8 @@ mod tests {
             .unwrap();
         assert!(dbc.runtime.block_on(client.next_row_cursor()).unwrap());
         let mut state = dbc.inner.lock().unwrap();
-        state.client = Some(client);
-        state.active_stmt = Some(h.stmt);
+        state.wire.put_client_for_test(client);
+        state.wire.set_owner_for_test(Some(h.stmt));
     }
 
     fn stmt_with_buffered_values(h: &TestHandles, values: Vec<ColumnValues>) {
@@ -4562,8 +6869,253 @@ mod tests {
             })
         ));
         let mut state = dbc.inner.lock().unwrap();
-        state.client = Some(client);
-        state.active_stmt = Some(h.stmt);
+        state.wire.put_client_for_test(client);
+        state.wire.set_owner_for_test(Some(h.stmt));
+    }
+
+    #[test]
+    fn terminal_info_promotes_clean_get_data_success() {
+        let h = TestHandles::with_env_dbc_stmt();
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.column_metadata = int_columns(1);
+            state.row_positioned = true;
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_int_rows_with_trailing_tokens(
+            vec![vec![7]],
+            vec![
+                info(8153, 10, "Null value is eliminated by an aggregate."),
+                done_select_no_more(),
+            ],
+        );
+        dbc.runtime
+            .block_on(client.execute("SELECT 7;".to_string(), ()))
+            .unwrap();
+        assert!(dbc.runtime.block_on(client.next_row_cursor()).unwrap());
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let mut value = 0_i32;
+        let mut indicator = 0;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_SLONG,
+                (&mut value as *mut i32).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS_WITH_INFO, "SQLGetData diagnostics: {:?}", {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().diag_records.clone()
+        });
+        assert_eq!((value, indicator), (7, 4));
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, *b"01003");
+        assert_eq!(state.diag_records[0].native_error, 8153);
+    }
+
+    #[test]
+    fn terminal_info_preserves_existing_get_data_return_codes() {
+        for expected in [SQL_SUCCESS_WITH_INFO, SQL_ERROR] {
+            let h = TestHandles::with_env_dbc_stmt();
+            {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let mut state = stmt.inner.lock().unwrap();
+                state.column_metadata = int_columns(1);
+                state.current_row_last_col = 1;
+            }
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let mut client = tds_client_from_int_rows_with_trailing_tokens(
+                vec![vec![7]],
+                vec![info(8153, 10, "terminal warning"), done_select_no_more()],
+            );
+            dbc.runtime
+                .block_on(client.execute("SELECT 7;".to_string(), ()))
+                .unwrap();
+            assert!(dbc.runtime.block_on(client.next_row_cursor()).unwrap());
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state.wire.put_client_for_test(client);
+                state.wire.set_owner_for_test(Some(h.stmt));
+            }
+
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            let rc = finish_get_data(stmt, h.stmt, state, 1, expected);
+
+            assert_eq!(rc, expected);
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            assert_eq!(state.diag_records[0].sql_state, *b"01003");
+            assert_eq!(state.diag_records[0].native_error, 8153);
+        }
+    }
+
+    /// `finish_get_data` is reached with a literal `SQL_SUCCESS` from the PLP
+    /// completion arm too — the final chunk of a streamed long-data read, not
+    /// just the fixed-scalar arms the other terminal-INFO tests cover. That
+    /// return is what a classic chunking loop
+    /// (`while (rc == SQL_SUCCESS_WITH_INFO) SQLGetData(...)`) reads as
+    /// "truncated, call again", so promoting it has to stay safe: the state is
+    /// `01003`, not the `01004` that means truncation, and a loop driven by the
+    /// return code alone makes one further call that ends on `SQL_NO_DATA`.
+    #[test]
+    fn terminal_info_promotes_a_completed_plp_read() {
+        use mssql_mock_tds::{
+            ColumnDefinition, ColumnValue, InfoMessage, QueryResponse, Row, SqlDataType,
+        };
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        // One column only: the release peek needs every column of the row read,
+        // so a trailing scalar would keep the claim and never reach the INFO.
+        let response = QueryResponse::new(
+            vec![ColumnDefinition::new("value", SqlDataType::NVarCharMax)],
+            vec![Row::new(vec![ColumnValue::NVarCharMax(vec![vec![
+                0x41, 0x42, 0x43,
+            ]])])],
+        );
+        let _server = crate::test_support::connect_mock_server_with_trailing_info(
+            dbc,
+            "SELECT plp_info",
+            response,
+            vec![InfoMessage::new(
+                8153,
+                10,
+                "Null value is eliminated by an aggregate.",
+            )],
+        );
+        let sql: Vec<u16> = "SELECT plp_info\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into())
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+
+        // Buffer sized to hold the whole value plus its terminator, so this
+        // call completes the stream rather than truncating it.
+        let mut buffer = [0_u8; 16];
+        let mut indicator = -99;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_CHAR,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(
+            rc, SQL_SUCCESS_WITH_INFO,
+            "the completed PLP read must carry the terminal INFO"
+        );
+        assert_eq!(&buffer[..3], b"ABC");
+
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            assert_eq!(
+                state.diag_records[0].sql_state, *b"01003",
+                "01003, not the 01004 a chunking loop would read as truncation"
+            );
+            assert_eq!(state.diag_records[0].native_error, 8153);
+        }
+
+        // What a `while (rc == SQL_SUCCESS_WITH_INFO)` loop does next: one more
+        // call, which must terminate the loop rather than re-reading the value.
+        let mut tail = [0_u8; 16];
+        let mut tail_indicator = -99;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    tail.as_mut_ptr().cast(),
+                    tail.len() as SqlLen,
+                    &mut tail_indicator,
+                )
+            },
+            SQL_NO_DATA,
+            "the chunking loop must terminate on the next call"
+        );
+    }
+
+    /// The terminal-column `SQLGetData` promotion must also hold with a second
+    /// result set pending: the peek consumes the INFO before this result set's
+    /// DONE, so this call owns it even though the claim is kept.
+    #[test]
+    fn terminal_info_before_a_second_result_promotes_get_data_success() {
+        use mssql_tds::test_client_support::{col_metadata_empty, done_more};
+
+        let h = TestHandles::with_env_dbc_stmt();
+        {
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut state = stmt.inner.lock().unwrap();
+            state.set_state(STMT_STATE_CURSOR_OPEN);
+            state.column_metadata = int_columns(1);
+            state.row_positioned = true;
+        }
+        h.mark_dbc_connected();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let mut client = tds_client_from_int_rows_with_trailing_tokens(
+            vec![vec![7]],
+            vec![
+                info(8153, 10, "Null value is eliminated by an aggregate."),
+                done_more(),
+                col_metadata_empty(),
+                done_select_no_more(),
+            ],
+        );
+        dbc.runtime
+            .block_on(client.execute("SELECT 7; SELECT 1;".to_string(), ()))
+            .unwrap();
+        assert!(dbc.runtime.block_on(client.next_row_cursor()).unwrap());
+        {
+            let mut state = dbc.inner.lock().unwrap();
+            state.wire.put_client_for_test(client);
+            state.wire.set_owner_for_test(Some(h.stmt));
+        }
+
+        let mut value = 0_i32;
+        let mut indicator = 0;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_SLONG,
+                (&mut value as *mut i32).cast(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(
+            rc, SQL_SUCCESS_WITH_INFO,
+            "the warning belongs to this SQLGetData, not to a later SQLMoreResults"
+        );
+        assert_eq!(value, 7);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert_eq!(state.diag_records.len(), 1);
+        assert_eq!(state.diag_records[0].sql_state, *b"01003");
+        assert_eq!(state.diag_records[0].native_error, 8153);
     }
 
     #[test]
@@ -4832,7 +7384,7 @@ mod tests {
     }
 
     #[test]
-    fn cp1252_fast_path_keeps_other_encodings_and_invalid_utf8_behavior() {
+    fn cp1252_fast_path_keeps_other_encodings_and_replaces_invalid_utf8() {
         use mssql_tds::token::tokens::SqlCollation;
         let lcid = |info| {
             EncodingType::LcidBased(SqlCollation {
@@ -4850,7 +7402,7 @@ mod tests {
                 vec![0xF0, 0x9F, 0x98, 0x80],
                 vec![0xD83D, 0xDE00],
             ),
-            (EncodingType::Utf8, vec![0xFF], vec![]),
+            (EncodingType::Utf8, vec![0x41, 0xFF], vec![0x41, 0xFFFD]),
         ] {
             for columns in [2, 8] {
                 let h = TestHandles::with_env_dbc_stmt();
@@ -4869,38 +7421,10 @@ mod tests {
                         &mut indicator,
                     )
                 };
-                if expected.is_empty() {
-                    assert_eq!(rc, SQL_ERROR);
-                    assert_eq!(indicator, -99);
-                    assert_eq!(output, [0xAAAA; 4]);
-                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-                    {
-                        let state = stmt.inner.lock().unwrap();
-                        assert_eq!(state.diag_records.len(), 1);
-                        assert_last_diag(&state.diag_records, ERR_INVALID_CHARACTER_VALUE);
-                    }
-                    let mut binary = [0xAA; 2];
-                    assert_eq!(
-                        unsafe {
-                            sql_get_data(
-                                h.stmt,
-                                1,
-                                SQL_C_BINARY,
-                                binary.as_mut_ptr().cast(),
-                                2,
-                                &mut indicator,
-                            )
-                        },
-                        SQL_SUCCESS
-                    );
-                    assert_eq!(binary, [0xFF, 0xAA]);
-                    assert_eq!(indicator, 1);
-                } else {
-                    assert_eq!(rc, SQL_SUCCESS);
-                    assert_eq!(indicator, (expected.len() * 2) as SqlLen);
-                    assert_eq!(&output[..expected.len()], &expected);
-                    assert_eq!(output[expected.len()], 0);
-                }
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(indicator, (expected.len() * 2) as SqlLen);
+                assert_eq!(&output[..expected.len()], &expected);
+                assert_eq!(output[expected.len()], 0);
             }
         }
     }
@@ -5333,6 +7857,50 @@ mod tests {
         assert_eq!(value, 42);
     }
 
+    #[test]
+    fn buffered_vector_binary_probe_is_a_buffer_size_error_and_retains_value() {
+        use crate::conversion::vector::buffer_size;
+        let h = TestHandles::with_env_dbc_stmt();
+        let value =
+            mssql_tds::datatypes::sql_vector::SqlVector::try_from_f16(vec![1.0, -2.0]).unwrap();
+        stmt_with_buffered_values(&h, vec![ColumnValues::Vector(value)]);
+        let mut indicator: SqlLen = -7;
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                std::ptr::null_mut(),
+                0,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_VECTOR_BUFFER_SIZE,
+        );
+
+        let mut bytes = vec![0u8; buffer_size(2)];
+        let rc = unsafe {
+            sql_get_data(
+                h.stmt,
+                1,
+                SQL_C_BINARY,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as SqlLen,
+                &mut indicator,
+            )
+        };
+        assert_eq!(rc, SQL_SUCCESS);
+        assert_eq!(indicator, buffer_size(2) as SqlLen);
+        let result =
+            unsafe { crate::conversion::vector::read(bytes.as_mut_ptr().cast(), indicator) }
+                .unwrap();
+        assert_eq!(result.as_f32(), Some(&[1.0, -2.0][..]));
+    }
+
     /// The buffered fast path in `sql_get_data_safe` answers the probe before
     /// `write_captured_column` is ever reached, so it needs its own coverage:
     /// the tests around `write_captured_column` all kept passing while this site
@@ -5524,8 +8092,8 @@ mod tests {
 
         {
             let state = dbc.inner.lock().unwrap();
-            assert!(state.client.is_some());
-            assert_eq!(state.active_stmt, Some(h.stmt));
+            assert!(state.wire.client().is_some());
+            assert_eq!(state.wire.statement_owner(), Some(h.stmt));
         }
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.last_captured, Some((1, ColumnValues::Int(42))));
@@ -5557,7 +8125,7 @@ mod tests {
         );
         assert_eq!(value, 42);
         assert_eq!(indicator, 4);
-        assert!(dbc.inner.lock().unwrap().client.is_some());
+        assert!(dbc.inner.lock().unwrap().wire.client().is_some());
     }
 
     #[test]
@@ -5570,8 +8138,8 @@ mod tests {
         assert_eq!(resume_row_to_column(stmt, h.stmt, 1), SQL_SUCCESS);
 
         let dbc_state = dbc.inner.lock().unwrap();
-        assert!(dbc_state.client.is_some());
-        assert_eq!(dbc_state.active_stmt, Some(h.stmt));
+        assert!(dbc_state.wire.client().is_some());
+        assert_eq!(dbc_state.wire.statement_owner(), Some(h.stmt));
         drop(dbc_state);
         let state = stmt.inner.lock().unwrap();
         assert_eq!(state.last_captured, Some((1, ColumnValues::Int(10))));
@@ -6165,6 +8733,84 @@ mod tests {
         assert_eq!(ind, SQL_NULL_DATA);
     }
 
+    #[test]
+    fn get_data_null_preserves_character_buffers_and_retry_state() {
+        for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            for capacity in [0, 1, 2, 3, 32] {
+                for buffered in [false, true] {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    if buffered {
+                        stmt_with_buffered_values(
+                            &h,
+                            vec![ColumnValues::Null, ColumnValues::Int(42)],
+                        );
+                    } else {
+                        stmt_with_captured(&h, ColumnValues::Null);
+                    }
+                    let mut buffer = [0x7Eu8; 34];
+                    let ptr = unsafe { buffer.as_mut_ptr().add(1) }.cast();
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                h.stmt,
+                                1,
+                                target,
+                                ptr,
+                                capacity,
+                                std::ptr::null_mut(),
+                            )
+                        },
+                        SQL_ERROR
+                    );
+                    assert_eq!(buffer, [0x7E; 34]);
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                    {
+                        let state = stmt.inner.lock().unwrap();
+                        assert_last_diag(&state.diag_records, ERR_INDICATOR_REQUIRED);
+                        assert_eq!(state.current_row_last_col, 0);
+                    }
+                    let mut indicator = -99;
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                h.stmt,
+                                1,
+                                target,
+                                ptr,
+                                capacity,
+                                &mut indicator,
+                            )
+                        },
+                        SQL_SUCCESS
+                    );
+                    assert_eq!(indicator, SQL_NULL_DATA);
+                    assert_eq!(buffer, [0x7E; 34]);
+                    {
+                        let state = stmt.inner.lock().unwrap();
+                        assert!(state.diag_records.is_empty());
+                        assert!(state.last_captured.is_none());
+                        assert!(state.partial_text_offset.is_none());
+                        assert_eq!(state.current_row_last_col, 1);
+                    }
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                h.stmt,
+                                1,
+                                target,
+                                ptr,
+                                capacity,
+                                &mut indicator,
+                            )
+                        },
+                        SQL_NO_DATA
+                    );
+                    assert_eq!(buffer, [0x7E; 34]);
+                }
+            }
+        }
+    }
+
     /// SQLGetData on a NULL reports SQL_NULL_DATA for any valid C target and
     /// leaves a fixed-width buffer untouched. The buffer is nonzero-length, so
     /// this is a data fetch rather than the SQL_C_BINARY length probe above.
@@ -6365,11 +9011,7 @@ mod tests {
     fn get_data_time_column_as_default(version: OdbcVersion) -> (SqlReturn, SqlSsTime2Struct) {
         use mssql_tds::datatypes::column_values::SqlTime;
 
-        let h = TestHandles::with_env_dbc_stmt();
-        {
-            let env = unsafe { handle_from_raw::<EnvHandle>(h.env) };
-            env.inner.lock().unwrap().odbc_version = version;
-        }
+        let h = TestHandles::with_env_dbc_stmt_version(version as u32);
         // 13:45:30.1234567 in 100 ns ticks since midnight.
         let ticks = (13 * 3600 + 45 * 60 + 30) * 10_000_000 + 1_234_567;
         stmt_with_captured_column(
@@ -6727,7 +9369,7 @@ mod tests {
     }
 
     /// The same rule applies to character targets: a NULL with no indicator is
-    /// still 22002, even though a terminator could otherwise be written.
+    /// still 22002.
     #[test]
     fn get_data_char_null_without_indicator_reports_22002() {
         let h = TestHandles::with_env_dbc_stmt();
@@ -7429,8 +10071,8 @@ mod tests {
             .unwrap();
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
-            ds.active_stmt = Some(h.stmt);
+            ds.wire.put_client_for_test(client);
+            ds.wire.set_owner_for_test(Some(h.stmt));
         }
 
         let mut buf = [0u8; 8];
@@ -7447,7 +10089,7 @@ mod tests {
         };
 
         assert_eq!(rc, SQL_SUCCESS);
-        assert!(dbc.inner.lock().unwrap().active_stmt.is_none());
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
@@ -7467,8 +10109,8 @@ mod tests {
             .unwrap();
         {
             let mut dbc_state = dbc.inner.lock().unwrap();
-            dbc_state.client = Some(client);
-            dbc_state.active_stmt = Some(h.stmt);
+            dbc_state.wire.put_client_for_test(client);
+            dbc_state.wire.set_owner_for_test(Some(h.stmt));
         }
 
         let mut value = 0_i32;
@@ -7486,7 +10128,7 @@ mod tests {
 
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(value, 42);
-        assert!(dbc.inner.lock().unwrap().active_stmt.is_none());
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
@@ -7502,7 +10144,11 @@ mod tests {
         let h = TestHandles::with_env_dbc_stmt();
         stmt_with_captured(&h, ColumnValues::Null); // int_columns(2) by default
         let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
-        dbc.inner.lock().unwrap().active_stmt = Some(h.stmt);
+        dbc.inner
+            .lock()
+            .unwrap()
+            .wire
+            .set_owner_for_test(Some(h.stmt));
 
         let mut buf = [0u8; 8];
         let mut ind: SqlLen = 0;
@@ -7518,19 +10164,16 @@ mod tests {
         };
 
         assert_eq!(rc, SQL_SUCCESS);
-        assert_eq!(dbc.inner.lock().unwrap().active_stmt, Some(h.stmt));
+        assert_eq!(
+            dbc.inner.lock().unwrap().wire.statement_owner(),
+            Some(h.stmt)
+        );
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(!stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
 
-    /// `finish_get_data` must decide whether to peek from delivery state
-    /// (`current_row_last_col`/`column_metadata`/`active_plp`) alone, never
-    /// from `rc`. Every *current* `write_captured_column` error path leaves
-    /// `current_row_last_col` unadvanced, so this combination cannot happen
-    /// today — but a future caller can legitimately finish delivering the
-    /// column while still reporting `SQL_ERROR` (e.g. a NULL surfaced through
-    /// an error-style indicator), and the busy-release optimization must not
-    /// silently skip that case.
+    /// A terminal error after draining the last column can release busy;
+    /// delivery state, not the return code, controls the peek.
     #[test]
     fn finish_get_data_releases_busy_purely_on_delivery_state_even_when_rc_is_sql_error() {
         let h = TestHandles::with_env_dbc_stmt();
@@ -7551,8 +10194,8 @@ mod tests {
             .unwrap();
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
-            ds.active_stmt = Some(h.stmt);
+            ds.wire.put_client_for_test(client);
+            ds.wire.set_owner_for_test(Some(h.stmt));
         }
 
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
@@ -7560,7 +10203,7 @@ mod tests {
         let rc = finish_get_data(stmt_handle, h.stmt, stmt_state, 1, SQL_ERROR);
 
         assert_eq!(rc, SQL_ERROR);
-        assert!(dbc.inner.lock().unwrap().active_stmt.is_none());
+        assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
         assert!(stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
 
@@ -7596,8 +10239,8 @@ mod tests {
             .unwrap();
         {
             let mut ds = dbc.inner.lock().unwrap();
-            ds.client = Some(client);
-            ds.active_stmt = Some(h.stmt);
+            ds.wire.put_client_for_test(client);
+            ds.wire.set_owner_for_test(Some(h.stmt));
         }
 
         let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
@@ -7606,11 +10249,11 @@ mod tests {
 
         assert_eq!(rc, SQL_SUCCESS);
         assert_eq!(
-            dbc.inner.lock().unwrap().active_stmt,
+            dbc.inner.lock().unwrap().wire.statement_owner(),
             Some(h.stmt),
             "an active PLP stream must retain the busy claim, not release it"
         );
-        assert!(dbc.inner.lock().unwrap().client.is_some());
+        assert!(dbc.inner.lock().unwrap().wire.client().is_some());
         assert!(!stmt_handle.inner.lock().unwrap().result_set_exhausted);
     }
 
@@ -7656,6 +10299,2494 @@ mod tests {
         state.current_row_last_col = 1;
         state.row_positioned = true;
         state.active_plp = Some(stream);
+    }
+
+    #[test]
+    fn client_code_page_plp_carry_warns_only_for_delivered_substitutions() {
+        let text = "A😀BC";
+        let encoding = ClientEncoding::for_code_page(1252).unwrap();
+        let expected = encoding.encode(text).unwrap();
+        for warn in [false, true] {
+            for known in [false, true] {
+                for (source, source_encoding, wire) in [
+                    (PlpEncoding::Utf16Text, None, utf16le(text)),
+                    (
+                        PlpEncoding::Utf8Text,
+                        Some(encoding_rs::UTF_8.into()),
+                        text.as_bytes().to_vec(),
+                    ),
+                    (
+                        PlpEncoding::SingleByteText,
+                        Some(encoding_rs::UTF_8.into()),
+                        text.as_bytes().to_vec(),
+                    ),
+                ] {
+                    let h = TestHandles::with_env_dbc_stmt();
+                    client_code_page(&h, 1252, warn);
+                    let total = known.then_some(u64::try_from(wire.len()).unwrap());
+                    prefetched_text_stream(&h, source, source_encoding, wire, total);
+                    let mut received = Vec::new();
+                    let loss_end = expected.bytes.len() - 2;
+                    for (offset, &byte) in expected.bytes.iter().enumerate() {
+                        let mut output = [0xcc; 3];
+                        let mut indicator = -99;
+                        let rc = unsafe {
+                            sql_get_data(
+                                h.stmt,
+                                1,
+                                SQL_C_CHAR,
+                                output.as_mut_ptr().cast(),
+                                2,
+                                &mut indicator,
+                            )
+                        };
+                        assert!(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+                        assert_eq!(output, [byte, 0, 0xcc]);
+                        received.push(byte);
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                        let state = stmt.inner.lock().unwrap();
+                        assert_eq!(
+                            state
+                                .diag_records
+                                .iter()
+                                .any(|d| d.sql_state == WARN_CODE_PAGE_CONVERSION_LOSS.state),
+                            warn && expected.had_loss
+                                && (1..loss_end).contains(&offset)
+                                && rc == SQL_SUCCESS_WITH_INFO,
+                            "source {source:?}, delivered {received:?}"
+                        );
+                    }
+                    assert_eq!(received, expected.bytes.as_ref());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn captured_narrow_continuations_scan_client_copy_eligibility_once() {
+        for retained_plp in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            client_code_page(&h, 1252, false);
+            let text = "A".repeat(8192);
+            if retained_plp {
+                prefetched_text_stream(
+                    &h,
+                    PlpEncoding::Utf8Text,
+                    Some(encoding_rs::UTF_8.into()),
+                    text.as_bytes().to_vec(),
+                    Some(8192),
+                );
+                let mut number = 0_i32;
+                let mut indicator = 0;
+                assert_eq!(
+                    unsafe {
+                        sql_get_data(
+                            h.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut number as *mut i32).cast(),
+                            4,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_ERROR
+                );
+            } else {
+                stmt_with_captured(
+                    &h,
+                    ColumnValues::String(SqlString::from_utf8_string(text.clone())),
+                );
+            }
+            let mut received = Vec::new();
+            for index in 0..text.len() {
+                let mut output = [0xcc; 2];
+                let mut indicator = 0;
+                assert_eq!(
+                    unsafe {
+                        sql_get_data(
+                            h.stmt,
+                            1,
+                            SQL_C_CHAR,
+                            output.as_mut_ptr().cast(),
+                            2,
+                            &mut indicator,
+                        )
+                    },
+                    if index + 1 == text.len() {
+                        SQL_SUCCESS
+                    } else {
+                        SQL_SUCCESS_WITH_INFO
+                    }
+                );
+                assert_eq!(output, [b'A', 0]);
+                received.push(output[0]);
+            }
+            assert_eq!(received, text.as_bytes());
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_eq!(stmt.inner.lock().unwrap().captured_narrow_copy_scans, 1);
+        }
+    }
+
+    #[test]
+    fn captured_narrow_copy_cache_refreshes_for_replacement_and_normalization() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 1252, false);
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::from_utf8_string("ABC".into())),
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            assert!(captured_can_copy_narrow(&mut state));
+            assert_eq!(state.captured_narrow_copy_scans, 1);
+        }
+        stmt_with_captured(
+            &h,
+            ColumnValues::String(SqlString::from_utf8_string("éBC".into())),
+        );
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.captured_plp_wire = Some(CapturedPlpWire {
+                column: 1,
+                bytes: "éBC".as_bytes().to_vec(),
+                offset: 0,
+                text_target: None,
+            });
+            prepare_captured_plp_text(&mut state, 1, SQL_C_WCHAR).unwrap();
+            prepare_captured_plp_text(&mut state, 1, SQL_C_CHAR).unwrap();
+            assert_eq!(state.direct_text_target, Some((1, SQL_C_CHAR)));
+            assert!(!captured_can_copy_narrow(&mut state));
+            assert_eq!(state.captured_narrow_copy_scans, 2);
+        }
+        let mut output = [0xcc_u8; 2];
+        let mut indicator = 0;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    output.as_mut_ptr().cast(),
+                    2,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(output, [0xe9, 0]);
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            assert_eq!(state.captured_narrow_copy_scans, 2);
+            prepare_captured_plp_text(&mut state, 1, SQL_C_WCHAR).unwrap();
+            prepare_captured_plp_text(&mut state, 1, SQL_C_CHAR).unwrap();
+            assert!(captured_can_copy_narrow(&mut state));
+            assert_eq!(state.captured_narrow_copy_scans, 3);
+            state.text_output.encoding = ClientEncoding::for_code_page(932).unwrap();
+            assert!(captured_can_copy_narrow(&mut state));
+            assert_eq!(state.captured_narrow_copy_scans, 4);
+            state.reset_row_stream();
+            assert_eq!(state.captured_narrow_copy, None);
+        }
+    }
+
+    #[test]
+    fn client_code_page_plp_conversion_is_chunk_size_invariant() {
+        let cases = [
+            (1252, "caf\u{e9} \u{20ac}", b"caf\xe9 \x80".as_slice()),
+            (932, "A\u{3042}B\u{3044}", b"A\x82\xa0B\x82\xa2".as_slice()),
+        ];
+        for (code_page, text, expected) in cases {
+            for capacity in [2, 3, 4, 7, 64] {
+                for (source, source_encoding, wire) in [
+                    (PlpEncoding::Utf16Text, None, utf16le(text)),
+                    (
+                        PlpEncoding::Utf8Text,
+                        Some(encoding_rs::UTF_8.into()),
+                        text.as_bytes().to_vec(),
+                    ),
+                    (
+                        PlpEncoding::SingleByteText,
+                        Some(encoding_rs::UTF_8.into()),
+                        text.as_bytes().to_vec(),
+                    ),
+                ] {
+                    for known in [false, true] {
+                        let h = TestHandles::with_env_dbc_stmt();
+                        client_code_page(&h, code_page, false);
+                        prefetched_text_stream(
+                            &h,
+                            source,
+                            source_encoding,
+                            wire.clone(),
+                            known.then_some(wire.len() as u64),
+                        );
+                        let mut received = Vec::new();
+                        let mut finished = false;
+                        for _ in 0..100 {
+                            let mut output = [0xcc; 65];
+                            let mut indicator = -99;
+                            let rc = unsafe {
+                                sql_get_data(
+                                    h.stmt,
+                                    1,
+                                    SQL_C_CHAR,
+                                    output.as_mut_ptr().cast(),
+                                    capacity,
+                                    &mut indicator,
+                                )
+                            };
+                            assert!(
+                                rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO,
+                                "page {code_page}, source {source:?}, capacity {capacity}, rc {rc}, received {received:?}, diagnostics {:?}",
+                                unsafe { handle_from_raw::<StmtHandle>(h.stmt) }
+                                    .inner
+                                    .lock()
+                                    .unwrap()
+                                    .diag_records
+                            );
+                            let length = output[..capacity as usize]
+                                .iter()
+                                .position(|&byte| byte == 0)
+                                .unwrap();
+                            received.extend_from_slice(&output[..length]);
+                            assert_eq!(output[capacity as usize], 0xcc);
+                            if rc == SQL_SUCCESS {
+                                assert_eq!(indicator, length as SqlLen);
+                                finished = true;
+                                break;
+                            }
+                        }
+                        assert!(finished, "stream failed to finish");
+                        assert_eq!(
+                            received, expected,
+                            "page {code_page}, source {source:?}, capacity {capacity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn client_code_page_plp_loss_reports_conversion_and_truncation() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 1252, true);
+        prefetched_text_stream(
+            &h,
+            PlpEncoding::Utf16Text,
+            None,
+            utf16le("\u{4f60}ABC"),
+            None,
+        );
+        let mut output = [0xcc; 2];
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    output.as_mut_ptr().cast(),
+                    2,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        #[cfg(target_env = "musl")]
+        assert_eq!(output, [b'*', 0]);
+        #[cfg(not(target_env = "musl"))]
+        assert_eq!(output, [b'?', 0]);
+        assert_eq!(indicator, SQL_NO_TOTAL);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let state = stmt.inner.lock().unwrap();
+        assert!(
+            state
+                .diag_records
+                .iter()
+                .any(|d| d.sql_state == WARN_STRING_TRUNCATION.state)
+        );
+        let expected_loss = ClientEncoding::for_code_page(1252)
+            .unwrap()
+            .encode("你")
+            .unwrap()
+            .had_loss;
+        assert_eq!(
+            state
+                .diag_records
+                .iter()
+                .any(|diag| diag.sql_state == WARN_CODE_PAGE_CONVERSION_LOSS.state),
+            expected_loss
+        );
+    }
+
+    #[test]
+    fn client_code_page_typed_plp_retry_switches_from_client_byte_offsets() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 1252, false);
+        prefetched_text_stream(
+            &h,
+            PlpEncoding::Utf16Text,
+            None,
+            utf16le("x\u{20ac}42"),
+            None,
+        );
+        let mut integer = -1_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut integer as *mut i32).cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let mut narrow = [0xcc; 3];
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    narrow.as_mut_ptr().cast(),
+                    3,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(narrow, [b'x', 0x80, 0]);
+        assert_eq!(indicator, 4);
+        let mut wide = [0xcccc_u16; 3];
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_WCHAR,
+                    wide.as_mut_ptr().cast(),
+                    6,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide, [u16::from(b'4'), u16::from(b'2'), 0]);
+        assert_eq!(indicator, 4);
+    }
+
+    #[test]
+    fn client_multibyte_plp_typed_switch_skips_partial_converted_character() {
+        let cases = [
+            (932, "あ"),
+            (936, "你"),
+            #[cfg(unix)]
+            (54936, "Ā"),
+            #[cfg(unix)]
+            (12000, "Ā"),
+        ];
+        for (code_page, character) in cases {
+            let encoding = ClientEncoding::for_code_page(code_page).unwrap();
+            let prefix = encoding.encode("x").unwrap();
+            let encoded_character = encoding.encode(character).unwrap();
+            assert!(encoded_character.bytes.len() > 1);
+            let text = format!("x{character}42");
+            for split in 1..encoded_character.bytes.len() {
+                for continued in 0..=encoded_character.bytes.len() - split {
+                    for (source, narrow, wire) in [
+                        (PlpEncoding::Utf16Text, None, utf16le(&text)),
+                        (
+                            PlpEncoding::Utf8Text,
+                            Some(encoding_rs::UTF_8.into()),
+                            text.as_bytes().to_vec(),
+                        ),
+                        (
+                            PlpEncoding::SingleByteText,
+                            Some(encoding_rs::UTF_8.into()),
+                            text.as_bytes().to_vec(),
+                        ),
+                    ] {
+                        let h = TestHandles::with_env_dbc_stmt();
+                        client_code_page(&h, code_page, false);
+                        let total = u64::try_from(wire.len()).unwrap();
+                        prefetched_text_stream(&h, source, narrow, wire, Some(total));
+                        let payload_length = prefix.bytes.len() + split;
+                        let mut output = vec![0xcc_u8; payload_length + 1];
+                        let mut indicator = -99;
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    h.stmt,
+                                    1,
+                                    SQL_C_CHAR,
+                                    output.as_mut_ptr().cast(),
+                                    SqlLen::try_from(output.len()).unwrap(),
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_SUCCESS_WITH_INFO,
+                            "page {code_page}, source {source:?}, split {split}"
+                        );
+                        let encoded = encoding.encode(&text).unwrap();
+                        assert_eq!(&output[..payload_length], &encoded.bytes[..payload_length]);
+                        assert_eq!(output[payload_length], 0);
+                        for offset in 0..continued {
+                            let mut byte = [0xcc_u8; 2];
+                            assert_eq!(
+                                unsafe {
+                                    crate::api::exports::SQLGetData(
+                                        h.stmt,
+                                        1,
+                                        SQL_C_CHAR,
+                                        byte.as_mut_ptr().cast(),
+                                        2,
+                                        &mut indicator,
+                                    )
+                                },
+                                SQL_SUCCESS_WITH_INFO
+                            );
+                            assert_eq!(byte, [encoded.bytes[payload_length + offset], 0]);
+                        }
+                        let mut value = -99_i32;
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    h.stmt,
+                                    1,
+                                    SQL_C_SLONG,
+                                    (&mut value as *mut i32).cast(),
+                                    4,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_SUCCESS,
+                            "page {code_page}, source {source:?}, split {split}, continued {continued}"
+                        );
+                        assert_eq!((value, indicator), (42, 4));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn client_dbcs_byte_offset_switches_to_the_next_whole_character() {
+        let h = TestHandles::with_env_dbc_stmt();
+        client_code_page(&h, 932, false);
+        prefetched_text_stream(&h, PlpEncoding::Utf16Text, None, utf16le("xあ42"), None);
+        let mut integer = -1_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut integer as *mut i32).cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let mut narrow = [0xcc; 3];
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    narrow.as_mut_ptr().cast(),
+                    3,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(narrow, [b'x', 0x82, 0]);
+        assert_eq!(indicator, 5);
+
+        let mut wide = [0xcccc_u16; 3];
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    SQL_C_WCHAR,
+                    wide.as_mut_ptr().cast(),
+                    6,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(wide, [u16::from(b'4'), u16::from(b'2'), 0]);
+        assert_eq!(indicator, 4);
+    }
+
+    #[test]
+    fn typed_plp_materialization_and_rejection_reuse_large_read_chunks() {
+        for length in [
+            TYPED_PLP_CHUNK_BYTES - 1,
+            TYPED_PLP_CHUNK_BYTES,
+            TYPED_PLP_CHUNK_BYTES + 1,
+            1024 * 1024 + 1,
+        ] {
+            for known in [false, true] {
+                let handles = TestHandles::with_env_dbc_stmt();
+                prefetched_text_stream(
+                    &handles,
+                    PlpEncoding::SingleByteText,
+                    Some(encoding_rs::WINDOWS_1252.into()),
+                    vec![b'0'; length],
+                    known.then_some(u64::try_from(length).unwrap()),
+                );
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                let mut progress = PlpReadProgress::default();
+                let mut scratch_ptr = None;
+                let mut value = -99_i32;
+                let mut indicator = -99;
+                let reads = length.div_ceil(TYPED_PLP_CHUNK_BYTES);
+                for chunk in 1..=reads {
+                    let rc = stream_active_plp_chunk_once(
+                        stmt,
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                        false,
+                        None,
+                        None,
+                        &mut progress,
+                    );
+                    assert_eq!(progress.typed_scratch.len(), TYPED_PLP_CHUNK_BYTES);
+                    assert_eq!(
+                        *scratch_ptr.get_or_insert(progress.typed_scratch.as_ptr()),
+                        progress.typed_scratch.as_ptr()
+                    );
+                    if chunk < reads {
+                        assert_eq!(rc, SQL_SUCCESS_WITH_INFO);
+                        assert_eq!(progress.retry_bytes, TYPED_PLP_CHUNK_BYTES);
+                        assert_eq!((value, indicator), (-99, -99));
+                    } else {
+                        assert_eq!(progress.retry_bytes, 0);
+                        if length > 1024 * 1024 {
+                            assert_eq!(rc, SQL_ERROR);
+                            assert_eq!((value, indicator), (-99, -99));
+                            assert_last_diag(
+                                &stmt.inner.lock().unwrap().diag_records,
+                                ERR_PLP_TYPED_LIMIT,
+                            );
+                        } else {
+                            assert_eq!(rc, SQL_SUCCESS);
+                            assert_eq!((value, indicator), (0, 4));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_known_and_unknown_lengths_respect_the_limit() {
+        for length in [256, 1024 * 1024, 1024 * 1024 + 1] {
+            for known in [false, true] {
+                let handles = TestHandles::with_env_dbc_stmt();
+                let mut wire = vec![b'0'; length];
+                *wire.last_mut().unwrap() = b'7';
+                prefetched_text_stream(
+                    &handles,
+                    PlpEncoding::SingleByteText,
+                    Some(encoding_rs::WINDOWS_1252.into()),
+                    wire,
+                    known.then_some(length as u64),
+                );
+                let mut value = -99_i32;
+                let mut indicator = -99;
+                let result = unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                };
+                if length <= 1024 * 1024 {
+                    assert_eq!(result, SQL_SUCCESS);
+                    assert_eq!(value, 7);
+                    assert_eq!(indicator, 4);
+                } else {
+                    assert_eq!(result, SQL_ERROR);
+                    assert_eq!(value, -99);
+                    assert_eq!(indicator, -99);
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                    assert_last_diag(
+                        &stmt.inner.lock().unwrap().diag_records,
+                        ERR_PLP_TYPED_LIMIT,
+                    );
+                }
+                assert_eq!(
+                    unsafe {
+                        sql_get_data(
+                            handles.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_NO_DATA
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_limit_applies_to_the_unread_suffix_after_character_reads() {
+        for unicode in [false, true] {
+            let unit_size = if unicode { 2 } else { 1 };
+            let prefix_units = 1024 * 1024 / unit_size + 1;
+            for suffix_bytes in [2 * unit_size, 1024 * 1024, 1024 * 1024 + unit_size] {
+                for known in [false, true] {
+                    let handles = TestHandles::with_env_dbc_stmt();
+                    let text = format!(
+                        "{}{}42",
+                        "x".repeat(prefix_units),
+                        "0".repeat(suffix_bytes / unit_size - 2)
+                    );
+                    let wire = if unicode {
+                        utf16le(&text)
+                    } else {
+                        text.into_bytes()
+                    };
+                    let known_total = known.then_some(u64::try_from(wire.len()).unwrap());
+                    prefetched_text_stream(
+                        &handles,
+                        if unicode {
+                            PlpEncoding::Utf16Text
+                        } else {
+                            PlpEncoding::SingleByteText
+                        },
+                        (!unicode).then_some(encoding_rs::WINDOWS_1252.into()),
+                        wire,
+                        known_total,
+                    );
+                    let mut prefix = vec![0xcc_u8; (prefix_units + 1) * unit_size];
+                    let mut indicator = -99;
+                    assert_eq!(
+                        unsafe {
+                            sql_get_data(
+                                handles.stmt,
+                                1,
+                                if unicode { SQL_C_WCHAR } else { SQL_C_CHAR },
+                                prefix.as_mut_ptr().cast(),
+                                SqlLen::try_from(prefix.len()).unwrap(),
+                                &mut indicator,
+                            )
+                        },
+                        SQL_SUCCESS_WITH_INFO
+                    );
+                    let mut value = -99_i32;
+                    indicator = -99;
+                    let rc = unsafe {
+                        sql_get_data(
+                            handles.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    };
+                    if suffix_bytes <= 1024 * 1024 {
+                        assert_eq!(rc, SQL_SUCCESS);
+                        assert_eq!(value, 42);
+                        assert_eq!(indicator, 4);
+                    } else {
+                        assert_eq!(rc, SQL_ERROR);
+                        assert_eq!(value, -99);
+                        assert_eq!(indicator, -99);
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                        assert_last_diag(
+                            &stmt.inner.lock().unwrap().diag_records,
+                            ERR_PLP_TYPED_LIMIT,
+                        );
+                    }
+                    assert_eq!(
+                        unsafe {
+                            sql_get_data(
+                                handles.stmt,
+                                1,
+                                SQL_C_SLONG,
+                                (&mut value as *mut i32).cast(),
+                                0,
+                                &mut indicator,
+                            )
+                        },
+                        SQL_NO_DATA
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_target_switch_preserves_pending_utf8_bytes() {
+        for (encoding, narrow, wire) in [
+            (PlpEncoding::Utf16Text, None, utf16le("2")),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                b"2".to_vec(),
+            ),
+        ] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(&handles, encoding, narrow, wire, None);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .active_plp
+                .as_mut()
+                .unwrap()
+                .pending_bytes
+                .extend_from_slice(b"4");
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(value, 42);
+            assert_eq!(indicator, 4);
+        }
+    }
+
+    #[test]
+    fn typed_plp_target_switch_decodes_remaining_wide_carry() {
+        for char_bytes in [1, 2, 4, 6] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                b"2".to_vec(),
+                Some(1),
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .active_plp
+                .as_mut()
+                .unwrap()
+                .pending_units = "014".encode_utf16().collect();
+            let mut prefix = vec![0xcc; char_bytes + 1];
+            assert_eq!(
+                read_plp_test_chunk(&handles, SQL_C_CHAR, &mut prefix).0,
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(&prefix[..char_bytes], &utf16le("014")[..char_bytes]);
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            let rc = unsafe {
+                sql_get_data(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                )
+            };
+            if char_bytes % 2 == 0 {
+                assert_eq!(rc, SQL_SUCCESS);
+                assert_eq!(
+                    value,
+                    match char_bytes {
+                        2 => 142,
+                        4 => 42,
+                        _ => 2,
+                    }
+                );
+                assert_eq!(indicator, 4);
+            } else {
+                assert_eq!(rc, SQL_ERROR);
+                assert_eq!(value, -99);
+                assert_eq!(indicator, -99);
+                assert_eq!(
+                    stmt.inner
+                        .lock()
+                        .unwrap()
+                        .diag_records
+                        .last()
+                        .unwrap()
+                        .sql_state,
+                    SQLSTATE_22018
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_after_wide_and_narrow_reads_rejects_a_partial_carried_unit() {
+        for chunks in [
+            vec![vec![0xc2, b'0', b'4', b'2']],
+            vec![vec![0xc2], vec![b'0'], vec![b'4', b'2']],
+        ] {
+            let (handles, _server) = open_mock_utf8_plp(chunks);
+            let mut wide = [0xcc; 4];
+            assert_eq!(
+                read_plp_test_chunk(&handles, SQL_C_WCHAR, &mut wide).0,
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(wide, [0xfd, 0xff, 0, 0]);
+            let mut narrow = [0xcc; 2];
+            assert_eq!(
+                read_plp_test_chunk(&handles, SQL_C_CHAR, &mut narrow).0,
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(narrow, [b'0', 0]);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            {
+                let state = stmt.inner.lock().unwrap();
+                let stream = state.active_plp.as_ref().unwrap();
+                assert!(stream.pending_bytes_utf16);
+                assert_eq!(stream.pending_bytes, [0]);
+            }
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_eq!(value, -99);
+            assert_eq!(indicator, -99);
+            assert_eq!(
+                stmt.inner
+                    .lock()
+                    .unwrap()
+                    .diag_records
+                    .last()
+                    .unwrap()
+                    .sql_state,
+                SQLSTATE_22018
+            );
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        2,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(value, 42);
+        }
+    }
+
+    #[test]
+    fn typed_plp_decoder_allocations_report_hy001_and_drain() {
+        for case in 0..7 {
+            let handles = TestHandles::with_env_dbc_stmt();
+            let narrow = case == 5;
+            prefetched_text_stream(
+                &handles,
+                if narrow {
+                    PlpEncoding::SingleByteText
+                } else {
+                    PlpEncoding::Utf16Text
+                },
+                narrow.then_some(encoding_rs::WINDOWS_1252.into()),
+                if narrow {
+                    vec![b'0'; 9000]
+                } else {
+                    utf16le(&"0".repeat(9000))
+                },
+                None,
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            {
+                let mut state = stmt.inner.lock().unwrap();
+                let stream = state.active_plp.as_mut().unwrap();
+                match case {
+                    0 | 6 => {
+                        stream.pending_bytes = vec![0, b'0', 0];
+                        stream.pending_bytes_utf16 = true;
+                    }
+                    1 => {
+                        stream.pending_bytes = utf16le("0");
+                        stream.pending_bytes_utf16 = true;
+                    }
+                    2 => stream.pending_units = vec![u16::from(b'0')],
+                    _ => {}
+                }
+            }
+            if case == 5 {
+                FAIL_TYPED_PLP_DECODER_ALLOCATION.set(true);
+            } else {
+                // The first reservation retains raw wire, the second decodes carry/payload.
+                // Case 4 rejects a later wire chunk instead.
+                FAIL_TYPED_PLP_RESERVE_AFTER.set(Some(match case {
+                    4 => 3,
+                    6 => 2,
+                    _ => 1,
+                }));
+            }
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_eq!((value, indicator), (-99, -99));
+            assert_eq!(FAIL_TYPED_PLP_RESERVE_AFTER.replace(None), None);
+            assert!(!FAIL_TYPED_PLP_DECODER_ALLOCATION.replace(false));
+            let state = stmt.inner.lock().unwrap();
+            assert_last_diag(&state.diag_records, ERR_MEMORY_ALLOCATION);
+            assert!(state.active_plp.is_none());
+            assert!(state.captured_plp_wire.is_none());
+            drop(state);
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn typed_plp_after_final_character_chunk_does_not_finalize_decoder_twice() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        let handles = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let response = QueryResponse::new(
+            vec![ColumnDefinition::new("value", SqlDataType::VarCharMax)],
+            vec![Row::new(vec![ColumnValue::VarCharMax(vec![vec![0x80]])])],
+        );
+        let _server = crate::test_support::connect_mock_server(dbc, "SELECT carry", response);
+        let query: Vec<u16> = "SELECT carry\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(
+                    handles.stmt,
+                    query.as_ptr(),
+                    SQL_NTS.into(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+            SQL_SUCCESS
+        );
+        let mut output = [0xcc_u8; 2];
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    output.as_mut_ptr().cast(),
+                    2,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        assert!(
+            stmt.inner
+                .lock()
+                .unwrap()
+                .active_plp
+                .as_ref()
+                .unwrap()
+                .narrow_decoder_finished
+        );
+        let mut value = -99_i32;
+        indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        assert_eq!((value, indicator), (-99, -99));
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_INVALID_CHARACTER_VALUE,
+        );
+    }
+
+    #[test]
+    fn typed_plp_utf16_decoder_matches_lossy_text_at_every_split() {
+        for wire in [
+            utf16le("42\u{20ac}\u{1f600}"),
+            vec![0, 0xd8, b'4', 0, 0, 0xdc, b'2', 0, 0xff],
+            vec![0, 0xd8, 0],
+            vec![],
+        ] {
+            let expected = utf16le_chunk_to_utf8(&wire, true, &mut None, &mut None);
+            for split in 0..=wire.len() {
+                let mut output = Vec::new();
+                let mut pending_byte = None;
+                let mut pending_high = None;
+                append_typed_utf16(
+                    &wire[..split],
+                    false,
+                    &mut pending_byte,
+                    &mut pending_high,
+                    &mut output,
+                )
+                .unwrap();
+                append_typed_utf16(
+                    &wire[split..],
+                    true,
+                    &mut pending_byte,
+                    &mut pending_high,
+                    &mut output,
+                )
+                .unwrap();
+                assert_eq!(output, expected.as_bytes(), "split {split}, wire {wire:?}");
+                assert_eq!(pending_byte, None);
+                assert_eq!(pending_high, None);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_decoders_flush_empty_final_chunks_without_allocating_temporaries() {
+        for (encoding, narrow, input) in [
+            (PlpEncoding::Utf16Text, None, vec![0x3d, 0xd8, 0]),
+            (
+                PlpEncoding::Utf8Text,
+                Some(encoding_rs::UTF_8.into()),
+                vec![0xe2, 0x82],
+            ),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::SHIFT_JIS.into()),
+                vec![0x82],
+            ),
+        ] {
+            let mut stream = ActivePlpStream::new(1, encoding, narrow);
+            let mut output = Vec::new();
+            for byte in input {
+                append_typed_plp_text(&mut stream, &[byte], false, &mut output).unwrap();
+            }
+            append_typed_plp_text(&mut stream, &[], true, &mut output).unwrap();
+            let expected = if encoding == PlpEncoding::Utf16Text {
+                "\u{fffd}\u{fffd}"
+            } else {
+                "\u{fffd}"
+            };
+            assert_eq!(output, expected.as_bytes());
+            if narrow.is_some() {
+                assert!(stream.narrow_decoder_finished);
+                append_typed_plp_text(&mut stream, &[], true, &mut output).unwrap();
+                assert_eq!(output, expected.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_allocation_failure_preserves_hy001_while_draining() {
+        // Both the raw retry buffer and decoded text reserve on each chunk.
+        for fail_after in 0..6 {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                vec![b'0'; 2 * TYPED_PLP_CHUNK_BYTES + 1],
+                Some(u64::try_from(2 * TYPED_PLP_CHUNK_BYTES + 1).unwrap()),
+            );
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            FAIL_TYPED_PLP_RESERVE_AFTER.set(Some(fail_after));
+            let rc = unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                )
+            };
+            assert_eq!(FAIL_TYPED_PLP_RESERVE_AFTER.replace(None), None);
+            assert_eq!(rc, SQL_ERROR);
+            assert_eq!(value, -99);
+            assert_eq!(indicator, -99);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            assert_last_diag(&state.diag_records, ERR_MEMORY_ALLOCATION);
+            assert!(state.active_plp.is_none());
+            assert!(state.captured_plp_wire.is_none());
+            drop(state);
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn typed_plp_nonempty_guid_matches_the_existing_text_conversion_gap() {
+        for plp in [false, true] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            let wire = utf16le("00112233-4455-6677-8899-aabbccddeeff");
+            if plp {
+                prefetched_text_stream(&handles, PlpEncoding::Utf16Text, None, wire, None);
+            } else {
+                stmt_with_buffered_string(&handles, SqlString::new(wire, EncodingType::Utf16));
+            }
+            let mut output = [0xcc_u8; 16];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    sql_get_data(
+                        handles.stmt,
+                        1,
+                        SQL_C_GUID,
+                        output.as_mut_ptr().cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_eq!(output, [0xcc; 16]);
+            assert_eq!(indicator, -99);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert_eq!(
+                stmt.inner
+                    .lock()
+                    .unwrap()
+                    .diag_records
+                    .last()
+                    .unwrap()
+                    .sql_state,
+                SQLSTATE_07006
+            );
+        }
+    }
+
+    #[test]
+    fn typed_binary_plp_rejection_preserves_retry_and_following_columns() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        for (retry, prefix) in [
+            None,
+            Some(SQL_C_BINARY),
+            Some(SQL_C_CHAR),
+            Some(SQL_C_WCHAR),
+        ]
+        .into_iter()
+        .flat_map(|retry| [(retry, false), (retry, true)])
+        {
+            let mut handles = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            let response = QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("binary", SqlDataType::VarBinaryMax),
+                    ColumnDefinition::new("following", SqlDataType::Int),
+                ],
+                vec![
+                    Row::new(vec![
+                        ColumnValue::VarBinaryMax(vec![vec![0, 1], vec![0xff, 0x42]]),
+                        ColumnValue::Int(99),
+                    ]),
+                    Row::new(vec![
+                        ColumnValue::VarBinaryMax(vec![vec![0x12]]),
+                        ColumnValue::Int(123),
+                    ]),
+                ],
+            );
+            let _server = crate::test_support::connect_mock_server(dbc, "SELECT binary", response);
+            let query: Vec<u16> = "SELECT binary\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(
+                        handles.stmt,
+                        query.as_ptr(),
+                        SQL_NTS.into(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+                SQL_SUCCESS
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            if prefix {
+                let mut byte = 0xcc_u8;
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            SQL_C_BINARY,
+                            (&mut byte as *mut u8).cast(),
+                            1,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS_WITH_INFO
+                );
+                assert_eq!(byte, 0);
+                indicator = -99;
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_ERROR
+                );
+                assert_eq!((value, indicator), (-99, -99));
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records.last().unwrap().sql_state, SQLSTATE_HYC00);
+                let stream = state.active_plp.as_ref().unwrap();
+                assert_eq!(stream.column, 1);
+                assert_eq!(stream.encoding, PlpEncoding::Binary);
+                assert_eq!(state.current_row_last_col, 1);
+            }
+            if let Some(target) = retry {
+                let mut bytes = [0xcc_u8; 32];
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            target,
+                            bytes.as_mut_ptr().cast(),
+                            32,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                let hex = if prefix { "01FF42" } else { "0001FF42" };
+                let expected = match target {
+                    SQL_C_BINARY if prefix => vec![1, 0xff, 0x42],
+                    SQL_C_BINARY => vec![0, 1, 0xff, 0x42],
+                    SQL_C_WCHAR => utf16le(hex),
+                    _ => hex.as_bytes().to_vec(),
+                };
+                assert_eq!(&bytes[..expected.len()], &expected);
+                assert_eq!(indicator, expected.len() as SqlLen);
+            }
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        2,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (99, 4));
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        2,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (123, 4));
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+                SQL_NO_DATA
+            );
+            assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+            let next_stmt = handles.alloc_extra_stmt();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(
+                        next_stmt,
+                        query.as_ptr(),
+                        SQL_NTS.into(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            for expected in [99, 123] {
+                assert_eq!(
+                    unsafe { crate::api::fetch::sql_fetch(next_stmt) },
+                    SQL_SUCCESS
+                );
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            next_stmt,
+                            2,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!((value, indicator), (expected, 4));
+            }
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(next_stmt) },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn typed_plp_drained_errors_release_the_connection() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        for (unicode, diag) in [
+            (false, ERR_PLP_TYPED_LIMIT),
+            (true, ERR_PLP_TYPED_LIMIT),
+            (false, ERR_MEMORY_ALLOCATION),
+            (true, ERR_MEMORY_ALLOCATION),
+        ] {
+            let mut handles = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+            let (sql_type, value) = if unicode {
+                (
+                    SqlDataType::NVarCharMax,
+                    ColumnValue::NVarCharMax(vec![vec![u16::from(b'0'); 513]]),
+                )
+            } else {
+                (
+                    SqlDataType::VarCharMax,
+                    ColumnValue::VarCharMax(vec![vec![b'0'; 513]]),
+                )
+            };
+            let response = QueryResponse::new(
+                vec![ColumnDefinition::new("value", sql_type)],
+                vec![Row::new(vec![value])],
+            );
+            let _server =
+                crate::test_support::connect_mock_server(dbc, "SELECT oversized", response);
+            let query: Vec<u16> = "SELECT oversized\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(
+                        handles.stmt,
+                        query.as_ptr(),
+                        SQL_NTS.into(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+                SQL_SUCCESS
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert_eq!(stmt.inner.lock().unwrap().current_row_last_col, 0);
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_CHAR,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(stmt.inner.lock().unwrap().current_row_last_col, 1);
+            // Fault-inject after production stream setup, not into hand-built
+            // statement state. Both terminal errors take the same drain path.
+            let mut progress = PlpReadProgress {
+                typed_error: Some(diag),
+                ..Default::default()
+            };
+            indicator = -99;
+            loop {
+                let rc = stream_active_plp_chunk_once(
+                    stmt,
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                    false,
+                    None,
+                    None,
+                    &mut progress,
+                );
+                if progress.retry_bytes == 0 {
+                    assert_eq!(rc, SQL_ERROR);
+                    break;
+                }
+                assert_eq!(rc, SQL_SUCCESS_WITH_INFO);
+            }
+            assert_eq!(value, -99);
+            assert_eq!(indicator, -99);
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert_last_diag(&state.diag_records, diag);
+                assert_eq!(state.current_row_last_col, 1);
+                assert!(state.active_plp.is_none());
+                assert!(state.result_set_exhausted);
+            }
+            assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+            let next_stmt = handles.alloc_extra_stmt();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(
+                        next_stmt,
+                        query.as_ptr(),
+                        SQL_NTS.into(),
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(next_stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        next_stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!((value, indicator), (0, 4));
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(next_stmt) },
+                SQL_NO_DATA
+            );
+            assert_eq!(
+                unsafe { crate::api::fetch::sql_fetch(handles.stmt) },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn typed_plp_wchar_recovery_reuses_one_rendering() {
+        let text = "\u{e9}\u{1f600}x".repeat(4096);
+        let expected: Vec<u16> = text.encode_utf16().collect();
+        let handles = TestHandles::with_env_dbc_stmt();
+        prefetched_text_stream(
+            &handles,
+            PlpEncoding::Utf8Text,
+            Some(encoding_rs::UTF_8.into()),
+            text.into_bytes(),
+            None,
+        );
+        let mut value = -99_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        let mut rendering = None;
+        for (index, chunk) in expected.chunks(2).enumerate() {
+            let offset = index * 2;
+            let remaining = expected.len() - offset;
+            let mut output = [0xcccc_u16; 4];
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_WCHAR,
+                        output.as_mut_ptr().cast(),
+                        6,
+                        &mut indicator,
+                    )
+                },
+                if remaining > 2 {
+                    SQL_SUCCESS_WITH_INFO
+                } else {
+                    SQL_SUCCESS
+                }
+            );
+            assert_eq!(indicator, (remaining * 2) as SqlLen);
+            assert_eq!(&output[..chunk.len()], chunk);
+            assert_eq!(output[chunk.len()], 0);
+            assert_eq!(output[3], 0xcccc);
+            let state = stmt.inner.lock().unwrap();
+            if remaining > 2 {
+                let (_, ColumnValues::String(value)) = state.last_captured.as_ref().unwrap() else {
+                    panic!("expected retained text");
+                };
+                assert_eq!(value.encoding_type(), &EncodingType::Utf16);
+                let storage = (
+                    value.bytes.as_ptr(),
+                    value.bytes.len(),
+                    value.bytes.capacity(),
+                );
+                assert_eq!(*rendering.get_or_insert(storage), storage);
+                assert_eq!(state.partial_text_offset, Some((1, offset + chunk.len())));
+                assert_eq!(state.captured_plp_wire.as_ref().unwrap().offset, 0);
+                if index == 0 {
+                    FAIL_TYPED_PLP_RESERVE_AFTER.set(Some(0));
+                }
+            } else {
+                assert!(state.last_captured.is_none());
+                assert!(state.captured_plp_wire.is_none());
+            }
+        }
+        assert_eq!(FAIL_TYPED_PLP_RESERVE_AFTER.replace(None), Some(0));
+    }
+
+    #[test]
+    fn typed_plp_recovery_rendering_failure_preserves_a_switched_suffix() {
+        for first_target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::Utf16Text,
+                None,
+                utf16le("x\u{e9}42"),
+                None,
+            );
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let mut output = [0xcc_u8; 16];
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        first_target,
+                        output.as_mut_ptr().cast(),
+                        if first_target == SQL_C_CHAR { 2 } else { 4 },
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            let second_target = if first_target == SQL_C_CHAR {
+                SQL_C_WCHAR
+            } else {
+                SQL_C_CHAR
+            };
+            output.fill(0xcc);
+            indicator = -99;
+            FAIL_TYPED_PLP_RESERVE_AFTER.set(Some(0));
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        second_target,
+                        output.as_mut_ptr().cast(),
+                        16,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_eq!(FAIL_TYPED_PLP_RESERVE_AFTER.replace(None), None);
+            assert_eq!(output, [0xcc; 16]);
+            assert_eq!(indicator, -99);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                ERR_MEMORY_ALLOCATION,
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        second_target,
+                        output.as_mut_ptr().cast(),
+                        16,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            let expected = if second_target == SQL_C_WCHAR {
+                utf16le("\u{e9}42")
+            } else {
+                "\u{e9}42".as_bytes().to_vec()
+            };
+            assert_eq!(indicator, expected.len() as SqlLen);
+            assert_eq!(&output[..expected.len()], &expected);
+        }
+    }
+
+    #[test]
+    fn typed_plp_decoded_retry_preserves_partially_delivered_characters() {
+        for target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::Utf16Text,
+                None,
+                utf16le("\u{1f600}42"),
+                None,
+            );
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            let typed = |value: &mut i32, indicator: &mut SqlLen| unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (value as *mut i32).cast(),
+                    0,
+                    indicator,
+                )
+            };
+            assert_eq!(typed(&mut value, &mut indicator), SQL_ERROR);
+            let mut output = [0xcc_u8; 8];
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        if target == SQL_C_CHAR { 2 } else { 4 },
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            indicator = -99;
+            assert_eq!(typed(&mut value, &mut indicator), SQL_ERROR);
+            assert_eq!((value, indicator), (-99, -99));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                ERR_INVALID_CHARACTER_VALUE,
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_BINARY,
+                        output.as_mut_ptr().cast(),
+                        1,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        4,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS_WITH_INFO
+            );
+            if target == SQL_C_CHAR {
+                assert_eq!(&output[..4], &[0x9f, 0x98, 0x80, 0]);
+            } else {
+                assert_eq!(&output[..4], &[0, 0xde, 0, 0]);
+            }
+            assert_eq!(typed(&mut value, &mut indicator), SQL_SUCCESS);
+            assert_eq!((value, indicator), (42, 4));
+        }
+    }
+
+    #[test]
+    fn typed_plp_rendering_allocation_failure_keeps_the_retry_position() {
+        let handles = TestHandles::with_env_dbc_stmt();
+        prefetched_text_stream(
+            &handles,
+            PlpEncoding::Utf16Text,
+            None,
+            utf16le("\u{e9}42"),
+            None,
+        );
+        let mut value = -99_i32;
+        let mut indicator = -99;
+        let typed = |value: &mut i32, indicator: &mut SqlLen| unsafe {
+            crate::api::exports::SQLGetData(
+                handles.stmt,
+                1,
+                SQL_C_SLONG,
+                (value as *mut i32).cast(),
+                0,
+                indicator,
+            )
+        };
+        assert_eq!(typed(&mut value, &mut indicator), SQL_ERROR);
+        let mut output = [0xcc_u8; 4];
+        FAIL_TYPED_PLP_RESERVE_AFTER.set(Some(0));
+        indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_WCHAR,
+                    output.as_mut_ptr().cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        assert_eq!(FAIL_TYPED_PLP_RESERVE_AFTER.replace(None), None);
+        assert_eq!((value, indicator), (-99, -99));
+        assert_eq!(output, [0xcc; 4]);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+        assert_last_diag(
+            &stmt.inner.lock().unwrap().diag_records,
+            ERR_MEMORY_ALLOCATION,
+        );
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    handles.stmt,
+                    1,
+                    SQL_C_WCHAR,
+                    output.as_mut_ptr().cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(typed(&mut value, &mut indicator), SQL_SUCCESS);
+        assert_eq!((value, indicator), (42, 4));
+    }
+
+    #[test]
+    fn typed_plp_decoded_retries_convert_only_the_unread_suffix() {
+        for first_target in [SQL_C_CHAR, SQL_C_WCHAR] {
+            for switch_character_target in [false, true] {
+                let handles = TestHandles::with_env_dbc_stmt();
+                prefetched_text_stream(
+                    &handles,
+                    PlpEncoding::Utf16Text,
+                    None,
+                    utf16le(if switch_character_target {
+                        "\u{e9}x42"
+                    } else {
+                        "\u{e9}42"
+                    }),
+                    None,
+                );
+                let mut value = -99_i32;
+                let mut indicator = -99;
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_ERROR
+                );
+                let mut prefix = [0xcc; 8];
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            first_target,
+                            prefix.as_mut_ptr().cast(),
+                            if first_target == SQL_C_CHAR { 3 } else { 4 },
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS_WITH_INFO
+                );
+                assert_eq!(
+                    &prefix[..2],
+                    if first_target == SQL_C_CHAR {
+                        &[0xc3, 0xa9]
+                    } else {
+                        &[0xe9, 0]
+                    }
+                );
+                if switch_character_target {
+                    let second_target = if first_target == SQL_C_CHAR {
+                        SQL_C_WCHAR
+                    } else {
+                        SQL_C_CHAR
+                    };
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                handles.stmt,
+                                1,
+                                second_target,
+                                prefix.as_mut_ptr().cast(),
+                                if second_target == SQL_C_CHAR { 2 } else { 4 },
+                                &mut indicator,
+                            )
+                        },
+                        SQL_SUCCESS_WITH_INFO
+                    );
+                    assert_eq!(prefix[0], b'x');
+                    assert_eq!(prefix[1], 0);
+                    assert_eq!(indicator, if second_target == SQL_C_CHAR { 3 } else { 6 });
+                }
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            handles.stmt,
+                            1,
+                            SQL_C_SLONG,
+                            (&mut value as *mut i32).cast(),
+                            0,
+                            &mut indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+                assert_eq!((value, indicator), (42, 4));
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_retry_target_switches_keep_independent_offsets() {
+        let literal = "\u{e9}invalid";
+        for (encoding, narrow, wire) in [
+            (PlpEncoding::Utf16Text, None, utf16le(literal)),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                b"\xe9invalid".to_vec(),
+            ),
+            (
+                PlpEncoding::Utf8Text,
+                Some(encoding_rs::UTF_8.into()),
+                literal.as_bytes().to_vec(),
+            ),
+        ] {
+            for text_target in [SQL_C_CHAR, SQL_C_WCHAR] {
+                let text = if text_target == SQL_C_WCHAR {
+                    utf16le(literal)
+                } else {
+                    literal.as_bytes().to_vec()
+                };
+                let unit = if text_target == SQL_C_WCHAR { 2 } else { 1 };
+                for binary_first in [false, true] {
+                    for finish_binary in [false, true] {
+                        let handles = TestHandles::with_env_dbc_stmt();
+                        prefetched_text_stream(&handles, encoding, narrow, wire.clone(), None);
+                        let mut value = -99_i32;
+                        let mut indicator = -99;
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    SQL_C_SLONG,
+                                    (&mut value as *mut i32).cast(),
+                                    0,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_ERROR
+                        );
+                        let mut binary_offset = 0;
+                        let mut text_offset = 0;
+                        for _ in 0..2 {
+                            for binary in [binary_first, !binary_first] {
+                                assert_eq!(
+                                    unsafe {
+                                        crate::api::exports::SQLGetData(
+                                            handles.stmt,
+                                            1,
+                                            SQL_C_BINARY,
+                                            std::ptr::null_mut(),
+                                            0,
+                                            &mut indicator,
+                                        )
+                                    },
+                                    SQL_SUCCESS_WITH_INFO
+                                );
+                                assert_eq!(indicator, (wire.len() - binary_offset) as SqlLen);
+                                let mut output = [0xcc; 8];
+                                let (target, capacity, take, offset, expected) = if binary {
+                                    (SQL_C_BINARY, 1, 1, &mut binary_offset, &wire)
+                                } else {
+                                    (text_target, 2 * unit, unit, &mut text_offset, &text)
+                                };
+                                assert_eq!(
+                                    unsafe {
+                                        crate::api::exports::SQLGetData(
+                                            handles.stmt,
+                                            1,
+                                            target,
+                                            output.as_mut_ptr().cast(),
+                                            capacity as SqlLen,
+                                            &mut indicator,
+                                        )
+                                    },
+                                    SQL_SUCCESS_WITH_INFO
+                                );
+                                assert_eq!(indicator, (expected.len() - *offset) as SqlLen);
+                                assert_eq!(&output[..take], &expected[*offset..*offset + take]);
+                                if !binary {
+                                    assert!(output[take..capacity].iter().all(|b| *b == 0));
+                                }
+                                assert!(output[capacity..].iter().all(|b| *b == 0xcc));
+                                *offset += take;
+                            }
+                        }
+                        let (target, expected) = if finish_binary {
+                            (SQL_C_BINARY, &wire[binary_offset..])
+                        } else {
+                            (text_target, &text[text_offset..])
+                        };
+                        let mut output = [0xcc; 64];
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    target,
+                                    output.as_mut_ptr().cast(),
+                                    64,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_SUCCESS
+                        );
+                        assert_eq!(indicator, expected.len() as SqlLen);
+                        assert_eq!(&output[..expected.len()], expected);
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    SQL_C_BINARY,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_NO_DATA
+                        );
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                        assert!(stmt.inner.lock().unwrap().captured_plp_wire.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_conversion_error_preserves_binary_retry_bytes() {
+        let mut long_wide = utf16le(&"x".repeat(TYPED_PLP_CHUNK_BYTES / 2 - 1));
+        long_wide.extend(utf16le("\u{1f600}"));
+        for (encoding, narrow, wire) in [
+            (
+                PlpEncoding::Utf16Text,
+                None,
+                utf16le("invalid \u{20ac}\u{1f600}"),
+            ),
+            (PlpEncoding::Utf16Text, None, vec![0, 0xd8, 0xff]),
+            (PlpEncoding::Utf16Text, None, long_wide),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                vec![0x80, b'x'],
+            ),
+            (
+                PlpEncoding::Utf8Text,
+                Some(encoding_rs::UTF_8.into()),
+                vec![0xff, b'x'],
+            ),
+        ] {
+            for known in [false, true] {
+                for prefix_read in [false, true] {
+                    let handles = TestHandles::with_env_dbc_stmt();
+                    let mut source = if prefix_read {
+                        vec![b'!'; 2]
+                    } else {
+                        Vec::new()
+                    };
+                    source.extend_from_slice(&wire);
+                    let total = known.then_some(u64::try_from(source.len()).unwrap());
+                    prefetched_text_stream(&handles, encoding, narrow, source, total);
+                    let mut indicator = -99;
+                    if prefix_read {
+                        let mut prefix = [0xcc; 2];
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    SQL_C_BINARY,
+                                    prefix.as_mut_ptr().cast(),
+                                    2,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_SUCCESS_WITH_INFO
+                        );
+                        assert_eq!(prefix, [b'!'; 2]);
+                    }
+                    for _ in 0..2 {
+                        let mut value = -99_i32;
+                        indicator = -99;
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    SQL_C_SLONG,
+                                    (&mut value as *mut i32).cast(),
+                                    0,
+                                    &mut indicator,
+                                )
+                            },
+                            SQL_ERROR
+                        );
+                        assert_eq!((value, indicator), (-99, -99));
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                        assert_last_diag(
+                            &stmt.inner.lock().unwrap().diag_records,
+                            ERR_INVALID_CHARACTER_VALUE,
+                        );
+                    }
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                handles.stmt,
+                                1,
+                                SQL_C_BINARY,
+                                std::ptr::null_mut(),
+                                0,
+                                &mut indicator,
+                            )
+                        },
+                        SQL_SUCCESS_WITH_INFO
+                    );
+                    assert_eq!(indicator, SqlLen::try_from(wire.len()).unwrap());
+                    let mut offset = 0;
+                    while offset < wire.len() {
+                        let mut output = [0xcc; 4097];
+                        let remaining = wire.len() - offset;
+                        let take = remaining.min(output.len());
+                        assert_eq!(
+                            unsafe {
+                                crate::api::exports::SQLGetData(
+                                    handles.stmt,
+                                    1,
+                                    SQL_C_BINARY,
+                                    output.as_mut_ptr().cast(),
+                                    SqlLen::try_from(output.len()).unwrap(),
+                                    &mut indicator,
+                                )
+                            },
+                            if take < remaining {
+                                SQL_SUCCESS_WITH_INFO
+                            } else {
+                                SQL_SUCCESS
+                            }
+                        );
+                        assert_eq!(indicator, SqlLen::try_from(remaining).unwrap());
+                        assert_eq!(&output[..take], &wire[offset..offset + take]);
+                        assert!(output[take..].iter().all(|byte| *byte == 0xcc));
+                        offset += take;
+                    }
+                    assert_eq!(
+                        unsafe {
+                            crate::api::exports::SQLGetData(
+                                handles.stmt,
+                                1,
+                                SQL_C_BINARY,
+                                std::ptr::null_mut(),
+                                0,
+                                &mut indicator,
+                            )
+                        },
+                        SQL_NO_DATA
+                    );
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+                    assert!(stmt.inner.lock().unwrap().captured_plp_wire.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_plp_retry_keeps_character_carry_separate_from_wire_bytes() {
+        for binary in [false, true] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            let wire = utf16le("42");
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::Utf16Text,
+                None,
+                wire.clone(),
+                Some(4),
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .active_plp
+                .as_mut()
+                .unwrap()
+                .pending_units
+                .push(u16::from(b'x'));
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let mut output = [0xcc; 8];
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        if binary { SQL_C_BINARY } else { SQL_C_CHAR },
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            if binary {
+                assert_eq!(indicator, 4);
+                assert_eq!(&output[..4], wire);
+            } else {
+                assert_eq!(indicator, 3);
+                assert_eq!(&output[..4], b"x42\0");
+            }
+            assert!(stmt.inner.lock().unwrap().captured_plp_wire.is_none());
+        }
+    }
+
+    #[test]
+    fn typed_plp_retry_wire_is_discarded_with_the_row_or_column() {
+        for next_row in [false, true] {
+            let handles = TestHandles::with_env_dbc_stmt();
+            prefetched_text_stream(
+                &handles,
+                PlpEncoding::Utf16Text,
+                None,
+                utf16le("invalid"),
+                Some(14),
+            );
+            let mut value = -99_i32;
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        1,
+                        SQL_C_SLONG,
+                        (&mut value as *mut i32).cast(),
+                        0,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            {
+                let mut state = stmt.inner.lock().unwrap();
+                assert!(state.captured_plp_wire.is_some());
+                if next_row {
+                    state.begin_row();
+                    assert!(state.captured_plp_wire.is_none());
+                }
+                state.column_metadata = int_columns(2);
+                state.buffered_get_data_row = Some(BufferedGetDataRow {
+                    values: vec![
+                        Some(ColumnValues::Bytes(vec![7])),
+                        Some(ColumnValues::Bytes(vec![9])),
+                    ],
+                    variant_bases: vec![None; 2],
+                    consumed: 0,
+                    wire_deferred: false,
+                });
+            }
+            let mut output = [0xcc; 8];
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        handles.stmt,
+                        if next_row { 1 } else { 2 },
+                        SQL_C_BINARY,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(indicator, 1);
+            assert_eq!(output[0], if next_row { 7 } else { 9 });
+            assert!(stmt.inner.lock().unwrap().captured_plp_wire.is_none());
+        }
+    }
+
+    #[test]
+    fn typed_plp_conversion_error_keeps_text_available_for_retry() {
+        let handles = TestHandles::with_env_dbc_stmt();
+        prefetched_text_stream(
+            &handles,
+            PlpEncoding::Utf16Text,
+            None,
+            utf16le("invalid"),
+            None,
+        );
+        let mut value = -99_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    handles.stmt,
+                    1,
+                    SQL_C_SLONG,
+                    (&mut value as *mut i32).cast(),
+                    0,
+                    &mut indicator,
+                )
+            },
+            SQL_ERROR
+        );
+        assert_eq!(value, -99);
+        assert_eq!(indicator, -99);
+        let mut text = [0xcc; 8];
+        assert_eq!(
+            unsafe {
+                sql_get_data(
+                    handles.stmt,
+                    1,
+                    SQL_C_CHAR,
+                    text.as_mut_ptr().cast(),
+                    8,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(&text, b"invalid\0");
+        assert_eq!(indicator, 7);
+    }
+
+    #[test]
+    fn typed_plp_writes_unaligned_fixed_outputs_without_using_buffer_length() {
+        let handles = TestHandles::with_env_dbc_stmt();
+        prefetched_text_stream(
+            &handles,
+            PlpEncoding::Utf16Text,
+            None,
+            utf16le("42"),
+            Some(4),
+        );
+        let mut values = [0xcccccccc_u32; 2];
+        let mut indicators = [-99_isize; 2];
+        let output = unsafe { values.as_mut_ptr().cast::<u8>().add(1).cast::<i32>() };
+        let indicator = unsafe { indicators.as_mut_ptr().cast::<u8>().add(1).cast::<SqlLen>() };
+        assert_eq!(
+            unsafe { sql_get_data(handles.stmt, 1, SQL_C_SLONG, output.cast(), 0, indicator) },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { output.read_unaligned() }, 42);
+        assert_eq!(unsafe { indicator.read_unaligned() }, 4);
+        let bytes = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), 8) };
+        assert_eq!(bytes[0], 0xcc);
+        assert_eq!(&bytes[5..], &[0xcc; 3]);
+    }
+
+    #[test]
+    fn typed_plp_decoder_preserves_split_wire_characters_and_pending_output() {
+        for (encoding, narrow, wire, expected) in [
+            (
+                PlpEncoding::Utf16Text,
+                None,
+                utf16le("\u{1f600}42"),
+                "\u{1f600}42",
+            ),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::UTF_8.into()),
+                "\u{20ac}42".as_bytes().to_vec(),
+                "\u{20ac}42",
+            ),
+            (
+                PlpEncoding::SingleByteText,
+                Some(encoding_rs::WINDOWS_1252.into()),
+                vec![0x80, b'4', b'2'],
+                "\u{20ac}42",
+            ),
+        ] {
+            let mut stream = ActivePlpStream::new(1, encoding, narrow);
+            stream.pending_units.push(u16::from(b'1'));
+            let mut bytes = Vec::new();
+            for (index, byte) in wire.iter().enumerate() {
+                append_typed_plp_text(&mut stream, &[*byte], index + 1 == wire.len(), &mut bytes)
+                    .unwrap();
+            }
+            assert_eq!(String::from_utf8(bytes).unwrap(), format!("1{expected}"));
+            assert!(stream.pending_units.is_empty());
+            assert!(stream.pending_bytes.is_empty());
+        }
     }
 
     #[test]
@@ -7901,6 +13032,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn buffered_unicode_plp_null_preserves_buffer_at_all_capacities() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+
+        for capacity in [0, 1, 2, 3, 32] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let response = QueryResponse::new(
+                vec![
+                    ColumnDefinition::new("prefix", SqlDataType::Int),
+                    ColumnDefinition::new("value", SqlDataType::NVarCharMax),
+                    ColumnDefinition::new("following", SqlDataType::Int),
+                ],
+                vec![Row::new(vec![
+                    ColumnValue::Int(1),
+                    ColumnValue::NVarCharMaxNull,
+                    ColumnValue::Int(42),
+                ])],
+            );
+            let _server =
+                crate::test_support::connect_mock_server(dbc, "SELECT null_plp", response);
+            let sql: Vec<u16> = "SELECT null_plp\0".encode_utf16().collect();
+            assert_eq!(
+                unsafe {
+                    crate::api::exec_direct::sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into())
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            {
+                let state = stmt.inner.lock().unwrap();
+                let row = state.buffered_get_data_row.as_ref().unwrap();
+                assert!(matches!(row.values[0], Some(ColumnValues::Int(1))));
+                assert!(row.values[1].is_none(), "NULL PLP must remain deferred");
+                assert_eq!(
+                    state.column_metadata[1].plp_encoding(),
+                    Some(PlpEncoding::Utf16Text)
+                );
+            }
+
+            let mut buffer = [0x7Eu8; 34];
+            let mut indicator = -99;
+            let ptr = buffer[1..].as_mut_ptr().cast();
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        2,
+                        SQL_C_WCHAR,
+                        ptr,
+                        capacity,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS,
+                "capacity {capacity}"
+            );
+            assert_eq!(indicator, SQL_NULL_DATA);
+            assert_eq!(buffer, [0x7E; 34], "capacity {capacity}");
+            {
+                let state = stmt.inner.lock().unwrap();
+                assert!(state.diag_records.is_empty());
+                assert!(state.last_captured.is_none());
+                assert!(state.active_plp.is_none());
+                assert_eq!(state.current_row_last_col, 2);
+            }
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        2,
+                        SQL_C_WCHAR,
+                        ptr,
+                        capacity,
+                        &mut indicator,
+                    )
+                },
+                SQL_NO_DATA
+            );
+            assert_eq!(buffer, [0x7E; 34]);
+            let mut next = 0i32;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        3,
+                        SQL_C_SLONG,
+                        (&raw mut next).cast(),
+                        4,
+                        &mut indicator,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(next, 42);
+        }
+    }
+
     fn open_mock_plp(chunks: Vec<Vec<u16>>) -> (TestHandles, crate::test_support::MockServer) {
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, SqlDataType};
 
@@ -7941,7 +13171,9 @@ mod tests {
         let server = crate::test_support::connect_mock_server(dbc, "SELECT plp_switch", response);
         let sql: Vec<u16> = "SELECT plp_switch\0".encode_utf16().collect();
         assert_eq!(
-            unsafe { crate::api::exec_direct::sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS) },
+            unsafe {
+                crate::api::exec_direct::sql_exec_direct_w(h.stmt, sql.as_ptr(), SQL_NTS.into())
+            },
             SQL_SUCCESS
         );
         assert_eq!(unsafe { crate::api::fetch::sql_fetch(h.stmt) }, SQL_SUCCESS);
@@ -7965,6 +13197,1005 @@ mod tests {
             )
         };
         (rc, indicator)
+    }
+
+    fn open_json_mock(
+        value: mssql_mock_tds::ColumnValue,
+    ) -> (TestHandles, crate::test_support::MockServer) {
+        open_json_mock_rows(vec![value])
+    }
+
+    fn open_json_mock_rows(
+        values: Vec<mssql_mock_tds::ColumnValue>,
+    ) -> (TestHandles, crate::test_support::MockServer) {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let response = QueryResponse::new(
+            vec![
+                ColumnDefinition::new("j", SqlDataType::Json),
+                ColumnDefinition::new("following", SqlDataType::Int),
+            ],
+            values
+                .into_iter()
+                .map(|value| Row::new(vec![value, ColumnValue::Int(42)]))
+                .collect(),
+        );
+        let server = crate::test_support::connect_mock_server_with_json_ack(
+            dbc,
+            "SELECT json_result",
+            response,
+            Some(vec![1]),
+        );
+        let sql: Vec<u16> = "SELECT json_result\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_SUCCESS
+        );
+        (h, server)
+    }
+
+    #[test]
+    fn json_wire_chunks_default_lengths_and_null_preserve_the_following_column() {
+        use mssql_mock_tds::ColumnValue;
+        let text = "{\"k\":\"\u{00fc}\u{20ac}\u{1f600}\"}";
+        for target in [SQL_C_CHAR, SQL_C_WCHAR, SQL_C_BINARY, SQL_C_DEFAULT] {
+            let chunks = text.as_bytes().chunks(1).map(<[u8]>::to_vec).collect();
+            let (h, _server) = open_json_mock(ColumnValue::Json(chunks));
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            let mut delivered = Vec::new();
+            let wide = matches!(target, SQL_C_WCHAR | SQL_C_DEFAULT);
+            for _ in 0..2 {
+                let mut length = -99;
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLGetData(
+                            h.stmt,
+                            1,
+                            target,
+                            std::ptr::null_mut(),
+                            0,
+                            &mut length,
+                        )
+                    },
+                    SQL_SUCCESS_WITH_INFO
+                );
+                if length != SQL_NO_TOTAL {
+                    let expected = if wide {
+                        text.encode_utf16().count() * 2
+                    } else {
+                        text.len()
+                    };
+                    assert_eq!(usize::try_from(length).unwrap(), expected);
+                }
+            }
+            let mut complete = false;
+            for _ in 0..100 {
+                let mut output = [0xcc; 12];
+                let (rc, ind) = read_plp_test_chunk(&h, target, &mut output);
+                assert!(matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO), "{rc}");
+                let capacity = if wide {
+                    10
+                } else if target == SQL_C_CHAR {
+                    11
+                } else {
+                    12
+                };
+                let count = if rc == SQL_SUCCESS {
+                    usize::try_from(ind).unwrap()
+                } else if wide {
+                    output
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|unit| *unit == [0, 0])
+                        .unwrap()
+                        * 2
+                } else if target == SQL_C_CHAR {
+                    output.iter().position(|byte| *byte == 0).unwrap()
+                } else {
+                    capacity
+                };
+                assert!(count <= capacity);
+                delivered.extend_from_slice(&output[..count]);
+                if rc == SQL_SUCCESS {
+                    complete = true;
+                    break;
+                }
+            }
+            assert!(complete);
+            let expected = if wide {
+                utf16le(text)
+            } else {
+                text.as_bytes().to_vec()
+            };
+            assert_eq!(delivered, expected);
+            assert_eq!(
+                read_plp_test_chunk(&h, target, &mut [0xcc; 12]),
+                (SQL_NO_DATA, -999)
+            );
+            let mut next = 0;
+            let mut ind = 0;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        2,
+                        SQL_C_SLONG,
+                        (&raw mut next).cast(),
+                        4,
+                        &mut ind,
+                    )
+                },
+                SQL_SUCCESS
+            );
+            assert_eq!(next, 42);
+
+            let (h, _server) = open_json_mock(ColumnValue::JsonNull);
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            let mut output = [0xcc; 12];
+            assert_eq!(
+                read_plp_test_chunk(&h, target, &mut output),
+                (SQL_SUCCESS, SQL_NULL_DATA)
+            );
+            assert_eq!(output, [0xcc; 12]);
+        }
+    }
+
+    #[test]
+    fn json_restricted_targets_leave_the_row_available_for_retry() {
+        use crate::api::odbc_types::{
+            SQL_C_NUMERIC, SQL_C_SS_TIME2, SQL_C_SS_TIMESTAMPOFFSET, SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME, SQL_UNBIND,
+        };
+
+        for target in [
+            SQL_C_SLONG,
+            SQL_C_DOUBLE,
+            SQL_C_NUMERIC,
+            SQL_C_GUID,
+            SQL_C_TYPE_DATE,
+            SQL_C_TYPE_TIME,
+            SQL_C_TYPE_TIMESTAMP,
+            SQL_C_SS_TIME2,
+            SQL_C_SS_TIMESTAMPOFFSET,
+        ] {
+            let (h, _server) =
+                open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let mut output = [0xcc_u8; 32];
+            let mut ind = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLBindCol(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_SUCCESS,
+                "target {target}"
+            );
+            assert_eq!(unsafe { crate::api::exports::SQLFetch(h.stmt) }, SQL_ERROR);
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFreeStmt(h.stmt, SQL_UNBIND) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_ERROR,
+                "target {target}"
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32], "target {target}");
+            assert_eq!(ind, -99, "target {target}");
+            assert_eq!(
+                read_plp_test_chunk(&h, SQL_C_CHAR, &mut output),
+                (SQL_SUCCESS, 2)
+            );
+            assert_eq!(&output[..3], b"{}\0", "target {target}");
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        target,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut ind,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+        }
+    }
+
+    #[test]
+    fn json_restricted_targets_precede_row_position_checks() {
+        let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![b"{}".to_vec()]));
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let assert_restricted = || {
+            let mut output = [0xcc_u8; 32];
+            let mut indicator = -99;
+            assert_eq!(
+                unsafe {
+                    crate::api::exports::SQLGetData(
+                        h.stmt,
+                        1,
+                        SQL_C_DOUBLE,
+                        output.as_mut_ptr().cast(),
+                        32,
+                        &mut indicator,
+                    )
+                },
+                SQL_ERROR
+            );
+            assert_last_diag(
+                &stmt.inner.lock().unwrap().diag_records,
+                crate::api::sqlstate::ERR_RESTRICTED_DATA_TYPE,
+            );
+            assert_eq!(output, [0xcc; 32]);
+            assert_eq!(indicator, -99);
+        };
+        assert_restricted();
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0; 8]),
+            (SQL_SUCCESS, 2)
+        );
+        assert_restricted();
+        let mut following = 0_i32;
+        let mut indicator = -99;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetData(
+                    h.stmt,
+                    2,
+                    SQL_C_SLONG,
+                    (&raw mut following).cast(),
+                    4,
+                    &mut indicator,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(following, 42);
+        assert_restricted();
+    }
+
+    #[test]
+    fn json_bound_truncation_and_null_preserve_the_next_row_and_column() {
+        use mssql_mock_tds::ColumnValue;
+        for target in [SQL_C_CHAR, SQL_C_WCHAR, SQL_C_BINARY, SQL_C_DEFAULT] {
+            let (h, _server) = open_json_mock_rows(vec![
+                ColumnValue::Json(vec![b"{\"a\":1234567890}".to_vec()]),
+                ColumnValue::JsonNull,
+            ]);
+            let mut output = [0xcc; 8];
+            let mut indicator = -99;
+            let mut following = 0_i32;
+            let mut following_indicator = -99;
+            for (column, target, ptr, length, indicator) in [
+                (1, target, output.as_mut_ptr().cast(), 8, &mut indicator),
+                (
+                    2,
+                    SQL_C_SLONG,
+                    (&raw mut following).cast(),
+                    4,
+                    &mut following_indicator,
+                ),
+            ] {
+                assert_eq!(
+                    unsafe {
+                        crate::api::exports::SQLBindCol(
+                            h.stmt, column, target, ptr, length, indicator,
+                        )
+                    },
+                    SQL_SUCCESS
+                );
+            }
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(following, 42);
+            assert!(indicator > 8 || indicator == SQL_NO_TOTAL);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            assert_eq!(
+                stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                *b"01004"
+            );
+            output.fill(0xcc);
+            following = 0;
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_SUCCESS
+            );
+            assert_eq!((indicator, following), (SQL_NULL_DATA, 42));
+            assert_eq!(output, [0xcc; 8]);
+            assert_eq!(
+                unsafe { crate::api::exports::SQLFetch(h.stmt) },
+                SQL_NO_DATA
+            );
+        }
+    }
+
+    #[test]
+    fn json_active_value_can_switch_character_wide_and_binary_targets() {
+        let text = "[\"\u{00fc}\u{20ac}\u{1f600}\"]";
+        let chunks = text.as_bytes().chunks(1).map(<[u8]>::to_vec).collect();
+        let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(chunks));
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        let mut narrow = [0xcc; 5];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut narrow).0,
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(&narrow, b"[\"\xc3\xbc\0");
+        let mut wide = [0xcc; 8];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_WCHAR, &mut wide).0,
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(&wide[..6], utf16le("\u{20ac}\u{1f600}"));
+        assert_eq!(&wide[6..], [0, 0]);
+        let mut binary = [0xcc; 8];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_BINARY, &mut binary),
+            (SQL_SUCCESS, 2)
+        );
+        assert_eq!(&binary[..2], b"\"]");
+    }
+
+    #[test]
+    fn unnegotiated_json_result_fails_exported_execution() {
+        use crate::api::odbc_types::{SQL_ATTR_CONNECTION_DEAD, SQL_CD_TRUE};
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
+        let h = TestHandles::with_env_dbc_stmt();
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+        let _server = crate::test_support::connect_mock_server_with_json_ack(
+            dbc,
+            "SELECT json_result",
+            QueryResponse::new(
+                vec![ColumnDefinition::new("j", SqlDataType::Json)],
+                vec![Row::new(vec![ColumnValue::Json(vec![b"{}".to_vec()])])],
+            ),
+            None,
+        );
+        let sql: Vec<u16> = "SELECT json_result\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_ERROR
+        );
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"08S01"
+        );
+        let mut dead = 0_u32;
+        assert_eq!(
+            unsafe {
+                crate::api::exports::SQLGetConnectAttrW(
+                    h.dbc,
+                    SQL_ATTR_CONNECTION_DEAD,
+                    (&raw mut dead).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(dead, SQL_CD_TRUE);
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_ERROR
+        );
+        assert_eq!(
+            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+            *b"08S01"
+        );
+    }
+
+    #[test]
+    fn closing_a_partial_json_value_does_not_leak_into_reexecution() {
+        let text = b"[123456789]";
+        let (h, _server) = open_json_mock(mssql_mock_tds::ColumnValue::Json(vec![text.to_vec()]));
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_BINARY, &mut [0; 3]).0,
+            SQL_SUCCESS_WITH_INFO
+        );
+        assert_eq!(
+            unsafe { crate::api::exports::SQLCloseCursor(h.stmt) },
+            SQL_SUCCESS
+        );
+        let sql: Vec<u16> = "SELECT json_result\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { crate::api::exports::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { crate::api::exports::SQLFetch(h.stmt) },
+            SQL_SUCCESS
+        );
+        let mut output = [0xcc; 32];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_BINARY, &mut output),
+            (SQL_SUCCESS, SqlLen::try_from(text.len()).unwrap())
+        );
+        assert_eq!(&output[..text.len()], text);
+    }
+
+    #[test]
+    fn sql_get_data_drains_replacement_for_dangling_gbk_lead_at_end_of_stream() {
+        let (h, _server) = open_mock_gbk_plp(vec![vec![0xD0]]);
+        let mut delivered = Vec::new();
+
+        loop {
+            let mut output = [0xCC; 2];
+            let (rc, _) = read_plp_test_chunk(&h, SQL_C_CHAR, &mut output);
+            assert!(matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO));
+            if output[0] != 0 {
+                delivered.push(output[0]);
+            }
+            if rc == SQL_SUCCESS {
+                break;
+            }
+        }
+
+        assert_eq!(delivered, "\u{FFFD}".as_bytes());
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut [0xCC; 2]),
+            (SQL_NO_DATA, -999)
+        );
+
+        let (h, _server) = open_mock_gbk_plp(vec![vec![0xD0]]);
+        let mut output = [0xCC; 4];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_WCHAR, &mut output),
+            (SQL_SUCCESS, 2)
+        );
+        assert_eq!(output, [0xFD, 0xFF, 0, 0]);
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_WCHAR, &mut output),
+            (SQL_NO_DATA, -999)
+        );
+    }
+
+    thread_local! {
+        pub(super) static PLP_WIRE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Opens narrow PLP streams on the conversion path even when the
+        /// column's code page is the client's, for old-versus-new comparisons.
+        pub(super) static FORCE_NARROW_TRANSCODE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    fn open_mock_cp1252_plp(
+        chunks: Vec<Vec<u8>>,
+    ) -> (TestHandles, crate::test_support::MockServer) {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, SqlDataType};
+
+        let mut column = ColumnDefinition::new("value", SqlDataType::VarCharMax);
+        column.collation = [0x09, 0x04, 0, 0, 0]; // en-US, codepage 1252
+        open_mock_plp_column(column, ColumnValue::VarCharMax(chunks))
+    }
+
+    #[test]
+    fn plp_cp1252_ascii_fills_char_buffer_in_one_wire_read() {
+        let (h, _server) = open_mock_cp1252_plp(vec![vec![b'a'; 3000]]);
+        let mut output = vec![0xcc; 2048];
+        PLP_WIRE_READS.with(|reads| reads.set(0));
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut output),
+            (SQL_SUCCESS_WITH_INFO, 3000)
+        );
+        assert_eq!(PLP_WIRE_READS.with(|reads| reads.get()), 1);
+        assert!(output[..2047].iter().all(|&byte| byte == b'a'));
+        assert_eq!(output[2047], 0);
+    }
+
+    #[test]
+    fn plp_cp1252_mixed_text_streams_and_keeps_raw_bytes_for_binary() {
+        let source: Vec<u8> = (0..700u32)
+            .flat_map(|i| [b'a' + (i % 26) as u8, b'b', 0x80, 0xe9])
+            .collect();
+        let expected: Vec<u8> = source
+            .iter()
+            .flat_map(|&byte| match byte {
+                0x80 => "\u{20ac}".as_bytes().to_vec(),
+                0xe9 => "\u{e9}".as_bytes().to_vec(),
+                ascii => vec![ascii],
+            })
+            .collect();
+        for size in [2, 3, 4, 5, 7, 64, 101, 1024] {
+            let (h, _server) = open_mock_cp1252_plp(vec![source.clone()]);
+            let mut delivered = Vec::new();
+            let mut finished = false;
+            for _ in 0..expected.len() + 1 {
+                let mut output = vec![0xcc; size];
+                let (rc, _) = read_plp_test_chunk(&h, SQL_C_CHAR, &mut output);
+                assert!(rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO);
+                let len = output.iter().position(|&byte| byte == 0).unwrap();
+                delivered.extend_from_slice(&output[..len]);
+                if rc == SQL_SUCCESS {
+                    finished = true;
+                    break;
+                }
+            }
+            assert!(finished, "buffer size {size}");
+            assert_eq!(delivered, expected, "buffer size {size}");
+        }
+
+        let (h, _server) = open_mock_cp1252_plp(vec![source.clone()]);
+        let mut text = [0xcc; 101];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut text).0,
+            SQL_SUCCESS_WITH_INFO
+        );
+        let text_len = text.iter().position(|&byte| byte == 0).unwrap();
+        let consumed = source
+            .iter()
+            .scan(0, |out, &byte| {
+                *out += if byte < 0x80 {
+                    1
+                } else {
+                    2 + usize::from(byte == 0x80)
+                };
+                Some(*out)
+            })
+            .position(|out| out >= text_len)
+            .unwrap()
+            + 1;
+        let mut binary = vec![0xcc; source.len()];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_BINARY, &mut binary),
+            (SQL_SUCCESS, (source.len() - consumed) as SqlLen)
+        );
+        assert_eq!(&binary[..source.len() - consumed], &source[consumed..]);
+    }
+
+    /// One `SQLGetData` call: return code, indicator, the full output buffer
+    /// including its guard byte, and the posted SQLSTATEs.
+    type PlpTraceCall = (
+        SqlReturn,
+        SqlLen,
+        Vec<u8>,
+        Vec<crate::error::diag::SqlState>,
+    );
+
+    /// Every byte value, repeated `repeats` times and split across uneven PLP
+    /// chunks. The mock server sends one 4 KB packet, so its values stay below
+    /// that.
+    fn every_byte_plp_chunks(repeats: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(256 * repeats).collect();
+        let chunks = vec![
+            bytes[..1].to_vec(),
+            bytes[1..256].to_vec(),
+            bytes[256..1801].to_vec(),
+            bytes[1801..].to_vec(),
+        ];
+        (bytes, chunks)
+    }
+
+    /// Reads a PLP column through `steps`, repeating the last step until
+    /// `SQL_NO_DATA` or `max_calls`. `wide_carry` is placed in the stream after
+    /// the first call, as a `SQL_C_WCHAR` overflow would leave it. Calls whose
+    /// index is in `null_calls` pass a NULL `TargetValuePtr`. Returns the
+    /// trace and whether the stream opened verbatim.
+    fn trace_narrow_plp(
+        h: &TestHandles,
+        steps: &[(SqlSmallInt, usize)],
+        wide_carry: &[u16],
+        null_calls: &[usize],
+        max_calls: usize,
+    ) -> (Vec<PlpTraceCall>, Option<bool>) {
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut trace = Vec::new();
+        let mut verbatim = None;
+        for call in 0..max_calls {
+            let (target, size) = steps[call.min(steps.len() - 1)];
+            let mut output = vec![0xcc; size + 1];
+            let target_value = if null_calls.contains(&call) {
+                std::ptr::null_mut()
+            } else {
+                output.as_mut_ptr().cast()
+            };
+            let mut indicator = -999;
+            let rc = unsafe {
+                sql_get_data(
+                    h.stmt,
+                    1,
+                    target,
+                    target_value,
+                    SqlLen::try_from(size).unwrap(),
+                    &mut indicator,
+                )
+            };
+            let mut state = stmt.inner.lock().unwrap();
+            let states = state.diag_records.iter().map(|d| d.sql_state).collect();
+            if call == 0
+                && let Some(stream) = state.active_plp.as_mut()
+            {
+                verbatim = Some(stream.narrow_verbatim);
+                stream.pending_units.extend_from_slice(wide_carry);
+            }
+            drop(state);
+            if target_value.is_null() {
+                assert!(output.iter().all(|&byte| byte == 0xcc));
+            }
+            trace.push((rc, indicator, output, states));
+            if rc == SQL_NO_DATA || rc == SQL_ERROR {
+                break;
+            }
+        }
+        (trace, verbatim)
+    }
+
+    /// Traces a cp1252 `varchar(max)` under a cp1252 client, on the conversion
+    /// path when `transcode` is set and on the default path otherwise.
+    fn trace_cp1252_plp(
+        chunks: Vec<Vec<u8>>,
+        steps: &[(SqlSmallInt, usize)],
+        wide_carry: &[u16],
+        null_calls: &[usize],
+        max_calls: usize,
+        transcode: bool,
+    ) -> (Vec<PlpTraceCall>, Option<bool>) {
+        let (h, _server) = open_mock_cp1252_plp(chunks);
+        client_code_page(&h, 1252, true);
+        FORCE_NARROW_TRANSCODE.with(|force| force.set(transcode));
+        let result = trace_narrow_plp(&h, steps, wide_carry, null_calls, max_calls);
+        FORCE_NARROW_TRANSCODE.with(|force| force.set(false));
+        result
+    }
+
+    #[test]
+    fn plp_cp1252_verbatim_matches_conversion_for_every_byte() {
+        let (bytes, chunks) = every_byte_plp_chunks(14);
+        for size in [1, 2, 3, 1024, 8192] {
+            // A terminator-only buffer is a length probe that never advances.
+            let max_calls = if size == 1 { 3 } else { bytes.len() + 2 };
+            let steps = [(SQL_C_CHAR, size)];
+            let (converted, converted_path) =
+                trace_cp1252_plp(chunks.clone(), &steps, &[], &[], max_calls, true);
+            let (verbatim, verbatim_path) =
+                trace_cp1252_plp(chunks.clone(), &steps, &[], &[], max_calls, false);
+            assert_eq!(converted_path, (size <= bytes.len()).then_some(false));
+            assert_eq!(
+                verbatim_path,
+                (size <= bytes.len()).then_some(cfg!(windows))
+            );
+            assert_eq!(verbatim, converted, "buffer size {size}");
+            assert_eq!(verbatim[0].1, bytes.len() as SqlLen);
+            if size == 1 {
+                continue;
+            }
+            assert_eq!(verbatim.last().unwrap().0, SQL_NO_DATA);
+            let mut delivered = Vec::new();
+            for (rc, indicator, output, _) in &verbatim[..verbatim.len() - 1] {
+                let len = if *rc == SQL_SUCCESS {
+                    usize::try_from(*indicator).unwrap()
+                } else {
+                    assert_eq!(*rc, SQL_SUCCESS_WITH_INFO);
+                    assert_eq!(output[size], 0xcc);
+                    size - 1
+                };
+                assert_eq!(output[len], 0);
+                delivered.extend_from_slice(&output[..len]);
+            }
+            if cfg!(windows) {
+                assert_eq!(delivered, bytes, "buffer size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn plp_cp1252_verbatim_matches_conversion_for_probes_and_null_buffers() {
+        let (_, chunks) = every_byte_plp_chunks(14);
+        for (steps, null_calls) in [
+            (
+                &[(SQL_C_CHAR, 0), (SQL_C_CHAR, 0), (SQL_C_CHAR, 8192)][..],
+                &[][..],
+            ),
+            (
+                &[(SQL_C_CHAR, 0), (SQL_C_CHAR, 5), (SQL_C_CHAR, 8192)][..],
+                &[0, 1][..],
+            ),
+            (
+                &[(SQL_C_CHAR, 3), (SQL_C_CHAR, 1024), (SQL_C_CHAR, 8192)][..],
+                &[1][..],
+            ),
+            (&[(SQL_C_CHAR, 8192)][..], &[0][..]),
+        ] {
+            let case = format!("steps {steps:?}, NULL calls {null_calls:?}");
+            let (converted, converted_path) =
+                trace_cp1252_plp(chunks.clone(), steps, &[], null_calls, 100, true);
+            let (verbatim, verbatim_path) =
+                trace_cp1252_plp(chunks.clone(), steps, &[], null_calls, 100, false);
+            assert!(!converted_path.unwrap_or(false), "{case}");
+            assert_eq!(
+                verbatim_path,
+                converted_path.map(|_| cfg!(windows)),
+                "{case}"
+            );
+            assert_eq!(verbatim.last().unwrap().0, SQL_NO_DATA, "{case}");
+            assert_eq!(verbatim, converted, "{case}");
+        }
+    }
+
+    #[test]
+    fn plp_cp1252_verbatim_matches_conversion_across_target_switches() {
+        let (_, chunks) = every_byte_plp_chunks(14);
+        for steps in [
+            &[
+                (SQL_C_WCHAR, 6),
+                (SQL_C_CHAR, 5),
+                (SQL_C_WCHAR, 7),
+                (SQL_C_BINARY, 3),
+                (SQL_C_CHAR, 4),
+                (SQL_C_WCHAR, 8192),
+            ][..],
+            &[(SQL_C_CHAR, 3), (SQL_C_WCHAR, 4), (SQL_C_CHAR, 8192)][..],
+            &[
+                (SQL_C_CHAR, 8192),
+                (SQL_C_WCHAR, 10),
+                (SQL_C_CHAR, 2),
+                (SQL_C_CHAR, 8192),
+            ][..],
+        ] {
+            let (converted, _) = trace_cp1252_plp(chunks.clone(), steps, &[], &[], 100, true);
+            let (verbatim, _) = trace_cp1252_plp(chunks.clone(), steps, &[], &[], 100, false);
+            assert_eq!(verbatim.last().unwrap().0, SQL_NO_DATA, "steps {steps:?}");
+            assert_eq!(verbatim, converted, "steps {steps:?}");
+        }
+    }
+
+    #[test]
+    fn plp_cp1252_verbatim_counts_text_carry_in_the_indicator() {
+        let (bytes, chunks) = every_byte_plp_chunks(14);
+        let carry = [0x00e9, 0x20ac, 0x0041];
+        for steps in [
+            &[
+                (SQL_C_CHAR, 4),
+                (SQL_C_CHAR, 3),
+                (SQL_C_CHAR, 2),
+                (SQL_C_CHAR, 8192),
+            ][..],
+            &[(SQL_C_CHAR, 4), (SQL_C_CHAR, 8192)][..],
+            &[(SQL_C_CHAR, 4), (SQL_C_WCHAR, 4), (SQL_C_CHAR, 8192)][..],
+        ] {
+            let (converted, _) = trace_cp1252_plp(chunks.clone(), steps, &carry, &[], 100, true);
+            let (verbatim, verbatim_path) =
+                trace_cp1252_plp(chunks.clone(), steps, &carry, &[], 100, false);
+            assert_eq!(verbatim_path, Some(cfg!(windows)));
+            assert_eq!(verbatim.last().unwrap().0, SQL_NO_DATA, "steps {steps:?}");
+            assert_eq!(verbatim, converted, "steps {steps:?}");
+            // Three wire bytes delivered; six carried bytes precede the rest.
+            if steps[1].0 == SQL_C_CHAR {
+                assert_eq!(
+                    verbatim[1].1,
+                    (bytes.len() - 3 + 2 * carry.len()) as SqlLen,
+                    "steps {steps:?}"
+                );
+            }
+        }
+    }
+
+    /// Covers values beyond the mock server's packet, so an 8 KB buffer
+    /// truncates, with the stream's verbatim flag set directly.
+    #[cfg(windows)]
+    #[test]
+    fn plp_cp1252_verbatim_matches_conversion_for_long_and_unknown_lengths() {
+        let (bytes, _) = every_byte_plp_chunks(40);
+        for known in [false, true] {
+            for size in [1, 2, 3, 8192] {
+                let max_calls = if size == 1 { 3 } else { bytes.len() + 2 };
+                let traces: Vec<_> = [false, true]
+                    .into_iter()
+                    .map(|verbatim| {
+                        let h = TestHandles::with_env_dbc_stmt();
+                        client_code_page(&h, 1252, true);
+                        prefetched_text_stream(
+                            &h,
+                            PlpEncoding::SingleByteText,
+                            Some(encoding_rs::WINDOWS_1252.into()),
+                            bytes.clone(),
+                            known.then_some(bytes.len() as u64),
+                        );
+                        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                        stmt.inner
+                            .lock()
+                            .unwrap()
+                            .active_plp
+                            .as_mut()
+                            .unwrap()
+                            .narrow_verbatim = verbatim;
+                        trace_narrow_plp(&h, &[(SQL_C_CHAR, size)], &[], &[], max_calls).0
+                    })
+                    .collect();
+                let first_indicator = if known {
+                    bytes.len() as SqlLen
+                } else {
+                    SQL_NO_TOTAL
+                };
+                assert_eq!(traces[0][0].1, first_indicator);
+                if size > 1 {
+                    assert_eq!(traces[0].last().unwrap().0, SQL_NO_DATA);
+                }
+                assert_eq!(traces[1], traces[0], "known {known}, buffer size {size}");
+            }
+        }
+    }
+
+    /// Output is identical on both paths by design, so this observes the branch
+    /// itself: the verbatim stream never builds a decoder or converted carry.
+    #[test]
+    fn plp_cp1252_verbatim_bypasses_the_narrow_decoder() {
+        let (_, chunks) = every_byte_plp_chunks(14);
+        for transcode in [true, false] {
+            let (h, _server) = open_mock_cp1252_plp(chunks.clone());
+            client_code_page(&h, 1252, false);
+            FORCE_NARROW_TRANSCODE.with(|force| force.set(transcode));
+            let mut output = [0xcc; 5];
+            let (rc, _) = read_plp_test_chunk(&h, SQL_C_CHAR, &mut output);
+            FORCE_NARROW_TRANSCODE.with(|force| force.set(false));
+            assert_eq!(rc, SQL_SUCCESS_WITH_INFO);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let state = stmt.inner.lock().unwrap();
+            let stream = state.active_plp.as_ref().unwrap();
+            let verbatim = cfg!(windows) && !transcode;
+            assert_eq!(stream.narrow_verbatim, verbatim, "transcode {transcode}");
+            assert_eq!(
+                stream.narrow_decoder.is_some(),
+                !verbatim,
+                "transcode {transcode}"
+            );
+        }
+    }
+
+    #[test]
+    fn plp_utf8_short_read_preserves_buffer_tail() {
+        let (h, _server) = open_mock_utf8_plp(vec![vec![b'A', 0xc3], vec![0xa9]]);
+        client_code_page(&h, 65001, false);
+        let mut first = [0xcc; 2];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut first),
+            (SQL_SUCCESS_WITH_INFO, 3)
+        );
+        assert_eq!(first, [b'A', 0]);
+        let mut last = [0xcc; 8];
+        assert_eq!(
+            read_plp_test_chunk(&h, SQL_C_CHAR, &mut last),
+            (SQL_SUCCESS, 2)
+        );
+        assert_eq!(last, [0xc3, 0xa9, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+    }
+
+    /// msodbcsql leaves the caller's buffer past the terminator untouched; pinned
+    /// by the `Issue627CharGetDataIndicatorIncludesExpansion` e2e parity test.
+    #[test]
+    fn plp_cp1252_verbatim_leaves_bytes_after_the_terminator() {
+        for capacity in [2, 3, 4, 8192] {
+            let (h, _server) = open_mock_cp1252_plp(vec![vec![0x80]]);
+            client_code_page(&h, 1252, false);
+            let (trace, _) = trace_narrow_plp(&h, &[(SQL_C_CHAR, capacity)], &[], &[], 1);
+            let mut expected = vec![0xcc; capacity + 1];
+            expected[..2].copy_from_slice(&[0x80, 0]);
+            let (rc, indicator, output, _) = &trace[0];
+            if cfg!(windows) {
+                assert_eq!((*rc, *indicator), (SQL_SUCCESS, 1), "capacity {capacity}");
+                assert_eq!(output, &expected, "capacity {capacity}");
+            } else {
+                assert_eq!(output[capacity], 0xcc, "capacity {capacity}");
+            }
+        }
+    }
+
+    #[test]
+    fn plp_narrow_verbatim_requires_the_client_code_page() {
+        use mssql_mock_tds::{ColumnDefinition, ColumnValue, SqlDataType};
+
+        for (collation, client, expected) in [
+            ([0x09, 0x04, 0, 0, 0], 1252, cfg!(windows)), // en-US
+            ([0x09, 0x04, 0xd0, 0, 0x34], 1252, cfg!(windows)), // SQL_Latin1_General_CP1_CI_AS
+            ([0x09, 0x04, 0, 0, 0], 65001, false),
+            ([0x09, 0x04, 0, 0, 0], 932, false),
+            ([0x09, 0x04, 0, 0x04, 0], 1252, false), // UTF-8 collation
+            ([0x01, 0, 0, 0, 0], 1252, false),       // unmapped LCID, decoded as 1252
+            ([0x04, 0x08, 0, 0, 0], 936, false),
+            ([0x11, 0x04, 0, 0, 0], 932, false),
+            ([0x08, 0x04, 0, 0, 0], 1253, false),
+            ([0x05, 0x04, 0, 0, 0], 1250, false),
+        ] {
+            let mut column = ColumnDefinition::new("value", SqlDataType::VarCharMax);
+            column.collation = collation;
+            let (h, _server) =
+                open_mock_plp_column(column, ColumnValue::VarCharMax(vec![b"ABC".to_vec()]));
+            client_code_page(&h, client, false);
+            let (trace, verbatim) = trace_narrow_plp(&h, &[(SQL_C_CHAR, 2)], &[], &[], 1);
+            assert_eq!(trace[0].0, SQL_SUCCESS_WITH_INFO);
+            assert_eq!(trace[0].2, b"A\0\xcc");
+            assert_eq!(
+                verbatim,
+                Some(expected),
+                "collation {collation:x?}, client {client}"
+            );
+        }
+    }
+
+    /// The verbatim gate compares code pages; this pins that every collation
+    /// whose code page is 1252 is also decoded as Windows-1252 today, so
+    /// copying it verbatim cannot change its output.
+    #[test]
+    fn cp1252_collations_are_decoded_as_windows_1252() {
+        let lcids = (0..=0x000F_FFFF_u32).map(|lcid| SqlCollation {
+            info: lcid,
+            ..SqlCollation::default()
+        });
+        let sort_ids = (0..=u8::MAX).map(|sort_id| SqlCollation {
+            info: 0x0411,
+            sort_id,
+            ..SqlCollation::default()
+        });
+        let mut cp1252 = 0;
+        for collation in lcids
+            .chain(sort_ids)
+            .filter(|collation| collation.code_page() == Some(1252))
+        {
+            cp1252 += 1;
+            assert_eq!(
+                EncodingType::LcidBased(collation).resolved_encoding(),
+                Some(encoding_rs::WINDOWS_1252.into()),
+                "collation {:#x}/{}",
+                collation.info,
+                collation.sort_id
+            );
+        }
+        assert!(cp1252 > 20);
     }
 
     #[test]
@@ -8067,7 +14298,7 @@ mod tests {
             read_plp_test_chunk(&h, SQL_C_BINARY, &mut binary),
             (SQL_SUCCESS_WITH_INFO, 1022)
         );
-        assert_eq!(binary, [0x01, 0xd8, 0xcc, 0xcc]);
+        assert_eq!(binary, [0x01, 0xd8, 0x01, 0xd8]);
     }
 
     #[test]
@@ -8583,6 +14814,7 @@ mod tests {
             for wide in [false, true] {
                 let mut decoder =
                     ResolvedEncoding::from(encoding).new_decoder_without_bom_handling();
+                let mut decoder_finalized = false;
                 assert!(!narrow_decoder_has_partial_character(&decoder));
                 let mut utf8 = Vec::new();
                 let mut utf16 = Vec::new();
@@ -8590,13 +14822,21 @@ mod tests {
                 first.extend_from_slice(&bytes[..bytes.len() - 1]);
                 if wide {
                     assert_eq!(
-                        widen_into_pending(&mut decoder, &mut utf16, &first, false, usize::MAX),
+                        widen_into_pending(
+                            &mut decoder,
+                            &mut decoder_finalized,
+                            &mut utf16,
+                            &first,
+                            false,
+                            usize::MAX,
+                        ),
                         1
                     );
                 } else {
                     assert_eq!(
                         transcode_narrow_into_pending(
                             &mut decoder,
+                            &mut decoder_finalized,
                             &mut utf8,
                             &first,
                             false,
@@ -8608,9 +14848,23 @@ mod tests {
                 assert!(narrow_decoder_has_partial_character(&decoder));
                 let last = &bytes[bytes.len() - 1..];
                 if wide {
-                    widen_into_pending(&mut decoder, &mut utf16, last, false, usize::MAX);
+                    widen_into_pending(
+                        &mut decoder,
+                        &mut decoder_finalized,
+                        &mut utf16,
+                        last,
+                        false,
+                        usize::MAX,
+                    );
                 } else {
-                    transcode_narrow_into_pending(&mut decoder, &mut utf8, last, false, usize::MAX);
+                    transcode_narrow_into_pending(
+                        &mut decoder,
+                        &mut decoder_finalized,
+                        &mut utf8,
+                        last,
+                        false,
+                        usize::MAX,
+                    );
                 }
                 assert!(!narrow_decoder_has_partial_character(&decoder));
             }

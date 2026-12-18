@@ -31,6 +31,16 @@ trigger: none
 pr: none
 
 parameters:
+- name: linuxImage
+  displayName: 'Agent image for x64 Linux jobs'
+  type: string
+  default: RUST-AZL3
+
+- name: linuxArmImage
+  displayName: 'Agent image for ARM64 Linux jobs'
+  type: string
+  default: RUST-AZL3-ARM64
+
 # Publishing is opt-in for safety. When false (the default) the corresponding
 # stage still BUILDS everything but logs a clear DRY RUN message instead of
 # uploading to the feed.
@@ -146,7 +156,7 @@ extends:
           isCustom: true
           name: RUST-X64-WUS3
           demands:
-            - imageOverride -equals RUST-UBUSLIM
+            - imageOverride -equals ${{ parameters.linuxImage }}
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
           ob_artifactSuffix: '_mock_linux_x64'
@@ -162,7 +172,7 @@ extends:
           inputs:
             dockerVersion: '29.0.0'
           displayName: 'Install Docker'
-        - template: /.pipeline/templates/install-ubuntu-dependency.yaml@self
+        - template: /.pipeline/templates/install-host-dependency.yaml@self
           parameters:
             installDocker: true
         - script: bash .pipeline/scripts/stamp-mock-wheel-version.sh
@@ -197,7 +207,7 @@ extends:
           isCustom: true
           name: RUST-ARM64-WUS3
           demands:
-            - imageOverride -equals RUST-UBUNTU-ARM64
+            - imageOverride -equals ${{ parameters.linuxArmImage }}
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
           ob_artifactSuffix: '_mock_linux_arm64'
@@ -213,7 +223,7 @@ extends:
           inputs:
             dockerVersion: '29.0.0'
           displayName: 'Install Docker'
-        - template: /.pipeline/templates/install-ubuntu-dependency.yaml@self
+        - template: /.pipeline/templates/install-host-dependency.yaml@self
           parameters:
             installDocker: true
         - script: bash .pipeline/scripts/stamp-mock-wheel-version.sh
@@ -250,7 +260,7 @@ extends:
           isCustom: true
           name: RUST-X64-WUS3
           demands:
-            - imageOverride -equals RUST-UBUSLIM
+            - imageOverride -equals ${{ parameters.linuxImage }}
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
           ob_artifactSuffix: '_mock_linux_musl_x64'
@@ -266,7 +276,7 @@ extends:
           inputs:
             dockerVersion: '29.0.0'
           displayName: 'Install Docker'
-        - template: /.pipeline/templates/install-ubuntu-dependency.yaml@self
+        - template: /.pipeline/templates/install-host-dependency.yaml@self
           parameters:
             installDocker: true
         - script: bash .pipeline/scripts/stamp-mock-wheel-version.sh
@@ -303,7 +313,7 @@ extends:
           isCustom: true
           name: RUST-ARM64-WUS3
           demands:
-            - imageOverride -equals RUST-UBUNTU-ARM64
+            - imageOverride -equals ${{ parameters.linuxArmImage }}
         variables:
           ob_outputDirectory: '$(Build.ArtifactStagingDirectory)'
           ob_artifactSuffix: '_mock_linux_musl_arm64'
@@ -319,7 +329,7 @@ extends:
           inputs:
             dockerVersion: '29.0.0'
           displayName: 'Install Docker'
-        - template: /.pipeline/templates/install-ubuntu-dependency.yaml@self
+        - template: /.pipeline/templates/install-host-dependency.yaml@self
           parameters:
             installDocker: true
         - script: bash .pipeline/scripts/stamp-mock-wheel-version.sh
@@ -468,6 +478,8 @@ extends:
           mockWheelVersion: $[ dependencies.PreflightVersionCheck.outputs['computeVersion.mockWheelVersion'] ]
           CARGO_TARGET_DIR: $(Build.SourcesDirectory)
         steps:
+        - script: bash .pipeline/scripts/configure-macos-dns.sh
+          displayName: 'Configure macOS fallback DNS'
         - template: /.pipeline/templates/cargo-authenticate-template.yml@self
           parameters:
             osType: MacOS
@@ -596,7 +608,7 @@ extends:
             skipRustupInstall: false
             enableJsDeps: false
         - pwsh: .pipeline/scripts/stamp-crate-versions-sandbox.ps1 -ReleaseVersion '${{ parameters.releaseVersion }}' -BuildId '$(Build.BuildId)'
-          displayName: 'Stamp crate versions (sandbox, package-only)'
+          displayName: 'Stamp crate versions (sandbox)'
         - pwsh: .pipeline/scripts/pin-mssql-tds-dep-version.ps1 -Version '$(crateVersion)' -IndexUrl '$(cargoSparseIndex)'
           displayName: 'Pin mssql-tds dependency version'
         - ${{ if eq(parameters.publishCrate, true) }}:

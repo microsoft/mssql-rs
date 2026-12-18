@@ -7,31 +7,255 @@ This directory contains scripts used by the Azure DevOps pipeline to configure a
 Boots a SQL Server docker container on an x64 1ES agent so ARM test jobs can
 run against a real SQL Server without depending on a static (ACI) IP address.
 The SQL host job and the ARM test jobs run concurrently and rendezvous through
-pipeline-artifact sentinels; the SA password is derived deterministically from
-the build context so no secret is transported between jobs.
+pipeline-artifact sentinels. Fork PR builds receive no secret variables, so the
+SA password never crosses a job boundary through pipeline variables. The SQL
+host keeps a job-local random password and encrypts it to a per-consumer
+ephemeral RSA key exchanged through artifacts. Standalone SQL jobs retain
+job-local random passwords.
 
-- **start.sh** — Receives the SA password (derived by `derive-sql-password.sh`
-  in the YAML templates), generates certs (adding the host's private VNet IPv4
-  as an extra SAN via `EXTRA_IP_SAN`), starts the SQL container, and publishes
-  the `sql-ready-<instanceId>` sentinel carrying the endpoint plus
-  `ca.crt`/`mssql.pem`.
-- **wait-for-teardown.sh** — Polls for the teardown sentinel artifacts (named
-  by the raw sentinel names the test jobs publish) and releases the SQL host
-  once every expected sentinel has been published.
+- **generate-credential-generation.py** — Runs in
+  `InitializeValidation.Initialize` after the PR duplicate check (CI explicitly
+  reports nonduplicate). Emits only the random, nonsecret
+  `SQL_CREDENTIAL_GENERATION` that namespaces every artifact. RNG failure fails
+  initialization; there is no fallback.
+- **start.sh** — Receives the host's job-local SA password, generates certs
+  (adding the host's private VNet IPv4 as an extra SAN via `EXTRA_IP_SAN`),
+  starts the SQL container, and publishes the `sql-ready-<instanceId>`
+  sentinel carrying the endpoint plus `ca.crt`/`mssql.pem`.
+- **poll-for-endpoint.sh / Wait-ForSqlEndpoint.ps1** — Consumer side. Creates
+  an ephemeral RSA-3072 key and publishes the public key as `sql-key-<S>`, where
+  `<S>` is the consumer's teardown sentinel (`SENTINEL_ARTIFACT_NAME`). Waits
+  for the endpoint, then decrypts `sql-cred-<S>` (RSA-OAEP SHA-256) and sets
+  the job-local secret `SQL_PASSWORD`, `SQL_PASSWORD_GENERATED`, `DB_HOST`, and
+  `DB_PORT`. A missing, undecryptable, or malformed credential fails the step.
+- **wait-for-teardown.sh / consumer-state.py** — Serves active consumers once
+  by encrypting the password to `sql-key-<S>` and publishing `sql-cred-<S>`.
+  Reads the build timeline to skip consumers that succeeded in an earlier
+  attempt, wait for the current attempt's sentinels, and fail the SQL host if a
+  dependent job fails. Warns about and skips keys under 3072 bits or unreadable
+  keys.
 - **teardown.sh** — Stops and removes the SQL container and network.
+
+All artifact names are namespaced by the generation ID and stage attempt.
+Endpoints also carry the generation ID; both Linux and Windows pollers reject a
+mismatch before continuing. Artifacts never contain the plaintext credential, and private keys never
+leave the consumer step. A failed dependent job also fails the SQL host, so
+**Rerun failed jobs** restarts the host with the consumer. Local tests use a
+fake artifact store; artifact uploads and downloads in fork builds require a
+scoped live validation.
+
+`scripts/test_shared_sql_credentials.py` runs in both the Windows packaging
+checks and a focused Linux build-job step. The suite requires PowerShell on
+Windows and Bash with OpenSSL on Linux, so a missing native shell fails rather
+than silently skipping that platform's executable regressions. Cases that need
+the other platform's shell skip when it is unavailable; without Bash OpenSSL,
+the PowerShell cases encrypt test credentials with .NET instead.
 
 See `.pipeline/docs/arm-sql-host-design.md` for the full design.
 
 ## Scripts
 
+### PR build work
+
+The glibc container build creates nextest archives only for non-PR distro test
+stages. PRs run instrumented tests from source and do not publish or consume
+these uninstrumented archives. Debug/release builds, fuzz compilation checks,
+and Alpine/musl qualification remain enabled.
+
+Native-only Windows build and macOS test jobs disable `enableJsDeps`; the macOS
+build job retains Node/Yarn setup for its JavaScript build.
+
+### Coverage artifacts and job retries
+
+Pipeline artifacts are immutable within a build. Coverage producers append
+`System.StageAttempt` and `System.JobAttempt` to their artifact names and expose
+that suffix through the `coverageAttempt.value` job output. The merge job downloads
+each producer's recorded attempt, so retrying macOS does not discard successful
+Windows or Linux coverage or reuse the failed macOS attempt.
+
+The merged artifact is also attempt-scoped (`CoberturaCoverage_<stage>_<job>`).
+GitHub reporting checks the coverage stage and merge job's current successful
+attempt before downloading that exact artifact; it does not select the largest
+suffix or fall back to an older report during a retry. Legacy builds with only
+`CoberturaCoverage` remain supported. Existing builds keep their original pipeline
+definition, so this fix applies to newly queued builds, not retries of old builds.
+Test failures and optional-coverage policies are unchanged.
+
+For fork PRs, land the backward-compatible GitHub reporter changes on `main`
+before the producer changes: manual `/coverage` reports use default-branch
+tooling, not the fork's scripts. Same-repository PR workflows use their own
+workflow revision. The merge job cleans its workspace before downloading so a
+missing optional artifact cannot leave a previous attempt's XML in the merge.
+
+### Windows Python certificate bootstrap
+
+The shared Windows wheel build, signed-wheel repack, and install-test templates
+run `configure-python-certificates-windows.yml` before selecting Python. It exports
+the machine and current user's trusted roots to a PEM bundle in
+`Agent.TempDirectory` and sets `PIP_CERT` for subsequent tasks. This lets older
+bundled pip versions validate HTTPS using the agent's trusted roots during
+`UsePythonVersion`'s pip upgrade, without disabling certificate verification.
+The failures occurred with pip 23.0.1 on Python 3.10 and pip 24.0 on Python 3.11,
+which do not use the Windows trust store by default. The logs show a missing
+trusted issuer, not an outdated CA bundle or a Python EOL/download problem.
+The presented certificate chain was not inspected, so a corporate CA is a
+possible explanation, not a confirmed cause. `PIP_CERT` explicitly aligns pip
+with the agent's Windows trusted roots.
+
+If pip still reports `CERTIFICATE_VERIFY_FAILED`, check that the required issuer
+is installed in the agent's Windows trusted-root store. `PIP_CERT` replaces pip's
+bundled CA roots for subsequent pip calls in the job, including Windows PR
+validation. The export is a snapshot of roots already installed on the agent;
+it does not include roots Windows might retrieve later through automatic root
+updates. An endpoint whose issuer is missing from this snapshot can fail even
+if pip's bundled CA roots would have trusted it; there is no certifi fallback.
+
+A Docker timeout reaching
+`https://ghcr.io/v2/` is separate: check registry connectivity and the Docker
+daemon's proxy/egress configuration on the failing agent pool.
+
+OneBranch Linux wheel jobs use the `tdslibrs.azurecr.io` mirrors for building,
+driver injection, wheel repair, and clean-install checks. They install Azure CLI
+and reuse `azure-cli-login-template.yml` with the `ACR-Tdslibrs` service connection
+before pulling images, as the SQLCMD jobs do. Shared wheel templates retain GHCR
+defaults for PR validation; only OneBranch callers select ACR. Image repositories,
+tags, architectures, and the unmodified consumer images used by install checks
+are unchanged. Both official and non-official pipeline definitions must be
+authorized to use the service connection.
+
+The manual `OneBranch/PublishFeeds-Sandbox.yml` pipeline still pulls its Python
+build images from GHCR on the same pools and may encounter the same connectivity
+failure. Migrating that sandbox to ACR is a separate follow-up.
+
+### docker-cargo-run.sh
+
+Wraps `docker run` and forwards the `MSSQL_RS_PUBLIC` and `MSSQL_RS` Cargo feed
+tokens with `cargo:token` providers only for non-PR execution. Azure Pipelines
+automatically supplies `BUILD_REASON`; `PullRequest` removes both feeds' token
+and provider variables from the Docker process environment and adds no Cargo
+credential arguments. Other reasons (or an unset reason for local use) retain
+authenticated forwarding for each populated token. Absent, empty, or unresolved
+Azure `$(...)` token values are omitted, including their providers. No token
+values, lengths, or presence diagnostics are logged.
+
+PR-only callers must not map feed secrets into their step environments. Shared
+PR/CI callers gate those mappings with
+`${{ if ne(variables['Build.Reason'], 'PullRequest') }}`; Cargo authentication and
+CI feed configuration are already non-PR-only. This wrapper is not a sandbox
+against arbitrary PR code, caller-supplied Docker arguments, mounted credentials,
+or credentials inherited from an agent. Keeping live feed secrets out of PR jobs,
+isolating agents, and limiting service-token permissions remain deployment
+requirements. Actual PR secret availability and live permissions have not been
+verified by this hardening.
+
+Run the mocked-Docker and template-gating regression tests without Docker or feed
+access using `python -m pytest scripts/test_docker_cargo_run.py -q` (Bash required).
+The Linux validation job enforces these executable tests; Windows runs the
+template checks and skips executable cases only when Bash is not installed.
+
+### stamp-crate-versions.ps1
+
+Stamps the selected crates (by default `mssql-tds`, `mssql-mock-tds`, and `mssql-rs`) from the
+first selected crate's source version and aligns their inline `mssql-tds`
+dependencies. Official builds retain the source SemVer, including
+prerelease/build metadata. Non-official scheduled builds append
+`-nightly.YYYYMMDD`; other non-official builds append `-dev.YYYYMMDD.BuildId`.
+Existing prerelease suffixes are retained. Non-official source build metadata
+is rejected because appending after `+` would not create a prerelease.
+
+```powershell
+.\.pipeline\scripts\stamp-crate-versions.ps1 -BuildReason Manual -BuildId 123 -WhatIf
+```
+
+`BuildId` must be a positive ASCII decimal integer without leading zeroes, even
+on official/scheduled builds. `BuildReason` is an ASCII alphanumeric identifier
+starting with a letter (for example `Manual`, `PullRequest`, or `Schedule`).
+`IsOfficial` accepts only `True`/`False` (case insensitive). Crate directory names
+must be unique bare names containing ASCII letters, digits, `_` or `-`, starting
+with a letter or digit; paths/traversal are not supported. `RepositoryRoot` must
+not contain control characters or Azure logging commands.
+
+The script deliberately supports a restricted manifest layout, not arbitrary
+TOML: one bare `[package]` table with one bare `version` key containing a
+double-quoted, single-line SemVer. Core components must fit Cargo's unsigned
+64-bit representation. Duplicate declarations, inherited versions, quoted
+package keys/table names, multiline package strings and already stamped source
+versions fail explicitly. The mock crate requires one single-line inline
+`mssql-tds` entry in `[dependencies]`; `mssql-rs` requires one each in
+`[dependencies]` and `[dev-dependencies]`. Each uses bare keys, no escaped values
+and one literal SemVer `version`. Quoted keys and multiline strings in their
+dependency sections (including dev/build and target-specific sections) are
+unsupported. Ordinary indentation, comments and LF/CRLF are preserved.
+Quoted dependency-name segments in dependency subtable headers are also
+unsupported. Target table kinds must be bare (for example
+`[target.'cfg(windows)'.dev-dependencies]`, not a quoted `dev-dependencies`
+segment); the target selector itself may still be quoted. This restriction also
+applies to dependency subtables and escaped quoted table-kind spellings.
+Root keys must be bare, and package/dependency/target declarations must use
+explicit table headers rather than root dotted or inline assignments.
+Target-parent tables (`[target]` or `[target.'cfg(...)']`) may contain only comments
+and whitespace; put dependency declarations under their explicit dependency
+table headers. These checks do not apply to similarly named metadata keys.
+Package metadata arrays of tables (such as cargo-release replacement arrays)
+are supported; arrays of package/version, dependency, or target tables are not.
+Quoted target selectors may contain closing brackets, and quoted dependency
+paths may contain braces; these characters are not treated as table delimiters.
+Nested arrays and multiline strings are rejected across the entire manifest
+(including package metadata) before section extraction, so array elements or
+string contents cannot hide or impersonate declarations. Use ordinary strings
+for metadata examples rather than multiline TOML strings. One-dimensional
+arrays remain supported. Backslashes in single-quoted literal dependency paths
+are preserved; escape sequences in double-quoted dependency values remain
+unsupported.
+Triple-quote text inside ordinary strings or comments is preserved;
+only actual multiline-string delimiters are rejected.
+Multiline arrays in package fields or unrelated dependencies are supported, as
+are inline feature arrays and comments on table headers. Dependency declarations
+are counted only in dependency tables, not in features or metadata. Inline
+dependency fields are separated outside quoted strings and arrays, so a
+version-like substring inside a path is never treated as the version field.
+Renamed dependencies whose `package` is `mssql-tds` are rejected in inline and
+table forms, including dev/build and target-specific dependencies, rather than
+leaving an alias on an incompatible source requirement. Other renamed packages
+remain supported. Dependency field keys must be bare and dependency `package`
+names must be unescaped literals so alternate spellings cannot hide an alias.
+The reserved `mssql-tds` dependency key must not contain a `package` field: it
+must identify `mssql-tds` directly, never rename another package to that key.
+
+All selected source versions and planned replacements are validated before
+printing versions, emitting pipeline variables or writing any manifest. A
+validation failure in a later manifest leaves earlier manifests unchanged.
+This is preflight validation, not a filesystem transaction: an I/O failure
+during the write phase can still leave some files updated. `-WhatIf` performs
+the same validation without writing files or emitting pipeline variables.
+Rejected values are not echoed in validation errors. These checks harden
+release inputs and logging; they do not establish a pipeline trust boundary.
+
+The executable regression cases run in the existing release-test CI selector:
+
+```powershell
+python -m pytest scripts/test_release_pipeline.py -k crate_stamp -q
+```
+
+### Python recovery-authentication tests
+
+Linux x64 PR validation checks the recovery cases in the regular Python JUnit
+report. Other cases may skip, but each recovery module must run without skips.
+Outside PRs, the Linux x64 job runs just the recovery cases on the container's
+Python. On Windows and macOS, the focused recovery suite and the live lifecycle
+suite share one native build, with separate JUnit reports.
+
 ### clone-mssql-python.sh
 
 Both the macOS cross-repo tests and the full upstream suite against the Rust
 ODBC replacement use the full commit SHA in
-[`../mssql-python-revision.txt`](../mssql-python-revision.txt). The script fetches
-that commit directly, checks it out detached, and logs and verifies HEAD.
-Missing, malformed, or unavailable pins fail the job; there is no branch fallback
-or PR-description override.
+[`../mssql-python-revision.txt`](../mssql-python-revision.txt) for PR validation.
+Non-PR pipeline runs fetch the latest upstream `main` instead. The shared script
+uses Azure Pipelines' `BUILD_REASON`: `PullRequest` (or unset for local use) selects
+the pin; other reasons, including manual and scheduled CI, select `main`.
+Both modes check out detached and log HEAD. Invalid or unavailable PR pins fail
+without falling back to main; an unavailable CI main fails without using the pin.
+PR-description overrides are not supported.
 
 From the repository root, with Bash and Git installed, reproduce the checkout:
 
@@ -47,28 +271,70 @@ MSSQL_PYTHON_CLONE_DIR=/tmp/mssql-python-pinned bash .pipeline/scripts/clone-mss
 ```
 
 Existing local workflows such as `dev/test-python.sh --mssql-python` still use
-the developer's sibling checkout; only use the pinned checkout when reproducing
-CI. A source pin does not freeze container tags or package indexes.
+the developer's sibling checkout. Set `BUILD_REASON=IndividualCI` when invoking
+the clone script to follow main locally. Use the logged HEAD as the pin to
+reproduce a specific CI run.
+A source pin does not freeze container tags or package indexes.
 
-To update manually, inspect
-`https://github.com/microsoft/mssql-python/compare/<old-sha>...<new-sha>`,
-replace the pin with the reviewed full lowercase SHA, and open a draft PR.
-Run the script tests (`python -m unittest discover -s .pipeline/scripts -p
-'test_*.py'`) and repository checks, then require both cross-repo jobs to pass on
-that exact proposed pin before merging. Revert a broken pin-update commit in a
-new PR rather than falling back to upstream main. Scheduled update PRs are a
-separate follow-up in #605.
+Python test failures in both cross-repo jobs block PR validation against the pin.
+In non-PR CI they report warnings and mark the test step `SucceededWithIssues`,
+without blocking the pipeline. Per-file crashes and timeouts reported as test
+failures by the ODBC runner follow the same policy. Checkout, build, and
+test-harness failures remain blocking in both modes. JUnit results are still
+published, including failed tests.
+
+The ODBC runner treats per-file pytest exit 2 as a test failure because a driver
+import error can prevent collection. Pytest internal/usage errors (3/4) and
+command-launch failures remain harness errors.
+
+Upstream's `pytest.ini` deselects `stress`-marked tests by default. The ODBC job
+overrides that with `PYTEST_MARK_EXPR="not slow"` (template parameter
+`pytestMarker`), so the same pass also covers multithreaded load from 2 to 100
+threads, pool exhaustion, GIL release, and large result sets, under the same
+blocking policy as the rest of the suite. Only the `slow` tests, including the
+fixed 5-minute sustained-load test, are left out; `pytestMarker: ''` selects
+every test. Leaving `PYTEST_MARK_EXPR` unset keeps upstream's default.
+
+Tests can be excluded through `PYTEST_DESELECT` (template parameter
+`pytestDeselect`, a list of pytest node IDs passed as `--deselect`). The default
+list holds `test_concurrent_connection_gil_release`, which asserts a >2x
+wall-clock speedup for 10 concurrent connects; CI agents measure 1.88x-2.82x, so
+it fails without a GIL or driver regression
+([#762](https://github.com/microsoft/mssql-rs/issues/762)). Remove it once the
+upstream test checks GIL release directly instead of a speedup ratio.
+
+The macOS job owns the locally built Rust and source-matched ODBC wheels and
+installs upstream editable with `--no-deps`. Its `requirements.txt` supplies
+third-party dependencies. Before driver tests, `verify-mssql-python.py` runs as a
+pytest smoke check of the installed runtime: direct dependency versions/markers
+and the provider ID/driver path. Only the two native version pins are exempt.
+New missing/incompatible requirements fail setup; extras or URL requirements
+require explicit setup support rather than a custom dependency resolver.
+
+Provider API/id/path drift fails PR/local runs but produces a warning and a
+skipped smoke test on non-PR runs. Pytest publishes the setup result in either
+case; driver tests run only after a successful smoke check. Colima and SQL
+Server start in the background before the native builds and are joined after
+the smoke check succeeds. Cleanup stops unfinished background work and removes
+the SQL container even if the build fails, the smoke check skips, or the job is
+canceled. The upstream checkout is always cleaned up. The macOS Docker template
+only downloads the toolchain; all macOS SQL setup uses background startup and
+must join it before accessing Docker or SQL Server. Native builds,
+packaging/install commands, dependency failures, import/loader errors, and
+unexpected exceptions remain blocking. Focused YAML assertions cover readiness
+gates and the shared default; actual PR jobs validate the build/install wiring.
+
+To advance the pin, review the upstream commit comparison, replace the full SHA,
+and validate both cross-repo jobs in the pin-update PR. CI following main never
+updates the pin automatically.
 
 Keep the pin under `.pipeline/`: the public PR pipeline's configured path
 exclusions cover documentation and `.github/`, not `.pipeline/`. Both cross-repo
-jobs run in `Build_mssql_python` on PRs. Duplicate validation is reusable only
+jobs run in `Build_mssql_python` on PRs and in non-PR CI, except dedicated fuzz
+and long-haul runs. Duplicate PR validation is reusable only
 for a successful run of the same PR head SHA; a pin edit changes that SHA and
 must receive fresh validation. Do not exclude the pin from the pipeline's
 server-side PR trigger filters.
-
-The initial candidate came from historical green build 176345. That is not
-evidence that it passes on a newer mssql-rs revision; the pin PR's current
-cross-repo results are the acceptance check.
 
 ### Generate-SqlCertificates.ps1
 Generates and installs self-signed certificates for SQL Server TLS encryption.
@@ -88,6 +354,15 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Installs the certificate in the SQL Server registry configuration
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
+
+When SQL Server is found already crashed before the step (a Stopped auto-start
+instance with a non-zero exit code), or fails to restart, the script prints a
+diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
+Control Manager events, the bound certificate and its key provider and key-file
+ACL, which are read even when the private key cannot be opened) and publishes the
+full set, including all ERRORLOG files, as the
+`sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
+collect nothing.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
@@ -130,11 +405,60 @@ Enables Named Pipes and Shared Memory protocols for SQL Server via registry modi
 ### run-bounded.sh
 Sourced helper providing `run_bounded <seconds> <command...>`. macOS ships no
 coreutils `timeout`, so long-running commands are bounded by running them in the
-background and killing them on overrun. Returns 124 on timeout.
+background and killing them on overrun. Deadlines use elapsed wall-clock time,
+not the number of polling sleeps, so scheduling delays count too. Returns 124
+on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
+process group before exiting (`143`, `130`, or `129`), allowing any caller
+`EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
+
+**Environment overrides (for tests):** `RUN_BOUNDED_POLL_SECONDS` (default `2`)
+and `RUN_BOUNDED_KILL_GRACE_SECONDS` (default `5`) accept positive decimal
+seconds and fail closed with exit `2` before spawning the command or mutating
+signal traps when invalid. Covered by `test_run_bounded.py`.
+
+### configure-macos-dns.sh
+Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
+`192.168.64.1` Apple `vmnet` NAT DNS forwarder by configuring reachable public
+resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
+`networksetup -setdnsservers`, flushing `mDNSResponder`, and verifying
+`socket.getaddrinfo` (bounded with `run-bounded.sh`) plus HTTPS reachability
+(`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
+`https://index.crates.io/config.json`).
+
+Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
+jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+(`.pipeline/templates/validation-stages.yml` /
+`test-mssql-python-macos-template.yml`), `MacOS_universal2`
+(`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
+(`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
+(`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+
+**Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
+required macOS tools are missing, no active network service is found, the
+pre-mutation `networksetup -getdnsservers` snapshot fails or returns non-IP
+output, external UDP port 53 is unreachable, `sudo -n` is denied, or
+post-change verification fails and rollback succeeds. An `EXIT` guard restores
+the original static servers or DHCP `Empty` on unexpected failures or handled
+`TERM`/`INT`/`HUP` signals before verification completes, preserving the failure status.
+Failed restoration emits `##vso[task.logissue type=error]` and exits `1`, so
+downstream steps never run on unverified mutated DNS. Forced termination (`KILL`)
+or loss of the agent cannot run shell cleanup.
+
+**Environment overrides:** `MACOS_DNS_VERIFY_TIMEOUT_SECONDS` (default 20,
+range 1..300), `MACOS_DNS_SETTLE_SECONDS` (default 1, range 0..60) must be
+decimal integers without leading zeros. `MACOS_DNS_RESOLV_CONF` (default
+`/etc/resolv.conf`) must be an absolute path, without line breaks, to a readable
+UTF-8 regular file if present; a missing file or dangling symlink (such as
+`/etc/resolv.conf -> /var/run/resolv.conf` on macOS when no resolver is
+configured) is allowed because resolver discovery also uses `scutil` and the
+authoritative static-DNS snapshot.
+Invalid overrides warn and exit `0` before any mutation.
+Covered by `test_configure_macos_dns.py` (including a dynamic `.pipeline/**/*.yml`
+wiring scanner).
 
 ### start-colima-macos.sh
 Boots a Colima VM on a hosted macOS agent from the packaged toolchain, retrying
-on the transient lima hostagent boot failures seen in ~3% of runs. VM size stays
+on transient lima hostagent boot failures and startup timeouts. VM size stays
 at the long-standing 4 GiB / 4 CPU.
 
 Nothing is installed or downloaded here. `TOOLCHAIN_DIR` points at a payload
@@ -153,14 +477,19 @@ nothing ever exercises.
 
 Each `colima start` is bounded by `COLIMA_START_TIMEOUT_SECONDS` so a wedged
 boot still reaches the delete/retry path rather than running until the pipeline
-step timeout. That bound sits above the slowest healthy boot observed (509s over
-113 runs in 2026-08; re-measured 2026-09 at max 453s over 123 runs) — the real
-failures give up within seconds, so a shorter bound would only kill
-slow-but-healthy boots. `COLIMA_BUDGET_SECONDS` then caps the retries as a whole.
+step timeout. November 16–19 logs showed healthy boots reaching 565s and a
+530s PR p95, too close to the previous nominal 540s limit. Startup failures
+also increased from 5/121 attempts on macOS 15 to 17/53 on macOS 26 as
+`macOS-latest` changed images; the logs do not establish whether those timed-out
+boots would eventually finish. Keep `macOS-latest`, but allow 900s per attempt
+and 1920s overall, enough for two full attempts plus cleanup. The old 480s
+retry budget prevented any retry after a timeout.
 
 **Environment overrides:** `TOOLCHAIN_DIR` (required), `COLIMA_CPU`,
 `COLIMA_MEMORY`, `COLIMA_DISK`, `COLIMA_START_ATTEMPTS` (3),
-`COLIMA_START_TIMEOUT_SECONDS` (540), `COLIMA_BUDGET_SECONDS` (480).
+`COLIMA_START_TIMEOUT_SECONDS` (900), `COLIMA_BUDGET_SECONDS` (1920).
+Background callers allow 3300s for Colima, SQL Server's existing 1200s budget,
+and cleanup, with a 60-minute wait-step backstop inside the 120-minute jobs.
 
 ### build-macos-docker-toolchain.py
 Assembles the macOS docker toolchain payload for one architecture: the install
@@ -264,11 +593,12 @@ pull, recreates the container when SQL Server hits a SQLPAL startup crash
 (~13% of macOS runs), dumps container state plus logs on every failed attempt,
 and exits non-zero when the server never becomes reachable.
 
-The macOS job is capped at 60 minutes, so every retry is bounded by wall clock
-as well as by attempt count: `SETUP_BUDGET_SECONDS` covers the whole step,
+The macOS jobs are capped at 120 minutes, so startup retries must leave time
+for tests. Every retry is bounded by wall clock as well as by attempt count:
+`SETUP_BUDGET_SECONDS` covers the whole setup,
 `PULL_BUDGET_SECONDS` carves out the pull phase so a slow registry cannot
 starve the retries, and `READY_TIMEOUT_SECONDS` bounds each container attempt.
-The pipeline step adds a `timeoutInMinutes` backstop over the top.
+The background wait step adds a `background-step.sh wait` wall-clock backstop.
 
 Every bound is sized above the measured worst case of the *successful* runs, so
 it only ever catches a hang: pulls run p50 292s / p95 478s / max 724s over 112
@@ -279,6 +609,65 @@ runs, and a healthy readiness wait maxes out at 157s over 97 runs. An earlier
 `SQL_CONTAINER`, `SETUP_BUDGET_SECONDS` (1200), `PULL_BUDGET_SECONDS` (900),
 `READY_TIMEOUT_SECONDS` (240), `MAX_START_ATTEMPTS` (3),
 `PROBE_LOGIN_TIMEOUT_SECONDS` (5), `PROBE_INTERVAL_SECONDS` (3).
+
+### start-sql-server-linux.sh
+Pulls and starts the Linux x64 SQL Server test container in
+`build-template-container.yml` via two subcommands:
+
+```bash
+start-sql-server-linux.sh pull
+start-sql-server-linux.sh start
+```
+
+`pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
+(default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`,
+and pins the pulled image with a stopped `sqlserver-image-hold` container
+(`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
+prunes (`docker image prune -af`) cannot delete it before `start` runs.
+`start` charges preflight file/image/network checks, `docker rm`/`docker run
+--pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
+absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
+`DIAGNOSTICS_TIMEOUT_SECONDS` and `CLEANUP_TIMEOUT_SECONDS`, and releases
+`sqlserver-image-hold` once `sqlserver` is ready (or on failure; `Cleanup Docker
+resources` also removes it on early step failures).
+Covered by `test_start_sql_server_linux.py`.
+
+### background-step.sh
+Runs a command detached from one pipeline step and joins it in a later one:
+
+```bash
+background-step.sh start <state-dir> <command> [args...]
+background-step.sh wait  <state-dir> <timeout-seconds>
+background-step.sh stop  <state-dir>
+```
+
+`wait` replays the command's output and exits with its status. The agent parses
+`##vso` and `##[error]` lines only from the running step, so commands such as
+`task.prependpath` take effect when replayed by `wait`. The timeout counts from
+`start` and bounds the command's total runtime, including when it finishes
+before `wait`. On timeout, the command's process group is terminated before
+`wait` returns. `wait` fails at once if the command exits without recording a
+status. `stop` terminates unfinished work without waiting for its deadline;
+it is safe when no work was started or the command has already completed.
+The command must not depend on a later step's output.
+
+Pipeline jobs use it to overlap infrastructure, builds, and reporting:
+
+- `sql-setup-template.yml` boots Colima and SQL Server in the background while
+  the Rust test binaries compile. The job joins them
+  before the tests run, through `build-template.yml`'s `prebuildTests` and
+  `beforeTestSteps`.
+- `test-mssql-python-macos-template.yml` uses the same SQL setup while building
+  the native bindings. It joins before pytest and stops unfinished startup
+  during cleanup, including failed builds and advisory smoke-check skips.
+- `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
+  Cobertura report while the ODBC e2e suite runs. The job then joins and
+  publishes it.
+- `build-template-container.yml` (Linux x64 PRs) overlaps
+  `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
+  `Check Format`, joins before `Start SQL Server in Docker`, and stops any
+  unfinished pull in `Cleanup Docker resources`.
 
 ## Pipeline Integration
 

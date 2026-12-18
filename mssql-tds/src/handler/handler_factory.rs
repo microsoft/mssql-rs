@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::connection::client_context::{ClientContext, TransportContext};
+use crate::connection::blocking::off_runtime_thread;
+use crate::connection::client_context::{ClientContext, TdsAuthenticationMethod, TransportContext};
+use crate::connection::connect_stage;
+use crate::connection::dns_cache::Resolution;
 use crate::connection::session_recovery::SessionRecoveryData;
 use crate::core::{EncryptionSetting, NegotiatedEncryptionSetting, TdsResult, Version};
 use crate::error::{Error, SqlInfoMessage, SqlServerDiagnostics};
@@ -19,8 +22,10 @@ use crate::message::messages::Request;
 use crate::message::prelogin::{
     EncryptionType, PreloginRequest, PreloginRequestModel, PreloginResponse,
 };
+use crate::token::data_classification::DataClassificationVersion;
 use crate::token::login_ack::LoginAckToken;
 use crate::token::tokens::{SessionStateToken, SqlCollation};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -29,17 +34,37 @@ pub(crate) struct HandlerFactory {
     /// Recovery data for session reconnection, passed separately from ClientContext
     /// since it is internal-only state not meant for library consumers.
     pub(crate) recovery_data: Option<Box<SessionRecoveryData>>,
+    /// What the transport resolved a TCP host to; the login's DNS caching
+    /// verdict publishes or removes it.
+    pub(crate) dns_resolution: Option<Resolution>,
+    /// Set for a diagnostic attempt that stops before login: the login
+    /// handler sets it to `true` when it stops there.
+    pub(crate) stop_before_login: Option<AtomicBool>,
 }
 
 impl HandlerFactory {
+    /// Whether the login handler took the diagnostic stop before login.
+    pub(crate) fn stopped_before_login(&self) -> bool {
+        self.stop_before_login
+            .as_ref()
+            .is_some_and(|stopped| stopped.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn prelogin_handler(&self) -> PreloginHandler<'_> {
         PreloginHandler { factory: self }
     }
 
-    pub(crate) fn login_handler(&self, prelogin_fedauth_supported: bool) -> LoginHandler<'_> {
+    pub(crate) fn login_handler<'a>(
+        &'a self,
+        prelogin_fedauth_supported: bool,
+        login_stage: &'a tracing::Span,
+        integrated: Option<IntegratedLogin>,
+    ) -> LoginHandler<'a> {
         LoginHandler {
             factory: self,
             prelogin_fedauth_supported,
+            login_stage,
+            integrated,
         }
     }
 
@@ -89,6 +114,7 @@ impl HandlerFactory {
 // The settings that can be negotiated during and after the login process as well.
 #[derive(Debug)]
 pub(crate) struct NegotiatedSettings {
+    pub client_connection_id: Uuid,
     pub session_settings: SessionSettings,
     pub database_collation: SqlCollation,
     pub language: String,
@@ -99,7 +125,9 @@ pub(crate) struct NegotiatedSettings {
     login_database: String,
     login_language: String,
     login_database_collation: SqlCollation,
-    #[allow(dead_code)] // populated during login, consumed by future env-change tracking
+    /// Character-set name from the login `CHARACTER_SET` `ENVCHANGE`, surfaced
+    /// as `SQL_COLLATION_SEQ`. `None` when the server sends a `SQL_COLLATION`
+    /// change instead, which modern servers do.
     pub char_set: Option<String>,
     /// TDS version from LoginAckToken, captured for session recovery validation.
     pub login_ack_tds_version: Option<TdsVersion>,
@@ -110,9 +138,28 @@ pub(crate) struct NegotiatedSettings {
     /// than read back from `TdsClient::info_messages`, which is cleared at the
     /// start of every command and is empty on a pooled connection.
     pub server_reported_name: Option<String>,
+    /// Counts every `ENV_DATABASE` the server has reported, plus every restore
+    /// to login defaults.
+    ///
+    /// The name alone cannot detect every database change: `USE [master]` while
+    /// already in `master` still produces an `ENVCHANGE`, and msodbcsql flags
+    /// its `USER_NAME()` cache for refresh on *any* `ENV_DATABASE` token
+    /// without comparing names (`sqlctokn.cpp:2866-2882`). Combined with an
+    /// `EXECUTE AS`, that same-name event is the only signal that the database
+    /// principal may have changed. Consumers caching per-database state pair
+    /// this with the name so a same-name event still invalidates.
+    pub database_change_count: u64,
 }
 
 impl NegotiatedSettings {
+    pub(crate) fn vector_version(&self) -> u8 {
+        self.session_settings
+            .supported_features
+            .iter()
+            .find(|f| f.feature_identifier() == FeatureExtension::Vector && f.is_acknowledged())
+            .map_or(0, |f| f.negotiated_version())
+    }
+
     fn new(
         session_settings: SessionSettings,
         database_collation: SqlCollation,
@@ -123,6 +170,7 @@ impl NegotiatedSettings {
         login_ack_server_version: Option<Version>,
     ) -> Self {
         NegotiatedSettings {
+            client_connection_id: Uuid::nil(),
             session_settings,
             database_collation,
             login_database: database.clone(),
@@ -134,6 +182,7 @@ impl NegotiatedSettings {
             login_ack_tds_version,
             login_ack_server_version,
             server_reported_name: None,
+            database_change_count: 0,
         }
     }
 
@@ -145,6 +194,10 @@ impl NegotiatedSettings {
         self.database = self.login_database.clone();
         self.language = self.login_language.clone();
         self.database_collation = self.login_database_collation;
+        // Counted like a server-reported change: the session's database is
+        // being replaced, so per-database caches must not survive it even when
+        // the login default happens to be the database already in use.
+        self.database_change_count = self.database_change_count.wrapping_add(1);
     }
 
     /// Check if session recovery was acknowledged by the server in FEATUREEXTACK.
@@ -190,6 +243,23 @@ pub(crate) struct SessionSettings {
 }
 
 impl SessionSettings {
+    pub(crate) fn json_version(&self) -> Option<u8> {
+        self.supported_features
+            .iter()
+            .find(|feature| feature.feature_identifier() == FeatureExtension::Json)
+            .map(|feature| feature.negotiated_version())
+            .filter(|version| *version != 0)
+    }
+
+    /// Data Classification version the server enabled at login, which fixes
+    /// the `0xA3` token layout for the connection. `None` when the feature was
+    /// not requested, not acknowledged, or acknowledged as disabled.
+    pub(crate) fn data_classification_version(&self) -> Option<DataClassificationVersion> {
+        self.supported_features
+            .iter()
+            .find_map(|f| f.negotiated_data_classification_version())
+    }
+
     // Note that this destructively consumes the features list.
     fn new(
         context: &ClientContext,
@@ -230,6 +300,7 @@ pub(crate) fn create_test_negotiated_settings_internal() -> NegotiatedSettings {
         sort_id: 0,
     };
     NegotiatedSettings {
+        client_connection_id: Uuid::nil(),
         session_settings,
         database_collation,
         language: "us_english".to_string(),
@@ -241,6 +312,7 @@ pub(crate) fn create_test_negotiated_settings_internal() -> NegotiatedSettings {
         login_ack_tds_version: None,
         login_ack_server_version: None,
         server_reported_name: None,
+        database_change_count: 0,
     }
 }
 
@@ -268,20 +340,85 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
         Vec<SqlInfoMessage>,
         Vec<SessionStateToken>,
     )> {
-        let pre_login_result = self.get_pre_login_result(reader_writer).await?;
-        self.validate_prelogin_result(&pre_login_result)?;
+        let prelogin_stage = tracing::info_span!(
+            target: connect_stage::TARGET,
+            connect_stage::PRELOGIN,
+            encryption = tracing::field::Empty,
+            fed_auth_required = tracing::field::Empty,
+            os_error = tracing::field::Empty,
+            io_kind = tracing::field::Empty,
+            error = tracing::field::Empty,
+            ok = tracing::field::Empty
+        );
+        let pre_login_result = self
+            .get_pre_login_result(reader_writer)
+            .await
+            .and_then(|result| self.validate_prelogin_result(&result).map(|()| result))
+            .inspect_err(|e| connect_stage::record_error(&prelogin_stage, e))?;
+        prelogin_stage.record(
+            connect_stage::ENCRYPTION,
+            tracing::field::debug(pre_login_result.encryption_setting),
+        );
+        prelogin_stage.record(
+            connect_stage::FED_AUTH_REQUIRED,
+            pre_login_result.is_fed_auth_supported,
+        );
+        prelogin_stage.record(connect_stage::OK, true);
+        drop(prelogin_stage);
 
         // Note: This must happen before login because the login process can use the negotiated
         // encryption setting.
         reader_writer.notify_encryption_setting_change(pre_login_result.encryption_setting);
 
+        // Includes the TLS handshake (its own stage) when encryption starts at login.
+        let login_stage = tracing::info_span!(
+            target: connect_stage::TARGET,
+            connect_stage::LOGIN,
+            spn = tracing::field::Empty,
+            package = tracing::field::Empty,
+            negotiated_package = tracing::field::Empty,
+            negotiation_complete = tracing::field::Empty,
+            spn_retry = tracing::field::Empty,
+            authentication = tracing::field::Empty,
+            os_error = tracing::field::Empty,
+            io_kind = tracing::field::Empty,
+            error = tracing::field::Empty,
+            ok = tracing::field::Empty,
+            redirected = tracing::field::Empty,
+            host = tracing::field::Empty,
+            port = tracing::field::Empty
+        );
+        let integrated = self.integrated_choice(&pre_login_result);
         let mut login_result = self
-            .get_login_result(reader_writer, pre_login_result.is_fed_auth_supported)
-            .await?;
-        self.validate_login_result(&mut login_result)?;
-
-        let negotiated_settings =
-            self.infer_negotiated_settings(&pre_login_result, &mut login_result)?;
+            .factory
+            .login_handler(
+                pre_login_result.is_fed_auth_supported,
+                &login_stage,
+                integrated,
+            )
+            .execute(reader_writer, self.transport_context)
+            .await
+            .inspect_err(|error| {
+                // A routing redirect is not a failed login: the provider
+                // follows it and logs in again there. The stage names where.
+                // Nor is a diagnostic stop before login: LOGIN7 was never sent.
+                if let Error::Redirection { host, port, .. } = error {
+                    login_stage.record(connect_stage::REDIRECTED, true);
+                    login_stage.record(connect_stage::HOST, host.as_str());
+                    login_stage.record(connect_stage::PORT, *port);
+                } else if !self.factory.stopped_before_login() {
+                    connect_stage::record_error(&login_stage, error);
+                }
+            })?;
+        self.validate_login_result(&mut login_result)
+            .inspect_err(|e| connect_stage::record_error(&login_stage, e))?;
+        // Inferring the session settings can still reject the response, so
+        // the login stage succeeds only after it.
+        let negotiated_settings = self
+            .infer_negotiated_settings(&pre_login_result, &mut login_result)
+            .inspect_err(|e| connect_stage::record_error(&login_stage, e))?;
+        login_stage.record(connect_stage::OK, true);
+        drop(login_stage);
         let info_messages = std::mem::take(&mut login_result.diagnostics.info_messages);
         let session_state_tokens = std::mem::take(&mut login_result.session_state_tokens);
         reader_writer.notify_session_setting_change(&negotiated_settings.session_settings);
@@ -298,6 +435,32 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
             .execute(reader_writer)
             .await?;
         Ok(result)
+    }
+
+    /// With [`ClientContext::entra_integrated_sspi_fallback`], how an
+    /// `ActiveDirectoryIntegrated` login authenticates, as the ODBC driver
+    /// decides it (`TdsSend.cpp`, `prelogin.cpp`): with Microsoft Entra only
+    /// when the server's pre-login answer requires it and the connection is
+    /// encrypted, otherwise with SSPI, with the context to log in with
+    /// instead. The login records the choice once TLS is up.
+    fn integrated_choice(&self, prelogin: &PreloginResult) -> Option<IntegratedLogin> {
+        let context = &self.factory.context;
+        if !context.entra_integrated_sspi_fallback
+            || context.tds_authentication_method
+                != TdsAuthenticationMethod::ActiveDirectoryIntegrated
+        {
+            return None;
+        }
+        let encrypted = matches!(
+            prelogin.encryption_setting,
+            NegotiatedEncryptionSetting::Strict | NegotiatedEncryptionSetting::Mandatory
+        );
+        if prelogin.is_fed_auth_supported && encrypted {
+            return Some(IntegratedLogin::Entra);
+        }
+        let mut sspi = Box::new(context.clone());
+        sspi.tds_authentication_method = TdsAuthenticationMethod::SSPI;
+        Some(IntegratedLogin::Sspi(sspi))
     }
 
     fn validate_prelogin_result(&self, _result: &PreloginResult) -> TdsResult<()> {
@@ -377,23 +540,14 @@ impl<'a, 'b> SessionHandler<'a, 'b> {
         // response always contains at least the 5701 database-context message.
         settings.server_reported_name =
             server_name_from_login_messages(&login_result.diagnostics.info_messages);
+        settings.client_connection_id = prelogin_result.client_connection_id;
 
         Ok(settings)
-    }
-
-    async fn get_login_result<T: TdsTokenStreamReader + NetworkReaderWriter>(
-        &mut self,
-        reader_writer: &mut T,
-        prelogin_fedauth_supported: bool,
-    ) -> TdsResult<LoginResult> {
-        self.factory
-            .login_handler(prelogin_fedauth_supported)
-            .execute(reader_writer, self.transport_context)
-            .await
     }
 }
 
 struct PreloginResult {
+    client_connection_id: Uuid,
     encryption_setting: NegotiatedEncryptionSetting,
     is_fed_auth_supported: bool,
 }
@@ -410,11 +564,16 @@ impl PreloginHandler<'_> {
         reader_writer: &mut T,
     ) -> TdsResult<PreloginResult> {
         // Create the request.
+        let client_connection_id = Uuid::new_v4();
+        if let Some(trace) = &self.factory.context.connection_trace {
+            trace.begin_attempt(client_connection_id);
+        }
         let request_model = PreloginRequestModel::new(
-            Uuid::new_v4(),
+            client_connection_id,
             Option::from(self.factory.context.mars_enabled),
             Option::from(self.factory.context.encryption_options.mode),
             Option::from(self.factory.context.database_instance.as_str()),
+            self.factory.context.driver_version,
         );
         let prelogin_request = PreloginRequest {
             model: &request_model,
@@ -442,6 +601,7 @@ impl PreloginHandler<'_> {
             // If strict is used, the user is using TDS 8. The server's encryption response is
             // unused and the stream is already (and stays) encrypted.
             return Ok(PreloginResult {
+                client_connection_id,
                 encryption_setting: NegotiatedEncryptionSetting::Strict,
                 is_fed_auth_supported: response_model.federated_auth_supported,
             });
@@ -454,6 +614,7 @@ impl PreloginHandler<'_> {
                 // encryption it will return On and if not returns Unsupported.
                 if request_model.encryption_setting == EncryptionSetting::PreferOff {
                     Ok(PreloginResult {
+                        client_connection_id,
                         encryption_setting: NegotiatedEncryptionSetting::LoginOnly,
                         is_fed_auth_supported: response_model.federated_auth_supported,
                     })
@@ -467,6 +628,7 @@ impl PreloginHandler<'_> {
             EncryptionType::NotSupported => {
                 if request_model.encryption_setting == EncryptionSetting::PreferOff {
                     Ok(PreloginResult {
+                        client_connection_id,
                         encryption_setting: NegotiatedEncryptionSetting::NoEncryption,
                         is_fed_auth_supported: response_model.federated_auth_supported,
                     })
@@ -478,6 +640,7 @@ impl PreloginHandler<'_> {
                 }
             }
             _ => Ok(PreloginResult {
+                client_connection_id,
                 encryption_setting: NegotiatedEncryptionSetting::Mandatory,
                 is_fed_auth_supported: response_model.federated_auth_supported,
             }),
@@ -499,12 +662,46 @@ struct LoginResult {
     session_state_tokens: Vec<SessionStateToken>,
 }
 
+/// How an `ActiveDirectoryIntegrated` login that falls back as the ODBC driver
+/// does authenticates, chosen from the server's pre-login answer.
+pub(crate) enum IntegratedLogin {
+    /// With Microsoft Entra, as the factory's context does.
+    Entra,
+    /// With SSPI: the factory's context switched to it. Boxed: the handler
+    /// lives in the connection's future.
+    Sspi(Box<ClientContext>),
+}
+
+impl IntegratedLogin {
+    /// As the login's connect stage records it.
+    fn name(&self) -> &'static str {
+        match self {
+            IntegratedLogin::Entra => connect_stage::AUTHENTICATION_ENTRA,
+            IntegratedLogin::Sspi(_) => connect_stage::AUTHENTICATION_SSPI,
+        }
+    }
+}
+
 pub struct LoginHandler<'a> {
     factory: &'a HandlerFactory,
     prelogin_fedauth_supported: bool,
+    /// The login's connect stage, which records how an
+    /// `ActiveDirectoryIntegrated` login authenticates and the SPN requested.
+    login_stage: &'a tracing::Span,
+    /// How an `ActiveDirectoryIntegrated` login authenticates, when it falls
+    /// back as the ODBC driver does.
+    integrated: Option<IntegratedLogin>,
 }
 
 impl LoginHandler<'_> {
+    /// The context the login is made with.
+    fn context(&self) -> &ClientContext {
+        match &self.integrated {
+            Some(IntegratedLogin::Sspi(context)) => context,
+            _ => &self.factory.context,
+        }
+    }
+
     async fn execute<T: TdsTokenStreamReader + NetworkReaderWriter>(
         &self,
         reader_writer: &mut T,
@@ -516,9 +713,38 @@ impl LoginHandler<'_> {
         {
             // Note: We should not toggle encryption on if Strict is used because it is already,
             // and we shouldn't alter the streams.
-            reader_writer.enable_ssl().await?;
+            let tls_stage = tracing::info_span!(
+                target: connect_stage::TARGET,
+                connect_stage::TLS,
+                os_error = tracing::field::Empty,
+                io_kind = tracing::field::Empty,
+                error = tracing::field::Empty,
+                ok = tracing::field::Empty
+            );
+            reader_writer
+                .enable_ssl()
+                .await
+                .inspect_err(|e| connect_stage::record_error(&tls_stage, e))?;
+            tls_stage.record(connect_stage::OK, true);
+            // Closed here, so the span times the handshake only, not the login.
+            drop(tls_stage);
         }
 
+        // A diagnostic attempt that stops before login has what it came for:
+        // the handshake, and so the certificate. No credentials are sent.
+        if let Some(stopped) = &self.factory.stop_before_login {
+            stopped.store(true, Ordering::Relaxed);
+            return Err(
+                crate::connection_provider::tds_connection_provider::Diagnosis::stop_error(),
+            );
+        }
+
+        // Recorded only now: a login whose TLS handshake failed sent nothing
+        // to authenticate with.
+        if let Some(integrated) = &self.integrated {
+            self.login_stage
+                .record(connect_stage::AUTHENTICATION, integrated.name());
+        }
         let (request_model, mut sspi_handler) = self
             .send_login7_request(reader_writer, transport_context)
             .await?;
@@ -530,13 +756,13 @@ impl LoginHandler<'_> {
 
         // Handle SSPI challenge-response loop for integrated authentication
         while login_response.get_status() == LoginResponseStatus::WaitingForSspi {
-            let sspi_challenge = login_response.sspi_token.as_ref().ok_or_else(|| {
+            let sspi_challenge = login_response.sspi_token.take().ok_or_else(|| {
                 Error::ProtocolError(
                     "Login response status is WaitingForSspi but no sspi_token present".to_string(),
                 )
             })?;
 
-            let handler = sspi_handler.as_mut().ok_or_else(|| {
+            let handler = sspi_handler.take().ok_or_else(|| {
                 Error::ProtocolError(
                     "Received SSPI challenge but no SSPI handler available".to_string(),
                 )
@@ -548,7 +774,10 @@ impl LoginHandler<'_> {
             );
 
             // Process the challenge and generate response
-            let response_opt = handler.process_challenge(&sspi_challenge.data)?;
+            let (handler, response_opt) = handler
+                .process_challenge_off_runtime(sspi_challenge.data)
+                .await?;
+            sspi_handler = Some(handler);
             match response_opt {
                 Some(response_token) => {
                     debug!("Sending SSPI response ({} bytes)", response_token.len());
@@ -596,7 +825,7 @@ impl LoginHandler<'_> {
                     ));
                 }
             };
-            let context = &self.factory.context;
+            let context = self.context();
             let entra_id_token_factory = context.entra_id_token_factory()?;
 
             let token = entra_id_token_factory
@@ -658,12 +887,12 @@ impl LoginHandler<'_> {
     where
         'b: 'a,
     {
-        let context = &self.factory.context;
+        let context = self.context();
         let is_integrated_security = context.integrated_security();
 
         // If using integrated security, create SSPI handler and get initial token
         let (sspi_token, sspi_handler) = if is_integrated_security {
-            let mut config = context.integrated_auth_config();
+            let mut config = context.integrated_auth_config_for(transport_context);
 
             // Bind the authentication exchange to the TLS channel (Extended
             // Protection for Authentication). The token is only present when
@@ -686,8 +915,38 @@ impl LoginHandler<'_> {
                 server, port
             );
 
-            let mut handler = SspiAuthHandler::new(&config, &server, port)?;
-            let initial_token = handler.get_initial_token()?;
+            let provider = context.security_context_provider.clone();
+            // The handler records what its security context negotiates on the
+            // login's stage itself: a failed round consumes it.
+            let stage = self.login_stage.clone();
+            let handler = off_runtime_thread(move || {
+                // The package asked for, before the security context is made:
+                // a context that cannot be made (no credentials, for one), or
+                // is not made in time, still shows it. A custom provider's is
+                // the one it names, if any; it need not be the built-in
+                // context's. A provider may block naming it, as making its
+                // context may, so neither runs on the runtime's thread. A
+                // context that is made names its own below.
+                let requested = match provider.as_deref() {
+                    None => Some(config.requested_package().to_string()),
+                    Some(provider) => provider.requested_package(&config),
+                };
+                if let Some(package) = requested {
+                    stage.record(connect_stage::PACKAGE, package.as_str());
+                }
+                SspiAuthHandler::new(&config, &server, port, provider.as_deref(), stage)
+            })
+            .await?;
+            self.login_stage
+                .record(connect_stage::SPN, handler.target_spn());
+            self.login_stage
+                .record(connect_stage::PACKAGE, handler.package_name());
+            let (handler, initial_token) = off_runtime_thread(move || {
+                let mut handler = handler;
+                let token = handler.get_initial_token()?;
+                Ok((handler, token))
+            })
+            .await?;
 
             debug!(
                 "Generated initial SSPI token ({} bytes) using {}",
@@ -701,7 +960,7 @@ impl LoginHandler<'_> {
         };
 
         // Create the login request, optionally with SSPI token
-        let request = if let Some(token) = sspi_token {
+        let mut request = if let Some(token) = sspi_token {
             LoginRequest {
                 model: LoginRequestModel::from_context_with_sspi(
                     context,
@@ -715,6 +974,12 @@ impl LoginHandler<'_> {
             self.factory
                 .create_login_request(self.prelogin_fedauth_supported, transport_context)
         };
+        if let Some(resolution) = &self.factory.dns_resolution {
+            request
+                .model
+                .features_request
+                .bind_dns_caching(resolution.clone());
+        }
 
         // Note that the login process uses a timeout at a higher level than the request.
         let mut packet_writer = request.create_packet_writer(reader_writer, None, None);
@@ -748,8 +1013,10 @@ mod tests {
     };
     use crate::error::SqlInfoMessage;
     use crate::message::features::always_encrypted::AlwaysEncryptedFeature;
+    use crate::message::features::data_classification::DataClassificationFeature;
     use crate::message::features::session_recovery::SessionRecoveryFeature;
     use crate::message::login::Feature;
+    use crate::token::data_classification::DataClassificationVersion;
 
     fn info_message(server_name: Option<&str>) -> SqlInfoMessage {
         SqlInfoMessage {
@@ -760,7 +1027,28 @@ mod tests {
             server_name: server_name.map(str::to_string),
             proc_name: None,
             line_number: None,
+            ..Default::default()
         }
+    }
+
+    /// A connection reset returns the session to its login database, which is
+    /// usually the database already in use — so the name carries no signal and
+    /// a per-database cache would survive a reset that replaced the session.
+    /// Counted like a server-reported change for that reason.
+    #[test]
+    fn restoring_login_defaults_counts_as_a_database_change() {
+        let mut ns = create_test_negotiated_settings_internal();
+        ns.database = "master".to_string();
+        let before = ns.database_change_count;
+
+        ns.restore_login_defaults();
+
+        assert_eq!(ns.database, "master", "the login default is the same name");
+        assert_eq!(
+            ns.database_change_count,
+            before.wrapping_add(1),
+            "the session's database was replaced, so per-database state must not survive"
+        );
     }
 
     #[test]
@@ -769,6 +1057,75 @@ mod tests {
         assert_eq!(
             server_name_from_login_messages(&messages).as_deref(),
             Some("SQLPROD01")
+        );
+    }
+
+    /// With the fallback, an `ActiveDirectoryIntegrated` login uses Microsoft
+    /// Entra only when the server requires it on an encrypted connection, as
+    /// the ODBC driver does, and SSPI otherwise. Without the fallback, and for
+    /// other methods, the login is left as it is.
+    #[test]
+    fn active_directory_integrated_uses_entra_only_when_required_and_encrypted() {
+        use super::{HandlerFactory, IntegratedLogin, PreloginResult};
+        use crate::connection::client_context::{
+            ClientContext, TdsAuthenticationMethod, TransportContext,
+        };
+        use crate::connection::connect_stage::{AUTHENTICATION_ENTRA, AUTHENTICATION_SSPI};
+        use crate::core::NegotiatedEncryptionSetting::{
+            self, LoginOnly, Mandatory, NoEncryption, Strict,
+        };
+
+        let choice = |method: &TdsAuthenticationMethod,
+                      fallback: bool,
+                      required: bool,
+                      encryption: NegotiatedEncryptionSetting| {
+            let factory = HandlerFactory {
+                context: ClientContext {
+                    tds_authentication_method: method.clone(),
+                    entra_integrated_sspi_fallback: fallback,
+                    ..Default::default()
+                },
+                recovery_data: None,
+                dns_resolution: None,
+                stop_before_login: None,
+            };
+            let transport = TransportContext::Tcp {
+                host: "localhost".to_string(),
+                port: 1433,
+                instance_name: None,
+            };
+            let prelogin = PreloginResult {
+                client_connection_id: uuid::Uuid::nil(),
+                encryption_setting: encryption,
+                is_fed_auth_supported: required,
+            };
+            let choice = factory
+                .session_handler(&transport)
+                .integrated_choice(&prelogin)?;
+            if let IntegratedLogin::Sspi(context) = &choice {
+                assert_eq!(
+                    context.tds_authentication_method,
+                    TdsAuthenticationMethod::SSPI
+                );
+            }
+            Some(choice.name())
+        };
+        let integrated = TdsAuthenticationMethod::ActiveDirectoryIntegrated;
+        let (entra, sspi) = (Some(AUTHENTICATION_ENTRA), Some(AUTHENTICATION_SSPI));
+        assert_eq!(choice(&integrated, true, true, Mandatory), entra);
+        assert_eq!(choice(&integrated, true, true, Strict), entra);
+        assert_eq!(choice(&integrated, true, true, LoginOnly), sspi);
+        assert_eq!(choice(&integrated, true, true, NoEncryption), sspi);
+        assert_eq!(choice(&integrated, true, false, Mandatory), sspi);
+        assert_eq!(choice(&integrated, false, false, NoEncryption), None);
+        assert_eq!(
+            choice(
+                &TdsAuthenticationMethod::ActiveDirectoryPassword,
+                true,
+                false,
+                NoEncryption
+            ),
+            None
         );
     }
 
@@ -821,6 +1178,43 @@ mod tests {
     fn is_column_encryption_supported_false_when_feature_absent() {
         let settings = create_test_negotiated_settings_internal();
         assert!(!settings.is_column_encryption_supported());
+    }
+
+    fn settings_with_data_classification(ack: Option<&[u8]>) -> NegotiatedSettings {
+        let mut settings = create_test_negotiated_settings_internal();
+        let mut feature = DataClassificationFeature::new(DataClassificationVersion::Version2);
+        if let Some(payload) = ack {
+            feature.set_acknowledged(true);
+            feature.deserialize(payload).unwrap();
+        }
+        settings
+            .session_settings
+            .supported_features
+            .push(Box::new(feature));
+        settings
+    }
+
+    #[test]
+    fn data_classification_version_reports_the_acknowledged_version() {
+        let settings = settings_with_data_classification(Some(&[0x01, 0x01]));
+        assert_eq!(
+            settings.session_settings.data_classification_version(),
+            Some(DataClassificationVersion::Version1)
+        );
+    }
+
+    #[test]
+    fn data_classification_version_none_when_disabled_unacknowledged_or_absent() {
+        for settings in [
+            settings_with_data_classification(Some(&[0x02, 0x00])),
+            settings_with_data_classification(None),
+            create_test_negotiated_settings_internal(),
+        ] {
+            assert_eq!(
+                settings.session_settings.data_classification_version(),
+                None
+            );
+        }
     }
 
     fn settings_with_session_recovery(acknowledged: bool) -> NegotiatedSettings {

@@ -17,6 +17,7 @@ use super::alpn;
 use super::cred::{self, CredKind};
 use super::stream::SchannelTlsStream;
 use super::validate;
+use crate::connection::connect_stage;
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::tls::{TlsConnectParams, TlsEngine, TlsValidationConfig};
 use crate::core::{TDS_8_ALPN_PROTOCOL, TdsResult};
@@ -63,10 +64,11 @@ impl TlsEngine for SchannelEngine {
         base_stream.tls_handshake_starting();
 
         let kind = pick_cred_kind(params.validation, params.server_certificate_path.is_some());
-        let cred = cred::get_or_acquire(kind).map_err(|e| {
-            crate::error::Error::ImplementationError(format!(
-                "Schannel AcquireCredentialsHandle failed: {e}"
-            ))
+        let cred = cred::get_or_acquire(kind).map_err(|source| {
+            crate::error::Error::TlsHandshakeError {
+                source: Box::new(source),
+                expected_host: params.host_name.to_string(),
+            }
         })?;
 
         info!(
@@ -90,16 +92,41 @@ impl TlsEngine for SchannelEngine {
                     "Schannel TLS handshake FAILED: host_name={}, server_host_name={}, error={:?}",
                     params.host_name, params.server_host_name, e,
                 );
-                return Err(crate::error::Error::ImplementationError(format!(
-                    "Schannel TLS handshake failed: {e}"
-                )));
+                return Err(crate::error::Error::TlsHandshakeError {
+                    source: Box::new(e),
+                    expected_host: params.host_name.to_string(),
+                });
             }
         };
+
+        // For a diagnostic connection: the certificate the server presented.
+        // SChannel validated the chain and the name inline for `AutoValidate`;
+        // the other kinds accepted whatever the server sent (or, pinned, compare
+        // it below, after it is recorded). Disabled unless something listens.
+        let validated = matches!(kind, CredKind::AutoValidate);
+        let certificate_stage = connect_stage::certificate_stage(
+            params.host_name,
+            connect_stage::CertificateChecks {
+                chain_validated: validated,
+                name_validated: validated,
+                pinned: matches!(kind, CredKind::ManualValidate),
+            },
+        );
+        // Read once: a pinned handshake compares the same bytes below.
+        let queried = (!certificate_stage.is_disabled() || kind == CredKind::ManualValidate)
+            .then(|| validate::query_remote_cert_der(stream.ctx()));
+        if !certificate_stage.is_disabled() {
+            match &queried {
+                Some(Ok(der)) => certificate_stage.record(der),
+                _ => certificate_stage.record_unreadable(),
+            }
+        }
 
         if let Err(e) = validate::validate_after_handshake(
             stream.ctx(),
             kind,
             params.server_certificate_path.map(|p| p.as_path()),
+            queried,
         ) {
             error!(
                 "Schannel post-handshake validation FAILED: host={}, error={}",
@@ -132,6 +159,10 @@ impl Stream for SchannelTlsStream<Box<dyn Stream>> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         SchannelTlsStream::channel_binding_token(self)
+    }
+
+    fn delimits_writes(&self) -> bool {
+        true
     }
 }
 
@@ -214,7 +245,7 @@ mod tests {
         assert!(result.is_err(), "expected handshake failure on peer drop");
         assert!(matches!(
             result,
-            Err(crate::error::Error::ImplementationError(_))
+            Err(crate::error::Error::TlsHandshakeError { .. })
         ));
 
         server.await.unwrap();

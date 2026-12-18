@@ -18,6 +18,7 @@ use tokio::sync::{Mutex, oneshot};
 
 /// Load test TLS identity from certificate files
 /// Looks for certificates in mssql-tds/tests/test_certificates/ relative to the workspace
+/// Windows requires PKCS#12; PEM identity construction uses OpenSSL on Unix.
 fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Error>> {
     // Try multiple possible paths for the certificates
     let possible_paths = [
@@ -30,7 +31,7 @@ fn load_test_identity() -> Result<native_tls::Identity, Box<dyn std::error::Erro
         let cert_path = format!("{}/valid_cert.pem", base_path);
         let key_path = format!("{}/key.pem", base_path);
 
-        if Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
+        if cfg!(not(windows)) && Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
             let cert_pem = std::fs::read(&cert_path)?;
             let key_pem = std::fs::read(&key_path)?;
             return mssql_mock_tds::create_test_identity(&cert_pem, &key_pem);
@@ -68,6 +69,15 @@ pub struct PyConnectionInfo {
     /// User Agent sent by the client
     #[pyo3(get)]
     pub user_agent: Option<String>,
+    /// Number of SQL batch and RPC requests received.
+    #[pyo3(get)]
+    pub request_count: usize,
+    /// Whether Login7 carried session-recovery state.
+    #[pyo3(get)]
+    pub recovery_login: bool,
+    /// Whether the server's connection handler has released its transport.
+    #[pyo3(get)]
+    pub transport_closed: bool,
 }
 
 #[pymethods]
@@ -100,6 +110,7 @@ pub struct PyMockTdsServer {
     port: u16,
     /// Connection store for accessing received tokens
     connection_store: Arc<Mutex<mssql_mock_tds::server::ConnectionStore>>,
+    query_registry: Arc<Mutex<mssql_mock_tds::QueryRegistry>>,
 }
 
 #[pymethods]
@@ -121,7 +132,7 @@ impl PyMockTdsServer {
             PyRuntimeError::new_err(format!("Failed to create Tokio runtime: {}", e))
         })?;
 
-        let addr = format!("127.0.0.1:{}", port);
+        let addr = format!("127.0.0.1:{}", port); // DevSkim: ignore DS162092 -- Mock servers intentionally bind only to loopback.
 
         // Create the server - FedAuth and user/pass are always supported
         let server = runtime
@@ -141,6 +152,7 @@ impl PyMockTdsServer {
         let local_addr = server.local_addr();
         let actual_port = local_addr.port();
         let connection_store = server.connection_store();
+        let query_registry = server.query_registry();
 
         Ok(Self {
             runtime: Arc::new(runtime),
@@ -150,6 +162,7 @@ impl PyMockTdsServer {
             local_addr: local_addr.to_string(),
             port: actual_port,
             connection_store,
+            query_registry,
         })
     }
 
@@ -212,7 +225,7 @@ impl PyMockTdsServer {
     /// Get the server address in SQL Server format (host,port)
     #[getter]
     pub fn sql_address(&self) -> String {
-        format!("127.0.0.1,{}", self.port)
+        format!("127.0.0.1,{}", self.port) // DevSkim: ignore DS162092 -- Return the mock server's loopback endpoint.
     }
 
     /// Get the port the server is listening on
@@ -229,6 +242,35 @@ impl PyMockTdsServer {
         Ok(runtime.block_on(async { store.lock().await.count() }))
     }
 
+    /// Acknowledge session recovery in subsequent logins.
+    pub fn set_session_recovery(&self, enabled: bool) {
+        self.runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .set_session_recovery(enabled);
+        });
+    }
+
+    /// Acknowledge RESETCONNECTION requests. On by default; pass `False` to model a server that omits the acknowledgement.
+    pub fn set_reset_connection_ack(&self, enabled: bool) {
+        self.runtime.block_on(async {
+            self.query_registry
+                .lock()
+                .await
+                .set_reset_connection_ack(enabled);
+        });
+    }
+
+    /// Return SELECT 1 for this batch, then close its connection.
+    pub fn close_connection_after(&self, query: &str) {
+        self.runtime.block_on(async {
+            let mut registry = self.query_registry.lock().await;
+            registry.register(query, mssql_mock_tds::QueryResponse::select_one());
+            registry.close_connection_after(query);
+        });
+    }
+
     /// Get all received connection info
     pub fn get_connections(&self) -> PyResult<Vec<PyConnectionInfo>> {
         let runtime = &self.runtime;
@@ -238,12 +280,17 @@ impl PyMockTdsServer {
             let store = store.lock().await;
             store
                 .all()
-                .values()
-                .map(|info| PyConnectionInfo {
+                .iter()
+                .map(|(id, info)| PyConnectionInfo {
                     addr: info.addr.to_string(),
                     access_token: info.received_token_as_string(),
                     authenticated: info.authenticated,
                     user_agent: info.user_agent.clone(),
+                    request_count: info.transaction_descriptor_headers.len(),
+                    recovery_login: store
+                        .login_details(*id)
+                        .is_some_and(|details| details.recovery_login),
+                    transport_closed: store.is_transport_closed(*id),
                 })
                 .collect()
         }))

@@ -156,6 +156,10 @@ impl ParameterHint {
         if size == 0 { 18 } else { size }
     }
 
+    pub(crate) fn supports_json_snapshot(self) -> bool {
+        self.sql_type == InputSqlType::Json && self.size == 0 && self.scale == 0
+    }
+
     /// Whether SQL Server permits this type in TVP column metadata.
     pub(crate) fn supports_tvp_column(self) -> bool {
         !matches!(
@@ -433,8 +437,11 @@ pub(crate) fn py_to_sql_type_with_hint(
         InputSqlType::Vector => hinted_vector(py_obj, hint),
         InputSqlType::Money | InputSqlType::SmallMoney => hinted_money(py_obj, hint),
         InputSqlType::Variant => Ok(SqlType::Variant(Box::new(py_to_sql_type(py_obj)?))),
-        // TODO(mssql-tds): Add a public SqlType::Udt input contract and RPC
-        // serializer carrying database, schema, and server UDT type names.
+        // `mssql-tds` now has the contract this once waited on (`SqlType::Udt`,
+        // `UdtTypeName`, `write_udt_type_name`). What is still missing is on
+        // the Python side: `setinputsizes` has no way to carry the type name.
+        // Tracked in microsoft/mssql-python#816, fixed by #818 (AB#48445),
+        // which resolves the name via SQLDescribeParam instead.
         InputSqlType::Udt => Err(unsupported_udt_parameter()),
     }
 }
@@ -524,6 +531,23 @@ pub(crate) fn null_sql_type(hint: ParameterHint) -> TdsResult<SqlType> {
         InputSqlType::SmallMoney => SqlType::SmallMoney(None),
         InputSqlType::Variant => SqlType::Variant(Box::new(SqlType::NVarchar(None, 1))),
     })
+}
+
+/// Constructs a value-free TVP column template.
+///
+/// TVP column definitions carry numeric and temporal metadata separately, so
+/// their templates are not limited to the defaults required by scalar NULLs.
+/// The same template types NULL row cells, whose [`SqlType`] discriminant must
+/// match the column definition for TVP validation.
+pub(crate) fn tvp_column_sql_type(hint: ParameterHint) -> TdsResult<SqlType> {
+    match hint.sql_type {
+        InputSqlType::Numeric => Ok(SqlType::Numeric(None)),
+        InputSqlType::Decimal => Ok(SqlType::Decimal(None)),
+        InputSqlType::Time => Ok(SqlType::Time(None)),
+        InputSqlType::DateTime => Ok(SqlType::DateTime2(None)),
+        InputSqlType::DateTimeOffset => Ok(SqlType::DateTimeOffset(None)),
+        _ => null_sql_type(hint),
+    }
 }
 
 /// Applies caller-specified decimal precision and scale instead of inferring

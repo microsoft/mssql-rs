@@ -10,6 +10,7 @@ use mssql_tds::datatypes::sqldatatypes::TdsDataType;
 use mssql_tds::query::metadata::ColumnMetadata;
 use tracing::{debug, error};
 
+use crate::api::alias_types::alias_type_name_for_column;
 use crate::api::describe_col::{column_size, decimal_digits, odbc_sql_type};
 use crate::api::odbc_types::{
     SQL_ATTR_READWRITE_UNKNOWN, SQL_BIGINT, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DATE,
@@ -20,7 +21,8 @@ use crate::api::odbc_types::{
     SQL_DATETIME, SQL_DECIMAL, SQL_DESC_AUTO_UNIQUE_VALUE, SQL_DESC_BASE_COLUMN_NAME,
     SQL_DESC_CASE_SENSITIVE, SQL_DESC_CONCISE_TYPE, SQL_DESC_COUNT,
     SQL_DESC_DATETIME_INTERVAL_CODE, SQL_DESC_DISPLAY_SIZE, SQL_DESC_FIXED_PREC_SCALE,
-    SQL_DESC_LABEL, SQL_DESC_LENGTH, SQL_DESC_NAME, SQL_DESC_NULLABLE, SQL_DESC_NUM_PREC_RADIX,
+    SQL_DESC_LABEL, SQL_DESC_LENGTH, SQL_DESC_LITERAL_PREFIX, SQL_DESC_LITERAL_SUFFIX,
+    SQL_DESC_LOCAL_TYPE_NAME, SQL_DESC_NAME, SQL_DESC_NULLABLE, SQL_DESC_NUM_PREC_RADIX,
     SQL_DESC_OCTET_LENGTH, SQL_DESC_PRECISION, SQL_DESC_SCALE, SQL_DESC_SEARCHABLE, SQL_DESC_TYPE,
     SQL_DESC_TYPE_NAME, SQL_DESC_UNNAMED, SQL_DESC_UNSIGNED, SQL_DESC_UPDATABLE, SQL_DOUBLE,
     SQL_ERROR, SQL_FLOAT, SQL_INTEGER, SQL_INVALID_HANDLE, SQL_NAMED, SQL_NO_NULLS, SQL_NULLABLE,
@@ -30,7 +32,8 @@ use crate::api::odbc_types::{
 };
 use crate::api::sqlstate::{
     ERR_FUNCTION_SEQUENCE, ERR_INVALID_DESCRIPTOR_FIELD, ERR_INVALID_DESCRIPTOR_INDEX,
-    ERR_NOT_VARIANT_COLUMN, WARN_STRING_TRUNCATION, post_diag,
+    ERR_NOT_CURSOR_SPECIFICATION, ERR_NOT_VARIANT_COLUMN, ERR_STATEMENT_NOT_PREPARED,
+    WARN_STRING_TRUNCATION, post_diag,
 };
 use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::free_errors;
@@ -54,28 +57,31 @@ pub(crate) unsafe fn sql_col_attribute_w(
     string_length_ptr: *mut SqlSmallInt,
     numeric_attribute_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    debug!(
-        ?statement_handle,
-        column_number,
-        field_identifier,
-        ?character_attribute_ptr,
-        buffer_length,
-        ?string_length_ptr,
-        ?numeric_attribute_ptr,
-        "SQLColAttributeW called",
-    );
-
-    crate::ffi_entry!("SQLColAttributeW", unsafe {
-        sql_col_attribute_w_impl(
-            statement_handle,
+    crate::ffi_entry!(
+        "SQLColAttributeW",
+        statement_handle,
+        debug!(
+            ?statement_handle,
             column_number,
             field_identifier,
-            character_attribute_ptr,
+            ?character_attribute_ptr,
             buffer_length,
-            string_length_ptr,
-            numeric_attribute_ptr,
-        )
-    })
+            ?string_length_ptr,
+            ?numeric_attribute_ptr,
+            "SQLColAttributeW called",
+        ),
+        unsafe {
+            sql_col_attribute_w_impl(
+                statement_handle,
+                column_number,
+                field_identifier,
+                character_attribute_ptr,
+                buffer_length,
+                string_length_ptr,
+                numeric_attribute_ptr,
+            )
+        }
+    )
 }
 
 /// # Safety
@@ -117,7 +123,7 @@ unsafe fn sql_col_attribute_w_impl(
 }
 
 /// Which output parameter a field identifier writes to.
-enum Attr {
+pub(super) enum Attr {
     Numeric(SqlLen),
     Text(String),
 }
@@ -132,28 +138,44 @@ fn sql_col_attribute_w_safe(
     string_length_ptr: *mut SqlSmallInt,
     numeric_attribute_ptr: *mut SqlLen,
 ) -> SqlReturn {
-    // The declared ODBC version selects the temporal sql_variant C types. Read
-    // it before the stmt lock to preserve parent-before-child lock ordering.
-    let variant_uses_3_80_types = if field_identifier == SQL_CA_SS_VARIANT_TYPE {
-        let env = stmt.parent_dbc().parent_env();
-        let Ok(env_state) = env.inner.lock() else {
-            error!("SQLColAttributeW: env mutex poisoned");
+    // Cleared in a scope of its own, released before the DBC lock below, so a
+    // call that fails there does not report a previous call's records.
+    {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLColAttributeW: stmt mutex poisoned");
             return SQL_ERROR;
         };
-        env_state.odbc_version.uses_3_80_types()
+        free_errors(&mut stmt_state);
+    }
+
+    // Resolved before the stmt lock: the lookup takes the DBC lock first and
+    // may need the session for a round trip.
+    let alias = if matches!(
+        field_identifier,
+        SQL_DESC_TYPE_NAME | SQL_DESC_LOCAL_TYPE_NAME
+    ) {
+        let Ok(alias) =
+            alias_type_name_for_column(stmt.parent_dbc(), stmt, usize::from(column_number))
+        else {
+            return SQL_ERROR;
+        };
+        alias
     } else {
-        false
+        None
     };
+
+    // The declared ODBC version selects the temporal sql_variant C types.
+    let variant_uses_3_80_types = field_identifier == SQL_CA_SS_VARIANT_TYPE
+        && stmt.parent_dbc().odbc_version().uses_3_80_types();
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLColAttributeW: stmt mutex poisoned");
         return SQL_ERROR;
     };
 
-    free_errors(&mut stmt_state);
-
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
-        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+        let diag = super::ird::missing_result_diag(&stmt_state, ERR_STATEMENT_NOT_PREPARED);
+        post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
     }
 
@@ -163,6 +185,16 @@ fn sql_col_attribute_w_safe(
         let count = SqlLen::try_from(stmt_state.column_metadata.len()).unwrap_or(SqlLen::MAX);
         unsafe { write_if_some(numeric_attribute_ptr, count) };
         return SQL_SUCCESS;
+    }
+
+    // Every other field of a result without columns is 07005, whatever the
+    // column number: `GetIRDField` finds no selection and `SQLColAttributeW`
+    // posts 07005 when there is no column info (`sqlcdesc.cpp:5371-5395`;
+    // measured directly on 18.6.2.1 for columns 0, 1 and 2 after DML and on
+    // the error result of a failed parameter set).
+    if stmt_state.column_metadata.is_empty() {
+        post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
+        return SQL_ERROR;
     }
 
     if column_number == 0 || column_number as usize > stmt_state.column_metadata.len() {
@@ -200,8 +232,12 @@ fn sql_col_attribute_w_safe(
         return SQL_SUCCESS;
     }
 
+    // Another call may have replaced the result while the lookup ran.
+    let alias_type_name = alias
+        .filter(|alias| alias.result_generation == stmt_state.result_generation)
+        .map(|alias| alias.name);
     let meta = &stmt_state.column_metadata[(column_number - 1) as usize];
-    let Some(attr) = column_attribute(meta, field_identifier) else {
+    let Some(attr) = column_attribute(meta, field_identifier, alias_type_name.as_deref()) else {
         post_diag(&mut stmt_state, ERR_INVALID_DESCRIPTOR_FIELD);
         return SQL_ERROR;
     };
@@ -243,8 +279,25 @@ fn sql_col_attribute_w_safe(
 
 /// Maps a field identifier to its value, or `None` when the field is not one
 /// this driver reports.
-fn column_attribute(meta: &ColumnMetadata, field_identifier: SqlUSmallInt) -> Option<Attr> {
+fn column_attribute(
+    meta: &ColumnMetadata,
+    field_identifier: SqlUSmallInt,
+    alias_type_name: Option<&str>,
+) -> Option<Attr> {
+    if meta.data_type == TdsDataType::Json
+        && let Some(attr) = json_attribute(field_identifier)
+    {
+        return Some(attr);
+    }
     let attr = match field_identifier {
+        crate::api::odbc_types::SQL_CA_SS_VECTOR_DIMENSION
+            if meta.data_type == TdsDataType::Vector =>
+        {
+            Attr::Numeric(
+                crate::conversion::vector::metadata_dimensions(meta)
+                    .and_then(|dimensions| SqlLen::try_from(dimensions).ok())?,
+            )
+        }
         SQL_DESC_CONCISE_TYPE => Attr::Numeric(SqlLen::from(concise_type(meta))),
         SQL_DESC_TYPE => Attr::Numeric(SqlLen::from(verbose_type(meta))),
         SQL_DESC_DATETIME_INTERVAL_CODE => Attr::Numeric(datetime_interval_code(meta)),
@@ -282,7 +335,13 @@ fn column_attribute(meta: &ColumnMetadata, field_identifier: SqlUSmallInt) -> Op
         // is the alias. COLMETADATA carries no base-column name unless the query
         // is FOR BROWSE, so ODBC's "provenance unknown" answer is the right one.
         SQL_DESC_BASE_COLUMN_NAME => Attr::Text(String::new()),
-        SQL_DESC_TYPE_NAME => Attr::Text(type_name(meta).to_string()),
+        // msodbcsql answers both from the alias-type cache, then the base type
+        // (`GetIRDField`, `sqlcdesc.cpp`).
+        SQL_DESC_TYPE_NAME | SQL_DESC_LOCAL_TYPE_NAME => Attr::Text(
+            alias_type_name
+                .unwrap_or_else(|| type_name(meta))
+                .to_string(),
+        ),
         SQL_CA_SS_UDT_CATALOG_NAME => Attr::Text(
             meta.type_info
                 .udt_info()
@@ -310,6 +369,16 @@ fn column_attribute(meta: &ColumnMetadata, field_identifier: SqlUSmallInt) -> Op
         _ => return None,
     };
     Some(attr)
+}
+
+pub(super) fn json_attribute(field: SqlUSmallInt) -> Option<Attr> {
+    Some(match field {
+        SQL_DESC_TYPE_NAME | SQL_DESC_LOCAL_TYPE_NAME => Attr::Text("json".to_string()),
+        SQL_DESC_LITERAL_PREFIX | SQL_DESC_LITERAL_SUFFIX => Attr::Text("'".to_string()),
+        SQL_DESC_SEARCHABLE => Attr::Numeric(SQL_PRED_NONE),
+        SQL_DESC_CASE_SENSITIVE | SQL_DESC_DISPLAY_SIZE => Attr::Numeric(0),
+        _ => return None,
+    })
 }
 
 /// True for the types SQL Server reports as `datetime`/`smalldatetime`/
@@ -384,6 +453,10 @@ fn display_size(meta: &ColumnMetadata) -> SqlLen {
         return 0;
     }
     let size: u64 = match meta.data_type {
+        // msodbcsql: dimensions * VECTOR_FLOAT32_TO_CHAR_JSON_MAX_SIZE (18).
+        TdsDataType::Vector => {
+            crate::conversion::vector::metadata_dimensions(meta).map_or(0, |d| d as u64 * 18)
+        }
         TdsDataType::Bit | TdsDataType::BitN => 1,
         TdsDataType::Int1 => 3,
         TdsDataType::Int2 => 6,
@@ -461,6 +534,7 @@ pub(super) fn octet_length(meta: &ColumnMetadata) -> SqlLen {
         return 0;
     }
     match meta.data_type {
+        TdsDataType::Vector => desc_length(meta),
         // SQL_DATE_STRUCT.
         TdsDataType::DateN => 6,
         // SQL_SS_TIME2_STRUCT.
@@ -519,9 +593,11 @@ fn searchable(meta: &ColumnMetadata) -> SqlLen {
         // The legacy LOB text types accept `LIKE` but not comparison.
         TdsDataType::Text | TdsDataType::NText => SQL_PRED_CHAR,
         // Not usable in a `WHERE` clause without a conversion or a method call.
-        TdsDataType::Image | TdsDataType::Xml | TdsDataType::Udt | TdsDataType::Vector => {
-            SQL_PRED_NONE
-        }
+        TdsDataType::Image
+        | TdsDataType::Xml
+        | TdsDataType::Json
+        | TdsDataType::Udt
+        | TdsDataType::Vector => SQL_PRED_NONE,
         // Character and calendar types take every predicate including `LIKE`.
         TdsDataType::Char
         | TdsDataType::BigChar
@@ -810,27 +886,75 @@ mod tests {
     }
 
     #[test]
-    fn fresh_stmt_returns_sequence_error() {
+    fn stmt_without_result_reports_not_prepared_unless_prepared_or_executing() {
+        use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED};
+        for (flags, expected) in [
+            (0, ERR_STATEMENT_NOT_PREPARED),
+            (STMT_STATE_PREPARED, ERR_FUNCTION_SEQUENCE),
+            (STMT_STATE_EXEC_STARTED, ERR_FUNCTION_SEQUENCE),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            sh.inner.lock().unwrap().set_state(flags);
+            for (column, field) in [(1, SQL_DESC_CONCISE_TYPE), (0, SQL_DESC_COUNT)] {
+                let mut out: SqlLen = -1;
+                let rc = unsafe {
+                    sql_col_attribute_w(
+                        h.stmt,
+                        column,
+                        field,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut out,
+                    )
+                };
+                assert_eq!(rc, SQL_ERROR, "flags {flags:#x} field {field}");
+                assert_eq!(out, -1, "flags {flags:#x} field {field}");
+                let s = sh.inner.lock().unwrap();
+                let [record] = s.diag_records.as_slice() else {
+                    panic!("flags {flags:#x} field {field}: expected one record");
+                };
+                assert_eq!(record.sql_state, expected.state, "flags {flags:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn result_without_columns_is_not_a_cursor_specification() {
         let h = TestHandles::with_env_dbc_stmt();
-        let mut out: SqlLen = 0;
-        let rc = unsafe {
-            sql_col_attribute_w(
-                h.stmt,
-                1,
-                SQL_DESC_CONCISE_TYPE,
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                &mut out,
-            )
-        };
-        assert_eq!(rc, SQL_ERROR);
-        let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        let s = sh.inner.lock().unwrap();
-        assert_eq!(
-            s.diag_records.last().unwrap().sql_state,
-            ERR_FUNCTION_SEQUENCE.state
-        );
+        stmt_with_columns(&h, Vec::new());
+        assert_eq!(numeric(&h, 1, SQL_DESC_COUNT), 0);
+        for (col, field) in [
+            (0, SQL_DESC_CONCISE_TYPE),
+            (1, SQL_DESC_CONCISE_TYPE),
+            (2, SQL_DESC_CONCISE_TYPE),
+            (1, SQL_DESC_NAME),
+        ] {
+            let mut out: SqlLen = -1;
+            let rc = unsafe {
+                sql_col_attribute_w(
+                    h.stmt,
+                    col,
+                    field,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut out,
+                )
+            };
+            assert_eq!(rc, SQL_ERROR, "column {col} field {field}");
+            assert_eq!(out, -1, "column {col} field {field}");
+            let sh = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let s = sh.inner.lock().unwrap();
+            let [record] = s.diag_records.as_slice() else {
+                panic!("column {col} field {field}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_NOT_CURSOR_SPECIFICATION.state,
+                "column {col} field {field}"
+            );
+        }
     }
 
     #[test]
@@ -1078,6 +1202,7 @@ mod tests {
             retype_column(&h, 1, *ty, *len);
             assert_eq!(numeric(&h, 1, SQL_DESC_NUM_PREC_RADIX), *radix, "{ty:?}");
             assert_eq!(text(&h, 1, SQL_DESC_TYPE_NAME), *name, "{ty:?}");
+            assert_eq!(text(&h, 1, SQL_DESC_LOCAL_TYPE_NAME), *name, "{ty:?}");
         }
     }
 
@@ -1417,29 +1542,23 @@ mod tests {
 
     #[test]
     fn temporal_variant_type_honors_the_declared_odbc_version() {
-        let h = TestHandles::with_env_dbc_stmt();
-        stmt_with_int_columns(&h, 1);
-        retype_column(&h, 1, TdsDataType::SsVariant, 8);
-        {
-            let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-            stmt_handle.inner.lock().unwrap().last_variant_base = Some((1, TdsDataType::TimeN));
+        for (version, expected) in [
+            (OdbcVersion::Odbc3_80, SQL_C_SS_TIME2),
+            (OdbcVersion::Odbc3, SQL_C_BINARY),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt_version(version as u32);
+            stmt_with_int_columns(&h, 1);
+            retype_column(&h, 1, TdsDataType::SsVariant, 8);
+            {
+                let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                stmt_handle.inner.lock().unwrap().last_variant_base = Some((1, TdsDataType::TimeN));
+            }
+            assert_eq!(
+                numeric(&h, 1, SQL_CA_SS_VARIANT_TYPE),
+                SqlLen::from(expected),
+                "{version:?}"
+            );
         }
-
-        assert_eq!(
-            numeric(&h, 1, SQL_CA_SS_VARIANT_TYPE),
-            SqlLen::from(SQL_C_SS_TIME2)
-        );
-
-        {
-            // Directly mutating the ENV after DBC allocation is test-only; a
-            // Driver Manager rejects this state transition.
-            let env_handle = unsafe { handle_from_raw::<crate::handles::EnvHandle>(h.env) };
-            env_handle.inner.lock().unwrap().odbc_version = OdbcVersion::Odbc3;
-        }
-        assert_eq!(
-            numeric(&h, 1, SQL_CA_SS_VARIANT_TYPE),
-            SqlLen::from(SQL_C_BINARY)
-        );
     }
 
     /// A base type captured for one column must not answer for another.

@@ -170,7 +170,7 @@ export const fromJsToNapiTimeTransformer = (
   if (scale < 0 || scale > 7) {
     throw new Error(`Invalid scale: ${scale}. Must be between 0 and 7.`);
   }
-  
+
   let seconds =
     (time.getUTCHours() * 60 + time.getUTCMinutes()) * 60 +
     time.getUTCSeconds();
@@ -181,7 +181,7 @@ export const fromJsToNapiTimeTransformer = (
   // Convert milliseconds to 100-nanosecond units (scale 7).
   // 1 millisecond = 10,000 * 100-nanoseconds
   let timeIn100ns = millis * 10_000;
-  
+
   // Round to the scale precision if needed.
   // This ensures values are rounded rather than truncated when they exceed scale precision.
   if (scale < 7) {
@@ -189,7 +189,7 @@ export const fromJsToNapiTimeTransformer = (
     const halfDivisor = Math.floor(divisor / 2);
     timeIn100ns = Math.floor((timeIn100ns + halfDivisor) / divisor) * divisor;
   }
-  
+
   return {
     scale: scale,
     timeNanoseconds: BigInt(timeIn100ns),

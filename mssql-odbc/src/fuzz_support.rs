@@ -13,6 +13,7 @@
 
 use crate::api::escape::{
     describe_text, executable_marker_count, translate_and_rewrite, translate_escapes,
+    translate_for_execution, translate_for_execution_reference,
 };
 use crate::api::odbc_types::{
     SQL_ATTR_ODBC_VERSION, SQL_C_BINARY, SQL_C_BIT, SQL_C_CHAR, SQL_C_DATE, SQL_C_DOUBLE,
@@ -22,11 +23,12 @@ use crate::api::odbc_types::{
     SQL_C_UBIGINT, SQL_C_ULONG, SQL_C_USHORT, SQL_C_UTINYINT, SQL_C_WCHAR, SQL_DATA_AT_EXEC,
     SQL_DEFAULT_PARAM, SQL_HANDLE_DBC, SQL_HANDLE_ENV, SQL_HANDLE_STMT,
     SQL_LEN_DATA_AT_EXEC_OFFSET, SQL_NTS, SQL_NULL_DATA, SQL_NULL_HANDLE, SQL_OV_ODBC3_80,
-    SQL_PARAM_INPUT, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_VARCHAR, SQL_WVARCHAR, SqlHandle,
-    SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlULen, SqlUSmallInt, SqlWChar,
+    SQL_PARAM_INPUT, SQL_SS_UDT, SQL_SS_VECTOR, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_VARCHAR,
+    SQL_WVARCHAR, SqlHandle, SqlInteger, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+    SqlULen, SqlUSmallInt, SqlWChar,
 };
-use crate::api::util::rewrite_param_markers;
 use crate::api::util::{read_utf16, read_utf16_attr, read_utf16_long};
+use crate::api::util::{rewrite_param_markers, rewrite_param_markers_reference};
 use crate::api::{
     SQLAllocHandle, SQLExecDirectW, SQLFetch, SQLFreeHandle, SQLGetData, SQLNumResultCols,
     SQLSetEnvAttr,
@@ -39,7 +41,9 @@ use crate::conversion::fetch_convert::{
 };
 use crate::conversion::numeric::{narrow_i128, parse_numeric_text};
 use crate::conversion::param_convert::{DaeTranscode, bound_param_to_rpc};
+use crate::conversion::vector::buffer_size as vector_buffer_size;
 use crate::handles::dbc::ConnectionState;
+use crate::handles::desc::UdtNames;
 use crate::handles::{DbcHandle, handle_from_raw};
 use crate::params::BoundParam;
 use crate::params::conversion_matrix::is_supported_conversion;
@@ -50,6 +54,7 @@ use mssql_tds::datatypes::column_values::{
 use mssql_tds::datatypes::decoder::DecimalParts;
 use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
 use mssql_tds::fuzz_support::{FuzzPacketReader, create_fuzz_tds_client};
+use mssql_tds::message::parameters::rpc_parameters::RpcParameter;
 use mssql_tds::token::tokens::SqlCollation;
 use std::ffi::c_void;
 use std::sync::LazyLock;
@@ -65,9 +70,11 @@ pub fn fuzz_connection_string(input: &str) {
 /// Drive ODBC escape-sequence translation and both marker-rewriting phases.
 ///
 /// A hand-written lexer over application-supplied text is exactly the shape
-/// fuzzing pays for. Two invariants are asserted beyond "does not panic":
-/// translation never invents or loses a parameter marker, and the NOSCAN path
-/// is byte-identical to marker rewriting on its own.
+/// fuzzing pays for. Beyond "does not panic", it asserts that translation
+/// never invents or loses a parameter marker, that the NOSCAN path is
+/// byte-identical to marker rewriting on its own, and that the byte-level
+/// marker rewrite and the execution path's `{` shortcut match their
+/// `CodeScan` references.
 pub fn fuzz_escape_sequences(input: &str) {
     let markers = executable_marker_count(input);
 
@@ -92,6 +99,17 @@ pub fn fuzz_escape_sequences(input: &str) {
 
     let _ = translate_and_rewrite(input, false);
     let _ = describe_text(input);
+
+    assert_eq!(
+        rewrite_param_markers(input),
+        rewrite_param_markers_reference(input),
+        "{input:?}"
+    );
+    assert_eq!(
+        translate_for_execution(input, false, &[true, false]),
+        translate_for_execution_reference(input, &[true, false]),
+        "{input:?}"
+    );
 }
 
 /// Drive character→numeric parsing and every downstream narrowing.
@@ -149,7 +167,7 @@ pub fn fuzz_transcode_dae_bytes(input: &[u8], mode: u8) {
     let (head, tail) = input.split_at(input.len() / 2);
     let _ = transcode.push(&mut carry, head);
     let _ = transcode.push(&mut carry, tail);
-    let _ = transcode.finish(&mut carry);
+    let _ = transcode.finish(&carry);
 }
 
 /// Drive the unsafe UTF-16 buffer readers over a real, bounded slice.
@@ -475,15 +493,94 @@ static PARAM_SQL_TYPES: LazyLock<Vec<SqlSmallInt>> = LazyLock::new(|| {
 /// are refused before the value buffer is read, while a plain negative length
 /// is refused only for the character/binary C types and otherwise falls through
 /// to a fixed-width struct read that the padding keeps in-bounds.
+///
+/// The UDT identity is drawn from the same cursor rather than passed as `None`:
+/// the conversion consults it first, so a `None` would short-circuit every
+/// `SQL_SS_UDT` draw before the value buffer is read. The draw is made only for
+/// a `SQL_SS_UDT` `sql_type`, since those bytes otherwise come out of the value
+/// buffer for every other type without being used.
+///
+/// The declaration is then rendered from the converted value, because
+/// conversion alone never inspects the name - that is what carries fuzzer bytes
+/// into `format_udt_sql_name`'s `]` doubling.
 pub fn fuzz_bound_param(data: &[u8]) {
     let mut cur = ByteCursor::new(data);
     let c_type = PARAM_C_TYPES[(cur.u8() as usize) % PARAM_C_TYPES.len()];
     let sql_type = PARAM_SQL_TYPES[(cur.u8() as usize) % PARAM_SQL_TYPES.len()];
     let ind_mode = cur.u8();
+    // Reuse an unused indicator bit without shifting existing corpus payloads.
+    let long_as_max = ind_mode & 0x80 != 0;
     let column_size = cur.u8() as SqlULen;
     let decimal_digits = SqlSmallInt::from(cur.u8() % 39);
+    // Only for a UDT draw: these bytes come out of the value buffer, and every
+    // other `sql_type` - the large majority of `PARAM_SQL_TYPES` - would pay
+    // for entropy it cannot use.
+    let udt = (sql_type == SQL_SS_UDT).then(|| {
+        let (cat_len, sch_len) = ((cur.u8() % 24) as usize, (cur.u8() % 24) as usize);
+        let catalog = cur.take(cat_len);
+        let schema = cur.take(sch_len);
+        let type_len = 1 + (cur.u8() % 24) as usize;
+        let type_name = cur.take(type_len);
+        // Lossy rather than a UTF-8 check, so no draw is wasted on invalid
+        // input. A zero-length catalog or schema is deliberately possible: the
+        // absent-part branches of the declaration are reached that way.
+        UdtNames {
+            catalog: String::from_utf8_lossy(&catalog).into_owned(),
+            schema: String::from_utf8_lossy(&schema).into_owned(),
+            type_name: String::from_utf8_lossy(&type_name).into_owned(),
+            tvp_type_name: String::new(),
+            assembly_type_name: String::new(),
+        }
+    });
 
     let mut value_buf = cur.rest();
+    // `SQL_C_BINARY` to `SQL_SS_VECTOR` reads a vector struct whose `data`
+    // points at an external float array, so fuzzer bytes in that pointer would
+    // make the harness, not the driver, read wild memory. Build the struct
+    // around an array this function owns instead, still drawing the dimension,
+    // base type, elements and a null data pointer from the input. The value
+    // buffer spans the struct-plus-elements length the application declares.
+    let mut elements: Vec<f32> = Vec::new();
+    if c_type == SQL_C_BINARY && sql_type == SQL_SS_VECTOR {
+        let mut bytes = ByteCursor::new(&value_buf);
+        let flags = bytes.u8();
+        let low = bytes.u8();
+        // Mostly a small count so conversions succeed; the raw 16-bit value
+        // keeps negative and oversized counts reachable.
+        let dimensions = if flags & 0x40 != 0 {
+            i16::from_le_bytes([low, bytes.u8()])
+        } else {
+            i16::from(low) - 2
+        };
+        elements.extend(bytes.rest().chunks(4).map(|chunk| {
+            let mut element = [0u8; 4];
+            element[..chunk.len()].copy_from_slice(chunk);
+            f32::from_le_bytes(element)
+        }));
+        let backing = usize::try_from(dimensions).unwrap_or(0);
+        if elements.len() < backing {
+            elements.resize(backing, 0.0);
+        }
+        let data = if flags & 0x80 != 0 {
+            std::ptr::null_mut()
+        } else {
+            elements.as_mut_ptr()
+        };
+        let header = SqlSsVectorLayout {
+            dimensions,
+            // 2 is not a base type, so the refusal stays reachable.
+            base_type: SqlInteger::from(flags % 3),
+            data,
+        };
+        value_buf = vec![0u8; vector_buffer_size(elements.len())];
+        // SAFETY: the buffer is at least one struct long; the write is unaligned.
+        unsafe {
+            value_buf
+                .as_mut_ptr()
+                .cast::<SqlSsVectorLayout>()
+                .write_unaligned(header)
+        };
+    }
     let fuzz_len = value_buf.len() as SqlLen;
     // Pad past the widest fixed-width C target the matrix now routes -- the
     // 20-byte `SqlSsTimestampoffsetStruct` -- so a struct read from a short fuzz
@@ -520,13 +617,34 @@ pub fn fuzz_bound_param(data: &[u8]) {
         decimal_digits,
         app_precision: 0,
         app_scale: 0,
-        precision_scale_explicit: false,
+        app_datetime_interval_code: None,
+        sql_datetime_interval_code: None,
         parameter_value_ptr: value_ptr,
         buffer_length: fuzz_len,
         strlen_or_ind_ptr: ind_ptr,
         octet_length_ptr: ind_ptr,
     };
-    let _ = unsafe { bound_param_to_rpc("@P1".to_string(), &param) };
+    // `bound_param_to_value_with_outcome` consults the identity before it reads
+    // the value buffer, so passing `None` would make every `SQL_SS_UDT` draw
+    // return `MissingUdtTypeName` and leave the UDT arm - the `SqlType::Udt`
+    // construction and the binary payload pass-through behind it - unfuzzed.
+    let Ok((rpc, _)) =
+        (unsafe { bound_param_to_rpc("@P1".to_string(), &param, udt.as_ref(), long_as_max) })
+    else {
+        return;
+    };
+    // Conversion alone never inspects the name: `udt_type_name` only checks
+    // that the type name is non-empty, and both `UdtTypeName::validate` and
+    // the declaration formatter live past this point. Rendering the
+    // declaration is what puts fuzzer bytes through `format_udt_sql_name`'s
+    // `]` doubling - the injection-relevant escaping, which nothing else
+    // fuzzes. (`UdtTypeName::validate`'s 255-UTF-16-unit bound stays out of
+    // reach from this crate: it runs at serialization time inside mssql-tds,
+    // so fuzzing it belongs in that crate's targets, not here.)
+    let Ok(value) = rpc.get_value() else {
+        return;
+    };
+    let _ = RpcParameter::get_sql_name(value, None);
 }
 
 /// Drive the real ODBC result path end to end — `SQLExecDirectW` → `SQLFetch` →
@@ -588,7 +706,7 @@ fn install_fuzz_client(dbc: SqlHandle, server_bytes: &[u8]) {
     let Ok(mut state) = dbc_ref.inner.lock() else {
         return;
     };
-    state.client = Some(client);
+    state.wire.install(client);
     state.connection_state = ConnectionState::Connected;
 }
 
@@ -603,7 +721,8 @@ fn run_exec_fetch(dbc: SqlHandle, target_type: SqlSmallInt) {
     }
 
     let query: Vec<SqlWChar> = "SELECT 1".encode_utf16().collect();
-    let rc = unsafe { SQLExecDirectW(stmt, query.as_ptr(), query.len() as SqlSmallInt) };
+    let query_len = SqlInteger::try_from(query.len()).unwrap_or(SqlInteger::MAX);
+    let rc = unsafe { SQLExecDirectW(stmt, query.as_ptr(), query_len) };
     if rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO {
         let mut ncols: SqlSmallInt = 0;
         if unsafe { SQLNumResultCols(stmt, &mut ncols) } == SQL_SUCCESS {

@@ -3,9 +3,13 @@
 //
 // Tests that require a live SQL Server are gated by ODBCTestConfig::HasConnection().
 
+#include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -50,6 +54,19 @@ protected:
     SQLRETURN ExecDirect(const std::string& sql) {
         SqlTString s = ODBCTestUtils::ToSqlTStr(sql);
         return SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(s.c_str()), SQL_NTS);
+    }
+
+    static void CleanupStatement(SQLHSTMT stmt) {
+        // Do not classify a failed cleanup as a retryable body conflict.
+        auto check = [&](SQLRETURN rc, const char* operation) {
+            if (!SQL_SUCCEEDED(rc)) {
+                std::cerr << operation << " cleanup: "
+                          << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt) << '\n';
+                ADD_FAILURE() << operation << " failed during statement cleanup (rc=" << rc << ")";
+            }
+        };
+        check(SQLCancel(stmt), "SQLCancel");
+        check(SQLFreeHandle(SQL_HANDLE_STMT, stmt), "SQLFreeHandle");
     }
 
     // Bind a narrow (SQL_C_CHAR / varchar) input parameter held in |store|.
@@ -110,14 +127,15 @@ protected:
 };
 
 // SQLExecute on a statement that was never prepared is a sequence error.
-TEST_F(PrepareExecuteLiveTest, ExecuteWithoutPrepareReturnsHy010) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecuteWithoutPrepareReturnsHy010,
+                  odbc_concurrency::kAllModes) {
     SQLRETURN rc = SQLExecute(stmt_);
     EXPECT_EQ(SQL_ERROR, rc);
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "HY010");
 }
 
 // Prepare + execute with no parameters.
-TEST_F(PrepareExecuteLiveTest, PrepareExecuteNoParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, PrepareExecuteNoParams, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT 1"), SQL_HANDLE_STMT, stmt_);
 
     SQLRETURN rc = SQLExecute(stmt_);
@@ -136,7 +154,7 @@ TEST_F(PrepareExecuteLiveTest, PrepareExecuteNoParams) {
 
 // A single character parameter flows through sp_prepare/sp_execute and is
 // returned verbatim.
-TEST_F(PrepareExecuteLiveTest, SingleCharParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, SingleCharParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> value = {'h', 'e', 'l', 'l', 'o', '\0'};
@@ -159,7 +177,8 @@ TEST_F(PrepareExecuteLiveTest, SingleCharParam) {
 // actually carried three parameters, that the streamed one was declared
 // varchar(max), and that its PLP chunks were framed between the two
 // materialized values rather than merely resolving correctly by name.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionInterleavesWithBoundParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionInterleavesWithBoundParams,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? + ? + ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> first = {'a', '\0'};
@@ -200,7 +219,204 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionInterleavesWithBoundParams) {
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, NumericTruncationBeforeDataAtExecutionIsReported) {
+// Benefits-from-mock-tds: the result proves that both bindings reach the
+// correct SQL parameters, but cannot prove the LOB packets are sent before the
+// later integer is supplied. A mock could assert that wire ordering directly.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  DataAtExecutionStreamsBeforeLaterBufferedParameter,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(1024 * 1024, 0xAB);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    for (size_t offset = 0; offset < payload.size(); offset += 8192) {
+        const auto count = std::min<size_t>(8192, payload.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                 static_cast<SQLLEN>(count)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("1048576:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: the result proves SQLExecDirect binds both values
+// correctly, but cannot prove the earlier LOB streams before the later
+// buffered parameter's payload is available.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  ExecDirectStreamsBeforeLaterBufferedParameter,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> payload(1024 * 1024, 0xAB);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA,
+              ExecDirect("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                         "CONVERT(VARCHAR(20), ?) AS v"));
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    for (size_t offset = 0; offset < payload.size(); offset += 8192) {
+        const auto count = std::min<size_t>(8192, payload.size() - offset);
+        ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                 static_cast<SQLLEN>(count)),
+                      SQL_HANDLE_STMT, stmt_);
+    }
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("1048576:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: the app-visible error and reuse prove recovery, but a
+// mock could verify the request withdrawal after the early LOB bytes were sent.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  BufferedConversionFailureAfterStreamingKeepsConnectionUsable,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(20000, 0xAB);
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char invalid_integer[] = "xyz";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(invalid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(SQL_ERROR, SQLParamData(stmt_, &value_ptr));
+    EXPECT_TRUE(ODBCTestUtils::HasDiagState(SQL_HANDLE_STMT, stmt_, "22018"));
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char valid_integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(valid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("20000:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Benefits-from-mock-tds: reuse proves the cancellation drained the request;
+// a mock could assert the withdrawal after the earlier LOB was streamed.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  CancelAtBufferedBoundaryAfterStreamingCanBeReused,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(20), DATALENGTH(?)) + ':' + "
+                          "CONVERT(VARCHAR(20), ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR streamed_token = 0;
+    SQLCHAR buffered_token = 0;
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_BINARY,
+                                   SQL_VARBINARY, 0, 0, &streamed_token, 0,
+                                   &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                   SQL_INTEGER, 10, 0, &buffered_token, 0,
+                                   &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    std::vector<SQLCHAR> payload(20000, 0xAB);
+    SQLPOINTER value_ptr = nullptr;
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    ASSERT_SQL_OK(CancelIdleStatement(), SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&streamed_token, value_ptr);
+    ASSERT_SQL_OK(SQLPutData(stmt_, payload.data(),
+                             static_cast<SQLLEN>(payload.size())),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+    ASSERT_EQ(&buffered_token, value_ptr);
+    const char valid_integer[] = "123";
+    ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(valid_integer), 3),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("20000:123", GetColumnChar(1));
+    EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NumericTruncationBeforeDataAtExecutionIsReported,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(VARCHAR(32), ?) + ':' + ? AS v"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -249,7 +465,8 @@ TEST_F(PrepareExecuteLiveTest, NumericTruncationBeforeDataAtExecutionIsReported)
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, NumericTruncationAfterDataAtExecutionIsNotReported) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NumericTruncationAfterDataAtExecutionIsNotReported,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? + ':' + CONVERT(VARCHAR(32), ?) AS v"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -302,7 +519,8 @@ TEST_F(PrepareExecuteLiveTest, NumericTruncationAfterDataAtExecutionIsNotReporte
 // bind order, as msodbcsql offers them; the RPC opens as soon as no parameter
 // still to be visited needs collecting, so the PLP-capable one bound after it
 // streams rather than being held in memory.
-TEST_F(PrepareExecuteLiveTest, MixedDataAtExecutionPreservesBindOrderAndValues) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, MixedDataAtExecutionPreservesBindOrderAndValues,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS a, ? AS b"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
@@ -378,7 +596,8 @@ TEST_F(PrepareExecuteLiveTest, MixedDataAtExecutionPreservesBindOrderAndValues) 
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionLoopsOverMultipleStreamedParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionLoopsOverMultipleStreamedParams,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? + ? + ? + ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> bound_first = {'p', '\0'};
@@ -457,7 +676,8 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionLoopsOverMultipleStreamedParams) {
 // Benefits-from-mock-tds: the values only prove each execute ran. A mock TDS
 // server could assert the first execute was sp_prepexec and the next two were
 // sp_execute against the same handle, which is the actual claim here.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionKeepsStatementPreparedAcrossExecutes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionKeepsStatementPreparedAcrossExecutes,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> buffer(16, 0);
@@ -516,7 +736,8 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionKeepsStatementPreparedAcrossExecut
 //
 // Executed twice: the first call prepares (sp_prepexec), only the second runs
 // against the cached handle, which is the case under test.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionKeepsParamOrderOnCachedPlan) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionKeepsParamOrderOnCachedPlan,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? + ? + ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     char first[] = "A";
@@ -565,7 +786,7 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionKeepsParamOrderOnCachedPlan) {
 // A mock TDS server could assert the parameter was declared varbinary(max) and
 // that both chunks were emitted as separate PLP chunk headers under an
 // unknown-length opener, rather than coalesced into one.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionBinaryParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionBinaryParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CONVERT(varchar(20), ?, 2) AS v"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -603,7 +824,8 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionBinaryParam) {
 // RPC is retracted at the protocol level, so the connection survives and the
 // statement can simply be executed again -- see `cancel_streamed_write` in
 // mssql-tds.
-TEST_F(PrepareExecuteLiveTest, SQLCancelAbandonsDataAtExecutionSequence) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, SQLCancelAbandonsDataAtExecutionSequence,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
@@ -648,7 +870,8 @@ TEST_F(PrepareExecuteLiveTest, SQLCancelAbandonsDataAtExecutionSequence) {
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, SQLCancelAbandonsDeferredDataAtExecutionSequence) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, SQLCancelAbandonsDeferredDataAtExecutionSequence,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
@@ -684,7 +907,8 @@ TEST_F(PrepareExecuteLiveTest, SQLCancelAbandonsDeferredDataAtExecutionSequence)
 // retraction: msodbcsql takes BATCHCTX::Cancel's STATE_BATCH_PARTIALCMDSENT arm
 // and this driver takes `cancel_streamed_write`. The test above cancels after
 // seven bytes, which never leave the local buffer. AB#47687.
-TEST_F(PrepareExecuteLiveTest, SQLCancelAfterAFlushRetractsTheRequest) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, SQLCancelAfterAFlushRetractsTheRequest,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
@@ -726,13 +950,137 @@ TEST_F(PrepareExecuteLiveTest, SQLCancelAfterAFlushRetractsTheRequest) {
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
+// Benefits-from-mock-tds: values and reuse cannot prove superseded handles were
+// released. The prepared-stream ownership unit tests check the unprepare RPC.
+ODBC_TEST_F(PrepareExecuteLiveTest, RebindAfterCancelledStreamReleasesPriorHandle) {
+    SQLTCHAR driver_version[64] = {};
+    ASSERT_SQL_OK(SQLGetInfo(dbc_, SQL_DRIVER_VER, driver_version,
+                            sizeof(driver_version), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    RecordProperty("driver_version", ODBCTestUtils::ToNarrow(driver_version));
+    ASSERT_SQL_OK(ExecDirect("CREATE TABLE #stream_rebind (v varchar(max))"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(Prepare("INSERT INTO #stream_rebind VALUES (?)"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLHSTMT probe = AllocStmt();
+    ASSERT_NE(nullptr, probe);
+
+    std::string payload(65537, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>('!' + (i * 31 + i / 97) % 90);
+    }
+    SQLUINTEGER packet_size = 0;
+    ASSERT_SQL_OK(SQLGetConnectAttr(dbc_, SQL_ATTR_PACKET_SIZE, &packet_size,
+                                   sizeof(packet_size), nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+    ASSERT_GT(packet_size, 0u);
+    ASSERT_GT(payload.size(), packet_size) << "cancel must follow a packet flush";
+
+    SQLCHAR token = 0;
+    SQLLEN indicator = SQL_DATA_AT_EXEC;
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        SCOPED_TRACE(cycle);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                      SQL_VARCHAR, 0, 0, &token, 0, &indicator),
+                      SQL_HANDLE_STMT, stmt_);
+        for (bool cancel : {true, false}) {
+            SCOPED_TRACE(cancel);
+            SQLPOINTER value_ptr = nullptr;
+            ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &value_ptr));
+            ASSERT_EQ(&token, value_ptr);
+            for (size_t offset = 0; offset < payload.size(); offset += 8191) {
+                const size_t length = (std::min)(size_t{8191}, payload.size() - offset);
+                ASSERT_SQL_OK(SQLPutData(stmt_, payload.data() + offset,
+                                        static_cast<SQLLEN>(length)),
+                              SQL_HANDLE_STMT, stmt_);
+            }
+            if (cancel) {
+                ASSERT_SQL_OK(SQLCancel(stmt_), SQL_HANDLE_STMT, stmt_);
+            } else {
+                ASSERT_SQL_OK(SQLParamData(stmt_, &value_ptr), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            }
+
+            SqlTString query = ODBCTestUtils::ToSqlTStr("SELECT v FROM #stream_rebind");
+            ASSERT_SQL_OK(SQLExecDirect(probe, const_cast<SQLTCHAR*>(query.c_str()), SQL_NTS),
+                          SQL_HANDLE_STMT, probe);
+            if (!cancel) {
+                ASSERT_SQL_OK(SQLFetch(probe), SQL_HANDLE_STMT, probe);
+                std::string actual;
+                for (;;) {
+                    char chunk[4096] = {};
+                    SQLLEN length = 0;
+                    SQLRETURN rc = SQLGetData(probe, 1, SQL_C_CHAR, chunk,
+                                              sizeof(chunk), &length);
+                    if (rc == SQL_NO_DATA) break;
+                    ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, probe);
+                    actual.append(chunk);
+                    ASSERT_LE(actual.size(), payload.size());
+                    if (rc == SQL_SUCCESS) break;
+                    ASSERT_NE('\0', chunk[0]) << "partial read must make progress";
+                }
+                ASSERT_EQ(payload, actual);
+            }
+            ASSERT_EQ(SQL_NO_DATA, SQLFetch(probe));
+            ASSERT_SQL_OK(SQLFreeStmt(probe, SQL_CLOSE), SQL_HANDLE_STMT, probe);
+        }
+        SqlTString truncate = ODBCTestUtils::ToSqlTStr("TRUNCATE TABLE #stream_rebind");
+        ASSERT_SQL_OK(SQLExecDirect(probe, const_cast<SQLTCHAR*>(truncate.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, probe);
+        ASSERT_SQL_OK(SQLFreeStmt(probe, SQL_CLOSE), SQL_HANDLE_STMT, probe);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// Benefits-from-mock-tds: the shared TDS ownership tests check actual release;
+// this pins the deferred SQLParamData caller's plan restoration across rebinds.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, RebindAfterDeferredStreamReleasesPriorHandle,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT ? + ? AS v"), SQL_HANDLE_STMT, stmt_);
+    SQLCHAR buffered_token = 0, streamed_token = 0;
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC, streamed_ind = SQL_DATA_AT_EXEC;
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        SCOPED_TRACE(cycle);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                      SQL_CHAR, 4, 0, &buffered_token, 0, &buffered_ind),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+                                      SQL_VARCHAR, 0, 0, &streamed_token, 0, &streamed_ind),
+                      SQL_HANDLE_STMT, stmt_);
+        for (bool cancel : {true, false}) {
+            SCOPED_TRACE(cancel);
+            SQLPOINTER token = nullptr;
+            ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_));
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
+            ASSERT_EQ(&buffered_token, token);
+            char buffered[] = "head";
+            ASSERT_SQL_OK(SQLPutData(stmt_, buffered, 4), SQL_HANDLE_STMT, stmt_);
+            ASSERT_EQ(SQL_NEED_DATA, SQLParamData(stmt_, &token));
+            ASSERT_EQ(&streamed_token, token);
+            char streamed[] = "tail";
+            ASSERT_SQL_OK(SQLPutData(stmt_, streamed, 4), SQL_HANDLE_STMT, stmt_);
+            if (cancel) {
+                ASSERT_SQL_OK(SQLCancel(stmt_), SQL_HANDLE_STMT, stmt_);
+            } else {
+                ASSERT_SQL_OK(SQLParamData(stmt_, &token), SQL_HANDLE_STMT, stmt_);
+                ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+                ASSERT_EQ("headtail", GetColumnChar(1));
+                ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+            }
+        }
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
 // A data-at-execution parameter may resolve to NULL: the first SQLPutData
 // carries SQL_NULL_DATA and no chunks follow, so the driver emits PLP_NULL.
 // Benefits-from-mock-tds: COALESCE only proves the server saw *a* NULL. A mock
 // TDS server could assert the parameter was serialized as PLP_NULL rather than
 // as an unknown-length opener with an immediate terminator, which is the
 // distinction this test cannot draw.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionNullParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionNullParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT COALESCE(?, 'was-null') AS v"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -758,7 +1106,8 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionNullParam) {
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, BufferedNullPrecedesAStreamedValue) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, BufferedNullPrecedesAStreamedValue,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT COALESCE(CONVERT(VARCHAR(16), ?), 'was-null')"
                           " + '/' + ? AS v"),
                   SQL_HANDLE_STMT, stmt_);
@@ -797,7 +1146,8 @@ TEST_F(PrepareExecuteLiveTest, BufferedNullPrecedesAStreamedValue) {
 
 // A parameter marked NULL cannot then receive value bytes: PLP_NULL is already
 // committed for it, so the chunk has nowhere to go.
-TEST_F(PrepareExecuteLiveTest, DataAtExecutionChunkAfterNullReturnsHY020) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionChunkAfterNullReturnsHY020,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
@@ -843,7 +1193,8 @@ TEST_F(PrepareExecuteLiveTest, DataAtExecutionChunkAfterNullReturnsHY020) {
 // Unlike SQLExecute this runs ad-hoc sp_executesql with no prepared plan, which
 // is the case SQLParamData has to complete without one. Two streamed parameters
 // so the SQLParamData loop actually iterates on this path as well.
-TEST_F(PrepareExecuteLiveTest, ExecDirectDataAtExecutionInterleavesWithBoundParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectDataAtExecutionInterleavesWithBoundParams,
+                  odbc_concurrency::kAllModes) {
     std::vector<SQLCHAR> bound_first = {'a', '\0'};
     std::vector<SQLCHAR> bound_second = {'c', '\0'};
     SQLLEN bound_first_ind = SQL_NTS;
@@ -904,7 +1255,9 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectDataAtExecutionInterleavesWithBoundPara
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, ExecDirectNumericTruncationBeforeDataAtExecutionIsReported) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  ExecDirectNumericTruncationBeforeDataAtExecutionIsReported,
+                  odbc_concurrency::kAllModes) {
     SQL_NUMERIC_STRUCT numeric = {};
     numeric.precision = 3;
     numeric.scale = 2;
@@ -946,7 +1299,9 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectNumericTruncationBeforeDataAtExecutionI
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-TEST_F(PrepareExecuteLiveTest, ExecDirectNumericTruncationAfterDataAtExecutionIsNotReported) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  ExecDirectNumericTruncationAfterDataAtExecutionIsNotReported,
+                  odbc_concurrency::kAllModes) {
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLCHAR streamed_token = 0;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -984,7 +1339,8 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectNumericTruncationAfterDataAtExecutionIs
 // Completing a direct-execution streaming sequence must leave the statement
 // reusable. SQLParamData restores the prepared plan it parked, which is absent
 // here -- a statement wrongly left marked prepared or busy would fail this.
-TEST_F(PrepareExecuteLiveTest, ExecDirectDataAtExecutionStatementIsReusable) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectDataAtExecutionStatementIsReusable,
+                  odbc_concurrency::kAllModes) {
     SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
     SQLCHAR streamed_token = 0;
     ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -1017,7 +1373,8 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectDataAtExecutionStatementIsReusable) {
 // In the Need Data state only SQLPutData / SQLParamData / SQLCancel are legal,
 // so a second SQLExecDirect is a sequence error rather than the cursor-state
 // error a merely-busy statement gets.
-TEST_F(PrepareExecuteLiveTest, ExecDirectDuringNeedDataReturnsHY010) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectDuringNeedDataReturnsHY010,
+                  odbc_concurrency::kAllModes) {
     // Deliberate divergence, not a driver-death workaround: msodbcsql parks the
     // half-written RPC under STMT_ST_EXECSTARTED (sqlccmd.cpp:1701), and
     // SQLExecDirectW tests that bit in the same branch as an open cursor
@@ -1051,7 +1408,8 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectDuringNeedDataReturnsHY010) {
 //
 // msodbcsql has always supported this pairing, so the parity run is no longer
 // skipped here.
-TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodes,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN ind = SQL_DATA_AT_EXEC;
@@ -1098,7 +1456,9 @@ TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstWideSqlTypeDataAtExecutionTrans
 // aborted before the actual units were logged. Either way the parity run
 // compares outcomes, not cause, so this divergence has to opt out rather
 // than turn the build red.
-TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodesASplitCharacter) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest,
+                  NarrowCTypeAgainstWideSqlTypeDataAtExecutionTranscodesASplitCharacter,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1146,7 +1506,8 @@ TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstWideSqlTypeDataAtExecutionTrans
 // collation-correct narrow encoding in one test: the narrow-to-wide
 // direction above produces wide UTF-16LE output, which never touches
 // collation encoding at all, so it cannot cover that half of the fix.
-TEST_F(PrepareExecuteLiveTest, WideCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, WideCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN ind = SQL_DATA_AT_EXEC;
@@ -1204,7 +1565,8 @@ TEST_F(PrepareExecuteLiveTest, WideCTypeAgainstNarrowSqlTypeDataAtExecutionTrans
 // convention, which the materialized path already follows; it is not specific
 // to the streamed path this test covers. Only visible under a non-UTF8
 // collation -- under a UTF8 one, transcode and passthrough are byte-identical.
-TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NarrowCTypeAgainstNarrowSqlTypeDataAtExecutionTranscodes,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1260,7 +1622,8 @@ TEST_F(PrepareExecuteLiveTest, NarrowCTypeAgainstNarrowSqlTypeDataAtExecutionTra
 // with HY019. Its ValidatePutDataLength does raise IDS_HY_019 from an
 // IsFixedSqlType arm, but SQL_INTEGER does not reach that arm at runtime --
 // probed rather than inferred from the source.)
-TEST_F(PrepareExecuteLiveTest, CrossFamilyDataAtExecutionConvertsToInteger) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, CrossFamilyDataAtExecutionConvertsToInteger,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? + 1"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN ind = SQL_DATA_AT_EXEC;
@@ -1295,15 +1658,13 @@ TEST_F(PrepareExecuteLiveTest, CrossFamilyDataAtExecutionConvertsToInteger) {
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
 }
 
-// The same-family long pairing still streams. Its placeholder is varchar(max),
-// which is also what the materialized path now declares for SQL_LONGVARCHAR
-// until text/ntext can be sent (AB#47592), so the two agree.
+// The legacy declaration does not change the PLP/MAX framing used for DAE.
 //
 // ColumnSize must be a real length: 0 is the `max` sentinel for SQL_VARCHAR but
 // invalid for the long types on both drivers (HY104), as
-// ZeroColumnSizeIsRejectedForFixedLengthCharTypes pins. The streamed path does
-// not enforce it either way (AB#47590).
-TEST_F(PrepareExecuteLiveTest, LongVarcharDataAtExecutionStreams) {
+// ZeroColumnSizeIsRejectedForFixedLengthCharTypes pins.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, LongVarcharDataAtExecutionStreams,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLLEN ind = SQL_DATA_AT_EXEC;
@@ -1327,7 +1688,7 @@ TEST_F(PrepareExecuteLiveTest, LongVarcharDataAtExecutionStreams) {
 }
 
 // A wide-character parameter binds as nvarchar and round-trips.
-TEST_F(PrepareExecuteLiveTest, WideCharParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, WideCharParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     // UTF-16 "wide" + NUL terminator.
@@ -1347,7 +1708,8 @@ TEST_F(PrepareExecuteLiveTest, WideCharParam) {
 // A wide-char parameter bound with an explicit byte-length indicator (not
 // SQL_NTS) sends exactly that many bytes. The indicator is a byte count per the
 // ODBC spec, so 8 bytes == 4 UTF-16 units.
-TEST_F(PrepareExecuteLiveTest, ExplicitLengthWideCharParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExplicitLengthWideCharParam,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     // "wider" (no NUL) with an indicated length of 8 bytes → only "wide".
@@ -1371,7 +1733,8 @@ TEST_F(PrepareExecuteLiveTest, ExplicitLengthWideCharParam) {
 // Benefits-from-mock-tds: a mock TDS server could assert the RPC parameter was
 // declared varchar with a single-byte payload; the round-tripped text alone
 // cannot show which C type the driver resolved.
-TEST_F(PrepareExecuteLiveTest, DefaultCTypeNarrowCharParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DefaultCTypeNarrowCharParam,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> value = {'p', 'l', 'a', 'i', 'n', '\0'};
@@ -1396,7 +1759,7 @@ TEST_F(PrepareExecuteLiveTest, DefaultCTypeNarrowCharParam) {
 // Benefits-from-mock-tds: a mock TDS server could assert the RPC parameter was
 // declared nvarchar carrying the full UTF-16 payload, which is the deviation
 // itself; the round-tripped ASCII text alone cannot show it.
-TEST_F(PrepareExecuteLiveTest, DefaultCTypeWideCharParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DefaultCTypeWideCharParam, odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
 
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1420,7 +1783,7 @@ TEST_F(PrepareExecuteLiveTest, DefaultCTypeWideCharParam) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert @P1 is declared an
 // integer rather than nvarchar(max); SQL Server implicit-converts either way.
-TEST_F(PrepareExecuteLiveTest, DefaultCTypeIntegerParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DefaultCTypeIntegerParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLINTEGER value = 42;
@@ -1443,7 +1806,8 @@ TEST_F(PrepareExecuteLiveTest, DefaultCTypeIntegerParam) {
 // Benefits-from-mock-tds: a mock TDS server could assert the declared type
 // actually changes across the four binds; the round-tripped text is "7" for all
 // of them, and for the pre-P3 nvarchar(max) behaviour too.
-TEST_F(PrepareExecuteLiveTest, IntegerParamAcceptsEveryIntegerTargetType) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, IntegerParamAcceptsEveryIntegerTargetType,
+                  odbc_concurrency::kAllModes) {
     const SQLSMALLINT sql_types[] = {SQL_TINYINT, SQL_SMALLINT, SQL_INTEGER, SQL_BIGINT};
     for (SQLSMALLINT sql_type : sql_types) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1464,7 +1828,8 @@ TEST_F(PrepareExecuteLiveTest, IntegerParamAcceptsEveryIntegerTargetType) {
 
 // A value the target type cannot hold is a conversion error at execute, not a
 // silently wrapped wire value: 300 does not fit tinyint.
-TEST_F(PrepareExecuteLiveTest, IntegerParamOutOfRangeForTargetIs22003) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, IntegerParamOutOfRangeForTargetIs22003,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLINTEGER value = 300;
@@ -1481,7 +1846,8 @@ TEST_F(PrepareExecuteLiveTest, IntegerParamOutOfRangeForTargetIs22003) {
 // HYC00 ("optional feature not implemented") rather than a conversion failure.
 // msodbcsql's IsValidSqlType returns IDS_S1_C00 for the whole interval range
 // before IsValidSQLConversion is reached, so both drivers agree here.
-TEST_F(PrepareExecuteLiveTest, IntervalSqlTypeIsRejectedWithHyc00) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, IntervalSqlTypeIsRejectedWithHyc00,
+                  odbc_concurrency::kAllModes) {
     SQL_INTERVAL_STRUCT value = {};
     SQLLEN ind = 0;
     SQLRETURN rc = SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_DEFAULT,
@@ -1498,7 +1864,8 @@ TEST_F(PrepareExecuteLiveTest, IntervalSqlTypeIsRejectedWithHyc00) {
 // Benefits-from-mock-tds: a mock TDS server could assert the typed NULL carries
 // the ParameterType's TYPE_INFO; a fetched NULL looks the same whatever it was
 // declared as.
-TEST_F(PrepareExecuteLiveTest, ExplicitIntegerParamAcceptsNull) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExplicitIntegerParamAcceptsNull,
+                  odbc_concurrency::kAllModes) {
     const SQLSMALLINT sql_types[] = {SQL_TINYINT, SQL_SMALLINT, SQL_INTEGER, SQL_BIGINT};
     for (SQLSMALLINT sql_type : sql_types) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1526,7 +1893,8 @@ TEST_F(PrepareExecuteLiveTest, ExplicitIntegerParamAcceptsNull) {
 //
 // Benefits-from-mock-tds: as above - only a mock server can show the two
 // spellings produce the same declaration.
-TEST_F(PrepareExecuteLiveTest, DefaultCTypeIntegerParamAcceptsNull) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DefaultCTypeIntegerParamAcceptsNull,
+                  odbc_concurrency::kAllModes) {
     const SQLSMALLINT sql_types[] = {SQL_TINYINT, SQL_SMALLINT, SQL_INTEGER, SQL_BIGINT};
     for (SQLSMALLINT sql_type : sql_types) {
         ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1551,7 +1919,8 @@ TEST_F(PrepareExecuteLiveTest, DefaultCTypeIntegerParamAcceptsNull) {
 // ODBC never promises an aligned application buffer, so the driver reads
 // parameter values unaligned. Binding from an odd offset is the only test that
 // would fault if that ever regressed to an aligned load.
-TEST_F(PrepareExecuteLiveTest, UnalignedIntegerParamBufferIsRead) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, UnalignedIntegerParamBufferIsRead,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     alignas(8) unsigned char backing[16] = {0};
@@ -1579,7 +1948,8 @@ TEST_F(PrepareExecuteLiveTest, UnalignedIntegerParamBufferIsRead) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert the smallint payload
 // on the wire, rather than inferring it from the rendered text.
-TEST_F(PrepareExecuteLiveTest, TinyintCTypeIsSignedButUtinyintIsNot) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, TinyintCTypeIsSignedButUtinyintIsNot,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT c_type;
         const char* expected;
@@ -1612,7 +1982,8 @@ TEST_F(PrepareExecuteLiveTest, TinyintCTypeIsSignedButUtinyintIsNot) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert the declared tinyint
 // payload on the wire, rather than inferring it from the rendered text.
-TEST_F(PrepareExecuteLiveTest, TinyintCTypeIsUnsignedAgainstTinyintParameter) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, TinyintCTypeIsUnsignedAgainstTinyintParameter,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     unsigned char raw = 0xFF;
@@ -1632,7 +2003,8 @@ TEST_F(PrepareExecuteLiveTest, TinyintCTypeIsUnsignedAgainstTinyintParameter) {
 // SQL_C_TINYINT rather than range-checked as signed. msodbcsql never even
 // reaches its converter here - sqlcdata.cpp maps the tinyint column to
 // SQL_C_UTINYINT and clears fConvNeeded - so the byte arrives intact.
-TEST_F(PrepareExecuteLiveTest, TinyintColumnAbove127FetchesIntoTinyintCType) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, TinyintColumnAbove127FetchesIntoTinyintCType,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CAST(200 AS tinyint) AS v"), SQL_HANDLE_STMT,
                   stmt_);
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1653,7 +2025,8 @@ TEST_F(PrepareExecuteLiveTest, TinyintColumnAbove127FetchesIntoTinyintCType) {
 // SQL_PREC_UNLIMITED is 0, so a fixed-length declaration cannot use it - but the
 // variable-length types read 0 as the `max` spelling and accept it. The error is
 // HY104 at bind, not at execute, and it applies whether or not the value is NULL.
-TEST_F(PrepareExecuteLiveTest, ZeroColumnSizeIsRejectedForFixedLengthCharTypes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ZeroColumnSizeIsRejectedForFixedLengthCharTypes,
+                  odbc_concurrency::kAllModes) {
     struct Case {
         SQLSMALLINT c_type;
         SQLSMALLINT sql_type;
@@ -1685,7 +2058,8 @@ TEST_F(PrepareExecuteLiveTest, ZeroColumnSizeIsRejectedForFixedLengthCharTypes) 
 
 // SQL_C_UBIGINT is the one C type whose range exceeds every SQL Server integer
 // target, so a value above i64::MAX is 22003 rather than a wrapped negative.
-TEST_F(PrepareExecuteLiveTest, UbigintAboveBigintMaxIs22003) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, UbigintAboveBigintMaxIs22003,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLUBIGINT value = 9223372036854775808ULL;  // i64::MAX + 1
@@ -1703,7 +2077,8 @@ TEST_F(PrepareExecuteLiveTest, UbigintAboveBigintMaxIs22003) {
 // consults the indicator only for non-fixed C types (`!IsFixedCType(...) &&
 // cbValue > 0`, sqlccmd.cpp:4128 and :4539) and likewise overrides BufferLength
 // for them at bind (sqlcdesc.cpp:2507).
-TEST_F(PrepareExecuteLiveTest, StrayIndicatorIsIgnoredForFixedWidthCTypes) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, StrayIndicatorIsIgnoredForFixedWidthCTypes,
+                  odbc_concurrency::kAllModes) {
     // -7 is HY090 on a character binding and ignored here; 999 would overread a
     // 4-byte buffer if it were ever honoured as a length.
     for (SQLLEN stray : {static_cast<SQLLEN>(-7), static_cast<SQLLEN>(0),
@@ -1727,7 +2102,8 @@ TEST_F(PrepareExecuteLiveTest, StrayIndicatorIsIgnoredForFixedWidthCTypes) {
 // SQLBindParameter: "If StrLen_or_IndPtr is a null pointer, the driver assumes
 // that all input parameter values are non-NULL and that character and binary
 // data is null-terminated." So this is SQL_NTS, not a NULL parameter.
-TEST_F(PrepareExecuteLiveTest, NullIndicatorPointerMeansNullTerminated) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NullIndicatorPointerMeansNullTerminated,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> value = {'a', 'b', 'c', '\0'};
@@ -1744,7 +2120,7 @@ TEST_F(PrepareExecuteLiveTest, NullIndicatorPointerMeansNullTerminated) {
 }
 
 // A NULL-indicator parameter produces a SQL NULL result.
-TEST_F(PrepareExecuteLiveTest, NullParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, NullParam, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> value = {'i', 'g', 'n', 'o', 'r', 'e', 'd', '\0'};
@@ -1763,7 +2139,7 @@ TEST_F(PrepareExecuteLiveTest, NullParam) {
 
 // Multiple parameters are bound in order and substituted positionally,
 // including a NULL-indicator parameter mixed in with non-NULL ones.
-TEST_F(PrepareExecuteLiveTest, MultipleParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, MultipleParams, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CAST(? AS INT) + CAST(? AS INT) AS s, ? AS n"),
                   SQL_HANDLE_STMT, stmt_);
 
@@ -1787,7 +2163,7 @@ TEST_F(PrepareExecuteLiveTest, MultipleParams) {
 }
 
 // A parameter used in a WHERE clause filters rows correctly.
-TEST_F(PrepareExecuteLiveTest, ParamInWhereClause) {
+ODBC_TEST_F(PrepareExecuteLiveTest, ParamInWhereClause) {
     ExecDirect("CREATE TABLE #people (id INT, name VARCHAR(50))");
     ExecDirect("INSERT INTO #people VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')");
 
@@ -1809,7 +2185,7 @@ TEST_F(PrepareExecuteLiveTest, ParamInWhereClause) {
 // Re-executing a prepared statement with a changed parameter buffer reuses the
 // cached server handle (sp_execute) and reflects the new value. The buffer is
 // read by reference at each SQLExecute.
-TEST_F(PrepareExecuteLiveTest, ReExecuteWithNewParamValue) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ReExecuteWithNewParamValue, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     // Fixed-capacity buffer so its address is stable across re-execute — the
@@ -1837,7 +2213,7 @@ TEST_F(PrepareExecuteLiveTest, ReExecuteWithNewParamValue) {
 // Prepare once, execute many times with different parameter values. The plan is
 // prepared on the first execute (sp_prepexec) and reused via sp_execute on every
 // subsequent call; the bound buffer is re-read by reference each time.
-TEST_F(PrepareExecuteLiveTest, PrepareOnceExecuteMany) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, PrepareOnceExecuteMany, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT CAST(? AS INT) * 2 AS v"), SQL_HANDLE_STMT, stmt_);
 
     // Fixed-capacity buffer bound once; its address must stay stable across the
@@ -1869,7 +2245,8 @@ TEST_F(PrepareExecuteLiveTest, PrepareOnceExecuteMany) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert sp_unprepare +
 // sp_prepexec actually fired, which the returned value alone cannot.
-TEST_F(PrepareExecuteLiveTest, RebindReleasesPriorHandleAndReprepares) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, RebindReleasesPriorHandleAndReprepares,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> first = {'f', 'i', 'r', 's', 't', '\0'};
@@ -1898,7 +2275,8 @@ TEST_F(PrepareExecuteLiveTest, RebindReleasesPriorHandleAndReprepares) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert the prior handle's
 // sp_unprepare / piggybacked @handle drop actually fired.
-TEST_F(PrepareExecuteLiveTest, ReprepareReleasesPriorHandle) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ReprepareReleasesPriorHandle,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT 1 AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -1922,19 +2300,29 @@ TEST_F(PrepareExecuteLiveTest, ReprepareReleasesPriorHandle) {
 //
 // Benefits-from-mock-tds: a mock TDS server could assert the drain + sp_unprepare
 // RPCs fired, not just the healthy-connection outcome.
-TEST_F(PrepareExecuteLiveTest, FreeWithOpenCursorReleasesHandleAndKeepsConnection) {
+//
+// Calls on the private statement carry its diagnostic, so in /SharedDbc a busy
+// connection is retried rather than failed.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, FreeWithOpenCursorReleasesHandleAndKeepsConnection,
+                  odbc_concurrency::kAllModes) {
     SQLHSTMT s = SQL_NULL_HSTMT;
     ASSERT_EQ(SQL_SUCCESS, SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &s));
+    std::unique_ptr<void, decltype(&CleanupStatement)> cleanup(s, CleanupStatement);
 
     SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT 7 AS v");
     ASSERT_EQ(SQL_SUCCESS,
-              SQLPrepare(s, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
-    ASSERT_EQ(SQL_SUCCESS, SQLExecute(s));
+              SQLPrepare(s, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
+    ASSERT_EQ(SQL_SUCCESS, SQLExecute(s))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
     // Fetch a row but deliberately leave the cursor open.
-    ASSERT_EQ(SQL_SUCCESS, SQLFetch(s));
+    ASSERT_EQ(SQL_SUCCESS, SQLFetch(s))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
 
     // Free with the cursor still open — the driver must drain + unprepare.
-    ASSERT_EQ(SQL_SUCCESS, SQLFreeHandle(SQL_HANDLE_STMT, s));
+    const SQLRETURN freed = SQLFreeHandle(SQL_HANDLE_STMT, s);
+    if (SQL_SUCCEEDED(freed)) cleanup.release();
+    ASSERT_EQ(SQL_SUCCESS, freed);
 
     // The connection is still healthy: a fresh statement executes normally.
     ASSERT_SQL_OK(Prepare("SELECT 8 AS v"), SQL_HANDLE_STMT, stmt_);
@@ -1960,17 +2348,23 @@ TEST_F(PrepareExecuteLiveTest, FreeWithOpenCursorReleasesHandleAndKeepsConnectio
 // Benefits-from-mock-tds: a mock TDS server could assert the half-written RPC
 // was retracted (attention or IGNORE) rather than left dangling, which the
 // healthy-connection outcome only implies.
-TEST_F(PrepareExecuteLiveTest,
-       FreeStatementMidDataAtExecutionIsRejectedUntilCancelled) {
+//
+// Calls on the private statement carry its diagnostic, so in /SharedDbc a busy
+// connection is retried rather than failed.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, FreeStatementMidDataAtExecutionIsRejectedUntilCancelled,
+                  odbc_concurrency::kAllModes) {
+    std::vector<SQLCHAR> buffer(16, 0);
+    SQLLEN ind = SQL_DATA_AT_EXEC;
     SQLHSTMT s = SQL_NULL_HSTMT;
     ASSERT_EQ(SQL_SUCCESS, SQLAllocHandle(SQL_HANDLE_STMT, dbc_, &s));
 
+    // Destroy the statement before its bound storage, including on a busy retry.
+    std::unique_ptr<void, decltype(&CleanupStatement)> cleanup(s, CleanupStatement);
     SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT ? AS v");
     ASSERT_EQ(SQL_SUCCESS,
-              SQLPrepare(s, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS));
+              SQLPrepare(s, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
 
-    std::vector<SQLCHAR> buffer(16, 0);
-    SQLLEN ind = SQL_DATA_AT_EXEC;
     ASSERT_EQ(SQL_SUCCESS,
               SQLBindParameter(s, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
                                0, 0, buffer.data(),
@@ -1979,19 +2373,26 @@ TEST_F(PrepareExecuteLiveTest,
     // Suspend the statement mid-sequence: the client is parked and the first
     // chunk is already on the wire, so the request is half-written.
     SQLPOINTER value_ptr = nullptr;
-    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(s));
-    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(s, &value_ptr));
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(s))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
+    ASSERT_EQ(SQL_NEED_DATA, SQLParamData(s, &value_ptr))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
     const char chunk[] = "partial";
-    ASSERT_EQ(SQL_SUCCESS, SQLPutData(s, const_cast<char*>(chunk), 7));
+    ASSERT_EQ(SQL_SUCCESS, SQLPutData(s, const_cast<char*>(chunk), 7))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, s);
 
     // Free without ever completing the sequence: rejected, handle still valid.
-    EXPECT_EQ(SQL_ERROR, SQLFreeHandle(SQL_HANDLE_STMT, s));
+    const SQLRETURN refused = SQLFreeHandle(SQL_HANDLE_STMT, s);
+    if (SQL_SUCCEEDED(refused)) cleanup.release();
+    ASSERT_EQ(SQL_ERROR, refused);
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, s, "HY010");
 
     // SQLCancel unwinds the parked sequence and returns the client, so the
     // statement is now an ordinary idle handle that frees cleanly.
     ASSERT_SQL_OK(SQLCancel(s), SQL_HANDLE_STMT, s);
-    ASSERT_EQ(SQL_SUCCESS, SQLFreeHandle(SQL_HANDLE_STMT, s));
+    const SQLRETURN freed = SQLFreeHandle(SQL_HANDLE_STMT, s);
+    if (SQL_SUCCEEDED(freed)) cleanup.release();
+    ASSERT_EQ(SQL_SUCCESS, freed);
 
     // The connection is still healthy: a fresh statement executes normally.
     ASSERT_SQL_OK(Prepare("SELECT 9 AS v"), SQL_HANDLE_STMT, stmt_);
@@ -2002,7 +2403,8 @@ TEST_F(PrepareExecuteLiveTest,
 }
 
 // A '?' inside a string literal is not a parameter marker.
-TEST_F(PrepareExecuteLiveTest, LiteralQuestionMarkIsNotAParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, LiteralQuestionMarkIsNotAParam,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT '?' AS v"), SQL_HANDLE_STMT, stmt_);
 
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -2014,7 +2416,8 @@ TEST_F(PrepareExecuteLiveTest, LiteralQuestionMarkIsNotAParam) {
 
 // Re-executing while the cursor is still open is a cursor-state error, but the
 // same statement re-executes cleanly once the cursor is closed.
-TEST_F(PrepareExecuteLiveTest, ReExecuteWhileCursorOpenReturns24000) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ReExecuteWhileCursorOpenReturns24000,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT 1"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
     // Fetch a row so the cursor is firmly open in the DM's state machine.
@@ -2036,7 +2439,7 @@ TEST_F(PrepareExecuteLiveTest, ReExecuteWhileCursorOpenReturns24000) {
 
 // SQLExecDirect with a bound parameter executes directly (sp_executesql) and
 // substitutes the value, with no persistent prepared handle.
-TEST_F(PrepareExecuteLiveTest, ExecDirectWithParam) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectWithParam, odbc_concurrency::kAllModes) {
     std::vector<SQLCHAR> value = {'d', 'i', 'r', 'e', 'c', 't', '\0'};
     SQLLEN ind = SQL_NTS;
     ASSERT_SQL_OK(BindChar(1, value, ind), SQL_HANDLE_STMT, stmt_);
@@ -2051,7 +2454,8 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectWithParam) {
 
 // SQLExecDirect substitutes multiple bound parameters positionally, including a
 // NULL-indicator parameter.
-TEST_F(PrepareExecuteLiveTest, ExecDirectWithMultipleParams) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectWithMultipleParams,
+                  odbc_concurrency::kAllModes) {
     std::vector<SQLCHAR> a = {'5', '\0'};
     std::vector<SQLCHAR> b = {'6', '\0'};
     std::vector<SQLCHAR> c = {'i', 'g', 'n', 'o', 'r', 'e', 'd', '\0'};
@@ -2075,7 +2479,8 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectWithMultipleParams) {
 }
 
 // SQLExecDirect with a marker but no bound parameter fails with 07002.
-TEST_F(PrepareExecuteLiveTest, ExecDirectUnboundMarkerReturns07002) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectUnboundMarkerReturns07002,
+                  odbc_concurrency::kAllModes) {
     SqlTString sql = ODBCTestUtils::ToSqlTStr("SELECT ? AS v");
     SQLRETURN rc = SQLExecDirect(stmt_, const_cast<SQLTCHAR*>(sql.c_str()), SQL_NTS);
     EXPECT_EQ(SQL_ERROR, rc);
@@ -2083,7 +2488,7 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectUnboundMarkerReturns07002) {
 }
 
 // A prepared statement with an unbound marker fails at execute time.
-TEST_F(PrepareExecuteLiveTest, UnboundMarkerReturns07002) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, UnboundMarkerReturns07002, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     SQLRETURN rc = SQLExecute(stmt_);
@@ -2092,7 +2497,7 @@ TEST_F(PrepareExecuteLiveTest, UnboundMarkerReturns07002) {
 }
 
 // SQL_RESET_PARAMS drops bindings; a subsequent execute sees an unbound marker.
-TEST_F(PrepareExecuteLiveTest, ResetParamsClearsBindings) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ResetParamsClearsBindings, odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
 
     std::vector<SQLCHAR> value = {'x', '\0'};
@@ -2107,7 +2512,8 @@ TEST_F(PrepareExecuteLiveTest, ResetParamsClearsBindings) {
 }
 
 // ParameterNumber 0 is invalid.
-TEST_F(PrepareExecuteLiveTest, BindParameterNumberZeroReturns07009) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, BindParameterNumberZeroReturns07009,
+                  odbc_concurrency::kAllModes) {
     std::vector<SQLCHAR> value = {'x', '\0'};
     SQLLEN ind = SQL_NTS;
     SQLRETURN rc = SQLBindParameter(stmt_, 0, SQL_PARAM_INPUT, SQL_C_CHAR,
@@ -2120,7 +2526,7 @@ TEST_F(PrepareExecuteLiveTest, BindParameterNumberZeroReturns07009) {
 // Output parameters bind successfully since AB#48049; the value is delivered
 // once the procedure's result sets are consumed (see escape_sequence_test).
 // Streamed output stays unimplemented, and that refusal is mssql-odbc-specific.
-TEST_F(PrepareExecuteLiveTest, OutputParameterBinds) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, OutputParameterBinds, odbc_concurrency::kAllModes) {
     std::vector<SQLCHAR> value = {'x', '\0'};
     SQLLEN ind = SQL_NTS;
     EXPECT_EQ(SQL_SUCCESS,
@@ -2129,7 +2535,8 @@ TEST_F(PrepareExecuteLiveTest, OutputParameterBinds) {
                                static_cast<SQLLEN>(value.size()), &ind));
 }
 
-TEST_F(PrepareExecuteLiveTest, StreamedOutputParametersAreRejected) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, StreamedOutputParametersAreRejected,
+                  odbc_concurrency::kAllModes) {
     SKIP_IF_COMPARING_MSODBCSQL();
     for (SQLSMALLINT direction :
          {SQL_PARAM_OUTPUT_STREAM, SQL_PARAM_INPUT_OUTPUT_STREAM}) {
@@ -2158,7 +2565,8 @@ TEST_F(PrepareExecuteLiveTest, StreamedOutputParametersAreRejected) {
 // clears `hPrepDropDeferred` before dispatch and never restores it on failure
 // (PrepOrPrepExecQuery, sqlccmd.cpp). Had the driver re-armed the handle, the
 // next sp_prepexec would re-drop it and fail with HY000/8179 (handle not found).
-TEST_F(PrepareExecuteLiveTest, FailedReprepareKeepsStatementUsable) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, FailedReprepareKeepsStatementUsable,
+                  odbc_concurrency::kAllModes) {
     // Prepare + execute a valid plan so a server handle is cached.
     ASSERT_SQL_OK(Prepare("SELECT 1 AS v"), SQL_HANDLE_STMT, stmt_);
     ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
@@ -2185,7 +2593,7 @@ TEST_F(PrepareExecuteLiveTest, FailedReprepareKeepsStatementUsable) {
 // parameterized prepared test is a SELECT; this is the only one that drives the
 // no-result-set finish path (drain + prepared-handle capture at DDL/DML finish)
 // with parameters.
-TEST_F(PrepareExecuteLiveTest, PreparedParamDmlReusesHandle) {
+ODBC_TEST_F(PrepareExecuteLiveTest, PreparedParamDmlReusesHandle) {
     ExecDirect("CREATE TABLE #nums (v INT)");
 
     ASSERT_SQL_OK(Prepare("INSERT INTO #nums (v) VALUES (CAST(? AS INT))"),
@@ -2216,7 +2624,8 @@ TEST_F(PrepareExecuteLiveTest, PreparedParamDmlReusesHandle) {
 // release it via sp_unprepare before running the batch. Every other ExecDirect
 // test runs on a fresh statement where the pending drop is empty, so this is the
 // only path that exercises that release actually firing.
-TEST_F(PrepareExecuteLiveTest, ExecDirectReleasesOrphanedPreparedHandle) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ExecDirectReleasesOrphanedPreparedHandle,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(Prepare("SELECT ? AS v"), SQL_HANDLE_STMT, stmt_);
     std::vector<SQLCHAR> first = {'f', 'i', 'r', 's', 't', '\0'};
     SQLLEN ind1 = SQL_NTS;
@@ -2244,7 +2653,7 @@ TEST_F(PrepareExecuteLiveTest, ExecDirectReleasesOrphanedPreparedHandle) {
 // A prepared parameterized SELECT that matches multiple rows exercises the fetch
 // loop under a cached plan; a re-execute with a narrower bound value reuses the
 // handle (sp_execute) and returns fewer rows.
-TEST_F(PrepareExecuteLiveTest, PreparedParamSelectMultipleRows) {
+ODBC_TEST_F(PrepareExecuteLiveTest, PreparedParamSelectMultipleRows) {
     ExecDirect("CREATE TABLE #ids (id INT)");
     ExecDirect("INSERT INTO #ids VALUES (1), (2), (3)");
 
@@ -2283,7 +2692,8 @@ TEST_F(PrepareExecuteLiveTest, PreparedParamSelectMultipleRows) {
 // Before a prepare has ever executed, the IRD stays empty
 // (get_desc_field_test.cpp's ImpRowDescRecordPastCountReturnsNoData) — this
 // is the complementary "after execute" case.
-TEST_F(PrepareExecuteLiveTest, ImpRowDescMatchesDescribeColAfterExecute) {
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, ImpRowDescMatchesDescribeColAfterExecute,
+                  odbc_concurrency::kAllModes) {
     ASSERT_SQL_OK(ExecDirect("SELECT CAST(1 AS INT) AS i, "
                              "CAST('abc' AS VARCHAR(10)) AS v"),
                   SQL_HANDLE_STMT, stmt_);
@@ -2321,4 +2731,330 @@ TEST_F(PrepareExecuteLiveTest, ImpRowDescMatchesDescribeColAfterExecute) {
         EXPECT_EQ(nullable, ird_nullable) << "column " << col;
     }
     EXPECT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// Every bound value is derived from the run and rewritten between executes of
+// one prepared statement, so under the concurrent modes a value from another
+// worker's binding, or left from this statement's previous execute, fails here.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, RunUniquePreparedParametersFollowEachExecute,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS INT), CAST(? AS VARCHAR(64)), "
+                          "CAST(? AS NVARCHAR(64)), CAST(? AS VARBINARY(64))"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLINTEGER id = 0;
+    SQLCHAR narrow[64] = {};
+    SQLWCHAR wide[64] = {};
+    SQLCHAR bytes[64] = {};
+    SQLLEN id_ind = 0, narrow_ind = SQL_NTS, wide_ind = SQL_NTS, bytes_ind = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 0, 0,
+                                   &id, 0, &id_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, 64, 0,
+                                   narrow, sizeof(narrow), &narrow_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 3, SQL_PARAM_INPUT, SQL_C_WCHAR, SQL_WVARCHAR, 64, 0,
+                                   wide, sizeof(wide), &wide_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 4, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_VARBINARY, 64, 0,
+                                   bytes, sizeof(bytes), &bytes_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        const std::string token = WorkerToken("prepared") + "-r" + std::to_string(round);
+        id = (Worker() * 1000 + Iteration() % 1000) * 10 + round;
+        std::fill(std::begin(narrow), std::end(narrow), SQLCHAR{0});
+        std::memcpy(narrow, token.data(), token.size());
+        std::fill(std::begin(wide), std::end(wide), SQLWCHAR{0});
+        std::copy(token.begin(), token.end(), wide);
+        std::fill(std::begin(bytes), std::end(bytes), SQLCHAR{0});
+        std::memcpy(bytes, token.data(), token.size());
+        bytes_ind = static_cast<SQLLEN>(token.size());
+
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        SQLINTEGER got_id = -1;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 1, SQL_C_SLONG, &got_id, 0, nullptr), SQL_HANDLE_STMT,
+                      stmt_);
+        EXPECT_EQ(id, got_id);
+        EXPECT_EQ(token, GetColumnChar(2));
+        SQLWCHAR got_wide[128] = {};
+        SQLLEN wide_length = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 3, SQL_C_WCHAR, got_wide, sizeof(got_wide), &wide_length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(static_cast<SQLLEN>(token.size() * sizeof(SQLWCHAR)), wide_length);
+        EXPECT_TRUE(std::equal(token.begin(), token.end(), got_wide)) << "nvarchar";
+        SQLCHAR got_bytes[128] = {};
+        SQLLEN bytes_length = 0;
+        ASSERT_SQL_OK(SQLGetData(stmt_, 4, SQL_C_BINARY, got_bytes, sizeof(got_bytes),
+                                 &bytes_length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(static_cast<SQLLEN>(token.size()), bytes_length);
+        EXPECT_EQ(token, std::string(reinterpret_cast<const char*>(got_bytes), token.size()));
+        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// Two run-unique values far larger than a network packet stream through
+// SQLPutData in chunks, so under the concurrent modes a chunk delivered into
+// another worker's statement, lost, or reordered fails here.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, RunUniqueDataAtExecutionStreamsArriveWhole,
+                  odbc_concurrency::kAllModes) {
+    constexpr size_t kSize = 20000;
+    constexpr size_t kChunk = 3000;
+    const std::string token = WorkerToken("streamed");
+    std::string text;
+    while (text.size() < kSize) {
+        text += token + ":" + std::to_string(text.size()) + "|";
+    }
+    text.resize(kSize);
+    const std::string bytes(text.rbegin(), text.rend());
+
+    ASSERT_SQL_OK(Prepare("SELECT CAST(? AS VARCHAR(MAX)), CAST(? AS VARBINARY(MAX))"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR text_slot = 0;
+    SQLCHAR bytes_slot = 0;
+    SQLLEN text_ind = SQL_DATA_AT_EXEC;
+    SQLLEN bytes_ind = SQL_DATA_AT_EXEC;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_LONGVARCHAR,
+                                   kSize, 0, &text_slot, 0, &text_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_BINARY, SQL_LONGVARBINARY,
+                                   kSize, 0, &bytes_slot, 0, &bytes_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    ASSERT_EQ(SQL_NEED_DATA, SQLExecute(stmt_))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+    SQLPOINTER slot = nullptr;
+    SQLRETURN rc;
+    int streamed = 0;
+    while ((rc = SQLParamData(stmt_, &slot)) == SQL_NEED_DATA) {
+        ASSERT_LT(++streamed, 3) << "SQLParamData did not terminate";
+        ASSERT_TRUE(slot == &text_slot || slot == &bytes_slot);
+        const std::string& value = slot == &text_slot ? text : bytes;
+        for (size_t at = 0; at < value.size(); at += kChunk) {
+            const SQLLEN length = static_cast<SQLLEN>((std::min)(kChunk, value.size() - at));
+            ASSERT_SQL_OK(SQLPutData(stmt_, const_cast<char*>(value.data() + at), length),
+                          SQL_HANDLE_STMT, stmt_);
+        }
+    }
+    ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(2, streamed);
+
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+    auto read_whole = [&](SQLUSMALLINT column, SQLSMALLINT type) {
+        std::string value;
+        char buffer[4096];
+        const size_t chunk = type == SQL_C_CHAR ? sizeof(buffer) - 1 : sizeof(buffer);
+        for (int calls = 0;; ++calls) {
+            SQLLEN length = 0;
+            const SQLRETURN got =
+                SQLGetData(stmt_, column, type, buffer, sizeof(buffer), &length);
+            if (got == SQL_NO_DATA) {
+                break;
+            }
+            EXPECT_TRUE(SQL_SUCCEEDED(got))
+                << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+            if (!SQL_SUCCEEDED(got) || calls > 100) {
+                break;
+            }
+            if (got == SQL_SUCCESS && (length < 0 || length > static_cast<SQLLEN>(chunk))) {
+                ADD_FAILURE() << "final chunk has an invalid byte count: " << length;
+                break;
+            }
+            value.append(buffer,
+                         got == SQL_SUCCESS_WITH_INFO ? chunk : static_cast<size_t>(length));
+        }
+        return value;
+    };
+    auto expect_same = [](const std::string& expected, const std::string& actual,
+                          const char* what) {
+        const auto diverge = std::mismatch(expected.begin(), expected.end(), actual.begin(),
+                                           actual.end());
+        EXPECT_TRUE(diverge.first == expected.end() && diverge.second == actual.end())
+            << what << ": " << actual.size() << " bytes, first difference at "
+            << (diverge.first - expected.begin());
+    };
+    expect_same(text, read_whole(1, SQL_C_CHAR), "varchar(max)");
+    expect_same(bytes, read_whole(2, SQL_C_BINARY), "varbinary(max)");
+    EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+    ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+}
+
+// -------------------------------------------------------------------
+// AB#50084: every value, a data-at-execution one included, keeps its bound
+// position on sp_prepexec and on the sp_execute that reuses its plan.
+//
+// Benefits-from-mock-tds: would assert the wire order, pinned meanwhile by
+// tds_client.rs::value_binding.
+// -------------------------------------------------------------------
+
+namespace {
+
+// Drives one data-at-execution sequence and records the token order.
+::testing::AssertionResult StreamEach(SQLHSTMT stmt, SQLRETURN first,
+                                      const std::vector<std::pair<SQLPOINTER, std::string>>& values,
+                                      std::vector<SQLPOINTER>* order) {
+    if (first != SQL_NEED_DATA) {
+        return ::testing::AssertionFailure()
+               << "expected SQL_NEED_DATA, got " << first << ": "
+               << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+    }
+    SQLPOINTER token = nullptr;
+    SQLRETURN rc;
+    while ((rc = SQLParamData(stmt, &token)) == SQL_NEED_DATA) {
+        if (order->size() >= values.size()) {
+            return ::testing::AssertionFailure() << "SQLParamData did not terminate";
+        }
+        order->push_back(token);
+        auto match = std::find_if(values.begin(), values.end(),
+                                  [&](const auto& entry) { return entry.first == token; });
+        if (match == values.end()) {
+            return ::testing::AssertionFailure() << "unrecognised token";
+        }
+        SQLRETURN put = SQLPutData(stmt, const_cast<char*>(match->second.data()),
+                                   static_cast<SQLLEN>(match->second.size()));
+        if (!SQL_SUCCEEDED(put)) {
+            return ::testing::AssertionFailure()
+                   << "SQLPutData: " << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+        }
+    }
+    if (!SQL_SUCCEEDED(rc)) {
+        return ::testing::AssertionFailure()
+               << "final SQLParamData: " << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+} // namespace
+
+// Streamed values first, in the middle and last: streamed twice (sp_prepexec,
+// then sp_execute), then inline, binding by ordinal against the streamed plan.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, DataAtExecutionFirstMiddleAndLastKeepBoundPositions,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONCAT(?, '|', ?, '|', ?, '|', ?, '|', ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    char text[3][16] = {};
+    SQLLEN text_ind[3] = {};
+    SQLINTEGER numbers[2] = {2, 4};
+    SQLLEN number_ind[2] = {0, 0};
+    for (SQLUSMALLINT param = 1; param <= 5; ++param) {
+        const int slot = (param - 1) / 2;
+        SQLRETURN rc = param % 2 == 1
+            ? SQLBindParameter(stmt_, param, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, 15, 0,
+                               text[slot], sizeof(text[slot]), &text_ind[slot])
+            : SQLBindParameter(stmt_, param, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0,
+                               &numbers[slot], 0, &number_ind[slot]);
+        ASSERT_SQL_OK(rc, SQL_HANDLE_STMT, stmt_);
+    }
+
+    for (int pass = 0; pass < 3; ++pass) {
+        SCOPED_TRACE(pass);
+        const std::string suffix = std::to_string(pass);
+        std::vector<std::pair<SQLPOINTER, std::string>> values;
+        for (int slot = 0; slot < 3; ++slot) {
+            const std::string value = std::string(1, static_cast<char>('a' + 2 * slot)) + suffix;
+            values.emplace_back(text[slot], value);
+            if (pass < 2) {
+                text_ind[slot] = SQL_DATA_AT_EXEC;
+            } else {
+                std::memcpy(text[slot], value.c_str(), value.size() + 1);
+                text_ind[slot] = SQL_NTS;
+            }
+        }
+        if (pass < 2) {
+            std::vector<SQLPOINTER> order;
+            ASSERT_TRUE(StreamEach(stmt_, SQLExecute(stmt_), values, &order));
+            EXPECT_EQ((std::vector<SQLPOINTER>{text[0], text[1], text[2]}), order);
+        } else {
+            ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        }
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ("a" + suffix + "|2|c" + suffix + "|4|e" + suffix, GetColumnChar(1));
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// A buffered data-at-execution value (no PLP form), a bound value and two
+// streamed values keep their positions.
+ODBC_TEST_F_MODES(PrepareExecuteLiveTest, BufferedAndStreamedDataAtExecutionKeepBoundPositions,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(Prepare("SELECT CONCAT(?, '|', ?, '|', ?, '|', ?) AS v"),
+                  SQL_HANDLE_STMT, stmt_);
+    SQLCHAR buffered = 0;
+    char streamed[2][16] = {};
+    SQLLEN buffered_ind = SQL_DATA_AT_EXEC;
+    SQLLEN streamed_ind[2] = {SQL_DATA_AT_EXEC, SQL_DATA_AT_EXEC};
+    SQLINTEGER number = 3;
+    SQLLEN number_ind = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_INTEGER, 10, 0,
+                                   &buffered, 0, &buffered_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, 15, 0,
+                                   streamed[0], sizeof(streamed[0]), &streamed_ind[0]),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 3, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0,
+                                   &number, 0, &number_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 4, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, 15, 0,
+                                   streamed[1], sizeof(streamed[1]), &streamed_ind[1]),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass == 0 ? "sp_prepexec" : "sp_execute (cached plan)");
+        buffered_ind = SQL_DATA_AT_EXEC;
+        streamed_ind[0] = SQL_DATA_AT_EXEC;
+        streamed_ind[1] = SQL_DATA_AT_EXEC;
+        const std::string n = std::to_string(11 + pass);
+        std::vector<SQLPOINTER> order;
+        ASSERT_TRUE(StreamEach(stmt_, SQLExecute(stmt_),
+                               {{&buffered, n}, {streamed[0], "b"}, {streamed[1], "d"}}, &order));
+        EXPECT_EQ((std::vector<SQLPOINTER>{&buffered, streamed[0], streamed[1]}), order);
+        ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(n + "|b|3|d", GetColumnChar(1));
+        ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// An OUTPUT after a streamed value returns to its binding, on sp_prepexec and
+// sp_execute.
+//
+// Not /SharedDbc: there msodbcsql 18 sometimes validates the prepared text with
+// `SET NOEXEC ON`, substituting `' '` for the output marker (`SET ' ' = @d`),
+// which fails with 42000/102 (XE). Unrelated to data-at-execution.
+ODBC_TEST_F(PrepareExecuteLiveTest, OutputAfterDataAtExecutionReturnsToItsBinding) {
+    ASSERT_SQL_OK(Prepare("DECLARE @d varchar(60) = CONCAT(?, ':', ?); SET ? = @d"),
+                  SQL_HANDLE_STMT, stmt_);
+    char streamed[16] = {};
+    SQLLEN streamed_ind = SQL_DATA_AT_EXEC;
+    SQLINTEGER number = 0;
+    SQLLEN number_ind = 0;
+    SQLCHAR out[61] = {};
+    SQLLEN out_ind = 0;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR, 15, 0,
+                                   streamed, sizeof(streamed), &streamed_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_INPUT, SQL_C_SLONG, SQL_INTEGER, 10, 0,
+                                   &number, 0, &number_ind),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 3, SQL_PARAM_OUTPUT, SQL_C_CHAR, SQL_VARCHAR, 60, 0,
+                                   out, sizeof(out), &out_ind),
+                  SQL_HANDLE_STMT, stmt_);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass == 0 ? "sp_prepexec" : "sp_execute (cached plan)");
+        streamed_ind = SQL_DATA_AT_EXEC;
+        number = 5 + pass;
+        out[0] = '\0';
+        const std::string text = pass == 0 ? "dae" : "again";
+        std::vector<SQLPOINTER> order;
+        ASSERT_TRUE(StreamEach(stmt_, SQLExecute(stmt_), {{streamed, text}}, &order));
+        SQLRETURN rc;
+        while (SQL_SUCCEEDED(rc = SQLMoreResults(stmt_))) {
+        }
+        EXPECT_EQ(SQL_NO_DATA, rc) << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_STMT, stmt_);
+        EXPECT_EQ(text + ":" + std::to_string(5 + pass), reinterpret_cast<const char*>(out));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
 }

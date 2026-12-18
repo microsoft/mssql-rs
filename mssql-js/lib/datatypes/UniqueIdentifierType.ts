@@ -17,6 +17,7 @@ export class UniqueIdentifierType extends DataType {
     value: bigint | number | string | Date | boolean | null,
     encoding?: Encoding,
   ): unknown {
+    void encoding;
     if (typeof value === 'string' || value === null) return value;
     throw new TypeError('Expected a string for UniqueIdentifier');
   }
