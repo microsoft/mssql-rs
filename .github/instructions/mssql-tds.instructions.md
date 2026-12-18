@@ -93,6 +93,11 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- For a stream wrapper used during TLS setup, which handshake entry points install it, and
+  which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
+  than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
+  test for both byte streams and message-delimited streams, and rerun it on the combined head
+  after merging a change to the stream trait.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).

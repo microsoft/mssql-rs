@@ -12,6 +12,7 @@ use crate::connection::transport::parallel_connect::{
     AttemptError, MAX_PARALLEL_IPS, ParallelConnectResult, connect_with_keepalive,
     parallel_connect_resolving_with,
 };
+use crate::connection::transport::read_ahead::ReadAheadStream;
 use crate::connection::transport::ssl_handler::SslHandler;
 use crate::connection_provider::tds_connection_provider::{
     Diagnosis, DiagnosticStop, PARSER_REGISTRY,
@@ -893,7 +894,10 @@ async fn create_transport_for_version(
 
             let tls_stage = tls_stage();
             let encrypted_stream = ssl_handler
-                .enable_ssl_async(stream, NegotiatedEncryptionSetting::Strict)
+                .enable_ssl_async(
+                    Box::new(ReadAheadStream::new(stream)),
+                    NegotiatedEncryptionSetting::Strict,
+                )
                 .await
                 .inspect_err(|e| connect_stage::record_error(&tls_stage, e))?;
             tls_stage.record(connect_stage::OK, true);
@@ -1643,8 +1647,7 @@ impl NetworkTransport {
             .take()
             .expect("Stream already taken")
             .into_inner()?;
-        let base_stream: Box<dyn Stream> =
-            Box::new(crate::connection::transport::read_ahead::ReadAheadStream::new(base_stream));
+        let base_stream: Box<dyn Stream> = Box::new(ReadAheadStream::new(base_stream));
 
         // For TDS 7.4, wrap the stream in TlsOverTdsStream before TLS handshake
         // This is required because TLS packets must be framed within TDS packets during the handshake
@@ -4850,15 +4853,21 @@ pub(crate) mod tests {
         drop(outstanding.into_inner().unwrap());
     }
 
-    /// A stream that only answers whether its writes are delimited.
-    struct Delimiting(bool);
+    /// An EOF stream with configurable write boundaries.
+    struct Delimiting {
+        delimits: bool,
+        first_read_capacity: Option<Arc<Mutex<Option<usize>>>>,
+    }
 
     impl AsyncRead for Delimiting {
         fn poll_read(
             self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
-            _buf: &mut ReadBuf<'_>,
+            buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
+            if let Some(capacity) = &self.first_read_capacity {
+                capacity.lock().unwrap().get_or_insert(buf.remaining());
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -4885,8 +4894,29 @@ pub(crate) mod tests {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
         fn delimits_writes(&self) -> bool {
-            self.0
+            self.delimits
         }
+    }
+
+    #[tokio::test]
+    async fn strict_tls_reads_through_read_ahead() {
+        let first_read_capacity = Arc::new(Mutex::new(None));
+        let stream = Box::new(Delimiting {
+            delimits: false,
+            first_read_capacity: Some(Arc::clone(&first_read_capacity)),
+        });
+        let context = ClientContext::default();
+        let result = create_transport_for_version(
+            stream,
+            TdsVersion::V8_0,
+            &context.transport_context,
+            context.encryption_options,
+            EncryptionSetting::Strict,
+        )
+        .await;
+
+        assert!(result.is_err(), "the test peer closes on the first read");
+        assert_eq!(*first_read_capacity.lock().unwrap(), Some(18 * 1024));
     }
 
     /// Whether SQL Server reads each write on its own belongs to the physical
@@ -4898,13 +4928,19 @@ pub(crate) mod tests {
         use crate::connection::transport::ssl_handler::TlsOverTdsStream;
 
         for delimits in [true, false] {
-            let leaf = || -> Box<dyn Stream> { Box::new(Delimiting(delimits)) };
+            let leaf = || -> Box<dyn Stream> {
+                Box::new(Delimiting {
+                    delimits,
+                    first_read_capacity: None,
+                })
+            };
             let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
-            let wrappers: [(&str, Box<dyn Stream>); 4] = [
+            let wrappers: [(&str, Box<dyn Stream>); 5] = [
                 ("Box<dyn Stream>", leaf()),
                 ("SharedStream", Box::new(SharedStream::new(leaf()))),
                 ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
                 ("ExtractableStream", Box::new(extractable)),
+                ("ReadAheadStream", Box::new(ReadAheadStream::new(leaf()))),
             ];
             for (wrapper, stream) in &wrappers {
                 assert_eq!(

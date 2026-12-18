@@ -116,6 +116,10 @@ impl Stream for ReadAheadStream {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.inner.channel_binding_token()
     }
+
+    fn delimits_writes(&self) -> bool {
+        self.inner.delimits_writes()
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +173,9 @@ mod tests {
         fn tls_handshake_completed(&mut self) {}
         fn is_connection_dead(&self) -> bool {
             self.dead
+        }
+        fn delimits_writes(&self) -> bool {
+            false
         }
     }
 

@@ -113,7 +113,9 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      and state captured under the old connection generation reused afterwards.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
-     says nothing about the others. A rule on what one write may hold is keyed on the transport
+     says nothing about the others. For TLS I/O wrappers, probe installation at both immediate
+     TLS and negotiated upgrade; verify the wrappers left behind after login-only TLS.
+     A rule on what one write may hold is keyed on the transport
      kind, not on TLS alone. The transport kind includes every wrapper the stream can still be in
      when the rule applies: the TDS 7.4 TLS-over-TDS wrapper, for example, stays after login-only
      TLS. Encryption is its own dimension: on each transport, plaintext
