@@ -47,8 +47,9 @@ tests/e2e/
 
 ### Linux / macOS
 
-macOS PR validation runs this suite natively in `Test_MacOS`, using unixODBC
-and the SQL Server container already running under Colima. The job builds the
+macOS CI validation runs this suite natively in `Test_MacOS` on an ACES Mac,
+using unixODBC and a remote SQL Server reached over the P2S VPN. PR validation
+only builds macOS and does not run this suite. The job builds the
 Rust `.dylib` and C++ tests, retries failing test executables up to three times,
 and publishes JUnit results even when tests fail. Failed tests or missing results
 fail the job. This leg tests the Rust driver only, without msodbcsql comparison

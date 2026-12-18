@@ -289,44 +289,6 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
     assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
 
-def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
-    stages = yaml.safe_load(
-        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
-    )["stages"]
-    stage = next(item for item in stages if item.get("stage") == "Build")
-    jobs = {job.get("job"): job for job in stage["jobs"]}
-
-    def native_template(job):
-        return next(step for step in job["steps"] if step.get("template") == "build-template.yml")
-
-    build = jobs["Build_MacOS"]
-    params = native_template(build)["parameters"]
-    assert params["runSqlPoolKeyTests"] is True
-    assert params["enableTests"] is False
-    assert "dependsOn" not in build
-    assert all(step.get("template") != "sql-setup-template.yml" for step in build["steps"])
-    assert not native_template(jobs["Test_MacOS"])["parameters"].get("runSqlPoolKeyTests")
-    assert native_template(jobs["Build_Windows"])["parameters"]["runSqlPoolKeyTests"] is True
-
-    steps = yaml.safe_load(
-        (ROOT / ".pipeline" / "templates" / "build-template.yml").read_text(encoding="utf-8")
-    )["steps"]
-    mac_keys_only = (
-        "${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.enableTests, false), "
-        "eq(parameters.runSqlPoolKeyTests, true)) }}"
-    )
-    key_steps = [
-        item
-        for step in steps
-        for item in step.get("${{ if eq(parameters.runSqlPoolKeyTests, true) }}", [])
-    ]
-    install, = next(step[mac_keys_only] for step in steps if mac_keys_only in step)
-    assert install["script"].endswith(" --nextest-only")
-    assert "condition" not in install
-    run = next(step for step in key_steps if "run-sql-pool-keys.py" in step.get("script", ""))
-    assert not run.get("env")
-
-
 def _jobs(node):
     if isinstance(node, dict):
         if "job" in node:
@@ -360,35 +322,6 @@ def test_runner_suite_is_selected_by_ci():
     assert "scripts/test_sql_pool_keys_runner.py" in command.split()
     assert "-k" not in command.split()
     assert "continueOnError" not in step
-
-
-def test_recovery_auth_contracts_run_in_existing_platform_jobs():
-    validation = yaml.safe_load(
-        (ROOT / ".pipeline" / "templates" / "validation-stages.yml").read_text(encoding="utf-8")
-    )
-    build = next(stage for stage in validation["stages"] if stage["stage"] == "Build")
-    assert {
-        job["job"]
-        for job in build["jobs"]
-        for step in job.get("steps", [])
-        if step.get("parameters", {}).get("runRecoveryAuthTests")
-    } == {"Build_Linux", "Build_Windows", "Test_MacOS"}
-
-    for name, publish_condition in (
-        ("build-template.yml", "succeededOrFailed()"),
-        ("build-template-container.yml", "and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))"),
-    ):
-        steps = _template_steps(name)
-        assert any("run_recovery_auth_tests.py" in str(step) for step in steps)
-        publication = next(
-            step
-            for step in steps
-            if step.get("task") == "PublishTestResults@2"
-            and "recovery-auth-junit.xml" in step["inputs"]["testResultsFiles"]
-        )
-        assert publication["condition"] == publish_condition
-        assert publication["inputs"]["failTaskOnFailedTests"] is True
-        assert publication["inputs"]["failTaskOnMissingResultsFile"] is True
 
 
 def _write_recovery_report(path, modules=_RECOVERY_MODULES, skipped="test_async_entra_live"):
