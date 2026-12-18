@@ -50,6 +50,12 @@ steps:
   - script: bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
     displayName: 'Install unixODBC'
 
+  # On the Apple silicon image rustup's lazy install of the pinned channel came
+  # up without rustc and maturin failed (build 201755). ACES does this in
+  # install-dependencies.yml.
+  - script: bash .pipeline/scripts/ensure-rust-toolchain.sh "$PWD"
+    displayName: 'Ensure pinned Rust toolchain'
+
 - template: cargo-authenticate-template.yml
   parameters:
     osType: MacOS
