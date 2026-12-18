@@ -315,19 +315,22 @@ impl GssapiContext {
     }
 
     /// Takes the context as complete, as gss_init_sec_context reported it:
-    /// with `actual_mech` and `ret_flags`. A directory bind's context must
-    /// be one RFC 4752 lets a security layer be agreed on.
+    /// with `actual_mech` and `ret_flags`, whose confidentiality it keeps. A
+    /// directory bind's context must be one RFC 4752 lets a security layer be
+    /// agreed on.
     fn completed(
         &mut self,
         actual_mech: GssOid,
         ret_flags: GssOmUint32,
     ) -> Result<(), SecurityError> {
-        if self.purpose == ContextPurpose::Directory {
+        self.confidentiality = if self.purpose == ContextPurpose::Directory {
             // SAFETY: the library's answer to the call that completed the
             // context, or a test's.
             let kerberos = unsafe { gssapi_ffi::is_kerberos_mechanism(actual_mech) };
-            self.confidentiality = directory_protection(kerberos, ret_flags)?;
-        }
+            directory_protection(kerberos, ret_flags)?
+        } else {
+            ret_flags & GSS_C_CONF_FLAG != 0
+        };
         self.is_complete = true;
         Ok(())
     }
@@ -870,7 +873,8 @@ mod tests {
     /// with integrity and sequencing, as the library reports it. Another
     /// mechanism, or any of those missing, is refused and the context is
     /// not taken as established; confidentiality is offered only when the
-    /// library reports it. Other contexts complete as the library says.
+    /// library reports it. Other contexts complete as the library says, with
+    /// the confidentiality it reports.
     #[test]
     fn a_directory_context_completes_only_with_kerberos_and_its_protections() {
         let protections = GSS_C_MUTUAL_FLAG | GSS_C_INTEG_FLAG | GSS_C_SEQUENCE_FLAG;
@@ -910,6 +914,15 @@ mod tests {
         let mut login = under_way(ContextPurpose::TdsLogin);
         login.completed(ptr::null_mut(), GSS_C_MUTUAL_FLAG).unwrap();
         assert!(login.is_complete());
+        // With the confidentiality the library reports.
+        assert!(!login.confidentiality());
+        for purpose in [ContextPurpose::TdsLogin, ContextPurpose::HttpNegotiate] {
+            let mut sealing = under_way(purpose);
+            sealing
+                .completed(ptr::null_mut(), GSS_C_MUTUAL_FLAG | GSS_C_CONF_FLAG)
+                .unwrap();
+            assert!(sealing.is_complete() && sealing.confidentiality());
+        }
     }
 
     #[test]

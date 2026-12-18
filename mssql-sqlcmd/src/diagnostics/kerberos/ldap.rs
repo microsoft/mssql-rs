@@ -9,7 +9,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -68,24 +68,36 @@ type Resolve = fn(&str) -> Vec<Srv>;
 /// How a connection is bound: a SASL GSSAPI bind, or a test's.
 type Bind = fn(&mut Connection, &str) -> Result<(), Lookup>;
 
-/// How the directory is reached: where its servers are, and how a
-/// connection to one is bound.
+/// How a server's addresses are found: the system's resolver, or a test's.
+type Addresses = fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>;
+
+/// How the directory is reached: where its servers are, their addresses,
+/// and how a connection to one is bound.
 #[derive(Clone, Copy)]
 struct Directory {
     resolve: Resolve,
+    addresses: Addresses,
     bind: Bind,
 }
 
-/// The directory as DNS lists its servers, bound with GSSAPI.
+/// The directory as DNS lists its servers and the system resolves their
+/// names, bound with GSSAPI.
 const DIRECTORY: Directory = Directory {
     resolve: srv,
+    addresses: system_addresses,
     bind: Connection::bind,
 };
 
+/// The addresses the system's resolver finds for `host`.
+fn system_addresses(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    (host, port).to_socket_addrs().map(Iterator::collect)
+}
+
 /// Looks the SPN up on the first of `servers` that takes the connection.
-/// Each connection has an equal share of the time left among the servers
-/// still to try, these and `after` more, so that one whose port is filtered
-/// leaves time for the next; the bind and search have all that is left.
+/// Each connection, the server's name found included, has an equal share of
+/// the time left among the servers still to try, these and `after` more, so
+/// that one whose name does not resolve or whose port is filtered leaves
+/// time for the next; the bind and search have all that is left.
 fn lookup_on(servers: &[Server], after: usize, query: &Query, directory: Directory) -> Lookup {
     let mut unreachable = None;
     for (tried, server) in servers.iter().enumerate() {
@@ -93,7 +105,8 @@ fn lookup_on(servers: &[Server], after: usize, query: &Query, directory: Directo
             break;
         };
         let share = connect_share(left, servers.len() - tried + after);
-        match Connection::open(server, Instant::now() + share, query.deadline) {
+        let connect_by = Instant::now() + share;
+        match Connection::connect(server, directory.addresses, connect_by, query.deadline) {
             Ok(mut connection) => return connection.lookup(server, query, directory),
             Err(failure) => unreachable = Some(failure),
         }
@@ -583,11 +596,19 @@ struct Connection {
 }
 
 impl Connection {
-    /// Connects to `server` by `connect_by`; the connection's reads and
-    /// writes are bounded by `deadline`.
-    fn open(server: &Server, connect_by: Instant, deadline: Instant) -> Result<Self, Failure> {
-        let addresses = (server.host.as_str(), server.port)
-            .to_socket_addrs()
+    /// Connects to `server` by `connect_by`, its addresses as `addresses`
+    /// finds them by then too: on a thread of their own, as a resolver can
+    /// block for longer. The connection's reads and writes are bounded by
+    /// `deadline`.
+    fn connect(
+        server: &Server,
+        addresses: Addresses,
+        connect_by: Instant,
+        deadline: Instant,
+    ) -> Result<Self, Failure> {
+        let (host, port) = (server.host.clone(), server.port);
+        let addresses = finished_by(connect_by, move || addresses(&host, port))
+            .ok_or_else(|| os_failure(timed_out()))?
             .map_err(os_failure)?;
         let mut last = None;
         for address in addresses {
@@ -993,6 +1014,13 @@ fn security_failure(error: SecurityError) -> Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Connection {
+        /// A connection to `server`, whose name the system resolves.
+        fn open(server: &Server, connect_by: Instant, deadline: Instant) -> Result<Self, Failure> {
+            Self::connect(server, system_addresses, connect_by, deadline)
+        }
+    }
 
     /// A DNS answer for `_gc._tcp.example.local` with `records` (priority,
     /// weight, port, target), the targets compressed against the question
@@ -1608,6 +1636,7 @@ mod tests {
         let directory = Directory {
             resolve,
             bind: bound,
+            ..DIRECTORY
         };
         let look_up = |catalog_port: u16| {
             CATALOG_PORT.store(catalog_port, std::sync::atomic::Ordering::SeqCst);
@@ -1742,6 +1771,51 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(6));
     }
 
+    /// A server whose name the resolver does not find in time does not take
+    /// all the time left, as one whose port is filtered does not: the next
+    /// is connected to within it.
+    #[test]
+    fn a_server_whose_name_does_not_resolve_in_time_leaves_time_for_the_next() {
+        fn addresses(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            if host == "stalled.invalid" {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            system_addresses(host, port)
+        }
+        fn bound(_: &mut Connection, _: &str) -> Result<(), Lookup> {
+            Ok(())
+        }
+        let next = Server {
+            scope: Scope::Forest,
+            ..answering_server(account_answer(1, "FOREST$"))
+        };
+        let stalled = Server {
+            host: "stalled.invalid".to_string(),
+            ..next.clone()
+        };
+        let started = Instant::now();
+        let query = Query {
+            spn: "MSSQLSvc/sql.example.local:1433".to_string(),
+            realm: Some("EXAMPLE.LOCAL".to_string()),
+            credentials_unread: false,
+            deadline: started + Duration::from_secs(4),
+        };
+        let directory = Directory {
+            addresses,
+            bind: bound,
+            ..DIRECTORY
+        };
+        match lookup_on(&[stalled, next], 0, &query, directory) {
+            Lookup::Searched { scope, accounts } => {
+                assert_eq!(scope, Scope::Forest);
+                let names: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
+                assert_eq!(names, ["FOREST$"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
     /// A child domain's forest catalog whose port never completes the
     /// connection does not take all the time left: the domain controller's
     /// own search, on its connection already bound, keeps a share of it.
@@ -1787,6 +1861,7 @@ mod tests {
             Directory {
                 resolve,
                 bind: bound,
+                ..DIRECTORY
             },
         );
         match looked_up {
@@ -1833,6 +1908,7 @@ mod tests {
             let directory = Directory {
                 resolve: stalled,
                 bind: bound,
+                ..DIRECTORY
             };
             match connection.lookup(&dc, &query, directory) {
                 Lookup::Searched { scope, accounts } => {
@@ -1896,6 +1972,7 @@ mod tests {
         let directory = Directory {
             resolve,
             bind: bound,
+            ..DIRECTORY
         };
         match connection.lookup(&dc, &query, directory) {
             Lookup::Searched { scope, accounts } => {
@@ -1942,6 +2019,7 @@ mod tests {
         let directory = Directory {
             resolve,
             bind: bound,
+            ..DIRECTORY
         };
         let look_up = |domain: &str, scope: Scope, name: &str| {
             let started = Instant::now();
