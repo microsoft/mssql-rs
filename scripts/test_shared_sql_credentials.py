@@ -760,6 +760,68 @@ def test_failed_job_rerun_ignores_prior_successful_consumers(agent):
     assert "All active dependent jobs succeeded" in host.output
 
 
+@pytest.mark.parametrize("state", ["retained", "pending", "pending-with-csr", "current-success", "no-stage"])
+def test_vpn_signer_wait_skips_only_a_retained_successful_mac(agent, state, monkeypatch):
+    if not BASH:
+        pytest.skip("Bash is required")
+    identifier = "Test.Mac.__default"
+    records = [stage_record("Test", 2), job_record(identifier, 1, "succeeded", stage_attempt=1)]
+    if state in ("pending", "pending-with-csr"):
+        records.append({"type": "Job", "identifier": identifier, "attempt": 2, "state": "pending"})
+    elif state == "current-success":
+        records.append(job_record(identifier, 2, "succeeded", stage_attempt=2))
+    elif state == "no-stage":
+        del records[0]
+    agent.set_timeline(records)
+    if state == "pending-with-csr":
+        monkeypatch.setenv("MSYS2_ARG_CONV_EXCL", "/CN=")
+        csr = agent.root / "client.csr"
+        request = openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=mssql-rs-1-mac-2",
+                          "-keyout", (agent.root / "client.key").as_posix(), "-out", csr.as_posix())
+        assert request.returncode == 0, request.stderr
+        agent.publish("vpn-csr-mac-generation-2", {"client.csr": csr.read_bytes()})
+    clock = agent.root / "clock"
+    clock.write_text("100\n", encoding="utf-8")
+    run = agent.start("bash", '''
+date() {
+    if [[ "$*" == "+%s" ]]; then cat "$TEST_CLOCK"; else command date "$@"; fi
+}
+sleep() { echo 103 > "$TEST_CLOCK"; }
+export -f curl python3 date sleep
+bash .pipeline/scripts/vpn/sign-csr.sh wait
+''', agent.root / "signer", {
+        "EXPECTED_CONSUMERS": '[{"job":"Mac.__default","sentinel":"teardown-mac"}]',
+        "SYSTEM_STAGENAME": "Test", "SYSTEM_STAGEATTEMPT": "2",
+        "CSR_ARTIFACT_NAME": "vpn-csr-mac-generation-2",
+        "ABORT_ARTIFACT_NAME": "teardown-mac-generation-2",
+        "EXPECTED_CN": "mssql-rs-1-mac-2", "CSR_WAIT_SECONDS": "3",
+        "VPN_POLL_INTERVAL_SECONDS": "1", "TEST_CLOCK": clock.as_posix(),
+    })
+    retained = state == "retained"
+    ready = state == "pending-with-csr"
+    assert run.wait(timeout=10) == (0 if retained or ready else 1), run.output
+    assert ("VPN_CONSUMER_ALREADY_DONE]true" in run.output) == retained
+    assert ("did not appear within" in run.output) == (not retained and not ready)
+    assert ("VPN_CSR_READY]true" in run.output) == ready
+
+
+def test_vpn_signer_wait_and_watcher_use_the_same_consumer_timeline():
+    job, = template("vpn-signer-template.yml")["jobs"]
+    steps = {step.get("displayName"): step for step in job["steps"]}
+    wait = steps["Wait for VPN CSR"]
+    watch = steps["Wait for the macOS job"]
+    for key in ("EXPECTED_CONSUMERS", "SYSTEM_STAGENAME", "SYSTEM_STAGEATTEMPT"):
+        assert wait["env"][key] == watch["env"][key]
+    assert json.loads(wait["env"]["EXPECTED_CONSUMERS"]) == [{
+        "job": "${{ parameters.consumerJob }}",
+        "sentinel": "${{ parameters.consumerSentinel }}",
+    }]
+    assert watch["condition"] == "and(succeeded(), ne(variables['VPN_CONSUMER_ALREADY_DONE'], 'true'))"
+    assert steps["Sign VPN client certificate"]["condition"] == (
+        "and(succeeded(), eq(variables['VPN_CSR_READY'], 'true'))"
+    )
+
+
 def test_failed_dependent_job_fails_sql_host(agent):
     password, generation = credential(), secrets.token_hex(16)
     host = start_host(
