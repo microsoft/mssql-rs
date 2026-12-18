@@ -107,7 +107,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   counter update completes, leaving an idle final state with no caller observing the exit?
   *Required test shape:* deterministically pause between transition steps while a second thread
   clears or toggles, assert serialization, exact flag/count agreement, and that the exiting caller
-  reports the last-exit transition, and falsify by removing the lock.
+  reports the last-exit transition, and falsify by removing the lock. Whenever a lock-free
+  fast-path pre-check or try-lock is paired with an under-lock recheck or post-fence retry, also
+  test the pre-lock/pre-retry race window with a deterministic `#[cfg(test)]` hook that applies
+  the competing transition (clear, duplicate toggle, death, or unlock) before the lock or retry is
+  acquired, assert exact state/accounting/error outcomes, and falsify by deleting the under-lock
+  recheck or post-fence retry (and its flag reset).
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle or session captured before it. Install

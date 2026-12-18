@@ -189,6 +189,8 @@ impl SmpReadCell {
         // Pairs with the fence in `ReleaseNotice::drop`: either this retry sees the
         // holder's unlock, or the holder sees `task_wanted` and wakes the task.
         fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::run_before_driver_retry();
         let io = try_lock_io(&self.io)?;
         self.task_wanted.store(false, Ordering::Relaxed);
         Some(io)
@@ -802,6 +804,7 @@ pub(crate) fn dispatch_frame(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::future::Future;
     use std::io;
@@ -816,6 +819,23 @@ mod tests {
     use crate::connection::transport::smp::session::{SmpRecvGrowthPool, SmpSessionState};
 
     use super::*;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static BEFORE_DRIVER_RETRY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    fn set_before_driver_retry(hook: impl FnOnce() + 'static) {
+        BEFORE_DRIVER_RETRY.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_driver_retry() {
+        let hook = BEFORE_DRIVER_RETRY.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     struct WakeCounter(AtomicUsize);
 
@@ -1110,6 +1130,37 @@ mod tests {
             assert!(lock_for_inline(&cell).is_none());
         }
         assert!(lock_for_inline(&cell).is_some());
+
+        // Post-fence retry in lock_for_driver: holder unlocks after the initial
+        // try_lock_io fails and before the retry (simulating a holder that did not
+        // observe task_wanted). Driver must still acquire the lock and clear task_wanted.
+        {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+            let (unlocked_tx, unlocked_rx) = std::sync::mpsc::channel();
+            let holder_cell = Arc::clone(&cell);
+            let holder = std::thread::spawn(move || {
+                let guard = holder_cell.try_lock_io().expect("holder locks cell");
+                locked_tx.send(()).unwrap();
+                unlock_rx.recv().unwrap();
+                drop(guard);
+                unlocked_tx.send(()).unwrap();
+            });
+            locked_rx.recv().unwrap();
+            set_before_driver_retry(move || {
+                unlock_tx.send(()).unwrap();
+                unlocked_rx.recv().unwrap();
+            });
+            let retry_guard = cell
+                .lock_for_driver()
+                .expect("post-fence retry must acquire unlocked cell");
+            drop(retry_guard);
+            holder.join().expect("holder thread finished");
+            assert!(
+                lock_for_inline(&cell).is_some(),
+                "post-fence retry acquisition must clear task_wanted"
+            );
+        }
 
         // Poisoned io mutex is recovered by try_lock_io without panicking.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

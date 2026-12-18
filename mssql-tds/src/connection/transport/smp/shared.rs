@@ -230,10 +230,6 @@ pub(crate) struct SmpShared {
     /// Queued `DATA` frames that found no spare buffer.
     #[cfg(test)]
     frame_buffers_allocated: AtomicUsize,
-    /// Test synchronization point invoked inside `set_session_streaming(..., true)`
-    /// right before incrementing `stream_state`.
-    #[cfg(test)]
-    before_streaming_count: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -273,8 +269,6 @@ impl SmpShared {
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
-            #[cfg(test)]
-            before_streaming_count: Mutex::new(None),
         }
     }
 
@@ -334,6 +328,8 @@ impl SmpShared {
         if entry.streaming.load(Ordering::Acquire) == streaming {
             return false;
         }
+        #[cfg(test)]
+        tests::run_after_streaming_fast_path();
         let _guard = entry
             .streaming_lock
             .lock()
@@ -343,7 +339,7 @@ impl SmpShared {
         }
         let ended_last = if streaming {
             #[cfg(test)]
-            self.run_before_streaming_count();
+            tests::run_before_streaming_count();
             self.add_streaming_session();
             false
         } else {
@@ -366,26 +362,6 @@ impl SmpShared {
         let ended_last = self.remove_streaming_session();
         entry.streaming.store(false, Ordering::Release);
         ended_last
-    }
-
-    #[cfg(test)]
-    fn set_before_streaming_count(&self, hook: impl FnOnce() + Send + 'static) {
-        *self
-            .before_streaming_count
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
-    }
-
-    #[cfg(test)]
-    fn run_before_streaming_count(&self) {
-        let hook = self
-            .before_streaming_count
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(hook) = hook {
-            hook();
-        }
     }
 
     pub(crate) fn catch_up_epoch(&self) -> u64 {
@@ -628,6 +604,8 @@ impl SmpShared {
         if self.is_dead() {
             return Err(self.dead_error());
         }
+        #[cfg(test)]
+        tests::run_after_open_dead_fast_path();
 
         let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         if self.is_dead() {
@@ -674,6 +652,7 @@ impl SmpShared {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::error::Error as StdError;
     use std::future::Future;
     use std::io;
@@ -682,6 +661,47 @@ mod tests {
     use crate::connection::transport::smp::header::INITIAL_SMP_WINDOW;
 
     use super::*;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static BEFORE_STREAMING_COUNT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_STREAMING_FAST_PATH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static AFTER_OPEN_DEAD_FAST_PATH: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    fn set_before_streaming_count(hook: impl FnOnce() + 'static) {
+        BEFORE_STREAMING_COUNT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_before_streaming_count() {
+        let hook = BEFORE_STREAMING_COUNT.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn set_after_streaming_fast_path(hook: impl FnOnce() + 'static) {
+        AFTER_STREAMING_FAST_PATH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_streaming_fast_path() {
+        let hook = AFTER_STREAMING_FAST_PATH.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn set_after_open_dead_fast_path(hook: impl FnOnce() + 'static) {
+        AFTER_OPEN_DEAD_FAST_PATH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run_after_open_dead_fast_path() {
+        let hook = AFTER_OPEN_DEAD_FAST_PATH.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     struct WakeCounter(AtomicUsize);
 
@@ -1255,7 +1275,7 @@ mod tests {
 
         let b_hook = Arc::clone(&barrier);
         let active_hook = Arc::clone(&hook_active);
-        shared.set_before_streaming_count(move || {
+        set_before_streaming_count(move || {
             active_hook.store(true, Ordering::SeqCst);
             b_hook.wait();
             // Give an unserialized clear thread ample room to overtake before count increments.
@@ -1327,5 +1347,121 @@ mod tests {
                 assert!(round_shared.demand_mode());
             }
         }
+    }
+
+    #[test]
+    fn set_session_streaming_under_lock_recheck_prevents_double_decrement_and_double_increment() {
+        // 1. set(false) raced past the Acquire fast path by clear_session_streaming:
+        //    without the under-lock recheck, END_STREAM runs twice, borrowing from the
+        //    epoch bits and leaving demand_mode stuck on with count == STREAMING_MASK.
+        {
+            let shared = Arc::new(SmpShared::new());
+            let entry = fixed_entry(0);
+            assert!(!shared.set_session_streaming(&entry, true));
+            let (s, e) = (Arc::clone(&shared), Arc::clone(&entry));
+            set_after_streaming_fast_path(move || {
+                assert!(s.clear_session_streaming(&e));
+            });
+            assert!(!shared.set_session_streaming(&entry, false));
+            assert_eq!(
+                shared.stream_state.load(Ordering::SeqCst) & STREAMING_MASK,
+                0
+            );
+            assert_eq!(shared.catch_up_epoch(), 1);
+            assert!(!shared.demand_mode());
+            assert!(shared.idle_catch_up_pending());
+            assert!(!entry.streaming.load(Ordering::Acquire));
+        }
+
+        // 2. set(true) raced past the Acquire fast path by another set(true):
+        //    without the under-lock recheck, count becomes 2 for a single session.
+        {
+            let shared = Arc::new(SmpShared::new());
+            let entry = fixed_entry(0);
+            let (s, e) = (Arc::clone(&shared), Arc::clone(&entry));
+            set_after_streaming_fast_path(move || {
+                assert!(!s.set_session_streaming(&e, true));
+            });
+            assert!(!shared.set_session_streaming(&entry, true));
+            assert_eq!(
+                shared.stream_state.load(Ordering::SeqCst) & STREAMING_MASK,
+                1
+            );
+            assert_eq!(shared.catch_up_epoch(), 0);
+            assert!(shared.demand_mode());
+            assert!(entry.streaming.load(Ordering::Acquire));
+            // Clearing once must end demand mode cleanly.
+            assert!(shared.clear_session_streaming(&entry));
+            assert!(!shared.demand_mode());
+            assert_eq!(shared.catch_up_epoch(), 1);
+        }
+
+        // 3. set(true) raced past the Acquire fast path by set(true) then clear:
+        //    under-lock flag is false again, so set(true) proceeds and leaves count == 1.
+        {
+            let shared = Arc::new(SmpShared::new());
+            let entry = fixed_entry(0);
+            let (s, e) = (Arc::clone(&shared), Arc::clone(&entry));
+            set_after_streaming_fast_path(move || {
+                assert!(!s.set_session_streaming(&e, true));
+                assert!(s.clear_session_streaming(&e));
+            });
+            assert!(!shared.set_session_streaming(&entry, true));
+            assert_eq!(
+                shared.stream_state.load(Ordering::SeqCst) & STREAMING_MASK,
+                1
+            );
+            assert_eq!(shared.catch_up_epoch(), 1);
+            assert!(shared.demand_mode());
+            assert!(entry.streaming.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn open_session_entry_under_lock_dead_recheck_rejects_after_fast_path_race() {
+        let shared = Arc::new(SmpShared::new());
+        let pool = Arc::new(SmpRecvGrowthPool::new(0));
+        let win: SmpRecvWindow = INITIAL_SMP_WINDOW.into();
+
+        // mark_dead fires after the pre-lock is_dead() fast path and before sessions.lock().
+        let s = Arc::clone(&shared);
+        set_after_open_dead_fast_path(move || {
+            s.mark_dead(FatalSmpError::Protocol("died mid-open".to_string()));
+        });
+        let mut called = false;
+        let err = shared
+            .open_session_entry(win, Arc::clone(&pool), |_| {
+                called = true;
+                true
+            })
+            .unwrap_err();
+        assert!(
+            !called,
+            "enqueue_syn must not run when connection died mid-open"
+        );
+        match err {
+            Error::ProtocolError(msg) => assert_eq!(msg, "died mid-open"),
+            other => panic!("expected ProtocolError, got {other:?}"),
+        }
+        assert_eq!(shared.active_sid_count(), 0);
+        assert_eq!(shared.sessions.lock().unwrap().next_sid_hint, 0);
+
+        // request_abort firing in the same pre-lock window also rejects cleanly.
+        let aborted = Arc::new(SmpShared::new());
+        let a = Arc::clone(&aborted);
+        set_after_open_dead_fast_path(move || {
+            a.request_abort();
+        });
+        let mut called_abort = false;
+        let abort_err = aborted
+            .open_session_entry(win, Arc::clone(&pool), |_| {
+                called_abort = true;
+                true
+            })
+            .unwrap_err();
+        assert!(!called_abort);
+        assert!(matches!(abort_err, Error::ConnectionClosed(_)));
+        assert_eq!(aborted.active_sid_count(), 0);
+        assert_eq!(aborted.sessions.lock().unwrap().next_sid_hint, 0);
     }
 }

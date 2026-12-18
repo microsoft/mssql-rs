@@ -467,7 +467,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   word) in separate unsynchronized steps, ask whether a concurrent clear or opposing toggle can
   interleave between them, underflowing the counter or leaving the final state idle while neither
   caller observes the last-exit transition; require per-entity lock serialization around the paired
-  transition and a deterministic interleaving test.
+  transition and a deterministic interleaving test. When the helper (or any sibling state guard)
+  pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
+  retry, ask whether deleting the recheck or retry still leaves every test passing; require a
+  deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
