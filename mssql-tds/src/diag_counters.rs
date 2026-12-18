@@ -47,6 +47,10 @@ counters!(
     ROW_FINISH,
     ROW_FINISH_PREFIX,
     ROW_READ_COL,
+    DRV_CALLS,
+    DRV_CYCLES,
+    DRV_FETCH_CALLS,
+    DRV_FETCH_CYCLES,
 );
 
 #[inline]
@@ -67,6 +71,75 @@ pub fn read_bucket(bytes: usize) {
         _ => &RD_GE16K,
     };
     add(counter, 1);
+}
+
+/// Calling thread's lifetime totals and process memory counters, appended to
+/// the dump so slow and fast processes can be compared on kernel time and
+/// page faults.
+pub fn thread_and_process() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn GetCurrentProcess() -> isize;
+            fn GetThreadTimes(
+                thread: isize,
+                creation: *mut u64,
+                exit: *mut u64,
+                kernel: *mut u64,
+                user: *mut u64,
+            ) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: isize,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let (mut creation, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+        let mut memory = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: pseudo-handles are always valid for the calling thread and
+        // process, and every out-pointer refers to a live local of the right size.
+        unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            );
+            K32GetProcessMemoryInfo(GetCurrentProcess(), &mut memory, memory.cb);
+        }
+        format!(
+            "THR_KERNEL_100NS={kernel} THR_USER_100NS={user} THR_CYCLES={} PAGE_FAULTS={} PEAK_WS={} COMMIT={} PEAK_COMMIT={}",
+            thread_cycles(),
+            memory.page_fault_count,
+            memory.peak_working_set_size,
+            memory.pagefile_usage,
+            memory.peak_pagefile_usage,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
 }
 
 /// CPU cycles this thread has run, for attributing CPU to a code region.

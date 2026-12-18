@@ -60,4 +60,5 @@ large_futures = "warn"
 
 [profile.release]
 lto = true
-strip = "symbols"
+strip = "none"
+debug = "line-tables-only"

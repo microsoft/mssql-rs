@@ -29,6 +29,12 @@ pub(crate) use tracing_init::init_tracing;
 /// frees the handle. A disabled sink never resolves the handle or enters TLS.
 macro_rules! ffi_entry {
     ($name:literal, $handle:expr, $entry:expr, $body:expr $(,)?) => {{
+        let __s2_api = $crate::S2ApiGuard::enter($name);
+        let __s2_ret = $crate::ffi_entry!(@dispatch $name, $handle, $entry, $body);
+        drop(__s2_api);
+        __s2_ret
+    }};
+    (@dispatch $name:literal, $handle:expr, $entry:expr, $body:expr) => {{
         if ::mssql_tds::trace_context::enabled() {
             let body = || {
                 $entry;
@@ -66,6 +72,48 @@ macro_rules! ffi_entry {
     }};
 }
 pub(crate) use ffi_entry;
+/// SCRATCH (#939 Arrow diagnosis, never merge): calling-thread cycles spent
+/// inside the outermost ODBC entry point.
+pub(crate) struct S2ApiGuard {
+    start: Option<u64>,
+    fetch: bool,
+}
+
+thread_local! {
+    static S2_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl S2ApiGuard {
+    pub(crate) fn enter(name: &'static str) -> Self {
+        let outer = S2_DEPTH
+            .try_with(|depth| {
+                let level = depth.get();
+                depth.set(level + 1);
+                level == 0
+            })
+            .unwrap_or(false);
+        Self {
+            start: outer.then(mssql_tds::diag_counters::thread_cycles),
+            fetch: name.starts_with("SQLFetch") || name == "SQLExtendedFetch",
+        }
+    }
+}
+
+impl Drop for S2ApiGuard {
+    fn drop(&mut self) {
+        let _ = S2_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+        if let Some(start) = self.start {
+            use mssql_tds::diag_counters as diag;
+            let cycles = diag::thread_cycles().wrapping_sub(start);
+            diag::add(&diag::DRV_CALLS, 1);
+            diag::add(&diag::DRV_CYCLES, cycles);
+            if self.fetch {
+                diag::add(&diag::DRV_FETCH_CALLS, 1);
+                diag::add(&diag::DRV_FETCH_CYCLES, cycles);
+            }
+        }
+    }
+}
 
 // Separating the guard's unwind cleanup from the disabled path avoids inflating
 // the few-nanosecond buffered/attribute APIs when no trace sink is installed.
