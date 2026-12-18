@@ -63,6 +63,8 @@ In shell tests with stubbed tools, check whether the script prepends a host dire
 
 On shared agents, use the same explicit job-local Python interpreter for package installs, builds, verification, and test steps. Later PATH prepends can select a previous job's executable; put a competing executable first when testing the invocation. Keep hosted-image system workarounds off shared pools unless the job restores the original state.
 
+Check the full pipeline-helper suite when a job moves behind a compile-time branch. An audit that discovers a hosted pool must inspect the first step of that same branch, including any delegated template.
+
 ## Overlapped background steps and startup budgets
 
 - **Pin overlapped resources against intervening housekeeping.** Any image, file, or state produced by a background step before intervening steps run can be evicted by housekeeping (such as disk-pressure `docker image prune -af` in a container wrapper) if nothing holds a live reference until the consumer step. Before shipping an overlap, ask what intervening steps can prune or clean that resource and how the pin is released on both success and failure. Pin the contract with a test that executes the real intervening wrapper under its eviction trigger between background completion and consumption, plus a failure-cleanup test confirming later housekeeping can reclaim the resource once the pin is removed.

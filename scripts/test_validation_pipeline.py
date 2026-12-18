@@ -1983,6 +1983,31 @@ python() { printf 'host python: %s\\n' "$*"; }
         ]
 
 
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize(("remote", "expected"), [(False, "selected hosted Python"), (True, "job venv Python")])
+def test_macos_delegated_native_build_selects_job_python(tmp_path, remote, expected):
+    steps = load_template("test-mssql-python-macos-template.yml")["steps"]
+    build = next(step["script"] for step in steps if step.get("displayName") == "Build ddbc_bindings and mssql-py-core")
+    delegate = build[build.index('echo "=== Building ddbc_bindings ==="'):build.index("# Build and install the local Rust wheel")]
+    setup = """\
+set -euo pipefail
+MSSQL_PYTHON_DIR="$PWD/checkout"
+mkdir -p "$MSSQL_PYTHON_DIR/mssql_python/pybind" "$PWD/venv bin" "$PWD/path bin"
+printf '#!/bin/sh\\necho job venv Python\\n' > "$PWD/venv bin/python"
+printf '#!/bin/sh\\necho selected hosted Python\\n' > "$PWD/path bin/python"
+printf '#!/bin/sh\\npython\\n' > "$MSSQL_PYTHON_DIR/mssql_python/pybind/build.sh"
+chmod +x "$PWD/venv bin/python" "$PWD/path bin/python"
+export PATH="$PWD/path bin:$PATH"
+"""
+    assignment = 'MSSQL_PYTHON_BIN="$PWD/venv bin/python"' if remote else "MSSQL_PYTHON_BIN=python"
+    result = subprocess.run(
+        [_BASH, "-c", f"{setup}\n{assignment}\n{delegate}"],
+        cwd=tmp_path, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["=== Building ddbc_bindings ===", expected]
+
+
 @pytest.mark.parametrize(
     "template",
     ["test-mssql-python-macos-template.yml", "test-mssql-python-odbc-template.yml"],

@@ -67,7 +67,12 @@ steps:
     echo "=== Building ddbc_bindings ==="
     cd "$MSSQL_PYTHON_DIR/mssql_python/pybind"
     chmod +x build.sh
-    ./build.sh
+    native_path="$PATH"
+    if [[ "$MSSQL_PYTHON_BIN" == /* ]]; then
+      # The upstream shell and CMake scripts both invoke python by name.
+      native_path="${MSSQL_PYTHON_BIN%/*}:$native_path"
+    fi
+    PATH="$native_path" ./build.sh
 
     # Build and install the local Rust wheel before upstream package setup.
     echo "=== Building mssql-py-core ==="
