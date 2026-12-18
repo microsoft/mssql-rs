@@ -31,30 +31,33 @@ the original instance; variant hunting proactively sweeps its neighbors before u
 
 1. **Classify the undertested axis.** Name the variable existing tests held constant:
    - **Shape / value-space:** flag or variant tested at one value (e.g., nullable vs `NOT NULL`,
-     empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`).
-     For snapshot/restore logic, cross initially absent vs pre-existing state (including
-     pre-existing but empty, so existence is recorded separately from content), missing vs
-     present values, each stored value type (including forms a convenience reader rewrites,
-     such as expandable strings), and sibling entries that cleanup must preserve.
-     For fixed-width options, headers, or TLV fields of spec length `N`, cross lengths `0`,
-     `N - 1`, `N`, and `N + 1` (both fitting inside the buffer and overrunning its end) rather
-     than holding the declared length at `N`. For sequential or nested length-prefixed sub-blocks,
-     cross declared length `0` with trailing valid bytes, a length shorter than the inner field,
-     and a length overrunning the outer buffer. For length-prefixed UTF-16 wire strings and token
-     bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
-     whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`. For
-     For incoming peer request headers (`ALL_HEADERS` sub-header types/lengths/bounds) and
-     `TYPE_INFO` / parameter decoders, cross valid boundary enum/ID values, identifier limits (BMP
-     and supplementary characters), metadata maxima, and discrete nullable-type widths against
-     out-of-range values (paired with both NULL and short valid payloads), mismatched non-NULL
-     value lengths, parameter `StatusFlags` (`fDefaultValue` on direct and raw-fallback lookup
-     arms, `fEncrypted`), unpaired UTF-16 surrogates vs odd byte counts in unused Unicode
-     parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
-     leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
-     malformed inputs return a distinct parse error without mutating state rather than a
-     lookup-miss response. For parameterized token emitters and their
-     dispatchers (such as batch `DONE` vs procedure `DONEINPROC`), cross every error branch
-     (leading and terminal, first-set and following-set) with every completion-token context.
+     empty vs non-empty, `NULL` vs typed `NULL`, fixed-length vs PLP/MAX, `float32` vs `float16`):
+     - *Snapshot/restore state:* cross initially absent vs pre-existing state (including
+       pre-existing but empty, so existence is recorded separately from content), missing vs
+       present values, each stored value type (including forms a convenience reader rewrites,
+       such as expandable strings), and sibling entries that cleanup must preserve.
+     - *Fixed-width and length-prefixed blocks:* for fixed-width options, headers, or TLV fields
+       of spec length `N`, cross lengths `0`, `N - 1`, `N`, and `N + 1` (both fitting inside the
+       buffer and overrunning its end) rather than holding the declared length at `N`; for
+       sequential or nested length-prefixed sub-blocks, cross declared length `0` with trailing
+       valid bytes, a length shorter than the inner field, and a length overrunning the outer
+       buffer.
+     - *UTF-16 wire strings and token bodies:* cross `max` BMP units, `max + 1` BMP units, and
+       supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
+       code-unit count exceeds `max`.
+     - *Peer request headers, `TYPE_INFO`, and parameter decoders:* cross `ALL_HEADERS`
+       sub-header types/lengths/bounds, valid boundary enum/ID values, identifier limits (BMP
+       and supplementary characters), metadata maxima, and discrete nullable-type widths against
+       out-of-range values (paired with both NULL and short valid payloads), mismatched non-NULL
+       value lengths, parameter `StatusFlags` (`fDefaultValue` on direct and raw-fallback lookup
+       arms, `fEncrypted`), unpaired UTF-16 surrogates vs odd byte counts in unused Unicode
+       parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
+       leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
+       malformed inputs return a distinct parse error without mutating state rather than a
+       lookup-miss response.
+     - *Parameterized completion-token emitters and dispatchers:* cross every error branch
+       (leading and terminal, first-set and following-set) with every completion-token context
+       (such as batch `DONE` vs procedure `DONEINPROC`).
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
      Cross declared input totals with per-call truncation or code-unit rounding:
@@ -91,12 +94,10 @@ the original instance; variant hunting proactively sweeps its neighbors before u
    - **Configuration cross-product:** each knob acting on the same response or frame path
      combined with every other one (delays with close-after, split output with a held
      end-of-message, stalls with a server close). A knob verified alone says nothing about its
-     combinations. Transport kind is a knob for any rule on what one write or read may hold,
-     such as coalescing or frame and record boundaries: TCP is a byte stream, while SQL Server
-     reads each TLS record, and each message on its message-type named pipes, as one unit.
-     Shared memory and LocalDB both connect over named pipes. A charge to a deadline is a knob
-     too: cross each charge source (admission, recovery, a lock wait) with each path that
-     carries it and with each point the clock starts (before the wait, after it, none). A
+     combinations. Transport kind is also a knob for any rule on what one write or read may hold,
+     such as coalescing or frame and record boundaries (see **Transport** below). A charge to a
+     deadline is a knob too: cross each charge source (admission, recovery, a lock wait) with each
+     path that carries it and with each point the clock starts (before the wait, after it, none). A
      template or function parameter tested only at its default is a knob too: change it and
      ask whether every guard, pattern or path that depends on it follows.
    - **Every emitting site:** each place that writes to the wire or the peer, timers and
@@ -117,11 +118,14 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      and state captured under the old connection generation reused afterwards.
    - **Transport:** TCP, named pipes, shared memory and strict TLS (TDS 8) are each a distinct
      path for framing, timeouts, recovery and data-source resolution. A feature verified over one
-     says nothing about the others. A rule on what one write may hold is keyed on the transport
-     kind, not on TLS alone. The transport kind includes every wrapper the stream can still be in
-     when the rule applies: the TDS 7.4 TLS-over-TDS wrapper, for example, stays after login-only
-     TLS. Encryption is its own dimension: on each transport, plaintext
-     after login and TLS are distinct paths. The environment can override what a test asks for:
+     says nothing about the others. A rule on what one write or read may hold (such as coalescing
+     or frame and record boundaries) is keyed on the transport kind, not on TLS alone: TCP is a
+     byte stream, while SQL Server reads each TLS record, and each message on its message-type
+     named pipes, as one unit. Shared memory and LocalDB both connect over named pipes. The
+     transport kind includes every wrapper the stream can still be in when the rule applies: the
+     TDS 7.4 TLS-over-TDS wrapper, for example, stays after login-only TLS. Encryption is its own
+     dimension: on each transport, plaintext after login and TLS are distinct paths. The
+     environment can override what a test asks for:
      a server that forces encryption runs `PreferOff` over TLS (the Linux and ARM CI legs mount
      `conf/mssql.conf`, which sets `forceencryption = 1`), and the connection provider connects
      LocalDB with `PreferOff` whatever is requested (`tds_connection_provider.rs`), so LocalDB
