@@ -580,6 +580,14 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 ## 10. Testing
 
+- When conversion drops or normalizes input, ask whether declared-length checks
+  count application bytes or retained bytes. Cross odd per-call WCHAR lengths
+  with exact, short and excess declared totals through the exported DAE calls;
+  assert payload bytes, error timing and SQLSTATE independently.
+- Platform codec success and error recovery are distinct contracts. Ask whether
+  each backend reports the same invalid sequence as an error before sharing an
+  expected replacement. Pin fixed input/output bytes per backend and retain
+  separate recovery cases; a Linux-only run does not establish Darwin behavior.
 - Unit tests for pure logic go in `#[cfg(test)]` modules inside the source file.
 - Cover the exported entry point as the application calls it; an inner-function
   test alone does not prove that production traffic reaches the tested branch.
