@@ -241,14 +241,16 @@ pub struct SmpConnectionDetails {
     /// once per message; a packet whose Status sets IGNORE without EOM, sets
     /// both reset bits, or sets a reset bit outside the first packet of a batch,
     /// RPC or transaction manager request (MS-TDS 2.2.3.1.2); an ATTENTION that
-    /// carries data (MS-TDS 2.2.3.1.1); a batch, RPC or transaction manager
-    /// request whose ALL_HEADERS breaks MS-TDS 2.2.5.3 to 2.2.5.3.3, a batch
-    /// whose SQLText has an odd byte count (MS-TDS 2.2.6.7), and a transaction
+    /// carries data (MS-TDS 2.2.3.1.1); a batch or transaction manager request
+    /// whose ALL_HEADERS breaks MS-TDS 2.2.5.3 to 2.2.5.3.3, a batch whose
+    /// SQLText has an odd byte count (MS-TDS 2.2.6.7), and a transaction
     /// manager request whose RequestType is missing or undefined (MS-TDS
-    /// 2.2.6.9), where a request with a Trace Activity header below TDS 7.4 is
-    /// also rejected with an error, as MS-TDS 2.2.5.3.3 requires; a SYN whose
-    /// SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is not
-    /// the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
+    /// 2.2.6.9), where a batch, RPC, or transaction manager request with a
+    /// Trace Activity header below TDS 7.4 is also rejected with an error, as
+    /// MS-TDS 2.2.5.3.3 requires (an RPC request with other ALL_HEADERS
+    /// breaches or malformed target/parameters closes the connection); a SYN
+    /// whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is
+    /// not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a system stored procedure (by
     /// `ProcID` or normalized name), in arrival order (MS-TDS 2.2.6.6), such as

@@ -54,6 +54,7 @@ pub enum PacketType {
     PreLogin = 0x12,
     TabularResult = 0x04,
     Attention = 0x06,
+    BulkLoad = 0x07,
     Login7 = 0x10,
     RpcRequest = 0x03,
     TransactionManager = 0x0E,
@@ -69,6 +70,7 @@ impl TryFrom<u8> for PacketType {
             0x12 => Ok(PacketType::PreLogin),
             0x04 => Ok(PacketType::TabularResult),
             0x06 => Ok(PacketType::Attention),
+            0x07 => Ok(PacketType::BulkLoad),
             0x10 => Ok(PacketType::Login7),
             0x03 => Ok(PacketType::RpcRequest),
             0x0E => Ok(PacketType::TransactionManager),
@@ -3709,5 +3711,17 @@ mod tests {
             &[0xFD, 0x03, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
             "leading error in SQL batch must close with DONE"
         );
+    }
+
+    #[test]
+    fn packet_type_try_from_recognizes_bulk_load_and_rejects_unknown() {
+        assert_eq!(PacketType::try_from(0x07).unwrap(), PacketType::BulkLoad);
+        assert_eq!(PacketType::BulkLoad as u8, 0x07);
+        for invalid in [0x00u8, 0x02, 0x05, 0x09, 0xFF] {
+            assert!(matches!(
+                PacketType::try_from(invalid),
+                Err(ProtocolError::InvalidPacketType(b)) if b == invalid
+            ));
+        }
     }
 }
