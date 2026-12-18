@@ -1433,9 +1433,11 @@ TEST_F(GetInfoLiveTest, VarcharColumnCaseSensitivityFollowsTheConnection) {
             "SELECT CAST('a' AS varchar(10)) COLLATE Latin1_General_CS_AS, "
             "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CS_AS, "
             "CAST('a' AS varchar(max)) COLLATE Latin1_General_CI_AS, "
-            "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS");
+            "CAST(N'a' AS nvarchar(10)) COLLATE Latin1_General_CI_AS, "
+            "CAST('a' AS char(10)) COLLATE Latin1_General_CS_AS, "
+            "CAST('a' AS char(10)) COLLATE Latin1_General_CI_AS");
         std::vector<SQLLEN> reported;
-        for (SQLUSMALLINT column = 1; column <= 4; ++column) {
+        for (SQLUSMALLINT column = 1; column <= 6; ++column) {
             SQLLEN value = -1;
             EXPECT_SQL_OK(SQLColAttribute(stmt_, column, SQL_DESC_CASE_SENSITIVE, nullptr, 0,
                                           nullptr, &value),
@@ -1446,12 +1448,13 @@ TEST_F(GetInfoLiveTest, VarcharColumnCaseSensitivityFollowsTheConnection) {
         return reported;
     };
 
-    EXPECT_EQ((std::vector<SQLLEN>{SQL_FALSE, SQL_TRUE, SQL_FALSE, SQL_FALSE}),
+    EXPECT_EQ((std::vector<SQLLEN>{SQL_FALSE, SQL_TRUE, SQL_FALSE, SQL_FALSE, SQL_FALSE,
+                                   SQL_FALSE}),
               columnCaseSensitivity())
         << "case-insensitive connection";
     ExecDirect("USE [" + cs.name + "]");
     ExecDirect("USE [" + loginDatabase + "]");
-    EXPECT_EQ((std::vector<SQLLEN>{SQL_TRUE, SQL_TRUE, SQL_TRUE, SQL_FALSE}),
+    EXPECT_EQ((std::vector<SQLLEN>{SQL_TRUE, SQL_TRUE, SQL_TRUE, SQL_FALSE, SQL_TRUE, SQL_TRUE}),
               columnCaseSensitivity())
         << "after using a _CS_ database";
 }

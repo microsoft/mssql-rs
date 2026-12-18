@@ -270,16 +270,18 @@ when it reads COLMETADATA (`sqlctokn.cpp:1019-1040`). `nchar`, `nvarchar`,
 `text`, the legacy `SQLCHARACTER`/`SQLVARCHAR` tokens and every other type keep
 the server's bit (`sqlctokn.cpp:768`). Measured with msodbcsql18 18.7.1.1:
 
-| Connection | `varchar` `_CS_` | `nvarchar` `_CS_` | `varchar` `_CI_` | `nvarchar` `_CI_` |
-|---|---:|---:|---:|---:|
-| Case-insensitive login | 0 | 1 | 0 | 0 |
-| After `USE` of a case-sensitive database and back | 1 | 1 | 1 | 0 |
+| Connection | `varchar` `_CS_` | `nvarchar` `_CS_` | `varchar(max)` `_CI_` | `nvarchar` `_CI_` | `char` `_CS_` | `char` `_CI_` |
+|---|---:|---:|---:|---:|---:|---:|
+| Case-insensitive login | 0 | 1 | 0 | 0 | 0 | 0 |
+| After `USE` of a case-sensitive database and back | 1 | 1 | 1 | 0 | 1 | 1 |
 
 Before AB#49812 this driver reported the column's own bit for every type, so
-it differed in the `varchar` columns of both rows. The driver now applies the
-connection flag when it captures each result's metadata: after execute, after
-a parameter array and on `SQLMoreResults`. The same metadata answers
-`SQLColAttribute` and the IRD.
+it differed in the `char` and `varchar` columns of both rows. The driver now
+applies the connection flag when it captures each result's metadata: after
+execute, after a parameter array and on `SQLMoreResults`, so
+`SQLColAttribute` reports it.
+`SQLGetDescField` on the IRD still rejects `SQL_DESC_CASE_SENSITIVE` with
+`HY091` for every column except native JSON; that gap predates AB#49812.
 
 ## Capability ledger
 
