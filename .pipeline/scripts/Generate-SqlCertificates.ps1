@@ -171,6 +171,9 @@ function Get-DiskSectorReport {
         "=== stornvme ForcedPhysicalSectorSizeInBytes: $(if ($forced) { $forced -join ', ' } else { '(not set)' })"
     } catch {
         "Reading disk sector sizes failed: $($_.Exception.Message)"
+    } finally {
+        # PowerShell@2 exits with $LASTEXITCODE; a failed best-effort probe must not fail the step.
+        $global:LASTEXITCODE = 0
     }
 }
 
@@ -288,6 +291,9 @@ function Invoke-SqlStartupDiagnostics($reason) {
         Write-Host "##[endgroup]"
     } catch {
         Write-Host "##[warning]Collecting SQL Server diagnostics failed: $($_.Exception.Message)"
+    } finally {
+        # sc.exe/netstat.exe exit codes must not fail a step whose restart later succeeds.
+        $global:LASTEXITCODE = 0
     }
 }
 

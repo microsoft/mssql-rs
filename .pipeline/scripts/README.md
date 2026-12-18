@@ -370,7 +370,8 @@ ACL, which are read even when the private key cannot be opened, and the disk
 sector sizes) and publishes the
 full set, including all ERRORLOG files, as the
 `sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
-collect nothing.
+collect nothing. Diagnostic probes reset `$LASTEXITCODE`, so a failed probe
+never fails the step. Covered by `test_generate_sql_certificates.py`.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
