@@ -195,6 +195,33 @@ class PipelineTimeoutAndWiringTests(unittest.TestCase):
         self.assertNotIn(b"\r", raw, "Bash script must use LF line endings")
         self.assertTrue(raw.startswith(b"#!/bin/bash\n"))
 
+    def test_build_jobs_approaching_60m_have_explicit_timeouts(self) -> None:
+        text = VALIDATION_STAGES.read_text(encoding="utf-8")
+        jobs = _parse_job_blocks(text)
+        expected = {
+            "Build_Windows": 90,
+            "Build_Linux": 90,
+            "Build_Linux_ARM": 90,
+            "Build_MacOS": 90,
+        }
+        for job_name, expected_minutes in expected.items():
+            self.assertIn(job_name, jobs)
+            self.assertIn(
+                "timeoutInMinutes",
+                jobs[job_name],
+                f"{job_name} must not fall back to the default 60m timeout",
+            )
+            self.assertEqual(int(jobs[job_name]["timeoutInMinutes"]), expected_minutes)
+
+        if yaml is not None:
+            doc = yaml.safe_load(text)
+            build_stage = next(s for s in doc["stages"] if s.get("stage") == "Build")
+            yaml_jobs = {
+                j["job"]: j for j in build_stage["jobs"] if isinstance(j, dict) and "job" in j
+            }
+            for job_name, expected_minutes in expected.items():
+                self.assertEqual(yaml_jobs[job_name].get("timeoutInMinutes"), expected_minutes)
+
     def test_build_linux_discovers_pipeline_script_unittests_before_container_build(self) -> None:
         text = VALIDATION_STAGES.read_text(encoding="utf-8")
         build_linux_pos = text.index("- job: Build_Linux\n")

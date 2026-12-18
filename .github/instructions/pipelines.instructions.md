@@ -45,6 +45,8 @@ A template parameter that selects an input (producer job, output step, artifact 
 
 When moving existing steps behind a compile-time branch, keep the tests for the original path and add wiring checks for any new path omitted by PR validation. Ask which branch each test reads and whether its shell fixture still provides the job environment and helper calls. Shared agent state changed during prep needs an `always()` cleanup on the same branch; test restoration after partial setup failure, with and without pre-existing state. When teardown removes credentials, deny that removal in a test and check that the step fails rather than reporting success.
 
+Before removing a test for a job that moved or was retired, check every job and setting it asserts. Keep the assertions for jobs that remain, and change each retained setting independently to verify its assertion still catches a regression.
+
 When removing one artifact producer, ask which tests also cover the remaining producers or the shared consumer. Update the fixture rather than deleting those cases. Keep old and new artifacts in the same simulated build and check that independent producer retries and a consumer-stage retry report the latest content.
 
 On failed-job retries, a peer that already succeeded may not run again or publish artifacts for the new attempt. Ask whether each wait can recognize that retained success before it times out. Test a retry where only the waiting job reruns and one where the publisher also reruns; never treat missing timeline data as proof that the publisher is done.

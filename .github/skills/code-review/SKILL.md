@@ -328,6 +328,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   run on a shared pool? Check which branch the wiring test inspects and which interpreter
   delegated scripts resolve after PATH changes. Do standalone script tests supply the selected
   branch's environment, including values passed in `env:` rather than the script body?
+- **Deleting one job's test can drop checks for other jobs.** Which assertions in the
+  deleted test apply to jobs that remain? Check that those assertions still fail when
+  the retained job's setting changes.
 - **A producer can expire before an independently queued consumer.** Do the template's actual
   deadlines cover consumer queueing, runtime, and cleanup, not just runtime? Does each outer step
   timeout cover the sum of serial waits, not just the longest wait?
