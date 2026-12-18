@@ -462,12 +462,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   reconciliation of side effects a callee may commit before yielding `Pending`
   (completion, sequence, or reset accounting) uses an RAII drop guard armed before
   `.await` so an external future drop (outer `select!` or `timeout`) cannot bypass it.
-  Require an exit-kind matrix — success, server error after final DONE, early server
+  Require: an exit-kind matrix — success, server error after final DONE, early server
   error, client failure after admission before send, drop at each `.await` (including
   calls continuing a held resource, asserting it is settled and the next call reports
-  the interruption), and timeout — with each row leaving state free for a sibling, plus
+  the interruption), and timeout — with each row leaving state free for a sibling;
   before- and after-commit poll-then-drop tests across every framing variant, including
-  direct drop without detaching.
+  direct drop without detaching; and a reset-on-entry test crossing each way the
+  previous request ended with the next request's entry.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
   reading payloads.** When a token or subtype header carries an outer length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
@@ -490,16 +491,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   delay-injection tests at every pre-response wait (including inside helpers) asserting
   total time stays within budget with a timeout error while in-budget rows succeed, plus
   a charge-source × carrying-path (e.g., session kind) × clock-start (before wait, after
-  wait, none) matrix whose double-charge mutant fails. For retry loops, check that a
+  wait, none) matrix asserting the request ends at the one deadline and failing under a
+  double-charge mutant. For retry loops, check that a
   deadline stop is not reported as exhaustion — compare exact diagnostics before,
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
 - **A test server must be a strict oracle by default in both directions, and every
-  caller and exit must enforce it.** Check that peer protocol rules (including message
-  grammar) are validated in every parser without silent fallbacks (`unwrap_or(default)`)
-  or error arms that only answer, recorded in one violation list, and met with the
-  spec-named reaction (close or reject; only unverified reactions are recorded and
-  answered). Check that every normal emitting site — timers and background tasks
+  caller and exit must enforce it.** Check that every parser validates peer protocol
+  rules (including message grammar) without silent fallbacks (`unwrap_or(default)`) or
+  answer-only error arms, records violations in one place, and applies the spec-named
+  reaction (close or reject; only unverified reactions are recorded and answered). Check
+  that every normal emitting site — timers and background tasks
   included — stays conformant (e.g., negotiated packet size, response ordering) in every
   state and under holds, stalls, and delays unless an explicit per-test or
   fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,

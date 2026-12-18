@@ -121,7 +121,7 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      says nothing about the others. A rule on what one write or read may hold (such as coalescing
      or frame and record boundaries) is keyed on the transport kind, not on TLS alone: TCP is a
      byte stream, while SQL Server reads each TLS record, and each message on its message-type
-     named pipes, as one unit, and shared memory and LocalDB both connect over named pipes. The
+     named pipes, as one unit. Shared memory and LocalDB both connect over named pipes. The
      transport kind includes every wrapper the stream can still be in when the rule applies: the
      TDS 7.4 TLS-over-TDS wrapper, for example, stays after login-only TLS. Encryption is its own
      dimension: on each transport, plaintext after login and TLS are distinct paths. The
