@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use bitflags::bitflags;
 
 use crate::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
+use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::sql_string::{EncodingType, SqlString};
 use crate::datatypes::sql_tvp::{
     TvpColumnDef, TvpTypeName, validate_tvp_columns, write_tvp_column_metadata,
