@@ -1814,6 +1814,7 @@ def test_obsolete_mssql_python_linux_build_is_removed():
         {
             "template": "test-mssql-python-macos-template.yml",
             _MACOS_REMOTE: {"parameters": {"remoteSql": True}},
+            _ELSE: {"parameters": {"pythonArchitecture": "arm64"}},
         }
     ]
     assert jobs["Test_mssql_python_on_mssql_odbc"]["steps"] == [
@@ -1852,10 +1853,6 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
         for entry in vpn_steps if "${{ if eq(parameters.phase, 'connect') }}" in entry
     )
     assert endpoint["condition"] == connect["condition"] == "${{ parameters.connectCondition }}"
-    hosted = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, False)
-    join = next(step for step in hosted if step.get("displayName") == "Wait for Colima and SQL Server")
-    # Both routes allow the same startup wait; only ACES then waits for a credential.
-    assert int(endpoint["env"]["MAX_WAIT_SECONDS"]) == int(join["script"].rsplit(" ", 1)[1])
     [disconnect, stage, publish] = next(
         entry["${{ if eq(parameters.phase, 'teardown') }}"]
         for entry in vpn_steps
@@ -2177,7 +2174,7 @@ def test_macos_sql_setup_always_starts_in_the_background():
     ) in script
 
 
-def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
+def test_macos_colima_budget_allows_a_full_retry():
     def default(script, name):
         text = (_ROOT / ".pipeline" / "scripts" / script).read_text(encoding="utf-8")
         return int(re.search(rf"{name}=\$\{{{name}:-([0-9]+)\}}", text).group(1))
@@ -2185,19 +2182,9 @@ def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
     attempt = default("start-colima-macos.sh", "COLIMA_START_TIMEOUT_SECONDS")
     attempts = default("start-colima-macos.sh", "COLIMA_START_ATTEMPTS")
     colima = default("start-colima-macos.sh", "COLIMA_BUDGET_SECONDS")
-    sql = default("start-sql-server-macos.sh", "SETUP_BUDGET_SECONDS")
     assert attempt >= 900
     assert attempts >= 2
     assert colima >= 2 * attempt + 120
-
-    # Hosted Colima now only backs the PR mssql-python macOS job.
-    python = _macos_branch(
-        load_template("test-mssql-python-macos-template.yml")["steps"], _PYTHON_REMOTE, False
-    )
-    join = next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server")
-    timeout = int(join["script"].rsplit(" ", 1)[1])
-    assert timeout >= colima + sql + 180
-    assert join["timeoutInMinutes"] * 60 > timeout
 
 
 def _background_step(tmp_path, *args, timeout=30):
@@ -2521,44 +2508,32 @@ def test_background_step_wait_requires_a_started_command(tmp_path):
     assert "No background command was started in missing" in result.stdout
 
 
-def test_mssql_python_macos_build_overlaps_startup_and_readiness_gates_tests():
+def test_mssql_python_macos_pr_path_builds_and_verifies_without_sql():
     steps = _macos_branch(
         load_template("test-mssql-python-macos-template.yml")["steps"], _PYTHON_REMOTE, False
     )
     named = {step["displayName"]: step for step in steps if "displayName" in step}
-    ready = "and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))"
-    sql = next(step for step in steps if step.get("template") == "sql-setup-template.yml")
-    assert sql["parameters"] == {"buildTarget": "MacOS"}
     build = named["Build ddbc_bindings and mssql-py-core"]
-    join = named["Wait for Colima and SQL Server"]
-    tests = named["Run mssql-python tests"]
-    assert join["condition"] == tests["condition"] == ready
+    install = named["Install mssql-python packages"]
     smoke = named["Verify installed mssql-python runtime"]
-    order = [steps.index(step) for step in (sql, build, smoke, join, tests)]
+    order = [steps.index(step) for step in (build, install, smoke)]
     assert order == sorted(order)
-    assert join["script"].startswith(
-        'bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" '
-    )
+    assert not any(step.get("template") == "sql-setup-template.yml" for step in steps)
     assert not any(step.get("template") == "generate-sql-password-template.yml" for step in steps)
+    for absent in (
+        "Wait for Colima and SQL Server",
+        "Run mssql-python tests",
+        "Publish mssql-python macOS test results",
+        "Cleanup SQL Server",
+    ):
+        assert absent not in named
     assert smoke.get("condition", "succeeded()") == "succeeded()"
     for step in steps:
         assert not step.get("continueOnError", False)
 
     setup_results = named["Publish mssql-python macOS setup results"]
-    test_results = named["Publish mssql-python macOS test results"]
     assert setup_results["condition"] == "succeededOrFailed()"
-    assert test_results["condition"] == (
-        "and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))"
-    )
-    for publish in (setup_results, test_results):
-        assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
-    cleanup = named["Cleanup SQL Server"]
-    assert cleanup["condition"] == (
-        "and(always(), eq(variables['macosSqlStarted'], 'true'))"
-    )
-    stop = cleanup["script"].index('background-step.sh stop "$(Agent.TempDirectory)/macos-sql"')
-    assert stop < cleanup["script"].index("docker rm --force sqlserver")
-    assert cleanup["env"]["TOOLCHAIN_DIR"] == "$(Agent.TempDirectory)/docker-toolchain"
+    assert setup_results["inputs"]["failTaskOnMissingResultsFile"] is True
     assert named["Cleanup"]["condition"] == "always()"
 
 
@@ -2976,7 +2951,6 @@ def test_mssql_python_odbc_job_includes_non_slow_stress_tests():
 @pytest.mark.parametrize(
     ("template", "display_name", "command", "remote"),
     [
-        ("test-mssql-python-macos-template.yml", "Run mssql-python tests", "python", False),
         ("test-mssql-python-macos-template.yml", "Run mssql-python tests", "aces_python", True),
         (
             "test-mssql-python-odbc-template.yml",
@@ -2989,15 +2963,13 @@ def test_mssql_python_odbc_job_includes_non_slow_stress_tests():
 @pytest.mark.parametrize("exit_code", [0, 1, 2, 3, 4, 5, 125, 126, 127, 137])
 @pytest.mark.parametrize("reason", ["PullRequest", "IndividualCI", "BatchedCI", "Manual", "Schedule", ""])
 def test_python_pipeline_test_exit_codes(tmp_path, template, display_name, command, remote, exit_code, reason):
-    step = next(
-        step for step in load_template(template)["steps"]
-        if step.get("displayName") == display_name
-    )
+    steps = load_template(template)["steps"]
+    if "macos" in template:
+        steps = _macos_branch(steps, _PYTHON_REMOTE, remote)
+    step = next(step for step in steps if step.get("displayName") == display_name)
     script = step["script"].replace("$(Build.SourcesDirectory)", "/source workspace")
     if "macos" in template:
-        assert step["env"]["MSSQL_PYTHON_BIN"] == (
-            "${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}"
-        )
+        assert step["env"]["MSSQL_PYTHON_BIN"] == "$(ACES_PYTHON)"
     script = re.sub(r"\$\{\{.*?\}\}", "10m", script)
     script_path = tmp_path / "run-step.sh"
     script_path.write_text(

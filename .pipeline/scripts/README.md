@@ -663,10 +663,6 @@ The command must not depend on a later step's output.
 
 Pipeline jobs use it to overlap infrastructure startup with builds:
 
-- The hosted job in `test-mssql-python-macos-template.yml` uses
-  `sql-setup-template.yml` to start Colima and SQL Server while building the
-  native bindings. It joins before pytest and stops unfinished startup during
-  cleanup, including failed builds and advisory smoke-check skips.
 - `build-template-container.yml` (Linux x64 PRs) overlaps
   `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
   `Check Format`, joins before `Start SQL Server in Docker`, and stops any

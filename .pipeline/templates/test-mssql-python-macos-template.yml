@@ -1,16 +1,24 @@
-# Template for running mssql-python tests on macOS
-# Builds mssql-py-core + ddbc_bindings while SQL Server starts via Colima
-# (no TLS certs), then runs pytest with TrustServerCertificate=yes.
+# Template for building mssql-python on macOS and, on CI, running its tests.
+# Builds mssql-py-core + ddbc_bindings, installs them and verifies the runtime.
 #
-# remoteSql: true runs on an ACES agent instead, against the sql-host-template
-# instance `macos_py` over the P2S VPN (see macos-vpn-template.yml); the job
-# must map SQL_CREDENTIAL_GENERATION and a vpn-signer-template for `py_macos`
-# must run in the same stage.
+# remoteSql: true runs on an ACES agent and then runs pytest against the
+# sql-host-template instance `macos_py` over the P2S VPN (see
+# macos-vpn-template.yml); the job must map SQL_CREDENTIAL_GENERATION and a
+# vpn-signer-template for `py_macos` must run in the same stage.
+# remoteSql: false is the PR path on a hosted agent: build and verify only.
+# CI runs the suite on ACES.
 
 parameters:
 - name: remoteSql
   type: boolean
   default: false
+# Interpreter architecture for the hosted path; must match the job's vmImage.
+- name: pythonArchitecture
+  type: string
+  default: x64
+  values:
+  - x64
+  - arm64
 
 steps:
 - ${{ if eq(parameters.remoteSql, true) }}:
@@ -28,15 +36,12 @@ steps:
 - ${{ else }}:
   - script: bash .pipeline/scripts/configure-macos-dns.sh
     displayName: 'Configure macOS fallback DNS'
-  # Start infrastructure before the native builds; join before running tests.
-  - template: sql-setup-template.yml
-    parameters:
-      buildTarget: MacOS
 
   # ── 1. Python & Cargo setup ────────────────────────────────────────────────
   - task: UsePythonVersion@0
     inputs:
       versionSpec: '3.13'
+      architecture: ${{ parameters.pythonArchitecture }}
       addToPath: true
     displayName: 'Use Python 3.13 on macOS'
 
@@ -141,77 +146,55 @@ steps:
       clientId: py_macos
       sqlInstanceId: macos_py
       sentinelName: py_macos
-- ${{ else }}:
-  # Covers Colima's 32m retry budget, SQL's 20m budget, and cleanup.
-  - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/macos-sql" 3300
-    displayName: 'Wait for Colima and SQL Server'
-    condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
-    timeoutInMinutes: 60
 
-# ── 6. Run tests ─────────────────────────────────────────────────────────────
-- script: |
-    set -euo pipefail
-    if [ -n "${REMOTE_SQL_HOST:-}" ]; then
-      # Exported here rather than through env: because DB_HOST is also a
-      # pipeline variable (bare IP from poll-for-endpoint.sh); build 200119
-      # ran the tests against that bare IP on port 1433 despite the override.
-      export DB_HOST="${REMOTE_SQL_HOST},${REMOTE_SQL_PORT}"
-      export SQL_SERVER="${DB_HOST}"
-      export DB_CONNECTION_STRING="Server=tcp:${DB_HOST};Database=master;Uid=sa;Pwd=${SQL_PASSWORD};TrustServerCertificate=yes"
-    fi
-    echo "Tests target DB_HOST=${DB_HOST:-} SQL_SERVER=${SQL_SERVER:-}"
-    rc=0
-    "$MSSQL_PYTHON_BIN" -m pytest "$(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/" \
-      -v --tb=short --junitxml="$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml" || rc=$?
-    if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
-      echo "##vso[task.logissue type=warning]mssql-python macOS tests did not fully pass"
-      echo "##vso[task.complete result=SucceededWithIssues;]"
-      exit 0
-    fi
-    exit "$rc"
-  displayName: 'Run mssql-python tests'
-  condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
-  env:
-    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
-    SQL_PASSWORD: $(SQL_PASSWORD)
-    ${{ if eq(parameters.remoteSql, true) }}:
+  # ── 6. Run tests ───────────────────────────────────────────────────────────
+  - script: |
+      set -euo pipefail
+      if [ -n "${REMOTE_SQL_HOST:-}" ]; then
+        # Exported here rather than through env: because DB_HOST is also a
+        # pipeline variable (bare IP from poll-for-endpoint.sh); build 200119
+        # ran the tests against that bare IP on port 1433 despite the override.
+        export DB_HOST="${REMOTE_SQL_HOST},${REMOTE_SQL_PORT}"
+        export SQL_SERVER="${DB_HOST}"
+        export DB_CONNECTION_STRING="Server=tcp:${DB_HOST};Database=master;Uid=sa;Pwd=${SQL_PASSWORD};TrustServerCertificate=yes"
+      fi
+      echo "Tests target DB_HOST=${DB_HOST:-} SQL_SERVER=${SQL_SERVER:-}"
+      rc=0
+      "$MSSQL_PYTHON_BIN" -m pytest "$(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/" \
+        -v --tb=short --junitxml="$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml" || rc=$?
+      if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
+        echo "##vso[task.logissue type=warning]mssql-python macOS tests did not fully pass"
+        echo "##vso[task.complete result=SucceededWithIssues;]"
+        exit 0
+      fi
+      exit "$rc"
+    displayName: 'Run mssql-python tests'
+    condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
+    env:
+      MSSQL_PYTHON_BIN: $(ACES_PYTHON)
+      SQL_PASSWORD: $(SQL_PASSWORD)
       # The tests build Server=<DB_HOST> with no port, so the script carries
       # the port in the host.
       REMOTE_SQL_HOST: $(DB_HOST)
       REMOTE_SQL_PORT: $(DB_PORT)
-    ${{ else }}:
-      DB_CONNECTION_STRING: 'Server=tcp:127.0.0.1,1433;Database=master;Uid=sa;Pwd=$(SQL_PASSWORD);TrustServerCertificate=yes'
-      DB_HOST: '127.0.0.1'
-      SQL_SERVER: '127.0.0.1'
-    DB_USERNAME: 'sa'
-    SQL_DATABASE: 'master'
-    TRUST_SERVER_CERTIFICATE: 'true'
+      DB_USERNAME: 'sa'
+      SQL_DATABASE: 'master'
+      TRUST_SERVER_CERTIFICATE: 'true'
 
-- task: PublishTestResults@2
-  condition: and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))
-  displayName: Publish mssql-python macOS test results
-  inputs:
-    testResultsFiles: '**/pytest-mssql-python-macos-results.xml'
-    testRunTitle: 'mssql-python macOS tests'
-    failTaskOnFailedTests: false
-    failTaskOnMissingResultsFile: true
+  - task: PublishTestResults@2
+    condition: and(succeededOrFailed(), eq(variables['mssqlPythonReady'], 'true'))
+    displayName: Publish mssql-python macOS test results
+    inputs:
+      testResultsFiles: '**/pytest-mssql-python-macos-results.xml'
+      testRunTitle: 'mssql-python macOS tests'
+      failTaskOnFailedTests: false
+      failTaskOnMissingResultsFile: true
 
-- ${{ if eq(parameters.remoteSql, true) }}:
   - template: macos-vpn-template.yml
     parameters:
       phase: teardown
       clientId: py_macos
       sentinelName: py_macos
-- ${{ else }}:
-  - script: |
-      set -euo pipefail
-      bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/macos-sql"
-      export PATH="$TOOLCHAIN_DIR/bin:$PATH"
-      docker rm --force sqlserver || true
-    displayName: Cleanup SQL Server
-    condition: and(always(), eq(variables['macosSqlStarted'], 'true'))
-    env:
-      TOOLCHAIN_DIR: '$(Agent.TempDirectory)/docker-toolchain'
 
 - script: rm -rf $(Build.SourcesDirectory)/../mssql-python || true
   displayName: Cleanup

@@ -81,9 +81,9 @@ stages:
       armPoolName: RUST-ARM64-WUS3
       utilPoolName: RUST-UTIL-WUS3
       # Non-PR runs put the macOS jobs on ACES with SQL over the P2S VPN. PRs
-      # keep hosted agents: ARM64 for native validation, macOS-latest with Colima
-      # for cross-repo Python tests. The public project has neither the ACES pool
-      # nor the signer's service connection.
+      # keep hosted Apple silicon agents that build only; the macOS SQL suites
+      # run on CI. The public project has neither the ACES pool nor the signer's
+      # service connection.
       ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
         macOSRemoteSql: true
     # PR validation for internal ADO and GitHub PRs. GitHub PRs run in the public
