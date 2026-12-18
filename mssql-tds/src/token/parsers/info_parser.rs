@@ -68,7 +68,7 @@ use async_trait::async_trait;
 use tracing::event;
 
 use super::super::tokens::Tokens;
-use super::common::TokenParser;
+use super::common::{TokenParser, buffered_utf16};
 use crate::{core::TdsResult, io::packet_reader::TdsPacketReader};
 use crate::{io::token_stream::ParserContext, token::tokens::InfoToken};
 
@@ -137,12 +137,6 @@ pub(crate) fn buffered_info_token(bytes: &[u8]) -> Option<(InfoToken, usize)> {
         *body = tail;
         Some(head)
     }
-    fn utf16(bytes: &[u8]) -> Option<String> {
-        let (units, _) = bytes.as_chunks::<2>();
-        char::decode_utf16(units.iter().map(|unit| u16::from_le_bytes(*unit)))
-            .collect::<Result<String, _>>()
-            .ok()
-    }
 
     let declared = usize::from(u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?));
     let mut body = bytes.get(2..2 + declared)?;
@@ -152,12 +146,12 @@ pub(crate) fn buffered_info_token(bytes: &[u8]) -> Option<(InfoToken, usize)> {
     let message = if message_units == crate::io::packet_reader::LENGTH_NULL {
         String::new()
     } else {
-        utf16(take(&mut body, usize::from(message_units) * 2)?)?
+        buffered_utf16(take(&mut body, usize::from(message_units) * 2)?)?
     };
     let server_units = *take(&mut body, 1)?.first()?;
-    let server_name = utf16(take(&mut body, usize::from(server_units) * 2)?)?;
+    let server_name = buffered_utf16(take(&mut body, usize::from(server_units) * 2)?)?;
     let proc_units = *take(&mut body, 1)?.first()?;
-    let proc_name = utf16(take(&mut body, usize::from(proc_units) * 2)?)?;
+    let proc_name = buffered_utf16(take(&mut body, usize::from(proc_units) * 2)?)?;
     let line_number = u32::from_le_bytes(take(&mut body, 4)?.try_into().ok()?);
     if !body.is_empty() {
         return None;

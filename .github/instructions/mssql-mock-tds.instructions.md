@@ -34,13 +34,97 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
-  alike — must continue from `next_id` rather than restarting packet numbering at `1`. Likewise,
-  delayed `Attention` exits must flow through the same post-dispatch finalization (such as
-  prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and asserting packet bounds) instead of
-  early-returning past it, without duplicating an acknowledgment already flushed in an earlier
-  partial write. Test delayed partial responses interrupted by `Attention` through a
-  packet-sequence oracle (single- and multi-packet prefixes), and cross `RESETCONNECTION` with
-  delays and `Attention` across every request kind.
+  alike — must continue from `next_id` rather than restarting packet numbering at `1`, including
+  preserving `next_id` on any replacement in-flight task when repeated `Attention` requests arrive
+  before a delayed acknowledgment completes. When a delayed acknowledgment races a held EOM timer,
+  decide continuation packet numbering at completion application time (after releasing any
+  already-due held EOM) rather than at request arrival time, and test shorter, equal, and longer
+  acknowledgment delays against the held-EOM delay alongside repeated `Attention`s before a delayed
+  acknowledgment finishes. Likewise, delayed `Attention` exits must flow through the same
+  post-dispatch finalization (such as prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and
+  asserting packet bounds) instead of early-returning past it, without duplicating an
+  acknowledgment already flushed in an earlier partial write. Whenever a non-ignored request carries
+  `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`), record reset telemetry and
+  clear connection-scoped resettable state (such as prepared statement plans, while keeping
+  subsequent handle IDs monotonic) together at request-dispatch time — after `IGNORE` withdrawal
+  and independently of whether the `ENVCHANGE` acknowledgment is configured — and verify both that
+  applied resets clear pre-reset handles while advancing handle IDs monotonically (with and without
+  ack) and that `IGNORE`-withdrawn single- and multi-packet reset requests neither increment reset
+  telemetry, emit an ack, nor clear prepared handles. Test delayed
+  partial responses interrupted by `Attention` through a packet-sequence oracle (single- and
+  multi-packet prefixes), and cross `RESETCONNECTION` with delays and `Attention` across every
+  request kind.
+- **Keep reads progressing during backpressured writes on multiplexed connections.**
+  - **Write scheduling:** Never `.await` blocking transport writes inline inside a multiplexed
+    connection's sole frame-reading loop: if a large outbound response fills the transport buffer
+    while the peer is uploading on another session before reading results, both sides deadlock
+    despite available protocol credit. Queue encoded frames in a cancellation-safe outbound write
+    scheduler polled alongside incoming reads in `select!`, and continue draining unread peer
+    bytes without dispatching while flushing a connection-closing response.
+  - **Queued vs. flushed credit:** Separate queued receive-window credit from transmitted/flushed
+    credit, and clear queued/unflushed credit on `FIN`.
+  - **Flush checkpoints and frame deferral:** Flush each completed outbound frame in the same turn
+    as its final write before yielding back to `select!` or starting the next frame so unbuffered
+    transports commit credit and `FIN` completion before `select!` can read peer frames unlocked
+    by them. Defer validation of incoming frames that rely on an in-progress `poll_flush` credit,
+    `FIN`, or terminal-response EOM checkpoint until `poll_flush` settles while continuing to
+    buffer reads and still immediately enforcing genuinely unfinished multi-frame responses,
+    queued-`FIN` reuse, and genuinely over-window frames.
+  - **`FIN`/`SYN` reuse:** Reject premature session-ID reuse (`SYN`) while a `FIN` frame for that
+    SID is still queued (`MC-SMP 3.1.4.4`).
+  - **Pending-output checks:** Include both queued and accepted-but-unflushed per-session outbound
+    frames (until `poll_flush` succeeds, clearing a session on `FIN`) in every session
+    pending-output check: same-session request admission (keeping `Attention` exempt), queued
+    request release (checking for connection closure after each released session in deterministic
+    SID order), cross-session transaction-refusal checks, and active-request `FIN` telemetry.
+  - **Test matrix:** Cover simultaneous multi-KB uploads and multi-KB responses over a
+    small-buffer duplex (e.g., 256 bytes) before the peer reads any response bytes (for open and
+    connection-closing responses); coalesced separate-frame same-session requests and `Attention`;
+    a buffered writer whose `poll_flush` remains pending; a writer that delivers `ACK`, `FIN`, or
+    a terminal response EOM inside `poll_flush` before returning `Pending` (legal follow-up
+    `DATA`, cross-session `COMMIT`, `FIN`, recycled `SYN`, clean EOF, immediate rejection of
+    genuinely over-window frames, and genuinely unfinished multi-frame early-request/`3981`
+    enforcement); simultaneously ready queued sessions where one closes the connection; coalesced
+    over-window `DATA` frames rejected before credit flushes; legal peer `DATA` immediately ready
+    during an unbuffered `ACK` write or while a later session's response is backpressured; and
+    premature `FIN`+`SYN` reuse vs. reuse after receiving the `FIN` reply.
+- **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
+  connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
+  Every frame-draining, packet-draining, and multi-session outbound flush loop must stop
+  immediately once a connection-closing session has flushed its final payload (prioritizing
+  closing sessions in multi-session flushes) rather than waiting for the outer read loop or
+  draining other sessions' queued frames/held EOMs after the closing response. Conversely, EOF
+  (`read == 0`) with a non-empty frame buffer (truncated header or truncated payload) must return a
+  framing `ProtocolError` rather than treating it as a clean disconnect; test-side frame readers
+  must similarly detect clean EOF only before byte 0 and fail loudly on truncated frames or non-EOF
+  I/O errors instead of collapsing them with `.ok()?`. Test coalesced closing + follow-up
+  frames/packets (same-session and cross-session), simultaneous held EOMs across closing and
+  non-closing sessions in both SID orderings, truncated-header and truncated-payload EOFs, and
+  partial-frame rejection in test readers.
+- **Validate every accepted client request stream against `[MS-TDS]` per-request rules before
+  acknowledging it — without blaming conformant clients for mock limitations or optional spec
+  clauses.** Do not accept arbitrary placeholder bytes or unvalidated payloads for any request
+  packet type — including `BulkLoad` `0x07` (`COLMETADATA -> ROW* -> DONE`, rejecting forbidden
+  `XMLTYPE` `0xF1` / `UDTTYPE` `0xF0` / `DECIMALTYPE` `0x37` / `NUMERICTYPE` `0x3F` per MS-TDS
+  2.2.6.8, matching MS-TDS 2.2.5.4.2 native `JSONTYPE` `0xF4` without an invented schema byte, and
+  validating terminal `DONE` Status flags against MS-TDS 2.2.7.6 across both accepted 8- and
+  12-byte body widths rather than checking length alone) and `TransactionManager` `0x0E` (validating
+  the complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 —
+  `ISOLATION_LEVEL`, UTF-16LE name lengths, `XACT_FLAGS` reserved bits, optional bracketed
+  `[ISOLATION_LEVEL BEGIN_XACT_NAME]` when `fBeginXact = 1`, non-empty `SAVE_XACT_NAME`, exact
+  lengths, and zero trailing bytes — rather than only checking the 2-byte `RequestType` header);
+  permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
+  when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
+  LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP`, or
+  `VECTOR` parameters — keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
+  `BulkLoad` as client violations), reject it with a dedicated mock-limitation error that
+  closes cleanly without recording a client protocol violation and document the gap in
+  `mssql-mock-tds/README.md` under `Current limitations`. Ask whether a validator rejects a
+  spec-valid unimplemented type or an optional bracketed grammar clause as a client violation, and
+  test valid payloads for every request variant (including omitted optional clauses), spec-valid
+  unimplemented types asserting zero client violations, truncated/partial optional clauses,
+  invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
+  and trailing bytes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

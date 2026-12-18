@@ -355,14 +355,23 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
 
+Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
+sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
+the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
+start on disks that report sectors larger than 4 KB. The image normally reports
+4 KB, so this report shows whether any agent deployment differs when SQL Server
+crashes at boot (#1133).
+
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a
 diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
 Control Manager events, the bound certificate and its key provider and key-file
-ACL, which are read even when the private key cannot be opened) and publishes the
+ACL, which are read even when the private key cannot be opened, and the disk
+sector sizes) and publishes the
 full set, including all ERRORLOG files, as the
 `sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
-collect nothing.
+collect nothing. Diagnostic probes reset `$LASTEXITCODE`, so a failed probe
+never fails the step. Covered by `test_generate_sql_certificates.py`.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
