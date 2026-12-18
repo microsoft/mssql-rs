@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::redact::Category;
 use super::super::{CheckId, ErrorRecord, Field, LocalizedArg, LocalizedText};
+use super::ber::{element, field, integer};
 use super::{hex, krb5_error_name};
 
 /// Where the credentials are kept.
@@ -48,6 +49,11 @@ pub(crate) struct Logon {
     pub(crate) package: String,
     /// `DOMAIN\user`.
     pub(crate) account: String,
+    /// The DNS name of its account's domain, else its UPN's suffix; empty
+    /// for a local account. Of a network-only session (`runas /netonly`),
+    /// the account that started it, not the one its network credentials
+    /// are.
+    pub(crate) domain: String,
 }
 
 /// `SECURITY_LOGON_TYPE`'s `NewCredentials` (`runas /netonly`).
@@ -274,6 +280,46 @@ impl Credentials {
         let mut credentials = Self::new(store, State::Unreadable);
         credentials.failure = Some(Failure::Identity { code });
         credentials
+    }
+
+    /// The realm of credentials a Kerberos bind can use: a valid
+    /// ticket-granting ticket's principal's; from a Windows logon session,
+    /// its principal's whatever the ticket's state, as Windows gets the
+    /// tickets a bind needs, or, with no ticket, its account's domain. A
+    /// network-only session (`runas /netonly`) has none without a ticket:
+    /// Windows reports the account that started it, and its network
+    /// credentials are another's.
+    pub(crate) fn bindable_realm(&self) -> Option<&str> {
+        match &self.store {
+            Store::LogonSession(logon) => self
+                .principal
+                .as_deref()
+                .and_then(principal_realm)
+                .or_else(|| {
+                    logon
+                        .as_ref()
+                        .filter(|logon| logon.kind != NEW_CREDENTIALS_LOGON)
+                        .map(|logon| logon.domain.as_str())
+                        .filter(|domain| !domain.is_empty())
+                }),
+            Store::Cache { .. } if self.state == State::Valid => {
+                principal_realm(self.principal.as_deref()?)
+            }
+            Store::Cache { .. } => None,
+        }
+    }
+
+    /// Whether the realm of the credentials a bind would use cannot be
+    /// known: a network-only logon session's (`runas /netonly`) before
+    /// Windows got a ticket for them.
+    pub(crate) fn realm_unknown(&self) -> bool {
+        matches!(&self.store, Store::LogonSession(Some(logon)) if logon.kind == NEW_CREDENTIALS_LOGON)
+            && self.bindable_realm().is_none()
+    }
+
+    /// Whether the cache is not read on this platform (macOS).
+    pub(crate) fn not_read(&self) -> bool {
+        self.state == State::NotRead
     }
 
     /// From the tickets listed: the ticket-granting ticket for the client's
@@ -831,6 +877,14 @@ fn kerberos_record(check: CheckId, code: i32, message: &Option<String>) -> Error
     record
 }
 
+/// The realm a principal (`name@REALM`) names, if any.
+pub(crate) fn principal_realm(principal: &str) -> Option<&str> {
+    principal
+        .rsplit_once('@')
+        .map(|(_, realm)| realm)
+        .filter(|realm| !realm.is_empty())
+}
+
 /// Whether a Kerberos library code is a system error (`errno`) it passed
 /// on, not one of its own error tables, whose codes are far from zero.
 fn system_error(code: i32) -> bool {
@@ -1102,84 +1156,14 @@ pub(crate) fn ticket_encryption(der: &[u8]) -> Option<(i32, Option<u32>)> {
     Some((etype, key_version))
 }
 
-/// The content of the DER element at the start of `input` when its tag is
-/// `tag`, and what follows the element.
-fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
-    let (&found, rest) = input.split_first()?;
-    if found != tag {
-        return None;
-    }
-    let (&first, rest) = rest.split_first()?;
-    let (length, rest) = if first < 0x80 {
-        (usize::from(first), rest)
-    } else {
-        let count = usize::from(first & 0x7F);
-        if count == 0 || count > 4 || rest.len() < count {
-            return None;
-        }
-        let (bytes, rest) = rest.split_at(count);
-        let length = bytes
-            .iter()
-            .fold(0usize, |length, byte| (length << 8) | usize::from(*byte));
-        (length, rest)
-    };
-    (rest.len() >= length).then(|| rest.split_at(length))
-}
-
-/// The content of the context-specific field `tag` among a SEQUENCE's.
-fn field(mut fields: &[u8], tag: u8) -> Option<&[u8]> {
-    while let Some(&found) = fields.first() {
-        let (content, rest) = element(fields, found)?;
-        if found == tag {
-            return Some(content);
-        }
-        fields = rest;
-    }
-    None
-}
-
-/// The DER INTEGER at the start of `input`, when it fits 64 bits.
-fn integer(input: &[u8]) -> Option<i64> {
-    let (bytes, _) = element(input, 0x02)?;
-    if bytes.is_empty() || bytes.len() > 8 {
-        return None;
-    }
-    let sign = if bytes[0] & 0x80 == 0 { 0 } else { -1 };
-    Some(
-        bytes
-            .iter()
-            .fold(sign, |value: i64, byte| (value << 8) | i64::from(*byte)),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag];
-        if content.len() < 0x80 {
-            out.push(content.len() as u8);
-        } else {
-            let length = (content.len() as u32).to_be_bytes();
-            let skip = length.iter().take_while(|b| **b == 0).count();
-            out.push(0x80 | (4 - skip) as u8);
-            out.extend_from_slice(&length[skip..]);
-        }
-        out.extend_from_slice(content);
-        out
-    }
+    use super::super::ber::{number, tlv as der};
 
     fn int(value: i64) -> Vec<u8> {
-        let bytes = value.to_be_bytes();
-        let mut start = 0;
-        while start < 7
-            && ((bytes[start] == 0 && bytes[start + 1] & 0x80 == 0)
-                || (bytes[start] == 0xFF && bytes[start + 1] & 0x80 != 0))
-        {
-            start += 1;
-        }
-        der(0x02, &bytes[start..])
+        number(0x02, value)
     }
 
     /// A ticket as a KDC encodes it, with a cipher of `cipher_len` bytes.
@@ -1606,6 +1590,7 @@ mod tests {
                 kind: 2,
                 package: "Kerberos".to_string(),
                 account: r"CONTOSO\alice".to_string(),
+                domain: "contoso.com".to_string(),
             })),
             State::Valid,
         );
@@ -1689,6 +1674,7 @@ mod tests {
                 kind: NEW_CREDENTIALS_LOGON,
                 package: "Negotiate".to_string(),
                 account: String::new(),
+                domain: String::new(),
             })),
             State::NoTicket,
         );
