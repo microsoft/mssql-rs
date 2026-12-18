@@ -2375,6 +2375,10 @@ impl NetworkTransport {
     /// * `Ok(true)` - Attention acknowledged by server
     /// * `Ok(false)` - `deadline` passed before the acknowledgement
     /// * `Err(_)` - Error reading response
+    ///
+    /// The hot read methods box this and the `wait_for_attention_after_*`
+    /// wrappers: inlined, this drain sets the size of every response-read
+    /// future and of each caller that embeds one.
     async fn wait_for_attention_ack(
         &mut self,
         parser_context: &ParserContext,
@@ -3485,20 +3489,19 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(token) => match self
-                .wait_for_attention_ack(context, Some(token), deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted token read"
-                    );
-                    self.known_dead = true;
+            Ok(token) => {
+                match Box::pin(self.wait_for_attention_ack(context, Some(token), deadline)).await {
+                    Ok(true) => {}
+                    Ok(false) => self.known_dead = true,
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted token read"
+                        );
+                        self.known_dead = true;
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
@@ -3564,7 +3567,7 @@ impl NetworkTransport {
         // is consumed whole or nothing was consumed. It is discarded with the
         // rest of the cancelled response.
         match completed {
-            Ok(_) => match self.wait_for_attention_ack(context, None, deadline).await {
+            Ok(_) => match Box::pin(self.wait_for_attention_ack(context, None, deadline)).await {
                 Ok(true) => {}
                 Ok(false) => self.known_dead = true,
                 Err(attention_error) => {
@@ -3635,17 +3638,18 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(context, result, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(?attention_error, "Failed to settle an interrupted row read");
-                    self.known_dead = true;
+            Ok(result) => {
+                match Box::pin(self.wait_for_attention_after_row_result(context, result, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.known_dead = true,
+                    Err(attention_error) => {
+                        debug!(?attention_error, "Failed to settle an interrupted row read");
+                        self.known_dead = true;
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(?attention_error, "Failed to finish an interrupted row read");
                 self.known_dead = true;
@@ -3693,20 +3697,21 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(header) => match self
-                .wait_for_attention_after_row_header(context, header, deadline)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => self.known_dead = true,
-                Err(attention_error) => {
-                    debug!(
-                        ?attention_error,
-                        "Failed to settle an interrupted row header"
-                    );
-                    self.known_dead = true;
+            Ok(header) => {
+                match Box::pin(self.wait_for_attention_after_row_header(context, header, deadline))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => self.known_dead = true,
+                    Err(attention_error) => {
+                        debug!(
+                            ?attention_error,
+                            "Failed to settle an interrupted row header"
+                        );
+                        self.known_dead = true;
+                    }
                 }
-            },
+            }
             Err(attention_error) => {
                 debug!(
                     ?attention_error,
@@ -3755,9 +3760,12 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(result) => match self
-                .wait_for_attention_after_row_result(&drain_context, result, deadline)
-                .await
+            Ok(result) => match Box::pin(self.wait_for_attention_after_row_result(
+                &drain_context,
+                result,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => self.known_dead = true,
@@ -3813,9 +3821,12 @@ impl NetworkTransport {
         };
 
         match completed {
-            Ok(_) => match self
-                .wait_for_attention_after_plp(&drain_context, plp_state, deadline)
-                .await
+            Ok(_) => match Box::pin(self.wait_for_attention_after_plp(
+                &drain_context,
+                plp_state,
+                deadline,
+            ))
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => self.known_dead = true,
@@ -8564,6 +8575,158 @@ pub(crate) mod tests {
             !is_known_dead(&transport),
             "draining the active PLP reached DONE_ATTN"
         );
+    }
+
+    /// A row resumed from a buffered pause is the one read path whose
+    /// interruption no other test reaches: it must finish the row, drain to
+    /// DONE_ATTN, and leave the next response readable on the same connection.
+    #[tokio::test]
+    async fn cancellation_settles_a_resumed_row_and_keeps_the_connection_usable() {
+        let second = 43_i32.to_le_bytes();
+        let first_packet = TestPacketBuilder::new(PacketType::TabularResult)
+            .continuation()
+            .append_byte(TokenType::Row as u8)
+            .append_i32(42)
+            .append_bytes(&second[..2])
+            .build();
+        let completion_packet = TestPacketBuilder::new(PacketType::TabularResult)
+            .append_bytes(&second[2..])
+            .build();
+        let next_response = done_token_message_with_type(TokenType::DoneProc, 0);
+        let acknowledgement = done_token_message(DoneStatus::ATTN.bits());
+        let (client_side, mut peer) = duplex(MAX_BUFFER_SIZE);
+        peer.write_all(&first_packet).await.unwrap();
+        let mut transport = build_duplex_transport(client_side);
+        let peer_task = tokio::spawn(async move {
+            let mut attention = [0_u8; PacketWriter::PACKET_HEADER_SIZE];
+            peer.read_exact(&mut attention).await.unwrap();
+            assert_eq!(attention[0], PacketType::Attention as u8);
+            peer.write_all(&completion_packet).await.unwrap();
+            peer.write_all(&acknowledgement).await.unwrap();
+            peer.write_all(&next_response).await.unwrap();
+        });
+
+        transport.read_tds_packet().await.unwrap();
+        let context = int4_row_context(2);
+        let mut writer = DefaultRowWriter::new(2);
+        let mut pause_state = transport
+            .try_receive_row_header(&context)
+            .unwrap()
+            .expect("the row header is buffered");
+        assert!(
+            !transport
+                .try_read_buffered_row_into(&mut pause_state, &mut writer)
+                .unwrap()
+        );
+        assert_eq!(pause_state.next_column_index, 1);
+
+        let parent = CancelHandle::new();
+        let child = parent.child_handle();
+        let result = {
+            let mut read = std::pin::pin!(transport.resume_row_into(
+                pause_state,
+                None,
+                Some(&child),
+                ColumnPolicy::DecodeAll,
+                &mut writer,
+            ));
+            let first_poll = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "the resumed row unexpectedly completed before cancellation"
+            );
+            parent.cancel();
+            timeout(Duration::from_secs(5), read)
+                .await
+                .expect("the interrupted row continuation did not settle")
+        };
+
+        assert!(matches!(result, Err(OperationCancelledError(_))));
+        assert!(
+            !is_known_dead(&transport),
+            "finishing the resumed row reached DONE_ATTN"
+        );
+        let next = timeout(
+            Duration::from_secs(5),
+            transport.receive_token(&ParserContext::None(()), None, None),
+        )
+        .await
+        .expect("the next response did not arrive")
+        .unwrap();
+        assert!(
+            matches!(next, Tokens::DoneProc(_)),
+            "the drain consumed exactly the cancelled response, got {next:?}"
+        );
+        peer_task.await.unwrap();
+    }
+
+    /// Every response read builds one of these futures, and every caller up to
+    /// the ODBC `block_on` embeds and copies it. The DONE_ATTN drain each one
+    /// can fall into after a cancel or timeout is several times larger than the
+    /// read itself, so awaiting it inline made it set the size of every read.
+    #[tokio::test]
+    async fn hot_transport_read_futures_stay_small() {
+        let (client_side, _peer) = duplex(MAX_BUFFER_SIZE);
+        let mut transport = build_duplex_transport(client_side);
+        let context = int4_row_context(1);
+        let mut sink = crate::datatypes::row_writer::DiscardRowWriter;
+        let pause_state = || RowPauseState {
+            next_column_index: 0,
+            metadata: plp_varbinary_metadata(),
+            nbc_null_bitmap: None,
+            decryptor: None,
+        };
+        let metadata = plp_varbinary_metadata();
+        let (plp_stream, _) =
+            PlpColumnStream::try_begin_buffered(&metadata.columns[0], &1_u64.to_le_bytes())
+                .unwrap()
+                .unwrap();
+        let mut plp_state = PlpPauseState {
+            row_pause_state: pause_state(),
+            plp_stream: plp_stream.unwrap(),
+        };
+        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+        let mut out = ReadBuf::uninit(&mut storage);
+
+        // Constructing an async fn's future runs none of its body, so these are
+        // free to build and drop unpolled. Each borrow ends with its statement.
+        let receive_token = size_of_val(&transport.receive_token(&context, None, None));
+        let receive_data_classification =
+            size_of_val(&transport.receive_data_classification(&context, None, None));
+        let receive_row_into = size_of_val(&transport.receive_row_into(
+            &context,
+            None,
+            None,
+            ColumnPolicy::DecodeAll,
+            &mut sink as &mut (dyn RowWriter + Send),
+        ));
+        let receive_row_header = size_of_val(&transport.receive_row_header(&context, None, None));
+        let resume_row_into = size_of_val(&transport.resume_row_into(
+            pause_state(),
+            None,
+            None,
+            ColumnPolicy::DecodeAll,
+            &mut sink as &mut (dyn RowWriter + Send),
+        ));
+        let read_active_plp_bytes =
+            size_of_val(&transport.read_active_plp_bytes(&mut plp_state, None, None, &mut out));
+        for (name, size, max) in [
+            ("receive_token", receive_token, 1536),
+            (
+                "receive_data_classification",
+                receive_data_classification,
+                1536,
+            ),
+            ("receive_row_into", receive_row_into, 2816),
+            ("receive_row_header", receive_row_header, 1536),
+            ("resume_row_into", resume_row_into, 2816),
+            ("read_active_plp_bytes", read_active_plp_bytes, 1536),
+        ] {
+            assert!(
+                size <= max,
+                "{name} future is {size} B, expected <= {max} B"
+            );
+        }
     }
 }
 

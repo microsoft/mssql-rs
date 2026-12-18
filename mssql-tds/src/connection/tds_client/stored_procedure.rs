@@ -151,13 +151,13 @@ impl TdsClient {
                 combined.extend(named.iter_mut());
             }
 
-            self.encrypt_combined_parameters(
+            Box::pin(self.encrypt_combined_parameters(
                 &tsql,
                 &params_decl,
                 &mut combined,
                 timeout_sec,
                 cancel_handle,
-            )
+            ))
             .await?;
 
             // The describe round-trip closes its own batch, which clears
@@ -278,15 +278,14 @@ impl TdsClient {
         self.ensure_parameter_features_supported(named_params.iter())?;
         let describe_for_cache = if self.should_encrypt_parameters() && !named_params.is_empty() {
             let has_output = named_params.iter().any(|p| p.is_output());
-            let describe = self
-                .describe_parameters_cached(
-                    statement.as_str(),
-                    declaration.as_str(),
-                    has_output,
-                    timeout_sec,
-                    cancel_handle,
-                )
-                .await?;
+            let describe = Box::pin(self.describe_parameters_cached(
+                statement.as_str(),
+                declaration.as_str(),
+                has_output,
+                timeout_sec,
+                cancel_handle,
+            ))
+            .await?;
             // A describe round-trip (on a cache miss) closes its own batch and
             // clears the per-operation timeout/cancel state; restore it for the
             // prepare RPC.
