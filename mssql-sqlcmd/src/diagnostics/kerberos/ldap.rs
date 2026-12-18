@@ -1196,13 +1196,9 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
         static ASKED: AtomicUsize = AtomicUsize::new(0);
         static IN_TURN: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn query(
-            _: *const c_char,
-            _: c_int,
-            _: c_int,
-            _: *mut u8,
-            _: c_int,
-        ) -> c_int {
+        // A resolver that reads none of its arguments: a safe function, which
+        // the resolver's unsafe signature takes.
+        extern "C" fn query(_: *const c_char, _: c_int, _: c_int, _: *mut u8, _: c_int) -> c_int {
             ASKED.fetch_add(1, SeqCst);
             let busy = *RESOLVER_BUSY
                 .lock()
