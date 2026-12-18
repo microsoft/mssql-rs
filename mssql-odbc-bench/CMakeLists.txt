@@ -4,6 +4,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(mssql_odbc_bench LANGUAGES CXX)
 
+# SCRATCH (#939 Arrow diagnosis): PDBs so CPU profiles resolve harness frames.
+if(MSVC)
+    add_compile_options(/Zi)
+    add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

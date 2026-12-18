@@ -242,6 +242,59 @@ function Invoke-AbLeg {
     throw "A/B: scenario '$Scenario' produced no results"
 }
 
+# SCRATCH (#939 Arrow diagnosis, never merge): a WPR CPU profile around candidate
+# cursorfetch legs, kept for the first two slow and first two fast legs.
+$script:S2Wpr = $true
+$script:S2Slow = 0
+$script:S2Fast = 0
+
+function Start-S2Trace {
+    if (-not $script:S2Wpr -or ($script:S2Slow -ge 2 -and $script:S2Fast -ge 2)) { return $false }
+    & wpr.exe -cancel 2>&1 | Out-Null
+    $text = & wpr.exe -start CPU 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ">>> S2: wpr -start failed (exit $LASTEXITCODE); tracing off: $text"
+        $script:S2Wpr = $false
+        return $false
+    }
+    return $true
+}
+
+function Stop-S2Trace {
+    param([string]$Output, [string]$Name, [string]$TraceDir)
+    $us = $null
+    try {
+        $json = Get-Content -LiteralPath $Output -Raw | ConvertFrom-Json
+        $values = @($json.benchmarks | Where-Object { $_.run_type -eq 'iteration' } |
+            ForEach-Object { [double]$_.us_per_call } | Sort-Object)
+        if ($values.Count -gt 0) { $us = $values[[int][Math]::Floor($values.Count / 2)] }
+    } catch {
+        Write-Host ">>> S2: could not read $Output for tracing: $_"
+    }
+    $kind = $null
+    if ($null -ne $us) {
+        if ($us -gt 14000 -and $script:S2Slow -lt 2) { $kind = 'slow' }
+        elseif ($us -lt 12000 -and $script:S2Fast -lt 2) { $kind = 'fast' }
+    }
+    if (-not $kind) {
+        & wpr.exe -cancel 2>&1 | Out-Null
+        return
+    }
+    $etl = Join-Path $TraceDir "$kind-$Name.etl"
+    $text = & wpr.exe -stop $etl -compress 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ">>> S2: wpr -stop -compress failed (exit $LASTEXITCODE): $text; retrying without -compress"
+        $text = & wpr.exe -stop $etl 2>&1 | Out-String
+    }
+    Write-Host ">>> S2: $kind trace $etl (us_per_call=$us, exit $LASTEXITCODE)"
+    if ($LASTEXITCODE -eq 0) {
+        if ($kind -eq 'slow') { $script:S2Slow++ } else { $script:S2Fast++ }
+    } else {
+        Write-Host $text
+        & wpr.exe -cancel 2>&1 | Out-Null
+    }
+}
+
 function Invoke-AbMeasurement {
     param(
         [Parameter(Mandatory)][string[]]$KnownScenarios,
@@ -275,6 +328,8 @@ function Invoke-AbMeasurement {
     Add-AbText -Path $manifest -Text "round`tscenario`tarm`tposition`tstarted_utc`tseconds`tpath`n"
 
     $budgetSeconds = $script:AbBudgetMinutes * 60
+    $s2TraceDir = Join-Path $ResultsDir 'traces'
+    New-Item -ItemType Directory -Force -Path $s2TraceDir | Out-Null
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $lastRound = 0.0
     $round = 0
@@ -306,8 +361,17 @@ function Invoke-AbMeasurement {
                 $relative = "ab/round$round/$scenario-$position-$arm.json"
                 $legStart = $clock.Elapsed.TotalSeconds
                 $startedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-                $hasResults = Invoke-AbLeg -Scenario $scenario -Driver $driver `
-                    -Output (Join-Path $ResultsDir ($relative -replace '/', '\'))
+                $legOutput = Join-Path $ResultsDir ($relative -replace '/', '\')
+                $s2Trace = $arm -eq 'B' -and $scenario -eq 'cursorfetch' -and (Start-S2Trace)
+                try {
+                    $hasResults = Invoke-AbLeg -Scenario $scenario -Driver $driver -Output $legOutput
+                } catch {
+                    if ($s2Trace) { & wpr.exe -cancel 2>&1 | Out-Null }
+                    throw
+                }
+                if ($s2Trace) {
+                    Stop-S2Trace -Output $legOutput -Name "r$round-p$position" -TraceDir $s2TraceDir
+                }
                 if (-not $hasResults) {
                     # A filter aimed at one scenario must not abort the others:
                     # drop a scenario whose first leg matches nothing.
@@ -337,6 +401,15 @@ function Invoke-AbMeasurement {
     }
 
     $orderText = "mirrored random order per round of: $((Get-AbArms) -join ' ') (seed=$($script:AbSeed))"
+    $symbols = Join-Path $s2TraceDir 'symbols'
+    New-Item -ItemType Directory -Force -Path $symbols | Out-Null
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\odbc-candidate\release') -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in 'mssqlodbc.dll', 'mssqlodbc.pdb' } |
+        Copy-Item -Destination $symbols
+    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\odbc-bench') -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in 'mssql_odbc_bench.exe', 'mssql_odbc_bench.pdb' } |
+        Copy-Item -Destination $symbols -Force
+    Write-Host ">>> S2: traces slow=$($script:S2Slow) fast=$($script:S2Fast); symbols: $((Get-ChildItem $symbols).Name -join ' ')"
     $msText = if ($script:AbMs) { $MicrosoftVersion } else { 'not measured (ms=false)' }
     $filterText = if ($script:AbFilter) { $script:AbFilter } else { 'none' }
     $primaryText = if ($script:AbPrimary) { $script:AbPrimary } else { 'none' }
