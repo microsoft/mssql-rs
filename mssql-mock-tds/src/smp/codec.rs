@@ -248,9 +248,11 @@ pub struct SmpConnectionDetails {
     /// 2.2.6.9), where a batch, RPC, or transaction manager request with a
     /// Trace Activity header below TDS 7.4 is also rejected with an error, as
     /// MS-TDS 2.2.5.3.3 requires (an RPC request with other ALL_HEADERS
-    /// breaches or malformed target/parameters closes the connection); a SYN
-    /// whose SEQNUM is not 0 (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is
-    /// not the last DATA's (MC-SMP 2.2.1, 3.1.5.1.3).
+    /// breaches or malformed target/parameters, a BulkLoad request with a
+    /// malformed token stream, or a transaction manager request with a
+    /// malformed payload closes the connection); a SYN whose SEQNUM is not 0
+    /// (MC-SMP 2.2.2, 3.2.4.1); and a FIN whose SEQNUM is not the last DATA's
+    /// (MC-SMP 2.2.1, 3.1.5.1.3).
     pub protocol_violations: Vec<String>,
     /// `(SID, call)` of each RPC request calling a system stored procedure (by
     /// `ProcID` or normalized name), in arrival order (MS-TDS 2.2.6.6), such as

@@ -311,40 +311,6 @@ pub(crate) async fn run_smp_connection<S, F, Fut>(
     details: &mut SmpConnectionDetails,
     tx_headers: &mut Vec<(u64, u32)>,
     tm_requests: &mut Vec<(u16, Option<u8>)>,
-    on_update: F,
-) -> Result<(), ProtocolError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-    F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    let result = serve_smp_connection(
-        socket,
-        query_registry,
-        config,
-        details,
-        tx_headers,
-        tm_requests,
-        on_update,
-    )
-    .await;
-    // Every protocol error is a client's violation and closes the connection,
-    // so recording them here keeps `protocol_violations` complete.
-    if let Err(ProtocolError::Protocol(message)) = &result {
-        warn!("Mock SMP: {message}");
-        details.protocol_violations.push(message.clone());
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_smp_connection<S, F, Fut>(
-    socket: S,
-    query_registry: Arc<Mutex<QueryRegistry>>,
-    config: SmpMockConfig,
-    details: &mut SmpConnectionDetails,
-    tx_headers: &mut Vec<(u64, u32)>,
-    tm_requests: &mut Vec<(u16, Option<u8>)>,
     mut on_update: F,
 ) -> Result<(), ProtocolError>
 where
@@ -352,7 +318,8 @@ where
     F: FnMut(&SmpConnectionDetails, &[(u64, u32)], &[(u16, Option<u8>)]) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (mut reader, mut writer) = tokio::io::split(socket);
+    let result: Result<(), ProtocolError> = async {
+        let (mut reader, mut writer) = tokio::io::split(socket);
     let mut sessions: HashMap<u16, ServerSmpSession> = HashMap::new();
     let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<CompletedResponse>();
     let mut read_buf = BytesMut::with_capacity(8192);
@@ -721,7 +688,16 @@ where
             }
         }
     }
-    Ok(())
+        Ok(())
+    }
+    .await;
+    // Every protocol error is a client's violation and closes the connection,
+    // so recording them here keeps `protocol_violations` complete.
+    if let Err(ProtocolError::Protocol(message)) = &result {
+        warn!("Mock SMP: {message}");
+        details.protocol_violations.push(message.clone());
+    }
+    result
 }
 
 /// The SID whose receive window the mock currently withholds, if any.

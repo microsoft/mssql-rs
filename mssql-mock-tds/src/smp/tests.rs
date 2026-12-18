@@ -3058,7 +3058,7 @@ async fn every_request_body_rule_is_checked() {
             "TM_SAVE_XACT",
             TDS_7_4,
             0x0E,
-            tm(std(), &[9, 0, 1, b'x']),
+            tm(std(), &[9, 0, 2, b'x', 0]),
             done.clone(),
             vec![],
         ),
@@ -5178,6 +5178,174 @@ async fn closing_session_flush_stops_before_draining_other_sessions_held_eom() {
                 .iter()
                 .any(|&(sid, eom, _)| sid == other_sid && eom == 0x01),
             "{case}: other session's held EOM must not be drained after closing session: {received:?}"
+        );
+    }
+}
+
+/// Every defined `TransactionManager` `RequestType` (`MS-TDS 2.2.6.9`) validates
+/// its full `RequestPayload`: valid payloads succeed with zero violations, while
+/// truncated, out-of-range, odd-UTF-16LE, reserved-flag, or trailing-byte
+/// payloads record a violation and close the connection instead of emitting a
+/// successful `ENVCHANGE`/`DONE`.
+#[tokio::test]
+async fn malformed_transaction_manager_payloads_record_violation_and_close() {
+    let std_hdr = tm_body(0, 0)[..22].to_vec();
+    let empty_hdr = 4u32.to_le_bytes().to_vec();
+    let make = |hdr: &[u8], payload: &[u8]| [hdr, payload].concat();
+
+    // 1. Valid payloads across all 7 defined RequestTypes succeed cleanly.
+    for (case, payload, expected_tokens) in [
+        ("TM_GET_DTC_ADDRESS", &[0u8, 0, 0, 0][..], vec!["DONE"]),
+        (
+            "TM_PROPAGATE_XACT with 4-byte buffer",
+            &[1, 0, 4, 0, 1, 2, 3, 4],
+            vec!["DONE"],
+        ),
+        (
+            "TM_BEGIN_XACT Snapshot + UTF-16LE name",
+            &[5, 0, 0x05, 4, b't', 0, b'1', 0],
+            vec!["ENVCHANGE 8", "DONE"],
+        ),
+        ("TM_PROMOTE_XACT", &[6, 0], vec!["DONE"]),
+        (
+            "TM_COMMIT_XACT with name + fBeginXact=1 + next BEGIN",
+            &[7, 0, 2, b'a', 0, 0x01, 0x02, 2, b'b', 0],
+            vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT with name + fBeginXact=0",
+            &[8, 0, 2, b'a', 0, 0x00],
+            vec!["ENVCHANGE 10", "DONE"],
+        ),
+        (
+            "TM_SAVE_XACT non-empty UTF-16LE name",
+            &[9, 0, 4, b's', 0, b'1', 0],
+            vec!["DONE"],
+        ),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        let mut wndw = 4u32;
+        write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+        let pkt = tds_packet(0x0E, 0x01, &make(&std_hdr, payload));
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, wndw), &pkt).await;
+        let mut wire = Vec::new();
+        read_messages(&mut client_io, 1, &mut wndw, &mut wire, 1).await;
+        assert_eq!(
+            token_names(&message_payload(&wire)),
+            expected_tokens,
+            "{case}"
+        );
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+    }
+
+    // 2. Malformed payloads record MS-TDS 2.2.6.9 violation(s) and close immediately.
+    let invalid_cases: [(&str, Vec<u8>, usize); 15] = [
+        (
+            "TM_GET_DTC_ADDRESS non-zero payload",
+            make(&std_hdr, &[0, 0, 1, 0]),
+            1,
+        ),
+        (
+            "TM_PROPAGATE_XACT truncated buffer",
+            make(&std_hdr, &[1, 0, 4, 0, 1, 2]),
+            1,
+        ),
+        (
+            "TM_BEGIN_XACT missing ISOLATION_LEVEL",
+            make(&std_hdr, &[5, 0]),
+            1,
+        ),
+        (
+            "TM_BEGIN_XACT invalid ISOLATION_LEVEL 0x06",
+            make(&std_hdr, &[5, 0, 0x06, 0]),
+            1,
+        ),
+        (
+            "TM_BEGIN_XACT odd BEGIN_XACT_NAME length",
+            make(&std_hdr, &[5, 0, 0x02, 1, b'a']),
+            1,
+        ),
+        (
+            "TM_BEGIN_XACT trailing byte",
+            make(&std_hdr, &[5, 0, 0x02, 0, 0xFF]),
+            1,
+        ),
+        (
+            "TM_PROMOTE_XACT unexpected payload byte",
+            make(&std_hdr, &[6, 0, 0x00]),
+            1,
+        ),
+        (
+            "TM_COMMIT_XACT missing XACT_FLAGS",
+            make(&std_hdr, &[7, 0, 0]),
+            1,
+        ),
+        (
+            "TM_COMMIT_XACT reserved XACT_FLAGS bit",
+            make(&std_hdr, &[7, 0, 0, 0x02]),
+            1,
+        ),
+        (
+            "TM_COMMIT_XACT fBeginXact=1 missing follow-up BEGIN payload",
+            make(&std_hdr, &[7, 0, 0, 0x01]),
+            1,
+        ),
+        (
+            "TM_COMMIT_XACT trailing byte with fBeginXact=0",
+            make(&std_hdr, &[7, 0, 0, 0x00, 0xFF]),
+            1,
+        ),
+        (
+            "TM_ROLLBACK_XACT truncated XACT_NAME",
+            make(&std_hdr, &[8, 0, 4, b'a', 0]),
+            1,
+        ),
+        (
+            "TM_SAVE_XACT empty savepoint name",
+            make(&std_hdr, &[9, 0, 0]),
+            1,
+        ),
+        (
+            "TM_SAVE_XACT odd savepoint name length",
+            make(&std_hdr, &[9, 0, 1, b'x']),
+            1,
+        ),
+        (
+            "missing TD header paired with truncated TM_BEGIN_XACT records both breaches",
+            make(&empty_hdr, &[5, 0]),
+            2,
+        ),
+    ];
+
+    for (case, body, expected_violations) in invalid_cases {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x0E, 0x01, &body);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("malformed TransactionManager must disconnect promptly"),
+            None,
+            "{case}: expected immediate EOF instead of success response"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on protocol error")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::Protocol(ref msg)) if msg.contains("MS-TDS 2.2.6.9")),
+            "{case}: expected MS-TDS 2.2.6.9 ProtocolError, got {result:?}"
+        );
+        assert_eq!(
+            details.protocol_violations.len(),
+            expected_violations,
+            "{case}: {:?}",
+            details.protocol_violations
         );
     }
 }

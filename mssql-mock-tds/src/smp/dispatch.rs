@@ -166,11 +166,10 @@ pub(super) async fn process_session_tds_packets(
             if header.status.is_ignore() {
                 session.pending_batch.clear();
                 session.current_message_reset = false;
-                let done = build_done_token_with_status(0x0002, 0);
-                let total = (PACKET_HEADER_SIZE + done.len()) as u16;
-                let mut pkt = BytesMut::with_capacity(total as usize);
-                PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                pkt.extend_from_slice(&done);
+                let pkt = frame_message(
+                    PacketType::TabularResult,
+                    build_done_token_with_status(0x0002, 0),
+                );
                 session.finish_response(pkt, AfterResponse::Nothing, false, config);
                 continue;
             }
@@ -232,12 +231,22 @@ pub(super) async fn process_session_tds_packets(
         ) {
             let mut check =
                 check_request_body(packet_type, packet_body, config.login_ack_tds_version);
+            let fatal = check.rejection.is_none()
+                && (packet_type == PacketType::RpcRequest || check.tm_payload_invalid);
+            let last_fatal = if fatal { check.breaches.pop() } else { None };
+            for breach in check.breaches {
+                details
+                    .protocol_violations
+                    .push(format!("{packet_type:?} message on SID {sid} {breach}"));
+            }
+            if let Some(last) = last_fatal {
+                // Return the final breach so `run_smp_connection` records it
+                // once without duplicating earlier breaches and closes.
+                return Err(ProtocolError::Protocol(format!(
+                    "{packet_type:?} message on SID {sid} {last}"
+                )));
+            }
             if let Some(rejection) = check.rejection {
-                for breach in check.breaches {
-                    details
-                        .protocol_violations
-                        .push(format!("{packet_type:?} message on SID {sid} {breach}"));
-                }
                 // The reset comes before the request is processed (MS-TDS 2.2.3.1.2).
                 dispatch_response(
                     session,
@@ -247,28 +256,9 @@ pub(super) async fn process_session_tds_packets(
                     build_error_response(rejection),
                     wants_reset_ack,
                     AfterResponse::Nothing,
+                    None,
                 );
                 continue;
-            }
-            if packet_type == PacketType::RpcRequest
-                && let Some(last) = check.breaches.pop()
-            {
-                for breach in check.breaches {
-                    details
-                        .protocol_violations
-                        .push(format!("{packet_type:?} message on SID {sid} {breach}"));
-                }
-                // Return the final breach as the protocol error so
-                // `run_smp_connection` records it once without duplicating
-                // earlier breaches and closes the connection.
-                return Err(ProtocolError::Protocol(format!(
-                    "{packet_type:?} message on SID {sid} {last}"
-                )));
-            }
-            for breach in check.breaches {
-                details
-                    .protocol_violations
-                    .push(format!("{packet_type:?} message on SID {sid} {breach}"));
             }
         }
 
@@ -293,7 +283,7 @@ pub(super) async fn process_session_tds_packets(
                     .await
                     .get(ATTENTION_DELAY_KEY)
                     .and_then(|r| r.delay);
-                dispatch_response_with_continuation(
+                dispatch_response(
                     session,
                     resp_tx,
                     config,
@@ -301,8 +291,7 @@ pub(super) async fn process_session_tds_packets(
                     build_attention_ack_packet_from(next_packet_id),
                     owes_reset_ack,
                     AfterResponse::Nothing,
-                    next_packet_id,
-                    next_packet_id == 1,
+                    Some(next_packet_id),
                 );
             }
             PacketType::SqlBatch => {
@@ -351,15 +340,10 @@ pub(super) async fn process_session_tds_packets(
                                 );
                                 (response_data.delay, pkt)
                             }
-                            (None, None) => {
-                                let done = build_done_token(0);
-                                let total = (PACKET_HEADER_SIZE + done.len()) as u16;
-                                let mut pkt = BytesMut::with_capacity(total as usize);
-                                PacketHeader::new(PacketType::TabularResult, total, 1)
-                                    .write(&mut pkt);
-                                pkt.extend_from_slice(&done);
-                                (None, pkt)
-                            }
+                            (None, None) => (
+                                None,
+                                frame_message(PacketType::TabularResult, build_done_token(0)),
+                            ),
                         };
                         resp = prepend_env_changes(
                             resp,
@@ -381,6 +365,7 @@ pub(super) async fn process_session_tds_packets(
                             resp,
                             wants_reset_ack,
                             after,
+                            None,
                         );
                     }
                     Err(err) => {
@@ -395,6 +380,7 @@ pub(super) async fn process_session_tds_packets(
                             build_error_response(&format!("Parse error: {err}")),
                             wants_reset_ack,
                             AfterResponse::Nothing,
+                            None,
                         );
                     }
                 }
@@ -415,6 +401,7 @@ pub(super) async fn process_session_tds_packets(
                     answer.response,
                     wants_reset_ack,
                     AfterResponse::Nothing,
+                    None,
                 );
             }
             PacketType::TransactionManager => {
@@ -472,6 +459,7 @@ pub(super) async fn process_session_tds_packets(
                         frame_message(PacketType::TabularResult, answer.tokens),
                         wants_reset_ack,
                         AfterResponse::Nothing,
+                        None,
                     ),
                 }
             }
@@ -480,11 +468,10 @@ pub(super) async fn process_session_tds_packets(
                 // stream before acknowledging; rows are not stored, and the
                 // final DONE reports the validated row count.
                 let rows = validate_bulk_load_stream(packet_body)?;
-                let done = build_done_token_with_status(0x0010, rows);
-                let total = (PACKET_HEADER_SIZE + done.len()) as u16;
-                let mut pkt = BytesMut::with_capacity(total as usize);
-                PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
-                pkt.extend_from_slice(&done);
+                let pkt = frame_message(
+                    PacketType::TabularResult,
+                    build_done_token_with_status(0x0010, rows),
+                );
                 dispatch_response(
                     session,
                     resp_tx,
@@ -493,6 +480,7 @@ pub(super) async fn process_session_tds_packets(
                     pkt,
                     wants_reset_ack,
                     AfterResponse::Nothing,
+                    None,
                 );
             }
             other => {
@@ -511,6 +499,9 @@ pub(super) async fn process_session_tds_packets(
 /// Sends `response` now, or once `delay` passes unless an ATTENTION or `FIN`
 /// ends its request first. With `reset_ack`, the response leads with the
 /// reset acknowledgment, which a delayed request owes until it is sent.
+/// `attention_next_id` preserves continuation packet numbering for `Attention`
+/// acknowledgments across repeated cancellations and held empty EOMs.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_response(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
@@ -519,24 +510,10 @@ fn dispatch_response(
     response: BytesMut,
     reset_ack: bool,
     after: AfterResponse,
+    attention_next_id: Option<u8>,
 ) {
-    dispatch_response_with_continuation(
-        session, resp_tx, config, delay, response, reset_ack, after, 1, false,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_response_with_continuation(
-    session: &mut ServerSmpSession,
-    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
-    config: &SmpMockConfig,
-    delay: Option<Duration>,
-    response: BytesMut,
-    reset_ack: bool,
-    after: AfterResponse,
-    initial_next_packet_id: u8,
-    continues_held_eom: bool,
-) {
+    let continues_held_eom = attention_next_id == Some(1);
+    let initial_next_packet_id = attention_next_id.unwrap_or(1);
     let response = if reset_ack {
         prepend_reset_connection_ack(response)
     } else {

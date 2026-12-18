@@ -60,16 +60,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   non-closing sessions in both SID orderings, truncated-header and truncated-payload EOFs, and
   partial-frame rejection in test readers.
 - **Validate every accepted client request stream against `[MS-TDS]` per-request rules before
-  acknowledging it.** Do not accept arbitrary placeholder bytes for any request packet type
-  (including `BulkLoad` `0x07`, which must validate `COLMETADATA -> ROW* -> DONE` and declared
-  column/row widths per MS-TDS 2.2.6.8 before emitting `DONE`, reject request-forbidden types such
-  as `XMLTYPE` `0xF1` in `INSERT BULK`, and match `[MS-TDS]` `TYPE_INFO` layouts such as native
-  `JSONTYPE` `0xF4` carrying no schema byte in MS-TDS 2.2.5.4.2 without copying client placeholder
-  quirks into test fixtures); permissive acceptance of malformed streams requires an explicit
-  fault-injection knob. Test valid multi-column/multi-row streams (including non-empty column names
-  after `JSONTYPE` and `NVARCHAR(MAX)` for XML data) alongside missing/truncated tokens, forbidden
-  `XMLTYPE`, misaligned `JSONTYPE` metadata, invalid type widths, unnegotiated encrypted columns,
-  and trailing bytes after `DONE`.
+  acknowledging it.** Do not accept arbitrary placeholder bytes or unvalidated payloads for any
+  request packet type — including `BulkLoad` `0x07` (which must validate `COLMETADATA -> ROW* ->
+  DONE`, reject `XMLTYPE` `0xF1` per MS-TDS 2.2.6.8, and match MS-TDS 2.2.5.4.2 native `JSONTYPE`
+  `0xF4` without an invented schema byte) and `TransactionManager` `0x0E` (which must validate the
+  complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 — `ISOLATION_LEVEL`,
+  UTF-16LE name lengths, `XACT_FLAGS` reserved bits, `fBeginXact` follow-up payloads, non-empty
+  `SAVE_XACT_NAME`, exact lengths, and zero trailing bytes — rather than only checking the 2-byte
+  `RequestType` header); permissive acceptance of malformed streams requires an explicit
+  fault-injection knob. Test valid payloads for every request variant alongside truncated fields,
+  invalid enum/flag values, odd/empty names, forbidden types, and trailing bytes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

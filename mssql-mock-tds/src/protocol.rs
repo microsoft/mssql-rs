@@ -2007,6 +2007,9 @@ pub(crate) struct RequestBodyCheck {
     /// The error to answer with instead of running the request, when a rule
     /// it breaks names the server's reaction.
     pub(crate) rejection: Option<&'static str>,
+    /// True when a `TransactionManager` request carries a defined `RequestType`
+    /// with a malformed `MS-TDS 2.2.6.9` `RequestPayload`.
+    pub(crate) tm_payload_invalid: bool,
 }
 
 /// How the body of a batch, RPC or transaction manager request breaks the
@@ -2032,6 +2035,7 @@ pub(crate) fn check_request_body(
 ) -> RequestBodyCheck {
     let mut breaches = Vec::new();
     let mut rejection = None;
+    let mut tm_payload_invalid = false;
     let Some(&total) = body.first_chunk::<4>() else {
         breaches.push(format!(
             "has {} bytes, too few for ALL_HEADERS' TotalLength (MS-TDS 2.2.5.3)",
@@ -2040,6 +2044,7 @@ pub(crate) fn check_request_body(
         return RequestBodyCheck {
             breaches,
             rejection,
+            tm_payload_invalid,
         };
     };
     let total = u32::from_le_bytes(total) as usize;
@@ -2051,6 +2056,7 @@ pub(crate) fn check_request_body(
         return RequestBodyCheck {
             breaches,
             rejection,
+            tm_payload_invalid,
         };
     }
 
@@ -2163,17 +2169,20 @@ pub(crate) fn check_request_body(
             "has a SQLText of {} bytes, not whole UTF-16 code units (MS-TDS 2.2.6.7)",
             rest.len()
         )),
-        PacketType::TransactionManager => match rest.first_chunk::<2>() {
+        PacketType::TransactionManager => match rest.split_first_chunk::<2>() {
             None => {
                 breaches.push("has no RequestType after ALL_HEADERS (MS-TDS 2.2.6.9)".to_string())
             }
-            Some(&request_type) => {
+            Some((&request_type, payload)) => {
                 let request_type = u16::from_le_bytes(request_type);
                 if !TM_REQUEST_TYPES.contains(&request_type) {
                     breaches.push(format!(
                         "names RequestType {request_type}, which is undefined; a server SHOULD \
                          disconnect (MS-TDS 2.2.6.9)"
                     ));
+                } else if let Some(breach) = tm_payload_breach(request_type, payload) {
+                    breaches.push(breach);
+                    tm_payload_invalid = true;
                 }
             }
         },
@@ -2182,7 +2191,73 @@ pub(crate) fn check_request_body(
     RequestBodyCheck {
         breaches,
         rejection,
+        tm_payload_invalid,
     }
+}
+
+fn check_tm_name<'a>(payload: &'a [u8], non_empty: bool, label: &str) -> Result<&'a [u8], String> {
+    let Some((&len, rest)) = payload.split_first() else {
+        return Err(format!("truncated before {label} length (MS-TDS 2.2.6.9)"));
+    };
+    let len = usize::from(len);
+    if (non_empty && len == 0) || !len.is_multiple_of(2) || rest.len() < len {
+        return Err(format!("invalid {label} length {len} (MS-TDS 2.2.6.9)"));
+    }
+    Ok(&rest[len..])
+}
+
+fn check_tm_begin(payload: &[u8]) -> Result<(), String> {
+    let Some((&iso, rest)) = payload.split_first() else {
+        return Err("truncated before ISOLATION_LEVEL (MS-TDS 2.2.6.9)".into());
+    };
+    if iso > 0x05 {
+        return Err(format!(
+            "invalid ISOLATION_LEVEL 0x{iso:02X} (MS-TDS 2.2.6.9)"
+        ));
+    }
+    let tail = check_tm_name(rest, false, "BEGIN_XACT_NAME")?;
+    tail.is_empty()
+        .then_some(())
+        .ok_or_else(|| "trailing bytes after BEGIN_XACT_NAME (MS-TDS 2.2.6.9)".into())
+}
+
+fn tm_payload_breach(request_type: u16, payload: &[u8]) -> Option<String> {
+    let res = match request_type {
+        0 if payload != [0, 0] => Err("invalid TM_GET_DTC_ADDRESS payload (MS-TDS 2.2.6.9)".into()),
+        1 => match payload.split_first_chunk::<2>() {
+            Some((&n, r)) if usize::from(u16::from_le_bytes(n)) == r.len() => Ok(()),
+            _ => Err("invalid TM_PROPAGATE_XACT buffer length (MS-TDS 2.2.6.9)".into()),
+        },
+        TM_BEGIN_XACT => check_tm_begin(payload),
+        6 if !payload.is_empty() => {
+            Err("unexpected TM_PROMOTE_XACT payload (MS-TDS 2.2.6.9)".into())
+        }
+        TM_COMMIT_XACT | TM_ROLLBACK_XACT => {
+            check_tm_name(payload, false, "XACT_NAME").and_then(|r| {
+                let Some((&flags, tail)) = r.split_first() else {
+                    return Err("truncated before XACT_FLAGS (MS-TDS 2.2.6.9)".into());
+                };
+                if flags & !TM_BEGIN_NEW_XACT != 0 {
+                    Err(format!(
+                        "reserved XACT_FLAGS 0x{flags:02X} (MS-TDS 2.2.6.9)"
+                    ))
+                } else if flags & TM_BEGIN_NEW_XACT != 0 {
+                    check_tm_begin(tail)
+                } else if !tail.is_empty() {
+                    Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        9 => check_tm_name(payload, true, "SAVE_XACT_NAME").and_then(|t| {
+            t.is_empty()
+                .then_some(())
+                .ok_or_else(|| "trailing bytes after SAVE_XACT_NAME (MS-TDS 2.2.6.9)".into())
+        }),
+        _ => Ok(()),
+    };
+    res.err()
 }
 
 /// How a Query Notifications header's HeaderData breaks MS-TDS 2.2.5.3.1:
