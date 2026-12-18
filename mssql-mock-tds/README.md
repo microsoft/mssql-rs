@@ -146,7 +146,7 @@ acknowledgements. The mock sends this only when LOGIN7 requested JSON.
 
 `QueryRegistry::set_login_collation(bytes)` changes the database collation that
 subsequent logins report, for example a case-sensitive collation. It takes five
-TDS collation bytes and defaults to `protocol::DEFAULT_LOGIN_COLLATION`
+TDS collation bytes and defaults to `protocol::DEFAULT_COLLATION`
 (`SQL_Latin1_General_CP1_CI_AS`).
 
 For this example, also add `mssql-tds = "0.4"` under `[dev-dependencies]` and
