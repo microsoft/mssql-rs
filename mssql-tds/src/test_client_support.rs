@@ -129,6 +129,37 @@ pub fn serialized_value_wire_bytes(
 /// path it was written to avoid.
 pub const CAPTURE_PACKET_SIZE: u32 = 4096;
 
+/// Captures a complete positional RPC parameter, including TVP metadata and
+/// rows, through the production serializer with packet headers removed.
+pub fn serialized_rpc_parameter_wire_bytes(
+    parameter: &crate::message::parameters::rpc_parameters::RpcParameter,
+    collation: &crate::token::tokens::SqlCollation,
+) -> TdsResult<Vec<u8>> {
+    use crate::datatypes::encoder::GenericEncoder;
+    use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
+    use crate::message::messages::PacketType;
+
+    let mut sink = CapturingWriter {
+        size: CAPTURE_PACKET_SIZE,
+        sent: Vec::new(),
+    };
+    {
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut sink, None, None);
+        futures::executor::block_on(parameter.serialize(
+            &mut writer,
+            collation,
+            true,
+            &GenericEncoder::new(),
+        ))?;
+        futures::executor::block_on(writer.finalize())?;
+    }
+    let mut out = Vec::new();
+    for packet in sink.sent {
+        out.extend_from_slice(&packet[PacketWriter::PACKET_HEADER_SIZE..]);
+    }
+    Ok(out)
+}
+
 /// A [`NetworkWriter`] that keeps whatever is sent to it.
 ///
 /// Deliberately not a discard sink: `PacketWriter` flushes completed packets
@@ -525,7 +556,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _plp_state: &mut PlpPauseState,
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
-        _out: &mut [u8],
+        _out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         Err(crate::error::Error::ConnectionClosed("test".to_string()))
     }
@@ -694,7 +725,7 @@ pub fn tds_client_from_int_rows_with_trailing_tokens(
     trailing_tokens: Vec<ScriptedToken>,
 ) -> TdsClient {
     let width = rows.first().map_or(0, Vec::len);
-    let metadata = Tokens::ColMetadata(ColMetadataToken {
+    let metadata = Tokens::from(ColMetadataToken {
         column_count: u16::try_from(width).unwrap_or(u16::MAX),
         columns: int_columns(width),
         cek_table: Vec::new(),
@@ -776,7 +807,7 @@ pub fn tds_client_from_partial_int_rows(
     buffered_prefix_columns: usize,
 ) -> TdsClient {
     let width = rows.first().map_or(0, Vec::len);
-    let metadata = Tokens::ColMetadata(ColMetadataToken {
+    let metadata = Tokens::from(ColMetadataToken {
         column_count: u16::try_from(width).unwrap_or(u16::MAX),
         columns: int_columns(width),
         cek_table: Vec::new(),
@@ -827,12 +858,12 @@ pub fn tds_client_from_tokens_in_transaction(
 
 /// An empty COLMETADATA token — a row-returning result set with zero columns.
 pub fn col_metadata_empty() -> ScriptedToken {
-    ScriptedToken(Tokens::ColMetadata(ColMetadataToken::default()))
+    ScriptedToken(Tokens::from(ColMetadataToken::default()))
 }
 
 /// A COLMETADATA token for the supplied columns.
 pub fn col_metadata(columns: Vec<ColumnMetadata>) -> ScriptedToken {
-    ScriptedToken(Tokens::ColMetadata(ColMetadataToken {
+    ScriptedToken(Tokens::from(ColMetadataToken {
         column_count: u16::try_from(columns.len()).unwrap_or(u16::MAX),
         columns,
         cek_table: Vec::new(),
@@ -920,7 +951,7 @@ pub fn mixed_lob_columns(prefix_columns: usize) -> Vec<ColumnMetadata> {
 pub fn tds_client_from_mixed_lob_prefix_rows(rows: Vec<Vec<i32>>) -> TdsClient {
     let prefix_columns = rows.first().map_or(0, Vec::len);
     let columns = mixed_lob_columns(prefix_columns);
-    let metadata = Tokens::ColMetadata(ColMetadataToken {
+    let metadata = Tokens::from(ColMetadataToken {
         column_count: u16::try_from(columns.len()).unwrap_or(u16::MAX),
         columns,
         cek_table: Vec::new(),
@@ -1141,7 +1172,7 @@ mod tests {
 
     #[test]
     fn buffered_rows_require_column_metadata_context() {
-        let metadata = Tokens::ColMetadata(ColMetadataToken::default());
+        let metadata = Tokens::from(ColMetadataToken::default());
         let mut transport = TokenReplayTransport::with_int_rows(metadata, vec![vec![1]], None);
 
         assert!(
@@ -1257,7 +1288,7 @@ pub(crate) mod byte_stream {
             _plp_state: &mut PlpPauseState,
             _remaining_request_timeout: Option<Duration>,
             _cancel_handle: Option<&CancelHandle>,
-            _out: &mut [u8],
+            _out: &mut tokio::io::ReadBuf<'_>,
         ) -> TdsResult<usize> {
             Err(crate::error::Error::ConnectionClosed("test".to_string()))
         }

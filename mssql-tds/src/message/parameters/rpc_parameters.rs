@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use bitflags::bitflags;
 
 use crate::datatypes::column_values::{ColumnValues, DEFAULT_VARTIME_SCALE};
-use crate::datatypes::encoder::SqlValueEncoder;
+use crate::datatypes::encoder::GenericEncoder;
 use crate::datatypes::sql_string::{EncodingType, SqlString};
 use crate::datatypes::sql_tvp::{
     TvpColumnDef, TvpTypeName, validate_tvp_columns, write_tvp_column_metadata,
@@ -298,9 +298,10 @@ pub(crate) fn contains_float16(value: &SqlType) -> bool {
 }
 
 pub(crate) fn float16_vector_version_error(version: u8) -> Error {
-    Error::UsageError(format!(
-        "Vector float16 parameters require negotiated vector version 2; current version is {version}."
-    ))
+    Error::VectorVersionUnsupported {
+        version,
+        operation: crate::error::VectorOperation::Parameters,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1008,12 +1009,12 @@ impl RpcParameter {
     /// The `db_collation` is used for string types to determine the collation.
     /// The `is_positional` flag indicates whether the parameter is positional or named.
     #[inline]
-    pub(crate) async fn serialize<T: SqlValueEncoder>(
+    pub(crate) async fn serialize(
         &self,
         packet_writer: &mut PacketWriter<'_>,
         db_collation: &SqlCollation,
         is_positional: bool,
-        encoder: &T,
+        encoder: &GenericEncoder,
     ) -> TdsResult<()> {
         debug_assert!(
             !matches!(self.value, RpcValue::Text(_))
@@ -2244,7 +2245,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             param.ensure_vector_version_supported(1),
-            Err(Error::UsageError(_))
+            Err(Error::VectorVersionUnsupported {
+                version: 1,
+                operation: crate::error::VectorOperation::Parameters
+            })
         ));
         param.ensure_vector_version_supported(2).unwrap();
         let mut mock = MockNetworkWriter::new(4096);

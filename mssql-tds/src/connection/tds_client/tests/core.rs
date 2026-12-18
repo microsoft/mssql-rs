@@ -42,6 +42,7 @@ async fn cancel_query_without_an_open_batch_does_not_touch_transport() {
 #[derive(Debug)]
 struct TestTransport {
     closed: bool,
+    last_response_at: Option<Instant>,
     close_calls: Arc<std::sync::atomic::AtomicUsize>,
     close_should_hang: bool,
     pending_tokens: VecDeque<Tokens>,
@@ -127,6 +128,7 @@ impl TestTransport {
     fn new() -> Self {
         Self {
             closed: false,
+            last_response_at: None,
             close_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             close_should_hang: false,
             pending_tokens: VecDeque::new(),
@@ -396,9 +398,11 @@ impl TdsTokenStreamReader for TestTransport {
         _plp_state: &mut PlpPauseState,
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
-        _out: &mut [u8],
+        out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         if let Some(read) = self.plp_read_results.pop_front() {
+            out.initialize_unfilled_to(read).fill(0);
+            out.advance(read);
             return Ok(read);
         }
         Err(crate::error::Error::ConnectionClosed("test".to_string()))
@@ -573,6 +577,12 @@ impl TdsTransport for TestTransport {
     fn mark_known_dead(&mut self) {
         self.known_dead = true;
     }
+    fn last_response_at(&self) -> Option<Instant> {
+        self.last_response_at
+    }
+    fn restart_response_clock(&mut self, at: Instant) {
+        self.last_response_at = Some(at);
+    }
 }
 
 impl crate::io::packet_reader::TdsPacketReader for TestTransport {
@@ -658,17 +668,45 @@ fn create_test_client_with_transport(transport: TestTransport) -> TdsClient {
 }
 
 fn create_test_client_with_any_transport(transport: AnyTransport) -> TdsClient {
-    let negotiated_settings =
-        crate::handler::handler_factory::create_test_negotiated_settings_internal();
-    let execution_context = crate::connection::execution_context::ExecutionContext::new();
-    let client_context = ClientContext::with_data_source("tcp:localhost,1433");
+    create_test_client_with_context(
+        transport,
+        ClientContext::with_data_source("tcp:localhost,1433"),
+    )
+}
+
+fn create_test_client_with_context(
+    transport: AnyTransport,
+    client_context: ClientContext,
+) -> TdsClient {
     TdsClient::new(
         transport,
-        negotiated_settings,
-        execution_context,
+        crate::handler::handler_factory::create_test_negotiated_settings_internal(),
+        crate::connection::execution_context::ExecutionContext::new(),
         client_context,
         Vec::new(),
     )
+}
+
+const TEST_LIVENESS_INTERVAL: Duration = Duration::from_millis(5);
+
+/// A client whose context sets a liveness check interval and whose session
+/// negotiated recovery, so its pre-send check may skip the socket poll.
+fn create_throttled_test_client() -> TdsClient {
+    let mut client_context = ClientContext::with_data_source("tcp:localhost,1433");
+    client_context.liveness_check_interval = TEST_LIVENESS_INTERVAL;
+    let mut client =
+        create_test_client_with_context(AnyTransport::dynamic(TestTransport::new()), client_context);
+    client.recovery_context.session_recovery_negotiated = true;
+    client
+}
+
+/// The synthetic context has no resolved connection policy, so a recovery
+/// attempt fails with this configuration error.
+fn assert_reconnect_attempted(result: TdsResult<Duration>) {
+    assert!(
+        matches!(result, Err(crate::error::Error::ImplementationError(_))),
+        "Expected a reconnect attempt's configuration error, got: {result:?}"
+    );
 }
 
 #[test]
@@ -790,7 +828,7 @@ fn native_json_results_require_the_current_sessions_acknowledgement() {
         columns[0].data_type = TdsDataType::Json;
         let result = client.accept_response_token(
             None,
-            Ok(Tokens::ColMetadata(ColMetadataToken {
+            Ok(Tokens::from(ColMetadataToken {
                 columns,
                 ..Default::default()
             })),
@@ -818,7 +856,7 @@ async fn unnegotiated_json_retires_the_connection_in_both_error_modes() {
         let error = client
             .accept_response_token(
                 None,
-                Ok(Tokens::ColMetadata(ColMetadataToken {
+                Ok(Tokens::from(ColMetadataToken {
                     columns,
                     ..Default::default()
                 })),
@@ -1270,7 +1308,7 @@ async fn float16_rpc_requires_acknowledged_version_two_before_writes() {
                     } else {
                         let err = result.expect_err(route);
                         assert!(
-                            matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                            matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
                             "{route}: {err}"
                         );
                         assert!(sent.lock().unwrap().is_empty(), "{route}");
@@ -1394,7 +1432,7 @@ async fn vector_tvp_checks_templates_and_cells_before_writes() {
                     .await
                     .expect_err(case);
                 assert!(
-                    matches!(&err, UsageError(message) if message.contains("float16") && message.contains("version")),
+                    matches!(&err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }),
                     "{case}/{route}: {err}"
                 );
                 assert!(sent.lock().unwrap().is_empty(), "{case}/{route}");
@@ -1531,8 +1569,7 @@ async fn vector_bulk_load_checks_negotiation_before_insert_bulk() {
                     && !map_only_int
                     && acknowledgement != Some((2, true))
                 {
-                    assert!(matches!(result, Err(UsageError(message))
-                        if message.contains("float16 bulk copy requires negotiated vector version 2")));
+                    assert!(matches!(result, Err(crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::BulkCopy, .. })));
                     assert!(sent.lock().unwrap().is_empty());
                     assert!(!client.has_open_batch());
                 } else {
@@ -1570,7 +1607,7 @@ async fn vector_validation_runs_after_recovery_check() {
         let err = execute_vector_rpc(&mut client, route, param)
             .await
             .unwrap_err();
-        assert!(matches!(err, UsageError(_)), "{route}");
+        assert!(matches!(err, crate::error::Error::VectorVersionUnsupported { operation: crate::error::VectorOperation::Parameters, .. }), "{route}");
         assert!(client.reconnect_elapsed_for_test.is_none(), "{route}");
         assert!(sent.lock().unwrap().is_empty(), "{route}");
     }

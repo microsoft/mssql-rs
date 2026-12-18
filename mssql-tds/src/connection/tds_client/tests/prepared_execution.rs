@@ -100,6 +100,77 @@ async fn unprepare_skips_absent_handle_without_rpc() {
     client.unprepare(sid(5), ()).await.unwrap();
 }
 
+#[test]
+fn reuses_prepared_requires_a_live_handle_on_a_live_connection() {
+    let mut client = create_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    assert!(!client.reuses_prepared(&PreparedStatement::new("SELECT 1")));
+    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    // A reconnect or reset cleared this one, so the execute re-declares.
+    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(6))));
+    // A dead connection without session recovery is not recovered, so the
+    // handle is still used; with recovery it is cleared before sending.
+    client.mark_connection_dead();
+    assert!(client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+    client.recovery_context.session_recovery_negotiated = true;
+    assert!(!client.reuses_prepared(&PreparedStatement::materialized_for_test("SELECT 1", sid(5))));
+}
+
+/// Inside the liveness check interval the pre-send check neither polls nor
+/// recovers a closed socket, so the prediction keeps the live handle too; once
+/// the interval ends, both recover.
+#[tokio::test]
+async fn reuses_prepared_follows_the_liveness_check_interval() {
+    let mut client = create_throttled_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    let statement = PreparedStatement::materialized_for_test("SELECT 1", sid(5));
+    client.transport.close_transport().await.unwrap();
+    client
+        .transport
+        .restart_response_clock(Instant::now() + Duration::from_secs(3600));
+
+    assert!(client.reuses_prepared(&statement));
+    assert_eq!(client.check_and_reconnect(Some(1), None).await.unwrap(), Duration::ZERO);
+    assert!(client.reuses_prepared(&statement));
+
+    client.expire_liveness_check_for_test();
+    assert!(!client.reuses_prepared(&statement));
+    assert_reconnect_attempted(client.check_and_reconnect(Some(1), None).await);
+}
+
+#[test]
+fn reuses_prepared_does_not_poll_a_busy_connection() {
+    let mut client = create_test_client();
+    client.prepared_handles.insert(sid(5), 5);
+    let statement = PreparedStatement::materialized_for_test("SELECT 1", sid(5));
+    assert!(client.reuses_prepared(&statement));
+    // An open batch would be corrupted by the liveness poll's read.
+    client.execution_context.set_has_open_batch(true);
+    assert!(!client.reuses_prepared(&statement));
+}
+
+#[tokio::test]
+async fn reuses_prepared_does_not_poll_during_a_streamed_write() {
+    let (mut client, _sent) = create_capturing_client(Vec::new());
+    let live = client.issue_statement_id();
+    client.prepared_handles.insert(live, 5);
+    let reused = PreparedStatement::materialized_for_test("SELECT @p", live);
+    assert!(client.reuses_prepared(&reused));
+    let mut streaming = PreparedStatement::new("INSERT INTO t(v) VALUES (@v)");
+    let mut orphaned = None;
+    let status = client
+        .begin_execute_prepared(
+            &mut streaming,
+            vec![streamed_varbinary("@v")],
+            &mut orphaned,
+            (),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(status, StreamedParamStatus::NeedData { .. }));
+    assert!(!client.reuses_prepared(&reused));
+}
+
 #[tokio::test]
 async fn unprepare_releases_live_handle() {
     // A handle the client still holds is released via sp_unprepare. Asserting

@@ -14,8 +14,14 @@ const PUBLIC_AUTHORITY: &str = "login.microsoftonline.com";
 
 pub(crate) enum BuiltInEntraCredential {
     Default,
-    ManagedIdentity { client_id: Option<String> },
-    ClientSecret { client_id: String, secret: String },
+    ManagedIdentity {
+        client_id: Option<String>,
+        exclude_workload_identity: bool,
+    },
+    ClientSecret {
+        client_id: String,
+        secret: String,
+    },
 }
 
 impl BuiltInEntraCredential {
@@ -42,6 +48,7 @@ impl BuiltInEntraCredential {
                     value if value.trim().is_empty() => None,
                     value => Some(value.trim().to_owned()),
                 },
+                exclude_workload_identity: false,
             },
             ActiveDirectoryServicePrincipal => Self::ClientSecret {
                 client_id: std::mem::take(&mut context.user_name),
@@ -86,9 +93,15 @@ impl BuiltInEntraCredential {
                 kwargs.set_item("authority", PUBLIC_AUTHORITY)?;
                 "DefaultAzureCredential"
             }
-            Self::ManagedIdentity { client_id } => {
+            Self::ManagedIdentity {
+                client_id,
+                exclude_workload_identity,
+            } => {
                 if let Some(client_id) = client_id {
                     kwargs.set_item("client_id", client_id)?;
+                }
+                if *exclude_workload_identity {
+                    kwargs.set_item("_exclude_workload_identity_credential", true)?;
                 }
                 "ManagedIdentityCredential"
             }

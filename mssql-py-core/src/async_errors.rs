@@ -135,13 +135,17 @@ pub(crate) fn map_tds_error(
             diagnostics.info_messages.extend(statement_info_messages);
             database_error_with_diagnostics(message, diagnostics)
         }
-        TdsError::UsageError(_) => ProgrammingError::new_err(message),
+        TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+            ProgrammingError::new_err(message)
+        }
         TdsError::TypeConversionError(_)
         | TdsError::EncodedValueTooLong { .. }
         | TdsError::UnsupportedEncoding { .. }
         | TdsError::ColumnEncryptionError(_) => DataError::new_err(message),
         TdsError::TvpCellSerialization { source, .. } => match *source {
-            TdsError::UsageError(_) => ProgrammingError::new_err(message),
+            TdsError::UsageError(_) | TdsError::VectorVersionUnsupported { .. } => {
+                ProgrammingError::new_err(message)
+            }
             TdsError::TypeConversionError(_)
             | TdsError::EncodedValueTooLong { .. }
             | TdsError::UnsupportedEncoding { .. }
@@ -171,7 +175,8 @@ pub(crate) fn map_tds_error(
         | TdsError::Security(_)
         | TdsError::SessionRecoveryFailed { .. }
         | TdsError::SessionNotRecoverable(_)
-        | TdsError::ReconnectionValidationFailed(_) => OperationalError::new_err(message),
+        | TdsError::ReconnectionValidationFailed { .. }
+        | TdsError::SessionRecoveryDisabled => OperationalError::new_err(message),
     }
 }
 
@@ -339,6 +344,16 @@ mod tests {
             );
             assert!(usage.is_instance_of::<ProgrammingError>(py));
 
+            let vector = map_tds_error(
+                "operation failed",
+                TdsError::VectorVersionUnsupported {
+                    version: 1,
+                    operation: mssql_tds::error::VectorOperation::Parameters,
+                },
+                Vec::new(),
+            );
+            assert!(vector.is_instance_of::<ProgrammingError>(py));
+
             let conversion = map_tds_error(
                 "operation failed",
                 TdsError::TypeConversionError("conversion".into()),
@@ -373,12 +388,17 @@ mod tests {
             );
             assert!(protocol.is_instance_of::<InternalError>(py));
 
-            let connection = map_tds_error(
-                "operation failed",
+            for error in [
                 TdsError::ConnectionClosed("closed".into()),
-                Vec::new(),
-            );
-            assert!(connection.is_instance_of::<OperationalError>(py));
+                TdsError::ReconnectionValidationFailed {
+                    kind: mssql_tds::error::ReconnectionValidationKind::ServerMajorVersion,
+                    message: "server major version changed".into(),
+                },
+                TdsError::SessionRecoveryDisabled,
+            ] {
+                let connection = map_tds_error("operation failed", error, Vec::new());
+                assert!(connection.is_instance_of::<OperationalError>(py));
+            }
         });
     }
 

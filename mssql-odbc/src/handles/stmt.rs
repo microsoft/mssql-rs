@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+use tokio::io::ReadBuf;
 
 use tracing::error;
 
@@ -245,7 +246,7 @@ impl ActivePlpStream {
     /// `total_read` includes all wire payload consumed through this copy.
     pub(crate) fn read_prefetched_wire(
         &mut self,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> Option<(usize, bool, Option<u64>, usize)> {
         let remaining = self
             .prefetched_wire
@@ -263,11 +264,10 @@ impl ActivePlpStream {
             ));
         }
 
-        let read = remaining.min(out.len());
+        let read = remaining.min(out.remaining());
         let end = self.prefetched_offset.saturating_add(read);
         let source = self.prefetched_wire.get(self.prefetched_offset..end)?;
-        let target = out.get_mut(..read)?;
-        target.copy_from_slice(source);
+        out.put_slice(source);
         self.prefetched_offset = end;
 
         let reached_end =
@@ -577,6 +577,10 @@ pub(crate) struct StmtState {
     /// Parameters bound via `SQLBindParameter`, indexed by `(ParameterNumber
     /// - 1)`. `None` slots are gaps left by binding a higher ordinal first.
     pub(crate) bound_params: Vec<Option<ParamSnapshot>>,
+    /// Vector declarations that depend on the current indicator rather than
+    /// the IPD: a NULL pointer with SQL_NULL_DATA declares varchar(max).
+    /// None means an array's declaration-producing row was not known at staging.
+    pub(crate) untyped_vector_nulls: Option<Vec<usize>>,
     /// Constituent columns of each table-valued parameter, captured while that
     /// parameter was the active `SQL_SOPT_SS_PARAM_FOCUS`. Keyed by the TVP's
     /// 1-based ordinal; each value holds the TVP's columns indexed by
@@ -1095,6 +1099,12 @@ pub(crate) struct DaeProgress {
     pub(crate) unit_carry: Vec<u8>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingVectorDimensions {
+    pub(crate) previous: Vec<(usize, u16)>,
+    pub(crate) requests_admitted: u64,
+}
+
 /// A data-at-execution sequence in progress: everything the statement holds
 /// between the `SQL_NEED_DATA` returned by `SQLExecute` / `SQLExecDirect` and
 /// the `SQLParamData` that finishes the streaming RPC.
@@ -1165,6 +1175,7 @@ pub(crate) struct DaeState {
     /// The TVP whose rows are being written into the open RPC. Its header went
     /// out when the RPC opened it; it closes when the cursor leaves its tokens.
     pub(crate) open_tvp: Option<usize>,
+    pub(crate) vector_dimensions: PendingVectorDimensions,
 }
 
 #[derive(Debug)]
@@ -1209,6 +1220,7 @@ impl DaeState {
             timeout_secs: 0,
             fractional_truncated: false,
             open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -1701,6 +1713,7 @@ impl DaeState {
             timeout_secs: 0,
             fractional_truncated: false,
             open_tvp: None,
+            vector_dimensions: PendingVectorDimensions::default(),
         }
     }
 
@@ -2567,6 +2580,7 @@ impl StmtHandle {
                 parameter_metadata: Vec::new(),
                 parameter_udt_names: Vec::new(),
                 bound_params: Vec::new(),
+                untyped_vector_nulls: Some(Vec::new()),
                 tvp_column_bindings: BTreeMap::new(),
                 tvp_column_overrides: BTreeMap::new(),
                 tvp_column_layouts: BTreeMap::new(),
@@ -3492,23 +3506,26 @@ mod tests {
 
         let mut first = [0; 2];
         assert_eq!(
-            stream.read_prefetched_wire(&mut first),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut first)),
             Some((2, false, Some(14), 10))
         );
         assert_eq!(first, [1, 2]);
 
         let mut second = [0; 8];
         assert_eq!(
-            stream.read_prefetched_wire(&mut second),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(&second[..4], &[3, 4, 5, 6]);
         assert_eq!(
-            stream.read_prefetched_wire(&mut second),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
             Some((0, true, Some(14), 14))
         );
         stream.take_prefetch_buffer();
-        assert_eq!(stream.read_prefetched_wire(&mut second), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
+            None
+        );
     }
 
     #[test]
@@ -3522,13 +3539,13 @@ mod tests {
             true,
         );
         assert_eq!(
-            stream.read_prefetched_wire(&mut [0; 4]),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut [0; 4])),
             Some((4, false, Some(14), 12))
         );
         stream.restore_source_prefix(&[0x3d, 0xd8], 12, Some(14), false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(output, [0x3d, 0xd8, 0x00, 0xde]);
@@ -3544,11 +3561,14 @@ mod tests {
         stream.restore_source_prefix(&[0xf0], 2, None, false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((1, false, None, 2))
         );
         assert_eq!(output[0], 0xf0);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 
     #[test]
@@ -3558,16 +3578,19 @@ mod tests {
 
         let mut probe = [];
         assert_eq!(
-            stream.read_prefetched_wire(&mut probe),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut probe)),
             Some((0, false, None, 5))
         );
 
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((2, false, None, 7))
         );
         assert_eq!(&output[..2], &[7, 8]);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 }

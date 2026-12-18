@@ -237,6 +237,14 @@ The executable regression cases run in the existing release-test CI selector:
 python -m pytest scripts/test_release_pipeline.py -k crate_stamp -q
 ```
 
+### Python recovery-authentication tests
+
+Linux x64 PR validation checks the recovery cases in the regular Python JUnit
+report. Other cases may skip, but each recovery module must run without skips.
+Outside PRs, the Linux x64 job runs just the recovery cases on the container's
+Python. On Windows and macOS, the focused recovery suite and the live lifecycle
+suite share one native build, with separate JUnit reports.
+
 ### clone-mssql-python.sh
 
 Both the macOS cross-repo tests and the full upstream suite against the Rust
@@ -294,12 +302,6 @@ wall-clock speedup for 10 concurrent connects; CI agents measure 1.88x-2.82x, so
 it fails without a GIL or driver regression
 ([#762](https://github.com/microsoft/mssql-rs/issues/762)). Remove it once the
 upstream test checks GIL release directly instead of a speedup ratio.
-The list also holds `test_arrow_reader_cancel_from_other_thread` while the
-Arrow reader close/`SQLCancel` race is fixed upstream
-([microsoft/mssql-python#890](https://github.com/microsoft/mssql-python/issues/890)).
-Remove that exclusion per
-[AB#50265](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50265)
-once the Python-side fix is pinned.
 
 The macOS job owns the locally built Rust and source-matched ODBC wheels and
 installs upstream editable with `--no-deps`. Its `requirements.txt` supplies
@@ -353,6 +355,15 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
 
+When SQL Server is found already crashed before the step (a Stopped auto-start
+instance with a non-zero exit code), or fails to restart, the script prints a
+diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
+Control Manager events, the bound certificate and its key provider and key-file
+ACL, which are read even when the private key cannot be opened) and publishes the
+full set, including all ERRORLOG files, as the
+`sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
+collect nothing.
+
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
 
@@ -399,6 +410,11 @@ not the number of polling sleeps, so scheduling delays count too. Returns 124
 on timeout. On external `SIGTERM`, `SIGINT`, or `SIGHUP`, it stops the bounded
 process group before exiting (`143`, `130`, or `129`), allowing any caller
 `EXIT` trap to run, and restores prior `TERM`/`INT`/`HUP` traps on return.
+
+**Environment overrides (for tests):** `RUN_BOUNDED_POLL_SECONDS` (default `2`)
+and `RUN_BOUNDED_KILL_GRACE_SECONDS` (default `5`) accept positive decimal
+seconds and fail closed with exit `2` before spawning the command or mutating
+signal traps when invalid. Covered by `test_run_bounded.py`.
 
 ### configure-macos-dns.sh
 Mitigates intermittent DNS blackouts on Microsoft-hosted macOS runners'
@@ -594,6 +610,29 @@ runs, and a healthy readiness wait maxes out at 157s over 97 runs. An earlier
 `READY_TIMEOUT_SECONDS` (240), `MAX_START_ATTEMPTS` (3),
 `PROBE_LOGIN_TIMEOUT_SECONDS` (5), `PROBE_INTERVAL_SECONDS` (3).
 
+### start-sql-server-linux.sh
+Pulls and starts the Linux x64 SQL Server test container in
+`build-template-container.yml` via two subcommands:
+
+```bash
+start-sql-server-linux.sh pull
+start-sql-server-linux.sh start
+```
+
+`pull` retries transient `docker pull` errors within `PULL_BUDGET_SECONDS`
+(default 1800s, sized above the slowest healthy MCR pull seen on `Build_Linux`)
+and `MAX_PULL_ATTEMPTS` (default 5), bounding each attempt with `run-bounded.sh`,
+and pins the pulled image with a stopped `sqlserver-image-hold` container
+(`docker create --pull=never`) so intervening `docker-cargo-run.sh` disk-pressure
+prunes (`docker image prune -af`) cannot delete it before `start` runs.
+`start` charges preflight file/image/network checks, `docker rm`/`docker run
+--pull=never`, liveness checks, and `sqlcmd -b` `SELECT 1` probes against one
+absolute `START_BUDGET_SECONDS` deadline, bounds diagnostics and cleanup via
+`DIAGNOSTICS_TIMEOUT_SECONDS` and `CLEANUP_TIMEOUT_SECONDS`, and releases
+`sqlserver-image-hold` once `sqlserver` is ready (or on failure; `Cleanup Docker
+resources` also removes it on early step failures).
+Covered by `test_start_sql_server_linux.py`.
+
 ### background-step.sh
 Runs a command detached from one pipeline step and joins it in a later one:
 
@@ -613,7 +652,7 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-The macOS jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure, builds, and reporting:
 
 - `sql-setup-template.yml` boots Colima and SQL Server in the background while
   the Rust test binaries compile. The job joins them
@@ -625,6 +664,10 @@ The macOS jobs use it to overlap infrastructure, builds, and reporting:
 - `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
   Cobertura report while the ODBC e2e suite runs. The job then joins and
   publishes it.
+- `build-template-container.yml` (Linux x64 PRs) overlaps
+  `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
+  `Check Format`, joins before `Start SQL Server in Docker`, and stops any
+  unfinished pull in `Cleanup Docker resources`.
 
 ## Pipeline Integration
 

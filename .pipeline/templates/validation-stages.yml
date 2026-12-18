@@ -171,45 +171,7 @@ stages:
           enableOdbcE2E: true
           runSqlPoolKeyTests: true
           runRecoveryAuthTests: true
-      - pwsh: |
-          $ErrorActionPreference = 'Stop'
-          $venv = Join-Path $env:AGENT_TEMPDIRECTORY 'pycore-platform-venv'
-          python -m venv $venv
-          if ($LASTEXITCODE -ne 0) { throw "Python virtualenv creation failed (exit $LASTEXITCODE)" }
-          $python = Join-Path $venv 'Scripts\python.exe'
-          $scripts = Join-Path $venv 'Scripts'
-          $env:VIRTUAL_ENV = $venv
-          $env:PATH = "$scripts;$env:PATH"
-          & $python -m pip install --quiet 'maturin>=1.0,<2.0' 'pytest>=7.0' 'pytest-asyncio>=0.21.0' 'python-dotenv>=1.0.0'
-          if ($LASTEXITCODE -ne 0) { throw "Python test dependencies failed to install (exit $LASTEXITCODE)" }
-          Push-Location mssql-py-core
-          try {
-            maturin develop
-            if ($LASTEXITCODE -ne 0) { throw "mssql-py-core build failed (exit $LASTEXITCODE)" }
-            & $python tests/run_platform_lifecycle_tests.py
-            if ($LASTEXITCODE -ne 0) { throw "Cross-platform Python lifecycle tests failed (exit $LASTEXITCODE)" }
-          }
-          finally {
-            Pop-Location
-          }
-        displayName: Run Python lifecycle tests (Windows)
-        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-        timeoutInMinutes: 20
-        env:
-          SQL_SERVER: localhost,1433
-          SQL_DATABASE: master
-          DB_USERNAME: sa
-          SQL_PASSWORD: $(SQL_PASSWORD)
-          TRUST_SERVER_CERTIFICATE: 'true'
-      - task: PublishTestResults@2
-        displayName: Publish Python lifecycle test results (Windows)
-        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
-        inputs:
-          testResultsFormat: JUnit
-          testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml
-          testRunTitle: $(System.PhaseName)-PythonLifecycle
-          failTaskOnFailedTests: true
-          failTaskOnMissingResultsFile: false
+          includePythonLifecycleTests: true
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           rustup toolchain install $(miriToolchain) --profile minimal --component miri,rust-src
@@ -345,6 +307,9 @@ stages:
 
   - job: Build_Linux
     displayName: Build Linux
+    # Full Linux PR validation runs 53-58m even with fast image pulls, leaving
+    # too little headroom under the 60m default when MCR pulls slow down.
+    timeoutInMinutes: 90
     pool:
       name: ${{ parameters.poolName }}
       demands:
@@ -495,6 +460,8 @@ stages:
 
   - job: Build_Linux_ARM
     displayName: Build Linux ARM
+    # Slow cross-pool SQL host pulls can push ARM64 PR runs to the 60m default (59.1m observed).
+    timeoutInMinutes: 90
     pool:
       name: ${{ parameters.armPoolName }}
       demands:
@@ -549,6 +516,8 @@ stages:
           artifactName: 'Odbc_glibc228_arm64'
   - job: Build_MacOS
     displayName: Build and test macOS (no SQL Server)
+    # Hosted macOS dependency setup, Clippy, pool-key contracts, and JS build can exceed 60m.
+    timeoutInMinutes: 90
     pool:
       name: Azure Pipelines
       vmImage: macOS-latest
@@ -641,10 +610,8 @@ stages:
                 SQL_PASSWORD: $(SQL_PASSWORD)
       - script: |
           set -euo pipefail
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          brew install unixodbc
+          bash .pipeline/scripts/ensure-macos-brew-pkg.sh --command cmake cmake
+          bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
         displayName: 'Install ODBC C++ e2e dependencies (macOS)'
         condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
       - script: |

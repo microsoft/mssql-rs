@@ -1326,8 +1326,10 @@ mod tests {
                             .await
                             .unwrap_err();
                         if base_type == VectorBaseType::Float16 && version < 2 {
-                            assert!(matches!(error, UsageError(ref message)
-                                if message.contains("require negotiated vector version 2")));
+                            assert!(matches!(
+                                error,
+                                crate::error::Error::VectorVersionUnsupported { .. }
+                            ));
                             assert!(client.remaining_request_timeout.is_none());
                         } else {
                             // The empty replay stream ends only after the RPC is sent.

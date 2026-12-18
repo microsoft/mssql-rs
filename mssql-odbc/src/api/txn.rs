@@ -2322,7 +2322,11 @@ mod tests {
 
     #[test]
     fn textsize_timeout_leaves_statement_and_connection_reusable() {
-        use crate::api::odbc_types::{SQL_ATTR_MAX_LENGTH, SQL_ATTR_QUERY_TIMEOUT, SQL_C_SLONG};
+        use crate::api::odbc_types::{
+            SQL_ATTR_MAX_LENGTH, SQL_ATTR_QUERY_TIMEOUT, SQL_C_SLONG, SQL_C_SS_VECTOR,
+            SQL_CA_SS_VECTOR_DIMENSION, SQL_PARAM_INPUT, SQL_RESET_PARAMS, SQL_SS_VECTOR,
+            SqlSsVectorLayout,
+        };
         use crate::api::{SQLExecDirectW, SQLFetch, SQLGetData, SQLSetStmtAttrW};
 
         let h = TestHandles::with_env_dbc_stmt();
@@ -2333,6 +2337,38 @@ mod tests {
             set,
             QueryResponse::new(Vec::new(), Vec::new()).with_delay(SLOW_RESPONSE),
         );
+        dbc.publish_vector_version(2);
+        let mut elements = [1.0f32; 4];
+        let mut header = SqlSsVectorLayout {
+            dimensions: 4,
+            base_type: 0,
+            data: elements.as_mut_ptr(),
+        };
+        let size = crate::conversion::vector::buffer_size(4);
+        let mut indicator = size as crate::api::odbc_types::SqlLen;
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLBindParameter(
+                h.stmt,
+                1,
+                SQL_PARAM_INPUT,
+                SQL_C_SS_VECTOR,
+                SQL_SS_VECTOR,
+                size,
+                0,
+                (&raw mut header).cast(),
+                size as _,
+                &mut indicator,
+            )
+        });
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLSetDescFieldW(
+                h.ipd(),
+                1,
+                SQL_CA_SS_VECTOR_DIMENSION as _,
+                9usize as SqlPointer,
+                0,
+            )
+        });
         for (attr, value) in [
             (SQL_ATTR_QUERY_TIMEOUT, 1usize),
             (SQL_ATTR_MAX_LENGTH, 8000),
@@ -2346,13 +2382,18 @@ mod tests {
             unsafe { SQLExecDirectW(h.stmt, sql.as_ptr(), sql.len().try_into().unwrap()) }
         };
 
-        assert_eq!(SQL_ERROR, execute("SELECT 0"));
+        assert_eq!(SQL_ERROR, execute("SELECT ?"));
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_eq!(
             stmt.inner.lock().unwrap().diag_records()[0].sql_state,
             *b"HYT00"
         );
         assert_eq!(dbc.inner.lock().unwrap().applied_max_length, None);
+        let ipd = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ipd()) };
+        assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 9);
+        assert_eq!(SQL_SUCCESS, unsafe {
+            crate::api::SQLFreeStmt(h.stmt, SQL_RESET_PARAMS)
+        });
 
         server.register_query(set, QueryResponse::new(Vec::new(), Vec::new()));
         server.register_query("SELECT 1", QueryResponse::select_one());
@@ -3455,6 +3496,328 @@ mod tests {
             let lease = claim_connection(dbc, stmt, h.stmt, "SQLExecDirectW")
                 .unwrap_or_else(|_| panic!("{name}: the released wire must be claimable"));
             return_client_idle(dbc, h.stmt, lease);
+        }
+    }
+
+    #[test]
+    fn vector_dimensions_follow_request_admission_and_array_declaration() {
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAMSET_SIZE, SQL_C_CHAR, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION,
+            SQL_DATA_AT_EXEC, SQL_LONGVARCHAR, SQL_NEED_DATA, SQL_NTS, SQL_PARAM_INPUT,
+            SQL_SS_VECTOR, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout, SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for (prepared, failure) in [false, true].into_iter().flat_map(|prepared| {
+            [
+                "busy",
+                "options",
+                "admission",
+                "array_admission",
+                "array_conversion",
+                "array_bad_buffer",
+                "deferred_admission",
+                "deferred_cancel",
+                "deferred_conversion",
+                "deferred_put_error",
+                "mixed_admission",
+                "streaming_admission",
+                "deferred_mixed_conversion",
+                "admitted_refusal",
+            ]
+            .map(|failure| (prepared, failure))
+        }) {
+            if failure.starts_with("array_") && !prepared {
+                continue;
+            }
+            let deferred = failure.starts_with("deferred_") || failure == "mixed_admission";
+            let has_streamed_text = matches!(
+                failure,
+                "mixed_admission" | "streaming_admission" | "deferred_mixed_conversion"
+            );
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+            let mut client = tds_client_from_tokens(Vec::new());
+            if failure.ends_with("admission") {
+                client.mark_connection_dead();
+            }
+            {
+                let mut state = dbc.inner.lock().unwrap();
+                state.autocommit = failure != "options";
+                state.wire.put_client_for_test(client);
+            }
+            dbc.publish_vector_version(2);
+            let mut values = [1.0f32; 4];
+            let mut headers: [SqlSsVectorLayout; 2] = std::array::from_fn(|_| SqlSsVectorLayout {
+                dimensions: 4,
+                base_type: i32::from(failure == "admitted_refusal"),
+                data: if matches!(failure, "array_conversion" | "array_bad_buffer") {
+                    std::ptr::null_mut()
+                } else {
+                    values.as_mut_ptr()
+                },
+            });
+            let buffer_length = if failure == "array_conversion" {
+                std::mem::size_of::<SqlSsVectorLayout>()
+            } else {
+                buffer_size(4)
+            } as SqlLen;
+            let mut indicators = [if deferred {
+                SQL_DATA_AT_EXEC
+            } else {
+                buffer_length
+            }; 2];
+            let rc = unsafe {
+                crate::api::SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SS_VECTOR,
+                    SQL_SS_VECTOR,
+                    buffer_size(4) as SqlULen,
+                    0,
+                    headers.as_mut_ptr().cast(),
+                    buffer_length,
+                    indicators.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            if failure.starts_with("array_") {
+                assert_eq!(
+                    unsafe {
+                        crate::api::SQLSetStmtAttrW(
+                            h.stmt,
+                            SQL_ATTR_PARAMSET_SIZE,
+                            2usize as SqlPointer,
+                            0,
+                        )
+                    },
+                    SQL_SUCCESS,
+                );
+            }
+            let rc = unsafe {
+                crate::api::SQLSetDescFieldW(
+                    h.ipd(),
+                    1,
+                    SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                    9usize as SqlPointer,
+                    0,
+                )
+            };
+            assert_eq!(rc, SQL_SUCCESS);
+            let mut text_indicator = SQL_DATA_AT_EXEC;
+            if has_streamed_text {
+                assert_eq!(SQL_SUCCESS, unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        2,
+                        SQL_PARAM_INPUT,
+                        SQL_C_CHAR,
+                        SQL_LONGVARCHAR,
+                        8001,
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut text_indicator,
+                    )
+                });
+            }
+            let sql: Vec<u16> = if has_streamed_text {
+                "SELECT ?, ?"
+            } else {
+                "SELECT ?"
+            }
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+            if prepared {
+                let rc = unsafe { crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), SQL_NTS.into()) };
+                assert_eq!(rc, SQL_SUCCESS);
+            }
+
+            let lease = (failure == "busy").then(|| claim_dbc_client(dbc, "SQLEndTran").unwrap());
+            let mut rc = if prepared {
+                unsafe { crate::api::SQLExecute(h.stmt) }
+            } else {
+                unsafe { crate::api::SQLExecDirectW(h.stmt, sql.as_ptr(), SQL_NTS.into()) }
+            };
+            if deferred {
+                assert_eq!(rc, SQL_NEED_DATA, "prepared={prepared}, failure={failure}");
+                let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+                assert_eq!(ipd.inner.lock().unwrap().records[0].vector_dimension, 4);
+                if failure == "deferred_cancel" {
+                    rc = unsafe { crate::api::SQLCancel(h.stmt) };
+                    assert_eq!(rc, SQL_SUCCESS);
+                } else {
+                    let mut token = std::ptr::null_mut();
+                    assert_eq!(
+                        unsafe { crate::api::SQLParamData(h.stmt, &mut token) },
+                        SQL_NEED_DATA
+                    );
+                    assert_eq!(token, headers.as_mut_ptr().cast());
+                    let length =
+                        if matches!(failure, "deferred_conversion" | "deferred_mixed_conversion") {
+                            headers[0].dimensions = 3;
+                            buffer_size(3)
+                        } else {
+                            buffer_size(4)
+                        } as SqlLen;
+                    assert_eq!(
+                        unsafe {
+                            crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
+                        },
+                        SQL_SUCCESS
+                    );
+                    rc = if failure == "deferred_put_error" {
+                        unsafe {
+                            crate::api::SQLPutData(h.stmt, headers.as_mut_ptr().cast(), length)
+                        }
+                    } else {
+                        unsafe { crate::api::SQLParamData(h.stmt, &mut token) }
+                    };
+                }
+            }
+            assert_eq!(
+                rc,
+                if failure == "deferred_cancel" {
+                    SQL_SUCCESS
+                } else {
+                    SQL_ERROR
+                },
+                "prepared={prepared}, failure={failure}"
+            );
+            let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+            assert_eq!(
+                ipd.inner.lock().unwrap().records[0].vector_dimension,
+                if matches!(failure, "admitted_refusal" | "array_conversion") {
+                    4
+                } else {
+                    9
+                },
+                "prepared={prepared}, failure={failure}"
+            );
+            if matches!(failure, "admitted_refusal" | "deferred_put_error") {
+                let stmt = unsafe { handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+                assert_eq!(
+                    stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                    if failure == "deferred_put_error" {
+                        *b"HY019"
+                    } else {
+                        *b"22031"
+                    }
+                );
+            }
+            if matches!(failure, "array_conversion" | "array_bad_buffer") {
+                let stmt = unsafe { handle_from_raw::<crate::handles::StmtHandle>(h.stmt) };
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(state.diag_records.len(), 2);
+                assert!(
+                    state
+                        .diag_records
+                        .iter()
+                        .all(|diag| diag.sql_state == *b"22027")
+                );
+            }
+            if let Some(lease) = lease {
+                assert!(release_dbc_client(dbc, lease));
+            }
+        }
+    }
+
+    /// msodbcsql declares only the statement's markers, so a vector bound past
+    /// them keeps its IPD dimension (measured with `SELECT 1` and `SELECT ?`).
+    #[test]
+    fn only_vectors_under_a_marker_record_their_dimension() {
+        use crate::api::odbc_types::{
+            SQL_C_SLONG, SQL_C_SS_VECTOR, SQL_CA_SS_VECTOR_DIMENSION, SQL_INTEGER, SQL_NTS,
+            SQL_PARAM_INPUT, SQL_SS_VECTOR, SqlLen, SqlPointer, SqlSmallInt, SqlSsVectorLayout,
+            SqlULen,
+        };
+        use crate::conversion::vector::buffer_size;
+        use crate::handles::DescHandle;
+        use crate::test_support::TestHandles;
+        use mssql_tds::test_client_support::tds_client_from_tokens;
+
+        for prepared in [false, true] {
+            for (sql, expected) in [("SELECT 1", 9), ("SELECT ?", 9), ("SELECT ?, ?", 4)] {
+                let h = TestHandles::with_env_dbc_stmt();
+                h.mark_dbc_connected();
+                let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
+                dbc.inner
+                    .lock()
+                    .unwrap()
+                    .wire
+                    .put_client_for_test(tds_client_from_tokens(Vec::new()));
+                dbc.publish_vector_version(2);
+                let mut int_value = 7i32;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        1,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SLONG,
+                        SQL_INTEGER,
+                        0,
+                        0,
+                        (&raw mut int_value).cast(),
+                        4,
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let mut values = [1.0f32; 4];
+                let mut header = SqlSsVectorLayout {
+                    dimensions: 4,
+                    base_type: 0,
+                    data: values.as_mut_ptr(),
+                };
+                let mut indicator = buffer_size(4) as SqlLen;
+                let rc = unsafe {
+                    crate::api::SQLBindParameter(
+                        h.stmt,
+                        2,
+                        SQL_PARAM_INPUT,
+                        SQL_C_SS_VECTOR,
+                        SQL_SS_VECTOR,
+                        buffer_size(4) as SqlULen,
+                        0,
+                        (&raw mut header).cast(),
+                        buffer_size(4) as SqlLen,
+                        &mut indicator,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let rc = unsafe {
+                    crate::api::SQLSetDescFieldW(
+                        h.ipd(),
+                        2,
+                        SQL_CA_SS_VECTOR_DIMENSION as SqlSmallInt,
+                        9usize as SqlPointer,
+                        0,
+                    )
+                };
+                assert_eq!(rc, SQL_SUCCESS);
+                let text: Vec<u16> = sql.encode_utf16().chain(std::iter::once(0)).collect();
+                // The empty mock fails the reply; recording happens before that.
+                if prepared {
+                    let rc =
+                        unsafe { crate::api::SQLPrepareW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                    assert_eq!(rc, SQL_SUCCESS);
+                    unsafe { crate::api::SQLExecute(h.stmt) };
+                } else {
+                    unsafe { crate::api::SQLExecDirectW(h.stmt, text.as_ptr(), SQL_NTS.into()) };
+                }
+                let ipd = unsafe { handle_from_raw::<DescHandle>(h.ipd()) };
+                assert_eq!(
+                    ipd.inner.lock().unwrap().records[1].vector_dimension,
+                    expected,
+                    "{sql} prepared={prepared}"
+                );
+            }
         }
     }
 

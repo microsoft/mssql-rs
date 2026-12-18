@@ -1121,6 +1121,11 @@ mod mock_server_tests {
 
         let datasource = format!("tcp:{},{}", bound_addr.ip(), bound_addr.port());
         let mut context = ClientContext::default();
+        context.user_agent.set_driver_version("1.2.3".into());
+        context.user_agent.set_runtime("TestRuntime".into());
+        context.user_agent.application_id = 0xBEEF;
+        context.user_agent.driver_properties = 0x1234_5678_ABCD;
+
         context.user_name = "sa".to_string();
         context.password = generate_test_password();
         context.database = "master".to_string();
@@ -1146,13 +1151,18 @@ mod mock_server_tests {
             .next()
             .expect("Should have at least one connection");
 
-        let returned_agent = conn_info.received_user_agent().unwrap_or_default();
-        println!("Intercepted User Agent: {}", returned_agent);
-        assert!(
-            returned_agent.contains("MS-TDS"),
-            "Expected formatted MS-TDS, got {}",
-            returned_agent
-        );
+        let agent = conn_info.received_user_agent().expect("LOGIN7 USERAGENT");
+        let fields: Vec<_> = agent.split('|').collect();
+        assert_eq!(fields.len(), 9);
+        assert_eq!(fields[0], "2");
+        assert_eq!(fields[1], "MS-TDS");
+        assert_eq!(fields[2], "1.2.3");
+        assert!(!fields[3].is_empty()); // Architecture
+        assert!(!fields[4].is_empty()); // OS type
+        assert!(!fields[5].is_empty()); // OS details
+        assert_eq!(fields[6], "TestRuntime");
+        assert_eq!(fields[7], "BEEF");
+        assert_eq!(fields[8], "12345678ABCD");
 
         // Cleanup
         let _ = shutdown_tx.send(());

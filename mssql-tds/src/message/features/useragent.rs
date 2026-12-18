@@ -11,7 +11,7 @@ use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
 use crate::message::login::{Feature, FeatureExtension};
 
 const UNKNOWN_VAL: &str = "Unknown";
-const FORMAT_VERSION: &str = "1";
+const FORMAT_VERSION: &str = "2";
 const DEFAULT_DRIVER_NAME: &str = "MS-TDS";
 
 // Field length limits following MS driver standards
@@ -115,11 +115,12 @@ pub struct UserAgentFeature {
 }
 
 impl UserAgentFeature {
-    /// Builds a sanitized user agent payload exactly dynamically merging
-    /// cached process environment info + dynamic FFI context info.
     pub fn new(context: &ClientContext) -> Self {
         let env_info = SYSTEM_ENV_CACHE.get_or_init(SystemEnvironmentInfo::detect);
+        Self::with_environment(context, env_info)
+    }
 
+    fn with_environment(context: &ClientContext, env_info: &SystemEnvironmentInfo) -> Self {
         let driver_name = {
             let name = &context.user_agent.library_name;
             // Fallback to default if an FFI caller explicitly set an empty string
@@ -153,22 +154,24 @@ impl UserAgentFeature {
             }
         };
 
-        // Format is strictly: {Format Version}|{Driver Name}|{Driver Version}|{Architecture}|{OS Type}|{OS Details}|{Runtime Identifier}
+        // SqlClient UserAgent.BuildPayload: V2 always includes both unpadded hex fields.
         let payload = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{:X}|{:X}",
             FORMAT_VERSION,
             driver_name,
             driver_version,
             env_info.architecture,
             env_info.os_type,
             env_info.os_details,
-            runtime_details
+            runtime_details,
+            context.user_agent.application_id,
+            context.user_agent.driver_properties
         );
 
-        // We mathematically guarantee the maximum length of this assembled string is
-        // 2 (format version) + 12 + 24 + 10 + 10 + 44 + 44 + 6 (delimiters) = 152 chars.
-        // Because 152 <= 255 (the SQL Server limit) and `sanitize_field` strips out all '|'
-        // from the inputs, we are guaranteed to never truncate delimiters or exceed limits.
+        // The maximum length of the assembled V2 string is 1 (format version) + 12 + 24
+        // + 10 + 10 + 44 + 44 + 4 (application ID) + 16 (driver properties) + 8 (delimiters)
+        // = 173 characters, below SQL Server's 255-character limit. `sanitize_field` removes
+        // embedded '|' characters, so all eight delimiters are preserved without truncation.
         UserAgentFeature { payload }
     }
 }
@@ -314,33 +317,81 @@ mod tests {
         let feature = UserAgentFeature::new(&context);
 
         let parts: Vec<&str> = feature.payload.split('|').collect();
-        assert_eq!(
-            parts.len(),
-            7,
-            "User payload must contain exactly 7 pipe-delimited fields"
-        );
-
-        assert_eq!(parts[0], "1");
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts[0], "2");
         assert_eq!(parts[1], "MS-TDS");
-
-        // Assert that at least some known environment values appeared.
-        assert!(!parts[3].is_empty()); // Arch
-        assert!(!parts[4].is_empty()); // OS Type
+        assert!(!parts[2].is_empty()); // Driver version
+        assert!(!parts[3].is_empty()); // Architecture
+        assert!(!parts[4].is_empty()); // OS type
+        assert!(!parts[5].is_empty()); // OS details
         assert!(!parts[6].is_empty()); // Runtime
+        assert_eq!(parts[7], "0");
+        assert_eq!(parts[8], "0");
     }
 
     #[test]
     fn test_user_agent_builder_custom_ffi() {
+        let environment = SystemEnvironmentInfo {
+            architecture: "arm64".into(),
+            os_type: "Linux".into(),
+            os_details: "Linux 6.1.0+".into(),
+            fallback_runtime: "Unknown".into(),
+        };
+
         let mut context = ClientContext::with_data_source("tcp:test");
-        context.library_name = "mssql-python".to_string();
-        context.user_agent.set_library_name("MS-PYTHON".to_string());
-        context.user_agent.set_runtime("CPython 3.12.3".to_string());
+        context.library_name = "mssql-python".into();
+        context.user_agent.set_library_name(" MS-|PYTHON ".into());
+        context.user_agent.set_driver_version("1.2.3+rc".into());
+        context.user_agent.set_runtime("CPython 3.12.3".into());
+        context.user_agent.application_id = 10;
+        context.user_agent.driver_properties = 255;
 
-        let feature = UserAgentFeature::new(&context);
-        let parts: Vec<&str> = feature.payload.split('|').collect();
+        let feature = UserAgentFeature::with_environment(&context, &environment);
+        assert_eq!(
+            feature.payload,
+            "2|MS-PYTHON|1.2.3+rc|arm64|Linux|Linux 6.1.0+|CPython 3.12.3|A|FF"
+        );
+    }
 
-        assert_eq!(parts[1], "MS-PYTHON"); // Driver Name overrides library_name
-        assert_eq!(parts[6], "CPython 3.12.3"); // Dynamic FFI runtime mapped
+    #[test]
+    fn test_user_agent_builder_field_limits() {
+        let environment = SystemEnvironmentInfo {
+            architecture: "arm64".into(),
+            os_type: "Linux".into(),
+            os_details: "Linux 6.1.0+".into(),
+            fallback_runtime: "Unknown".into(),
+        };
+
+        let mut context = ClientContext::default();
+        context.user_agent.set_library_name("D".repeat(13));
+        context.user_agent.set_driver_version("V".repeat(25));
+        context.user_agent.set_runtime("|R".repeat(50));
+
+        for (id, flags, expected_id, expected_flags) in [
+            (16, 11, "10", "B"),
+            (10, 0, "A", "0"),
+            (0, 15, "0", "F"),
+            (0xC0DE, 1 << 63, "C0DE", "8000000000000000"),
+            (u16::MAX, u64::MAX, "FFFF", "FFFFFFFFFFFFFFFF"),
+            (0, 0, "0", "0"),
+        ] {
+            context.user_agent.application_id = id;
+            context.user_agent.driver_properties = flags;
+
+            let feature = UserAgentFeature::with_environment(&context, &environment);
+            let parts: Vec<_> = feature.payload.split('|').collect();
+
+            assert_eq!(parts.len(), 9);
+            assert_eq!(parts[0], "2");
+            assert_eq!(parts[1], "D".repeat(12));
+            assert_eq!(parts[2], "V".repeat(24));
+            assert_eq!(parts[3], "arm64");
+            assert_eq!(parts[4], "Linux");
+            assert_eq!(parts[5], "Linux 6.1.0+");
+            assert_eq!(parts[6], "R".repeat(44));
+            assert_eq!(parts[7], expected_id);
+            assert_eq!(parts[8], expected_flags);
+        }
     }
 
     #[test]

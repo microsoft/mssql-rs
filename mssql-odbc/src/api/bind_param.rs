@@ -262,6 +262,17 @@ fn sql_bind_parameter_safe(
                 return SQL_ERROR;
             }
         } else {
+            // msodbcsql's IsValidSQLConversion (sqlcprot.h:2566): vector binds
+            // require a negotiated session and a native or binary C type.
+            if parameter_type == crate::api::odbc_types::SQL_SS_VECTOR
+                && (!matches!(
+                    c_type,
+                    crate::api::odbc_types::SQL_C_SS_VECTOR | crate::api::odbc_types::SQL_C_BINARY
+                ) || stmt.parent_dbc().negotiated_vector_version() == 0)
+            {
+                post_diag(&mut stmt_state, ERR_RESTRICTED_DATA_TYPE);
+                return SQL_ERROR;
+            }
             // The C type -> SQL type conversion must be one this driver implements.
             if !is_supported_conversion(c_type, parameter_type) {
                 error!(
@@ -421,10 +432,16 @@ fn sql_bind_parameter_safe(
         columns[column_index] = Some(bound);
         // Keep the vector allocated: focused descriptor updates reserve its
         // slot during validation, then commit the override in a second pass.
+        // Only the IPD vector dimension survives, as on a top-level rebind.
         if let Some(lengths) = stmt_state.tvp_column_overrides.get_mut(&tvp_ordinal)
             && let Some(length) = lengths.get_mut(column_index)
         {
-            *length = None;
+            let ipd_vector_dimension = length.as_ref().and_then(|o| o.ipd_vector_dimension);
+            *length =
+                ipd_vector_dimension.map(|dimension| crate::handles::desc::TvpColumnOverrides {
+                    ipd_vector_dimension: Some(dimension),
+                    ..Default::default()
+                });
         }
         debug!(
             tvp_ordinal,
@@ -820,6 +837,49 @@ mod tests {
             )
         };
         assert_eq!(ret, SQL_INVALID_HANDLE);
+    }
+
+    #[test]
+    fn vector_bind_requires_negotiation_and_native_or_binary_c_type() {
+        use crate::api::odbc_types::{SQL_C_SS_VECTOR, SQL_C_WCHAR, SQL_SS_VECTOR};
+        for (negotiated, c_type, expected) in [
+            (0, SQL_C_SS_VECTOR, SQL_ERROR),
+            (0, SQL_C_BINARY, SQL_ERROR),
+            (2, SQL_C_CHAR, SQL_ERROR),
+            (2, SQL_C_WCHAR, SQL_ERROR),
+            (1, SQL_C_SS_VECTOR, SQL_SUCCESS),
+            (2, SQL_C_BINARY, SQL_SUCCESS),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) }
+                .publish_vector_version(negotiated);
+            let mut ind: SqlLen = SQL_NULL_DATA;
+            let ret = unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    c_type,
+                    SQL_SS_VECTOR,
+                    28,
+                    0,
+                    std::ptr::null_mut(),
+                    28,
+                    &mut ind,
+                )
+            };
+            assert_eq!(ret, expected, "version {negotiated}, C type {c_type}");
+            if expected == SQL_ERROR {
+                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                let state = stmt.inner.lock().unwrap();
+                assert_eq!(
+                    state.diag_records[0].sql_state,
+                    ERR_RESTRICTED_DATA_TYPE.state
+                );
+                drop(state);
+                assert!(bound_params(&h).first().is_none_or(Option::is_none));
+            }
+        }
     }
 
     #[test]
@@ -1540,8 +1600,13 @@ mod tests {
         let state = stmt.inner.lock().unwrap();
         let column = state.tvp_column_bindings[&1][0].unwrap();
         assert_eq!(column.parameter_value_ptr, replacement_ptr);
-        let value =
-            unsafe { crate::conversion::param_convert::bound_tvp_cell_to_value(&column) }.unwrap();
+        let value = unsafe {
+            crate::conversion::param_convert::bound_tvp_cell_to_value(
+                &column,
+                crate::conversion::client_encoding::ClientEncoding::UTF8,
+            )
+        }
+        .unwrap();
         assert_eq!(
             value,
             mssql_tds::datatypes::sqltypes::SqlType::Int(Some(99))
@@ -1583,9 +1648,13 @@ mod tests {
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
             let column = stmt.inner.lock().unwrap().tvp_column_bindings[&1][0].unwrap();
             assert_eq!((column.app_precision, column.app_scale), (38, 0));
-            let result =
-                unsafe { crate::conversion::param_convert::bound_tvp_cell_to_value(&column) }
-                    .unwrap();
+            let result = unsafe {
+                crate::conversion::param_convert::bound_tvp_cell_to_value(
+                    &column,
+                    crate::conversion::client_encoding::ClientEncoding::UTF8,
+                )
+            }
+            .unwrap();
             let SqlType::Decimal(Some(parts)) = result else {
                 panic!("expected decimal cell");
             };
@@ -1677,9 +1746,13 @@ mod tests {
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         let column = stmt.inner.lock().unwrap().tvp_column_bindings[&1][0].unwrap();
         assert_eq!((column.app_precision, column.app_scale), (10, 2));
-        let SqlType::Decimal(Some(parts)) =
-            unsafe { crate::conversion::param_convert::bound_tvp_cell_to_value(&column) }.unwrap()
-        else {
+        let SqlType::Decimal(Some(parts)) = unsafe {
+            crate::conversion::param_convert::bound_tvp_cell_to_value(
+                &column,
+                crate::conversion::client_encoding::ClientEncoding::UTF8,
+            )
+        }
+        .unwrap() else {
             panic!("expected decimal cell");
         };
         assert_eq!(parts.magnitude(), 123);

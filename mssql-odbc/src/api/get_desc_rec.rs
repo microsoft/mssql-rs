@@ -556,6 +556,7 @@ mod tests {
                 explicitly_bound: false,
                 udt_names: None,
                 udt_name_claimed: Default::default(),
+                vector_dimension: 0,
             },
         );
 
@@ -595,6 +596,7 @@ mod tests {
                 explicitly_bound: false,
                 udt_names: None,
                 udt_name_claimed: Default::default(),
+                vector_dimension: 0,
             },
         );
 
@@ -633,6 +635,7 @@ mod tests {
                 explicitly_bound: false,
                 udt_names: None,
                 udt_name_claimed: Default::default(),
+                vector_dimension: 0,
             },
         );
 

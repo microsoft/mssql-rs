@@ -926,7 +926,7 @@ async fn ignore_drain_timeout_preserves_session_recovery() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&retry, Error::SessionRecoveryFailed { .. }),
+        matches!(&retry, Error::TimeoutError(_)),
         "a clean-boundary drain timeout must remain recoverable: {retry:?}"
     );
     assert!(client.is_session_recovery_enabled());

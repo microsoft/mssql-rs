@@ -47,7 +47,7 @@ parameters:
   default: false
 
 - name: runRecoveryAuthTests
-  displayName: Run Python recovery authentication tests
+  displayName: Require Python recovery authentication tests
   type: boolean
   default: false
 
@@ -105,66 +105,26 @@ steps:
     docker pull ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04
   displayName: Pull build image
 
+# Both x64 and ARM64 need ca.crt, mssql.crt, and the testnet network before
+# Build in Container (on PRs and merges). On ARM64 PRs, poll-for-endpoint.sh
+# later overwrites the certs with the cross-pool SQL host's chain before tests.
+- script: |
+    set -euo pipefail
+    bash scripts/generate_cert.sh
+    sudo chown 10001:0 mssql.*
+    docker network create testnet
+  displayName: Prepare certs and docker network
+
+# Overlap the x64 SQL Server image pull with SQL-free build, Clippy, and format
+# steps (~8-11m). Non-PR runs never execute SQL-dependent tests in this
+# template, so they skip pulling and starting SQL Server altogether.
 - ${{ if ne(parameters.architecture, 'ARM64') }}:
   - script: |
       set -euo pipefail
-      # Generate Certificate
-      bash scripts/generate_cert.sh    
-      sudo chown 10001:0 mssql.*
-
-      # Create docker network
-      docker network create testnet
-
-      # Start SQL Server
-      docker run -e "ACCEPT_EULA=Y" \
-        -e "MSSQL_SA_PASSWORD=$SQL_PASSWORD" \
-        -p 1433:1433 \
-        --hostname sql1 \
-        --network testnet \
-        --name sqlserver \
-        -v $PWD/conf/mssql.conf:/var/opt/mssql/mssql.conf \
-        -v $PWD/mssql.pem:/etc/ssl/certs/mssql.pem \
-        -v $PWD/mssql.key:/etc/ssl/private/mssql.key \
-        -u 0:0 \
-        -d mcr.microsoft.com/mssql/server:2025-latest
-
-      echo "Waiting for SQL Server to start..."
-      sleep 10
-    displayName: Setup SQL Server in Docker
-    env:
-      SQL_PASSWORD: $(SQL_PASSWORD)
-
-# ARM64 cannot run the x64 SQL image well; it connects cross-pool to the
-# Sql_Host_build_arm host instead. Still generate a cert + create the docker
-# network so the shared "Build in Container" step's ca.crt mount and
-# --network testnet work on both PRs and merges (on PRs the poll step below
-# overwrites the certs with the ones the SQL host actually presents).
-- ${{ if eq(parameters.architecture, 'ARM64') }}:
-  - script: |
-      set -euo pipefail
-      bash scripts/generate_cert.sh
-      sudo chown 10001:0 mssql.*
-      docker network create testnet
-    displayName: Prepare certs and docker network (ARM cross-pool SQL)
-
-  - script: |
-      set -euo pipefail
-      bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
-    displayName: Wait for cross-pool SQL host endpoint and credential
+      bash .pipeline/scripts/background-step.sh start "$(Agent.TempDirectory)/linux-sql-pull" \
+        bash .pipeline/scripts/start-sql-server-linux.sh pull
+    displayName: Start SQL Server image pull in background
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
-    workingDirectory: '$(Build.SourcesDirectory)'
-    env:
-      # Suffix with the stage attempt so a stage rerun reads this attempt's
-      # freshly-published endpoint, not a stale one from a prior attempt.
-      ARTIFACT_NAME: 'sql-ready-build_arm-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
-      SENTINEL_ARTIFACT_NAME: 'build_arm-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
-      SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
-      BUILD_BUILDID: $(Build.BuildId)
-      BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
-      SYSTEM_COLLECTIONURI: $(System.CollectionUri)
-      SYSTEM_TEAMPROJECT: $(System.TeamProject)
-      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
-      AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
 
 - script: |
     BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -232,6 +192,21 @@ steps:
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
 - ${{ if ne(parameters.architecture, 'ARM64') }}:
+  # Covers start-sql-server-linux.sh's 30m PULL_BUDGET_SECONDS plus 2m grace.
+  - script: bash .pipeline/scripts/background-step.sh wait "$(Agent.TempDirectory)/linux-sql-pull" 1920
+    displayName: Wait for SQL Server image pull
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    timeoutInMinutes: 35
+
+  - script: |
+      set -euo pipefail
+      bash .pipeline/scripts/start-sql-server-linux.sh start
+    displayName: Start SQL Server in Docker
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    timeoutInMinutes: 10
+    env:
+      SQL_PASSWORD: $(SQL_PASSWORD)
+
   - script: |
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
       
@@ -289,10 +264,31 @@ steps:
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
 
-# ARM64 runs the same test pass but against the cross-pool SQL host resolved
-# by poll-for-endpoint.sh (DB_HOST/DB_PORT). TRUST_SERVER_CERTIFICATE bypasses
-# cert-chain validation so no host-specific cert wiring is needed on the wire.
+# ARM64 runs the same test pass against the cross-pool SQL host resolved by
+# poll-for-endpoint.sh (DB_HOST/DB_PORT). Waiting here overlaps the SQL host's
+# image pull and boot with ARM64's Build, Clippy, and Format steps (~7m).
+# TRUST_SERVER_CERTIFICATE bypasses cert-chain validation so no host-specific
+# cert wiring is needed on the wire.
 - ${{ if eq(parameters.architecture, 'ARM64') }}:
+  - script: |
+      set -euo pipefail
+      bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
+    displayName: Wait for cross-pool SQL host endpoint and credential
+    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    workingDirectory: '$(Build.SourcesDirectory)'
+    env:
+      # Suffix with the stage attempt so a rerun reads this attempt's
+      # freshly-published endpoint, not a stale one from a prior attempt.
+      ARTIFACT_NAME: 'sql-ready-build_arm-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+      SENTINEL_ARTIFACT_NAME: 'build_arm-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+      SQL_CREDENTIAL_GENERATION: $(SQL_CREDENTIAL_GENERATION)
+      BUILD_BUILDID: $(Build.BuildId)
+      BUILD_SOURCESDIRECTORY: $(Build.SourcesDirectory)
+      SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+      SYSTEM_TEAMPROJECT: $(System.TeamProject)
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
   - script: |
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
       
@@ -534,6 +530,7 @@ steps:
     publishRunAttachments: true
 
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+  # On PRs the regular Python suite already runs these tests.
   - script: |
       set -euo pipefail
       BUILD_IMAGE="ghcr.io/microsoft/mssql-rs/build/ubuntu:22.04"
@@ -544,15 +541,16 @@ steps:
         -v "$HOME/.cargo/git:/root/.cargo/git" \
         -w /workspace \
         $BUILD_IMAGE \
-        bash /workspace/.pipeline/scripts/run_recovery_auth_tests.sh
+        bash -c 'source ~/.cargo/env && exec python3 /workspace/.pipeline/scripts/run_recovery_auth_tests.py'
     displayName: Build extensions and verify Python recovery authentication
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
     env:
         ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
           CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
           CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
   - task: PublishTestResults@2
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))
     displayName: Publish Python recovery-authentication results
     inputs:
       testResultsFormat: JUnit
@@ -581,6 +579,7 @@ steps:
       -v $PWD:/workspace \
       -v $PWD/ca.crt:/usr/local/share/ca-certificates/mssql-ca.crt:ro \
       -e SQL_PASSWORD \
+      -e REQUIRE_PYTHON_RECOVERY_AUTH \
       -e DB_HOST="sql1" \
       -e DB_USERNAME="sa" \
       -e SQL_SERVER="sql1" \
@@ -593,6 +592,8 @@ steps:
   condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
   env:
     SQL_PASSWORD: $(SQL_PASSWORD)
+    ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
+      REQUIRE_PYTHON_RECOVERY_AUTH: 'true'
 
 - task: PublishTestResults@2
   condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
@@ -637,8 +638,10 @@ steps:
       publishLocation: 'pipeline'
 
 - script: |
+    bash .pipeline/scripts/background-step.sh stop "$(Agent.TempDirectory)/linux-sql-pull" || true
     docker stop sqlserver || true
-    docker rm sqlserver || true
+    docker rm -f sqlserver || true
+    docker rm -f sqlserver-image-hold || true
     docker network rm testnet || true
   displayName: Cleanup Docker resources
   condition: always()

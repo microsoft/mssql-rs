@@ -22,7 +22,9 @@ use crate::handles::DbcHandle;
 use crate::handles::dbc::{ConnectionIdentity, ConnectionState, DbcState, VendorConnOverrides};
 use crate::handles::{HandleType, handle_from_raw};
 
-use mssql_tds::connection::client_context::{ClientContext, DriverVersion, IPAddressPreference};
+use mssql_tds::connection::client_context::{
+    ClientContext, DriverVersion, IPAddressPreference, VectorVersion,
+};
 use mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider;
 use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
 use mssql_tds::message::login_options::ApplicationIntent;
@@ -244,6 +246,11 @@ fn apply_vendor_overrides(params: &mut ConnectionParams, overrides: &VendorConnO
     if let Some(long_as_max) = overrides.long_as_max {
         params.long_as_max = Some(long_as_max);
     }
+    // ResolveFromPreconnAttrs (connecthelper.hpp:309) gives explicit OFF the
+    // same precedence as V1/V2, rather than treating it as an absent override.
+    if let Some(version) = overrides.vector_type_support {
+        params.vector_type_support = Some(version);
+    }
 }
 
 /// Resolves the `Encrypt=` keyword vocabulary onto an mssql-tds setting.
@@ -286,6 +293,7 @@ fn effective_vendor_settings(
         integrated_security: Some(u32::from(params.trusted_connection.unwrap_or(false))),
         multi_subnet_failover: Some(u32::from(multi_subnet_failover)),
         long_as_max: Some(params.long_as_max.unwrap_or(0)),
+        vector_type_support: Some(params.vector_type_support.unwrap_or(VectorVersion::Off)),
     }
 }
 
@@ -341,6 +349,12 @@ fn parse_odbc_driver_version() -> DriverVersion {
 fn configure_driver_identity(context: &mut ClientContext) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
+    // Counted from the last response, as SqlClient's `CheckConnectionWindow`
+    // (5 ms) and JDBC (15 s) do; msodbcsql probes at most every 5 ms instead.
+    // 1 s per PR #947 review: idle disconnects never come that soon. ODBC
+    // recovers on the next request after one fails on a connection closed in
+    // the window (parity registry entry 55).
+    context.liveness_check_interval = std::time::Duration::from_secs(1);
     context
         .user_agent
         .set_library_name(ODBC_USER_AGENT_LIBRARY_NAME.to_string());
@@ -533,6 +547,7 @@ fn do_connect(
         network_policy.enabled,
     ));
     dbc.publish_data_classification_version(client.negotiated_data_classification_version());
+    dbc.publish_vector_version(client.negotiated_vector_version());
     state.identity = ConnectionIdentity {
         client_connection_id: Some(std::sync::Arc::clone(&dbc.trace)),
         data_source_name: params.dsn.clone(),
@@ -610,6 +625,8 @@ pub(super) const MAX_PACKET_SIZE: u32 = 32768;
 /// (matching msodbcsql). Kept separate from `do_connect` so the mapping is
 /// unit-testable without a live server.
 fn apply_connection_params(context: &mut ClientContext, params: &ConnectionParams) {
+    // ODBC defaults OFF; other mssql-tds consumers retain the core V2 default.
+    context.vector_version = params.vector_type_support.unwrap_or(VectorVersion::Off);
     context.encryption_options.host_name_in_cert = params.host_name_in_certificate.clone();
     context.encryption_options.server_certificate =
         params.server_certificate.as_deref().map(PathBuf::from);
@@ -755,6 +772,10 @@ mod tests {
             context.user_agent.driver_version,
             ODBC_DRIVER_VERSION_STRING
         );
+        assert_eq!(
+            context.liveness_check_interval,
+            std::time::Duration::from_secs(1)
+        );
     }
 
     #[test]
@@ -819,9 +840,12 @@ mod tests {
         let user_agent = user_agent.expect("mock server should capture the Login7 user agent");
         let parts: Vec<&str> = user_agent.split('|').collect();
 
-        assert_eq!(parts.first(), Some(&"1"));
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts[0], "2");
         assert_eq!(parts.get(1), Some(&ODBC_USER_AGENT_LIBRARY_NAME));
         assert_eq!(parts.get(2), Some(&ODBC_DRIVER_VERSION_STRING));
+        assert_eq!(parts[7], "0");
+        assert_eq!(parts[8], "0");
 
         let _ = shutdown_tx.send(());
         let _ = server_runtime
@@ -886,6 +910,7 @@ mod tests {
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(0),
                 long_as_max: None,
+                vector_type_support: None,
             },
         );
         assert_eq!(overridden.encrypt.as_deref(), Some("strict"));
@@ -1049,6 +1074,7 @@ mod tests {
                 integrated_security: Some(1),
                 multi_subnet_failover: Some(1),
                 long_as_max: Some(0),
+                vector_type_support: Some(VectorVersion::Off),
             }
         );
 
@@ -1099,6 +1125,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn vector_option_defaults_off_and_attribute_overrides_keyword() {
+        assert_eq!(ClientContext::default().vector_version, VectorVersion::V2);
+        let mut context = ClientContext::default();
+        apply_connection_params(&mut context, &ConnectionParams::default());
+        assert_eq!(context.vector_version, VectorVersion::Off);
+
+        for keyword in [
+            "",
+            ";VectorTypeSupport=off",
+            ";VectorTypeSupport=v1",
+            ";VectorTypeSupport=v2",
+        ] {
+            let (params, _) = parse_connection_string(&cs(&format!("Server=h{keyword}"))).unwrap();
+            for version in [VectorVersion::Off, VectorVersion::V1, VectorVersion::V2] {
+                let mut params = params.clone();
+                apply_vendor_overrides(
+                    &mut params,
+                    &VendorConnOverrides {
+                        vector_type_support: Some(version),
+                        ..Default::default()
+                    },
+                );
+                apply_connection_params(&mut context, &params);
+                assert_eq!(context.vector_version, version);
+                assert_eq!(
+                    effective_vendor_settings(&params, false, false).vector_type_support,
+                    Some(version)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vector_invalid_keyword_fails_connect_before_network_io() {
+        let handles = TestHandles::with_env_dbc();
+        let input: Vec<u16> = cs("Server=host;VectorTypeSupport=bad")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            sql_driver_connect_w(
+                handles.dbc,
+                std::ptr::null_mut(),
+                input.as_ptr(),
+                SQL_NTS,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                SQL_DRIVER_NOPROMPT,
+            )
+        };
+        assert_eq!(rc, SQL_ERROR);
+        let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
+        let state = dbc.inner.lock().unwrap();
+        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY024);
+        assert_eq!(state.connection_state, ConnectionState::Disconnected);
+        assert_eq!(state.vendor_overrides.vector_type_support, None);
     }
 
     /// The trust flag reports the effective certificate policy, not the

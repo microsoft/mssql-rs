@@ -353,9 +353,15 @@ add_odbc_test(param_binary_conversions_test tests/param_binary_conversions_test.
 add_odbc_test(long_params_test tests/long_params_test.cpp)
 add_odbc_test(describe_param_test tests/describe_param_test.cpp)
 add_odbc_test(tvp_test tests/tvp_test.cpp)
+add_odbc_test(json_tvp_test tests/json_tvp_test.cpp)
 add_odbc_test(escape_sequence_test tests/escape_sequence_test.cpp)
 add_odbc_test(api_contract_test tests/api_contract_test.cpp)
 add_odbc_test(get_data_test      tests/get_data_test.cpp)
+# A reference driver without VectorTypeSupport skips every case; the skip-aware
+# main reports that as 77 instead of a pass.
+add_executable(vector_test tests/vector_test.cpp lib/odbc_skip_aware_main.cpp)
+target_link_libraries(vector_test PRIVATE odbc_test_lib)
+odbc_register_ctest(vector_test tests/vector_test.cpp)
 add_executable(client_code_page_test
     tests/client_code_page_test.cpp
     lib/odbc_skip_aware_main.cpp
@@ -395,6 +401,9 @@ add_odbc_test(json_catalog_test  tests/json_catalog_test.cpp)
 add_odbc_test(row_count_test     tests/row_count_test.cpp)
 add_odbc_test(transaction_test   tests/transaction_test.cpp)
 add_odbc_test(session_recovery_test tests/session_recovery_test.cpp)
+if(WIN32)
+    target_link_libraries(session_recovery_test PRIVATE ws2_32)
+endif()
 add_odbc_test(connection_pool_test tests/connection_pool_test.cpp)
 add_odbc_test(attributes_test    tests/attributes_test.cpp)
 add_odbc_test(param_array_test   tests/param_array_test.cpp)
@@ -404,6 +413,7 @@ add_odbc_test(time_to_timestamp_test tests/time_to_timestamp_test.cpp)
 add_odbc_test(numeric_types_test  tests/numeric_types_test.cpp)
 add_odbc_test(text_money_types_test tests/text_money_types_test.cpp)
 add_odbc_test(fetch_error_semantics_test tests/fetch_error_semantics_test.cpp)
+add_odbc_test(prepared_metadata_refresh_test tests/prepared_metadata_refresh_test.cpp)
 add_odbc_direct_load_test(dll_unload_stress_test tests/dll_unload_stress_test.cpp)
 add_odbc_direct_load_test(trace_rotation_test tests/trace_rotation_test.cpp)
 
