@@ -4227,6 +4227,137 @@ async fn reset_connection_clears_prepared_plans_before_processing_request() {
     }
 }
 
+/// `MS-TDS 2.2.3.1.2` / `2.2.1.7`: withdrawing a reset-carrying request with
+/// `EOM | IGNORE` (either on its only packet or on a later packet of a
+/// multi-packet request) must withdraw the reset too — emitting only
+/// `DONE_ERROR`, leaving `reset_connection_count == 0`, and keeping existing
+/// prepared handles executable.
+#[tokio::test]
+async fn ignored_reset_request_does_not_count_reset_or_clear_prepared_plans() {
+    use crate::prepared::{SP_EXECUTE, SP_PREPEXEC};
+
+    let intn_param = |status: u8, value: Option<i32>| -> Vec<u8> {
+        let mut p = vec![0, status, 0x26, 4];
+        match value {
+            Some(v) => {
+                p.push(4);
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            None => p.push(0),
+        }
+        p
+    };
+    let nvarchar_param = |text: Option<&str>| -> Vec<u8> {
+        let mut p = vec![0, 0, 0xE7, 0xFF, 0xFF, 0x09, 0x04, 0xD0, 0x00, 0x34];
+        match text {
+            None => p.extend_from_slice(&u64::MAX.to_le_bytes()),
+            Some(s) => {
+                let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                p.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                if !bytes.is_empty() {
+                    p.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    p.extend_from_slice(&bytes);
+                }
+                p.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        p
+    };
+    let rpc_proc = |proc_id: u16, params: &[u8]| -> Vec<u8> {
+        let mut body = vec![22, 0, 0, 0, 18, 0, 0, 0, 2, 0];
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        body.extend_from_slice(&[0xFF, 0xFF]);
+        body.extend_from_slice(&proc_id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(params);
+        body
+    };
+    let mut prep_params = intn_param(0x01, None);
+    prep_params.extend_from_slice(&nvarchar_param(None));
+    prep_params.extend_from_slice(&nvarchar_param(Some("SELECT 1")));
+    let prep = tds_packet(0x03, 0x01, &rpc_proc(SP_PREPEXEC, &prep_params));
+    let exec1 = tds_packet(0x03, 0x01, &rpc_proc(SP_EXECUTE, &intn_param(0, Some(1))));
+
+    let short_body = build_sql_batch_packet("SELECT 1")[PACKET_HEADER_SIZE..].to_vec();
+    let long_body = build_sql_batch_packet(&format!("SELECT 1{}", " ".repeat(2030)))
+        [PACKET_HEADER_SIZE..]
+        .to_vec();
+    let (head, tail) = long_body.split_at(MAX_PACKET_SIZE - PACKET_HEADER_SIZE);
+
+    let cases = [
+        (
+            "single-packet EOM|IGNORE|RESETCONNECTION",
+            vec![(0x01 | 0x02 | 0x08, short_body.as_slice())],
+        ),
+        (
+            "single-packet EOM|IGNORE|RESETCONNECTIONSKIPTRAN",
+            vec![(0x01 | 0x02 | 0x10, short_body.as_slice())],
+        ),
+        (
+            "multi-packet RESETCONNECTION followed by EOM|IGNORE",
+            vec![(0x08, head), (0x01 | 0x02, tail)],
+        ),
+    ];
+
+    for (case, withdrawn_packets) in cases {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+
+        let mut seq = 1u32;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, prep.len(), seq, 8),
+            &prep,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(message_payload(&body)[0], 0x81, "{case}: prepare failed");
+
+        for (status, body_slice) in withdrawn_packets {
+            let pkt = tds_packet(0x01, status, body_slice);
+            seq += 1;
+            write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), seq, 8), &pkt).await;
+        }
+        let (_, body) = read_frame_within(&mut client_io).await;
+        let payload = message_payload(&body);
+        assert_eq!(
+            token_names(&payload),
+            ["DONE"],
+            "{case}: withdrawn reset must emit no ENVCHANGE 18"
+        );
+        assert_eq!(
+            &payload[..3],
+            &[0xFD, 0x02, 0x00],
+            "{case}: withdrawn request must emit DONE_ERROR"
+        );
+
+        // Pre-existing handle 1 must still execute cleanly.
+        seq += 1;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, exec1.len(), seq, 8),
+            &exec1,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            message_payload(&body)[0],
+            0x81,
+            "{case}: ignored reset must not clear prepared handle 1"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+        assert_eq!(
+            details.reset_connection_count, 0,
+            "{case}: withdrawn reset must not increment reset_connection_count"
+        );
+    }
+}
+
 /// Malformed RPC targets and parameters (with valid ALL_HEADERS) must close
 /// the SMP connection immediately with EOF and record a protocol violation
 /// rather than returning a lookup-miss `DONE` or recording an `rpc_calls` entry.

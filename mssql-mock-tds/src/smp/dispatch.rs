@@ -141,7 +141,6 @@ pub(super) async fn process_session_tds_packets(
 
         if first_of_message && resets {
             session.current_message_reset = true;
-            details.reset_connection_count += 1;
         }
 
         if is_request(packet_type) {
@@ -193,6 +192,7 @@ pub(super) async fn process_session_tds_packets(
         };
         let reset_requested = std::mem::take(&mut session.current_message_reset);
         if reset_requested {
+            details.reset_connection_count += 1;
             prepared.clear_plans();
         }
         let wants_reset_ack = reset_requested

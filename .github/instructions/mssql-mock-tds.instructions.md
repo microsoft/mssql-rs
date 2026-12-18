@@ -43,12 +43,14 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   acknowledgment finishes. Likewise, delayed `Attention` exits must flow through the same
   post-dispatch finalization (such as prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and
   asserting packet bounds) instead of early-returning past it, without duplicating an
-  acknowledgment already flushed in an earlier partial write. Whenever a request carries
-  `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`), clear connection-scoped
-  resettable state (such as prepared statement plans, while keeping subsequent handle IDs
-  monotonic) before processing the request — independently of whether the `ENVCHANGE`
-  acknowledgment is configured — and verify that pre-reset handles fail lookup after either reset
-  bit (with and without ack) while newly prepared handles advance monotonically. Test delayed
+  acknowledgment already flushed in an earlier partial write. Whenever a non-ignored request carries
+  `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`), record reset telemetry and
+  clear connection-scoped resettable state (such as prepared statement plans, while keeping
+  subsequent handle IDs monotonic) together at request-dispatch time — after `IGNORE` withdrawal
+  and independently of whether the `ENVCHANGE` acknowledgment is configured — and verify both that
+  applied resets clear pre-reset handles while advancing handle IDs monotonically (with and without
+  ack) and that `IGNORE`-withdrawn single- and multi-packet reset requests neither increment reset
+  telemetry, emit an ack, nor clear prepared handles. Test delayed
   partial responses interrupted by `Attention` through a packet-sequence oracle (single- and
   multi-packet prefixes), and cross `RESETCONNECTION` with delays and `Attention` across every
   request kind.
