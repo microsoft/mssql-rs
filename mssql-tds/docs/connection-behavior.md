@@ -158,16 +158,18 @@ The deliberate differences from msodbcsql's eager cache are recorded in the
 
 ## TLS read buffering
 
-The socket-backed TLS paths allocate an 18 KiB read-ahead buffer per
-connection. OpenSSL can use one socket read for a TLS record's header and
-body, at the cost of copying buffered bytes into the TLS engine. Reads
-of 18 KiB or more bypass an empty buffer; Schannel-direct takes that path
+TLS over TCP, named pipes, or shared memory allocates an 18 KiB read-ahead
+buffer per connection, except for macOS Strict TCP using Network.framework.
+On the OpenSSL path, one socket read can supply a TLS record's header and
+body, at the cost of copying buffered bytes into the TLS engine. Reads of
+18 KiB or more bypass an empty buffer; Schannel-direct takes that path
 after the handshake once any prefetched bytes are drained.
 
 Login-only encryption keeps the buffer when it removes TLS, so unread
 bytes stay with the connection and small plaintext reads still use it.
-Connections that never enable TLS, and macOS Strict TCP connections using
-Network.framework, do not allocate this buffer.
+Connections that never enable TLS do not allocate this buffer. LocalDB
+resolves to a named pipe but uses `PreferOff` and typically does not
+negotiate TLS.
 
 ## TLS on macOS
 

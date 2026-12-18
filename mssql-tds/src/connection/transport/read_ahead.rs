@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Socket read-ahead beneath TLS.
+//! Read-ahead beneath TLS.
 //!
 //! OpenSSL (via native-tls) reads the 5-byte TLS record header and body
 //! separately. Read-ahead can serve both from one `recv`.
