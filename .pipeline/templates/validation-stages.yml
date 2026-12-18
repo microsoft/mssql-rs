@@ -71,8 +71,8 @@ parameters:
   default: RUST-UTIL-WUS3
 
 # Run the macOS jobs on ACES agents (AcesShared) against a SQL container on an
-# x64 agent, reached through the Azure P2S VPN, instead of hosted macOS-latest
-# with Colima. False produces exactly the hosted-agent jobs.
+# x64 agent, reached through the Azure P2S VPN, instead of hosted agents
+# (ARM64 native validation; macOS-latest with Colima for cross-repo Python tests).
 - name: macOSRemoteSql
   displayName: Run macOS jobs on ACES with SQL over the P2S VPN
   type: boolean

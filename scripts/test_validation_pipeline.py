@@ -1978,6 +1978,45 @@ def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_li
     assert restore["script"] == "bash .pipeline/scripts/prepare-macos-aces.sh --restore-openssl"
 
 
+@pytest.mark.parametrize(
+    ("remote", "expected"),
+    [
+        (False, {"osType": "MacOS", "architecture": "arm64"}),
+        (True, {"osType": "MacOS", "architecture": "x64", "usePythonVersionTask": False}),
+    ],
+)
+def test_macos_non_pr_wheel_interpreter_matches_agent(remote, expected):
+    build = next(stage for stage in load_template("validation-stages.yml")["stages"]
+                 if stage["stage"] == "Build")
+    job = next(job for job in build["jobs"] if job.get("job") == "Build_MacOS")
+    non_pr = "${{ if ne(variables['Build.Reason'], 'PullRequest') }}"
+    [wheel] = next(step[non_pr] for step in job["steps"] if non_pr in step)
+    assert wheel["template"] == "build-python-wheels-template.yml"
+    parameters = wheel["parameters"]
+    selected = {
+        key: value for key, value in parameters.items()
+        if key not in (_MACOS_REMOTE, _ELSE)
+    }
+    selected.update(parameters[_MACOS_REMOTE if remote else _ELSE])
+    assert selected == expected
+
+
+def test_macos_wheel_task_passes_only_native_interpreter_architectures():
+    selector = "${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, true)) }}"
+    [steps] = [
+        group[selector] for group in load_template("build-python-wheels-template.yml")["steps"]
+        if selector in group
+    ]
+    [task] = [step for step in steps if step.get("task") == "UsePythonVersion@0"]
+    assert task["inputs"] == {
+        "versionSpec": "${{ parameters.pythonVersions[0] }}",
+        "${{ if in(parameters.architecture, 'x64', 'arm64') }}": {
+            "architecture": "${{ parameters.architecture }}",
+        },
+        "addToPath": True,
+    }
+
+
 def test_aces_maturin_install_and_build_select_job_python():
     prep = (_ROOT / ".pipeline" / "scripts" / "prepare-macos-aces.sh").read_text()
     assert 'echo "##vso[task.setvariable variable=ACES_PYTHON]${venv}/bin/python"' in prep

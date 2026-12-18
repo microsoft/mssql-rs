@@ -43,6 +43,8 @@ Add a new job only for a different OS or architecture, isolation the existing jo
 
 A template parameter that selects an input (producer job, output step, artifact or path) must drive every guard, pattern and download that depends on that input. Otherwise, inline the value. A guard that hard-codes one value turns every non-default override into a failure. Pin the coupling with a test that derives the expected guard from the selector actually wired. Then mutate either side: the test must fail.
 
+For paths skipped by PR validation, ask whether a green PR run could hide a mismatched runner and tool architecture. Pin each caller branch's exact inputs and the receiving task's conditional passthrough, including branches that leave task defaults unchanged. Mutate the caller and passthrough independently; each must fail its wiring test.
+
 When moving existing steps behind a compile-time branch, keep the tests for the original path and add wiring checks for any new path omitted by PR validation. Ask which branch each test reads and whether its shell fixture still provides the job environment and helper calls. Shared agent state changed during prep needs an `always()` cleanup on the same branch; test restoration after partial setup failure, with and without pre-existing state. When teardown removes credentials, deny that removal in a test and check that the step fails rather than reporting success.
 
 Before removing a test for a job that moved or was retired, check every job and setting it asserts. Keep the assertions for jobs that remain, and change each retained setting independently to verify its assertion still catches a regression.
