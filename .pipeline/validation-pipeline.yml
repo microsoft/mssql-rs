@@ -36,6 +36,11 @@ parameters:
   type: boolean
   default: false
 
+- name: IncludeAzureSqlArmSmoke
+  displayName: Include the manual Azure SQL Database container smoke check (Linux ARM64)
+  type: boolean
+  default: false
+
 - name: sqlInstanceMode
   displayName: SQL host cardinality for ARM test stages
   type: string
@@ -64,6 +69,7 @@ stages:
     buildType: ${{ parameters.buildType }}
     RunFuzz: ${{ parameters.RunFuzz }}
     RunLongHaul: ${{ parameters.RunLongHaul }}
+    IncludeAzureSqlArmSmoke: ${{ parameters.IncludeAzureSqlArmSmoke }}
     sqlInstanceMode: ${{ parameters.sqlInstanceMode }}
     sqlImageTag: ${{ parameters.sqlImageTag }}
     # This file is shared by TWO pipeline definitions: 2267 in the `public`
