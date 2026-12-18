@@ -199,6 +199,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
     allocation count around the hit.
     *Falsify:* a mutant that reallocates the resource on reuse must fail the test.
+    When asserting zero-copy slice identity by address after a multi-step read that may grow its
+    backing buffer (such as a partial read triggering `reserve`), compare the returned slice
+    against the buffer's *post-split* live pointer rather than a pre-read base address that
+    `realloc` may legitimately move on another allocator. *Audit question:* can a legitimate
+    reallocation between setup and split move the backing allocation away from a pre-captured base
+    pointer? *Falsify:* drive a reallocation before the split and confirm the zero-copy assertion
+    still passes while a copy mutant still fails.
 14. **Undereferenced index or offset.** A test checks that a generated index, offset, or pointer
     contains an expected key without dereferencing every entry against the target output, and
     without testing multi-line or boundary inputs that shift physical offsets.

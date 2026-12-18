@@ -1508,8 +1508,6 @@ mod tests {
         stream.reads.push_back(ReadStep::Bytes(fin_own));
 
         let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
-        let rx_start = cell.unread_at() as usize;
-        let rx_end = rx_start + SMP_READ_CHUNK_SIZE;
         let weak = Arc::downgrade(&cell);
 
         shared.end_stream();
@@ -1541,11 +1539,14 @@ mod tests {
             .consume_recv_packet(Instant::now)
             .expect("own payload");
         assert_eq!(s0_bytes.as_ref(), b"own-data");
-        // Own payload was split zero-copy straight out of rx's buffer.
-        let p = s0_bytes.as_ptr() as usize;
-        assert!(
-            rx_start <= p && p + s0_bytes.len() <= rx_end,
-            "own payload should be split from rx ({rx_start:#x}..{rx_end:#x}), got {p:#x}"
+        // Own payload was split zero-copy straight off the live `rx` allocation
+        // (checked against `unread_at()` post-read so a reallocation during the
+        // fragmented read cannot invalidate the pointer oracle).
+        let rx_after = cell.unread_at() as usize;
+        assert_eq!(
+            s0_bytes.as_ptr() as usize + s0_bytes.len(),
+            rx_after,
+            "own payload should end immediately at rx's post-split unread pointer"
         );
         drop(s0_bytes);
 
