@@ -97,8 +97,11 @@ const MONEYN: u8 = 0x6E;
 const DATETIMN: u8 = 0x6F;
 /// Legacy binary LOB `IMAGETYPE` (MS-TDS 2.2.5.4.2).
 const IMAGE: u8 = 0x22;
+/// Legacy text LOB `TEXTTYPE` (MS-TDS 2.2.5.4.2).
 const TEXT: u8 = 0x23;
+/// `SSVARIANTTYPE` (MS-TDS 2.2.5.4.2).
 const SSVARIANT: u8 = 0x62;
+/// Legacy Unicode LOB `NTEXTTYPE` (MS-TDS 2.2.5.4.2).
 const NTEXT: u8 = 0x63;
 /// Variable-length or PLP binary `BIGVARBINARYTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
 const BIGVARBINARY: u8 = 0xA5;
@@ -112,10 +115,15 @@ const BIGCHAR: u8 = 0xAF;
 const NVARCHAR: u8 = 0xE7;
 /// Fixed-width Unicode string `NCHARTYPE` (MS-TDS 2.2.5.4.2).
 const NCHAR: u8 = 0xEF;
+/// CLR user-defined type `UDTTYPE` (MS-TDS 2.2.5.5.2).
+const UDT: u8 = 0xF0;
 /// PLP `XMLTYPE` (MS-TDS 2.2.5.4.4).
 const XML: u8 = 0xF1;
-/// PLP `JSONTYPE` (0xF4) and `VECTORTYPE` (0xF5, MS-TDS 2.2.5.4).
+/// Table-valued parameter `TVPTYPE` (MS-TDS 2.2.5.5.3).
+const TVP: u8 = 0xF3;
+/// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
 const JSON: u8 = 0xF4;
+/// USHORT-length `VECTORTYPE` (MS-TDS 2.2.5.4.2).
 const VECTOR: u8 = 0xF5;
 /// `fByRefValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
 const BY_REF_VALUE_FLAG: u8 = 0x01;
@@ -777,6 +785,13 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         }
         TEXT => (RpcParamValue::Other, read_long_lob(after_type, 5)?.1),
         IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
+        // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this mock.
+        // Kept out of `parse_type_spec` so BulkLoad still rejects both as violations (MS-TDS 2.2.6.8).
+        TVP | UDT => {
+            return Err(ProtocolError::UnsupportedByMock(format!(
+                "RPC parameter TDS type 0x{type_id:02x} is not supported by the mock"
+            )));
+        }
         _ => {
             let (spec, val_data) = parse_type_spec(type_id, after_type)?;
             read_typed_value(spec, val_data, need_text)?
@@ -2112,6 +2127,18 @@ mod tests {
                 "SSVARIANTTYPE (0x62)",
                 "0x62",
                 vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "UDTTYPE (0xF0)",
+                "0xf0",
+                vec![
+                    0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3)",
+                "0xf3",
+                vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
                 "VECTORTYPE (0xF5)",

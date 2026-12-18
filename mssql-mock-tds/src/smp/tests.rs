@@ -4436,6 +4436,52 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
             "{case}: malformed RPC must not record rpc_calls"
         );
     }
+
+    // Spec-valid MS-TDS 2.2.6.6 RPC parameter types not yet implemented by this
+    // mock (UDT 0xF0, TVP 0xF3) close with UnsupportedByMock and zero client
+    // protocol violations.
+    for (case, expected_hex, param) in [
+        (
+            "UDTTYPE (0xF0) RPC parameter",
+            "0xf0",
+            vec![
+                0, 0, 0xF0, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            ],
+        ),
+        (
+            "TVPTYPE (0xF3) RPC parameter",
+            "0xf3",
+            vec![0, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0x00, 0x00],
+        ),
+    ] {
+        let body = [&hdrs[..], &[0xFF, 0xFF, 10, 0, 0, 0], &param].concat();
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("unsupported RPC parameter type must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on UnsupportedByMock")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_hex)),
+            "{case}: expected UnsupportedByMock({expected_hex}), got {result:?}"
+        );
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: spec-valid unimplemented RPC type must not record client violation: {:?}",
+            details.protocol_violations
+        );
+        assert!(details.rpc_calls.is_empty(), "{case}");
+    }
 }
 
 /// When a response flushes non-EOM packet(s) before a wait (`dispatch_begun_then_done`
@@ -5166,7 +5212,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 21] = [
+    let malformed: [(&str, Vec<u8>); 22] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -5191,6 +5237,13 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
                 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "forbidden TVPTYPE (0xF3) in BulkLoad (MS-TDS 2.2.6.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF3, 0, 0, 1, b't', 0, 0xFF, 0xFF, 0, 0, 0xFD, 0,
+                0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (

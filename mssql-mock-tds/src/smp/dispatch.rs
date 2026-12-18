@@ -441,6 +441,7 @@ fn dispatch_ok(
 }
 
 /// Sends `response` immediately or after `delay` unless canceled by ATTENTION or `FIN`.
+/// `attention_next_id` continues packet numbering across repeated ATTENTIONs; `Some(1)` resumes a held empty EOM.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_response(
     session: &mut ServerSmpSession,

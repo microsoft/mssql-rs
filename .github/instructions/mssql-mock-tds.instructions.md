@@ -115,7 +115,9 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   lengths, and zero trailing bytes — rather than only checking the 2-byte `RequestType` header);
   permissive acceptance of malformed streams requires an explicit fault-injection knob. Conversely,
   when a spec-valid type or feature is not yet implemented by the mock (such as `BulkLoad` legacy
-  LOB, `SQL_VARIANT`, or `VECTOR` columns), reject it with a dedicated mock-limitation error that
+  LOB, `SQL_VARIANT`, or `VECTOR` columns, or `RPCRequest` `SQL_VARIANT`, `UDT`, `TVP`, or
+  `VECTOR` parameters — keeping path-specific forbidden types like `UDTTYPE`/`TVPTYPE` on
+  `BulkLoad` as client violations), reject it with a dedicated mock-limitation error that
   closes cleanly without recording a client protocol violation and document the gap in
   `mssql-mock-tds/README.md` under `Current limitations`. Ask whether a validator rejects a
   spec-valid unimplemented type or an optional bracketed grammar clause as a client violation, and
