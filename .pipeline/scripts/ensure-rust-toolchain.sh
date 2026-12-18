@@ -27,18 +27,20 @@ echo "=== Rust toolchain state (rust-toolchain.toml channel: ${RUST_CHANNEL:-unk
 rustup show || true
 rustup toolchain list --verbose || true
 
+# cargo is checked too: an ACES Mac keeps ~/.rustup between jobs, and build
+# 200892 found the pinned toolchain registered with rustc but without cargo.
 for attempt in 1 2 3; do
-    if rustc --version >/dev/null 2>&1; then
+    if rustc --version >/dev/null 2>&1 && cargo --version >/dev/null 2>&1; then
         break
     fi
-    echo "rustc not usable (attempt ${attempt}/3); installing toolchain ${RUST_CHANNEL}..."
+    echo "rustc or cargo not usable (attempt ${attempt}/3); installing toolchain ${RUST_CHANNEL}..."
     # --force because the failure mode is a half-installed toolchain: without it
     # rustup considers the channel present and skips the repair.
     rustup toolchain install "${RUST_CHANNEL}" --force --no-self-update || true
 done
 
-if ! rustc --version; then
-    echo "ERROR: rustc still unavailable after 3 attempts."
+if ! rustc --version || ! cargo --version; then
+    echo "ERROR: rustc or cargo still unavailable after 3 attempts."
     echo "=== toolchain CDN reachability ==="
     curl -sS -o /dev/null \
         -w '  channel manifest: http=%{http_code} dns=%{time_namelookup}s connect=%{time_connect}s total=%{time_total}s bytes=%{size_download} speed=%{speed_download}B/s\n' \

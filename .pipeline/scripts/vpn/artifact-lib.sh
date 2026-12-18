@@ -34,11 +34,11 @@ _vpn_require_ado_env() {
     done
 }
 
-_vpn_artifacts_url() {
+_vpn_build_url() {
     local collection="${SYSTEM_COLLECTIONURI%/}/"
     local project_enc
     project_enc="$(printf '%s' "${SYSTEM_TEAMPROJECT}" | sed 's/ /%20/g')"
-    printf '%s' "${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}/artifacts?api-version=7.1"
+    printf '%s' "${collection}${project_enc}/_apis/build/builds/${BUILD_BUILDID}"
 }
 
 # vpn_artifact_url <artifact> [max_seconds]
@@ -48,7 +48,7 @@ vpn_artifact_url() {
     _vpn_require_ado_env || return 1
     body="$(curl -sS -f --connect-timeout 10 --max-time "${max_time}" \
         -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" \
-        -H "Accept: application/json" "$(_vpn_artifacts_url)")" || return 1
+        -H "Accept: application/json" "$(_vpn_build_url)/artifacts?api-version=7.1")" || return 1
     printf '%s' "${body}" | ARTIFACT="$1" python3 -c '
 import json, os, sys
 target = os.environ["ARTIFACT"]
@@ -59,14 +59,15 @@ for a in json.load(sys.stdin).get("value", []):
 '
 }
 
-# vpn_wait_and_download <artifact> <dest_dir> <max_wait_seconds> [abort_artifact]
+# vpn_wait_and_download <artifact> <dest_dir> <max_wait_seconds> [abort_artifact] [completion_check]
 # Blocks until the artifact exists, then extracts it into dest_dir. Returns 2
 # without downloading if abort_artifact appears first, so a waiter can stop
 # early when its peer job has already finished without producing anything.
+# Returns 3 if completion_check <remaining request budget> confirms no producer is running.
 # Every request, retry and sleep is bounded by the same deadline. Callers may
 # run this with errexit off (`|| rc=$?`), so each step checks its own status.
 vpn_wait_and_download() {
-    local name="$1" dest="$2" max_wait="$3" abort_name="${4:-}"
+    local name="$1" dest="$2" max_wait="$3" abort_name="${4:-}" completion_check="${5:-}"
     local deadline download_url="" attempt budget
     # Checked here, outside the polling loop's stderr-silenced calls, so a
     # missing variable fails at once instead of polling until the deadline.
@@ -86,6 +87,10 @@ vpn_wait_and_download() {
                 && [ -n "$(vpn_artifact_url "${abort_name}" "${budget}" 2>/dev/null || true)" ]; then
             echo "${abort_name} was published before ${name}; giving up."
             return 2
+        fi
+        budget="$(_vpn_budget "${deadline}")"
+        if [ -n "${completion_check}" ] && [ "${budget}" -gt 0 ] && "${completion_check}" "${budget}"; then
+            return 3
         fi
         echo "$(date -u +%H:%M:%S) waiting for ${name}; $(( deadline - $(date +%s) ))s left."
         budget="$(_vpn_budget "${deadline}")"
