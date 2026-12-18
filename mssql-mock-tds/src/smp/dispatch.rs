@@ -71,10 +71,7 @@ pub(super) async fn process_session_tds_packets(
         if session.tds_buffer.len() < length {
             break;
         }
-        // Until a response ends, only an ATTENTION may follow its request
-        // (MS-TDS 3.2.5.8). A server queues a request sent sooner and runs it
-        // once that response is complete (MS-TDS 3.3.5.9), so the request
-        // stays in `tds_buffer` until then, and so does what follows it.
+        // MS-TDS 3.2.5.8 / 3.3.5.9: only ATTENTION may precede response end; queue other requests.
         if session.pending_batch.is_empty()
             && is_request(header.packet_type)
             && (session.request_pending() || outbound_data_pending)
@@ -106,8 +103,7 @@ pub(super) async fn process_session_tds_packets(
         });
 
         if !first_of_message && session.pending_batch[0] != packet_type as u8 {
-            // MS-TDS 2.2.1.7: a request that is not completely sent must be ended
-            // with EOM | IGNORE; an attention may only follow a complete request.
+            // MS-TDS 2.2.1.7: incomplete requests end with EOM | IGNORE before ATTENTION.
             let message = if packet_type == PacketType::Attention {
                 format!(
                     "ATTENTION on SID {} in the middle of a request message (MS-TDS 2.2.1.7)",
@@ -122,9 +118,7 @@ pub(super) async fn process_session_tds_packets(
             return Err(ProtocolError::Protocol(message));
         }
 
-        // MS-TDS 2.2.3.1.2 constrains the Status a client sends. SQL Server's
-        // reaction to a breach is unverified, so the mock records it and answers
-        // as before; the unused bits it ignores, as the section requires.
+        // MS-TDS 2.2.3.1.2: record Status breaches; ignore unused bits.
         let status = header.status;
         let resets = status.is_reset_connection() || status.is_reset_connection_skip_tran();
         let mut breaches = Vec::new();
@@ -168,8 +162,7 @@ pub(super) async fn process_session_tds_packets(
                 if first_of_message {
                     session.short_packet_recorded = false;
                 }
-                // From TDS 7.3 on, a client packet that does not end its
-                // request has the negotiated packet size (MS-TDS 2.2.3.1.3).
+                // MS-TDS 2.2.3.1.3: TDS 7.3+ non-EOM client packets use negotiated packet size.
                 if length != MAX_PACKET_SIZE
                     && !session.short_packet_recorded
                     && requires_full_packets(config.login_ack_tds_version)
@@ -182,13 +175,14 @@ pub(super) async fn process_session_tds_packets(
                         session.sid
                     ));
                 }
-                if session.pending_batch.is_empty() {
-                    session.pending_batch.extend_from_slice(&packet_data);
+                let start = if session.pending_batch.is_empty() {
+                    0
                 } else {
-                    session
-                        .pending_batch
-                        .extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
-                }
+                    PACKET_HEADER_SIZE
+                };
+                session
+                    .pending_batch
+                    .extend_from_slice(&packet_data[start..]);
                 continue;
             }
         }
@@ -220,23 +214,19 @@ pub(super) async fn process_session_tds_packets(
                     .push(format!("{packet_type:?} message on SID {sid} {breach}"));
             }
             if let Some(last) = last_fatal {
-                // Return the final breach so `run_smp_connection` records it
-                // once without duplicating earlier breaches and closes.
                 return Err(ProtocolError::Protocol(format!(
                     "{packet_type:?} message on SID {sid} {last}"
                 )));
             }
             if let Some(rejection) = check.rejection {
-                // The reset comes before the request is processed (MS-TDS 2.2.3.1.2).
-                dispatch_response(
+                // Reset precedes request processing (MS-TDS 2.2.3.1.2).
+                dispatch_ok(
                     session,
                     resp_tx,
                     config,
                     None,
                     build_error_response(rejection),
                     wants_reset_ack,
-                    AfterResponse::Nothing,
-                    None,
                 );
                 continue;
             }
@@ -244,9 +234,7 @@ pub(super) async fn process_session_tds_packets(
 
         match header.packet_type {
             PacketType::Attention => {
-                // An attention signal carries no data (MS-TDS 2.2.3.1.1). SQL
-                // Server's reaction to one that does is unverified, so the mock
-                // records it and acknowledges the attention as before.
+                // MS-TDS 2.2.3.1.1: attention signals carry no payload.
                 if !packet_body.is_empty() {
                     details.protocol_violations.push(format!(
                         "Attention packet on SID {sid} carries {} bytes of data, where an \
@@ -254,9 +242,7 @@ pub(super) async fn process_session_tds_packets(
                         packet_body.len()
                     ));
                 }
-                // SQL Server sends the reset acknowledgment of a request it
-                // cancels ahead of the DONE_ATTN, however soon the ATTENTION
-                // follows (MS-TDS 2.2.1.7, 2.2.3.1.2, 3.2.5.9).
+                // MS-TDS 2.2.1.7, 2.2.3.1.2, 3.2.5.9: flush owed reset ack before DONE_ATTN.
                 let (owes_reset_ack, next_packet_id) = session.abort_in_flight();
                 let delay = query_registry
                     .lock()
@@ -275,14 +261,12 @@ pub(super) async fn process_session_tds_packets(
                 );
             }
             PacketType::SqlBatch => {
-                if let Some(h) = parse_transaction_descriptor_header(packet_body) {
-                    tx_headers.push(h);
-                }
+                tx_headers.extend(parse_transaction_descriptor_header(packet_body));
                 match parse_sql_batch(packet_body) {
                     Ok(sql) => {
                         let reg = query_registry.lock().await;
-                        let database_change = reg.database_change(&sql).map(str::to_string);
-                        let language_change = reg.language_change(&sql).map(str::to_string);
+                        let db = reg.database_change(&sql).map(str::to_string);
+                        let lang = reg.language_change(&sql).map(str::to_string);
                         let update_count = reg.update_count(&sql);
                         let fin_after = reg.fins_session_after(&sql);
                         let closes_after = reg.closes_connection_after(&sql);
@@ -296,40 +280,21 @@ pub(super) async fn process_session_tds_packets(
                         });
                         drop(reg);
 
-                        // An update count replaces only the result sets: the
-                        // registered delay and close policy still apply.
                         let (delay, mut resp) = match (update_count, lookup) {
-                            (Some(rows), lookup) => (
-                                lookup.and_then(|(response, ..)| response.delay),
+                            (Some(rows), l) => (
+                                l.and_then(|(r, ..)| r.delay),
                                 build_update_count_response(rows),
                             ),
-                            (
-                                None,
-                                Some((
-                                    response_data,
-                                    data_classification,
-                                    following_result_sets,
-                                    trailing_info,
-                                )),
-                            ) => {
-                                let pkt = build_query_results(
-                                    &response_data,
-                                    &data_classification,
-                                    &following_result_sets,
-                                    &trailing_info,
-                                );
-                                (response_data.delay, pkt)
+                            (None, Some((r, dc, next, info))) => {
+                                let pkt = build_query_results(&r, &dc, &next, &info);
+                                (r.delay, pkt)
                             }
                             (None, None) => (
                                 None,
                                 frame_message(PacketType::TabularResult, build_done_token(0)),
                             ),
                         };
-                        resp = prepend_env_changes(
-                            resp,
-                            database_change.as_deref(),
-                            language_change.as_deref(),
-                        );
+                        resp = prepend_env_changes(resp, db.as_deref(), lang.as_deref());
                         let after = if closes_after {
                             AfterResponse::CloseConnection
                         } else if fin_after {
@@ -350,38 +315,31 @@ pub(super) async fn process_session_tds_packets(
                     }
                     Err(err) => {
                         warn!("Mock SMP failed to parse SQL batch on SID {sid}: {err}");
-                        // The reset comes before the batch is processed (MS-TDS
-                        // 2.2.3.1.2), so a batch that fails to parse acknowledges it too.
-                        dispatch_response(
+                        // MS-TDS 2.2.3.1.2: acknowledge reset even on batch parse error.
+                        dispatch_ok(
                             session,
                             resp_tx,
                             config,
                             None,
                             build_error_response(&format!("Parse error: {err}")),
                             wants_reset_ack,
-                            AfterResponse::Nothing,
-                            None,
                         );
                     }
                 }
             }
             PacketType::RpcRequest => {
-                if let Some(h) = parse_transaction_descriptor_header(packet_body) {
-                    tx_headers.push(h);
-                }
+                tx_headers.extend(parse_transaction_descriptor_header(packet_body));
                 let answer = prepared.answer(packet_body, &*query_registry.lock().await)?;
                 if let Some(call) = answer.call {
                     details.rpc_calls.push((sid, call));
                 }
-                dispatch_response(
+                dispatch_ok(
                     session,
                     resp_tx,
                     config,
                     answer.delay,
                     answer.response,
                     wants_reset_ack,
-                    AfterResponse::Nothing,
-                    None,
                 );
             }
             PacketType::TransactionManager => {
@@ -391,10 +349,8 @@ pub(super) async fn process_session_tds_packets(
                 if requests_pending_elsewhere {
                     details.tm_requests_beside_pending.push(request_type);
                 }
-                // While another request of the connection is pending, SQL Server
-                // 2025 refuses COMMIT and ROLLBACK with 3981, and a BEGIN outside a
-                // transaction with 3988, beginning nothing; the MARS transaction
-                // descriptor rules (MS-TDS 2.2.5.3.2) do not say.
+                // SQL Server 2025 refuses COMMIT/ROLLBACK (3981) and outer BEGIN (3988)
+                // while another request is pending; MS-TDS 2.2.5.3.2 omits this.
                 let refusal = match request_type {
                     _ if !requests_pending_elsewhere => None,
                     TM_COMMIT_XACT | TM_ROLLBACK_XACT => Some(TerminalError::new(
@@ -405,7 +361,7 @@ pub(super) async fn process_session_tds_packets(
                     )),
                     TM_BEGIN_XACT
                         if parse_transaction_descriptor_header(packet_body)
-                            .is_some_and(|(descriptor, _)| descriptor == 0) =>
+                            .is_some_and(|(d, _)| d == 0) =>
                     {
                         Some(TerminalError::new(
                             3988,
@@ -431,37 +387,24 @@ pub(super) async fn process_session_tds_packets(
                         wants_reset_ack,
                         completion_delay,
                     ),
-                    None => dispatch_response(
+                    None => dispatch_ok(
                         session,
                         resp_tx,
                         config,
                         answer.delay,
                         frame_message(PacketType::TabularResult, answer.tokens),
                         wants_reset_ack,
-                        AfterResponse::Nothing,
-                        None,
                     ),
                 }
             }
             PacketType::BulkLoad => {
-                // Validate the MS-TDS 2.2.6.8 COLMETADATA -> ROW* -> DONE token
-                // stream before acknowledging; rows are not stored, and the
-                // final DONE reports the validated row count.
+                // MS-TDS 2.2.6.8: validate COLMETADATA -> ROW* -> DONE; report validated row count.
                 let rows = validate_bulk_load_stream(packet_body)?;
                 let pkt = frame_message(
                     PacketType::TabularResult,
                     build_done_token_with_status(0x0010, rows),
                 );
-                dispatch_response(
-                    session,
-                    resp_tx,
-                    config,
-                    None,
-                    pkt,
-                    wants_reset_ack,
-                    AfterResponse::Nothing,
-                    None,
-                );
+                dispatch_ok(session, resp_tx, config, None, pkt, wants_reset_ack);
             }
             other => {
                 return Err(ProtocolError::Protocol(format!(
@@ -476,11 +419,29 @@ pub(super) async fn process_session_tds_packets(
     Ok(())
 }
 
-/// Sends `response` now, or once `delay` passes unless an ATTENTION or `FIN`
-/// ends its request first. With `reset_ack`, the response leads with the
-/// reset acknowledgment, which a delayed request owes until it is sent.
-/// `attention_next_id` preserves continuation packet numbering for `Attention`
-/// acknowledgments across repeated cancellations and held empty EOMs.
+fn dispatch_ok(
+    session: &mut ServerSmpSession,
+    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
+    config: &SmpMockConfig,
+    delay: Option<Duration>,
+    response: BytesMut,
+    reset_ack: bool,
+) {
+    dispatch_response(
+        session,
+        resp_tx,
+        config,
+        delay,
+        response,
+        reset_ack,
+        AfterResponse::Nothing,
+        None,
+    );
+}
+
+/// Sends `response` immediately or after `delay` unless canceled by ATTENTION or `FIN`.
+/// `attention_next_id` preserves continuation packet numbering across repeated cancellations
+/// and unreleased held empty EOMs.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_response(
     session: &mut ServerSmpSession,
@@ -523,13 +484,9 @@ fn dispatch_response(
     ));
 }
 
-/// Sends a BEGIN response's `tokens` (after `delay`) in two parts, as
-/// [`TM_BEGIN_COMPLETION_DELAY_KEY`](crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY)
-/// asks: everything before its final DONE in packets without EOM, then the DONE
-/// once `completion_delay` passes. The request stays in flight in between, so an
-/// ATTENTION then cancels only the DONE: the transaction has begun. With
-/// `reset_ack`, the first part leads with the reset acknowledgment, which the
-/// request owes until that part is sent.
+/// Sends a BEGIN response in two parts per
+/// [`TM_BEGIN_COMPLETION_DELAY_KEY`](crate::query_response::TM_BEGIN_COMPLETION_DELAY_KEY):
+/// pre-DONE tokens without EOM, then DONE after `completion_delay`.
 fn dispatch_begun_then_done(
     session: &mut ServerSmpSession,
     resp_tx: &mpsc::UnboundedSender<CompletedResponse>,

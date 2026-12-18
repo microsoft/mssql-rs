@@ -6438,8 +6438,8 @@ async fn premature_syn_before_fin_reply_flushes_is_rejected_and_reuse_after_fin_
         assert_eq!(details.protocol_violations.len(), 1);
     }
 
-    // 2. Buffered writer where the server's FIN reply is accepted by write_buf
-    //    but poll_flush has not yet completed: SYN(0) before flush must still fail.
+    // 2. FIN(0) reply queued in OutQueue behind another session's unflushed DATA
+    //    frame has not yet been written to the transport: SYN(0) must be rejected.
     {
         let gate = FlushGate::new();
         let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
@@ -6464,23 +6464,32 @@ async fn premature_syn_before_fin_reply_flushes_is_rejected_and_reuse_after_fin_
             (res, details)
         });
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        let batch = build_sql_batch_packet("SELECT 1");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, batch.len(), 1, 4),
+            &batch,
+        )
+        .await;
         for _ in 0..100 {
-            if gate.buffered_bytes.load(Ordering::Acquire) >= SMP_HEADER_SIZE {
+            if gate.buffered_bytes.load(Ordering::Acquire) > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(gate.buffered_bytes.load(Ordering::Acquire) >= SMP_HEADER_SIZE);
+        assert!(gate.buffered_bytes.load(Ordering::Acquire) > 0);
 
+        // SID 0's FIN reply is queued behind SID 1's blocked flush, so SYN(0) is premature.
+        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
         write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
         let (res, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
-            .expect("premature SYN before FIN flush must disconnect promptly")
+            .expect("premature SYN while FIN is still queued must disconnect promptly")
             .unwrap();
         assert!(
             matches!(res, Err(ProtocolError::Protocol(ref m)) if m.contains("Duplicate SMP SYN")),
-            "unflushed FIN reply must still reject premature SYN(0), got {res:?}"
+            "queued FIN reply must reject premature SYN(0), got {res:?}"
         );
         assert_eq!(details.protocol_violations.len(), 1);
     }
@@ -6508,6 +6517,263 @@ async fn premature_syn_before_fin_reply_flushes_is_rejected_and_reuse_after_fin_
 
         drop(client_io);
         let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.opened_sids, [0, 0]);
+        assert_eq!(details.fin_sids, [0]);
+    }
+}
+
+/// Buffered writer that delivers buffered bytes to the peer during `poll_flush`
+/// and still returns `Poll::Pending` until `gate` is released — modeling TLS or
+/// buffered streams that push records to the socket before `poll_flush` returns
+/// `Ready`.
+struct DeliverThenPendingFlushIo {
+    inner: tokio::io::DuplexStream,
+    buf: Vec<u8>,
+    gate: Arc<FlushGate>,
+}
+
+impl AsyncRead for DeliverThenPendingFlushIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DeliverThenPendingFlushIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.buf.extend_from_slice(data);
+        self.gate
+            .buffered_bytes
+            .store(self.buf.len(), std::sync::atomic::Ordering::Release);
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        while !this.buf.is_empty() {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.buf.drain(..n);
+                }
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        if !this
+            .gate
+            .released
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            *this.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// When a buffered writer delivers `ACK(WNDW=6)` or `FIN(0)` during `poll_flush`
+/// and still returns `Pending`, frames that depend on that pending flush
+/// checkpoint (`DATA 5`, recycled `SYN(0)`) must be deferred until `poll_flush`
+/// completes — continuing to buffer reads and cleanly handling peer EOF — while
+/// genuinely over-window frames (`SEQNUM 7 > 6`) are still rejected immediately.
+#[tokio::test]
+async fn delivered_ack_or_fin_during_pending_flush_defers_dependent_frames_and_rejects_over_window()
+{
+    let batch = build_sql_batch_packet("SELECT 1");
+
+    // 1. ACK(WNDW=6) delivered inside poll_flush while poll_flush stays Pending:
+    //    peer sends legal DATA 3..=5 plus work on SID 1; server defers DATA 5
+    //    until flush settles and answers both sessions cleanly.
+    {
+        let gate = FlushGate::new();
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 1, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 2, 8), &[]).await;
+        let (ack, _) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_io))
+            .await
+            .expect("poll_flush must deliver ACK(WNDW=6) even before returning Ready");
+        assert_eq!((ack.flags, ack.sid, ack.wndw), (SmpFlags::Ack, 0, 6));
+
+        // Send legal DATA 3, 4, 5 (SELECT 1) plus SID 1 work while poll_flush is still Pending.
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 3, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 4, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch.len(), 5, 8),
+            &batch,
+        )
+        .await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, batch.len(), 1, 8),
+            &batch,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        gate.release();
+
+        let mut got0 = false;
+        let mut got1 = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !got0 || !got1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.flags == SmpFlags::Data {
+                    assert_eq!(body[PACKET_HEADER_SIZE], 0x81);
+                    if hdr.sid == 0 {
+                        got0 = true;
+                    } else if hdr.sid == 1 {
+                        got1 = true;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("deferred DATA 5 and SID 1 request must complete once flush settles");
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+    }
+
+    // 2. Genuinely over-window frame (SEQNUM 7 > unflushed credit 6) is still
+    //    rejected immediately without waiting for poll_flush to settle.
+    {
+        let gate = FlushGate::new();
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 1, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 2, 8), &[]).await;
+        let (ack, _) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_io))
+            .await
+            .expect("ACK(WNDW=6) delivered");
+        assert_eq!((ack.flags, ack.wndw), (SmpFlags::Ack, 6));
+
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 3, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::data(0, 0, 4, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::fin(0, 7, 8), &[]).await;
+
+        let (res, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("genuinely over-window SEQNUM 7 must fail promptly")
+            .unwrap();
+        assert!(
+            matches!(res, Err(ProtocolError::Protocol(ref m)) if m.contains("beyond the advertised window")),
+            "expected window error, got {res:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1);
+    }
+
+    // 3. FIN(0) reply delivered inside poll_flush while poll_flush stays Pending:
+    //    peer's legal SYN(0) + DATA 1 + clean write-half EOF drains cleanly once
+    //    poll_flush settles.
+    {
+        let gate = FlushGate::new();
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_write, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_write, SmpHeader::fin(0, 0, 8), &[]).await;
+        let (fin_reply, _) =
+            tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_read))
+                .await
+                .expect("FIN reply delivered during poll_flush");
+        assert_eq!((fin_reply.flags, fin_reply.sid), (SmpFlags::Fin, 0));
+
+        write_frame(&mut client_write, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_write, SmpHeader::data(0, 0, 1, 8), &[]).await;
+        client_write.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        gate.release();
+        let (res, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("deferred SYN(0) + EOF must drain cleanly after flush settles")
+            .unwrap();
         res.unwrap();
         assert!(details.protocol_violations.is_empty());
         assert_eq!(details.opened_sids, [0, 0]);

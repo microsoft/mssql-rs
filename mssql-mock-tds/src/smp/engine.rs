@@ -3,7 +3,7 @@
 
 //! `[MC-SMP]` server session state machine, framing loop, and outbound scheduler.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -268,10 +268,8 @@ struct OutFrame {
 #[derive(Default)]
 struct OutQueue {
     frames: VecDeque<OutFrame>,
-    unflushed_sids: HashSet<u16>,
-    unflushed_fin_sids: HashSet<u16>,
-    unflushed_credits: Vec<(u16, u32)>,
-    flush_pending: bool,
+    /// The single completed-write frame currently awaiting `writer.flush()`.
+    unflushed: Option<(FrameOwner, Option<(u16, u32)>)>,
 }
 
 impl OutQueue {
@@ -305,19 +303,35 @@ impl OutQueue {
         );
     }
     fn has_pending(&self) -> bool {
-        self.flush_pending || !self.frames.is_empty()
+        self.unflushed.is_some() || !self.frames.is_empty()
     }
     fn has_data_for(&self, sid: u16) -> bool {
-        self.unflushed_sids.contains(&sid)
+        self.unflushed
+            .is_some_and(|(o, _)| o == FrameOwner::Data(sid))
             || self.frames.iter().any(|f| f.owner == FrameOwner::Data(sid))
     }
-    fn has_pending_fin(&self, sid: u16) -> bool {
-        self.unflushed_fin_sids.contains(&sid)
-            || self.frames.iter().any(|f| f.owner == FrameOwner::Fin(sid))
+    fn has_queued_fin(&self, sid: u16) -> bool {
+        self.frames.iter().any(|f| f.owner == FrameOwner::Fin(sid))
+    }
+    fn has_unflushed_fin(&self, sid: u16) -> bool {
+        self.unflushed
+            .is_some_and(|(o, _)| o == FrameOwner::Fin(sid))
+    }
+    fn unflushed_credit_for(&self, sid: u16) -> Option<u32> {
+        self.unflushed
+            .and_then(|(_, c)| c)
+            .filter(|&(s, _)| s == sid)
+            .map(|(_, w)| w)
     }
     fn clear_session(&mut self, sid: u16) {
-        self.unflushed_sids.remove(&sid);
-        self.unflushed_credits.retain(|&(s, _)| s != sid);
+        if let Some((owner, credit)) = &mut self.unflushed {
+            if *owner == FrameOwner::Data(sid) {
+                *owner = FrameOwner::None;
+            }
+            if credit.is_some_and(|(cs, _)| cs == sid) {
+                *credit = None;
+            }
+        }
         for f in &mut self.frames {
             if f.owner == FrameOwner::Data(sid) {
                 f.owner = FrameOwner::None;
@@ -332,7 +346,7 @@ impl OutQueue {
         writer: &mut W,
         sessions: &mut HashMap<u16, ServerSmpSession>,
     ) -> Result<(), ProtocolError> {
-        if !self.flush_pending
+        if self.unflushed.is_none()
             && let Some(front) = self.frames.front_mut()
         {
             if writer.write_buf(&mut front.bytes).await? == 0 {
@@ -342,35 +356,47 @@ impl OutQueue {
                 return Ok(());
             }
             if let Some(done) = self.frames.pop_front() {
-                match done.owner {
-                    FrameOwner::Data(sid) => {
-                        self.unflushed_sids.insert(sid);
-                    }
-                    FrameOwner::Fin(sid) => {
-                        self.unflushed_fin_sids.insert(sid);
-                    }
-                    FrameOwner::None => {}
-                }
-                self.unflushed_credits.extend(done.credit);
-                self.flush_pending = true;
+                self.unflushed = Some((done.owner, done.credit));
             }
         }
         // Flush in the same turn so unbuffered transports commit credit and FIN
         // completion before `select!` can read a peer frame unlocked by them.
-        if self.flush_pending {
+        if self.unflushed.is_some() {
             writer.flush().await?;
-            self.flush_pending = false;
-            self.unflushed_sids.clear();
-            self.unflushed_fin_sids.clear();
-            for (sid, wndw) in self.unflushed_credits.drain(..) {
-                if let Some(s) = sessions.get_mut(&sid)
-                    && seq_ge(wndw, s.advertised_high_water_for_recv)
-                {
-                    s.advertised_high_water_for_recv = wndw;
-                }
+            if let Some((_, Some((sid, wndw)))) = self.unflushed.take()
+                && let Some(s) = sessions.get_mut(&sid)
+                && seq_ge(wndw, s.advertised_high_water_for_recv)
+            {
+                s.advertised_high_water_for_recv = wndw;
             }
         }
         Ok(())
+    }
+}
+
+/// True when `header` relies on receive credit or a `FIN` handshake currently
+/// in `writer.flush()`, so a writer that delivered those bytes before returning
+/// `Pending` cannot trigger a false-positive violation.
+fn should_defer_frame(
+    header: &SmpHeader,
+    sessions: &HashMap<u16, ServerSmpSession>,
+    out: &OutQueue,
+) -> bool {
+    match header.flags {
+        SmpFlags::Syn => {
+            !sessions.contains_key(&header.sid)
+                && !out.has_queued_fin(header.sid)
+                && out.has_unflushed_fin(header.sid)
+        }
+        SmpFlags::Data | SmpFlags::Fin => sessions.get(&header.sid).is_some_and(|s| {
+            (header.flags == SmpFlags::Fin || header.seqnum == s.seq_num_for_recv.wrapping_add(1))
+                && seq_ge(header.wndw, s.high_water_for_send)
+                && !seq_le(header.seqnum, s.advertised_high_water_for_recv)
+                && out
+                    .unflushed_credit_for(header.sid)
+                    .is_some_and(|w| seq_le(header.seqnum, w))
+        }),
+        SmpFlags::Ack => false,
     }
 }
 
@@ -439,6 +465,185 @@ where
                 session.release_held_eom(now);
             }
             let stalled = stalled_sid(&config, stall_released);
+            // Drain buffered frames (including any deferred until a flush checkpoint).
+            let mut deferred = false;
+            while read_buf.len() >= SMP_HEADER_SIZE {
+                let header = SmpHeader::decode(
+                    read_buf[..SMP_HEADER_SIZE].try_into().expect("16 bytes"),
+                )?;
+                let total_len = header.length as usize;
+                if read_buf.len() < total_len {
+                    break;
+                }
+                if should_defer_frame(&header, &sessions, &out) {
+                    deferred = true;
+                    break;
+                }
+                let frame = read_buf.split_to(total_len);
+                let payload = &frame[SMP_HEADER_SIZE..];
+
+                match header.flags {
+                    SmpFlags::Syn => {
+                        if sessions.contains_key(&header.sid)
+                            || out.has_queued_fin(header.sid)
+                            || out.has_unflushed_fin(header.sid)
+                        {
+                            return Err(proto_err(format!(
+                                "Duplicate SMP SYN for active SID {}",
+                                header.sid
+                            )));
+                        }
+                        let sid = u32::from(header.sid);
+                        if sid > next_new_sid {
+                            return Err(proto_err(format!(
+                                "SMP SYN for SID {sid} skips ahead of the next new SID {next_new_sid}"
+                            )));
+                        }
+                        if sid == next_new_sid {
+                            next_new_sid += 1;
+                        }
+                        details.smp_syn_count += 1;
+                        details.opened_sids.push(header.sid);
+                        details.syn_windows.push((header.sid, header.wndw));
+                        if header.seqnum != 0 {
+                            details.protocol_violations.push(format!(
+                                "SMP SYN SEQNUM {} on SID {} is not 0 (MC-SMP 2.2.2, 3.2.4.1)",
+                                header.seqnum, header.sid
+                            ));
+                        }
+                        sessions.insert(
+                            header.sid,
+                            ServerSmpSession::new(header.sid, header.wndw),
+                        );
+                        on_update(details, tx_headers, tm_requests).await;
+                    }
+                    SmpFlags::Ack => {
+                        let session = sessions
+                            .get_mut(&header.sid)
+                            .ok_or_else(|| unknown_sid("ACK", header.sid))?;
+                        details
+                            .client_acks
+                            .push((header.sid, header.seqnum, header.wndw));
+                        if header.seqnum != session.seq_num_for_recv {
+                            return Err(proto_err(format!(
+                                "SMP ACK SEQNUM mismatch on SID {}: expected {}, got {}",
+                                header.sid, session.seq_num_for_recv, header.seqnum
+                            )));
+                        }
+                        session.check_peer_wndw("ACK", header.wndw)?;
+                        session.high_water_for_send = header.wndw;
+                        on_update(details, tx_headers, tm_requests).await;
+                    }
+                    SmpFlags::Fin => {
+                        let mut session = sessions
+                            .remove(&header.sid)
+                            .ok_or_else(|| unknown_sid("FIN", header.sid))?;
+                        session.check_recv_window("FIN", header.seqnum)?;
+                        session.check_peer_wndw("FIN", header.wndw)?;
+                        if header.seqnum != session.seq_num_for_recv {
+                            details.protocol_violations.push(format!(
+                                "SMP FIN SEQNUM {} on SID {} is not the last DATA SEQNUM {} \
+                                 (MC-SMP 2.2.1, 3.1.5.1.3)",
+                                header.seqnum, header.sid, session.seq_num_for_recv
+                            ));
+                        }
+                        let active = session.request_pending()
+                            || session.holds_partial_message()
+                            || out.has_data_for(header.sid);
+                        out.clear_session(header.sid);
+                        session.abort_in_flight();
+                        details.smp_fin_count += 1;
+                        details.fin_sids.push(header.sid);
+                        if active {
+                            details.fins_on_active_requests.push(header.sid);
+                        }
+                        on_update(details, tx_headers, tm_requests).await;
+                        // MC-SMP 3.1.5.1.3 / 3.1.4.4: echo FIN only outside FIN SENT.
+                        if !session.fin_sent {
+                            let reply = SmpHeader::fin(
+                                session.sid,
+                                session.seq_num_for_send,
+                                session.high_water_for_recv,
+                            );
+                            out.push(FrameOwner::Fin(session.sid), None, reply, &[]);
+                        }
+                    }
+                    SmpFlags::Data => {
+                        let pending_elsewhere = sessions.iter().any(|(&sid, other)| {
+                            sid != header.sid && (other.request_pending() || out.has_data_for(sid))
+                        });
+                        let session = sessions
+                            .get_mut(&header.sid)
+                            .ok_or_else(|| unknown_sid("DATA", header.sid))?;
+                        let expected = session.seq_num_for_recv.wrapping_add(1);
+                        if header.seqnum != expected {
+                            return Err(proto_err(format!(
+                                "SMP DATA SEQNUM error on SID {}: expected {expected}, got {}",
+                                header.sid, header.seqnum
+                            )));
+                        }
+                        session.check_recv_window("DATA", header.seqnum)?;
+                        session.check_peer_wndw("DATA", header.wndw)?;
+                        session.seq_num_for_recv = header.seqnum;
+                        session.high_water_for_send = header.wndw;
+                        // MC-SMP 3.1.5.1.1: DATA in FIN SENT is ignored after checks.
+                        if session.fin_sent {
+                            continue;
+                        }
+                        session.tds_buffer.extend_from_slice(payload);
+                        session.high_water_for_recv =
+                            session.high_water_for_recv.wrapping_add(1);
+                        let stall =
+                            config.stall_ack_on_sid == Some(header.sid) && !stall_released;
+                        if stall
+                            && stall_release.is_none()
+                            && let Some(after) = config.stall_ack_release_after
+                        {
+                            stall_release = Some(tokio::time::Instant::now() + after);
+                        }
+                        if !stall
+                            && session
+                                .high_water_for_recv
+                                .wrapping_sub(session.last_high_water_for_recv)
+                                >= 2
+                        {
+                            out.push_ack(session);
+                        }
+                        let outbound_pending = out.has_data_for(session.sid);
+                        process_session_tds_packets(
+                            session,
+                            &query_registry,
+                            &config,
+                            &resp_tx,
+                            details,
+                            tx_headers,
+                            tm_requests,
+                            &mut prepared,
+                            pending_elsewhere,
+                            outbound_pending,
+                        )
+                        .await?;
+                        on_update(details, tx_headers, tm_requests).await;
+                    }
+                }
+                if queue_outbound(&mut out, &mut sessions, stalled) {
+                    closing = true;
+                    break;
+                }
+            }
+            if closing {
+                continue;
+            }
+            if peer_eof && !deferred {
+                if !read_buf.is_empty() {
+                    return Err(proto_err(format!(
+                        "Truncated SMP frame on EOF ({} trailing bytes)",
+                        read_buf.len()
+                    )));
+                }
+                debug!("SMP client closed connection");
+                break 'conn;
+            }
             if queue_outbound(&mut out, &mut sessions, stalled) {
                 closing = true;
                 continue;
@@ -501,171 +706,9 @@ where
                         }
                     }
                 }
-                read_res = reader.read_buf(&mut read_buf) => {
+                read_res = reader.read_buf(&mut read_buf), if !peer_eof => {
                     if read_res? == 0 {
-                        if !read_buf.is_empty() {
-                            return Err(proto_err(format!(
-                                "Truncated SMP frame on EOF ({} trailing bytes)",
-                                read_buf.len()
-                            )));
-                        }
-                        debug!("SMP client closed connection");
-                        break 'conn;
-                    }
-                    while read_buf.len() >= SMP_HEADER_SIZE {
-                        let header = SmpHeader::decode(
-                            read_buf[..SMP_HEADER_SIZE].try_into().expect("16 bytes"),
-                        )?;
-                        let total_len = header.length as usize;
-                        if read_buf.len() < total_len {
-                            break;
-                        }
-                        let frame = read_buf.split_to(total_len);
-                        let payload = &frame[SMP_HEADER_SIZE..];
-
-                        match header.flags {
-                            SmpFlags::Syn => {
-                                if sessions.contains_key(&header.sid)
-                                    || out.has_pending_fin(header.sid)
-                                {
-                                    return Err(proto_err(format!(
-                                        "Duplicate SMP SYN for active SID {}",
-                                        header.sid
-                                    )));
-                                }
-                                let sid = u32::from(header.sid);
-                                if sid > next_new_sid {
-                                    return Err(proto_err(format!(
-                                        "SMP SYN for SID {sid} skips ahead of the next new SID {next_new_sid}"
-                                    )));
-                                }
-                                if sid == next_new_sid {
-                                    next_new_sid += 1;
-                                }
-                                details.smp_syn_count += 1;
-                                details.opened_sids.push(header.sid);
-                                details.syn_windows.push((header.sid, header.wndw));
-                                if header.seqnum != 0 {
-                                    details.protocol_violations.push(format!(
-                                        "SMP SYN SEQNUM {} on SID {} is not 0 (MC-SMP 2.2.2, 3.2.4.1)",
-                                        header.seqnum, header.sid
-                                    ));
-                                }
-                                sessions.insert(header.sid, ServerSmpSession::new(header.sid, header.wndw));
-                                on_update(details, tx_headers, tm_requests).await;
-                            }
-                            SmpFlags::Ack => {
-                                let session = sessions
-                                    .get_mut(&header.sid)
-                                    .ok_or_else(|| unknown_sid("ACK", header.sid))?;
-                                details.client_acks.push((header.sid, header.seqnum, header.wndw));
-                                if header.seqnum != session.seq_num_for_recv {
-                                    return Err(proto_err(format!(
-                                        "SMP ACK SEQNUM mismatch on SID {}: expected {}, got {}",
-                                        header.sid, session.seq_num_for_recv, header.seqnum
-                                    )));
-                                }
-                                session.check_peer_wndw("ACK", header.wndw)?;
-                                session.high_water_for_send = header.wndw;
-                                on_update(details, tx_headers, tm_requests).await;
-                            }
-                            SmpFlags::Fin => {
-                                let mut session = sessions
-                                    .remove(&header.sid)
-                                    .ok_or_else(|| unknown_sid("FIN", header.sid))?;
-                                session.check_recv_window("FIN", header.seqnum)?;
-                                session.check_peer_wndw("FIN", header.wndw)?;
-                                if header.seqnum != session.seq_num_for_recv {
-                                    details.protocol_violations.push(format!(
-                                        "SMP FIN SEQNUM {} on SID {} is not the last DATA SEQNUM {} \
-                                         (MC-SMP 2.2.1, 3.1.5.1.3)",
-                                        header.seqnum, header.sid, session.seq_num_for_recv
-                                    ));
-                                }
-                                let active = session.request_pending()
-                                    || session.holds_partial_message()
-                                    || out.has_data_for(header.sid);
-                                out.clear_session(header.sid);
-                                session.abort_in_flight();
-                                details.smp_fin_count += 1;
-                                details.fin_sids.push(header.sid);
-                                if active {
-                                    details.fins_on_active_requests.push(header.sid);
-                                }
-                                on_update(details, tx_headers, tm_requests).await;
-                                // MC-SMP 3.1.5.1.3 / 3.1.4.4: echo FIN only outside FIN SENT.
-                                if !session.fin_sent {
-                                    let reply = SmpHeader::fin(
-                                        session.sid,
-                                        session.seq_num_for_send,
-                                        session.high_water_for_recv,
-                                    );
-                                    out.push(FrameOwner::Fin(session.sid), None, reply, &[]);
-                                }
-                            }
-                            SmpFlags::Data => {
-                                let pending_elsewhere = sessions.iter().any(|(&sid, other)| {
-                                    sid != header.sid
-                                        && (other.request_pending() || out.has_data_for(sid))
-                                });
-                                let session = sessions
-                                    .get_mut(&header.sid)
-                                    .ok_or_else(|| unknown_sid("DATA", header.sid))?;
-                                let expected = session.seq_num_for_recv.wrapping_add(1);
-                                if header.seqnum != expected {
-                                    return Err(proto_err(format!(
-                                        "SMP DATA SEQNUM error on SID {}: expected {expected}, got {}",
-                                        header.sid, header.seqnum
-                                    )));
-                                }
-                                session.check_recv_window("DATA", header.seqnum)?;
-                                session.check_peer_wndw("DATA", header.wndw)?;
-                                session.seq_num_for_recv = header.seqnum;
-                                session.high_water_for_send = header.wndw;
-                                // MC-SMP 3.1.5.1.1: DATA in FIN SENT is ignored after checks.
-                                if session.fin_sent {
-                                    continue;
-                                }
-                                session.tds_buffer.extend_from_slice(payload);
-                                session.high_water_for_recv =
-                                    session.high_water_for_recv.wrapping_add(1);
-                                let stall =
-                                    config.stall_ack_on_sid == Some(header.sid) && !stall_released;
-                                if stall
-                                    && stall_release.is_none()
-                                    && let Some(after) = config.stall_ack_release_after
-                                {
-                                    stall_release = Some(tokio::time::Instant::now() + after);
-                                }
-                                if !stall
-                                    && session
-                                        .high_water_for_recv
-                                        .wrapping_sub(session.last_high_water_for_recv)
-                                        >= 2
-                                {
-                                    out.push_ack(session);
-                                }
-                                let outbound_pending = out.has_data_for(session.sid);
-                                process_session_tds_packets(
-                                    session,
-                                    &query_registry,
-                                    &config,
-                                    &resp_tx,
-                                    details,
-                                    tx_headers,
-                                    tm_requests,
-                                    &mut prepared,
-                                    pending_elsewhere,
-                                    outbound_pending,
-                                )
-                                .await?;
-                                on_update(details, tx_headers, tm_requests).await;
-                            }
-                        }
-                        if queue_outbound(&mut out, &mut sessions, stalled) {
-                            closing = true;
-                            break;
-                        }
+                        peer_eof = true;
                     }
                 }
                 Some(completed) = resp_rx.recv() => {
