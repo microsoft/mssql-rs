@@ -237,6 +237,14 @@ The executable regression cases run in the existing release-test CI selector:
 python -m pytest scripts/test_release_pipeline.py -k crate_stamp -q
 ```
 
+### Python recovery-authentication tests
+
+Linux x64 PR validation checks the recovery cases in the regular Python JUnit
+report. Other cases may skip, but each recovery module must run without skips.
+Outside PRs, the Linux x64 job runs just the recovery cases on the container's
+Python. On Windows and macOS, the focused recovery suite and the live lifecycle
+suite share one native build, with separate JUnit reports.
+
 ### clone-mssql-python.sh
 
 Both the macOS cross-repo tests and the full upstream suite against the Rust
@@ -294,12 +302,6 @@ wall-clock speedup for 10 concurrent connects; CI agents measure 1.88x-2.82x, so
 it fails without a GIL or driver regression
 ([#762](https://github.com/microsoft/mssql-rs/issues/762)). Remove it once the
 upstream test checks GIL release directly instead of a speedup ratio.
-The list also holds `test_arrow_reader_cancel_from_other_thread` while the
-Arrow reader close/`SQLCancel` race is fixed upstream
-([microsoft/mssql-python#890](https://github.com/microsoft/mssql-python/issues/890)).
-Remove that exclusion per
-[AB#50265](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50265)
-once the Python-side fix is pinned.
 
 The macOS job owns the locally built Rust and source-matched ODBC wheels and
 installs upstream editable with `--no-deps`. Its `requirements.txt` supplies
@@ -352,6 +354,15 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Installs the certificate in the SQL Server registry configuration
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
+
+When SQL Server is found already crashed before the step (a Stopped auto-start
+instance with a non-zero exit code), or fails to restart, the script prints a
+diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
+Control Manager events, the bound certificate and its key provider and key-file
+ACL, which are read even when the private key cannot be opened) and publishes the
+full set, including all ERRORLOG files, as the
+`sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
+collect nothing.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
@@ -414,13 +425,13 @@ resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
 (`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
 `https://index.crates.io/config.json`).
 
-Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
-jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+Wired as the first step of the hosted `Build_MacOS` and `Build_mssql_python_MacOS` jobs
 (`.pipeline/templates/validation-stages.yml` /
 `test-mssql-python-macos-template.yml`), `MacOS_universal2`
 (`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
 (`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
 (`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+Shared ACES jobs leave system DNS unchanged.
 
 **Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
 required macOS tools are missing, no active network service is found, the
@@ -641,18 +652,12 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-Pipeline jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure startup with builds:
 
-- `sql-setup-template.yml` boots Colima and SQL Server in the background while
-  the Rust test binaries compile. The job joins them
-  before the tests run, through `build-template.yml`'s `prebuildTests` and
-  `beforeTestSteps`.
-- `test-mssql-python-macos-template.yml` uses the same SQL setup while building
-  the native bindings. It joins before pytest and stops unfinished startup
-  during cleanup, including failed builds and advisory smoke-check skips.
-- `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
-  Cobertura report while the ODBC e2e suite runs. The job then joins and
-  publishes it.
+- The hosted job in `test-mssql-python-macos-template.yml` uses
+  `sql-setup-template.yml` to start Colima and SQL Server while building the
+  native bindings. It joins before pytest and stops unfinished startup during
+  cleanup, including failed builds and advisory smoke-check skips.
 - `build-template-container.yml` (Linux x64 PRs) overlaps
   `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
   `Check Format`, joins before `Start SQL Server in Docker`, and stops any

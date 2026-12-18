@@ -51,12 +51,20 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
-   accept an invalid input and confirm the test fails for that mutation.
+   accept an invalid input and confirm the test fails for that mutation. Likewise, asserting only
+   one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
+   leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
+   full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
+   field independently.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
-   times (e.g., an empty result set or token stream). *Fix:* assert the expected count first
-   (`assert_eq!(row_count, N)`).
+   times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
+   is double-gated behind both a random draw and a periodic step condition so one arm never runs.
+   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a seeded stress loop,
+   schedule periodic transitions outside the random draw and assert non-zero (or exact) execution
+   counts for every arm. *Falsify:* re-gate or skip one arm and confirm the execution-count
+   assertion fails.
 6. **Swallowed failure.** An error on the tested path becomes a value the assertion accepts:
    - `unwrap_or(None)`, `unwrap_or_default()` or `unwrap_or_else(|_| …)` on a `Result`, turning
      the error into the "no value" the test then expects;
@@ -158,6 +166,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Fix:* size injected delays so their sum exceeds the budget independently of polling latency,
     and assert the later phase was entered before expiry. *Falsify:* reset the later phase's
     deadline to a fresh per-phase budget and confirm the test catches it.
+    A timeout error can arrive too late. Does the watchdog bound the operation itself
+    or only its mock peer? Bound the operation above its budget but below a deliberately
+    oversized retry delay. Bypassing the delay guard must trip the watchdog even if the
+    operation eventually returns the expected error.
     Two related timing-test traps appear when shrinking budgets to speed up tests:
     - **Live-clock assertions across shared-deadline loops:** a `1s` budget on an
       integer-second clock (such as `date +%s`) can drop to `0s` before the timed command starts
