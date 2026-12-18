@@ -4899,13 +4899,13 @@ mod tests {
 
     #[test]
     fn bound_plp_truncation_reports_01004_and_the_full_length_on_both_paths() {
-        // Each read asks for 8 KiB, more than the two-packet read buffer can
-        // hold, so only a value's last read can be served from the buffer. At
-        // 10 units that is the only read. At 4,098 units the truncating read
-        // goes through the runtime and leaves the last four bytes and the
-        // terminator in the packet it read. At 12,000 units the last read is
-        // buffered only if the relay's final packet has already arrived, which
-        // the test does not control.
+        // A full 8 KiB read spans a chunk header, so it never fits the
+        // two-packet read buffer and goes through the runtime; only a value's
+        // shorter last read can be buffered. At 10 units that is the only read.
+        // At 4,098 units the truncating read pulls in the final packet, which
+        // also holds the last four bytes and the terminator. At 12,000 units
+        // the last read is buffered only if the relay's final packet has
+        // already arrived, which the test does not control.
         for (units, reads) in [
             (10, &[(1, 0)][..]),
             (4_098, &[(1, 1)]),
