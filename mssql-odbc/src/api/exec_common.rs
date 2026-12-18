@@ -527,6 +527,71 @@ fn peek_past_current_row(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bool
         .resolve(|| dbc.runtime.block_on(client.peek_past_current_row()))
 }
 
+/// EXPERIMENT (sync spike): what an attempt to execute without polling a
+/// future did. Small on purpose: the attempt runs out of line, so its locals
+/// stay off `SQLExecDirectW`'s and `SQLExecute`'s frames, which a debug
+/// build's session-recovery path (a reconnect inside the execute future)
+/// otherwise pushes past the 1 MiB main-thread stack.
+pub(super) enum SpikeOutcome {
+    NotStarted,
+    Sent,
+    Done(Result<(), Box<TdsError>>),
+}
+
+impl From<mssql_tds::connection::tds_client::SyncExec> for SpikeOutcome {
+    fn from(attempt: mssql_tds::connection::tds_client::SyncExec) -> Self {
+        use mssql_tds::connection::tds_client::SyncExec;
+        match attempt {
+            SyncExec::NotStarted(_) => Self::NotStarted,
+            SyncExec::Sent => Self::Sent,
+            SyncExec::Done(result) => Self::Done(result.map(|_| ()).map_err(Box::new)),
+        }
+    }
+}
+
+/// EXPERIMENT (sync spike): positions after [`SpikeOutcome::Sent`]. Out of
+/// line so the positioning future is built in this frame, not the caller's.
+#[inline(never)]
+pub(super) fn finish_spike_send(dbc: &DbcHandle, client: &mut TdsClient) -> Result<(), TdsError> {
+    dbc.runtime
+        .block_on(client.position_after_sync_send())
+        .map(|_| ())
+}
+/// EXPERIMENT (sync spike): [`TdsClient::try_execute_blocking`] when enabled.
+#[inline(never)]
+pub(super) fn try_batch_spike(
+    client: &mut TdsClient,
+    sql: &str,
+    options: &ExecuteOptions<'_>,
+) -> SpikeOutcome {
+    if !crate::handles::sync_spike_enabled() {
+        return SpikeOutcome::NotStarted;
+    }
+    client.try_execute_blocking(sql, options.clone()).into()
+}
+
+/// EXPERIMENT (sync spike): [`TdsClient::try_execute_prepared_blocking`] when
+/// enabled. `named_params` is handed back unless the attempt started.
+#[inline(never)]
+pub(super) fn try_prepared_spike(
+    client: &mut TdsClient,
+    statement: &mssql_tds::connection::tds_client::PreparedStatement,
+    named_params: &mut Vec<RpcParameter>,
+    options: &ExecuteOptions<'_>,
+) -> SpikeOutcome {
+    use mssql_tds::connection::tds_client::SyncExec;
+    if !crate::handles::sync_spike_enabled() {
+        return SpikeOutcome::NotStarted;
+    }
+    let params = std::mem::take(named_params);
+    match client.try_execute_prepared_blocking(statement, params, options.clone()) {
+        SyncExec::NotStarted(params) => {
+            *named_params = params;
+            SpikeOutcome::NotStarted
+        }
+        started => started.into(),
+    }
+}
 /// [`TdsClient::complete_current_result`] without entering the runtime when
 /// the RPC tail is already buffered or there is none to read.
 fn complete_current_result(dbc: &DbcHandle, client: &mut TdsClient) -> Result<bool, TdsError> {

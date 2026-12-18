@@ -15,6 +15,7 @@ pub(crate) use env::OdbcVersion;
 pub(crate) use runtime::ConnectionRuntime;
 pub(crate) use runtime::new_connection_runtime;
 pub(crate) use runtime::process_is_shutting_down;
+pub(crate) use runtime::sync_spike_enabled;
 pub(crate) use stmt::StmtHandle;
 
 use std::collections::HashMap;

@@ -463,6 +463,14 @@ impl AnyTransport {
         }
     }
 
+    /// EXPERIMENT (sync spike): the network transport, when it does blocking I/O.
+    pub(crate) fn blocking_network(&mut self) -> Option<&mut NetworkTransport> {
+        match self {
+            Self::Network(transport) if transport.is_blocking_io() => Some(transport),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn close_transport(&mut self) -> TdsResult<()> {
         match self {
             Self::Network(transport) => TdsTransport::close_transport(transport).await,

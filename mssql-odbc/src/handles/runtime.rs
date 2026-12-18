@@ -153,6 +153,39 @@ impl ConnectionRuntime {
     }
 }
 
+impl ConnectionRuntime {
+    /// EXPERIMENT (sync spike): `Runtime::block_on`, counted. As an inherent
+    /// method it shadows the `Deref` one, so every `dbc.runtime.block_on` call
+    /// is counted.
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        BLOCK_ON_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::trace!(future = std::any::type_name::<F>(), "block_on");
+        self.runtime.block_on(future)
+    }
+}
+
+/// EXPERIMENT (sync spike): whether the single-packet execute paths run
+/// without polling a future; `MSSQLODBC_NO_SYNC_SPIKE` turns them off.
+pub(crate) fn sync_spike_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MSSQLODBC_NO_SYNC_SPIKE").is_none())
+}
+
+/// EXPERIMENT (sync spike): every `ConnectionRuntime::block_on` in the
+/// process, printed when a connection's runtime is freed if
+/// `MSSQLODBC_REPORT_BLOCK_ON` is set, to count the futures a timed workload
+/// still polls.
+static BLOCK_ON_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn report_block_on_calls() {
+    if std::env::var_os("MSSQLODBC_REPORT_BLOCK_ON").is_some() {
+        eprintln!(
+            "[mssql-odbc] block_on calls: {}",
+            BLOCK_ON_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
+
 impl std::ops::Deref for ConnectionRuntime {
     type Target = Runtime;
 
@@ -168,10 +201,15 @@ impl Drop for ConnectionRuntime {
         // Taking it by value is what lets `release` choose between dropping the
         // `Runtime` and forgetting it; the default drop glue would always join.
         let runtime = unsafe { ManuallyDrop::take(&mut self.runtime) };
+        let shutting_down = process_is_shutting_down();
+        // Not while shutting down: printing takes locks a terminated thread may hold.
+        if !shutting_down {
+            report_block_on_calls();
+        }
         release_connection_runtime(
             runtime,
             &self.reaper,
-            release_policy(process_is_shutting_down()),
+            release_policy(shutting_down),
             RuntimeReaper::retire,
         );
     }
