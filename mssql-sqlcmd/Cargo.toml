@@ -39,6 +39,14 @@ mssql-tds = { path = "../mssql-tds" }
 tokio = { version = "1.48.0", features = ["rt", "time", "macros", "sync"] }
 tracing-subscriber = { version = "0.3.22", default-features = false, features = ["registry", "std"] }
 unicode-width = "0.2"
+thiserror = "2.0.17"
+# Microsoft Entra access tokens for --authentication-method (module `entra`).
+# As in mssql-tds, the Azure SDK's own rustls-based transport is left out and
+# reqwest is forced onto native-tls. The certificate credential (the SDK's
+# `client_certificate` feature) is not enabled: it needs OpenSSL functions that
+# `openssl_runtime` does not define.
+azure_core = { version = "1.1", default-features = false, features = ["reqwest", "reqwest_deflate", "reqwest_gzip", "tokio"] }
+azure_identity = { version = "1.0", default-features = false, features = ["tokio"] }
 
 # diagnostics tests: a TDS server that answers a Microsoft Entra login.
 [target.'cfg(target_pointer_width = "64")'.dev-dependencies]
