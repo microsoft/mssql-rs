@@ -78,7 +78,7 @@ Check the full pipeline-helper suite when a job moves behind a compile-time bran
 
 ## Best-effort diagnostics in PowerShell steps
 
-- **Keep best-effort native probes from setting the step result.** `PowerShell@2` ends a script with `exit $LASTEXITCODE`, so a diagnostic native call (such as `fsutil`, `sc.exe` or `netstat`) that fails without elevation or on a missing service fails a step whose real work succeeded. Ask whether every function that runs a native command only for diagnostics resets `$global:LASTEXITCODE = 0` in a `finally`. Pin it with a test that stubs each probe to fail, runs the function under the `exit $LASTEXITCODE` epilogue, asserts the stubs ran, and expects exit 0; pair it with a static sweep that every native-calling function in the script carries the reset.
+- **Keep best-effort native probes from setting the step result.** `PowerShell@2` ends a script with `exit $LASTEXITCODE`, so a diagnostic native call (such as `fsutil`, `sc.exe` or `netstat`) that fails without elevation or on a missing service fails a step whose real work succeeded. Ask whether every function that runs a native command only for diagnostics resets `$global:LASTEXITCODE = 0` in a `finally`. Pin it with a test that stubs each probe to fail, runs the function under the `exit $LASTEXITCODE` epilogue, asserts the stubs ran, and expects exit 0; pair it with a static sweep that every native-calling function in the script carries the reset. Stub every Windows-only cmdlet and unloaded helper the function reaches (CIM, event log, certificate helpers): pipeline-helper tests also run under Linux `pwsh`, and unstubbed host state can abort collection before the probes run.
 
 ## Shell fallback installs and static script auditors
 
