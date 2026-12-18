@@ -596,8 +596,10 @@ user's own credentials (on Windows, those of the client the thread running
 the diagnosis impersonates, as the login's own were; a thread that cannot take
 that identity on fails the lookup), within what is left of the attempt's time
 limit, and
-never for this computer's own name. A host-based SPN (`MSSQLSvc@host`) is
-searched as the directory holds it (`MSSQLSvc/host`, shown as `spnSearched`).
+never for this computer's own name. A host-based SPN (`MSSQLSvc@host:port`, as
+diagnose makes it off Windows) is searched as the directory holds it
+(`MSSQLSvc/host:port`, shown as `spnSearched`), port included, as ODBC Driver
+18 requests it over TCP; a `ServerSPN` is searched as given.
 On Windows, Windows LDAP (`wldap32.dll`, loaded at run time) binds to a
 global catalog of the client's forest: the forest of the client's realm (its
 Kerberos principal's, which a logon session gives whatever its ticket's

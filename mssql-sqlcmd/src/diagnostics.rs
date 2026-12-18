@@ -21113,7 +21113,9 @@ pub(crate) mod tests {
     /// sqlcmd's own driver requests the same SPN: its evidence login only
     /// says whether the SPN is looked up, and the driver's check reports the
     /// lookup, of the SPN made for the endpoint when SQL Server refused the
-    /// driver's login with 18452.
+    /// driver's login with 18452: port included on every platform, as ODBC
+    /// Driver 18 makes it for TCP (`MSSQLSvc/<host>:<port>`, which it imports
+    /// as a principal's name off Windows), or a given `ServerSPN` as written.
     #[test]
     fn a_driver_login_has_its_spn_looked_up_after_its_evidence() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -21198,6 +21200,30 @@ pub(crate) mod tests {
                 .any(|f| f.text.id == Some("diagnose.finding.spn_registered_once")),
             "{:#?}",
             report.findings
+        );
+
+        // A given ServerSPN is the driver's own, searched as written.
+        let mut given = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        given.authentication = Authentication::Integrated;
+        given.server_spn = Some("MSSQLSvc/alias.contoso.com:1433".to_string());
+        let hook = untrusted();
+        given.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(given);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(
+            attempt.field("spnAccounts"),
+            Some("MSSQLSvc/alias.contoso.com:1433|CONTOSO.COM"),
+            "{attempt:#?}"
         );
     }
 

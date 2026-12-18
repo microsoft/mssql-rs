@@ -140,8 +140,8 @@ pub(crate) struct Query {
 }
 
 /// The SPN `requested` as a directory holds it: a host-based name
-/// (`MSSQLSvc@host`) as the Kerberos library turns it into a principal,
-/// `MSSQLSvc/host`, and without a realm.
+/// (`MSSQLSvc@host:port`) as the Kerberos library turns it into a principal,
+/// `MSSQLSvc/host:port`, port or instance kept, and without a realm.
 pub(crate) fn directory_form(requested: &str) -> String {
     if requested.contains('/') {
         requested
@@ -583,6 +583,8 @@ mod tests {
             directory_form("MSSQLSvc@sql.example.local"),
             "MSSQLSvc/sql.example.local"
         );
+        // The port a host-based name carries is the directory's SPN's too.
+        assert_eq!(directory_form("MSSQLSvc@sql.example.local:1433"), SPN);
         assert_eq!(filter_value("a*b(c)d\\e"), "a\\2ab\\28c\\29d\\5ce");
     }
 
