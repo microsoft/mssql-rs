@@ -44,6 +44,9 @@ pub enum ProtocolError {
 
     #[error("Protocol error: {0}")]
     Protocol(String),
+
+    #[error("Not supported by mock: {0}")]
+    UnsupportedByMock(String),
 }
 
 /// TDS Packet Types
@@ -2241,9 +2244,9 @@ fn tm_payload_breach(request_type: u16, payload: &[u8]) -> Option<String> {
                     Err(format!(
                         "reserved XACT_FLAGS 0x{flags:02X} (MS-TDS 2.2.6.9)"
                     ))
-                } else if flags & TM_BEGIN_NEW_XACT != 0 {
+                } else if flags & TM_BEGIN_NEW_XACT != 0 && !tail.is_empty() {
                     check_tm_begin(tail)
-                } else if !tail.is_empty() {
+                } else if flags & TM_BEGIN_NEW_XACT == 0 && !tail.is_empty() {
                     Err("trailing bytes after XACT_FLAGS (MS-TDS 2.2.6.9)".into())
                 } else {
                     Ok(())

@@ -97,9 +97,8 @@ const MONEYN: u8 = 0x6E;
 const DATETIMN: u8 = 0x6F;
 /// Legacy binary LOB `IMAGETYPE` (MS-TDS 2.2.5.4.2).
 const IMAGE: u8 = 0x22;
-/// Legacy text LOB `TEXTTYPE` (MS-TDS 2.2.5.4.2).
 const TEXT: u8 = 0x23;
-/// Legacy Unicode LOB `NTEXTTYPE` (MS-TDS 2.2.5.4.2).
+const SSVARIANT: u8 = 0x62;
 const NTEXT: u8 = 0x63;
 /// Variable-length or PLP binary `BIGVARBINARYTYPE` (MS-TDS 2.2.5.4.2, 2.2.5.4.4).
 const BIGVARBINARY: u8 = 0xA5;
@@ -115,8 +114,9 @@ const NVARCHAR: u8 = 0xE7;
 const NCHAR: u8 = 0xEF;
 /// PLP `XMLTYPE` (MS-TDS 2.2.5.4.4).
 const XML: u8 = 0xF1;
-/// PLP `JSONTYPE` (MS-TDS 2.2.5.4.4).
+/// PLP `JSONTYPE` (0xF4) and `VECTORTYPE` (0xF5, MS-TDS 2.2.5.4).
 const JSON: u8 = 0xF4;
+const VECTOR: u8 = 0xF5;
 /// `fByRefValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
 const BY_REF_VALUE_FLAG: u8 = 0x01;
 /// `fDefaultValue` bit of `ParameterData`'s `StatusFlags` (MS-TDS 2.2.6.6).
@@ -640,6 +640,10 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
         }
         // MS-TDS 2.2.5.4.2: JSONTYPE (0xF4) has no schema-present byte.
         JSON => Ok((TdsTypeSpec::Plp { unicode: false }, rest)),
+        // Spec-valid in MS-TDS 2.2.6.8 / 2.2.5.4, not yet implemented by this mock.
+        IMAGE | TEXT | NTEXT | SSVARIANT | VECTOR => Err(ProtocolError::UnsupportedByMock(
+            format!("TDS type 0x{type_id:02x} is not supported by the mock"),
+        )),
         other => Err(rpc_error(format!(
             "Unsupported or invalid TDS type: 0x{other:02x}"
         ))),
@@ -2092,6 +2096,33 @@ mod tests {
             assert!(
                 matches!(err, ProtocolError::Protocol(_)),
                 "{case}: expected ProtocolError::Protocol, got {err:?}"
+            );
+        }
+
+        // Spec-valid RPC parameter types not yet implemented by the mock return
+        // UnsupportedByMock rather than a client protocol violation.
+        for (case, expected_hex, param) in [
+            (
+                "SSVARIANTTYPE (0x62)",
+                "0x62",
+                vec![0, 0, 0x62, 0x49, 0x1F, 0, 0, 0, 0, 0, 0],
+            ),
+            (
+                "VECTORTYPE (0xF5)",
+                "0xf5",
+                vec![0, 0, 0xF5, 20, 0, 0, 0xFF, 0xFF],
+            ),
+        ] {
+            let mut body_params = null_int_param("", 0x01);
+            body_params.extend_from_slice(&nvarchar_max_param("", Some("")));
+            body_params.extend_from_slice(&nvarchar_param("", Some("SELECT 1")));
+            body_params.extend_from_slice(&param);
+            let err = plans
+                .answer(&rpc_body(SP_PREPEXEC, &body_params), &registry)
+                .unwrap_err();
+            assert!(
+                matches!(err, ProtocolError::UnsupportedByMock(ref m) if m.contains(expected_hex)),
+                "{case}: expected ProtocolError::UnsupportedByMock({expected_hex}), got {err:?}"
             );
         }
 

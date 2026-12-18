@@ -754,11 +754,12 @@ where
         Ok(())
     }
     .await;
-    // Every protocol error is a client's violation and closes the connection,
-    // so recording them here keeps `protocol_violations` complete.
+    // Record client protocol errors; close mock-side gaps without blaming the client.
     if let Err(ProtocolError::Protocol(message)) = &result {
         warn!("Mock SMP: {message}");
         details.protocol_violations.push(message.clone());
+    } else if let Err(ProtocolError::UnsupportedByMock(message)) = &result {
+        warn!("Mock SMP: {message}");
     }
     result
 }

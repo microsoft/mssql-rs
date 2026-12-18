@@ -4871,7 +4871,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         result.unwrap();
         assert!(details.protocol_violations.is_empty(), "{case}");
     }
-    let malformed: [(&str, Vec<u8>); 18] = [
+    let malformed: [(&str, Vec<u8>); 21] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -4889,6 +4889,25 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.8)",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF1, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "forbidden UDTTYPE (0xF0) in BulkLoad (MS-TDS 2.2.6.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+        ),
+        (
+            "forbidden DECIMALTYPE (0x37) in BulkLoad (MS-TDS 2.2.6.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x37, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "forbidden NUMERICTYPE (0x3F) in BulkLoad (MS-TDS 2.2.6.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x3F, 9, 10, 2, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
             ],
         ),
         (
@@ -4967,6 +4986,64 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             "{case}: expected ProtocolError::Protocol, got {result:?}"
         );
         assert_eq!(details.protocol_violations.len(), 1, "{case}");
+    }
+
+    // 3. Spec-valid MS-TDS 2.2.6.8 BulkLoad types not yet implemented by the mock
+    //    (IMAGE 0x22, TEXT 0x23, SSVARIANT 0x62, NTEXT 0x63, VECTOR 0xF5) must
+    //    close with UnsupportedByMock without recording a client protocol violation.
+    let lob_stream = |type_id: u8, with_collation: bool| {
+        let mut s = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, type_id];
+        s.extend_from_slice(&0x7FFF_FFFEu32.to_le_bytes());
+        if with_collation {
+            s.extend_from_slice(&COLLATION);
+        }
+        // TableName: NumParts=1, US_VARCHAR "t"; ColName: B_VARCHAR "c"
+        s.extend_from_slice(&[1, 1, 0, b't', 0, 1, b'c', 0]);
+        // One NULL ROW (TEXTPTR len 0) + 9-byte client BCP DONE
+        s.extend_from_slice(&[0xD1, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+        s
+    };
+    let mut ssvariant_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x62];
+    ssvariant_stream.extend_from_slice(&8009u32.to_le_bytes());
+    ssvariant_stream
+        .extend_from_slice(&[1, b'v', 0, 0xD1, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut vector_stream = vec![0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF5];
+    vector_stream.extend_from_slice(&20u16.to_le_bytes()); // 8-byte header + 3*f32
+    vector_stream.push(0x00); // Float32 base type
+    vector_stream.extend_from_slice(&[1, b'v', 0, 0xD1, 0xFF, 0xFF, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    for (case, expected_hex, stream) in [
+        ("IMAGETYPE (0x22)", "0x22", lob_stream(0x22, false)),
+        ("TEXTTYPE (0x23)", "0x23", lob_stream(0x23, true)),
+        ("SSVARIANTTYPE (0x62)", "0x62", ssvariant_stream),
+        ("NTEXTTYPE (0x63)", "0x63", lob_stream(0x63, true)),
+        ("VECTORTYPE (0xF5)", "0xf5", vector_stream),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x07, 0x01, &stream);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("unsupported BulkLoad type must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on UnsupportedByMock")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::UnsupportedByMock(ref m)) if m.contains(expected_hex)),
+            "{case}: expected ProtocolError::UnsupportedByMock({expected_hex}), got {result:?}"
+        );
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: spec-valid unimplemented BulkLoad type must not record client violation: {:?}",
+            details.protocol_violations
+        );
     }
 }
 
@@ -5262,9 +5339,19 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
         ),
         (
+            "TM_COMMIT_XACT with fBeginXact=1 and omitted optional BEGIN pair (MS-TDS 2.2.6.9)",
+            &[7, 0, 0, 0x01],
+            vec!["ENVCHANGE 9", "ENVCHANGE 8", "DONE"],
+        ),
+        (
             "TM_ROLLBACK_XACT with name + fBeginXact=0",
             &[8, 0, 2, b'a', 0, 0x00],
             vec!["ENVCHANGE 10", "DONE"],
+        ),
+        (
+            "TM_ROLLBACK_XACT with fBeginXact=1 and omitted optional BEGIN pair (MS-TDS 2.2.6.9)",
+            &[8, 0, 0, 0x01],
+            vec!["ENVCHANGE 10", "ENVCHANGE 8", "DONE"],
         ),
         (
             "TM_SAVE_XACT non-empty UTF-16LE name",
@@ -5291,7 +5378,7 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
     }
 
     // 2. Malformed payloads record MS-TDS 2.2.6.9 violation(s) and close immediately.
-    let invalid_cases: [(&str, Vec<u8>, usize); 15] = [
+    let invalid_cases: [(&str, Vec<u8>, usize); 16] = [
         (
             "TM_GET_DTC_ADDRESS non-zero payload",
             make(&std_hdr, &[0, 0, 1, 0]),
@@ -5338,8 +5425,13 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
             1,
         ),
         (
-            "TM_COMMIT_XACT fBeginXact=1 missing follow-up BEGIN payload",
-            make(&std_hdr, &[7, 0, 0, 0x01]),
+            "TM_COMMIT_XACT fBeginXact=1 truncated follow-up BEGIN (missing BEGIN_XACT_NAME)",
+            make(&std_hdr, &[7, 0, 0, 0x01, 0x02]),
+            1,
+        ),
+        (
+            "TM_ROLLBACK_XACT fBeginXact=1 invalid follow-up ISOLATION_LEVEL 0x06",
+            make(&std_hdr, &[8, 0, 0, 0x01, 0x06, 0]),
             1,
         ),
         (
