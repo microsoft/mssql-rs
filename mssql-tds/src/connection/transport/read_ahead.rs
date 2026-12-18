@@ -131,16 +131,24 @@ impl Stream for ReadAheadStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::AsyncReadExt;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Serves a fixed byte sequence and counts reads that reach it.
+    /// Serves a fixed byte sequence, counts reads that reach it and logs every
+    /// other call.
     struct Source {
         data: Vec<u8>,
         offset: usize,
         reads: Arc<AtomicUsize>,
         dead: bool,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Source {
+        fn log(&self, call: impl Into<String>) {
+            self.calls.lock().unwrap().push(call.into());
+        }
     }
 
     impl AsyncRead for Source {
@@ -164,24 +172,49 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<Result<usize, Error>> {
+            self.log(format!("write {buf:?}"));
             Poll::Ready(Ok(buf.len()))
         }
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<Result<usize, Error>> {
+            let bytes: Vec<u8> = bufs.iter().flat_map(|b| b.iter().copied()).collect();
+            self.log(format!("vectored {bytes:?}"));
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+            self.log("flush");
             Poll::Ready(Ok(()))
         }
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+            self.log("shutdown");
             Poll::Ready(Ok(()))
         }
     }
 
     impl Stream for Source {
-        fn tls_handshake_starting(&mut self) {}
-        fn tls_handshake_completed(&mut self) {}
+        fn tls_handshake_starting(&mut self) {
+            self.log("handshake starting");
+        }
+        fn tls_handshake_completed(&mut self) {
+            self.log("handshake completed");
+        }
+        fn abort(&mut self) {
+            self.log("abort");
+        }
         fn is_connection_dead(&self) -> bool {
             self.dead
         }
+        fn channel_binding_token(&self) -> Option<Vec<u8>> {
+            Some(vec![0xCB])
+        }
         fn delimits_writes(&self) -> bool {
-            false
+            true
         }
     }
 
@@ -192,11 +225,55 @@ mod tests {
             offset: 0,
             reads: Arc::clone(&reads),
             dead,
+            calls: Arc::default(),
         };
         (
             ReadAheadStream::with_capacity(Box::new(source), capacity),
             reads,
         )
+    }
+
+    #[tokio::test]
+    async fn forwards_writes_hooks_and_capabilities_unchanged() {
+        let calls = Arc::<Mutex<Vec<String>>>::default();
+        let source = Source {
+            data: vec![1, 2, 3],
+            offset: 0,
+            reads: Arc::default(),
+            dead: false,
+            calls: Arc::clone(&calls),
+        };
+        let mut stream = ReadAheadStream::with_capacity(Box::new(source), 64);
+        // Buffered bytes must not change what writes and hooks reach.
+        assert_eq!(stream.read_u8().await.unwrap(), 1);
+
+        stream.tls_handshake_starting();
+        stream.write_all(&[4, 5]).await.unwrap();
+        let slices = [std::io::IoSlice::new(&[6]), std::io::IoSlice::new(&[7, 8])];
+        assert_eq!(stream.write_vectored(&slices).await.unwrap(), 3);
+        stream.flush().await.unwrap();
+        stream.tls_handshake_completed();
+        stream.abort();
+        stream.shutdown().await.unwrap();
+
+        assert!(stream.is_write_vectored());
+        assert!(stream.delimits_writes());
+        assert_eq!(stream.channel_binding_token(), Some(vec![0xCB]));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "handshake starting",
+                "write [4, 5]",
+                "vectored [6, 7, 8]",
+                "flush",
+                "handshake completed",
+                "abort",
+                "shutdown",
+            ]
+        );
+        let mut rest = [0; 2];
+        stream.read_exact(&mut rest).await.unwrap();
+        assert_eq!(rest, [2, 3]);
     }
 
     #[tokio::test]
