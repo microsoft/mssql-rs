@@ -128,10 +128,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
   sequence/window tracking across multiple ignored frames and accepted control packets during
   closing states) in the PR that introduces it, falsified by dropping each bookkeeping line and
-  mutating comparison boundaries. When an adaptive transition also updates derived limits (such as
-  a byte budget or ACK threshold alongside a grown window), exercise it at maximum frame size
-  across the full new limit — not only small payloads that stay under the base limit — and falsify
-  by dropping each derived-field update.
+  mutating comparison boundaries. When a resource-refund or cleanup helper is called at multiple
+  state-transition sites, deleting an earlier call site can be masked by a later close, drain, or
+  `Drop` fallback — ask whether deleting each individual call site fails a test immediately after
+  that transition, test both empty-queue and non-empty-queue preconditions, and falsify every call
+  site independently. When an adaptive transition also updates derived limits (such as a byte
+  budget or ACK threshold alongside a grown window), exercise it at maximum frame size across the
+  full new limit — not only small payloads that stay under the base limit — and falsify by
+  dropping each derived-field update.
 - Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
   lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
   wait/park predicate that omits those guards lets a caller wake once on close or peer

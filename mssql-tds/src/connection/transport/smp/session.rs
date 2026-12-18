@@ -2102,7 +2102,33 @@ mod tests {
         let mut s = grown_with_ack_queued(&pool);
         assert!(s.mark_closing());
         assert_eq!(s.stamp_fin().unwrap().0.wndw, 320);
+        assert_eq!(s.last_high_water_for_recv, 320);
         assert_eq!(s.stamp_ack_if_needed(), None);
+        assert_eq!(pool.available(), 960);
+    }
+
+    #[test]
+    fn peer_fin_with_nothing_queued_returns_growth_at_once() {
+        let at = Instant::now();
+        let pool = Arc::new(SmpRecvGrowthPool::new(960));
+        let mut s = growing(1, &pool);
+        deliver(&mut s, 64, 8000);
+        retrieve(&mut s, 64, at, Duration::ZERO);
+        assert!(!s.has_recv_data());
+        assert_eq!(s.granted_growth(), 192);
+        assert_eq!(pool.available(), 768);
+
+        let out = s.on_recv_fin(&SmpHeader::fin(1, 0, 4)).unwrap();
+        assert_eq!(
+            out,
+            RecvOutcome {
+                wake_senders: true,
+                wake_readers: true,
+                recycle_sid: false,
+            }
+        );
+        assert_eq!(s.state(), SmpSessionState::FinReceived);
+        assert_eq!(s.granted_growth(), 0);
         assert_eq!(pool.available(), 960);
     }
 
