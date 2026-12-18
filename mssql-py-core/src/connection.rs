@@ -3,7 +3,7 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict, PyInt};
 use std::{path::PathBuf, sync::Arc};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex;
@@ -522,6 +522,13 @@ impl PyCoreConnection {
             .user_agent
             .set_library_name(DEFAULT_LIBRARY_NAME.to_string());
 
+        if let Some(id) = Self::user_agent_integer(dict, "application_id")? {
+            context.user_agent.application_id = id.extract()?;
+        }
+        if let Some(properties) = Self::user_agent_integer(dict, "driver_properties")? {
+            context.user_agent.driver_properties = properties.extract()?;
+        }
+
         if let Some(raw_version) = crate::get_raw_driver_version() {
             context.user_agent.set_driver_version(raw_version);
         }
@@ -534,6 +541,19 @@ impl PyCoreConnection {
         context.driver_version = crate::get_driver_version();
 
         Ok(context)
+    }
+
+    fn user_agent_integer<'py>(
+        dict: &Bound<'py, PyDict>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let value = dict.get_item(key)?;
+        if let Some(item) = &value
+            && (item.is_instance_of::<PyBool>() || !item.is_instance_of::<PyInt>())
+        {
+            return Err(PyTypeError::new_err(format!("{key} must be an integer")));
+        }
+        Ok(value)
     }
 
     fn extract_optional_bool(

@@ -84,6 +84,7 @@
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
+#include "odbc_sql_server_types.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -478,6 +479,65 @@ TEST_F(AttributesTest, AccessModePreConnectRoundTripsAndSurvivesConnect) {
         EXPECT_EQ(mode, GetAccessMode(connection.dbc));
         EXPECT_EQ("N", GetDataSourceReadOnly(connection.dbc));
     }
+}
+
+// Benefits-from-mock-tds: driver_connect.rs checks the actual LOGIN7 fields.
+// Uses a private DBC to exercise pre-connect attribute replay by the DM.
+TEST_F(AttributesTest, RegisteredApplicationIsAPreConnectUnsignedSmallInt) {
+    constexpr SQLINTEGER attr = SQL_COPT_SS_REGISTERED_APPLICATION;
+    SQLUSMALLINT output[] = {0xffff, 0xcafe};
+    SQLINTEGER length = -1;
+    const char* target = std::getenv("ODBC_TEST_TARGET");
+    if (target && std::string(target) == "msodbcsql") {
+        SQLCHAR version[32] = {};
+        ASSERT_SQL_OK(SQLGetInfoA(dbc_, SQL_DRIVER_VER, version, sizeof(version), nullptr),
+                      SQL_HANDLE_DBC, dbc_);
+        const std::string build(reinterpret_cast<const char*>(version));
+        if (build == "18.06.0002" || build == "18.07.0001") {
+            ASSERT_EQ(SQL_ERROR, SQLGetConnectAttrW(dbc_, attr, output, 2, &length));
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc_, "HY092");
+            return;
+        }
+    }
+
+    ASSERT_SQL_OK(SQLGetConnectAttrW(dbc_, attr, output, 2, &length), SQL_HANDLE_DBC, dbc_);
+    EXPECT_EQ(0, output[0]);
+    EXPECT_EQ(0xcafe, output[1]);
+    EXPECT_EQ(2, length);
+
+    AccessModeConnection connection;
+    ASSERT_SQL_OK(SQLAllocHandle(SQL_HANDLE_DBC, env_, &connection.dbc), SQL_HANDLE_ENV, env_);
+    const SQLHDBC dbc = connection.dbc;
+    ASSERT_SQL_OK(SQLSetConnectAttrW(dbc, attr,
+                                     reinterpret_cast<SQLPOINTER>(SQL_REGISTERED_APPLICATION_PYTHON_DJANGO),
+                                     SQL_IS_USMALLINT), SQL_HANDLE_DBC, dbc);
+    auto connstr = ODBCTestUtils::BuildConnectionString();
+    ASSERT_SQL_OK(SQLDriverConnect(dbc, nullptr, connstr.data(), SQL_NTS, nullptr, 0, nullptr,
+                                   SQL_DRIVER_NOPROMPT), SQL_HANDLE_DBC, dbc);
+    ASSERT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attr, nullptr, SQL_IS_USMALLINT));
+    EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
+
+    auto check = [&](auto get, SQLINTEGER size) {
+        output[0] = 0xffff;
+        length = -1;
+        ASSERT_SQL_OK(get(dbc, attr, output, size, &length), SQL_HANDLE_DBC, dbc);
+        EXPECT_EQ(3, output[0]);
+        EXPECT_EQ(0xcafe, output[1]);
+        EXPECT_EQ(2, length);
+    };
+    check(SQLGetConnectAttrW, 2);
+    check(SQLGetConnectAttrW, SQL_IS_USMALLINT);
+    check(SQLGetConnectAttrA, SQL_IS_USMALLINT);
+#ifdef _WIN32
+    // A positive size makes the Windows DM convert the ID as text. Only the
+    // single byte it reports is defined, not the rest of the SQLUSMALLINT.
+    SQLCHAR text[] = {0xff, 0xff, 0xca};
+    length = -1;
+    ASSERT_SQL_OK(SQLGetConnectAttrA(dbc, attr, text, 2, &length), SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(1, length);
+    EXPECT_EQ(3, text[0]);
+    EXPECT_EQ(0xca, text[2]);
+#endif
 }
 
 // Creates only a private database, and skips when provisioning is unavailable.

@@ -26,7 +26,8 @@
 //! than identifiers. Each identifier was instead probed against a live `ODBC
 //! Driver 18 for SQL Server`, and counts as recognized when the probe returned
 //! anything other than `HY092`. `docs/attributes_plan.md` §8 documents the
-//! harness and how to reproduce the measurement.
+//! harness and how to reproduce the measurement. Attribute 1406 comes from
+//! msodbcsql master rather than retail (parity registry entry 57).
 //!
 //! Two properties of the measured data drive the shape of this table:
 //!
@@ -193,6 +194,7 @@ static DBC_ATTRS: &[AttrRow] = &[
     (1403, "SQL_COPT_SS_LONGASMAX", OP_SET | OP_GET),
     (1404, "SQL_COPT_SS_GETDATA_EXTENSIONS", OP_SET | OP_GET),
     (1405, "SQL_COPT_SS_VECTOR_TYPE_SUPPORT", OP_SET | OP_GET),
+    (1406, "SQL_COPT_SS_REGISTERED_APPLICATION", OP_SET | OP_GET),
     (10001, "SQL_ATTR_AUTO_IPD", OP_GET),
     (10014, "SQL_ATTR_METADATA_ID", OP_SET | OP_GET),
 ];

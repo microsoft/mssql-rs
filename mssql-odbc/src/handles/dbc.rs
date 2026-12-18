@@ -140,6 +140,7 @@ pub(crate) struct DbcState {
     /// Pre-connect access token set via `SQL_COPT_SS_ACCESS_TOKEN`.
     /// Consumed by `SQLDriverConnect` to select `AccessToken` authentication.
     pub(crate) access_token: Option<String>,
+    pub(crate) registered_application: u16,
     /// Login timeout in seconds set via `SQL_ATTR_LOGIN_TIMEOUT`. Applied to the
     /// TDS login deadline at connect time. `Some(0)` means wait indefinitely.
     pub(crate) login_timeout: Option<u32>,
@@ -511,6 +512,7 @@ impl DbcHandle {
                 descriptors: Vec::new(),
                 wire: ConnectionWire::default(),
                 access_token: None,
+                registered_application: crate::api::odbc_types::SQL_REGISTERED_APPLICATION_UNKNOWN,
                 vendor_overrides: VendorConnOverrides::default(),
                 effective_vendor_settings: None,
                 login_timeout: None,

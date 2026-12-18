@@ -35,6 +35,43 @@ validation until connect; a successful cached set is not driver acceptance.
 [shared connection policy and migration guide](../../mssql-tds/docs/connection-behavior.md#connection-policy-and-migration)
 for the full precedence and applicability rules.
 
+## Registered application ID
+
+Before connecting, pass `SQL_COPT_SS_REGISTERED_APPLICATION` (1406) to
+`SQLSetConnectAttr`. The ID identifies the application in the login User Agent;
+it does not change the application name. Pass the number itself, not its address:
+
+```c
+SQLSetConnectAttr(dbc, SQL_COPT_SS_REGISTERED_APPLICATION,
+                  (SQLPOINTER)(SQLULEN)SQL_REGISTERED_APPLICATION_PYTHON_DJANGO,
+                  SQL_IS_USMALLINT);
+```
+
+All unsigned 16-bit values are valid. Zero clears the ID and is the default.
+`SQLGetConnectAttr` returns a `SQLUSMALLINT` (two bytes). Pass
+`SQL_IS_USMALLINT` as `BufferLength`, especially for ANSI calls: with a
+positive buffer size the Windows Driver Manager treats the result as text
+and can change both its value and its length. The driver rejects
+out-of-range values with `HY024` and changes while connected with `HY011`,
+leaving the previous ID intact. The ID survives disconnect on the same driver
+handle. Set it before each connect if the Driver Manager replaces that handle
+(as unixODBC can). There is no connection-string keyword.
+
+If your SDK lacks the definitions, use these C identifiers and values:
+
+| Identifier | Value |
+| --- | --- |
+| `SQL_REGISTERED_APPLICATION_UNKNOWN` | `0x0000` |
+| `SQL_REGISTERED_APPLICATION_PYTHON` | `0x0001` |
+| `SQL_REGISTERED_APPLICATION_PHP` | `0x0002` |
+| `SQL_REGISTERED_APPLICATION_PYTHON_DJANGO` | `0x0003` |
+| `SQL_REGISTERED_APPLICATION_SQLCMD` | `0x0004` |
+| `SQL_REGISTERED_APPLICATION_BCP` | `0x0005` |
+| `SQL_REGISTERED_APPLICATION_PYTHON_SQLALCHEMY` | `0x0006` |
+| `SQL_REGISTERED_APPLICATION_SSCM` | `0x0007` |
+| `SQL_REGISTERED_APPLICATION_DYNAMICS` | `0x0008` |
+| `SQL_REGISTERED_APPLICATION_SQLSRV32` | `0x0009` |
+
 ## JSON feature negotiation
 
 ODBC connections advertise JSON feature version 1 in LOGIN7. A server
