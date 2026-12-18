@@ -47,6 +47,14 @@ protected:
         EXPECT_EQ(1, row);
         EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
     }
+
+    // The Windows Driver Manager exposes a driver's diagnostics after
+    // SQL_NO_DATA; unixODBC drops them (see the README's output-tail note).
+#ifdef _WIN32
+    static constexpr bool kNoDataDiagnosticsVisible = true;
+#else
+    static constexpr bool kNoDataDiagnosticsVisible = false;
+#endif
 };
 
 // Benefits-from-mock-tds: assert the return tokens are captured before the
@@ -310,10 +318,16 @@ ODBC_TEST_F(OutputParamsTest, FractionalTruncationIsNotStringTruncation) {
     // expose the reference driver's warning after a SQL_NO_DATA fetch.
     ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
                                reinterpret_cast<SQLPOINTER>(2), 0), SQL_HANDLE_STMT, stmt_);
-    SQLRETURN fractional_rc = SQLFetch(stmt_);
-    if (StmtDiagState().empty()) fractional_rc = Exhaust();
-    EXPECT_EQ(SQL_SUCCESS_WITH_INFO, fractional_rc);
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01S07");
+    const SQLRETURN fetch_rc = SQLFetch(stmt_);
+    if (!StmtDiagState().empty()) {
+        // msodbcsql reads the output with the short final rowset.
+        EXPECT_EQ(SQL_SUCCESS_WITH_INFO, fetch_rc);
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01S07");
+    } else {
+        EXPECT_EQ(SQL_SUCCESS, fetch_rc);
+        EXPECT_EQ(SQL_NO_DATA, Exhaust());
+        if (kNoDataDiagnosticsVisible) EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01S07");
+    }
     EXPECT_EQ(12, output);
 }
 
@@ -332,15 +346,18 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         ASSERT_SQL_OK(Direct("{call #outputs(?)}"), SQL_HANDLE_STMT, stmt_);
         ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
                                    reinterpret_cast<SQLPOINTER>(2), 0), SQL_HANDLE_STMT, stmt_);
-        const SQLRETURN expected = invalid_conversion ? SQL_ERROR : SQL_SUCCESS_WITH_INFO;
         int outcomes = 0;
         // Inspect diagnostics at the call that consumes the return tokens:
         // retail msodbcsql can do that during fetch, before SQLMoreResults.
-        auto observe = [&](SQLRETURN rc) {
+        // A warning on the terminal SQLMoreResults keeps SQL_NO_DATA.
+        auto observe = [&](SQLRETURN rc, bool terminal) {
             const auto state = StmtDiagState();
             if (!state.empty()) {
                 EXPECT_EQ(invalid_conversion ? "22018" : "01004", state);
-                EXPECT_EQ(expected, rc);
+                EXPECT_EQ(invalid_conversion ? SQL_ERROR
+                          : terminal         ? SQL_NO_DATA
+                                             : SQL_SUCCESS_WITH_INFO,
+                          rc);
                 ++outcomes;
             } else {
                 EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_NO_DATA);
@@ -349,12 +366,16 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         SQLRETURN rc;
         do {
             rc = SQLFetch(stmt_);
-            observe(rc);
+            observe(rc, false);
         } while (SQL_SUCCEEDED(rc));
         rc = SQLMoreResults(stmt_);
-        observe(rc);
-        EXPECT_TRUE(rc == expected || rc == SQL_NO_DATA);
-        EXPECT_EQ(1, outcomes);
+        observe(rc, true);
+        EXPECT_TRUE(rc == SQL_NO_DATA || (invalid_conversion && rc == SQL_ERROR));
+        if (invalid_conversion || kNoDataDiagnosticsVisible) {
+            EXPECT_EQ(1, outcomes);
+        } else {
+            EXPECT_GE(1, outcomes);
+        }
         if (invalid_conversion) {
             EXPECT_EQ((std::array<char, 4>{}), output);
         } else {
@@ -363,6 +384,50 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         }
         EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// A callproc-style loop keeps calling SQLNumResultCols while SQLMoreResults
+// succeeds, so a truncated output at the end of the batch must leave
+// SQL_NO_DATA as msodbcsql does. One UTF-16 unit short of the exact fit
+// splits the trailing surrogate pair.
+ODBC_TEST_F(OutputParamsTest, TruncatedWideOutputAfterARowsetEndsWithNoData) {
+    ExecDirect("CREATE PROCEDURE #wide_outputs @a nvarchar(max) OUTPUT, "
+               "@b nvarchar(max) OUTPUT AS SET NOCOUNT ON; SELECT 7; "
+               "SET @a=N'ok'; SET @b=N'abc'+NCHAR(0xD83D)+NCHAR(0xDE00)");
+    constexpr SQLLEN kValueBytes = 5 * sizeof(SQLWCHAR);
+    for (SQLLEN capacity : {kValueBytes + static_cast<SQLLEN>(sizeof(SQLWCHAR)), kValueBytes}) {
+        SCOPED_TRACE(capacity);
+        const bool truncated = capacity == kValueBytes;
+        std::array<SQLWCHAR, 16> first = {}, second = {};
+        SQLLEN first_length = -1, second_length = -1;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_WCHAR, SQL_WVARCHAR,
+                                      0, 0, first.data(), sizeof(first), &first_length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_OUTPUT, SQL_C_WCHAR, SQL_WVARCHAR,
+                                      0, 0, second.data(), capacity, &second_length),
+                      SQL_HANDLE_STMT, stmt_);
+        auto call = ODBCTestUtils::ToSqlTStr("{call #wide_outputs(?,?)}");
+        ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(call.c_str()), SQL_NTS),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+        int warnings = 0;
+        SQLRETURN rc;
+        while (SQL_SUCCEEDED(rc = SQLFetch(stmt_))) {
+            warnings += StmtDiagState() == "01004";
+        }
+        EXPECT_EQ(SQL_NO_DATA, rc);
+        warnings += StmtDiagState() == "01004";
+        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+        warnings += StmtDiagState() == "01004";
+        if (kNoDataDiagnosticsVisible || !truncated) EXPECT_EQ(truncated ? 1 : 0, warnings);
+        EXPECT_EQ(2 * static_cast<SQLLEN>(sizeof(SQLWCHAR)), first_length);
+        EXPECT_EQ(kValueBytes, second_length);
+        EXPECT_EQ((std::array<SQLWCHAR, 3>{'a', 'b', 'c'}),
+                  (std::array<SQLWCHAR, 3>{second[0], second[1], second[2]}));
+        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
     }
 }
 

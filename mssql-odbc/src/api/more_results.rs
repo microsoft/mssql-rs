@@ -173,11 +173,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             drop(stmt_state);
             clear_ird_classification(stmt);
             debug!("SQLMoreResults: batch already known exhausted; returning SQL_NO_DATA");
-            return if output_rc == SQL_SUCCESS {
-                SQL_NO_DATA
-            } else {
-                output_rc
-            };
+            return terminal_return(SQL_SUCCESS, output_rc);
         }
         // A pure-DML batch queued one row count per statement; step through them
         // in memory (no cursor or connection) before falling back to the wire.
@@ -405,15 +401,7 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             drop(stmt_state);
             clear_ird_classification(stmt);
             debug!("SQLMoreResults: no more result sets");
-            if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
-                SQL_ERROR
-            } else if output_rc != SQL_SUCCESS {
-                output_rc
-            } else if array_rc != SQL_SUCCESS {
-                array_rc
-            } else {
-                SQL_NO_DATA
-            }
+            terminal_return(array_rc, output_rc)
         }
         Err(e) => {
             error!(%e, "SQLMoreResults: advance failed");
@@ -472,6 +460,28 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             clear_ird_classification(stmt);
             SQL_ERROR
         }
+    }
+}
+
+/// The return code of a `SQLMoreResults` call that found no further result.
+///
+/// An output conversion warning (`01004`, `01S07`) stays posted but does not
+/// replace `SQL_NO_DATA`: `SQL_SUCCESS_WITH_INFO` would tell the application a
+/// result set is positioned, so a caller looping on `SQL_SUCCEEDED` calls
+/// `SQLNumResultCols` and gets `HY010`. msodbcsql's `ExportImp::SQLMoreResults`
+/// (`odbc/sqlcresl.cpp`) leaves only on an error from `ProcessTDSStream`, then
+/// sets `SQL_NO_DATA_FOUND` when `RSType == RS_NONE`, keeping posted records.
+/// Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server 17.00.4025:
+/// `SQL_NO_DATA` with `01004`, or `SQL_ERROR` with `22018`, after a DML count.
+/// msodbcsql reports a row-returning procedure's output warning on the fetch
+/// that ends its last row set; this driver writes outputs back here instead.
+fn terminal_return(array_rc: SqlReturn, output_rc: SqlReturn) -> SqlReturn {
+    if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
+        SQL_ERROR
+    } else if array_rc != SQL_SUCCESS {
+        array_rc
+    } else {
+        SQL_NO_DATA
     }
 }
 
@@ -755,6 +765,74 @@ mod tests {
             dbc.inner.lock().unwrap().wire.statement_owner(),
             Some(h.stmt)
         );
+    }
+
+    /// A truncated output delivered when the wire reaches the end of the batch
+    /// keeps `SQL_NO_DATA`: `SQL_SUCCESS_WITH_INFO` would claim a further result
+    /// set, so a `SQL_SUCCEEDED` loop would call `SQLNumResultCols` and get `HY010`.
+    #[test]
+    fn more_results_reports_output_truncation_at_batch_end_as_no_data() {
+        use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::odbc_types::{SQL_C_CHAR, SQL_PARAM_OUTPUT, SQL_VARCHAR};
+        use mssql_tds::datatypes::column_values::ColumnValues;
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
+        use mssql_tds::query::result::ReturnValue;
+        use mssql_tds::test_client_support::{
+            col_metadata, done_in_proc_more, done_proc_no_more, int_columns, return_value,
+        };
+        use mssql_tds::token::tokenitems::ReturnValueStatus;
+
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let mut buffer = [0xffu8; 4];
+        let mut length = -1;
+        assert_eq!(
+            unsafe {
+                sql_bind_parameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_OUTPUT,
+                    SQL_C_CHAR,
+                    SQL_VARCHAR,
+                    8,
+                    0,
+                    buffer.as_mut_ptr().cast(),
+                    4,
+                    &raw mut length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let first = position_first_and_inject(
+            &h,
+            vec![
+                col_metadata(int_columns(1)),
+                done_in_proc_more(),
+                return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@P1".to_owned(),
+                    value: ColumnValues::String(SqlString::new(
+                        b"abcdefgh".to_vec(),
+                        EncodingType::Utf8,
+                    )),
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }),
+                done_proc_no_more(),
+            ],
+        );
+        assert_eq!(first, StatementResult::Rows);
+
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        assert_eq!(&buffer, b"abc\0");
+        assert_eq!(length, 8);
+        {
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1);
+            assert_eq!(state.diag_records[0].sql_state, *b"01004");
+        }
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
     }
 
     #[test]
@@ -1194,13 +1272,13 @@ mod tests {
             (
                 ColumnValues::Float(12.75),
                 SQL_C_SLONG,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 Some(*b"01S07"),
             ),
             (
                 ColumnValues::String(SqlString::new(b"abcdefgh".to_vec(), EncodingType::Utf8)),
                 SQL_C_CHAR,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 Some(*b"01004"),
             ),
             (

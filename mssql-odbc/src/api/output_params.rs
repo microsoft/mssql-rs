@@ -355,13 +355,13 @@ mod tests {
             (
                 ColumnValues::String(SqlString::new(b"abcdefgh".to_vec(), EncodingType::Utf8)),
                 SQL_C_CHAR,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 *b"01004",
             ),
             (
                 ColumnValues::Float(12.75),
                 SQL_C_SLONG,
-                SQL_SUCCESS_WITH_INFO,
+                SQL_NO_DATA,
                 *b"01S07",
             ),
             (

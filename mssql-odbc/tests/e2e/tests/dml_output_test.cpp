@@ -61,6 +61,7 @@ protected:
     void NoCountKeepsImmediateDelivery();
     void ConversionErrorIsReportedOnceAfterTheCount();
     void TruncationWarningIsReportedOnceAfterTheCount();
+    void TruncationAfterTheLastCountEndsWithNoData();
     void ResetBindingsDiscardsPendingOutput();
     void RebindingRedirectsPendingOutput();
 
@@ -179,11 +180,11 @@ void DmlOutputTest::TruncationWarningIsReportedOnceAfterTheCount() {
                                reinterpret_cast<SQLPOINTER>(2), 0),
                   SQL_HANDLE_STMT, stmt_);
     int warnings = 0;
-    auto observe = [&](SQLRETURN rc) {
+    auto observe = [&](SQLRETURN rc, bool terminal) {
         if (StmtDiagState().empty()) {
             EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_NO_DATA);
         } else {
-            EXPECT_EQ(SQL_SUCCESS_WITH_INFO, rc);
+            EXPECT_EQ(terminal ? SQL_NO_DATA : SQL_SUCCESS_WITH_INFO, rc);
             EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
             ++warnings;
         }
@@ -193,16 +194,45 @@ void DmlOutputTest::TruncationWarningIsReportedOnceAfterTheCount() {
     SQLRETURN rc;
     do {
         rc = SQLFetch(stmt_);
-        observe(rc);
+        observe(rc, false);
     } while (SQL_SUCCEEDED(rc));
-    observe(SQLMoreResults(stmt_));
+    rc = SQLMoreResults(stmt_);
+    observe(rc, true);
+    EXPECT_EQ(SQL_NO_DATA, rc);
+#ifdef _WIN32
     EXPECT_EQ(1, warnings);
+#else
+    // unixODBC hides a warning posted with SQL_NO_DATA.
+    EXPECT_GE(1, warnings);
+#endif
     EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
     EXPECT_EQ(8, length);
     output[0] = 'x';
     EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
     NoDiagnostics();
     EXPECT_EQ('x', output[0]);
+}
+
+void DmlOutputTest::TruncationAfterTheLastCountEndsWithNoData() {
+    Procedure("@v varchar(8) OUTPUT AS SET NOCOUNT OFF; "
+              "UPDATE #dml_output SET v=1; SET @v='abcdefgh'");
+    SQLCHAR output[4] = "old";
+    SQLLEN length = -1;
+    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_CHAR,
+                                  SQL_VARCHAR, 8, 0, output, sizeof(output), &length),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS, Call());
+    Count(2);
+    EXPECT_EQ(-1, length);
+    // msodbcsql reports the warning but no further result.
+    ASSERT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+#ifdef _WIN32
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+#endif
+    EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
+    EXPECT_EQ(8, length);
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+    NoDiagnostics();
 }
 
 void DmlOutputTest::ResetBindingsDiscardsPendingOutput() {
@@ -275,6 +305,14 @@ ODBC_TEST_F(DmlOutputDirectTest, TruncationWarningIsReportedOnceAfterTheCount) {
 
 ODBC_TEST_F(DmlOutputPreparedTest, TruncationWarningIsReportedOnceAfterTheCount) {
     TruncationWarningIsReportedOnceAfterTheCount();
+}
+
+ODBC_TEST_F(DmlOutputDirectTest, TruncationAfterTheLastCountEndsWithNoData) {
+    TruncationAfterTheLastCountEndsWithNoData();
+}
+
+ODBC_TEST_F(DmlOutputPreparedTest, TruncationAfterTheLastCountEndsWithNoData) {
+    TruncationAfterTheLastCountEndsWithNoData();
 }
 
 ODBC_TEST_F(DmlOutputDirectTest, ResetBindingsDiscardsPendingOutput) {
