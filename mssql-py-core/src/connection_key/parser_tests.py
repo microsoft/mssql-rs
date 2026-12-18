@@ -172,8 +172,9 @@ def verify_pool_keys(same_key):
         _context("Authentication", "ActiveDirectoryInteractive")
     # The consumer accepts these for async queries; pooled keys must still refuse them.
     for authentication in ("ActiveDirectoryDefault", "ActiveDirectoryServicePrincipal"):
+        accepted = _context("Authentication", authentication)
         with check.assertRaises(ValueError, msg=authentication):
-            same_key(baseline, _context("Authentication", authentication))
+            same_key(baseline, accepted)
     with check.assertRaises(ValueError):
         same_key(baseline, _context("Trusted_Connection", "Yes"))
     for requested, effective in (("0", "8000"), ("1", "512"), ("32769", "32768")):
