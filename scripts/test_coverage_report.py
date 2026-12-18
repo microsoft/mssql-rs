@@ -39,7 +39,6 @@ COVERAGE_OWNERS = {
     "CoberturaCoverageOdbcE2E_Linux": "Build_Linux",
     "CoberturaCoveragePython": "Build_Linux",
     "CoberturaCoveragePyCoreRust": "Build_Linux",
-    "CoberturaCoverageRust_MacOS": "Test_MacOS",
 }
 ATTEMPT = "$(coverageAttempt.value)"
 
@@ -125,11 +124,10 @@ def coverage_wiring():
     )
 
 
-@pytest.mark.parametrize("macos_attempt", ["1_2", "2_2"])
-def test_coverage_downloads_follow_each_producers_recorded_attempt(macos_attempt):
+def test_coverage_downloads_follow_each_producers_recorded_attempt():
     wiring = coverage_wiring()
     assert wiring.merge["workspace"]["clean"] == "all"
-    outputs = {"Build_Windows": "1_1", "Build_Linux": "1_1", "Test_MacOS": macos_attempt}
+    outputs = {"Build_Windows": "1_2", "Build_Linux": "2_1"}
 
     published = set()
     for owner, suffix in outputs.items():
@@ -262,37 +260,28 @@ def expected_sources(attempts):
     }
 
 
-@pytest.mark.parametrize("retried", [
-    "Build_Windows", "Build_Linux", pytest.param("Test_MacOS", id="partial_macos_retry"),
-])
+@pytest.mark.parametrize("retried", ["Build_Windows", "Build_Linux"])
 def test_job_retry_in_the_same_build_publishes_and_reports_its_coverage(tmp_path, monkeypatch, retried):
     build = SimulatedRetryBuild(tmp_path, monkeypatch)
     for owner in build.wiring.producers:
         build.produce(owner, 1, 1)
-    # The retried job published its coverage and then failed; the retry keeps
-    # those artifacts in the build and every other job's successful coverage.
+    # Keep both attempts to catch a download that silently picks the stale report.
     build.produce(retried, 1, 2)
     attempts = {owner: "1_2" if owner == retried else "1_1" for owner in build.wiring.producers}
-    stale = expected_sources({owner: "1_1" for owner in build.wiring.producers})
 
     assert build.merge(1, 1) == "CoberturaCoverage_1_1"
     sources = build.merged_sources("CoberturaCoverage_1_1")
     assert sources == expected_sources(attempts)
-    assert not sources & (stale - expected_sources(attempts))
 
 
 def test_stage_retry_in_the_same_build_reports_the_current_merged_coverage(tmp_path, monkeypatch):
     build = SimulatedRetryBuild(tmp_path, monkeypatch)
     for owner in build.wiring.producers:
         build.produce(owner, 1, 1)
-    # The first Coverage run published its merged report before the stage failed.
-    stale = build.merge(1, 1)
-    # Rerunning the Build stage reruns its jobs as stage attempt 2, then Coverage.
+    assert build.merge(1, 1) == "CoberturaCoverage_1_1"
     for owner in build.wiring.producers:
         build.produce(owner, 2, 1)
-    current = build.merge(2, 1)
+    assert build.merge(2, 1) == "CoberturaCoverage_2_1"
 
-    sources = build.merged_sources(current)
+    sources = build.merged_sources("CoberturaCoverage_2_1")
     assert sources == expected_sources({owner: "2_1" for owner in build.wiring.producers})
-    assert not sources & expected_sources({owner: "1_1" for owner in build.wiring.producers})
-    assert (stale, current) == ("CoberturaCoverage_1_1", "CoberturaCoverage_2_1")

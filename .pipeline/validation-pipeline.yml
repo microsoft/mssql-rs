@@ -80,6 +80,11 @@ stages:
       poolName: RUST-X64-WUS3
       armPoolName: RUST-ARM64-WUS3
       utilPoolName: RUST-UTIL-WUS3
+      # Non-PR runs put the macOS jobs on ACES with SQL over the P2S VPN. PRs
+      # keep hosted macOS-latest with Colima. The public project has neither
+      # the ACES pool nor the signer's service connection.
+      ${{ if ne(variables['Build.Reason'], 'PullRequest') }}:
+        macOSRemoteSql: true
     # Comment only when this YAML builds the GitHub repo, whichever ADO project
     # the definition lives in. The ADO mirror (2204) builds the TfsGit repo
     # `mssql-rs`, which has no GitHub PR to comment on.

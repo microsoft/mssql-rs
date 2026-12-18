@@ -20,6 +20,11 @@ parameters:
   # job ends before requesting a certificate.
   - name: consumerSentinel
     type: string
+  # Stage-relative timeline id of the macOS job (e.g. Test_MacOS.__default).
+  # This job stays running until it finishes and fails when it fails, so
+  # "retry failed jobs" also reruns the signer for the new CSR.
+  - name: consumerJob
+    type: string
   - name: poolName
     type: string
   - name: poolImageOverride
@@ -34,6 +39,9 @@ parameters:
     type: string
   - name: profileSecret
     type: string
+  - name: jobTimeoutMinutes
+    type: number
+    default: 240
   - name: jobCondition
     type: string
     default: succeeded()
@@ -42,7 +50,8 @@ jobs:
   - job: Vpn_Signer_${{ parameters.clientId }}
     displayName: 'VPN signer (${{ parameters.clientId }})'
     condition: ${{ parameters.jobCondition }}
-    timeoutInMinutes: 120
+    # Covers setup, the 90-minute CSR wait, signing and the consumer job.
+    timeoutInMinutes: ${{ parameters.jobTimeoutMinutes }}
     pool:
       name: ${{ parameters.poolName }}
       demands:
@@ -67,6 +76,9 @@ jobs:
           CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
           ABORT_ARTIFACT_NAME: '${{ parameters.consumerSentinel }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
           EXPECTED_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
           BUILD_BUILDID: $(Build.BuildId)
           SYSTEM_COLLECTIONURI: $(System.CollectionUri)
           SYSTEM_TEAMPROJECT: $(System.TeamProject)
@@ -91,3 +103,17 @@ jobs:
           ROOT_ACTIVE_SECRET: ${{ parameters.rootActiveSecret }}
           PROFILE_SECRET: ${{ parameters.profileSecret }}
           AGENT_TEMPDIRECTORY: $(Agent.TempDirectory)
+
+      - bash: bash .pipeline/scripts/vpn/watch-consumer.sh
+        displayName: 'Wait for the macOS job'
+        condition: and(succeeded(), ne(variables['VPN_CONSUMER_ALREADY_DONE'], 'true'))
+        env:
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
+          MAX_LIFETIME_MINUTES: '220'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
+          BUILD_BUILDID: $(Build.BuildId)
+          SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+          SYSTEM_TEAMPROJECT: $(System.TeamProject)
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)

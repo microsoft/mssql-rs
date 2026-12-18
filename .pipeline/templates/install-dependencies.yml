@@ -104,6 +104,8 @@ steps:
 
       # Install Rustup
       .pipeline/scripts/install-rustup.sh
+      export PATH="$HOME/.cargo/bin:$PATH"
+      bash .pipeline/scripts/ensure-rust-toolchain.sh "$PWD"
     displayName: "Install MacOS dependencies"
 
   - ${{ if eq(parameters.enableJsDeps, true) }}:

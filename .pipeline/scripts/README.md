@@ -427,13 +427,13 @@ resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
 (`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
 `https://index.crates.io/config.json`).
 
-Wired as the first step of all six hosted `Azure Pipelines` `vmImage: macOS-*`
-jobs: `Build_MacOS`, `Test_MacOS`, and `Build_mssql_python_MacOS`
+Wired as the first step of the hosted `Build_MacOS` and `Build_mssql_python_MacOS` jobs
 (`.pipeline/templates/validation-stages.yml` /
 `test-mssql-python-macos-template.yml`), `MacOS_universal2`
 (`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
 (`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
 (`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+Shared ACES jobs leave system DNS unchanged.
 
 **Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
 required macOS tools are missing, no active network service is found, the
@@ -654,18 +654,12 @@ status. `stop` terminates unfinished work without waiting for its deadline;
 it is safe when no work was started or the command has already completed.
 The command must not depend on a later step's output.
 
-Pipeline jobs use it to overlap infrastructure, builds, and reporting:
+Pipeline jobs use it to overlap infrastructure startup with builds:
 
-- `sql-setup-template.yml` boots Colima and SQL Server in the background while
-  the Rust test binaries compile. The job joins them
-  before the tests run, through `build-template.yml`'s `prebuildTests` and
-  `beforeTestSteps`.
-- `test-mssql-python-macos-template.yml` uses the same SQL setup while building
-  the native bindings. It joins before pytest and stops unfinished startup
-  during cleanup, including failed builds and advisory smoke-check skips.
-- `build-template.yml` with `backgroundCoverageReport: true` generates the Rust
-  Cobertura report while the ODBC e2e suite runs. The job then joins and
-  publishes it.
+- The hosted job in `test-mssql-python-macos-template.yml` uses
+  `sql-setup-template.yml` to start Colima and SQL Server while building the
+  native bindings. It joins before pytest and stops unfinished startup during
+  cleanup, including failed builds and advisory smoke-check skips.
 - `build-template-container.yml` (Linux x64 PRs) overlaps
   `start-sql-server-linux.sh pull` with `Build in Container`, `Run Clippy`, and
   `Check Format`, joins before `Start SQL Server in Docker`, and stops any
