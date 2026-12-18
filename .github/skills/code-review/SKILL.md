@@ -324,6 +324,8 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Shared runners keep state and old tools between jobs.** Can a hosted-only workaround
+  run on a shared pool, or can a later PATH change select a tool outside the job's environment?
 - **A producer can expire before an independently queued consumer.** Do the template's actual
   deadlines cover consumer queueing, runtime, and cleanup, not just runtime?
 - **A failed-job retry can retain a successful artifact producer.** Will every wait for an

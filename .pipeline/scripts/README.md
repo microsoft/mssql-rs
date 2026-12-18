@@ -425,13 +425,13 @@ resolvers (`1.1.1.1`, `8.8.8.8`) ahead of existing static/DHCP resolvers via
 (`https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256` and
 `https://index.crates.io/config.json`).
 
-Wired as the first step of the `Azure Pipelines` macOS jobs: `Build_MacOS`,
-`Test_MacOS` (CI only, on ACES), and `Build_mssql_python_MacOS`
+Wired as the first step of the hosted `Build_MacOS` and `Build_mssql_python_MacOS` jobs
 (`.pipeline/templates/validation-stages.yml` /
 `test-mssql-python-macos-template.yml`), `MacOS_universal2`
 (`.pipeline/OneBranch/stages.yml`), `MssqlSqlcmd_MacOS`
 (`.pipeline/OneBranch/mssql-sqlcmd-jobs.yml`), and `BuildMacOS_universal2`
 (`.pipeline/OneBranch/PublishFeeds-Sandbox.yml`).
+Shared ACES jobs leave system DNS unchanged.
 
 **Exit contract:** fails open with exit `0` (emitting `##[warning]`) if
 required macOS tools are missing, no active network service is found, the

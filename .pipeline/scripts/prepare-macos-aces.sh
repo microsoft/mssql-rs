@@ -91,6 +91,7 @@ py_prefix="$(dirname "${ssl3}")/python@${py_ver}"
 # goes last to sit in front.
 echo "##vso[task.prependpath]$(brew --prefix openssl@3)/bin"
 echo "##vso[task.prependpath]${venv}/bin"
+echo "##vso[task.setvariable variable=ACES_PYTHON]${venv}/bin/python"
 echo "##vso[task.setvariable variable=HOMEBREW_NO_AUTO_UPDATE]1"
 
 for tool in curl nc sudo python3; do

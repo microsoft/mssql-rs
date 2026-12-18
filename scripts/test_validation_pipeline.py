@@ -1873,6 +1873,7 @@ def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_li
     assert {"Build_MacOS", "Test_MacOS", "Build_mssql_python_MacOS"} <= jobs.keys()
     prep = "macos-aces-prep-template.yml"
     cleanup = "macos-aces-cleanup-template.yml"
+    fallback_dns = "bash .pipeline/scripts/configure-macos-dns.sh"
     for name, job in jobs.items():
         pool = job["pool"].get(_MACOS_REMOTE, job["pool"])
         assert pool["name"] == "${{ parameters.macOSAcesPool }}", name
@@ -1881,6 +1882,7 @@ def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_li
             [step] = steps
             steps = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, True)
         templates = [step.get("template") for step in steps]
+        assert all(step.get("script") != fallback_dns for step in steps), name
         assert templates.index(prep) < templates.index("install-dependencies.yml"), name
         assert templates[-1] == cleanup, name
         if name == "Test_MacOS":
@@ -1891,9 +1893,82 @@ def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_li
             [step] = hosted
             hosted = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, False)
         assert not {prep, cleanup}.intersection(step.get("template") for step in hosted), name
+        assert hosted[0]["script"] == fallback_dns, name
     [restore] = load_template(cleanup)["steps"]
     assert restore["condition"] == "always()"
     assert restore["script"] == "bash .pipeline/scripts/prepare-macos-aces.sh --restore-openssl"
+
+
+def test_aces_maturin_install_and_build_select_job_python():
+    prep = (_ROOT / ".pipeline" / "scripts" / "prepare-macos-aces.sh").read_text()
+    assert 'echo "##vso[task.setvariable variable=ACES_PYTHON]${venv}/bin/python"' in prep
+    steps = load_template("build-python-wheels-template.yml")["steps"]
+    aces = "${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.usePythonVersionTask, false)) }}"
+    install, = next(group[aces] for group in steps if aces in group)
+    assert install["script"].splitlines()[1:3] == [
+        '"${ACES_PYTHON:?ACES prep must set the Python interpreter}" -m pip install --quiet maturin',
+        '"$ACES_PYTHON" -m maturin --version',
+    ]
+    mac = "${{ if eq(parameters.osType, 'MacOS') }}"
+    build, retag = next(group[mac] for group in steps if mac in group)
+    assert 'maturin_cmd=("$python_bin" -m maturin)' in build["script"]
+    assert '"${maturin_cmd[@]}" build --release --target universal2-apple-darwin --interpreter "$python_bin" --out "$(ob_outputDirectory)/wheels"' in build["script"].splitlines()
+    assert '"$python_bin" -m wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"' in retag["script"]
+    cross_repo = load_template("test-mssql-python-macos-template.yml")["steps"]
+    build = next(step["script"] for step in cross_repo if step.get("displayName") == "Build ddbc_bindings and mssql-py-core")
+    assert '"$python_bin" -m pip install maturin ' in build
+    assert '"$python_bin" -m maturin build --release -o dist/' in build.splitlines()
+    assert build.count('python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"') == 1
+
+
+@pytest.mark.skipif(_BASH is None, reason="Bash is required")
+@pytest.mark.parametrize("aces", [False, True])
+def test_macos_wheel_builds_select_maturin_with_competing_path_entry(aces):
+    wheel_steps = load_template("build-python-wheels-template.yml")["steps"]
+    mac = "${{ if eq(parameters.osType, 'MacOS') }}"
+    wheel = next(group[mac][0]["script"] for group in wheel_steps if mac in group)
+    wheel = wheel.replace("${{ lower(parameters.usePythonVersionTask) }}", str(not aces).lower())
+    wheel = wheel.replace("$(ob_outputDirectory)", "/wheel output")
+    cross = next(
+        step["script"] for step in load_template("test-mssql-python-macos-template.yml")["steps"]
+        if step.get("displayName") == "Build ddbc_bindings and mssql-py-core"
+    )
+    cross = cross.replace("${{ lower(parameters.remoteSql) }}", str(aces).lower())
+    selector = cross[cross.index("python_bin=python"):cross.index("# Build ddbc_bindings")]
+    cross_build = next(line for line in cross.splitlines() if "maturin build" in line)
+    tools = """\
+set -eu
+home="$(mktemp -d)"
+trap 'rm -rf -- "$home"' EXIT
+export HOME="$home"
+mkdir -p "$HOME/.local/bin" "$home/venv bin"
+printf '#!/bin/sh\\nprintf "PATH maturin: %%s\\\\n" "$*"\\n' > "$HOME/.local/bin/maturin"
+printf '#!/bin/sh\\nprintf "venv python: %%s\\\\n" "$*"\\n' > "$home/venv bin/python"
+chmod +x "$HOME/.local/bin/maturin" "$home/venv bin/python"
+export PATH="$HOME/.local/bin:$PATH"
+export ACES_PYTHON="$home/venv bin/python"
+MSSQL_PYTHON_DIR=/mock
+python() { printf 'host python: %s\\n' "$*"; }
+"""
+    result = subprocess.run(
+        [_BASH, "-c", tools + wheel + "\n" + selector + cross_build],
+        cwd=_ROOT, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    builds = [line for line in result.stdout.splitlines() if " build --release " in line]
+    cross_args = "build --release -o dist/"
+    wheel_args = "build --release --target universal2-apple-darwin --interpreter"
+    if aces:
+        wheel_build, cross_build = builds
+        prefix, interpreter = wheel_build.split(" --interpreter ")
+        assert prefix == "venv python: -m maturin build --release --target universal2-apple-darwin"
+        assert interpreter.endswith("/venv bin/python --out /wheel output/wheels")
+        assert cross_build == f"venv python: -m maturin {cross_args}"
+    else:
+        assert builds == [
+            f"PATH maturin: {wheel_args} python --out /wheel output/wheels",
+            f"host python: -m maturin {cross_args}",
+        ]
 
 
 @pytest.mark.parametrize(

@@ -103,8 +103,8 @@ steps:
   # (and so pipx) is refused.
   - script: |
       set -euo pipefail
-      python3 -m pip install --quiet maturin
-      maturin --version
+      "${ACES_PYTHON:?ACES prep must set the Python interpreter}" -m pip install --quiet maturin
+      "$ACES_PYTHON" -m maturin --version
       rustup target add x86_64-apple-darwin
       rustup target add aarch64-apple-darwin
     displayName: Install maturin and Rust targets
@@ -130,25 +130,39 @@ steps:
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
   - script: |
+      set -euo pipefail
       echo "Building universal2 abi3 wheel..."
-      export PATH="$HOME/.local/bin:$PATH"
+      python_bin=python
+      maturin_cmd=(maturin)
+      if [ '${{ lower(parameters.usePythonVersionTask) }}' = true ]; then
+        export PATH="$HOME/.local/bin:$PATH"
+      else
+        python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
+        maturin_cmd=("$python_bin" -m maturin)
+      fi
       export MACOSX_DEPLOYMENT_TARGET=15.0
-      python --version
+      "$python_bin" --version
       cd mssql-py-core
-      maturin build --release --target universal2-apple-darwin --interpreter python --out $(ob_outputDirectory)/wheels
+      "${maturin_cmd[@]}" build --release --target universal2-apple-darwin --interpreter "$python_bin" --out "$(ob_outputDirectory)/wheels"
       echo "Universal2 abi3 wheel built successfully"
     displayName: 'Build universal2 abi3 wheel (MacOS)'
   
   - script: |
+      set -euo pipefail
       echo "Re-tagging macOS wheels to use single universal2 platform tag..."
-      export PATH="$HOME/.local/bin:$PATH"
-      pip install wheel
-      for whl in $(ob_outputDirectory)/wheels/*.whl; do
+      python_bin=python
+      if [ '${{ lower(parameters.usePythonVersionTask) }}' = true ]; then
+        export PATH="$HOME/.local/bin:$PATH"
+      else
+        python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
+      fi
+      "$python_bin" -m pip install wheel
+      for whl in "$(ob_outputDirectory)"/wheels/*.whl; do
         echo "Re-tagging: $(basename $whl)"
-        wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"
+        "$python_bin" -m wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"
       done
       echo "All wheels re-tagged:"
-      ls -lh $(ob_outputDirectory)/wheels
+      ls -lh "$(ob_outputDirectory)/wheels"
     displayName: 'Re-tag macOS wheels to uniform platform tag'
 
 # Container-based builds for Alpine (musl - musllinux)

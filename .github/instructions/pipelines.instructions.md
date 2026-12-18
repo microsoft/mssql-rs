@@ -61,6 +61,8 @@ When a template opts a step into a check through an environment variable that a 
 
 In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.
 
+On shared agents, run tools installed in a job-local Python environment through that environment's explicit interpreter. Later PATH prepends can select a previous job's executable; put a competing executable first when testing the invocation. Keep hosted-image system workarounds off shared pools unless the job restores the original state.
+
 ## Overlapped background steps and startup budgets
 
 - **Pin overlapped resources against intervening housekeeping.** Any image, file, or state produced by a background step before intervening steps run can be evicted by housekeeping (such as disk-pressure `docker image prune -af` in a container wrapper) if nothing holds a live reference until the consumer step. Before shipping an overlap, ask what intervening steps can prune or clean that resource and how the pin is released on both success and failure. Pin the contract with a test that executes the real intervening wrapper under its eviction trigger between background completion and consumption, plus a failure-cleanup test confirming later housekeeping can reclaim the resource once the pin is removed.

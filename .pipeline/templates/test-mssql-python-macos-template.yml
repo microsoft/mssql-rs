@@ -13,9 +13,6 @@ parameters:
   default: false
 
 steps:
-- script: bash .pipeline/scripts/configure-macos-dns.sh
-  displayName: 'Configure macOS fallback DNS'
-
 - ${{ if eq(parameters.remoteSql, true) }}:
   - template: macos-aces-prep-template.yml
   - template: macos-vpn-template.yml
@@ -29,6 +26,8 @@ steps:
       osType: MacOS
       enableJsDeps: false
 - ${{ else }}:
+  - script: bash .pipeline/scripts/configure-macos-dns.sh
+    displayName: 'Configure macOS fallback DNS'
   # Start infrastructure before the native builds; join before running tests.
   - template: sql-setup-template.yml
     parameters:
@@ -60,10 +59,14 @@ steps:
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-10.15}"
 
     MSSQL_PYTHON_DIR="$(Build.SourcesDirectory)/../mssql-python"
+    python_bin=python
+    if [ '${{ lower(parameters.remoteSql) }}' = true ]; then
+      python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
+    fi
 
-    python -m pip install --upgrade pip
-    python -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
-    python -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
+    "$python_bin" -m pip install --upgrade pip
+    "$python_bin" -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
+    "$python_bin" -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
 
     # Build ddbc_bindings (C++ pybind11 .so)
     echo "=== Building ddbc_bindings ==="
@@ -75,19 +78,19 @@ steps:
     echo "=== Building mssql-py-core ==="
     cd "$(Build.SourcesDirectory)/mssql-py-core"
     rm -rf dist/
-    maturin build --release -o dist/
+    "$python_bin" -m maturin build --release -o dist/
 
     WHEEL_FILE=$(ls dist/*.whl | head -1)
     echo "Installing mssql-py-core wheel: $WHEEL_FILE"
-    python -m pip install "$WHEEL_FILE"
+    "$python_bin" -m pip install "$WHEEL_FILE"
 
     echo "=== Verifying mssql_py_core is importable ==="
-    python -c "import mssql_py_core; print('mssql_py_core OK')"
+    "$python_bin" -c "import mssql_py_core; print('mssql_py_core OK')"
 
     # Package the ODBC dylibs prepared by build.sh from the same checkout.
     cd "$MSSQL_PYTHON_DIR"
     rm -rf odbc-dist/
-    python setup_odbc.py bdist_wheel --dist-dir odbc-dist
+    "$python_bin" setup_odbc.py bdist_wheel --dist-dir odbc-dist
   displayName: 'Build ddbc_bindings and mssql-py-core'
   env:
     CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
