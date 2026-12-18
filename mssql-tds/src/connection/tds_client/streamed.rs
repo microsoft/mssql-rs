@@ -621,7 +621,17 @@ impl TdsClient {
     /// message and answers 4002 on the *next* command.
     /// An interrupted packet write retires the transport without another write,
     /// even if earlier packets completed: neither IGNORE nor TLS shutdown is safe.
-    pub(super) async fn retract_partial_request(&mut self, message: SuspendedMessage) {
+    ///
+    /// Boxed here rather than at each call site: every send awaits it on its
+    /// failure path, and inlined it would set the size of every send future.
+    pub(super) fn retract_partial_request(
+        &mut self,
+        message: SuspendedMessage,
+    ) -> std::pin::Pin<Box<impl Future<Output = ()> + Send + '_>> {
+        Box::pin(self.retract_partial_request_inner(message))
+    }
+
+    async fn retract_partial_request_inner(&mut self, message: SuspendedMessage) {
         // Before anything that drains: a RETURNVALUE read with the capture still
         // armed would record a handle for a request that never ran.
         // `cancel_streamed_write` disarms up front for the same reason.

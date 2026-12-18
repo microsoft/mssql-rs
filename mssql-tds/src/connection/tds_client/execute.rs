@@ -282,13 +282,15 @@ impl TdsClient {
         self.ensure_parameter_features_supported(named_params.iter())?;
 
         if self.should_encrypt_parameters() && !named_params.is_empty() {
-            self.encrypt_parameters(
+            // Boxed so connections without Always Encrypted don't carry this
+            // describe round trip in every parameterized execute future.
+            Box::pin(self.encrypt_parameters(
                 statement.as_str(),
                 declaration.as_str(),
                 &mut named_params,
                 timeout_sec,
                 cancel_handle,
-            )
+            ))
             .await?;
             // The describe round-trip closes its own batch, which clears the
             // per-operation timeout/cancel state; restore it for the real RPC.
