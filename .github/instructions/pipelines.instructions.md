@@ -45,6 +45,8 @@ A template parameter that selects an input (producer job, output step, artifact 
 
 When moving existing steps behind a compile-time branch, keep the tests for the original path and add wiring checks for any new path omitted by PR validation. Ask which branch each test reads and whether its shell fixture still provides the job environment and helper calls. Shared agent state changed during prep needs an `always()` cleanup on the same branch; test restoration after partial setup failure, with and without pre-existing state. When teardown removes credentials, deny that removal in a test and check that the step fails rather than reporting success.
 
+When removing one artifact producer, ask which tests also cover the remaining producers or the shared consumer. Update the fixture rather than deleting those cases. Keep old and new artifacts in the same simulated build and check that independent producer retries and a consumer-stage retry report the latest content.
+
 When setup runs a process as a different user, ask whether teardown can read its control files with the job's permissions and verify termination independently of the signal's exit status. Test unreadable and malformed control files, a process that exits after signaling, and one that survives the bounded wait. A failure must not skip unrelated cleanup.
 
 Do not signal a persisted PID without checking that it still identifies the process started by this job. Test PID reuse before the first signal and between graceful and forced termination. Before mounting a downloaded disk image or running its tools, verify a pinned digest from the publisher; test that a mismatched download cannot reach the mount.

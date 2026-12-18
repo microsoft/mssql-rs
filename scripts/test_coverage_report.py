@@ -329,7 +329,6 @@ COVERAGE_OWNERS = {
     "CoberturaCoverageOdbcE2E_Linux": "Build_Linux",
     "CoberturaCoveragePython": "Build_Linux",
     "CoberturaCoveragePyCoreRust": "Build_Linux",
-    "CoberturaCoverageRust_MacOS": "Test_MacOS",
 }
 ATTEMPT = "$(coverageAttempt.value)"
 
@@ -413,6 +412,36 @@ def coverage_wiring():
         merged=merged["inputs"]["artifactName"], merge_script=script,
         merge_os=attempt.get("parameters", {}).get("osType", default_os),
     )
+
+
+def test_coverage_downloads_follow_each_producers_recorded_attempt():
+    wiring = coverage_wiring()
+    assert wiring.merge["workspace"]["clean"] == "all"
+    outputs = {"Build_Windows": "1_2", "Build_Linux": "2_1"}
+
+    published = set()
+    for owner, suffix in outputs.items():
+        producer = wiring.producers[owner]
+        assert producer.setup is not None
+        setup_os = producer.setup["parameters"]["osType"].replace("${{ parameters.osType }}", producer.os_type)
+        branch = attempt_branch(setup_os)
+        assert branch["name"] == "coverageAttempt"
+        command = branch.get("pwsh", branch.get("bash"))
+        assert "variable=value;isOutput=true]$(System.StageAttempt)_$(System.JobAttempt)" in command
+        for name in producer.published:
+            assert name.endswith(f"_{ATTEMPT}")
+            published.add(name.replace(ATTEMPT, suffix))
+
+    downloaded = set()
+    for download in wiring.downloads:
+        prefix = download.name.split("$(")[0].removesuffix("_")
+        assert download.owner == COVERAGE_OWNERS[prefix]
+        downloaded.add(download.name.replace(f"$({download.variable})", outputs[download.owner]))
+    assert published == downloaded == {
+        f"{prefix}_{outputs[owner]}" for prefix, owner in COVERAGE_OWNERS.items()
+    }
+    assert any(step.get("template") == "coverage-attempt-template.yml" for step in wiring.merge["steps"])
+    assert wiring.merged == f"CoberturaCoverage_{ATTEMPT}"
 
 
 class ArtifactExists(Exception):
@@ -529,6 +558,35 @@ def expected_sources(attempts):
     return {
         f"{prefix}_{attempts[owner]}.rs" for prefix, owner in COVERAGE_OWNERS.items()
     }
+
+
+@pytest.mark.parametrize("retried", ["Build_Windows", "Build_Linux"])
+def test_job_retry_in_the_same_build_publishes_and_reports_its_coverage(tmp_path, monkeypatch, retried):
+    build = SimulatedRetryBuild(tmp_path, monkeypatch)
+    for owner in build.wiring.producers:
+        build.produce(owner, 1, 1)
+    # Keep both attempts to catch a download that silently picks the stale report.
+    build.produce(retried, 1, 2)
+    attempts = {owner: "1_2" if owner == retried else "1_1" for owner in build.wiring.producers}
+
+    assert build.merge(1, 1) == "CoberturaCoverage_1_1"
+    name, sources = build.report(1, 1)
+    assert sources == expected_sources(attempts)
+    assert name == "CoberturaCoverage_1_1"
+
+
+def test_stage_retry_in_the_same_build_reports_the_current_merged_coverage(tmp_path, monkeypatch):
+    build = SimulatedRetryBuild(tmp_path, monkeypatch)
+    for owner in build.wiring.producers:
+        build.produce(owner, 1, 1)
+    assert build.merge(1, 1) == "CoberturaCoverage_1_1"
+    for owner in build.wiring.producers:
+        build.produce(owner, 2, 1)
+    assert build.merge(2, 1) == "CoberturaCoverage_2_1"
+
+    name, sources = build.report(2, 1)
+    assert name == "CoberturaCoverage_2_1"
+    assert sources == expected_sources({owner: "2_1" for owner in build.wiring.producers})
 
 
 def run_workflow_script(script, **values):
