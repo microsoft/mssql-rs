@@ -139,31 +139,25 @@ steps:
 
 - ${{ if eq(parameters.osType, 'Linux') }}:
   - bash: |
-      set -e
-      read -r fuzz_toolchain < .pipeline/fuzz-toolchain.txt
       echo "Installing Rust nightly toolchain..."
-      rustup toolchain install "$fuzz_toolchain" --profile minimal
+      rustup toolchain install nightly --profile minimal
       echo "Installing cargo-fuzz..."
-      cargo "+$fuzz_toolchain" install cargo-fuzz --locked
+      cargo +nightly install cargo-fuzz --locked
     displayName: Install Fuzz Dependencies
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - bash: |
-      set -e
-      read -r fuzz_toolchain < .pipeline/fuzz-toolchain.txt
       cd mssql-tds/fuzz
       echo "Building all fuzz targets to verify they compile..."
-      RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" fuzz build
+      RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
       echo "Fuzz targets built successfully"
     displayName: Build Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - bash: |
-      set -e
-      read -r fuzz_toolchain < .pipeline/fuzz-toolchain.txt
       cd mssql-odbc/fuzz
       echo "Building all mssql-odbc fuzz targets to verify they compile..."
-      RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" fuzz build
+      RUSTFLAGS="--cfg fuzzing" cargo +nightly fuzz build
       echo "mssql-odbc fuzz targets built successfully"
     displayName: Build ODBC Fuzz Targets
     condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
