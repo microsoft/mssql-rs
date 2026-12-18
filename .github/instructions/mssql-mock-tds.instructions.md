@@ -52,9 +52,12 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   before reading results, both sides deadlock despite available protocol credit. Queue encoded
   frames in a cancellation-safe outbound write scheduler polled alongside incoming reads in
   `select!` (and continue draining unread peer bytes without dispatching while flushing a
-  connection-closing response). Test simultaneous multi-KB uploads and multi-KB responses over a
-  small-buffer duplex (e.g., 256 bytes) before the peer reads any response bytes, for both open and
-  connection-closing responses.
+  connection-closing response), and include per-session queued outbound frames in every session
+  pending-output check (same-session request admission while keeping `Attention` exempt, queued
+  request release, cross-session transaction-refusal checks, and active-request `FIN` telemetry).
+  Test simultaneous multi-KB uploads and multi-KB responses over a small-buffer duplex (e.g., 256
+  bytes) before the peer reads any response bytes, for both open and connection-closing responses,
+  as well as coalesced separate-frame same-session requests and `Attention`.
 - **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
   connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
   Every frame-draining, packet-draining, and multi-session outbound flush loop must stop

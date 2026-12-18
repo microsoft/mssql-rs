@@ -5541,3 +5541,92 @@ async fn backpressured_response_writes_do_not_deadlock_concurrent_upload() {
         assert_eq!(details.tds_packets.len(), 1);
     }
 }
+
+/// Two same-SID requests arriving in separate coalesced SMP `DATA` frames in
+/// one transport read must still see the first response queued in `OutQueue`
+/// as pending: a second request is queued with the `MS-TDS 3.2.5.8` violation
+/// and answered after the first response flushes, while an `ATTENTION` stays
+/// exempt with zero violations.
+#[tokio::test]
+async fn coalesced_separate_data_frames_on_same_sid_queue_requests_and_exempt_attention() {
+    let first = build_sql_batch_packet("UPDATE T SET A = 1");
+    let second = build_sql_batch_packet("UPDATE T SET A = 2");
+    let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+    let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+
+    // 1. Two coalesced DATA frames carrying two SqlBatch requests on SID 0.
+    {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.set_update_count("UPDATE T SET A = 1", 1);
+            reg.set_update_count("UPDATE T SET A = 2", 2);
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        let mut wndw = 4u32;
+        write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+        // Single write guarantees both separate SMP DATA frames land in one read_buf.
+        let both = [
+            frame_bytes(SmpHeader::data(0, first.len(), 1, wndw), &first),
+            frame_bytes(SmpHeader::data(0, second.len(), 2, wndw), &second),
+        ]
+        .concat();
+        client_io.write_all(&both).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut wire = Vec::new();
+        read_messages(&mut client_io, 2, &mut wndw, &mut wire, 2).await;
+        assert_eq!(message_payloads(&wire), [done_count(1), done_count(2)]);
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(
+            matches!(
+                &details.protocol_violations[..],
+                [only] if only.starts_with("SqlBatch on SID 0") && only.contains("MS-TDS 3.2.5.8")
+            ),
+            "expected one MS-TDS 3.2.5.8 violation, got {:?}",
+            details.protocol_violations
+        );
+    }
+
+    // 2. Coalesced separate DATA frames carrying SqlBatch then ATTENTION on SID 0:
+    //    ATTENTION remains exempt and records zero violations.
+    {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry
+            .lock()
+            .await
+            .set_update_count("UPDATE T SET A = 1", 1);
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        let mut wndw = 4u32;
+        write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+        let both = [
+            frame_bytes(SmpHeader::data(0, first.len(), 1, wndw), &first),
+            frame_bytes(SmpHeader::data(0, attention.len(), 2, wndw), &attention),
+        ]
+        .concat();
+        client_io.write_all(&both).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut wire = Vec::new();
+        read_messages(&mut client_io, 2, &mut wndw, &mut wire, 2).await;
+        assert_eq!(
+            message_payloads(&wire),
+            [
+                done_count(1),
+                vec![0xFD, 0x20, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(
+            details.protocol_violations.is_empty(),
+            "ATTENTION must stay exempt: {:?}",
+            details.protocol_violations
+        );
+    }
+}

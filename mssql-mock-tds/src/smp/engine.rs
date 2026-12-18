@@ -406,6 +406,7 @@ where
                         tm_requests,
                         &mut prepared,
                         requests_pending_elsewhere,
+                        false,
                     )
                     .await?;
                 }
@@ -632,6 +633,7 @@ where
                                     );
                                     out.push(None, ack, &[]);
                                 }
+                                let outbound_data_pending = out.has_data_for(session.sid);
                                 process_session_tds_packets(
                                     session,
                                     &query_registry,
@@ -642,6 +644,7 @@ where
                                     tm_requests,
                                     &mut prepared,
                                     requests_pending_elsewhere,
+                                    outbound_data_pending,
                                 )
                                 .await?;
                                 on_update(details, tx_headers, tm_requests).await;

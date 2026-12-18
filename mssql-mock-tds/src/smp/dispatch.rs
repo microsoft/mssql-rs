@@ -44,6 +44,7 @@ pub(super) async fn process_session_tds_packets(
     tm_requests: &mut Vec<(u16, Option<u8>)>,
     prepared: &mut PreparedPlans,
     requests_pending_elsewhere: bool,
+    outbound_data_pending: bool,
 ) -> Result<(), ProtocolError> {
     while session.tds_buffer.len() >= PACKET_HEADER_SIZE {
         let header = match PacketHeader::parse(&mut &session.tds_buffer[..]) {
@@ -71,7 +72,7 @@ pub(super) async fn process_session_tds_packets(
                     | PacketType::BulkLoad
                     | PacketType::TransactionManager
             )
-            && session.request_pending()
+            && (session.request_pending() || outbound_data_pending)
         {
             if !session.request_queued {
                 session.request_queued = true;
