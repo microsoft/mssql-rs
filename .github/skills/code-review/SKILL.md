@@ -324,6 +324,32 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Shared runners keep state and old tools between jobs.** Can a hosted-only workaround
+  run on a shared pool? Check which branch the wiring test inspects and which interpreter
+  delegated scripts resolve after PATH changes. Do standalone script tests supply the selected
+  branch's environment, including values passed in `env:` rather than the script body?
+- **Deleting one job's test can drop checks for other jobs.** Which assertions in the
+  deleted test apply to jobs that remain? Check that those assertions still fail when
+  the retained job's setting changes.
+- **A producer can expire before an independently queued consumer.** Do the template's actual
+  deadlines cover consumer queueing, runtime, and cleanup, not just runtime? Does each outer step
+  timeout cover the sum of serial waits, not just the longest wait?
+- **A failed-job retry can retain a successful artifact producer.** Will every wait for an
+  attempt-specific artifact terminate correctly if the producer is not retried?
+- **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
+  saved identity, and can it distinguish the current job attempt from a stale one?
+- **Normalization can conflate supplied and retained lengths.** When truncation,
+  padding or code-unit rounding discards bytes, does the declared-length promise
+  count the original application input? Require exact/short/excess declared-total
+  tests crossed with per-call discarded bytes, checking payload and diagnostics.
+- **An audit command can report changes the PR did not make.** Does it compare against the
+  merge base and distinguish configuration keys from shell text? Try it on a diff containing
+  actual settings and shell references to the same names.
+- **A script can shadow a stub by prepending to `PATH`.** Would the test still reach its stub
+  if that directory contained a competing executable?
+- **Best-effort cleanup can hide failed prerequisites.** Does the caller distinguish a
+  rejected connection check from a failed cleanup RPC by admission rather than error type?
+  Contrast both phases and verify the original diagnostic, retry count and handle ownership.
 - **Token insertion changes framing limits; canonicalization changes test expectations.**
   Check the actual buffer's header-inclusive length against the advertised packet limit after
   every token insertion, including a wrapped length field in below/at/above boundary tests.
@@ -401,6 +427,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **A parity claim can cover only some arms of the state it selects on.** For a
+  state-dependent SQLSTATE in `mssql-odbc`, ask which arms the measurement exercised:
+  each result shape (with columns, without columns, error), each way the statement got
+  there, and a call from a second thread while the statement executes. Driver Managers
+  serialize same-handle calls, so that last arm needs the driver loaded directly. Treat
+  an unmeasured expectation in an existing test as unverified, not as the reference, and
+  ask for a run under each Driver Manager an e2e expectation branches on.
 - **Scaffolding meant for this PR only must not merge.** Read every changed file
   under `.pipeline/` and other CI config, not only the code. Flag as blocking any
   addition that names this PR or its branch — "temporary", "for #N", "remove before
@@ -424,6 +457,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   from state a normal return can also leave. Ask for a test that drops each call
   continuing a held resource at an `.await` reached while the resource is held, and
   asserts the resource is settled and the next call reports the interruption.
+  Similarly, when post-`.await` code reconciles a side effect an underlying callee may have
+  committed before yielding `Pending`, ask whether an external future drop (outer `select!` or
+  `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
+  stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
+  and after commit across every framing variant, including direct drop without detaching.
+- **A length-prefixed token parser must validate outer and inner `Length` prefixes before reading payloads.**
+  When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`) or inner
+  length-prefixed fields (`B_VARBYTE`/`US_VARBYTE`), ask whether any branch discards the outer
+  length or calls an unbounded `read_*_varbyte` helper before checking the inner length prefix,
+  which lets a malformed outer or inner length consume the next token's bytes, leave trailing bytes
+  to be misinterpreted, or stall awaiting network I/O. Require validating both the outer length and
+  each fixed-size inner length prefix before consuming payload bytes, with tests that vary the
+  outer length independently of a valid inner body (plus a trailing sentinel byte), tests with
+  malformed inner lengths whose sum still equals the valid outer length, and tests with a valid
+  outer length plus an oversized inner length (`expected + 1` with trailing sentinel and `u8::MAX`
+  with no extra bytes) asserting the payload and sentinel remain unread.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any
@@ -443,6 +492,9 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   source crossed with each path that carries it, such as each kind of session a request
   runs on, and with each clock start (before the wait, after it, none), asserting the
   request ends at the one deadline; a double-charge mutant must fail.
+  Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
+  exact diagnostics before, between and during attempts with a fully exhausted control.
+  Would the test fail if the same timeout came back after an over-budget retry delay?
 - **A test server must be a strict oracle by default in both directions.** A mock that
   silently accepts a peer's protocol violation without recording it, or accidentally sends
   what a real server never would — such as a packet longer than the negotiated size or an
@@ -467,6 +519,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
   (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
   one-byte-per-read tests span consecutive frames.
+- **Protocol state machines need atomic transitions, encapsulated state, invariant-preserving clamping, and full dark-launched coverage.**
+  When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
+  behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
+  validation succeeds, whether transition/accounting/queue fields are writable outside the state
+  machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
+  predicates share the closing and terminal lifecycle guards of their paired actions, and whether
+  every helper, closing-state bookkeeping update, and adaptive derived-limit update has
+  mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails
@@ -578,6 +638,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
+- **Mock parsers, encoders, split responses, and knobs must be checked at every caller and exit.**
+  When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or exposes a
+  carved knob, audit each connection loop, delayed exit, packet-type arm, and handler against
+  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

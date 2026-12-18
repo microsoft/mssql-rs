@@ -54,12 +54,20 @@ parameters:
   - name: maxLifetimeMinutes
     type: number
     default: 120
+  - name: jobTimeoutMinutes
+    type: number
+    default: 240
   - name: poolName
     type: string
     default: 'RUST-X64-WUS3'
   - name: poolImageOverride
     type: string
     default: 'imageOverride -equals RUST-AZL3'
+  - name: forceEncryption
+    # false matches the hosted macOS container, which runs without mssql.conf,
+    # so tests that expect login-only TLS behave the same over the VPN.
+    type: boolean
+    default: true
   - name: jobCondition
     # Job-level condition. Defaults to succeeded(); custom conditions must evaluate
     # to false when the pipeline is canceled so the SQL host does not remain running.
@@ -72,7 +80,7 @@ jobs:
     condition: ${{ parameters.jobCondition }}
     # Generous ADO-level safety net; the real cap is enforced by the watcher
     # script via MAX_LIFETIME_MINUTES (parameter below) and is always lower.
-    timeoutInMinutes: 240
+    timeoutInMinutes: ${{ parameters.jobTimeoutMinutes }}
     pool:
       name: ${{ parameters.poolName }}
       demands:
@@ -120,6 +128,7 @@ jobs:
           # Use a non-standard port and let the published endpoint sentinel
           # propagate it to dependent test jobs.
           SQL_HOST_PORT: '14333'
+          SQL_FORCE_ENCRYPTION: ${{ iif(parameters.forceEncryption, 'true', 'false') }}
 
       - task: PublishPipelineArtifact@1
         displayName: 'Publish sql-ready sentinel (unblocks test jobs)'

@@ -860,9 +860,9 @@ pub(super) fn fail_with_tds(
 
 /// Releases a statement's pending orphaned prepared handle (from a re-prepare,
 /// rebind, or `SQLExecDirect` supersede) via `sp_unprepare`, using the already
-/// claimed `client`. Best-effort except for cancellation: other failures are logged — a
-/// leaked handle is freed when the connection closes, and must not fail the
-/// caller's execution.
+/// claimed `client`. Best-effort except for cancellation and pre-admission failures:
+/// retrying in the caller would mask the failed login's diagnostics or spend a
+/// second retry budget.
 ///
 /// A statement the client no longer holds a handle for is skipped inside
 /// `unprepare`: a transparent reconnect already discarded it server-side, so an
@@ -870,7 +870,7 @@ pub(super) fn fail_with_tds(
 ///
 /// `timeout_secs` bounds the wait the same way `SQL_ATTR_QUERY_TIMEOUT` bounds
 /// the execute that follows — `0` means unlimited. Being best-effort, a
-/// timeout here is logged like any other failure rather than propagated: the
+/// timeout on the admitted RPC is logged rather than propagated: the
 /// caller's own budget (deducted by its elapsed wall-clock time) still gates
 /// the execute that follows.
 ///
@@ -898,6 +898,7 @@ pub(super) fn flush_pending_unprepare(
     // `unprepare` recovers a dead connection first, then drops the handle only
     // if it still belongs to the (recovered) session — a superseded handle is
     // already gone server-side and is skipped without an RPC.
+    let admitted = client.requests_admitted();
     if let Err(e) = dbc.runtime.block_on(
         client.unprepare(
             handle,
@@ -906,13 +907,17 @@ pub(super) fn flush_pending_unprepare(
                 .cancel(cancel),
         ),
     ) {
-        if matches!(e, TdsError::OperationCancelledError(_)) {
+        // Recovery can return a login, TLS or provider error unchanged. Only
+        // failures after the connection check belong to the cleanup RPC.
+        if client.requests_admitted() == admitted
+            || matches!(e, TdsError::OperationCancelledError(_))
+        {
             // Unprepare retains an unsent handle, but forgets one whose send
             // was attempted. Retrying this id is safe: absent handles are skipped.
             if let Ok(mut state) = stmt.inner.lock() {
                 state.pending_unprepare = Some(handle);
             } else {
-                error!("{op}: stmt mutex poisoned restoring cancelled orphan cleanup");
+                error!("{op}: stmt mutex poisoned restoring pending orphan cleanup");
             }
             return Err(e);
         }
@@ -1518,7 +1523,7 @@ pub(super) unsafe fn build_named_params_for_row(
                     snapshot.udt_names.as_deref(),
                     columns,
                 );
-                let staged = build_tvp_dae_params(
+                let mut staged = build_tvp_dae_params(
                     i,
                     &tvp_binding,
                     snapshot.udt_names.clone(),
@@ -1533,6 +1538,9 @@ pub(super) unsafe fn build_named_params_for_row(
                     parameter: i + 1,
                     source,
                 })?;
+                for param in &mut staged {
+                    param.client_encoding = snapshot.client_encoding;
+                }
                 dae_params.extend(staged);
                 if let Some(count) = fixed_dae_rows {
                     tvp_row_counts.insert(i, count);
@@ -1564,6 +1572,7 @@ pub(super) unsafe fn build_named_params_for_row(
                         0,
                         column_offset,
                         layout.bind_type,
+                        snapshot.client_encoding,
                     )
                 }
                 .map_err(|source| ParamRowBuildError::Conversion {
@@ -2084,6 +2093,7 @@ pub(super) fn rebuild_deferred_params(
             tvp_index,
             row_count,
             tvp_cells,
+            dae.client_encoding,
         ) {
             Ok(param) => *slot = param.with_odbc_ordinal(parameter_ordinal),
             Err(error) => {
@@ -5159,6 +5169,251 @@ mod tests {
             }
             other => panic!("expected NULL table rows, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn json_tvp_exported_rowwise_binding_preserves_metadata_and_client_encoding() {
+        use crate::api::exports::{
+            SQLBindParameter, SQLGetDescFieldW, SQLParamData, SQLPutData, SQLSetStmtAttrW,
+        };
+        use crate::api::odbc_types::{
+            SQL_ATTR_PARAM_BIND_TYPE, SQL_ATTR_PARAMSET_SIZE, SQL_C_BINARY, SQL_C_SLONG,
+            SQL_DESC_CONCISE_TYPE, SQL_NULL_DATA, SQL_SOPT_SS_PARAM_FOCUS, SQL_SS_JSON,
+            SQL_SS_TABLE, SQL_SUCCESS, SqlPointer, SqlSmallInt,
+        };
+        use crate::conversion::client_encoding::ClientEncoding;
+        use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
+        use mssql_tds::datatypes::sqltypes::SqlType;
+
+        #[repr(C)]
+        struct Row {
+            text: [u8; 16],
+            text_length: SqlLen,
+            number: i32,
+            number_length: SqlLen,
+        }
+        let h = TestHandles::with_env_dbc_stmt();
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        let encoding = ClientEncoding::for_code_page(1252).unwrap();
+        stmt.parent_dbc().inner.lock().unwrap().client_encoding = encoding;
+        let mut rows = [
+            Row {
+                text: [0; 16],
+                text_length: 9,
+                number: 11,
+                number_length: 0,
+            },
+            Row {
+                text: [0; 16],
+                text_length: SQL_NULL_DATA,
+                number: 22,
+                number_length: 0,
+            },
+        ];
+        rows[0].text[..9].copy_from_slice(b"{\"k\":\"\xe9\"}");
+        let mut count = 2;
+        let mut type_name: Vec<u16> = "JsonRows".encode_utf16().collect();
+        assert_eq!(
+            unsafe {
+                SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_BINARY,
+                    SQL_SS_TABLE,
+                    2,
+                    0,
+                    type_name.as_mut_ptr().cast(),
+                    SqlLen::try_from(type_name.len() * 2).unwrap(),
+                    &mut count,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { SQLSetStmtAttrW(h.stmt, SQL_SOPT_SS_PARAM_FOCUS, 1usize as SqlPointer, 0) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                SQLSetStmtAttrW(
+                    h.stmt,
+                    SQL_ATTR_PARAM_BIND_TYPE,
+                    size_of::<Row>() as SqlPointer,
+                    0,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe { SQLSetStmtAttrW(h.stmt, SQL_ATTR_PARAMSET_SIZE, 2usize as SqlPointer, 0) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                SQLBindParameter(
+                    h.stmt,
+                    1,
+                    SQL_PARAM_INPUT,
+                    SQL_C_CHAR,
+                    SQL_SS_JSON,
+                    1,
+                    0,
+                    rows[0].text.as_mut_ptr().cast(),
+                    16,
+                    &raw mut rows[0].text_length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                SQLBindParameter(
+                    h.stmt,
+                    2,
+                    SQL_PARAM_INPUT,
+                    SQL_C_SLONG,
+                    SQL_INTEGER,
+                    10,
+                    0,
+                    (&raw mut rows[0].number).cast(),
+                    4,
+                    &raw mut rows[0].number_length,
+                )
+            },
+            SQL_SUCCESS
+        );
+        let mut concise_type = 0;
+        assert_eq!(
+            unsafe {
+                SQLGetDescFieldW(
+                    h.ipd(),
+                    1,
+                    SqlSmallInt::try_from(SQL_DESC_CONCISE_TYPE).unwrap(),
+                    (&raw mut concise_type).cast(),
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(concise_type, SQL_SS_JSON);
+        assert_eq!(
+            unsafe { SQLSetStmtAttrW(h.stmt, SQL_SOPT_SS_PARAM_FOCUS, std::ptr::null_mut(), 0) },
+            SQL_SUCCESS
+        );
+
+        let snapshot = snapshot_bound_params(stmt).unwrap();
+        let mut state = stmt.inner.lock().unwrap();
+        state.bound_params = snapshot.params;
+        let built = unsafe { build_named_params(&mut state, 1, 0, "test") }.unwrap();
+        match mssql_tds::test_client_support::rpc_parameter_value(&built.params[0]).unwrap() {
+            SqlType::Table(_, Some(table)) => assert_eq!(
+                table.rows,
+                vec![
+                    vec![
+                        SqlType::NVarcharMax(Some(SqlString::new(
+                            "{\"k\":\"\u{e9}\"}"
+                                .encode_utf16()
+                                .flat_map(u16::to_le_bytes)
+                                .collect(),
+                            EncodingType::Utf16,
+                        ))),
+                        SqlType::Int(Some(11))
+                    ],
+                    vec![SqlType::NVarcharMax(None), SqlType::Int(Some(22))],
+                ]
+            ),
+            other => panic!("expected JSON table rows, got {other:?}"),
+        }
+        rows[1].text[..9].copy_from_slice(b"{\"k\":\"\xe9\"}");
+        unsafe { (&raw mut rows[1].text_length).write_unaligned(SQL_DATA_AT_EXEC) };
+        let deferred = unsafe { build_named_params(&mut state, 1, 0, "test") }.unwrap();
+        assert_eq!(deferred.dae_params.len(), 4);
+        assert!(
+            deferred
+                .dae_params
+                .iter()
+                .all(|param| param.client_encoding == encoding)
+        );
+        assert!(
+            deferred
+                .dae_params
+                .iter()
+                .any(|param| param.binding.sql_type == SQL_SS_JSON)
+        );
+        let mut dae_params: Vec<_> = deferred
+            .dae_params
+            .into_iter()
+            .map(|param| {
+                let mut param = param.collecting_cell(false);
+                param.set_buffered(true);
+                param
+            })
+            .collect();
+        let mut trailing = DaeParam::unbounded(1, 2usize as SqlPointer, None)
+            .with_binding_types(SQL_C_CHAR, SQL_INTEGER);
+        trailing.set_buffered(true);
+        dae_params.push(trailing);
+        state.dae = Some(
+            crate::handles::stmt::DaeState::new(
+                crate::handles::wire::WireLease::detached_for_test(
+                    mssql_tds::test_client_support::tds_client_from_tokens(Vec::new()),
+                    h.stmt,
+                ),
+                None,
+                None,
+                dae_params,
+            )
+            .with_tvp_row_counts(deferred.tvp_row_counts)
+            .deferred(deferred.params, Some("SELECT ?, ?".into()), 0),
+        );
+        drop(state);
+        let mut token = std::ptr::null_mut();
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        assert_eq!(token, rows[1].text.as_mut_ptr().cast());
+        let mut bytes = *b"{\"k\":\"\xe9\"}";
+        assert_eq!(
+            unsafe {
+                SQLPutData(
+                    h.stmt,
+                    bytes.as_mut_ptr().cast(),
+                    SqlLen::try_from(bytes.len()).unwrap(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(unsafe { SQLParamData(h.stmt, &mut token) }, SQL_NEED_DATA);
+        assert_eq!(token, 2usize as SqlPointer);
+        let mut state = stmt.inner.lock().unwrap();
+        let mut dae = state.dae.take().unwrap();
+        let prebuilt = std::mem::take(&mut dae.prebuilt);
+        let mut cells = std::mem::take(&mut dae.tvp_cells);
+        let (rebuilt, _) = rebuild_deferred_params(
+            &mut state,
+            prebuilt,
+            &[],
+            dae.params(),
+            &mut cells,
+            &dae.tvp_row_counts,
+            &BTreeSet::new(),
+            "test",
+        )
+        .unwrap();
+        let SqlType::Table(_, Some(table)) =
+            mssql_tds::test_client_support::rpc_parameter_value(&rebuilt[0]).unwrap()
+        else {
+            panic!("expected rebuilt JSON table");
+        };
+        let expected = SqlType::NVarcharMax(Some(SqlString::new(
+            "{\"k\":\"\u{e9}\"}"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+            EncodingType::Utf16,
+        )));
+        assert_eq!(table.rows[0][0], expected);
+        assert_eq!(table.rows[1][0], expected);
     }
 
     #[test]

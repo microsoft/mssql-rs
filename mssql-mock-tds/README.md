@@ -111,7 +111,12 @@ The registry includes `SELECT 1` and `SELECT CAST(1 AS BIGINT), 2, 3` by default
 Registering the same query again replaces its response.
 
 Use `QueryResponse::with_delay` with `TM_BEGIN_DELAY_KEY`, `TM_COMMIT_DELAY_KEY`,
-or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses. `ATTENTION_DELAY_KEY`
+or `TM_ROLLBACK_DELAY_KEY` to delay transaction responses.
+`TM_BEGIN_COMPLETION_DELAY_KEY` sends a BEGIN's transaction `ENVCHANGE` at once
+and holds back its DONE, so a timeout or cancellation lands after the
+transaction began. `TM_COMMIT_ERROR_KEY` makes a commit fail with error 3902,
+and the `info_tokens` of a response registered under `TM_INFO_KEY` precede
+every transaction response. `ATTENTION_DELAY_KEY`
 delays cancellation acknowledgements, including those interrupting a delayed
 query, so tests can exercise unresponsive-peer cleanup.
 
@@ -244,10 +249,18 @@ login, unmatched RPCs, and transaction-begin replies respectively.
 set's metadata. `set_data_classification_ack` (`DataClassificationAck`) controls
 how Login7's Data Classification request is acknowledged; with
 `set_session_recovery` and `close_connection_after`, tests can drive session
-recovery. `set_reset_connection_ack(true)` acknowledges RESETCONNECTION
-on SQL batch, RPC, and transaction-manager requests before their response
-tokens, including delayed transaction-begin replies. It is off by default
-so tests can still model a server that omits the acknowledgement.
+recovery. A request carrying `RESETCONNECTION` on SQL batch, RPC, or
+transaction-manager requests is acknowledged with its `ENVCHANGE` (type 18)
+before its response tokens (including delayed transaction-begin replies) by
+default; call `set_reset_connection_ack(false)` to model a server that omits
+the acknowledgement. `set_database_change` and `set_language_change` prefix a
+SQL batch's answer with a Database or Language `ENVCHANGE` whether or not the
+batch is registered; `set_update_count` answers a SQL batch with a final
+`DONE_COUNT` reporting updated rows while still honoring any delay on an empty
+registered response, env changes, and `close_connection_after` (rejecting
+registered responses that carry columns, rows, info tokens, errors, or metadata).
+Registering a query clears its per-query settings,
+so call these setters after `register`.
 
 ## Current limitations
 
@@ -257,9 +270,9 @@ so tests can still model a server that omits the acknowledgement.
 | Unregistered requests | Unmatched SQL batches and RPCs return an empty DONE response, not an unknown-query error. Register expected responses explicitly. |
 | RPC | Matches registered text as uppercase UTF-16LE bytes within the raw request; send uppercase SQL on this path. No general parameter decoder, stored-procedure execution, or cursor engine. |
 | Transactions | Begin/commit/rollback messages are acknowledged; a commit or rollback with `fBeginXact` also begins the next transaction. Requests are recorded in `ConnectionInfo::transaction_manager_requests`. Isolation and data changes are not enforced. |
-| Session reset | An opted-in RESETCONNECTION acknowledgement models the protocol response only; no session state is actually reset. |
-| Types and metadata | Only the types above are exposed; metadata is simplified, not a full SQL Server schema model. |
-| Packet sizes | Responses are not fragmented. Keep each complete response within the advertised 4096-byte packet size, including the 8-byte header and all tokens; clients such as `TdsClient` reject larger packets. An enabled reset acknowledgement adds six bytes; expansion beyond this limit is rejected before sending. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
+| Session reset | `RESETCONNECTION` acknowledgement models the protocol response only; no session state is actually reset. |
+| Types and metadata | Only the types above are exposed, and every column is reported as nullable; metadata is simplified, not a full SQL Server schema model. |
+| Packet sizes | Responses are fragmented across the advertised 4096-byte TDS packets, including when prepending `RESETCONNECTION` or `ENVCHANGE` tokens. A client packet whose header Length is longer than 4096 bytes, or shorter than the 8-byte header, closes the connection. SQL batch requests spanning several packets are reassembled before matching; other multi-packet requests are not. |
 | Authentication | Login flows and token inspection are test aids, not credential verification. |
 | TLS redirection | CLI redirection is ignored in TLS modes; public constructors do not combine TLS with redirection. |
 
@@ -290,7 +303,7 @@ Potential extensions, not a committed release roadmap:
 - Additional SQL types and NULL encodings, including decimal and date/time.
 - SQL-aware query matching and general RPC parameter decoding.
 - Transaction and cursor simulation beyond protocol acknowledgements.
-- Multi-packet response encoding and TLS-enabled redirection.
+- TLS-enabled redirection.
 
 See the [API reference](https://docs.rs/mssql-mock-tds) for response types,
 TLS constructors, and test controls.
