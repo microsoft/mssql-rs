@@ -11,7 +11,7 @@ use crate::api::odbc_types::{
 use crate::api::sqlstate::{ERR_STATEMENT_NOT_PREPARED, post_diag};
 use crate::api::util::write_if_some;
 use crate::error::free_errors;
-use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
+use crate::handles::stmt::{STMT_STATE_EXEC_CONTEXT, STMT_STATE_PREPARED};
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
 /// Returns the number of columns in the current result set metadata.
@@ -65,6 +65,12 @@ fn sql_num_result_cols_safe(stmt: &StmtHandle, column_count_ptr: *mut SqlSmallIn
     free_errors(&mut stmt_state);
 
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
+        if stmt_state.has_state(STMT_STATE_PREPARED)
+            && let Some(column_count) = stmt_state.ended_batch_columns
+        {
+            unsafe { write_if_some(column_count_ptr, column_count) };
+            return SQL_SUCCESS;
+        }
         let diag = super::ird::missing_result_diag(&stmt_state, ERR_STATEMENT_NOT_PREPARED);
         post_diag(&mut stmt_state, diag);
         return SQL_ERROR;

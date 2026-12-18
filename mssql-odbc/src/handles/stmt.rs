@@ -723,6 +723,16 @@ pub(crate) struct StmtState {
     /// one per result set begun. msodbcsql holds the final value once the batch
     /// is exhausted rather than advancing past it.
     pub(crate) current_command: SqlULen,
+    /// Column count of this execution's first row-returning result set. It
+    /// stands in for the server description msodbcsql's `GetIRDField` gives a
+    /// prepared statement without a result (`GetServerMetadata`,
+    /// `sqlcdesc.cpp:6046-6055`), which this driver does not request (AB#52131).
+    pub(crate) first_row_set_columns: Option<SqlSmallInt>,
+    /// What `SQLNumResultCols` reports for a prepared statement after
+    /// `SQLMoreResults` ended its batch: msodbcsql keeps the prepared
+    /// description there (`KEEP_PREPARED_INFO`, `sqlcresl.cpp:221-231`).
+    /// Cleared when the statement is prepared or executed again.
+    pub(crate) ended_batch_columns: Option<SqlSmallInt>,
 }
 
 /// Statement attributes msodbcsql stores and round-trips without acting on,
@@ -2044,6 +2054,10 @@ impl StmtState {
     /// a new execution goes through [`Self::begin_batch`] instead, so that the
     /// command ordinal restarts rather than climbing across executions.
     pub(crate) fn begin_result_set(&mut self, metadata: Vec<ColumnMetadata>) {
+        if self.first_row_set_columns.is_none() && !metadata.is_empty() {
+            self.first_row_set_columns =
+                Some(SqlSmallInt::try_from(metadata.len()).unwrap_or(SqlSmallInt::MAX));
+        }
         self.column_metadata = metadata;
         self.result_generation = self.result_generation.wrapping_add(1);
         self.refresh_metadata_caches();
@@ -2078,6 +2092,8 @@ impl StmtState {
     /// query reports 1 again rather than continuing to climb.
     pub(crate) fn begin_batch(&mut self, metadata: Vec<ColumnMetadata>) {
         self.current_command = 0;
+        self.first_row_set_columns = None;
+        self.ended_batch_columns = None;
         self.begin_result_set(metadata);
     }
 
@@ -2618,6 +2634,8 @@ impl StmtHandle {
                 qn_msgtext: String::new(),
                 qn_options: String::new(),
                 current_command: 0,
+                first_row_set_columns: None,
+                ended_batch_columns: None,
             }),
         }
     }

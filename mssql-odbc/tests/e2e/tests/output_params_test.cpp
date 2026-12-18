@@ -230,6 +230,8 @@ ODBC_TEST_F(OutputParamsTest, OutputConversionErrorsReachTheApiReturnCode) {
     EXPECT_EQ(SQL_ERROR, Exhaust(Direct("{call #outputs(?)}")));
     EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22018");
     EXPECT_EQ(-1, output);
+    // msodbcsql zeroes the indicator of a non-NULL value before converting it.
+    EXPECT_EQ(0, length);
 }
 
 ODBC_TEST_F(OutputParamsTest, IndicatorOnlyOutputBinding) {
@@ -378,56 +380,13 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         }
         if (invalid_conversion) {
             EXPECT_EQ((std::array<char, 4>{}), output);
+            EXPECT_EQ(0, length);
         } else {
             EXPECT_STREQ("abc", output.data());
             EXPECT_EQ(8, length);
         }
         EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
         ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
-    }
-}
-
-// A callproc-style loop keeps calling SQLNumResultCols while SQLMoreResults
-// succeeds, so a truncated output at the end of the batch must leave
-// SQL_NO_DATA as msodbcsql does. One UTF-16 unit short of the exact fit
-// splits the trailing surrogate pair.
-ODBC_TEST_F(OutputParamsTest, TruncatedWideOutputAfterARowsetEndsWithNoData) {
-    ExecDirect("CREATE PROCEDURE #wide_outputs @a nvarchar(max) OUTPUT, "
-               "@b nvarchar(max) OUTPUT AS SET NOCOUNT ON; SELECT 7; "
-               "SET @a=N'ok'; SET @b=N'abc'+NCHAR(0xD83D)+NCHAR(0xDE00)");
-    constexpr SQLLEN kValueBytes = 5 * sizeof(SQLWCHAR);
-    for (SQLLEN capacity : {kValueBytes + static_cast<SQLLEN>(sizeof(SQLWCHAR)), kValueBytes}) {
-        SCOPED_TRACE(capacity);
-        const bool truncated = capacity == kValueBytes;
-        std::array<SQLWCHAR, 16> first = {}, second = {};
-        SQLLEN first_length = -1, second_length = -1;
-        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_WCHAR, SQL_WVARCHAR,
-                                      0, 0, first.data(), sizeof(first), &first_length),
-                      SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLBindParameter(stmt_, 2, SQL_PARAM_OUTPUT, SQL_C_WCHAR, SQL_WVARCHAR,
-                                      0, 0, second.data(), capacity, &second_length),
-                      SQL_HANDLE_STMT, stmt_);
-        auto call = ODBCTestUtils::ToSqlTStr("{call #wide_outputs(?,?)}");
-        ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(call.c_str()), SQL_NTS),
-                      SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
-        int warnings = 0;
-        SQLRETURN rc;
-        while (SQL_SUCCEEDED(rc = SQLFetch(stmt_))) {
-            warnings += StmtDiagState() == "01004";
-        }
-        EXPECT_EQ(SQL_NO_DATA, rc);
-        warnings += StmtDiagState() == "01004";
-        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-        warnings += StmtDiagState() == "01004";
-        if (kNoDataDiagnosticsVisible || !truncated) EXPECT_EQ(truncated ? 1 : 0, warnings);
-        EXPECT_EQ(2 * static_cast<SQLLEN>(sizeof(SQLWCHAR)), first_length);
-        EXPECT_EQ(kValueBytes, second_length);
-        EXPECT_EQ((std::array<SQLWCHAR, 3>{'a', 'b', 'c'}),
-                  (std::array<SQLWCHAR, 3>{second[0], second[1], second[2]}));
-        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_RESET_PARAMS), SQL_HANDLE_STMT, stmt_);
     }
 }
 

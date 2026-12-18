@@ -73,7 +73,8 @@
 //  32b. Time2ArrayStridesByItsStructSize          - the sibling C type
 //  33.  ProcedureArrayDeliversEveryResultSet      - two rowsets per set
 //  34.  RowReturningArraySkipsIgnoredSets         - no phantom results
-//  35.  RowReturningArrayContinuesAfterASetError  - errors remain per set
+//  35.  RowReturningArrayContinuesAfterASetError  - errors remain per set; a last-set
+//       error ends the batch with SQL_NO_DATA
 //  36.  RowReturningArrayWithoutStatusReportsErrors - no lost next rowset
 //  37.  RowReturningArrayDrainsPartialLobOnAdvance - streaming cleanup
 //  38.  RowReturningArrayTimeoutDuringNavigation - cancel and reuse
@@ -2627,6 +2628,26 @@ ODBC_TEST_F_MODES(ParamArrayTest, RowReturningArrayContinuesAfterASetError,
     EXPECT_EQ(SQL_PARAM_SUCCESS, status[0]);
     EXPECT_EQ(SQL_PARAM_ERROR, status[1]);
     EXPECT_EQ(SQL_PARAM_SUCCESS, status[2]);
+
+    // A failure in the last set is read by the SQLMoreResults that ends the
+    // batch, which keeps SQL_NO_DATA as msodbcsql 18.7 does.
+    ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    values[1] = 3;
+    values[2] = 2;
+    status[0] = status[1] = status[2] = 0xFFFF;
+    processed = 0;
+    ASSERT_EQ(SQL_SUCCESS, SQLExecute(stmt_));
+    FetchIntResult(1);
+    ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+    FetchIntResult(3);
+    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+#ifdef _WIN32
+    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "42000");
+#endif
+    EXPECT_EQ(3u, processed);
+    EXPECT_EQ(SQL_PARAM_SUCCESS, status[0]);
+    EXPECT_EQ(SQL_PARAM_SUCCESS, status[1]);
+    EXPECT_EQ(SQL_PARAM_ERROR, status[2]);
     EXPECT_EQ(1, ScalarInt("SELECT 1"));
 }
 

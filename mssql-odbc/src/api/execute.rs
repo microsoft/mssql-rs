@@ -1531,6 +1531,7 @@ fn stage_execution_claimed(
         let query_timeout = stmt_state.query_timeout;
         stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
         stmt_state.clear_result_metadata();
+        stmt_state.ended_batch_columns = None;
         stmt_state.reset_row_stream();
         stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
         stmt_state.pending_row_counts.clear();
@@ -1576,6 +1577,7 @@ fn stage_execution_claimed(
     let query_timeout = stmt_state.query_timeout;
     stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
     stmt_state.clear_result_metadata();
+    stmt_state.ended_batch_columns = None;
     stmt_state.reset_row_stream();
     stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
     stmt_state.pending_row_counts.clear();

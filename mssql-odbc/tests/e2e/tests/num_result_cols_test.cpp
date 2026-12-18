@@ -7,7 +7,8 @@
 //   3. SelectReturnsProjectedColumnCount   - SELECT with 3 cols → colCount = 3
 //   4. DmlReturnsZeroColumns               - CREATE/INSERT → colCount = 0
 //   5. NullOutPtrIsTolerated               - null ColumnCountPtr → SQL_SUCCESS
-//   6. MultiStatementBatchReportsFirstResultSet - SELECT 1; SELECT 1,2,3 → colCount = 1
+//   6. MultiStatementBatchReportsFirstResultSet - SELECT 1; SELECT 1,2,3 → colCount = 1,
+//      also once SQLMoreResults ends the prepared batch
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -92,4 +93,18 @@ ODBC_TEST_F_MODES(NumResultColsLiveTest, MultiStatementBatchReportsFirstResultSe
     EXPECT_EQ(1, colCount);
 
     SQLCloseCursor(stmt_);
+
+    // Once SQLMoreResults ends a prepared batch, msodbcsql answers from the
+    // prepared description (sqlcdesc.cpp GetIRDField): the first result set.
+    auto batch = ODBCTestUtils::ToSqlTStr("SELECT 1 AS a; SELECT 1 AS a, 2 AS b, 3 AS c");
+    ASSERT_SQL_OK(SQLPrepare(stmt_, const_cast<SQLTCHAR*>(batch.c_str()), SQL_NTS),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLExecute(stmt_), SQL_HANDLE_STMT, stmt_);
+    ASSERT_EQ(SQL_SUCCESS, SQLMoreResults(stmt_));
+    ASSERT_SQL_OK(SQLNumResultCols(stmt_, &colCount), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(3, colCount);
+    ASSERT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+    colCount = -1;
+    ASSERT_SQL_OK(SQLNumResultCols(stmt_, &colCount), SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(1, colCount);
 }

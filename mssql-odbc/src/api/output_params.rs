@@ -22,6 +22,7 @@ use crate::api::odbc_types::{
     SQL_SUCCESS_WITH_INFO, SqlReturn,
 };
 use crate::api::sqlstate::{ERR_INVALID_STRING_OR_BUFFER_LENGTH, post_diag};
+use crate::api::util::write_if_some;
 use crate::conversion::fetch_convert::TextOutput;
 use crate::handles::stmt::{ColumnBinding, StmtState};
 use crate::params::{BoundParam, ParamSnapshot};
@@ -144,7 +145,14 @@ unsafe fn write_value(param: &BoundParam, value: &ColumnValues, output: TextOutp
         strlen_or_ind_ptr: param.strlen_or_ind_ptr,
         octet_length_ptr: param.octet_length_ptr,
     };
-    unsafe { deliver_bound_value(&binding, value, output) }
+    let outcome = unsafe { deliver_bound_value(&binding, value, output) };
+    // msodbcsql's `InternalGetColData` zeroes the indicator of a non-NULL value
+    // before converting it (`odbc/sqlcdata.h:532`), so a failed conversion
+    // leaves 0: measured on 18.07.0001 for `22018` and `22003`.
+    if matches!(outcome, RowOutcome::Error(_)) && !matches!(value, ColumnValues::Null) {
+        unsafe { write_if_some(param.strlen_or_ind_ptr, 0) };
+    }
+    outcome
 }
 
 #[cfg(test)]

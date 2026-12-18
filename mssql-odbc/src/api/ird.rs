@@ -83,7 +83,8 @@ pub(super) fn populate_ird(
 /// `HY010` in msodbcsql, but this driver does not implement them yet, so both
 /// keep it:
 /// - A prepared statement is answered from cached or server-described
-///   metadata, or as a result without columns (AB#52131).
+///   metadata, or as a result without columns (AB#52131). `SQLNumResultCols`
+///   already answers after `SQLMoreResults` ends the batch (`end_batch`).
 /// - A call made while another thread executes the statement waits on
 ///   `csStmt` and describes the new result (AB#52134). Driver Managers
 ///   serialize same-handle calls, so only a directly loaded driver sees this.

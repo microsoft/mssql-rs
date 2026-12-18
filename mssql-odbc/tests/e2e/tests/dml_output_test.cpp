@@ -61,7 +61,6 @@ protected:
     void NoCountKeepsImmediateDelivery();
     void ConversionErrorIsReportedOnceAfterTheCount();
     void TruncationWarningIsReportedOnceAfterTheCount();
-    void TruncationAfterTheLastCountEndsWithNoData();
     void ResetBindingsDiscardsPendingOutput();
     void RebindingRedirectsPendingOutput();
 
@@ -140,23 +139,42 @@ void DmlOutputTest::NoCountKeepsImmediateDelivery() {
     EXPECT_EQ(sizeof(SQLINTEGER), status_length);
 }
 
+// The batch ends after the count, so the output's error or truncation warning
+// comes with the terminal SQLMoreResults; a warning keeps SQL_NO_DATA there.
 void DmlOutputTest::ConversionErrorIsReportedOnceAfterTheCount() {
     Procedure("@v varchar(8) OUTPUT AS SET NOCOUNT OFF; "
-              "UPDATE #dml_output SET v=1; SET @v='invalid'");
-    SQLINTEGER output = -1;
-    SQLLEN length = -1;
-    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_SLONG,
-                                  SQL_VARCHAR, 8, 0, &output, 0, &length),
-                  SQL_HANDLE_STMT, stmt_);
-    ASSERT_EQ(SQL_SUCCESS, Call());
-    NoDiagnostics();
-    Count(2);
-    EXPECT_EQ(-1, output);
-    EXPECT_EQ(-1, length);
-    ASSERT_EQ(SQL_ERROR, SQLMoreResults(stmt_));
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22018");
-    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-    NoDiagnostics();
+              "UPDATE #dml_output SET v=1; SET @v='abcdefgh'");
+    for (bool truncated : {false, true}) {
+        SCOPED_TRACE(truncated);
+        SQLCHAR output[4] = "old";
+        SQLLEN length = -1;
+        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT,
+                                      truncated ? SQL_C_CHAR : SQL_C_SLONG, SQL_VARCHAR,
+                                      8, 0, output, sizeof(output), &length),
+                      SQL_HANDLE_STMT, stmt_);
+        ASSERT_EQ(SQL_SUCCESS, Call());
+        NoDiagnostics();
+        Count(2);
+        EXPECT_STREQ("old", reinterpret_cast<const char*>(output));
+        EXPECT_EQ(-1, length);
+        if (truncated) {
+            ASSERT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+#ifdef _WIN32
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+#endif
+            EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
+            EXPECT_EQ(8, length);
+        } else {
+            ASSERT_EQ(SQL_ERROR, SQLMoreResults(stmt_));
+            EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "22018");
+            EXPECT_STREQ("old", reinterpret_cast<const char*>(output));
+            // msodbcsql zeroes the indicator of a non-NULL value before converting it.
+            EXPECT_EQ(0, length);
+        }
+        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+        NoDiagnostics();
+        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+    }
 }
 
 void DmlOutputTest::TruncationWarningIsReportedOnceAfterTheCount() {
@@ -211,28 +229,6 @@ void DmlOutputTest::TruncationWarningIsReportedOnceAfterTheCount() {
     EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
     NoDiagnostics();
     EXPECT_EQ('x', output[0]);
-}
-
-void DmlOutputTest::TruncationAfterTheLastCountEndsWithNoData() {
-    Procedure("@v varchar(8) OUTPUT AS SET NOCOUNT OFF; "
-              "UPDATE #dml_output SET v=1; SET @v='abcdefgh'");
-    SQLCHAR output[4] = "old";
-    SQLLEN length = -1;
-    ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT, SQL_C_CHAR,
-                                  SQL_VARCHAR, 8, 0, output, sizeof(output), &length),
-                  SQL_HANDLE_STMT, stmt_);
-    ASSERT_EQ(SQL_SUCCESS, Call());
-    Count(2);
-    EXPECT_EQ(-1, length);
-    // msodbcsql reports the warning but no further result.
-    ASSERT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-#ifdef _WIN32
-    EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
-#endif
-    EXPECT_STREQ("abc", reinterpret_cast<const char*>(output));
-    EXPECT_EQ(8, length);
-    EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-    NoDiagnostics();
 }
 
 void DmlOutputTest::ResetBindingsDiscardsPendingOutput() {
@@ -305,14 +301,6 @@ ODBC_TEST_F(DmlOutputDirectTest, TruncationWarningIsReportedOnceAfterTheCount) {
 
 ODBC_TEST_F(DmlOutputPreparedTest, TruncationWarningIsReportedOnceAfterTheCount) {
     TruncationWarningIsReportedOnceAfterTheCount();
-}
-
-ODBC_TEST_F(DmlOutputDirectTest, TruncationAfterTheLastCountEndsWithNoData) {
-    TruncationAfterTheLastCountEndsWithNoData();
-}
-
-ODBC_TEST_F(DmlOutputPreparedTest, TruncationAfterTheLastCountEndsWithNoData) {
-    TruncationAfterTheLastCountEndsWithNoData();
 }
 
 ODBC_TEST_F(DmlOutputDirectTest, ResetBindingsDiscardsPendingOutput) {
