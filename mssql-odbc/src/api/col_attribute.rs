@@ -41,9 +41,9 @@ use crate::error::free_errors;
 use crate::handles::stmt::STMT_STATE_EXEC_CONTEXT;
 use crate::handles::{HandleType, StmtHandle, handle_from_raw};
 
-/// The current result's column metadata, as both `SQLColAttribute` and the
-/// IRD report it. Taken when the result's COLMETADATA has just been read, which
-/// is when msodbcsql records the same value.
+/// The current result's column metadata, as `SQLColAttribute` reports it.
+/// Taken when the result's COLMETADATA has just been read, which is when
+/// msodbcsql records the same value.
 pub(super) fn result_metadata(client: &TdsClient) -> Vec<ColumnMetadata> {
     let mut metadata = client.get_metadata().clone();
     report_connection_case_sensitivity(&mut metadata, client.case_sensitive_collation_seen());
