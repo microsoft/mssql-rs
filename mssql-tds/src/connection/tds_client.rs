@@ -68,7 +68,10 @@ mod rows;
 mod stored_procedure;
 mod streamed;
 mod streamed_tvp;
+mod sync_spike;
 mod transactions;
+
+pub use sync_spike::SyncExec;
 
 /// Prefix for the synthetic parameter names given to positional stored-procedure
 /// parameters when building the `sp_describe_parameter_encryption` request.

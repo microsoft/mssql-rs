@@ -128,6 +128,7 @@ fn release(runtime: Runtime, policy: ReleasePolicy) {
         // this arm: the process is alive by construction.
         ReleasePolicy::Join => {
             debug!("SharedRuntime: joining runtime threads");
+            report_block_on_calls();
             drop(runtime)
         }
         // Deliberately silent, and it must stay that way. This arm runs once
@@ -194,6 +195,8 @@ impl SharedRuntime {
     /// generator mutex, an RNG swap and the blocking-region guard), Tokio's
     /// parker and the per-poll coop budget.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        BLOCK_ON_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::trace!(future = std::any::type_name::<F>(), "block_on");
         let direct = !tokio_block_on_requested();
         // Box a large future before it moves again, as Tokio does, so this shim
         // adds no second large copy to the caller's stack: the nested recovery
@@ -220,6 +223,27 @@ impl SharedRuntime {
 fn tokio_block_on_requested() -> bool {
     static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REQUESTED.get_or_init(|| std::env::var_os("MSSQLODBC_TOKIO_BLOCK_ON").is_some())
+}
+
+/// EXPERIMENT (sync spike): whether the single-packet execute paths run
+/// without polling a future; `MSSQLODBC_NO_SYNC_SPIKE` turns them off.
+pub(crate) fn sync_spike_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MSSQLODBC_NO_SYNC_SPIKE").is_none())
+}
+
+/// EXPERIMENT (sync spike): every `SharedRuntime::block_on` in the process,
+/// printed when a runtime is released if `MSSQLODBC_REPORT_BLOCK_ON` is set,
+/// to count the futures a timed workload still polls.
+static BLOCK_ON_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn report_block_on_calls() {
+    if std::env::var_os("MSSQLODBC_REPORT_BLOCK_ON").is_some() {
+        eprintln!(
+            "[mssql-odbc] block_on calls: {}",
+            BLOCK_ON_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+        );
+    }
 }
 
 /// A per-thread park loop: the waker sets `woken` before unparking, and the

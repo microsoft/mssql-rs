@@ -8,6 +8,7 @@ use tracing::{debug, error};
 
 use std::time::Instant;
 
+use super::exec_common::SpikeOutcome;
 use mssql_tds::connection::tds_client::{
     ExecuteOptions, PreparedBatchResult, PreparedBatchRowResult, PreparedStatement, ResultSet,
     StatementId, StreamedParamStatus,
@@ -350,16 +351,33 @@ fn sql_execute_operation(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlR
             // including any reconnect charged above; `0` means unlimited, matching
             // the ODBC default.
             let pending = super::ird::clear_for_send(stmt, &client);
-            let exec_result = dbc.runtime.block_on(
-                client.execute_prepared(
-                    &mut prepared.stmt,
-                    named_params,
-                    &mut orphaned,
-                    ExecuteOptions::new()
-                        .timeout_secs(query_timeout)
-                        .cancel(&cancel_handle),
+            let options = ExecuteOptions::new()
+                .timeout_secs(query_timeout)
+                .cancel(&cancel_handle);
+            // An orphan is released only by a re-prepare, which the sync spike never sends.
+            let mut named_params = named_params;
+            let attempt = match orphaned {
+                None => super::exec_common::try_prepared_spike(
+                    &mut client,
+                    &prepared.stmt,
+                    &mut named_params,
+                    &options,
                 ),
-            );
+                Some(_) => SpikeOutcome::NotStarted,
+            };
+            let exec_result = match attempt {
+                SpikeOutcome::Done(result) => result.map_err(|error| *error),
+                SpikeOutcome::Sent => super::exec_common::finish_spike_send(dbc, &mut client),
+                SpikeOutcome::NotStarted => dbc
+                    .runtime
+                    .block_on(client.execute_prepared(
+                        &mut prepared.stmt,
+                        named_params,
+                        &mut orphaned,
+                        options,
+                    ))
+                    .map(|_| ()),
+            };
 
             // Write the statement back along with any orphan that was not consumed
             // because execution failed before the prepexec send boundary. The fresh
