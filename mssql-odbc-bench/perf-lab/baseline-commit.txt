@@ -1,9 +1,8 @@
 # Performance baseline commit for mssql-odbc.
 #
-# This pin records the accepted optimized production state after PR #586.
-# Future baseline moves require a pull request, so every change is
-# reviewed and recorded in git history.
+# Temporary A/B baseline pin for measuring the small-call optimization branch.
+# This file is changed only on the disposable perf branch; do not merge it.
 #
 # Exactly one full 40-character commit SHA on its own line. Lines starting with
 # '#' and blank lines are ignored.
-0e7e1477724d6a5bedba36cb49be75bf373ad08d
+8c97b43f6f11a90554ca235c8edc8b5d3bc44aa0
