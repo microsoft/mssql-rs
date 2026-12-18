@@ -276,9 +276,11 @@ the clone script to follow main locally. Use the logged HEAD as the pin to
 reproduce a specific CI run.
 A source pin does not freeze container tags or package indexes.
 
-Python test failures in both cross-repo jobs block PR validation against the pin.
-In non-PR CI they report warnings and mark the test step `SucceededWithIssues`,
-without blocking the pipeline. Per-file crashes and timeouts reported as test
+SQL-backed Python test failures in the cross-repo ODBC job block PR validation
+against the pin. The hosted macOS job checks build, install, and runtime setup
+instead. In non-PR CI, SQL-backed test failures in either job report warnings and
+mark the test step `SucceededWithIssues` without blocking the pipeline.
+Per-file crashes and timeouts reported as test
 failures by the ODBC runner follow the same policy. Checkout, build, and
 test-harness failures remain blocking in both modes. JUnit results are still
 published, including failed tests.

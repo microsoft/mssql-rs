@@ -1843,7 +1843,14 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
     assert [phase["phase"] for phase in phases] == ["request", "connect", "teardown"]
     assert phases[1]["sqlInstanceId"] == host["instanceId"]
     tests = next(step for step in steps if step.get("displayName") == "Run mssql-python tests")
-    assert phases[1]["connectCondition"] == tests["condition"]
+    ready = "eq(variables['mssqlPythonReady'], 'true')"
+    assert phases[1]["connectCondition"] == tests["condition"] == f"and(succeeded(), {ready})"
+    results = next(step for step in steps if step.get("displayName") == "Publish mssql-python macOS test results")
+    assert results["task"] == "PublishTestResults@2"
+    assert results["condition"] == f"and(succeededOrFailed(), {ready})"
+    assert results["inputs"]["testResultsFiles"] == "**/pytest-mssql-python-macos-results.xml"
+    assert results["inputs"]["failTaskOnMissingResultsFile"] is True
+    assert steps.index(tests) < steps.index(results)
     for phase in phases:
         assert phase["sentinelName"] == consumer["sentinel"] == signer["consumerSentinel"]
         assert phase["clientId"] == signer["clientId"]
@@ -1877,7 +1884,9 @@ def test_aces_sql_endpoint_step_covers_discovery_and_credential_waits():
     endpoint = next(step for step in steps if step["script"] == "bash .pipeline/scripts/sql-host/poll-for-endpoint.sh")
     script = (_ROOT / ".pipeline" / "scripts" / "sql-host" / "poll-for-endpoint.sh").read_text(encoding="utf-8")
     credential_default = re.search(r"\$\{CREDENTIAL_WAIT_SECONDS:-(\d+)\}", script)[1]
-    wait = int(endpoint["env"]["MAX_WAIT_SECONDS"]) + int(endpoint["env"].get("CREDENTIAL_WAIT_SECONDS", credential_default))
+    discovery = int(endpoint["env"]["MAX_WAIT_SECONDS"])
+    assert discovery >= 3300
+    wait = discovery + int(endpoint["env"].get("CREDENTIAL_WAIT_SECONDS", credential_default))
     assert endpoint["timeoutInMinutes"] * 60 > wait
 
 
@@ -2509,14 +2518,35 @@ def test_background_step_wait_requires_a_started_command(tmp_path):
 
 
 def test_mssql_python_macos_pr_path_builds_and_verifies_without_sql():
+    stage = next(
+        stage for stage in load_template("validation-stages.yml")["stages"]
+        if stage["stage"] == "Build_mssql_python"
+    )
+    job = next(job for job in stage["jobs"] if job.get("job") == "Build_mssql_python_MacOS")
+    [caller] = job["steps"]
+    assert caller["template"] == "test-mssql-python-macos-template.yml"
+    image = job["pool"][_ELSE]["vmImage"]
+    architecture = "arm64" if image.lower().endswith("-arm64") else "x64"
+    assert caller[_ELSE]["parameters"] == {"pythonArchitecture": architecture}
     steps = _macos_branch(
-        load_template("test-mssql-python-macos-template.yml")["steps"], _PYTHON_REMOTE, False
+        load_template(caller["template"])["steps"], _PYTHON_REMOTE, False
     )
     named = {step["displayName"]: step for step in steps if "displayName" in step}
     build = named["Build ddbc_bindings and mssql-py-core"]
     install = named["Install mssql-python packages"]
     smoke = named["Verify installed mssql-python runtime"]
-    order = [steps.index(step) for step in (build, install, smoke)]
+    python = named["Use Python 3.13 on macOS"]
+    odbc = named["Install unixODBC"]
+    rust = named["Ensure pinned Rust toolchain"]
+    assert python["task"] == "UsePythonVersion@0"
+    assert python["inputs"] == {
+        "versionSpec": "3.13",
+        "architecture": "${{ parameters.pythonArchitecture }}",
+        "addToPath": True,
+    }
+    assert odbc["script"] == "bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc"
+    assert rust["script"] == 'bash .pipeline/scripts/ensure-rust-toolchain.sh "$PWD"'
+    order = [steps.index(step) for step in (python, odbc, rust, build, install, smoke)]
     assert order == sorted(order)
     assert not any(step.get("template") == "sql-setup-template.yml" for step in steps)
     assert not any(step.get("template") == "generate-sql-password-template.yml" for step in steps)
@@ -2968,14 +2998,33 @@ def test_python_pipeline_test_exit_codes(tmp_path, template, display_name, comma
         steps = _macos_branch(steps, _PYTHON_REMOTE, remote)
     step = next(step for step in steps if step.get("displayName") == display_name)
     script = step["script"].replace("$(Build.SourcesDirectory)", "/source workspace")
+    setup = ""
+    probe = ""
     if "macos" in template:
-        assert step["env"]["MSSQL_PYTHON_BIN"] == "$(ACES_PYTHON)"
+        values = {
+            "$(ACES_PYTHON)": "aces_python",
+            "$(DB_HOST)": "192.0.2.10",
+            "$(DB_PORT)": "15433",
+            "$(SQL_PASSWORD)": tmp_path.name,
+        }
+        setup = "export DB_HOST='192.0.2.10'\n" + "".join(
+            f"export {key}='{values[step['env'][key]]}'\n"
+            for key in ("MSSQL_PYTHON_BIN", "REMOTE_SQL_HOST", "REMOTE_SQL_PORT", "SQL_PASSWORD")
+        )
+        probe = (
+            'bash -c \'test "$DB_HOST" = "192.0.2.10,15433" && '
+            'test "$SQL_SERVER" = "192.0.2.10,15433" && '
+            'test "$DB_CONNECTION_STRING" = '
+            '"Server=tcp:192.0.2.10,15433;Database=master;Uid=sa;Pwd=$SQL_PASSWORD;TrustServerCertificate=yes"\' '
+            '|| return 98; '
+        )
     script = re.sub(r"\$\{\{.*?\}\}", "10m", script)
     script_path = tmp_path / "run-step.sh"
     script_path.write_text(
-        f"BUILD_REASON='{reason}'\nMSSQL_PYTHON_BIN={'aces_python' if remote else 'python'}\n"
+        f"BUILD_REASON='{reason}'\nMSSQL_PYTHON_BIN=python\n"
+        f"{setup}"
         "pytest() { echo 'stale pytest launcher'; return 88; }\n"
-        f"{command}() {{ printf '<%s>' \"$@\"; printf '\\n'; return {exit_code}; }}\n{script}",
+        f"{command}() {{ {probe}printf '<%s>' \"$@\"; printf '\\n'; return {exit_code}; }}\n{script}",
         encoding="utf-8", newline="\n",
     )
     result = subprocess.run(
