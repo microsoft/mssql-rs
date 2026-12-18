@@ -3,12 +3,15 @@
 
 //! Socket read-ahead beneath TLS.
 //!
-//! OpenSSL (via native-tls) reads each TLS record as a 5-byte header read
-//! followed by a body read, so every response costs at least two `recv`
-//! syscalls. Buffering here lets one `recv` serve both. The wrapper sits
-//! inside [`ExtractableStream`](super::extractable_stream::ExtractableStream),
-//! so buffered bytes travel with the stream when "Login Only" encryption
-//! reclaims it.
+//! OpenSSL (via native-tls) reads the 5-byte TLS record header and body
+//! separately. Read-ahead can serve both from one `recv`.
+//!
+//! Strict TDS 8.0 installs the wrapper directly under TLS. The negotiated
+//! TDS 7.4 upgrade installs it inside
+//! [`ExtractableStream`](super::extractable_stream::ExtractableStream), so
+//! unread bytes stay with the stream when login-only TLS is removed.
+//! After the handshake, Schannel-direct requests at least a full record's
+//! worth of space, bypassing read-ahead once its buffer is empty.
 
 use crate::connection::transport::network_transport::Stream;
 use std::io::Error;

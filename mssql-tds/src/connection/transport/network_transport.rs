@@ -4919,6 +4919,31 @@ pub(crate) mod tests {
         assert_eq!(*first_read_capacity.lock().unwrap(), Some(18 * 1024));
     }
 
+    #[tokio::test]
+    async fn negotiated_tls_reads_through_read_ahead() {
+        let first_read_capacity = Arc::new(Mutex::new(None));
+        let context = ClientContext::default();
+        let mut transport = create_transport_for_version(
+            Box::new(Delimiting {
+                delimits: false,
+                first_read_capacity: Some(Arc::clone(&first_read_capacity)),
+            }),
+            TdsVersion::V7_4,
+            &context.transport_context,
+            context.encryption_options,
+            EncryptionSetting::On,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*first_read_capacity.lock().unwrap(), None);
+
+        assert!(
+            transport.enable_ssl().await.is_err(),
+            "test peer returns EOF"
+        );
+        assert_eq!(*first_read_capacity.lock().unwrap(), Some(18 * 1024));
+    }
+
     /// Whether SQL Server reads each write on its own belongs to the physical
     /// stream, so each wrapper the transport can hold reports its inner stream's
     /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
