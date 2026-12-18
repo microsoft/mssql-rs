@@ -501,10 +501,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   between, and during attempts against an exhausted control — and confirm the test fails
   if the same timeout returns after an over-budget retry delay.
 - **A test server must be a strict oracle by default in both directions, and every
-  caller and exit must enforce it.** Check that every parser validates peer protocol
-  rules (including message grammar) without silent fallbacks (`unwrap_or(default)`) or
-  answer-only error arms, records violations in one place, and applies the spec-named
-  reaction (close or reject; only unverified reactions are recorded and answered). Check
+  caller and exit must enforce it.** For each rule the spec puts on the peer (including
+  message grammar), check that the mock validates it without silent fallbacks
+  (`unwrap_or(default)`) or answer-only error arms, records violations in one place, and
+  applies the spec-named reaction (close or reject); a rule whose reaction is unverified
+  is recorded and answered as before. Check
   that every normal emitting site — timers and background tasks
   included — stays conformant (e.g., negotiated packet size, response ordering) in every
   state and under holds, stalls, and delays unless an explicit per-test or
