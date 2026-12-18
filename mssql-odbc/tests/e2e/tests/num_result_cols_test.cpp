@@ -3,7 +3,7 @@
 //
 // Verifies:
 //   1. NullHandle                          - SQL_NULL_HSTMT → SQL_INVALID_HANDLE
-//   2. FreshStatementReturnsSequenceError  - no active stmt → HY010 (or HY000)
+//   2. FreshStatementReturnsSequenceError  - no active stmt → DM HY010
 //   3. SelectReturnsProjectedColumnCount   - SELECT with 3 cols → colCount = 3
 //   4. DmlReturnsZeroColumns               - CREATE/INSERT → colCount = 0
 //   5. NullOutPtrIsTolerated               - null ColumnCountPtr → SQL_SUCCESS
@@ -30,6 +30,9 @@ protected:
     }
 };
 
+// The Driver Manager answers HY010 before the driver runs, for msodbcsql too.
+// Called directly, both drivers report HY007; the unit tests in
+// src/api/num_result_cols.rs and src/api/cancel.rs cover that path.
 ODBC_TEST_F_MODES(NumResultColsLiveTest, FreshStatementReturnsSequenceError,
                   odbc_concurrency::kAllModes) {
     SQLSMALLINT colCount = -1;
