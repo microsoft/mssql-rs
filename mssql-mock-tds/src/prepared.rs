@@ -913,6 +913,12 @@ pub struct PreparedPlans {
 }
 
 impl PreparedPlans {
+    /// Drops prepared handles on connection reset (MS-TDS 2.2.3.1.2) while
+    /// keeping subsequent handle IDs monotonic.
+    pub(crate) fn clear_plans(&mut self) {
+        self.queries.clear();
+    }
+
     /// Answers the RPC request `body` from `registry`.
     ///
     /// Parses and validates the entire `MS-TDS 2.2.6.6` request header,

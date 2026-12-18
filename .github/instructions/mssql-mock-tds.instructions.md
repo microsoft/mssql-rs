@@ -43,9 +43,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   acknowledgment finishes. Likewise, delayed `Attention` exits must flow through the same
   post-dispatch finalization (such as prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and
   asserting packet bounds) instead of early-returning past it, without duplicating an
-  acknowledgment already flushed in an earlier partial write. Test delayed partial responses
-  interrupted by `Attention` through a packet-sequence oracle (single- and multi-packet prefixes),
-  and cross `RESETCONNECTION` with delays and `Attention` across every request kind.
+  acknowledgment already flushed in an earlier partial write. Whenever a request carries
+  `RESETCONNECTION` or `RESETCONNECTIONSKIPTRAN` (`MS-TDS 2.2.3.1.2`), clear connection-scoped
+  resettable state (such as prepared statement plans, while keeping subsequent handle IDs
+  monotonic) before processing the request — independently of whether the `ENVCHANGE`
+  acknowledgment is configured — and verify that pre-reset handles fail lookup after either reset
+  bit (with and without ack) while newly prepared handles advance monotonically. Test delayed
+  partial responses interrupted by `Attention` through a packet-sequence oracle (single- and
+  multi-packet prefixes), and cross `RESETCONNECTION` with delays and `Attention` across every
+  request kind.
 - **Keep reads progressing during backpressured writes on multiplexed connections.**
   - **Write scheduling:** Never `.await` blocking transport writes inline inside a multiplexed
     connection's sole frame-reading loop: if a large outbound response fills the transport buffer

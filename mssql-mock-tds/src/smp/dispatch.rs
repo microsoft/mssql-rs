@@ -36,10 +36,7 @@ fn is_request(t: PacketType) -> bool {
     has_all_headers(t) || t == PacketType::BulkLoad
 }
 
-/// Whether the TDS version a LOGINACK names requires a client packet that does
-/// not end its request to have the negotiated size: from TDS 7.3 on (MS-TDS
-/// 2.2.3.1.3). LOGINACK names TDS 7.0 to 7.2 with a leading byte of 0x07, 0x71
-/// or 0x72 (MS-TDS 2.2.7.14).
+/// True for TDS 7.3+ (MS-TDS 2.2.3.1.3, 2.2.7.14).
 pub(super) fn requires_full_packets(login_ack_tds_version: u32) -> bool {
     !matches!(login_ack_tds_version >> 24, 0x07 | 0x71 | 0x72)
 }
@@ -194,7 +191,11 @@ pub(super) async fn process_session_tds_packets(
         } else {
             packet_data
         };
-        let wants_reset_ack = std::mem::take(&mut session.current_message_reset)
+        let reset_requested = std::mem::take(&mut session.current_message_reset);
+        if reset_requested {
+            prepared.clear_plans();
+        }
+        let wants_reset_ack = reset_requested
             && !config.omit_reset_connection_ack
             && query_registry.lock().await.reset_connection_ack();
 
@@ -440,8 +441,6 @@ fn dispatch_ok(
 }
 
 /// Sends `response` immediately or after `delay` unless canceled by ATTENTION or `FIN`.
-/// `attention_next_id` preserves continuation packet numbering across repeated cancellations
-/// and unreleased held empty EOMs.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_response(
     session: &mut ServerSmpSession,
@@ -454,7 +453,6 @@ fn dispatch_response(
     attention_next_id: Option<u8>,
 ) {
     let continues_held_eom = attention_next_id == Some(1);
-    let initial_next_packet_id = attention_next_id.unwrap_or(1);
     let response = if reset_ack {
         prepend_reset_connection_ack(response)
     } else {
@@ -468,7 +466,7 @@ fn dispatch_response(
     let sid = session.sid;
     session.in_flight = Some(InFlight::spawn(
         reset_ack,
-        initial_next_packet_id,
+        attention_next_id.unwrap_or(1),
         |request| async move {
             tokio::time::sleep(delay).await;
             let _ = tx.send(CompletedResponse {

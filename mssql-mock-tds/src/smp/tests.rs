@@ -4063,6 +4063,170 @@ async fn prepared_rpc_lifecycle_shares_handles_across_sids_and_emits_procedure_t
     );
 }
 
+/// `MS-TDS 2.2.3.1.2`: `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN` must clear
+/// connection-wide prepared statement handles before processing the request
+/// (independently of `omit_reset_connection_ack`) while keeping newly allocated
+/// handle IDs monotonic.
+#[tokio::test]
+async fn reset_connection_clears_prepared_plans_before_processing_request() {
+    use crate::prepared::{SP_EXECUTE, SP_PREPEXEC};
+
+    let intn_param = |status: u8, value: Option<i32>| -> Vec<u8> {
+        let mut p = vec![0, status, 0x26, 4];
+        match value {
+            Some(v) => {
+                p.push(4);
+                p.extend_from_slice(&v.to_le_bytes());
+            }
+            None => p.push(0),
+        }
+        p
+    };
+    let nvarchar_param = |text: Option<&str>| -> Vec<u8> {
+        let mut p = vec![0, 0, 0xE7, 0xFF, 0xFF, 0x09, 0x04, 0xD0, 0x00, 0x34];
+        match text {
+            None => p.extend_from_slice(&u64::MAX.to_le_bytes()),
+            Some(s) => {
+                let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                p.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                if !bytes.is_empty() {
+                    p.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    p.extend_from_slice(&bytes);
+                }
+                p.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        p
+    };
+    let rpc_proc = |proc_id: u16, params: &[u8]| -> Vec<u8> {
+        let mut body = vec![22, 0, 0, 0, 18, 0, 0, 0, 2, 0];
+        body.extend_from_slice(&[0; 8]);
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        body.extend_from_slice(&[0xFF, 0xFF]);
+        body.extend_from_slice(&proc_id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(params);
+        body
+    };
+    let prepexec_body = |sql: &str| {
+        let mut p = intn_param(0x01, None);
+        p.extend_from_slice(&nvarchar_param(None));
+        p.extend_from_slice(&nvarchar_param(Some(sql)));
+        rpc_proc(SP_PREPEXEC, &p)
+    };
+
+    // 1. sp_execute(handle=1) with RESETCONNECTION (0x08) receives the reset
+    //    ENVCHANGE followed by the lookup-miss DONE; re-preparing allocates
+    //    handle 2 monotonically (not 1).
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 8), &[]).await;
+
+        let prep = tds_packet(0x03, 0x01, &prepexec_body("SELECT 1"));
+        write_frame(&mut client_io, SmpHeader::data(0, prep.len(), 1, 8), &prep).await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(message_payload(&body)[0], 0x81);
+
+        // Pre-reset execute succeeds on SID 1.
+        let exec1 = tds_packet(0x03, 0x01, &rpc_proc(SP_EXECUTE, &intn_param(0, Some(1))));
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, exec1.len(), 1, 8),
+            &exec1,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(message_payload(&body)[0], 0x81);
+
+        // Execute handle 1 with EOM | RESETCONNECTION (0x09): reset clears handle 1
+        // before sp_execute runs -> ENVCHANGE 18 followed by lookup-miss DONE.
+        let exec1_reset = tds_packet(0x03, 0x09, &rpc_proc(SP_EXECUTE, &intn_param(0, Some(1))));
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, exec1_reset.len(), 2, 8),
+            &exec1_reset,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            token_names(&message_payload(&body)),
+            ["ENVCHANGE 18", "DONE"],
+            "RESETCONNECTION must clear prepared plans before executing sp_execute(1)"
+        );
+
+        // Preparing again allocates monotonic handle 2 (not 1), and handle 2 executes.
+        write_frame(&mut client_io, SmpHeader::data(0, prep.len(), 2, 8), &prep).await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert!(message_payload(&body).contains(&0xAC));
+        let exec2 = tds_packet(0x03, 0x01, &rpc_proc(SP_EXECUTE, &intn_param(0, Some(2))));
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, exec2.len(), 3, 8),
+            &exec2,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            message_payload(&body)[0],
+            0x81,
+            "handle IDs must stay monotonic after reset (handle 2)"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.reset_connection_count, 1);
+    }
+
+    // 2. RESETCONNECTIONSKIPTRAN (0x10) on a SqlBatch with omit_reset_connection_ack
+    //    still clears prepared plans before subsequent sp_execute(1).
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig {
+            omit_reset_connection_ack: true,
+            ..SmpMockConfig::default()
+        });
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+
+        let prep = tds_packet(0x03, 0x01, &prepexec_body("SELECT 1"));
+        write_frame(&mut client_io, SmpHeader::data(0, prep.len(), 1, 8), &prep).await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(message_payload(&body)[0], 0x81);
+
+        let mut batch_reset = build_sql_batch_packet("SELECT 1");
+        batch_reset[1] = 0x01 | 0x10; // EOM | RESETCONNECTIONSKIPTRAN
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch_reset.len(), 2, 8),
+            &batch_reset,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(message_payload(&body)[0], 0x81);
+
+        let exec1 = tds_packet(0x03, 0x01, &rpc_proc(SP_EXECUTE, &intn_param(0, Some(1))));
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, exec1.len(), 3, 8),
+            &exec1,
+        )
+        .await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            token_names(&message_payload(&body)),
+            ["DONE"],
+            "RESETCONNECTIONSKIPTRAN with omit_reset_connection_ack must still clear prepared plans"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.reset_connection_count, 1);
+    }
+}
+
 /// Malformed RPC targets and parameters (with valid ALL_HEADERS) must close
 /// the SMP connection immediately with EOF and record a protocol violation
 /// rather than returning a lookup-miss `DONE` or recording an `rpc_calls` entry.
