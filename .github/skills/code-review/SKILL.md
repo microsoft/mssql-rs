@@ -326,9 +326,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 
 - **Shared runners keep state and old tools between jobs.** Can a hosted-only workaround
   run on a shared pool? Check which branch the wiring test inspects and which interpreter
-  delegated scripts resolve after PATH changes.
+  delegated scripts resolve after PATH changes. Do standalone script tests supply the selected
+  branch's environment, including values passed in `env:` rather than the script body?
 - **A producer can expire before an independently queued consumer.** Do the template's actual
-  deadlines cover consumer queueing, runtime, and cleanup, not just runtime?
+  deadlines cover consumer queueing, runtime, and cleanup, not just runtime? Does each outer step
+  timeout cover the sum of serial waits, not just the longest wait?
 - **A failed-job retry can retain a successful artifact producer.** Will every wait for an
   attempt-specific artifact terminate correctly if the producer is not retried?
 - **A daemon can outlive a failed identity save.** Can teardown verify ownership without the

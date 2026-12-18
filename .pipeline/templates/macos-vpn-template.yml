@@ -54,7 +54,8 @@ steps:
     - script: bash .pipeline/scripts/sql-host/poll-for-endpoint.sh
       displayName: 'Wait for SQL host endpoint and credential'
       condition: ${{ parameters.connectCondition }}
-      timeoutInMinutes: 60
+      # Endpoint discovery and the credential exchange have separate budgets.
+      timeoutInMinutes: 75
       workingDirectory: '$(Build.SourcesDirectory)'
       env:
         MAX_WAIT_SECONDS: '3300'

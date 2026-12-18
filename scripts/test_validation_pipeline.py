@@ -1649,6 +1649,28 @@ def test_recovery_auth_contracts_run_in_existing_platform_jobs():
         assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
 
 
+@pytest.mark.parametrize("aces", [False, True])
+def test_native_recovery_auth_uses_selected_python(tmp_path, aces):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is required")
+    selector = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
+    steps = next(group[selector] for group in load_template("build-template.yml")["steps"] if selector in group)
+    run = next(step["pwsh"] for step in steps if "run_recovery_auth_tests.py" in step.get("pwsh", ""))
+    run = run.replace("${{ lower(parameters.usePythonVersionTask) }}", str(not aces).lower())
+    interpreter = tmp_path / "venv python.ps1"
+    interpreter.write_text("Write-Output \"venv:$args\"\nexit 0\n", encoding="utf-8")
+    script = "function python { Write-Output \"host:$args\"; $global:LASTEXITCODE = 0 }\n" + run
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+        cwd=tmp_path, env={**os.environ, "ACES_PYTHON": str(interpreter)},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    python = "venv" if aces else "host"
+    assert result.stdout.strip() == f"{python}:.pipeline/scripts/run_recovery_auth_tests.py"
+
+
 def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
     selector = "${{ if eq(parameters.enableTests, true) }}"
     steps = [
@@ -1803,6 +1825,16 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
         )
     assert publish["task"] == "PublishPipelineArtifact@1"
     assert [step["condition"] for step in (disconnect, stage, publish)] == ["always()"] * 3
+
+
+def test_aces_sql_endpoint_step_covers_discovery_and_credential_waits():
+    selector = "${{ if eq(parameters.phase, 'connect') }}"
+    steps = next(group[selector] for group in load_template("macos-vpn-template.yml")["steps"] if selector in group)
+    endpoint = next(step for step in steps if step["script"] == "bash .pipeline/scripts/sql-host/poll-for-endpoint.sh")
+    script = (_ROOT / ".pipeline" / "scripts" / "sql-host" / "poll-for-endpoint.sh").read_text(encoding="utf-8")
+    credential_default = re.search(r"\$\{CREDENTIAL_WAIT_SECONDS:-(\d+)\}", script)[1]
+    wait = int(endpoint["env"]["MAX_WAIT_SECONDS"]) + int(endpoint["env"].get("CREDENTIAL_WAIT_SECONDS", credential_default))
+    assert endpoint["timeoutInMinutes"] * 60 > wait
 
 
 def test_aces_vpn_is_not_selected_for_pr_or_public_validation():
@@ -2442,19 +2474,31 @@ def test_mssql_python_macos_build_overlaps_startup_and_readiness_gates_tests():
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize("count", [0, 1, 2])
-def test_odbc_wheel_installation(tmp_path, count):
+@pytest.mark.parametrize("remote", [False, True])
+def test_odbc_wheel_installation(tmp_path, count, remote):
     steps = load_template("test-mssql-python-macos-template.yml")["steps"]
-    script = next(step["script"] for step in steps if step.get("displayName") == "Install mssql-python packages")
+    step = next(step for step in steps if step.get("displayName") == "Install mssql-python packages")
+    assert step["env"]["MSSQL_PYTHON_BIN"] == (
+        "${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}"
+    )
     source = tmp_path / "rust"
     source.mkdir()
     wheels = tmp_path / "mssql-python" / "odbc-dist"
     wheels.mkdir(parents=True)
     for index in range(count):
         (wheels / f"mssql_python_odbc-{index}.whl").touch()
+    stub = 'printf "%s\\t" "$@"; printf "\\n";'
+    if remote:
+        interpreter = tmp_path / "venv bin" / "python"
+        interpreter.parent.mkdir()
+        interpreter.write_text(f"#!/bin/bash\n{stub}\n", encoding="utf-8", newline="\n")
+        interpreter.chmod(0o755)
+        setup = 'MSSQL_PYTHON_BIN="$PWD/../venv bin/python"\npython() { return 88; }\n'
+    else:
+        setup = f"MSSQL_PYTHON_BIN=python\npython() {{ {stub} }}\n"
     result = subprocess.run(
         [_BASH, "-s"], cwd=source, capture_output=True, text=True,
-        input='python() { printf "%s\\t" "$@"; printf "\\n"; }\n'
-        + script.replace("$(Build.SourcesDirectory)", "$PWD"),
+        input=setup + step["script"].replace("$(Build.SourcesDirectory)", "$PWD"),
     )
     assert result.returncode == (0 if count == 1 else 1), result.stdout + result.stderr
     if count == 1:

@@ -519,7 +519,12 @@ steps:
 
   - pwsh: |
       $ErrorActionPreference = 'Stop'
-      python .pipeline/scripts/run_recovery_auth_tests.py
+      $python = 'python'
+      if ('${{ lower(parameters.usePythonVersionTask) }}' -eq 'false') {
+        if (-not $env:ACES_PYTHON) { throw 'ACES prep must set the Python interpreter' }
+        $python = $env:ACES_PYTHON
+      }
+      & $python .pipeline/scripts/run_recovery_auth_tests.py
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     ${{ if eq(parameters.osType, 'Windows') }}:
       timeoutInMinutes: 20
