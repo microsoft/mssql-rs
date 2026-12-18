@@ -15,6 +15,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Follow module layout: `foo.rs` declares `pub mod` items; implementations live under `foo/`.
 - Prefix core public types with `Tds` (`TdsClient`, `TdsTransport`, `TdsResult`, etc.); default new
   internal helpers to `pub(crate)`.
+- Encapsulate protocol state-machine internals: keep transition, sequence/window accounting, and
+  queue fields private and expose only minimal read-only `&self` accessors needed by callers so
+  external code cannot bypass validated transitions (inline `#[cfg(test)]` modules can inspect
+  private fields directly without widening visibility).
 
 ## Wire Correctness & Spec Discipline
 
@@ -39,6 +43,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   trailing sentinel left unread.
 - Remember packet flush boundaries: `PacketWriter` buffers until `max_payload_size` overflow or
   `finalize()`; trace failure/cancellation blast radius both before and after a wire flush.
+- Keep fallible protocol state transitions atomic: validate inputs and construct any fallible wire
+  header or length encoding *before* advancing sequence numbers, credit/window watermarks, or
+  rate-accounting fields so a rejected call leaves the state machine intact. Test each error exit
+  of a mutating transition by asserting that accounting state is unchanged and that the next valid
+  transition emits the unskipped sequence and owed credit.
+- Preserve relational constructor invariants across asymmetric clamping: when a configuration type
+  holds coupled bounds with different upper limits (such as a fixed `base == max` range where
+  `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
+  into an adaptive range. Preserve the fixed invariant in both the constructor and normalizer, and
+  test constructor + normalizer against hand-computed literals at `below_min`, `min`, `max_base`,
+  `max_base + 1`, and `u32::MAX` (plus an end-to-end consumer with a non-empty budget/pool).
 
 ## Errors, Async & Performance
 
@@ -109,3 +124,23 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config
   `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` pass before workspace `cargo bclippy`),
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).
+- In a dark-launched (`#[allow(dead_code)]`) protocol module or multi-state machine, unit-test
+  every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
+  sequence/window tracking across multiple ignored frames and accepted control packets during
+  closing states) in the PR that introduces it, falsified by dropping each bookkeeping line and
+  mutating comparison boundaries. When a resource-refund or cleanup helper is called at multiple
+  state-transition sites, deleting an earlier call site can be masked by a later close, drain, or
+  `Drop` fallback — ask whether deleting each individual call site fails a test immediately after
+  that transition, test both empty-queue and non-empty-queue preconditions, and falsify every call
+  site independently. When an adaptive transition also updates derived limits (such as a byte
+  budget or ACK threshold alongside a grown window), exercise it at maximum frame size across the
+  full new limit — not only small payloads that stay under the base limit — and falsify by
+  dropping each derived-field update.
+- Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
+  lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
+  wait/park predicate that omits those guards lets a caller wake once on close or peer
+  termination and park indefinitely. *Audit question:* does every readiness or wait predicate
+  return `false` in every closing and terminal state where its paired action can never succeed?
+  *Required test shape:* drive a baseline eligible/spent session through real local-first and
+  peer-first close transitions, assert both predicates return `false` in every non-open state,
+  and falsify by dropping each lifecycle guard independently.
