@@ -61,7 +61,7 @@ When a template opts a step into a check through an environment variable that a 
 
 In shell tests with stubbed tools, check whether the script prepends a host directory that could take precedence over a stub. Map fixed container paths to fixture directories in the test copy, and probe with a competing executable to verify the stub still receives the call.
 
-On shared agents, run tools installed in a job-local Python environment through that environment's explicit interpreter. Later PATH prepends can select a previous job's executable; put a competing executable first when testing the invocation. Keep hosted-image system workarounds off shared pools unless the job restores the original state.
+On shared agents, use the same explicit job-local Python interpreter for package installs, builds, verification, and test steps. Later PATH prepends can select a previous job's executable; put a competing executable first when testing the invocation. Keep hosted-image system workarounds off shared pools unless the job restores the original state.
 
 ## Overlapped background steps and startup budgets
 

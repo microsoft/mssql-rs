@@ -1915,10 +1915,24 @@ def test_aces_maturin_install_and_build_select_job_python():
     assert '"${maturin_cmd[@]}" build --release --target universal2-apple-darwin --interpreter "$python_bin" --out "$(ob_outputDirectory)/wheels"' in build["script"].splitlines()
     assert '"$python_bin" -m wheel tags --platform-tag macosx_15_0_universal2 --remove "$whl"' in retag["script"]
     cross_repo = load_template("test-mssql-python-macos-template.yml")["steps"]
-    build = next(step["script"] for step in cross_repo if step.get("displayName") == "Build ddbc_bindings and mssql-py-core")
-    assert '"$python_bin" -m pip install maturin ' in build
-    assert '"$python_bin" -m maturin build --release -o dist/' in build.splitlines()
-    assert build.count('python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"') == 1
+    for name, commands in (
+        ("Build ddbc_bindings and mssql-py-core", (
+            '-m pip install maturin ', '-m maturin build --release -o dist/',
+        )),
+        ("Install mssql-python packages", (
+            '-m pip install --no-deps "${ODBC_WHEELS[0]}"',
+            '-m pip install --no-deps -e "$MSSQL_PYTHON_DIR"',
+        )),
+        ("Verify installed mssql-python runtime", (
+            '-m pytest .pipeline/scripts/verify-mssql-python.py -v -s ',
+        )),
+    ):
+        step = next(step for step in cross_repo if step.get("displayName") == name)
+        assert step["env"]["MSSQL_PYTHON_BIN"] == (
+            "${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}"
+        )
+        for command in commands:
+            assert f'"$MSSQL_PYTHON_BIN" {command}' in step["script"]
 
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
@@ -1933,8 +1947,6 @@ def test_macos_wheel_builds_select_maturin_with_competing_path_entry(aces):
         step["script"] for step in load_template("test-mssql-python-macos-template.yml")["steps"]
         if step.get("displayName") == "Build ddbc_bindings and mssql-py-core"
     )
-    cross = cross.replace("${{ lower(parameters.remoteSql) }}", str(aces).lower())
-    selector = cross[cross.index("python_bin=python"):cross.index("# Build ddbc_bindings")]
     cross_build = next(line for line in cross.splitlines() if "maturin build" in line)
     tools = """\
 set -eu
@@ -1947,11 +1959,11 @@ printf '#!/bin/sh\\nprintf "venv python: %%s\\\\n" "$*"\\n' > "$home/venv bin/py
 chmod +x "$HOME/.local/bin/maturin" "$home/venv bin/python"
 export PATH="$HOME/.local/bin:$PATH"
 export ACES_PYTHON="$home/venv bin/python"
-MSSQL_PYTHON_DIR=/mock
 python() { printf 'host python: %s\\n' "$*"; }
 """
+    cross_env = 'MSSQL_PYTHON_BIN="$ACES_PYTHON"' if aces else "MSSQL_PYTHON_BIN=python"
     result = subprocess.run(
-        [_BASH, "-c", tools + wheel + "\n" + selector + cross_build],
+        [_BASH, "-c", f"{tools}{wheel}\n{cross_env}\n{cross_build}"],
         cwd=_ROOT, capture_output=True, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -2803,28 +2815,36 @@ def test_mssql_python_odbc_job_includes_non_slow_stress_tests():
 
 @pytest.mark.skipif(_BASH is None, reason="Bash is required")
 @pytest.mark.parametrize(
-    ("template", "display_name", "command"),
+    ("template", "display_name", "command", "remote"),
     [
-        ("test-mssql-python-macos-template.yml", "Run mssql-python tests", "pytest"),
+        ("test-mssql-python-macos-template.yml", "Run mssql-python tests", "python", False),
+        ("test-mssql-python-macos-template.yml", "Run mssql-python tests", "aces_python", True),
         (
             "test-mssql-python-odbc-template.yml",
             "Run mssql-python tests against mssql-odbc",
             "docker",
+            False,
         ),
     ],
 )
 @pytest.mark.parametrize("exit_code", [0, 1, 2, 3, 4, 5, 125, 126, 127, 137])
 @pytest.mark.parametrize("reason", ["PullRequest", "IndividualCI", "BatchedCI", "Manual", "Schedule", ""])
-def test_python_pipeline_test_exit_codes(tmp_path, template, display_name, command, exit_code, reason):
+def test_python_pipeline_test_exit_codes(tmp_path, template, display_name, command, remote, exit_code, reason):
     step = next(
         step for step in load_template(template)["steps"]
         if step.get("displayName") == display_name
     )
-    script = step["script"].replace("$(Build.SourcesDirectory)", "/workspace")
+    script = step["script"].replace("$(Build.SourcesDirectory)", "/source workspace")
+    if "macos" in template:
+        assert step["env"]["MSSQL_PYTHON_BIN"] == (
+            "${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}"
+        )
     script = re.sub(r"\$\{\{.*?\}\}", "10m", script)
     script_path = tmp_path / "run-step.sh"
     script_path.write_text(
-        f"BUILD_REASON='{reason}'\n{command}() {{ return {exit_code}; }}\n{script}",
+        f"BUILD_REASON='{reason}'\nMSSQL_PYTHON_BIN={'aces_python' if remote else 'python'}\n"
+        "pytest() { echo 'stale pytest launcher'; return 88; }\n"
+        f"{command}() {{ printf '<%s>' \"$@\"; printf '\\n'; return {exit_code}; }}\n{script}",
         encoding="utf-8", newline="\n",
     )
     result = subprocess.run(
@@ -2833,6 +2853,12 @@ def test_python_pipeline_test_exit_codes(tmp_path, template, display_name, comma
     )
     advisory = exit_code == 1 and reason not in ("PullRequest", "")
     assert result.returncode == (0 if advisory else exit_code), result.stderr
+    if "macos" in template:
+        assert (
+            "<-m><pytest></source workspace/mssql-py-core/tests/mssql_python/>"
+            "<-v><--tb=short><--junitxml=/source workspace/pytest-mssql-python-macos-results.xml>"
+        ) in result.stdout.splitlines()
+        assert "stale pytest launcher" not in result.stdout
     assert ("task.logissue type=warning" in result.stdout) == advisory
     assert ("task.complete result=SucceededWithIssues;" in result.stdout) == advisory
 

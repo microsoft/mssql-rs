@@ -59,14 +59,9 @@ steps:
     export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-10.15}"
 
     MSSQL_PYTHON_DIR="$(Build.SourcesDirectory)/../mssql-python"
-    python_bin=python
-    if [ '${{ lower(parameters.remoteSql) }}' = true ]; then
-      python_bin="${ACES_PYTHON:?ACES prep must set the Python interpreter}"
-    fi
-
-    "$python_bin" -m pip install --upgrade pip
-    "$python_bin" -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
-    "$python_bin" -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
+    "$MSSQL_PYTHON_BIN" -m pip install --upgrade pip
+    "$MSSQL_PYTHON_BIN" -m pip install maturin pytest pytest-asyncio python-dotenv pybind11 wheel setuptools packaging patchelf
+    "$MSSQL_PYTHON_BIN" -m pip install -r "$MSSQL_PYTHON_DIR/requirements.txt"
 
     # Build ddbc_bindings (C++ pybind11 .so)
     echo "=== Building ddbc_bindings ==="
@@ -78,21 +73,22 @@ steps:
     echo "=== Building mssql-py-core ==="
     cd "$(Build.SourcesDirectory)/mssql-py-core"
     rm -rf dist/
-    "$python_bin" -m maturin build --release -o dist/
+    "$MSSQL_PYTHON_BIN" -m maturin build --release -o dist/
 
     WHEEL_FILE=$(ls dist/*.whl | head -1)
     echo "Installing mssql-py-core wheel: $WHEEL_FILE"
-    "$python_bin" -m pip install "$WHEEL_FILE"
+    "$MSSQL_PYTHON_BIN" -m pip install "$WHEEL_FILE"
 
     echo "=== Verifying mssql_py_core is importable ==="
-    "$python_bin" -c "import mssql_py_core; print('mssql_py_core OK')"
+    "$MSSQL_PYTHON_BIN" -c "import mssql_py_core; print('mssql_py_core OK')"
 
     # Package the ODBC dylibs prepared by build.sh from the same checkout.
     cd "$MSSQL_PYTHON_DIR"
     rm -rf odbc-dist/
-    "$python_bin" setup_odbc.py bdist_wheel --dist-dir odbc-dist
+    "$MSSQL_PYTHON_BIN" setup_odbc.py bdist_wheel --dist-dir odbc-dist
   displayName: 'Build ddbc_bindings and mssql-py-core'
   env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
     CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_PUBLIC_TOKEN)
     CARGO_REGISTRIES_MSSQL_RS_TOKEN: $(CARGO_REGISTRIES_MSSQL_RS_TOKEN)
 
@@ -105,19 +101,23 @@ steps:
       echo "##[error]Expected exactly one mssql-python-odbc wheel, found ${#ODBC_WHEELS[@]}"
       exit 1
     fi
-    python -m pip install --no-deps "${ODBC_WHEELS[0]}"
+    "$MSSQL_PYTHON_BIN" -m pip install --no-deps "${ODBC_WHEELS[0]}"
 
     # PR/local runs use the pinned SHA; non-PR runs follow upstream main.
     # Preserve both job-owned native wheels instead of resolving release pins.
-    python -m pip install --no-deps -e "$MSSQL_PYTHON_DIR"
+    "$MSSQL_PYTHON_BIN" -m pip install --no-deps -e "$MSSQL_PYTHON_DIR"
   displayName: 'Install mssql-python packages'
+  env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
 
 - script: |
     set -euo pipefail
     echo "##vso[task.setvariable variable=mssqlPythonReady]false"
-    python -m pytest .pipeline/scripts/verify-mssql-python.py -v -s \
+    "$MSSQL_PYTHON_BIN" -m pytest .pipeline/scripts/verify-mssql-python.py -v -s \
       --junitxml="$(Build.SourcesDirectory)/mssql-python-macos-setup-results.xml"
   displayName: 'Verify installed mssql-python runtime'
+  env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
 
 - task: PublishTestResults@2
   condition: succeededOrFailed()
@@ -156,7 +156,8 @@ steps:
     fi
     echo "Tests target DB_HOST=${DB_HOST:-} SQL_SERVER=${SQL_SERVER:-}"
     rc=0
-    pytest $(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/ -v --tb=short --junitxml=$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml || rc=$?
+    "$MSSQL_PYTHON_BIN" -m pytest "$(Build.SourcesDirectory)/mssql-py-core/tests/mssql_python/" \
+      -v --tb=short --junitxml="$(Build.SourcesDirectory)/pytest-mssql-python-macos-results.xml" || rc=$?
     if [ "$rc" -eq 1 ] && [ "${BUILD_REASON:-PullRequest}" != "PullRequest" ]; then
       echo "##vso[task.logissue type=warning]mssql-python macOS tests did not fully pass"
       echo "##vso[task.complete result=SucceededWithIssues;]"
@@ -166,6 +167,7 @@ steps:
   displayName: 'Run mssql-python tests'
   condition: and(succeeded(), eq(variables['mssqlPythonReady'], 'true'))
   env:
+    MSSQL_PYTHON_BIN: ${{ iif(parameters.remoteSql, '$(ACES_PYTHON)', 'python') }}
     SQL_PASSWORD: $(SQL_PASSWORD)
     ${{ if eq(parameters.remoteSql, true) }}:
       # The tests build Server=<DB_HOST> with no port, so the script carries
