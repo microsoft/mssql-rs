@@ -176,6 +176,7 @@ pub const DEFAULT_PACKET_SIZE: u32 = 8000;
 
 // Sentinel `StringLength` meaning "the value is a pointer" (ODBC).
 pub const SQL_IS_POINTER: SqlInteger = -4;
+pub const SQL_IS_UINTEGER: SqlInteger = -5;
 pub const SQL_IS_USMALLINT: SqlInteger = -7;
 
 // Four types of descriptor handles

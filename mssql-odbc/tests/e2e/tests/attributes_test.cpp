@@ -510,11 +510,11 @@ TEST_F(AttributesTest, RegisteredApplicationIsAPreConnectUnsignedSmallInt) {
     const SQLHDBC dbc = connection.dbc;
     ASSERT_SQL_OK(SQLSetConnectAttrW(dbc, attr,
                                      reinterpret_cast<SQLPOINTER>(SQL_REGISTERED_APPLICATION_PYTHON_DJANGO),
-                                     SQL_IS_USMALLINT), SQL_HANDLE_DBC, dbc);
+                                     SQL_IS_UINTEGER), SQL_HANDLE_DBC, dbc);
     auto connstr = ODBCTestUtils::BuildConnectionString();
     ASSERT_SQL_OK(SQLDriverConnect(dbc, nullptr, connstr.data(), SQL_NTS, nullptr, 0, nullptr,
                                    SQL_DRIVER_NOPROMPT), SQL_HANDLE_DBC, dbc);
-    ASSERT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attr, nullptr, SQL_IS_USMALLINT));
+    ASSERT_EQ(SQL_ERROR, SQLSetConnectAttrW(dbc, attr, nullptr, SQL_IS_UINTEGER));
     EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY011");
 
     auto check = [&](auto get, SQLINTEGER size) {

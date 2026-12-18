@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn session_recovery_preserves_registered_application() {
         use crate::api::SQLSetConnectAttrW;
-        use crate::api::odbc_types::{SQL_COPT_SS_REGISTERED_APPLICATION, SQL_IS_USMALLINT};
+        use crate::api::odbc_types::{SQL_COPT_SS_REGISTERED_APPLICATION, SQL_IS_UINTEGER};
 
         let server = Server::start(DataClassificationAck::Requested, |registry| {
             registry.set_session_recovery(true);
@@ -496,7 +496,7 @@ mod tests {
                     h.dbc,
                     SQL_COPT_SS_REGISTERED_APPLICATION,
                     0x8001usize as SqlPointer,
-                    SQL_IS_USMALLINT,
+                    SQL_IS_UINTEGER,
                 )
             },
             SQL_SUCCESS
@@ -510,7 +510,8 @@ mod tests {
         server.runtime.block_on(async {
             let store = server.connections.lock().await;
             assert_eq!(store.count(), 2);
-            for connection in store.all().values() {
+            for (index, (&id, connection)) in store.all().iter().enumerate() {
+                assert_eq!(store.login_details(id).unwrap().recovery_login, index == 1);
                 let agent = connection.received_user_agent().unwrap();
                 assert!(agent.ends_with("|8001|0"), "{agent}");
             }

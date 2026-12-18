@@ -44,7 +44,7 @@ it does not change the application name. Pass the number itself, not its address
 ```c
 SQLSetConnectAttr(dbc, SQL_COPT_SS_REGISTERED_APPLICATION,
                   (SQLPOINTER)(SQLULEN)SQL_REGISTERED_APPLICATION_PYTHON_DJANGO,
-                  SQL_IS_USMALLINT);
+                  SQL_IS_UINTEGER);
 ```
 
 All unsigned 16-bit values are valid. Zero clears the ID and is the default.

@@ -313,6 +313,8 @@ fn initial_database(database_keyword: &str, current_catalog: Option<&str>) -> St
 
 const ODBC_LIBRARY_NAME: &str = "ODBC";
 const ODBC_USER_AGENT_LIBRARY_NAME: &str = "MS-ODBCRS";
+// Driver-owned, like USERAGENT_DRIVER_PROPERTY_BIT_FIELD in msodbcsql's TdsSend.cpp.
+const ODBC_USER_AGENT_DRIVER_PROPERTIES: u64 = 0;
 const ODBC_DRIVER_VERSION_STRING: &str = env!("CARGO_PKG_VERSION");
 static ODBC_DRIVER_VERSION: OnceLock<DriverVersion> = OnceLock::new();
 
@@ -346,7 +348,7 @@ fn parse_odbc_driver_version() -> DriverVersion {
     )
 }
 
-fn configure_driver_identity(context: &mut ClientContext) {
+fn configure_driver_identity(context: &mut ClientContext, registered_application: u16) {
     context.library_name = ODBC_LIBRARY_NAME.to_string();
     context.driver_version = odbc_driver_version();
     // Counted from the last response, as SqlClient's `CheckConnectionWindow`
@@ -355,6 +357,8 @@ fn configure_driver_identity(context: &mut ClientContext) {
     // recovers on the next request after one fails on a connection closed in
     // the window (parity registry entry 55).
     context.liveness_check_interval = std::time::Duration::from_secs(1);
+    context.user_agent.application_id = registered_application;
+    context.user_agent.driver_properties = ODBC_USER_AGENT_DRIVER_PROPERTIES;
     context
         .user_agent
         .set_library_name(ODBC_USER_AGENT_LIBRARY_NAME.to_string());
@@ -445,8 +449,7 @@ fn do_connect(
     // interactive request resolves to AD integrated, as it does in msodbcsql.
     let mut context = ClientContext::default();
     context.set_connection_trace(std::sync::Arc::clone(&dbc.trace));
-    configure_driver_identity(&mut context);
-    context.user_agent.application_id = state.registered_application;
+    configure_driver_identity(&mut context, state.registered_application);
 
     // The connection string wins over a pre-connect
     // `SQLSetConnectAttr(SQL_ATTR_CURRENT_CATALOG)`: msodbcsql overwrites the
@@ -724,7 +727,7 @@ mod tests {
     use crate::api::get_diag::sql_get_diag_rec_w;
     use crate::api::odbc_types::{
         SQL_COPT_SS_REGISTERED_APPLICATION, SQL_DRIVER_COMPLETE, SQL_HANDLE_DBC,
-        SQL_INVALID_HANDLE, SQL_IS_USMALLINT, SQL_NTS, SQL_NULL_HANDLE,
+        SQL_INVALID_HANDLE, SQL_IS_UINTEGER, SQL_IS_USMALLINT, SQL_NTS, SQL_NULL_HANDLE,
     };
     use crate::test_support::{TestHandles, cs};
 
@@ -755,7 +758,9 @@ mod tests {
     #[test]
     fn odbc_driver_identity_is_seeded_into_client_context() {
         let mut context = ClientContext::default();
-        configure_driver_identity(&mut context);
+        context.user_agent.driver_properties = u64::MAX;
+        configure_driver_identity(&mut context, 0x1234);
+
         let expected_driver_version = DriverVersion::new(
             env!("CARGO_PKG_VERSION_MAJOR")
                 .parse()
@@ -769,6 +774,8 @@ mod tests {
         );
 
         assert_eq!(context.library_name, ODBC_LIBRARY_NAME);
+        assert_eq!(context.user_agent.application_id, 0x1234);
+        assert_eq!(context.user_agent.driver_properties, 0);
         assert_eq!(
             context.user_agent.library_name,
             ODBC_USER_AGENT_LIBRARY_NAME
@@ -838,7 +845,7 @@ mod tests {
         }
         assert_registered_application(&other, 0);
 
-        for invalid in [65536, usize::MAX, 1usize << (usize::BITS - 1)] {
+        for invalid in [65536, 0x10001, usize::MAX, 1usize << (usize::BITS - 1)] {
             assert_eq!(set(invalid), SQL_ERROR);
             assert_eq!(unsafe { diag_sqlstate(h.dbc, 1) }, "HY024");
             assert_registered_application(&h, 0xffff);
@@ -899,7 +906,7 @@ mod tests {
                 h.dbc,
                 SQL_COPT_SS_REGISTERED_APPLICATION,
                 value as _,
-                SQL_IS_USMALLINT,
+                SQL_IS_UINTEGER,
             )
         };
         for (index, (id, expected, hex)) in [
