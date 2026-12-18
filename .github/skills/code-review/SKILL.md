@@ -334,6 +334,20 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   service ticket and no TGT, plus a canonicalized host with matching and mismatched suffixes.
   Drive the actual selection entry point with both explicit and derived targets; assert the
   displayed identity separately from the normalized lookup identity.
+- **Shared runners keep state and old tools between jobs.** Can a hosted-only workaround
+  run on a shared pool? Check which branch the wiring test inspects and which interpreter
+  delegated scripts resolve after PATH changes. Do standalone script tests supply the selected
+  branch's environment, including values passed in `env:` rather than the script body?
+- **Deleting one job's test can drop checks for other jobs.** Which assertions in the
+  deleted test apply to jobs that remain? Check that those assertions still fail when
+  the retained job's setting changes.
+- **A producer can expire before an independently queued consumer.** Do the template's actual
+  deadlines cover consumer queueing, runtime, and cleanup, not just runtime? Does each outer step
+  timeout cover the sum of serial waits, not just the longest wait?
+- **A failed-job retry can retain a successful artifact producer.** Will every wait for an
+  attempt-specific artifact terminate correctly if the producer is not retried?
+- **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
+  saved identity, and can it distinguish the current job attempt from a stale one?
 - **Normalization can conflate supplied and retained lengths.** When truncation,
   padding or code-unit rounding discards bytes, does the declared-length promise
   count the original application input? Require exact/short/excess declared-total
@@ -515,6 +529,14 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
   (clean `Ok(0)` only at frame boundaries or zero-capacity reads) and that 3+ /
   one-byte-per-read tests span consecutive frames.
+- **Protocol state machines need atomic transitions, encapsulated state, invariant-preserving clamping, and full dark-launched coverage.**
+  When a PR adds or changes a protocol state machine or config struct in `mssql-tds` (especially
+  behind `#[allow(dead_code)]`), ask whether any fallible transition mutates accounting before
+  validation succeeds, whether transition/accounting/queue fields are writable outside the state
+  machine, whether asymmetric field clamping can break fixed-value constructors, whether wait/park
+  predicates share the closing and terminal lifecycle guards of their paired actions, and whether
+  every helper, closing-state bookkeeping update, and adaptive derived-limit update has
+  mutation-tested coverage per [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md).
 - **A configuration knob tested alone hides its interactions.** For each new or changed
   knob, list the other knobs acting on the same response or frame path and look for a
   cross-product test asserting both effects, or a documented exclusion that fails

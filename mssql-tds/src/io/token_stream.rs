@@ -1033,7 +1033,8 @@ where
 #[async_trait]
 impl<T, R> TdsTokenStreamReader for TokenStreamReader<T, R>
 where
-    T: TdsPacketReader + Send + Sync,
+    // Both fuzz readers own their input; the row futures need this bound to be Send.
+    T: TdsPacketReader + Send + Sync + 'static,
     R: TokenParserRegistry + Send + Sync,
 {
     async fn receive_token(
