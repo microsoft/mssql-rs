@@ -2084,12 +2084,24 @@ mod tests {
             InlineWrite::NotNow
         ));
 
-        // Guard 9: shared.is_dead() -> NotNow.
+        // Guard 9: shared.is_dead() -> NotNow (on a fresh session with available send
+        // credit and an unacked receive window so neither try_reserve_send nor ACK
+        // elision can mask the death guard in writer_idle).
+        let live_entry = open_session(&shared);
+        {
+            let mut core = live_entry.core.lock().unwrap();
+            let _ = core.stamp_syn();
+            core.on_recv_data(&SmpHeader::data(live_entry.sid, 1, 1, 4).unwrap(), b"p")
+                .unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+            assert!(core.can_reserve_send());
+        }
         shared.request_abort();
         assert!(matches!(
-            write_inline(&weak, &shared, &driver, &entry, b"z", None),
+            write_inline(&weak, &shared, &driver, &live_entry, b"z", None),
             InlineWrite::NotNow
         ));
+        assert!(!write_ack_inline(&weak, &shared, &driver, &live_entry));
     }
 
     #[test]
