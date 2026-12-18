@@ -18,9 +18,8 @@ evidence.
 ## When to use
 
 - Acting on review threads on any mssql-rs PR, from Copilot or a human.
-- Acting on any Copilot review summary with a **"Needs a closer look"** verdict — whether or not
-  open inline threads are listed, because Copilot carries over unresolved threads from earlier
-  rounds while sometimes naming a distinct unthreaded concern in the verdict rationale.
+- Acting on any Copilot review summary with a **"Needs a closer look"** verdict, whether or not
+  open inline threads are listed (see step 1).
 - Batches of review findings across stacked PRs: handle them in one bottom-up round.
 
 ## When NOT to use
