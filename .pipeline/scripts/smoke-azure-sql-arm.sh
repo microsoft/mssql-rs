@@ -27,7 +27,7 @@ sqlcmd() {
 }
 
 run() {
-  local host image_info platform image_id digest output='' started left elapsed
+  local host image_info platform image_id output='' started left elapsed
   host=$(bounded 10s uname -m)
   printf 'Host architecture: %s\n' "$host"
   [[ $host == aarch64 || $host == arm64 ]] || fail 'The smoke job needs a native ARM64 host.'
@@ -35,9 +35,9 @@ run() {
 
   bounded 1800s docker pull --platform linux/arm64 "$image" || fail 'ARM64 image pull failed.'
   image_info=$(bounded 15s docker image inspect \
-    --format '{{.Os}}/{{.Architecture}} {{.Id}} {{join .RepoDigests ","}}' "$image")
-  read -r platform image_id digest <<< "$image_info"
-  printf 'Pulled image: %s; ID: %s; digest: %s\n' "$platform" "$image_id" "$digest"
+    --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image") || fail 'Could not inspect the pulled image.'
+  read -r platform image_id <<< "$image_info"
+  printf 'Pulled image: %s; ID: %s\n' "$platform" "$image_id"
   [[ $platform == linux/arm64 ]] || fail 'The pulled image is not linux/arm64.'
 
   # See the Azure SQL Database container quickstart for license and resource settings.
