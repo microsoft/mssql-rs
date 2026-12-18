@@ -324,6 +324,8 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A failed-job retry can retain a successful artifact producer.** Will every wait for an
+  attempt-specific artifact terminate correctly if the producer is not retried?
 - **A daemon can outlive a failed identity save.** Can teardown verify ownership without the
   saved identity, and can it distinguish the current job attempt from a stale one?
 - **Normalization can conflate supplied and retained lengths.** When truncation,

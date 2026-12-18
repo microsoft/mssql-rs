@@ -72,6 +72,9 @@ jobs:
           CSR_ARTIFACT_NAME: 'vpn-csr-${{ parameters.clientId }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
           ABORT_ARTIFACT_NAME: '${{ parameters.consumerSentinel }}-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
           EXPECTED_CN: 'mssql-rs-$(Build.BuildId)-${{ parameters.clientId }}-$(System.StageAttempt)'
+          EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
+          SYSTEM_STAGENAME: $(System.StageName)
+          SYSTEM_STAGEATTEMPT: $(System.StageAttempt)
           BUILD_BUILDID: $(Build.BuildId)
           SYSTEM_COLLECTIONURI: $(System.CollectionUri)
           SYSTEM_TEAMPROJECT: $(System.TeamProject)
@@ -99,6 +102,7 @@ jobs:
 
       - bash: bash .pipeline/scripts/vpn/watch-consumer.sh
         displayName: 'Wait for the macOS job'
+        condition: and(succeeded(), ne(variables['VPN_CONSUMER_ALREADY_DONE'], 'true'))
         env:
           EXPECTED_CONSUMERS: '[{"job":"${{ parameters.consumerJob }}","sentinel":"${{ parameters.consumerSentinel }}"}]'
           SENTINEL_SUFFIX: '-$(SQL_CREDENTIAL_GENERATION)-$(System.StageAttempt)'
