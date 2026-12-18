@@ -358,8 +358,9 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 Every run first prints a collapsed "Disk sector sizes" group: `fsutil fsinfo
 sectorinfo` for C: and each SQL data volume, `Get-PhysicalDisk` sector sizes, and
 the `stornvme` `ForcedPhysicalSectorSizeInBytes` override. SQL Server does not
-start on disks that report sectors larger than 4 KB, so this records the image's
-sector size without waiting for an intermittent crash.
+start on disks that report sectors larger than 4 KB. The image normally reports
+4 KB, so this report shows whether any agent deployment differs when SQL Server
+crashes at boot (#1133).
 
 When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a

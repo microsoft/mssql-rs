@@ -148,9 +148,11 @@ function Write-SqlKeyDiagnostics($cert, $label) {
     }
 }
 
-# SQL Server supports only 512-byte and 4 KB sectors; NVMe disks that report larger
-# sectors crash startup after "misaligned log IOs" (#1133). Reported on every run so
-# the image's sector size is known without waiting for an intermittent crash. See
+# Two Windows CI runs crashed SQL Server at boot ("misaligned log IOs", then "Hit Fatal
+# Error", #1133). That matches SQL Server's failure on disks reporting sectors over
+# 4 KB, but a healthy agent on the same image and SKU reported 512-byte logical and
+# 4 KB physical sectors with no stornvme override. Logged on every run to show whether
+# some agent deployments report a different sector size. See
 # https://learn.microsoft.com/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size
 function Get-DiskSectorReport {
     try {
