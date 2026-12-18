@@ -503,7 +503,7 @@ impl QueryRegistry {
             reset_connection_ack: true,
             data_classification_ack: DataClassificationAck::default(),
             json_ack: None,
-            login_collation: crate::protocol::DEFAULT_LOGIN_COLLATION,
+            login_collation: crate::protocol::DEFAULT_COLLATION,
         };
 
         // Add default responses
@@ -685,7 +685,7 @@ impl QueryRegistry {
 
     /// Database collation, as five TDS collation bytes, that subsequent logins
     /// report, including reconnects. Defaults to
-    /// [`DEFAULT_LOGIN_COLLATION`](crate::protocol::DEFAULT_LOGIN_COLLATION)
+    /// [`DEFAULT_COLLATION`](crate::protocol::DEFAULT_COLLATION)
     /// (`SQL_Latin1_General_CP1_CI_AS`).
     pub fn set_login_collation(&mut self, collation: [u8; 5]) {
         self.login_collation = collation;

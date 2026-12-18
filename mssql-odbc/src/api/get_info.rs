@@ -2564,7 +2564,7 @@ mod tests {
         dbc_ref.inner.lock().unwrap().server_version =
             Some(mssql_tds::core::Version::new(15, 0, 4000, 0));
 
-        let stop_server = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION);
+        let stop_server = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_COLLATION);
         assert_eq!(get_wide_str(h.dbc, SQL_DBMS_VER).1, "16.00.0000");
 
         let lease = dbc_ref
@@ -2624,7 +2624,7 @@ mod tests {
 
     fn case_insensitive_collation() -> mssql_tds::token::tokens::SqlCollation {
         mssql_tds::token::tokens::SqlCollation::try_from(
-            &mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION[..],
+            &mssql_mock_tds::protocol::DEFAULT_COLLATION[..],
         )
         .unwrap()
     }
@@ -2694,7 +2694,7 @@ mod tests {
         let dbc_ref = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
         assert_eq!(identifier_cases(h.dbc), MIXED, "before connect");
 
-        let stop = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_LOGIN_COLLATION);
+        let stop = connect_to_mock(h.dbc, mssql_mock_tds::protocol::DEFAULT_COLLATION);
         assert_eq!(identifier_cases(h.dbc), MIXED, "case-insensitive login");
 
         let claim = || {
