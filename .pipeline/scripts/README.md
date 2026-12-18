@@ -359,7 +359,9 @@ When SQL Server is found already crashed before the step (a Stopped auto-start
 instance with a non-zero exit code), or fails to restart, the script prints a
 diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
 Control Manager events, the bound certificate and its key provider and key-file
-ACL, which are read even when the private key cannot be opened) and publishes the
+ACL, which are read even when the private key cannot be opened, and the disk
+sector sizes and `stornvme` `ForcedPhysicalSectorSizeInBytes` override, because
+SQL Server does not start on disks reporting sectors larger than 4 KB) and publishes the
 full set, including all ERRORLOG files, as the
 `sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
 collect nothing.
