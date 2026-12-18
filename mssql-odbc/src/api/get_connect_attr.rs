@@ -1219,7 +1219,14 @@ mod tests {
             },
             SQL_SUCCESS
         );
-        dbc.inner.lock().unwrap().connection_state = ConnectionState::Disconnected;
+        assert_eq!(
+            unsafe { crate::api::exports::SQLDisconnect(h.dbc) },
+            SQL_SUCCESS
+        );
+        assert_eq!(
+            dbc.inner.lock().unwrap().connection_state,
+            ConnectionState::Disconnected
+        );
         assert_eq!(get_u32(h.dbc, SQL_COPT_SS_USER_DATA), wide as u32);
     }
 

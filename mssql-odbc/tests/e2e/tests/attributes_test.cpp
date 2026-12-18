@@ -81,6 +81,11 @@
 //   56. CurrentCommandAdvancesThroughNonRowResults     - DML counts too
 //   57. QueryNotificationStringsRejectBadNegativeLengths - only SQL_NTS
 //   58. QueryNotificationTimeoutCeilingIsIntMax        - INT_MAX, not SQLULEN
+//
+// SQL Server vendor connection attributes (`SQL_COPT_SS_*`):
+//   66. UserDataReadsBackItsLow32Bits      - low 32 bits, StringLength 4
+//   67. UserDataSurvivesDisconnect         - pre-connect set; reconnect where
+//                                            the Driver Manager retains the DBC
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"
@@ -2620,10 +2625,11 @@ ODBC_TEST_F(AttributesTest, UserDataReadsBackItsLow32Bits) {
 }
 
 // -------------------------------------------------------------------
-// Variation 67 - the cookie is per-handle state, not per-session state.
-// A pre-connect set is visible once connected, and SQLDisconnect does not
-// reset a value the application set (ResetOptions skips options whose
-// "was set" flag is on, sqlcconn.cpp).
+// Variation 67 - a pre-connect set is visible once connected. The reconnect
+// check is limited to Windows, whose Driver Manager retains the driver's DBC
+// across SQLDisconnect. unixODBC frees that driver handle on disconnect, so a
+// new driver DBC cannot retain the old handle's cookie; the driver-level
+// SQLDisconnect persistence is tested directly in Rust.
 // -------------------------------------------------------------------
 ODBC_TEST_F(AttributesTest, UserDataSurvivesDisconnect) {
     SQLHDBC dbc = SQL_NULL_HDBC;
@@ -2644,7 +2650,10 @@ ODBC_TEST_F(AttributesTest, UserDataSurvivesDisconnect) {
                                         static_cast<std::uintptr_t>(0x2222u)),
                                     0),
                   SQL_HANDLE_DBC, dbc);
+    EXPECT_EQ(LowWordOverFill(0x2222u), ReadUserData(dbc, &written));
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
     EXPECT_TRUE(SQL_SUCCEEDED(SQLDisconnect(dbc)));
+#if defined(_WIN32)
     ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "")))
         << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
 
@@ -2652,5 +2661,6 @@ ODBC_TEST_F(AttributesTest, UserDataSurvivesDisconnect) {
     EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
 
     SQLDisconnect(dbc);
+#endif
     SQLFreeHandle(SQL_HANDLE_DBC, dbc);
 }
