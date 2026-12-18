@@ -49,7 +49,7 @@ use super::gssapi_ffi::{
     GSS_C_NO_CREDENTIAL, GSS_C_NO_OID, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc,
     GssCtxIdT, GssNameT, GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
     gss_delete_sec_context, gss_import_name, gss_init_sec_context, gss_release_buffer,
-    gss_release_name, spnego_mechanism,
+    gss_release_name, kerberos_principal_name, spnego_mechanism,
 };
 use crate::security::{
     IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
@@ -103,8 +103,7 @@ pub struct GssapiContext {
     /// The SPN being used for authentication
     spn: String,
 
-    /// The name handed to `gss_import_name`: `spn` as given, or converted to
-    /// `service@host` for a generated SPN.
+    /// The name handed to `gss_import_name`, preserving the port and realm.
     imported_name: String,
 
     /// GSSAPI context handle
@@ -187,18 +186,11 @@ impl GssapiContext {
         // Check GSSAPI availability first
         Self::check_availability()?;
 
-        // Determine SPN and whether it was user-provided
-        // For auto-generated SPNs, canonicalize the hostname via DNS lookup
-        // to ensure it matches the SPN registered in Active Directory
-        let (spn, is_user_provided) = match &config.server_spn {
-            Some(user_spn) => (user_spn.clone(), true),
-            None => (make_spn_canonicalized(server, None, port), false),
-        };
-
-        // Import the SPN as a GSSAPI name
-        // Only convert auto-generated SPNs; user-provided SPNs are used as-is
-        let imported_name = gssapi_name(&spn, is_user_provided);
-        let target_name = import_name(&spn, is_user_provided)?;
+        let spn = config
+            .server_spn
+            .clone()
+            .unwrap_or_else(|| make_spn_canonicalized(server, None, port));
+        let (imported_name, target_name) = import_name(&spn)?;
 
         Ok(Self {
             spn,
@@ -221,9 +213,9 @@ impl GssapiContext {
     pub fn for_http_negotiate(host: &str) -> Result<Self, SecurityError> {
         Self::check_availability()?;
         let spn = format!("HTTP@{host}");
-        let target_name = import_name(&spn, true)?;
+        let (imported_name, target_name) = import_name(&spn)?;
         Ok(Self {
-            imported_name: spn.clone(),
+            imported_name,
             spn,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
@@ -435,33 +427,16 @@ impl Drop for GssapiContext {
     }
 }
 
-/// Imports an SPN string into a GSSAPI name handle.
-///
-/// GSSAPI expects service names in `service@host` format when using
-/// GSS_C_NT_HOSTBASED_SERVICE. For auto-generated SPNs, this function converts
-/// the Windows-style SPN format `MSSQLSvc/host:port` to `MSSQLSvc@host`.
-/// User-provided SPNs are passed through unchanged to allow full control.
-///
-/// # Arguments
-///
-/// * `spn` - The SPN string to import
-/// * `user_provided` - If true, the SPN is used as-is without conversion
-fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError> {
+fn import_name(spn: &str) -> Result<(String, GssNameT), SecurityError> {
     let mut minor_status: GssOmUint32 = 0;
     let mut target_name: GssNameT = ptr::null_mut();
 
-    let gssapi_name = gssapi_name(spn, user_provided);
-    if !user_provided && gssapi_name != spn {
-        tracing::debug!(
-            "Converted auto-generated SPN '{}' to GSSAPI format '{}'",
-            spn,
-            gssapi_name
-        );
-    }
+    let (gssapi_name, name_type) = gssapi_name(spn);
     let mut name_buffer = GssBufferDesc::from_str(&gssapi_name);
-
-    // Use GSS_C_NT_HOSTBASED_SERVICE for "service@host" format
-    let name_type = get_gss_nt_service_name();
+    let name_type = match name_type {
+        GssapiNameType::HostBasedService => get_gss_nt_service_name(),
+        GssapiNameType::KerberosPrincipal => kerberos_principal_name(),
+    };
 
     let major_status = unsafe {
         gss_import_name(
@@ -480,52 +455,29 @@ fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError
         )));
     }
 
-    Ok(target_name)
+    Ok((gssapi_name, target_name))
 }
 
-/// The name imported for `spn`: as given when user-provided, otherwise in
-/// GSSAPI host-based service format.
-fn gssapi_name(spn: &str, user_provided: bool) -> String {
-    if user_provided {
-        spn.to_string()
-    } else {
-        convert_spn_to_gssapi_format(spn)
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum GssapiNameType {
+    HostBasedService,
+    KerberosPrincipal,
 }
 
-/// Converts a Windows-style SPN to GSSAPI host-based service format.
-///
-/// Windows SPNs use the format `MSSQLSvc/host:port` or `MSSQLSvc/host:instance`,
-/// but GSSAPI's GSS_C_NT_HOSTBASED_SERVICE expects `service@host`.
-///
-/// # Examples
-/// - `MSSQLSvc/sql.example.local:1433` → `MSSQLSvc@sql.example.local`
-/// - `MSSQLSvc/server:INSTANCE1` → `MSSQLSvc@server`
-/// - `MSSQLSvc@host` (already in GSSAPI format) → `MSSQLSvc@host`
-fn convert_spn_to_gssapi_format(spn: &str) -> String {
-    // If already in GSSAPI format (contains @), return as-is
-    if spn.contains('@') && !spn.contains('/') {
-        return spn.to_string();
-    }
-
-    // Parse Windows SPN format: service/host:port or service/host:instance
-    if let Some(slash_pos) = spn.find('/') {
-        let service = &spn[..slash_pos];
-        let rest = &spn[slash_pos + 1..];
-
-        // Extract host: everything before the last colon, which starts the
-        // port or instance (an IPv6 host has colons of its own), or the whole
-        // string if there is no colon
-        let host = if let Some(colon_pos) = rest.rfind(':') {
-            &rest[..colon_pos]
+// Match .NET pal_gssapi.c NetSecurityNative_ImportPrincipalName: preserve an
+// explicit realm as a principal; otherwise change only the service separator.
+fn gssapi_name(spn: &str) -> (String, GssapiNameType) {
+    if let Some((service, host)) = spn.split_once('/') {
+        if spn.contains('@') {
+            (spn.to_string(), GssapiNameType::KerberosPrincipal)
         } else {
-            rest
-        };
-
-        format!("{}@{}", service, host)
+            (
+                format!("{service}@{host}"),
+                GssapiNameType::HostBasedService,
+            )
+        }
     } else {
-        // Unexpected format, return as-is
-        spn.to_string()
+        (spn.to_string(), GssapiNameType::HostBasedService)
     }
 }
 
@@ -542,7 +494,7 @@ mod tests {
         // but should at least not panic
         if let Ok(ctx) = result {
             assert_eq!(ctx.spn(), "MSSQLSvc/server.contoso.com:1433");
-            assert_eq!(ctx.imported_name(), "MSSQLSvc@server.contoso.com");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc@server.contoso.com:1433");
             assert!(!ctx.is_complete());
         }
     }
@@ -552,21 +504,39 @@ mod tests {
         let config = IntegratedAuthConfig::with_spn("MSSQLSvc/custom:5000".to_string());
         if let Ok(ctx) = GssapiContext::new(&config, "server", 1433) {
             assert_eq!(ctx.spn(), "MSSQLSvc/custom:5000");
-            assert_eq!(ctx.imported_name(), "MSSQLSvc/custom:5000");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc@custom:5000");
         }
     }
 
     #[test]
     fn the_imported_name_is_the_one_gssapi_receives() {
-        // A generated SPN is converted to service@host; an explicit one is not.
-        assert_eq!(
-            gssapi_name("MSSQLSvc/server.contoso.com:1433", false),
-            "MSSQLSvc@server.contoso.com"
-        );
-        assert_eq!(
-            gssapi_name("MSSQLSvc/server.contoso.com:1433", true),
-            "MSSQLSvc/server.contoso.com:1433"
-        );
+        if !gssapi_ffi::is_gssapi_available() {
+            println!("Skipping GSSAPI import test: library unavailable");
+            return;
+        }
+        for (config, spn, imported) in [
+            (
+                IntegratedAuthConfig::new(),
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            (
+                IntegratedAuthConfig::with_spn("MSSQLSvc/sql.example.local:14333".to_string()),
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            (
+                IntegratedAuthConfig::with_spn(
+                    "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL".to_string(),
+                ),
+                "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL",
+                "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL",
+            ),
+        ] {
+            let ctx = GssapiContext::new(&config, "sql.example.local", 14333).unwrap();
+            assert_eq!(ctx.spn(), spn);
+            assert_eq!(ctx.imported_name(), imported);
+        }
     }
 
     #[test]
@@ -651,7 +621,8 @@ mod tests {
         assert_ne!(flags & GSS_C_MUTUAL_FLAG, 0);
         let oid = unsafe { &*ContextPurpose::HttpNegotiate.mechanism() };
         let bytes = unsafe { std::slice::from_raw_parts(oid.elements as *const u8, 6) };
-        assert_eq!(oid.length, 6);
+        let length = oid.length;
+        assert_eq!(length, 6);
         assert_eq!(bytes, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]);
         // The TDS login path keeps its existing mechanism and flags.
         assert!(ContextPurpose::TdsLogin.mechanism().is_null());
@@ -670,39 +641,47 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_spn_to_gssapi_format() {
-        // Standard port-based SPN
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/sql.example.local:1433"),
-            "MSSQLSvc@sql.example.local"
-        );
+    fn test_gssapi_hostbased_names_preserve_suffixes() {
+        for (spn, expected) in [
+            (
+                "MSSQLSvc/sql.example.local:1433",
+                "MSSQLSvc@sql.example.local:1433",
+            ),
+            (
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            ("MSSQLSvc/server:INSTANCE1", "MSSQLSvc@server:INSTANCE1"),
+            ("MSSQLSvc@host", "MSSQLSvc@host"),
+            ("MSSQLSvc@host:14333", "MSSQLSvc@host:14333"),
+            ("MSSQLSvc/server", "MSSQLSvc@server"),
+            ("MSSQLSvc/::1:1433", "MSSQLSvc@::1:1433"),
+            (
+                "MSSQLSvc/[2001:db8::1]:14333",
+                "MSSQLSvc@[2001:db8::1]:14333",
+            ),
+            ("HTTP@adfs.contoso.com", "HTTP@adfs.contoso.com"),
+        ] {
+            assert_eq!(
+                gssapi_name(spn),
+                (expected.to_string(), GssapiNameType::HostBasedService),
+                "{spn}"
+            );
+        }
+    }
 
-        // Instance-based SPN
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/server:INSTANCE1"),
-            "MSSQLSvc@server"
-        );
-
-        // Already in GSSAPI format
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc@host"),
-            "MSSQLSvc@host"
-        );
-
-        // SPN without port (unusual but possible)
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/server"),
-            "MSSQLSvc@server"
-        );
-
-        // An IPv6 host keeps its colons; only the port is dropped.
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/::1:1433"),
-            "MSSQLSvc@::1"
-        );
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/fe80::1:INST"),
-            "MSSQLSvc@fe80::1"
-        );
+    #[test]
+    fn test_gssapi_realm_qualified_names_are_principals() {
+        for spn in [
+            "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+            "MSSQLSvc/sql.example.local:14333@OTHER.REALM",
+            "MSSQLSvc/server:INSTANCE1@EXAMPLE.LOCAL",
+            "MSSQLSvc/server@EXAMPLE.LOCAL",
+        ] {
+            assert_eq!(
+                gssapi_name(spn),
+                (spn.to_string(), GssapiNameType::KerberosPrincipal)
+            );
+        }
     }
 }

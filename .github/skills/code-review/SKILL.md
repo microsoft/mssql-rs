@@ -324,6 +324,16 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A stricter shared fixture can invalidate existing success cases.** Which consumers still
+  depend on the removed alias or capability? Check ignored end-to-end tests selected by CI
+  as well as new isolated tests; require positive cases using the retained fixture and
+  negative cases rejecting the removed alternative. Do copied runner fixtures stage new
+  sibling-script dependencies and exercise their rejection paths?
+- **Authentication target changes also affect diagnostics and cache selection.** Does every
+  reconstructed target retain the same suffix and realm? Test a cache with only the intended
+  service ticket and no TGT, plus a canonicalized host with matching and mismatched suffixes.
+  Drive the actual selection entry point with both explicit and derived targets; assert the
+  displayed identity separately from the normalized lookup identity.
 - **Shared runners keep state and old tools between jobs.** Can a hosted-only workaround
   run on a shared pool? Check which branch the wiring test inspects and which interpreter
   delegated scripts resolve after PATH changes. Do standalone script tests supply the selected
