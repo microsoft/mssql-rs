@@ -27,9 +27,9 @@ use crate::api::odbc_types::{
     SQL_COPT_SS_DATACLASSIFICATION_VERSION, SQL_COPT_SS_ENCRYPT, SQL_COPT_SS_INTEGRATED_SECURITY,
     SQL_COPT_SS_LONGASMAX, SQL_COPT_SS_MULTISUBNET_FAILOVER, SQL_COPT_SS_RESET_CONNECTION,
     SQL_COPT_SS_TNIR, SQL_COPT_SS_TRUST_SERVER_CERTIFICATE, SQL_COPT_SS_TXN_ISOLATION,
-    SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT, SQL_ERROR,
-    SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES, SqlHandle,
-    SqlInteger, SqlPointer, SqlReturn,
+    SQL_COPT_SS_USER_DATA, SQL_COPT_SS_WARN_ON_CP_ERROR, SQL_EN_OFF, SQL_EN_ON, SQL_EN_STRICT,
+    SQL_ERROR, SQL_INVALID_HANDLE, SQL_SUCCESS, SQL_SUCCESS_WITH_INFO, SQL_WARN_NO, SQL_WARN_YES,
+    SqlHandle, SqlInteger, SqlPointer, SqlReturn,
 };
 #[cfg(not(windows))]
 use crate::api::odbc_types::{SQL_NTS, SYSNAMELEN, SqlWChar};
@@ -395,6 +395,13 @@ unsafe fn sql_set_connect_attr_w_impl(
         // (`sqlctran.cpp:43,50`), so only the low 32 bits count.
         SQL_COPT_SS_AUTOBEGINTXN => {
             state.auto_begin_txn = value_ptr.addr() as u32 != 0;
+            SQL_SUCCESS
+        }
+        // Unchecked and accepted in any connection state, as on msodbcsql
+        // (`sqlcmisc.cpp`, "Options which have no checking"). Stored at full
+        // width; only the getter narrows it.
+        SQL_COPT_SS_USER_DATA => {
+            state.user_data = value_ptr.addr();
             SQL_SUCCESS
         }
         // Settable at any time, before or after connect: it changes only how the

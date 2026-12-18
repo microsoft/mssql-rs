@@ -2557,3 +2557,100 @@ ODBC_TEST_F(AttributesTest, ConnectionIntegerGetsReportTheValueWidth) {
         EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
     }
 }
+
+// ===========================================================================
+// SQL_COPT_SS_USER_DATA (AB#52142)
+//
+// An opaque pointer-sized cookie the driver stores without validation and
+// never interprets. msodbcsql's getter copies it out as a UDWORD
+// (sqlcmisc.cpp), so a 64-bit caller reads back only the low 32 bits and a
+// StringLength of 4, and the rest of its buffer is left untouched.
+// ===========================================================================
+
+#define SQL_COPT_SS_USER_DATA 1205
+
+namespace {
+
+std::uintptr_t ReadUserData(SQLHDBC dbc, SQLINTEGER* written) {
+    // Prefilled so a get that writes only four bytes is distinguishable from
+    // one that writes the whole pointer.
+    std::uintptr_t value = 0;
+    std::memset(&value, 0xA5, sizeof(value));
+    EXPECT_SQL_OK(SQLGetConnectAttr(dbc, SQL_COPT_SS_USER_DATA, &value,
+                                    sizeof(value), written),
+                  SQL_HANDLE_DBC, dbc);
+    return value;
+}
+
+std::uintptr_t LowWordOverFill(std::uintptr_t value) {
+    std::uintptr_t expected = 0;
+    std::memset(&expected, 0xA5, sizeof(expected));
+    const auto low = static_cast<SQLUINTEGER>(value);
+    std::memcpy(&expected, &low, sizeof(low));
+    return expected;
+}
+
+}  // namespace
+
+// -------------------------------------------------------------------
+// Variation 66 - the default is SQL_UD_NOTSET (null), and a set on an open
+// connection reads back truncated to its low 32 bits with StringLength 4.
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, UserDataReadsBackItsLow32Bits) {
+    SQLINTEGER written = -1;
+    EXPECT_EQ(LowWordOverFill(0), ReadUserData(dbc_, &written));
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
+
+    const std::uintptr_t cookie =
+        sizeof(std::uintptr_t) == 8
+            ? static_cast<std::uintptr_t>(0x123456789ABCDEF0ull)
+            : static_cast<std::uintptr_t>(0x9ABCDEF0u);
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc_, SQL_COPT_SS_USER_DATA,
+                                    reinterpret_cast<SQLPOINTER>(cookie), 0),
+                  SQL_HANDLE_DBC, dbc_);
+
+    written = -1;
+    EXPECT_EQ(LowWordOverFill(cookie), ReadUserData(dbc_, &written));
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
+
+    // Null outputs are accepted.
+    EXPECT_SQL_OK(SQLGetConnectAttr(dbc_, SQL_COPT_SS_USER_DATA, nullptr, 0,
+                                    nullptr),
+                  SQL_HANDLE_DBC, dbc_);
+}
+
+// -------------------------------------------------------------------
+// Variation 67 - the cookie is per-handle state, not per-session state.
+// A pre-connect set is visible once connected, and SQLDisconnect does not
+// reset a value the application set (ResetOptions skips options whose
+// "was set" flag is on, sqlcconn.cpp).
+// -------------------------------------------------------------------
+ODBC_TEST_F(AttributesTest, UserDataSurvivesDisconnect) {
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc, SQL_COPT_SS_USER_DATA,
+                                    reinterpret_cast<SQLPOINTER>(
+                                        static_cast<std::uintptr_t>(0x1111u)),
+                                    0),
+                  SQL_HANDLE_DBC, dbc);
+    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "")))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+
+    SQLINTEGER written = -1;
+    EXPECT_EQ(LowWordOverFill(0x1111u), ReadUserData(dbc, &written));
+
+    ASSERT_SQL_OK(SQLSetConnectAttr(dbc, SQL_COPT_SS_USER_DATA,
+                                    reinterpret_cast<SQLPOINTER>(
+                                        static_cast<std::uintptr_t>(0x2222u)),
+                                    0),
+                  SQL_HANDLE_DBC, dbc);
+    EXPECT_TRUE(SQL_SUCCEEDED(SQLDisconnect(dbc)));
+    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "")))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+
+    EXPECT_EQ(LowWordOverFill(0x2222u), ReadUserData(dbc, &written));
+    EXPECT_EQ(static_cast<SQLINTEGER>(sizeof(SQLUINTEGER)), written);
+
+    SQLDisconnect(dbc);
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
