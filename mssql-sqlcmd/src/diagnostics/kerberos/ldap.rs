@@ -223,9 +223,12 @@ struct Srv {
 }
 
 /// The SRV records DNS has for `name`, in the order to try them: by
-/// priority, then the heaviest first. The resolver keeps its state per
-/// thread (glibc's and Apple's `_res`; musl's keeps none), so that queries
-/// on threads of their own do not meet.
+/// priority, then the heaviest first. Two queries must not run at once:
+/// Apple's libresolv shares its state (`_res`) across threads for a program
+/// built for macOS before 15.4, as sqlcmd is (glibc's is per thread, and
+/// musl keeps none). The only query left to finish alone, for the global
+/// catalogs of a child domain's forest, is the last of a lookup, and a
+/// diagnosis runs one lookup.
 fn srv(name: &str) -> Vec<Srv> {
     let (Some(query), Ok(name)) = (res_query(), std::ffi::CString::new(name)) else {
         return Vec::new();

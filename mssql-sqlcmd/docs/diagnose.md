@@ -623,8 +623,9 @@ user's Kerberos ticket (SASL GSSAPI with the Kerberos V5 mechanism), which
 needs a valid ticket-granting ticket. A domain controller of a realm that is
 a child domain, which has no global catalog records of its own, names its
 forest's root domain (its RootDSE's `rootDomainNamingContext`): a global
-catalog of the forest is searched then, within half the time left, whose
-other half the domain's own search keeps, else the domain. The bind must
+catalog of the forest is searched then, within half of the time left (reading
+the RootDSE and finding the catalogs included), and the domain's own search
+keeps the other half, else the domain. The bind must
 authenticate the server, with integrity and sequencing, and agree a sealed
 layer (when the Kerberos context provides confidentiality), else a signed
 one, before its answer is used: a server that ends the bind sooner, or offers
