@@ -1718,6 +1718,40 @@ def test_aces_macos_producers_cover_queue_and_job_budgets(stage_name):
     assert job_timeout(signer_template, signer) * 60 >= queue_seconds + (consumer_minutes + 20) * 60
 
 
+def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_link():
+    stages = load_template("validation-stages.yml")["stages"]
+    jobs = {
+        job["job"]: job
+        for stage in stages
+        for job in _macos_branch(stage.get("jobs", []), _MACOS_REMOTE, True)
+        if "${{ parameters.macOSAcesPool }}" in str(job.get("pool", {}))
+    }
+    assert {"Build_MacOS", "Test_MacOS", "Build_mssql_python_MacOS"} <= jobs.keys()
+    prep = "macos-aces-prep-template.yml"
+    cleanup = "macos-aces-cleanup-template.yml"
+    for name, job in jobs.items():
+        pool = job["pool"].get(_MACOS_REMOTE, job["pool"])
+        assert pool["name"] == "${{ parameters.macOSAcesPool }}", name
+        steps = _macos_branch(job["steps"], _MACOS_REMOTE, True)
+        if name == "Build_mssql_python_MacOS":
+            [step] = steps
+            steps = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, True)
+        templates = [step.get("template") for step in steps]
+        assert templates.index(prep) < templates.index("install-dependencies.yml"), name
+        assert templates[-1] == cleanup, name
+        if name == "Test_MacOS":
+            # CI-only job with no hosted branch.
+            continue
+        hosted = _macos_branch(job["steps"], _MACOS_REMOTE, False)
+        if name == "Build_mssql_python_MacOS":
+            [step] = hosted
+            hosted = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, False)
+        assert not {prep, cleanup}.intersection(step.get("template") for step in hosted), name
+    [restore] = load_template(cleanup)["steps"]
+    assert restore["condition"] == "always()"
+    assert restore["script"] == "bash .pipeline/scripts/prepare-macos-aces.sh --restore-openssl"
+
+
 @pytest.mark.parametrize(
     "template",
     ["test-mssql-python-macos-template.yml", "test-mssql-python-odbc-template.yml"],
@@ -1763,6 +1797,29 @@ def test_macos_sql_setup_always_starts_in_the_background():
     assert (
         'background-step.sh wait \\"$(Agent.TempDirectory)/macos-sql\\" 3300'
     ) in script
+
+
+def test_macos_startup_budgets_allow_a_full_retry_and_fit_outer_limits():
+    def default(script, name):
+        text = (_ROOT / ".pipeline" / "scripts" / script).read_text(encoding="utf-8")
+        return int(re.search(rf"{name}=\$\{{{name}:-([0-9]+)\}}", text).group(1))
+
+    attempt = default("start-colima-macos.sh", "COLIMA_START_TIMEOUT_SECONDS")
+    attempts = default("start-colima-macos.sh", "COLIMA_START_ATTEMPTS")
+    colima = default("start-colima-macos.sh", "COLIMA_BUDGET_SECONDS")
+    sql = default("start-sql-server-macos.sh", "SETUP_BUDGET_SECONDS")
+    assert attempt >= 900
+    assert attempts >= 2
+    assert colima >= 2 * attempt + 120
+
+    # Hosted Colima now only backs the PR mssql-python macOS job.
+    python = _macos_branch(
+        load_template("test-mssql-python-macos-template.yml")["steps"], _PYTHON_REMOTE, False
+    )
+    join = next(step for step in python if step.get("displayName") == "Wait for Colima and SQL Server")
+    timeout = int(join["script"].rsplit(" ", 1)[1])
+    assert timeout >= colima + sql + 180
+    assert join["timeoutInMinutes"] * 60 > timeout
 
 
 def _background_step(tmp_path, *args, timeout=30):
@@ -2679,6 +2736,46 @@ def test_shared_miri_filter_does_not_require_the_odbc_package():
         "default-filter = 'test(::memory_safety::) | "
         "test(conversion::param_buffer::tests::misaligned_)'"
     ) in profile
+
+
+def test_macos_ci_runs_native_odbc_e2e_against_remote_sql():
+    stages = load_template("validation-stages.yml")["stages"]
+    build = next(stage for stage in stages if stage["stage"] == "Build")
+    job = next(
+        job for job in _macos_branch(build["jobs"], _MACOS_REMOTE, True)
+        if job.get("job") == "Test_MacOS"
+    )
+    assert not any(
+        job.get("job") == "Test_MacOS" for job in _macos_branch(build["jobs"], _MACOS_REMOTE, False)
+    )
+    assert job["pool"]["name"] == "${{ parameters.macOSAcesPool }}"
+    steps = job["steps"]
+    rust = next(step for step in steps if step.get("template") == "build-template.yml")
+    assert rust["parameters"].get("enableTests", True) is True
+    assert rust["parameters"]["prebuildTests"] is True
+    [connect] = rust["parameters"]["beforeTestSteps"]
+    assert connect["template"] == "macos-vpn-template.yml"
+    assert connect["parameters"]["phase"] == "connect"
+    install = next(
+        step for step in steps
+        if step.get("displayName") == "Install ODBC C++ e2e dependencies (macOS)"
+    )
+    run = next(
+        step for step in steps
+        if step.get("displayName") == "Run ODBC C++ e2e tests (macOS)"
+    )
+    publish = next(
+        step for step in steps
+        if step.get("displayName") == "Publish ODBC e2e test results (macOS)"
+    )
+    teardown = next(
+        step for step in steps
+        if step.get("template") == "macos-vpn-template.yml"
+        and step["parameters"]["phase"] == "teardown"
+    )
+    order = [steps.index(step) for step in (rust, install, run, publish, teardown)]
+    assert order == sorted(order)
+    assert run["env"]["ODBC_TEST_SERVER"] == "$(DB_HOST),$(DB_PORT)"
 
 
 def test_non_windows_format_installs_rustfmt_first():
