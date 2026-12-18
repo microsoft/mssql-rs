@@ -23,7 +23,7 @@ cargo bclippy            # lint — -D warnings fails the build on any warning (
 cargo btest              # test with coverage via nextest
 ```
 
-`mssql-py-core` and `mssql-mock-tds-py` are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*` (`.ps1` on Windows, `.sh` on Unix) rather than workspace-only `cargo bfmt` / `cargo bclippy` whenever either crate is touched:
+`mssql-py-core` and `mssql-mock-tds-py` are excluded from the workspace, so use `scripts/bfmt.*` and `scripts/bclippy.*` (`.ps1` on Windows, `.sh` on Unix) rather than workspace-only `cargo bfmt` / `cargo bclippy` whenever either crate, or a crate it depends on (`mssql-tds`, `mssql-mock-tds`), is touched:
 
 ```powershell
 .\scripts\bfmt.ps1      # fmt check: workspace + mssql-py-core + mssql-mock-tds-py

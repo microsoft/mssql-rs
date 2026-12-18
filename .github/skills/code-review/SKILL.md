@@ -483,7 +483,7 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   trailing sentinel and `u8::MAX` with no extra bytes) asserting payload and sentinel
   stay unread.
 - **A request timeout must charge every wait to one deadline.** Flag any
-  `timeout(budget, …)` on admission, lock/barrier wait, send, or response drain whose
+  `timeout(budget, …)` on any wait (admission, lock/barrier wait, send, response drain) whose
   budget is not derived from one absolute deadline taken at entry, any helper that waits
   on behalf of an operation carrying a caller or operation-level absolute deadline but
   whose signature takes only a relative timeout, and any work budget (poll, frame, or
