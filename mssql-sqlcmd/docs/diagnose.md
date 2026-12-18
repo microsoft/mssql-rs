@@ -615,15 +615,16 @@ limit (Windows LDAP's default is two minutes). Elsewhere, a
 global catalog of the client's realm (on macOS, whose cache is not read, the
 realm of the default credentials GSSAPI finds for the bind), else one of its
 domain controllers, is
-found through Active Directory's DNS records (`_gc._tcp`, then
-`_ldap._tcp.dc._msdcs`), which no other directory has, each connection with a
-share of the time left among the servers still to try, and bound to with the
+found through Active Directory's DNS records (`_gc._tcp`, then, only when no
+global catalog takes the connection, `_ldap._tcp.dc._msdcs`), which no other
+directory has, each connection with a share of the time left among the
+servers still to try, and bound to with the
 user's Kerberos ticket (SASL GSSAPI with the Kerberos V5 mechanism), which
 needs a valid ticket-granting ticket. A domain controller of a realm that is
 a child domain, which has no global catalog records of its own, names its
 forest's root domain (its RootDSE's `rootDomainNamingContext`): a global
-catalog of the forest is searched then, with the time left but one share,
-which the domain's own search keeps, else the domain. The bind must
+catalog of the forest is searched then, within half the time left, whose
+other half the domain's own search keeps, else the domain. The bind must
 authenticate the server, with integrity and sequencing, and agree a sealed
 layer (when the Kerberos context provides confidentiality), else a signed
 one, before its answer is used: a server that ends the bind sooner, or offers

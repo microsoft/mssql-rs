@@ -284,6 +284,19 @@ impl GssapiContext {
         unsafe { gssapi_ffi::unwrap(context, token) }
     }
 
+    /// The most a message may hold, once the context is established, for its
+    /// token from [`wrap`](Self::wrap) to take no more than `token` bytes:
+    /// signed, and sealed when `seal`. A SASL security layer's buffers are
+    /// kept to the size the peer takes this way (RFC 4752 3.1).
+    pub fn wrap_size_limit(&self, seal: bool, token: usize) -> Result<usize, SecurityError> {
+        let context = self.established()?;
+        let token = u32::try_from(token).unwrap_or(u32::MAX);
+        // SAFETY: an established context of this library, which the call
+        // only reads.
+        let most = unsafe { gssapi_ffi::wrap_size_limit(context, seal, token) }?;
+        Ok(usize::try_from(most).unwrap_or(usize::MAX))
+    }
+
     fn established(&self) -> Result<GssCtxIdT, SecurityError> {
         if self.is_complete && self.ctx_handle.0 != GSS_C_NO_CONTEXT {
             Ok(self.ctx_handle.0)
@@ -827,6 +840,10 @@ mod tests {
             ));
             assert!(matches!(
                 ctx.unwrap(b"token"),
+                Err(SecurityError::InternalError(_))
+            ));
+            assert!(matches!(
+                ctx.wrap_size_limit(true, 1 << 16),
                 Err(SecurityError::InternalError(_))
             ));
             assert!(!ctx.confidentiality());

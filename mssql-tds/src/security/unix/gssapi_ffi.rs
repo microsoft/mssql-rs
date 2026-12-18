@@ -309,6 +309,15 @@ type GssUnwrapFn = unsafe extern "C" fn(
     qop_state: *mut GssOmUint32,
 ) -> GssOmUint32;
 
+type GssWrapSizeLimitFn = unsafe extern "C" fn(
+    minor_status: *mut GssOmUint32,
+    context_handle: GssCtxIdT,
+    conf_req_flag: i32,
+    qop_req: GssOmUint32,
+    req_output_size: GssOmUint32,
+    max_input_size: *mut GssOmUint32,
+) -> GssOmUint32;
+
 /// SPNEGO mechanism OID 1.3.6.1.5.5.2 (RFC 4178), the mechanism HTTP
 /// `Negotiate` (RFC 4559) requires.
 static GSS_SPNEGO_MECHANISM_BYTES: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
@@ -433,6 +442,7 @@ struct GssapiLibrary {
     /// established (a SASL security layer).
     gss_wrap: Option<GssWrapFn>,
     gss_unwrap: Option<GssUnwrapFn>,
+    gss_wrap_size_limit: Option<GssWrapSizeLimitFn>,
     /// GSS_C_NT_HOSTBASED_SERVICE OID pointer (from library or fallback)
     gss_c_nt_hostbased_service: GssOid,
 }
@@ -512,6 +522,7 @@ impl GssapiLibrary {
         let gss_oid_to_str = load_sym("gss_oid_to_str");
         let gss_wrap = load_sym("gss_wrap");
         let gss_unwrap = load_sym("gss_unwrap");
+        let gss_wrap_size_limit = load_sym("gss_wrap_size_limit");
 
         // Check all required symbols were loaded
         if gss_init_sec_context.is_null()
@@ -579,6 +590,8 @@ impl GssapiLibrary {
                 .then(|| unsafe { std::mem::transmute(gss_oid_to_str) }),
             gss_wrap: (!gss_wrap.is_null()).then(|| unsafe { std::mem::transmute(gss_wrap) }),
             gss_unwrap: (!gss_unwrap.is_null()).then(|| unsafe { std::mem::transmute(gss_unwrap) }),
+            gss_wrap_size_limit: (!gss_wrap_size_limit.is_null())
+                .then(|| unsafe { std::mem::transmute(gss_wrap_size_limit) }),
             gss_c_nt_hostbased_service,
         })
     }
@@ -922,6 +935,47 @@ pub(super) unsafe fn unwrap(
     };
     // SAFETY: as in `oid_to_string`.
     unsafe { take_buffer(lib, major, minor, &mut output) }.map(|message| (message, sealed != 0))
+}
+
+/// The most a message may hold for `gss_wrap` to protect it for the peer of
+/// `context` in a token of no more than `token` bytes: signed, and sealed
+/// when `seal`.
+///
+/// # Safety
+///
+/// `context` is a context this library established.
+pub(super) unsafe fn wrap_size_limit(
+    context: GssCtxIdT,
+    seal: bool,
+    token: GssOmUint32,
+) -> Result<GssOmUint32, crate::security::SecurityError> {
+    let lib = get_gssapi_lib().ok_or_else(library_missing)?;
+    let limit = lib
+        .gss_wrap_size_limit
+        .ok_or_else(|| unsupported("gss_wrap_size_limit"))?;
+    let mut minor: GssOmUint32 = 0;
+    let mut most: GssOmUint32 = 0;
+    // SAFETY: the caller's context; the library only writes `minor` and
+    // `most`.
+    let major = unsafe {
+        limit(
+            &mut minor,
+            context,
+            i32::from(seal),
+            0, // GSS_C_QOP_DEFAULT
+            token,
+            &mut most,
+        )
+    };
+    if major == GSS_S_COMPLETE {
+        Ok(most)
+    } else {
+        Err(crate::security::SecurityError::GssapiError {
+            major,
+            minor,
+            message: get_gssapi_error(major, minor),
+        })
+    }
 }
 
 /// The bytes of `buffer`, which the library filled when `major` is

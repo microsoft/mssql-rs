@@ -59,11 +59,7 @@ pub(super) fn lookup(query: Query) -> Lookup {
     let Some(realm) = realm.as_deref() else {
         return Lookup::NoCredentials;
     };
-    lookup_on(
-        &directory_servers(realm, DIRECTORY.resolve),
-        &query,
-        DIRECTORY,
-    )
+    look_up_in(&realm.to_ascii_lowercase(), &query, DIRECTORY)
 }
 
 /// How SRV records are found: DNS, or a test's.
@@ -88,15 +84,15 @@ const DIRECTORY: Directory = Directory {
 
 /// Looks the SPN up on the first of `servers` that takes the connection.
 /// Each connection has an equal share of the time left among the servers
-/// still to try, so that one whose port is filtered leaves time for the
-/// next; the bind and search have all that is left.
-fn lookup_on(servers: &[Server], query: &Query, directory: Directory) -> Lookup {
+/// still to try, these and `after` more, so that one whose port is filtered
+/// leaves time for the next; the bind and search have all that is left.
+fn lookup_on(servers: &[Server], after: usize, query: &Query, directory: Directory) -> Lookup {
     let mut unreachable = None;
     for (tried, server) in servers.iter().enumerate() {
         let Some(left) = left(query.deadline) else {
             break;
         };
-        let share = connect_share(left, servers.len() - tried);
+        let share = connect_share(left, servers.len() - tried + after);
         match Connection::open(server, Instant::now() + share, query.deadline) {
             Ok(mut connection) => return connection.lookup(server, query, directory),
             Err(failure) => unreachable = Some(failure),
@@ -121,33 +117,48 @@ fn default_credentials_realm() -> Option<String> {
     principal_realm(&principal).map(str::to_string)
 }
 
-/// The realm's global catalogs, then its domain controllers, as `resolve`
-/// lists them: Active Directory's own records, which no other directory
-/// has, so that an empty answer means that no account has the SPN. A realm
-/// that is a child domain has no global catalog records of its own: its
-/// domain controllers name the forest whose are searched
-/// ([`Connection::lookup`]).
-fn directory_servers(realm: &str, resolve: Resolve) -> Vec<Server> {
-    let domain = realm.to_ascii_lowercase();
+/// Looks the SPN up in the directory of `domain`, a DNS name, as DNS lists
+/// its servers: Active Directory's own records, which no other directory
+/// has, so that an empty answer means that no account has the SPN. Its
+/// global catalogs are searched first, as only they cover the forest (only
+/// a forest's root domain has their records: a child domain's controllers
+/// name the forest whose are searched, [`Connection::lookup`]); its domain
+/// controllers when no catalog takes the connection. Their records are
+/// asked for only then, so that DNS that does not answer for them keeps no
+/// catalog from being searched; the catalogs' connections leave them their
+/// share of the time.
+fn look_up_in(domain: &str, query: &Query, directory: Directory) -> Lookup {
+    let catalogs = global_catalogs(domain, directory.resolve);
+    let unreachable = match lookup_on(&catalogs, SERVERS_PER_KIND, query, directory) {
+        Lookup::NoDirectory(unreachable) => unreachable,
+        looked_up => return looked_up,
+    };
+    let controllers = domain_controllers(domain, directory.resolve);
+    match lookup_on(&controllers, 0, query, directory) {
+        Lookup::NoDirectory(None) => Lookup::NoDirectory(unreachable),
+        looked_up => looked_up,
+    }
+}
+
+/// The domain controllers `resolve` lists for `domain`, a DNS name, the
+/// first few: each searches its domain.
+fn domain_controllers(domain: &str, resolve: Resolve) -> Vec<Server> {
     let naming_context = domain
         .split('.')
         .filter(|label| !label.is_empty())
         .map(|label| format!("DC={label}"))
         .collect::<Vec<_>>()
         .join(",");
-    let mut servers = global_catalogs(&domain, resolve);
-    for record in resolve(&format!("_ldap._tcp.dc._msdcs.{domain}"))
+    resolve(&format!("_ldap._tcp.dc._msdcs.{domain}"))
         .into_iter()
         .take(SERVERS_PER_KIND)
-    {
-        servers.push(Server {
+        .map(|record| Server {
             host: record.target,
             port: record.port,
             scope: Scope::Domain,
             base: naming_context.clone(),
-        });
-    }
-    servers
+        })
+        .collect()
 }
 
 /// The global catalogs `resolve` lists for the forest whose root domain is
@@ -170,25 +181,22 @@ fn catalog_servers(records: Vec<Srv>) -> Vec<Server> {
         .collect()
 }
 
-/// The records `resolve` lists for `name`, if it answers by `deadline`, else
-/// none. It may block on DNS for longer: it runs on a thread of its own,
-/// which is left to finish alone. Each thread has its own resolver state
-/// (glibc's and Apple's `_res`; musl's resolver keeps none), so one left
-/// running does not meet a later query.
-fn resolve_by(resolve: Resolve, name: String, deadline: Instant) -> Vec<Srv> {
-    let Some(left) = left(deadline) else {
-        return Vec::new();
-    };
+/// What `work` comes to if it is done by `deadline`, else `None`. It may
+/// block for longer, on DNS or a KDC: it runs on a thread of its own, which
+/// is left to finish alone.
+fn finished_by<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let left = left(deadline)?;
     let (sender, receiver) = std::sync::mpsc::channel();
-    let resolving = std::thread::Builder::new()
-        .name("sqlcmd-diagnose-srv".to_string())
+    std::thread::Builder::new()
+        .name("sqlcmd-diagnose-ldap".to_string())
         .spawn(move || {
-            let _ = sender.send(resolve(&name));
-        });
-    match resolving {
-        Ok(_) => receiver.recv_timeout(left).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+            let _ = sender.send(work());
+        })
+        .ok()?;
+    receiver.recv_timeout(left).ok()
 }
 
 /// The DNS name of a domain's naming context (`DC=contoso,DC=com`), if it
@@ -215,7 +223,9 @@ struct Srv {
 }
 
 /// The SRV records DNS has for `name`, in the order to try them: by
-/// priority, then the heaviest first.
+/// priority, then the heaviest first. The resolver keeps its state per
+/// thread (glibc's and Apple's `_res`; musl's keeps none), so that queries
+/// on threads of their own do not meet.
 fn srv(name: &str) -> Vec<Srv> {
     let (Some(query), Ok(name)) = (res_query(), std::ffi::CString::new(name)) else {
         return Vec::new();
@@ -506,13 +516,16 @@ const ROOT_DOMAIN_NAMING_CONTEXT: &str = "rootDomainNamingContext";
 
 /// The security layer RFC 4752 lets the client choose from the server's
 /// offer: confidentiality, when the established context provides it, else
-/// integrity; and the reply that chooses it, with the largest buffer the
-/// client takes (64 KiB) and no authorization identity. An offer of neither
-/// is refused: an answer that is not signed could be anyone's.
-fn choose_layer(offer: &[u8], confidentiality: bool) -> Option<(bool, [u8; 4])> {
-    let [layers, _, _, _] = offer else {
+/// integrity; the largest buffer the server takes (RFC 4752 3.1); and the
+/// reply that chooses the layer, with the largest buffer the client takes
+/// (64 KiB) and no authorization identity. An offer of neither is refused:
+/// an answer that is not signed could be anyone's. So is one of a layer the
+/// server takes no buffer on.
+fn choose_layer(offer: &[u8], confidentiality: bool) -> Option<(bool, usize, [u8; 4])> {
+    let &[layers, high, middle, low] = offer else {
         return None;
     };
+    let largest = usize::from(high) << 16 | usize::from(middle) << 8 | usize::from(low);
     let (chosen, seal) = if layers & 4 != 0 && confidentiality {
         (4, true)
     } else if layers & 2 != 0 {
@@ -520,7 +533,7 @@ fn choose_layer(offer: &[u8], confidentiality: bool) -> Option<(bool, [u8; 4])> 
     } else {
         return None;
     };
-    Some((seal, [chosen, 0x01, 0x00, 0x00]))
+    (largest > 0).then_some((seal, largest, [chosen, 0x01, 0x00, 0x00]))
 }
 
 /// What a security layer needs of the established context: GSSAPI's wrap
@@ -542,10 +555,14 @@ impl Protect for GssapiContext {
 
 /// The security layer a bind established: messages are signed, and sealed
 /// when `seal`, each one: a message on a sealed layer that the context did
-/// not seal is refused, sent or received.
+/// not seal is refused, sent or received. What is sent goes in buffers the
+/// server takes: `per_buffer` bytes of it in each at most, which the
+/// context wraps in no more than `largest_buffer` (RFC 4752 3.1).
 struct Layer {
     context: Box<dyn Protect>,
     seal: bool,
+    per_buffer: usize,
+    largest_buffer: usize,
 }
 
 /// One connection to a directory server.
@@ -598,7 +615,8 @@ impl Connection {
     /// from reading the root's name and finding its catalogs to their
     /// search, has half the time left when it starts: the domain's own
     /// search, on this connection already bound, keeps the other half,
-    /// whatever the detour comes to.
+    /// whatever the detour comes to. The catalogs are searched on a thread
+    /// of their own, as their names, binds and searches can block past it.
     fn lookup(&mut self, server: &Server, query: &Query, directory: Directory) -> Lookup {
         let looked_up = (directory.bind)(self, &server.host).and_then(|()| {
             let detour = query.deadline - left(query.deadline).unwrap_or_default() / 2;
@@ -607,7 +625,9 @@ impl Connection {
                     deadline: detour,
                     ..query.clone()
                 };
-                if let found @ Lookup::Searched { .. } = lookup_on(&catalogs, &forest, directory) {
+                let searched =
+                    finished_by(detour, move || lookup_on(&catalogs, 0, &forest, directory));
+                if let Some(found @ Lookup::Searched { .. }) = searched {
                     return Ok(found);
                 }
             }
@@ -639,7 +659,8 @@ impl Connection {
         if root.eq_ignore_ascii_case(&server.base) {
             return None;
         }
-        let records = resolve_by(resolve, format!("_gc._tcp.{}", dns_name(&root)?), by);
+        let name = format!("_gc._tcp.{}", dns_name(&root)?);
+        let records = finished_by(by, move || resolve(&name)).unwrap_or_default();
         Some(catalog_servers(records))
     }
 
@@ -693,8 +714,12 @@ impl Connection {
                 }
                 14 => {
                     let (offer, _) = context.unwrap(&credentials).map_err(security_failure)?;
-                    let (seal, reply) = choose_layer(&offer, context.confidentiality())
-                        .ok_or_else(|| Lookup::Failed(protocol_failure()))?;
+                    let (seal, largest_buffer, reply) =
+                        choose_layer(&offer, context.confidentiality())
+                            .ok_or_else(|| Lookup::Failed(protocol_failure()))?;
+                    let per_buffer = context
+                        .wrap_size_limit(seal, largest_buffer)
+                        .map_err(security_failure)?;
                     let (wrapped, _) = context.wrap(false, &reply).map_err(security_failure)?;
                     let id = self.send(&bind_request(&wrapped)).map_err(Lookup::Failed)?;
                     match self.receive(id).map_err(Lookup::Failed)? {
@@ -702,6 +727,8 @@ impl Connection {
                             self.establish(Layer {
                                 context: Box::new(context),
                                 seal,
+                                per_buffer,
+                                largest_buffer,
                             })
                             .map_err(Lookup::Failed)?;
                             return Ok(());
@@ -776,18 +803,30 @@ impl Connection {
         let bytes = match &mut self.layer {
             None => message,
             Some(layer) => {
-                let (token, sealed) = layer
-                    .context
-                    .wrap(layer.seal, &message)
-                    .map_err(Failure::Security)?;
-                if layer.seal && !sealed {
-                    return Err(not_sealed());
+                // In as many buffers as the server needs, each one it takes,
+                // all made before any is sent.
+                if layer.per_buffer == 0 {
+                    return Err(protocol_failure());
                 }
-                let mut framed = u32::try_from(token.len())
-                    .map_err(|_| protocol_failure())?
-                    .to_be_bytes()
-                    .to_vec();
-                framed.extend(token);
+                let mut framed = Vec::new();
+                for part in message.chunks(layer.per_buffer) {
+                    let (token, sealed) = layer
+                        .context
+                        .wrap(layer.seal, part)
+                        .map_err(Failure::Security)?;
+                    if layer.seal && !sealed {
+                        return Err(not_sealed());
+                    }
+                    if token.len() > layer.largest_buffer {
+                        return Err(protocol_failure());
+                    }
+                    framed.extend(
+                        u32::try_from(token.len())
+                            .map_err(|_| protocol_failure())?
+                            .to_be_bytes(),
+                    );
+                    framed.extend(token);
+                }
                 framed
             }
         };
@@ -1122,20 +1161,23 @@ mod tests {
     fn the_strongest_layer_offered_is_chosen_and_none_is_refused() {
         assert_eq!(
             choose_layer(&[0x07, 0x00, 0x10, 0x00], true),
-            Some((true, [0x04, 0x01, 0x00, 0x00]))
+            Some((true, 0x1000, [0x04, 0x01, 0x00, 0x00]))
         );
+        // The largest buffer the server takes, in network byte order.
         assert_eq!(
-            choose_layer(&[0x03, 0x00, 0x10, 0x00], true),
-            Some((false, [0x02, 0x01, 0x00, 0x00]))
+            choose_layer(&[0x03, 0x01, 0x02, 0x03], true),
+            Some((false, 0x01_0203, [0x02, 0x01, 0x00, 0x00]))
         );
         // Neither signed nor sealed: refused.
         assert_eq!(choose_layer(&[0x01, 0, 0, 0], true), None);
         assert_eq!(choose_layer(&[0x00, 0, 0, 0], true), None);
         assert_eq!(choose_layer(&[0x07, 0, 0], true), None);
+        // A layer the server takes no buffer on: refused.
+        assert_eq!(choose_layer(&[0x07, 0, 0, 0], true), None);
         // Sealing only when the context provides confidentiality.
         assert_eq!(
             choose_layer(&[0x07, 0x00, 0x10, 0x00], false),
-            Some((false, [0x02, 0x01, 0x00, 0x00]))
+            Some((false, 0x1000, [0x02, 0x01, 0x00, 0x00]))
         );
         assert_eq!(choose_layer(&[0x04, 0x00, 0x10, 0x00], false), None);
     }
@@ -1154,6 +1196,33 @@ mod tests {
         fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
             Ok((token.to_vec(), self.seals))
         }
+    }
+
+    /// A layer with `context`, sealed when `seal`, on which the server takes
+    /// buffers of any size.
+    fn layer(context: impl Protect + 'static, seal: bool) -> Layer {
+        Layer {
+            context: Box::new(context),
+            seal,
+            per_buffer: 16 << 10,
+            largest_buffer: usize::MAX,
+        }
+    }
+
+    /// A connection to a server on this computer, and the server's end of
+    /// it, which the test reads and writes as the server.
+    fn connected() -> (Connection, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Server {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            scope: Scope::Domain,
+            base: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let connection = Connection::open(&server, deadline, deadline).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        (connection, stream)
     }
 
     /// A server on this computer that sends `bytes` as soon as it accepts,
@@ -1189,10 +1258,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut connection =
                 Connection::open(&sending_server(framed.clone()), deadline, deadline).unwrap();
-            connection.layer = Some(Layer {
-                context: Box::new(Fake { seals }),
-                seal,
-            });
+            connection.layer = Some(layer(Fake { seals }, seal));
             connection
         };
         let gssapi_major = |failure: Failure| match failure {
@@ -1256,23 +1322,14 @@ mod tests {
                 connection.receive(2),
                 Ok(Operation::Bind { result, .. }) if result.code == 0
             ));
-            connection
-                .establish(Layer {
-                    context: Box::new(Marking),
-                    seal: false,
-                })
-                .unwrap();
+            connection.establish(layer(Marking, false)).unwrap();
             assert!(connection.receive(3).is_err());
         }
 
         let mut over_read =
             Connection::open(&sending_server(Vec::new()), deadline, deadline).unwrap();
         over_read.received = forged;
-        let layer = Layer {
-            context: Box::new(Marking),
-            seal: false,
-        };
-        assert!(over_read.establish(layer).is_err());
+        assert!(over_read.establish(layer(Marking, false)).is_err());
         assert!(over_read.layer.is_none());
     }
 
@@ -1286,20 +1343,8 @@ mod tests {
         let mut framed = u32::try_from(token.len()).unwrap().to_be_bytes().to_vec();
         framed.extend(&token);
         for at in [2, 6] {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let server = Server {
-                host: "127.0.0.1".to_string(),
-                port: listener.local_addr().unwrap().port(),
-                scope: Scope::Domain,
-                base: String::new(),
-            };
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut connection = Connection::open(&server, deadline, deadline).unwrap();
-            connection.layer = Some(Layer {
-                context: Box::new(Marking),
-                seal: false,
-            });
-            let (mut stream, _) = listener.accept().unwrap();
+            let (mut connection, mut stream) = connected();
+            connection.layer = Some(layer(Marking, false));
             stream.write_all(&framed[..at]).unwrap();
             connection.deadline = Instant::now() + Duration::from_millis(300);
             assert!(connection.receive(3).is_err());
@@ -1311,6 +1356,62 @@ mod tests {
                 Ok(Operation::Done(result)) if result.code == 0
             ));
         }
+    }
+
+    /// A message larger than the server's buffers is sent in as many as it
+    /// needs, each one the server takes (RFC 4752 3.1). One the context
+    /// cannot wrap within them is not sent at all.
+    #[test]
+    fn a_message_is_sent_in_buffers_the_server_takes() {
+        let operation = search_request(
+            "DC=contoso,DC=com",
+            "servicePrincipalName",
+            "MSSQLSvc/sql.contoso.com:1433",
+            5,
+        );
+        let (mut connection, mut stream) = connected();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Of each token, the context's mark takes four bytes.
+        connection.layer = Some(Layer {
+            per_buffer: 32,
+            largest_buffer: 36,
+            ..layer(Marking, false)
+        });
+        let id = connection.send(&operation).unwrap();
+        let mut sent = ber::number(0x02, id);
+        sent.extend(&operation);
+        let sent = ber::tlv(0x30, &sent);
+        let mut received: Vec<u8> = Vec::new();
+        let mut buffers = 0;
+        while received.len() < sent.len() {
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).unwrap();
+            let length = u32::from_be_bytes(length) as usize;
+            assert!(length <= 36, "{length}");
+            let mut token = vec![0u8; length];
+            stream.read_exact(&mut token).unwrap();
+            received.extend(token.strip_prefix(b"MIC:").unwrap());
+            buffers += 1;
+        }
+        assert_eq!(received, sent);
+        assert_eq!(buffers, sent.len().div_ceil(32));
+
+        // Wrapped larger than the server takes, or with no room for any of
+        // the message: nothing is sent.
+        for (per_buffer, largest_buffer) in [(32, 35), (0, 36)] {
+            connection.layer = Some(Layer {
+                per_buffer,
+                largest_buffer,
+                ..layer(Marking, false)
+            });
+            assert!(connection.send(&operation).is_err());
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        assert!(stream.read(&mut [0u8; 1]).is_err());
     }
 
     /// A server on this computer that reads one message and answers it with
@@ -1439,7 +1540,8 @@ mod tests {
                 _ => Vec::new(),
             }
         }
-        let servers = directory_servers("CHILD.CONTOSO.COM", resolve);
+        assert!(global_catalogs("child.contoso.com", resolve).is_empty());
+        let servers = domain_controllers("child.contoso.com", resolve);
         assert_eq!(
             servers,
             [Server {
@@ -1619,6 +1721,7 @@ mod tests {
         };
         let looked_up = lookup_on(
             &[unconnectable, next],
+            0,
             &query,
             Directory {
                 resolve: |_| Vec::new(),
@@ -1740,6 +1843,154 @@ mod tests {
         }
     }
 
+    /// A child domain's forest catalog that takes the connection, then
+    /// stalls, as a bind does on a KDC that does not answer, does not take
+    /// the domain's time: the catalogs are searched on a thread of their
+    /// own, waited for only until the detour's end.
+    #[test]
+    fn a_forest_catalog_that_stalls_once_reached_leaves_the_domain_its_time() {
+        use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+        // Read by the resolver and the bind, on threads of their own.
+        static CATALOG_PORT: AtomicU16 = AtomicU16::new(0);
+        fn resolve(name: &str) -> Vec<Srv> {
+            match name {
+                "_gc._tcp.contoso.com" => vec![Srv {
+                    priority: 0,
+                    weight: 100,
+                    port: CATALOG_PORT.load(SeqCst),
+                    target: "127.0.0.1".to_string(),
+                }],
+                _ => Vec::new(),
+            }
+        }
+        fn bound(connection: &mut Connection, _: &str) -> Result<(), Lookup> {
+            let catalog = CATALOG_PORT.load(SeqCst);
+            if connection
+                .stream
+                .peer_addr()
+                .is_ok_and(|peer| peer.port() == catalog)
+            {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            Ok(())
+        }
+        CATALOG_PORT.store(answering_server(account_answer(1, "FOREST$")).port, SeqCst);
+        let dc = Server {
+            base: "DC=child,DC=contoso,DC=com".to_string(),
+            ..conversing_server(vec![
+                rootdse_answer("DC=contoso,DC=com"),
+                account_answer(2, "DOMAIN$"),
+            ])
+        };
+        let started = Instant::now();
+        let query = Query {
+            spn: "MSSQLSvc/sql.child.contoso.com:1433".to_string(),
+            realm: Some("CHILD.CONTOSO.COM".to_string()),
+            credentials_unread: false,
+            deadline: started + Duration::from_secs(4),
+        };
+        let mut connection = Connection::open(&dc, query.deadline, query.deadline).unwrap();
+        let directory = Directory {
+            resolve,
+            bind: bound,
+        };
+        match connection.lookup(&dc, &query, directory) {
+            Lookup::Searched { scope, accounts } => {
+                assert_eq!(scope, Scope::Domain);
+                let names: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
+                assert_eq!(names, ["DOMAIN$"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// The realm's global catalogs are searched without waiting for its
+    /// domain controllers' records, which are asked for only when no
+    /// catalog takes the connection: DNS that does not answer for them
+    /// keeps no catalog from being searched. A catalog not reached leaves
+    /// the domain controllers searched, with their share of the time.
+    #[test]
+    fn a_realms_domain_controllers_are_asked_for_only_when_no_catalog_is_reached() {
+        use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
+        // Read by the resolver, on threads of their own.
+        static CATALOG_PORT: AtomicU16 = AtomicU16::new(0);
+        static CONTROLLER_PORT: AtomicU16 = AtomicU16::new(0);
+        fn resolve(name: &str) -> Vec<Srv> {
+            let port = match name {
+                "_gc._tcp.contoso.com" | "_gc._tcp.fabrikam.com" => &CATALOG_PORT,
+                "_ldap._tcp.dc._msdcs.contoso.com" => {
+                    std::thread::sleep(Duration::from_secs(10));
+                    &CONTROLLER_PORT
+                }
+                "_ldap._tcp.dc._msdcs.fabrikam.com" => &CONTROLLER_PORT,
+                _ => return Vec::new(),
+            };
+            vec![Srv {
+                priority: 0,
+                weight: 100,
+                port: port.load(SeqCst),
+                target: "127.0.0.1".to_string(),
+            }]
+        }
+        fn bound(_: &mut Connection, _: &str) -> Result<(), Lookup> {
+            Ok(())
+        }
+        let directory = Directory {
+            resolve,
+            bind: bound,
+        };
+        let look_up = |domain: &str, scope: Scope, name: &str| {
+            let started = Instant::now();
+            let query = Query {
+                spn: format!("MSSQLSvc/sql.{domain}:1433"),
+                realm: Some(domain.to_ascii_uppercase()),
+                credentials_unread: false,
+                deadline: started + Duration::from_secs(4),
+            };
+            match look_up_in(domain, &query, directory) {
+                Lookup::Searched {
+                    scope: searched,
+                    accounts,
+                } => {
+                    assert_eq!(searched, scope, "{domain}");
+                    let names: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
+                    assert_eq!(names, [name], "{domain}");
+                }
+                other => panic!("{domain}: {other:?}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(4), "{domain}");
+        };
+        // A forest's root domain's controller, which names itself.
+        let controller = || {
+            conversing_server(vec![
+                rootdse_answer("DC=fabrikam,DC=com"),
+                account_answer(2, "DOMAIN$"),
+            ])
+            .port
+        };
+
+        // The catalog answers while DNS stalls for the domain controllers.
+        CATALOG_PORT.store(answering_server(account_answer(1, "FOREST$")).port, SeqCst);
+        look_up("contoso.com", Scope::Forest, "FOREST$");
+
+        // The catalog refuses the connection.
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        CATALOG_PORT.store(refused.local_addr().unwrap().port(), SeqCst);
+        drop(refused);
+        CONTROLLER_PORT.store(controller(), SeqCst);
+        look_up("fabrikam.com", Scope::Domain, "DOMAIN$");
+
+        // The catalog's port never completes the connection.
+        #[cfg(target_os = "linux")]
+        {
+            let (unconnectable, _listener, _queued) = unconnectable_server();
+            CATALOG_PORT.store(unconnectable.port, SeqCst);
+            CONTROLLER_PORT.store(controller(), SeqCst);
+            look_up("fabrikam.com", Scope::Domain, "DOMAIN$");
+        }
+    }
+
     /// More than one account is all a search needs: a server that sends
     /// more, ignoring the size limit, is not read any further.
     #[test]
@@ -1828,7 +2079,6 @@ mod tests {
             return;
         }
         let deadline = || Instant::now() + Duration::from_secs(10);
-        let servers = directory_servers("EXAMPLE.LOCAL", srv);
         let dc = Server {
             host: "dc.example.local".to_string(),
             port: 389,
@@ -1836,16 +2086,17 @@ mod tests {
             base: "DC=example,DC=local".to_string(),
         };
         assert_eq!(
-            servers,
-            [
-                Server {
-                    port: 3268,
-                    scope: Scope::Forest,
-                    base: String::new(),
-                    ..dc.clone()
-                },
-                dc.clone(),
-            ]
+            global_catalogs("example.local", srv),
+            [Server {
+                port: 3268,
+                scope: Scope::Forest,
+                base: String::new(),
+                ..dc.clone()
+            }]
+        );
+        assert_eq!(
+            domain_controllers("example.local", srv),
+            std::slice::from_ref(&dc)
         );
         let expected = std::env::var("KERBEROS_TEST_SQL_ETYPES")
             .ok()
@@ -1874,12 +2125,24 @@ mod tests {
             Connection::open(&dc, deadline, deadline).unwrap()
         };
         connection.bind(&dc.host).unwrap();
+        // The library fits each buffer's share of a message to the
+        // server's buffers, with room for the token's own bytes.
+        let layer = connection.layer.as_ref().unwrap();
+        assert!(
+            layer.per_buffer > 0 && layer.per_buffer < layer.largest_buffer,
+            "{} of {}",
+            layer.per_buffer,
+            layer.largest_buffer
+        );
         // A forest's root domain: its domain controller names itself.
         assert!(
             connection
                 .root_domain_naming_context()
                 .is_some_and(|root| root.eq_ignore_ascii_case(&dc.base))
         );
+        // A search in many buffers, as a server that takes small ones gets
+        // it: the server reads it whole.
+        connection.layer.as_mut().unwrap().per_buffer = 16;
         match connection.search(&dc, "objectClass", "computer") {
             Ok(Lookup::Searched { accounts, .. }) => {
                 assert_eq!(accounts.len(), 2, "{accounts:?}");
