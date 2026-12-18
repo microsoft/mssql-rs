@@ -2,5 +2,5 @@
 * @microsoft/sql-rust-client-maintainers
 
 # Later matches override earlier ones; approval from any one listed owner satisfies the rule.
-/.pipeline/ @David-Engel @saurabh500 @bssunil
+/.pipeline/ @David-Engel @saurabh500 @bssunil @Theekshna @Vahid-b
 /mssql-tds/ @David-Engel @saurabh500 @Theekshna
