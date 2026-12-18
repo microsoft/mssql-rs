@@ -8,7 +8,8 @@
 //   4. DmlReturnsZeroColumns               - CREATE/INSERT → colCount = 0
 //   5. NullOutPtrIsTolerated               - null ColumnCountPtr → SQL_SUCCESS
 //   6. MultiStatementBatchReportsFirstResultSet - SELECT 1; SELECT 1,2,3 → colCount = 1,
-//      also from SQLColAttribute and SQLDescribeCol once SQLMoreResults ends the\n//      prepared batch
+//      also from SQLColAttribute and SQLDescribeCol once SQLMoreResults ends the
+//      prepared batch
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
