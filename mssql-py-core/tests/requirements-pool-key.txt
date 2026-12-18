@@ -1,2 +1,3 @@
 # Real consumer parser for the test-only Rust/Python key contract bridge.
-mssql-python>=1.18.0
+# Pinned so a new PyPI release cannot break main; bump deliberately with the contract.
+mssql-python==1.20.0

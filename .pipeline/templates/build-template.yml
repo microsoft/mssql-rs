@@ -238,7 +238,7 @@ steps:
         & $python -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
         if ($LASTEXITCODE -ne 0) { throw "mssql-python install failed (exit $LASTEXITCODE)" }
         Write-Host "##vso[task.setvariable variable=POOL_KEY_PYTHON]$python"
-      displayName: Install latest supported Python consumer (pool-key contracts)
+      displayName: Install pinned Python consumer (pool-key contracts)
   - ${{ else }}:
     - script: |
         set -euo pipefail
@@ -246,7 +246,7 @@ steps:
         python3 -m venv "$venv"
         "$venv/bin/python" -m pip install --quiet --upgrade -r mssql-py-core/tests/requirements-pool-key.txt
         echo "##vso[task.setvariable variable=POOL_KEY_PYTHON]$venv/bin/python"
-      displayName: Install latest supported Python consumer (pool-key contracts)
+      displayName: Install pinned Python consumer (pool-key contracts)
 
 - ${{ if eq(parameters.enableTests, true) }}:
   - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql --no-fail-fast

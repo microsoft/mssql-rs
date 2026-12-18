@@ -170,9 +170,9 @@ def verify_pool_keys(same_key):
             build_async_connection_context(_connection_string(invalid), 15)
     with check.assertRaises(NotSupportedError):
         _context("Authentication", "ActiveDirectoryInteractive")
-    # mssql-python 1.20 accepts these for async queries; pooled keys must still refuse them.
+    # The consumer accepts these for async queries; pooled keys must still refuse them.
     for authentication in ("ActiveDirectoryDefault", "ActiveDirectoryServicePrincipal"):
-        with check.assertRaises((NotSupportedError, ValueError), msg=authentication):
+        with check.assertRaises(ValueError, msg=authentication):
             same_key(baseline, _context("Authentication", authentication))
     with check.assertRaises(ValueError):
         same_key(baseline, _context("Trusted_Connection", "Yes"))

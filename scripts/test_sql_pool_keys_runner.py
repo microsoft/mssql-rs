@@ -287,7 +287,7 @@ def test_key_contracts_run_in_existing_build_jobs_on_pr_and_ci():
     )
 
     requirements = ROOT / "mssql-py-core" / "tests" / "requirements-pool-key.txt"
-    assert "mssql-python>=1.18.0" in requirements.read_text(encoding="utf-8").splitlines()
+    assert "mssql-python==1.20.0" in requirements.read_text(encoding="utf-8").splitlines()
 
 def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
     stages = yaml.safe_load(

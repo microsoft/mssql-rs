@@ -8,7 +8,7 @@ source ~/.cargo/env
 echo '==> Preparing Python consumers for embedded Python tests...'
 python3 -m venv /tmp/pycore-rust-venv
 export PYO3_PYTHON=/tmp/pycore-rust-venv/bin/python
-# The pool-key contracts compare against the latest supported mssql-python parser.
+# The pool-key contracts compare against the pinned mssql-python parser.
 "$PYO3_PYTHON" -m pip install --quiet --upgrade -r /workspace/mssql-py-core/tests/requirements-pool-key.txt
 
 if [ "${1:-}" = "--pool-key-only" ]; then
