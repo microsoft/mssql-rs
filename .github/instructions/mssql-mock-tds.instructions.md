@@ -169,7 +169,7 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   with value length `0` for NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3)
   rather than checking only `len <= max_len`, and parse through the entire parameter stream and any
   trailing batch/no-exec delimiter (`BatchFlag` `0xFF`, `NoExecFlag` `0xFE`) before executing or
-  mutating connection state.   Honor or explicitly reject parameter `StatusFlags` (such as `fByRefValue` `0x01` gating
+  mutating connection state. Honor or explicitly reject parameter `StatusFlags` (such as `fByRefValue` `0x01` gating
   `RETURNVALUE` output, `fDefaultValue` `0x02` — including excluding default-valued parameter bytes
   from any raw fallback lookup — and unnegotiated `fEncrypted` `0x08`) instead of acting on raw
   wire payloads, validate unused Unicode parameters' byte lengths and 2-byte alignment without
