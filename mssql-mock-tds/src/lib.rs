@@ -19,9 +19,15 @@
 //! }
 //! ```
 
+// Wired into server RPC dispatch in W0-3/W0-4 (Part of #953).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod prepared;
 pub mod protocol;
 pub mod query_response;
 pub mod server;
+// Wired into the server-side MC-SMP engine in W0-3/W0-4 (Part of #953).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod smp;
 pub mod tds_tls_wrapper;
 pub mod tls_helper;
 
