@@ -1,0 +1,1192 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Shared `[MC-SMP]` connection state, session table, and send-credit guard.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Wake};
+
+use futures::task::AtomicWaker;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
+
+use crate::connection::transport::smp::session::{
+    MAX_LOCAL_INFLIGHT_SENDS_PER_SID, SmpRecvGrowthPool, SmpRecvWindow, SmpSessionCore,
+};
+use crate::core::TdsResult;
+use crate::error::Error;
+
+/// Written `DATA` frame buffers a connection keeps for its senders' next queued
+/// frames. A session queues at most [`MAX_LOCAL_INFLIGHT_SENDS_PER_SID`] frames for
+/// the driver task, so one long message cycles through about that many, and an
+/// idle connection keeps at most this many frames' worth of memory.
+pub(crate) const SPARE_FRAMES: usize = MAX_LOCAL_INFLIGHT_SENDS_PER_SID as usize;
+
+#[derive(Debug, Clone)]
+pub(crate) enum FatalSmpError {
+    Protocol(String),
+    Closed(String),
+    /// The physical stream failed a read, write or flush.
+    Io(SharedIoError),
+    /// A session whose request may still run on the server could not be settled,
+    /// so the connection was ended rather than the session closed: sending `FIN`
+    /// while a request is active puts the server session in the kill state
+    /// (`MC-SMP 3.1.4.4`).
+    Retired(String),
+}
+
+impl FatalSmpError {
+    /// A protocol violation, keeping the message of the error that reports it:
+    /// its `Display` would name the category a second time.
+    pub(crate) fn protocol(error: Error) -> Self {
+        match error {
+            Error::ProtocolError(message) => Self::Protocol(message),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+
+    pub(crate) fn io(context: &'static str, error: std::io::Error) -> Self {
+        Self::Io(SharedIoError {
+            context,
+            error: Arc::new(error),
+        })
+    }
+
+    /// The error every session the failure ends reports. A stream failure keeps
+    /// its `io::ErrorKind`, with the original error as its source, as on a plain
+    /// connection.
+    pub(crate) fn to_tds_error(&self) -> Error {
+        match self {
+            Self::Protocol(msg) => Error::ProtocolError(msg.clone()),
+            Self::Closed(msg) | Self::Retired(msg) => Error::ConnectionClosed(msg.clone()),
+            Self::Io(shared) => Error::Io(std::io::Error::new(shared.error.kind(), shared.clone())),
+        }
+    }
+}
+
+/// A physical stream I/O failure, shared by the errors of every session it ends.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedIoError {
+    context: &'static str,
+    error: Arc<std::io::Error>,
+}
+
+impl std::fmt::Display for SharedIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.error)
+    }
+}
+
+impl std::error::Error for SharedIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+
+/// Called once, when the physical transport fails, with a probe answering whether
+/// a session retired the connection (see [`FatalSmpError::Retired`]). The probe
+/// stays current after the failure is published: a session can retire the
+/// connection after that, before its request releases its admission, so the hook
+/// asks it under the lock that releases admissions.
+type PhysicalFailureHook = Box<dyn Fn(&dyn Fn() -> bool) + Send + Sync>;
+
+const RETIRED_MESSAGE: &str =
+    "MARS connection retired: a session whose request may still run could not be settled";
+
+/// Shared state for a single SMP session (`SID`).
+pub(crate) struct SmpSessionEntry {
+    pub(crate) sid: u16,
+    pub(crate) core: Mutex<SmpSessionCore>,
+    /// Waker of the session's single reader (the owning `NetworkTransport`), woken
+    /// on inbound `DATA`/`FIN` and when the physical transport dies.
+    pub(crate) recv_waker: AtomicWaker,
+    pub(crate) send_window_notify: Notify,
+    /// A response is being streamed to this session (`SmpShared::set_session_streaming`).
+    streaming: AtomicBool,
+}
+
+impl std::fmt::Debug for SmpSessionEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmpSessionEntry")
+            .field("sid", &self.sid)
+            .finish()
+    }
+}
+
+impl SmpSessionEntry {
+    pub(crate) fn new(
+        sid: u16,
+        window: SmpRecvWindow,
+        growth_pool: Arc<SmpRecvGrowthPool>,
+    ) -> Self {
+        Self {
+            sid,
+            core: Mutex::new(SmpSessionCore::new(sid, window, growth_pool)),
+            recv_waker: AtomicWaker::new(),
+            send_window_notify: Notify::new(),
+            streaming: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Cancellation-safe RAII guard holding one reserved outbound `DATA` credit.
+///
+/// Transferred into a queued `DATA` command atomically under `entry.core` lock.
+/// Disarmed by the driver when `stamp_data` decrements `reserved_sends`, or
+/// explicitly on enqueue failure while holding the lock (preventing re-entrant
+/// lock acquisition). If the driver drops queued commands on shutdown, `Drop`
+/// releases the credit and wakes waiting senders.
+pub(crate) struct SendCreditGuard {
+    entry: Option<Arc<SmpSessionEntry>>,
+}
+
+impl SendCreditGuard {
+    pub(crate) fn new(entry: Arc<SmpSessionEntry>) -> Self {
+        Self { entry: Some(entry) }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for SendCreditGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            {
+                let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                core.release_reserved_send();
+            }
+            entry.send_window_notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionTable {
+    entries: HashMap<u16, Arc<SmpSessionEntry>>,
+    next_sid_hint: u16,
+}
+
+impl SessionTable {
+    fn allocate_sid(&mut self) -> Option<u16> {
+        // Scan all 65,536 SIDs starting from hint; never reuse a SID still present
+        // in `entries` (including FinSent sessions awaiting peer FIN, MC-SMP 3.1.4.4).
+        // Until the SIDs wrap, the hint stays one past the highest SID opened so
+        // new SYNs arrive in strictly monotonic SID order (MC-SMP 3.3.2.2).
+        let start = self.next_sid_hint;
+        for offset in 0..=u16::MAX {
+            let candidate = start.wrapping_add(offset);
+            if !self.entries.contains_key(&candidate) {
+                self.next_sid_hint = candidate.wrapping_add(1);
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// Shared state owned jointly by the SMP multiplexer and its I/O driver.
+pub(crate) struct SmpShared {
+    dead: AtomicBool,
+    fatal_error: Mutex<Option<FatalSmpError>>,
+    sessions: Mutex<SessionTable>,
+    on_physical_failure: Mutex<Option<PhysicalFailureHook>>,
+    /// Set by connection abort and session retirement ([`Self::request_abort`],
+    /// [`Self::request_retire`]). Unlike a queued command, the driver sees it on
+    /// its next poll even while a frame write is pending on the stream.
+    abort_requested: AtomicBool,
+    /// A session retired the connection ([`Self::request_retire`]), possibly
+    /// after a failure was published.
+    retire_requested: AtomicBool,
+    /// Waker of the driver task, woken by an abort request and by inline I/O.
+    driver_waker: AtomicWaker,
+    /// Sessions a response is being streamed to ([`Self::set_session_streaming`])
+    /// in the low [`STREAMING_BITS`], and the catch-up epoch above them, bumped as
+    /// each streamed response ends. One atomic, so the end of the last stream asks
+    /// for a catch-up in the same step that ends demand mode, and a read pass that
+    /// started before that step can never acknowledge it.
+    stream_state: AtomicU64,
+    /// Session readers waiting on an empty receive queue and senders waiting for
+    /// send credit: the driver task reads for them while a response streams.
+    read_waiters: AtomicUsize,
+    /// The latest catch-up epoch a read pass started at and ended on an empty
+    /// stream, having dispatched everything that arrived before it.
+    caught_up: AtomicU64,
+    /// Notified as `caught_up` advances and as the connection dies.
+    caught_up_notify: Notify,
+    /// Commands queued for the driver task that it has not taken yet: frames are
+    /// written inline only while there are none, so none waits behind them.
+    queued_cmds: AtomicUsize,
+    /// Buffers of written `DATA` frames, which the driver task hands back for the
+    /// next queued frame, at most [`SPARE_FRAMES`].
+    spare_frames: Mutex<Vec<Vec<u8>>>,
+    /// Queued `DATA` frames that found no spare buffer.
+    #[cfg(test)]
+    frame_buffers_allocated: AtomicUsize,
+}
+
+/// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
+/// the 65,536 SIDs a connection can have.
+const STREAMING_BITS: u32 = 20;
+const STREAMING_MASK: u64 = (1 << STREAMING_BITS) - 1;
+/// Ends a stream: one fewer streaming session, the next catch-up epoch.
+const END_STREAM: u64 = (1 << STREAMING_BITS) - 1;
+
+/// The driver task's waker, as session readers poll the stream with it: a read
+/// that would block leaves the task, not the reader's future, registered.
+impl Wake for SmpShared {
+    fn wake(self: Arc<Self>) {
+        self.wake_driver();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wake_driver();
+    }
+}
+
+impl SmpShared {
+    pub(crate) fn new() -> Self {
+        Self {
+            dead: AtomicBool::new(false),
+            fatal_error: Mutex::new(None),
+            sessions: Mutex::new(SessionTable::default()),
+            on_physical_failure: Mutex::new(None),
+            abort_requested: AtomicBool::new(false),
+            retire_requested: AtomicBool::new(false),
+            driver_waker: AtomicWaker::new(),
+            stream_state: AtomicU64::new(0),
+            read_waiters: AtomicUsize::new(0),
+            caught_up: AtomicU64::new(0),
+            caught_up_notify: Notify::new(),
+            queued_cmds: AtomicUsize::new(0),
+            spare_frames: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            frame_buffers_allocated: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn wake_driver(&self) {
+        self.driver_waker.wake();
+    }
+
+    // The demand counters are changed and read `SeqCst`. A reader counts its wait
+    // and then reads the mode (returning without reading inline when no response
+    // streams), while the driver task reads the mode and then the waits: only a
+    // single order over all four accesses ensures one of them sees the other.
+
+    /// A response streams on the connection: the driver task reads only while
+    /// someone waits, and session readers read the stream themselves.
+    ///
+    /// On Windows, polling a socket that has nothing re-arms its AFD poll, and
+    /// each send of the response would then wake a parked thread of this process
+    /// from SQL Server's sending thread, on SQL Server's CPU (over loopback).
+    pub(crate) fn demand_mode(&self) -> bool {
+        self.stream_state.load(Ordering::SeqCst) & STREAMING_MASK > 0
+    }
+
+    pub(crate) fn has_read_waiters(&self) -> bool {
+        self.read_waiters.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn add_read_waiter(&self) {
+        self.read_waiters.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn remove_read_waiter(&self) {
+        let prev = self.read_waiters.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "read_waiters underflow");
+    }
+
+    fn add_streaming_session(&self) {
+        self.stream_state.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `true` when it was the last one: the driver task reads eagerly again. What
+    /// arrived meanwhile may be unread until a read pass catches up, so the same
+    /// step asks for a catch-up: whoever sees the mode change also sees it pending.
+    fn remove_streaming_session(&self) -> bool {
+        // Never borrows from the epoch: this session was counted.
+        self.stream_state.fetch_add(END_STREAM, Ordering::SeqCst) & STREAMING_MASK == 1
+    }
+
+    /// Updates `entry`'s streaming state. Returns `true` when `entry` stopped
+    /// streaming and was the last streaming session on this connection.
+    pub(crate) fn set_session_streaming(&self, entry: &SmpSessionEntry, streaming: bool) -> bool {
+        if entry.streaming.load(Ordering::Relaxed) == streaming
+            || entry.streaming.swap(streaming, Ordering::AcqRel) == streaming
+        {
+            return false;
+        }
+        if streaming {
+            self.add_streaming_session();
+            false
+        } else {
+            self.remove_streaming_session()
+        }
+    }
+
+    /// Clears `entry`'s streaming flag when its session drops. Returns `true`
+    /// when it was the last streaming session on this connection.
+    pub(crate) fn clear_session_streaming(&self, entry: &SmpSessionEntry) -> bool {
+        entry.streaming.swap(false, Ordering::AcqRel) && self.remove_streaming_session()
+    }
+
+    pub(crate) fn catch_up_epoch(&self) -> u64 {
+        self.stream_state.load(Ordering::SeqCst) >> STREAMING_BITS
+    }
+
+    pub(crate) fn note_caught_up(&self, epoch: u64) {
+        if self.caught_up.fetch_max(epoch, Ordering::SeqCst) < epoch {
+            self.caught_up_notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn caught_up_to(&self, epoch: u64) -> bool {
+        self.caught_up.load(Ordering::SeqCst) >= epoch
+    }
+
+    pub(crate) fn caught_up_notified(&self) -> Notified<'_> {
+        self.caught_up_notify.notified()
+    }
+
+    /// Ends a streamed response with no session, as one dropped mid-stream does.
+    #[cfg(test)]
+    pub(crate) fn end_stream(&self) {
+        self.add_streaming_session();
+        self.remove_streaming_session();
+    }
+
+    pub(crate) fn cmd_queued(&self) {
+        self.queued_cmds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The driver task took a queued command.
+    pub(crate) fn cmd_taken(&self) {
+        let prev = self.queued_cmds.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev > 0, "queued_cmds underflow");
+    }
+
+    /// Only a hint for fairness: a frame of one session written inline just as
+    /// another session queues one overtakes it, which `[MC-SMP]` allows. Each
+    /// session's own order is kept by its fences ([`super::io::write_inline`]).
+    pub(crate) fn has_queued_cmds(&self) -> bool {
+        self.queued_cmds.load(Ordering::Relaxed) > 0
+    }
+
+    /// An empty buffer for a queued `DATA` frame of `len` bytes: a written
+    /// frame's ([`Self::recycle_frame`]) when one is spare, grown only to fit,
+    /// so a kept buffer holds no more than the largest frame it carried.
+    pub(crate) fn frame_buffer(&self, len: usize) -> Vec<u8> {
+        let spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let Some(mut frame) = spare else {
+            #[cfg(test)]
+            self.frame_buffers_allocated.fetch_add(1, Ordering::Relaxed);
+            return Vec::with_capacity(len);
+        };
+        // Cleared first: a reservation counts past the written frame still in it.
+        frame.clear();
+        frame.reserve_exact(len);
+        frame
+    }
+
+    /// Keeps a written `DATA` frame's buffer for the next queued frame, unless
+    /// [`SPARE_FRAMES`] are already kept.
+    pub(crate) fn recycle_frame(&self, frame: Vec<u8>) {
+        let mut spare = self
+            .spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if spare.len() < SPARE_FRAMES {
+            spare.push(frame);
+        }
+    }
+
+    /// Queued `DATA` frames that allocated a buffer, and the written frames'
+    /// buffers kept for later ones.
+    #[cfg(test)]
+    pub(crate) fn frame_buffers(&self) -> (usize, usize) {
+        (
+            self.frame_buffers_allocated.load(Ordering::Relaxed),
+            self.spare_frames
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+        )
+    }
+
+    /// The capacity of each buffer kept for a later frame: the memory an idle
+    /// connection holds for them.
+    #[cfg(test)]
+    pub(crate) fn kept_frame_capacities(&self) -> Vec<usize> {
+        self.spare_frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(Vec::capacity)
+            .collect()
+    }
+
+    /// Frames that arrived while a response streamed may still be unread: a
+    /// response streams, or the last one ended and no read pass caught up since.
+    /// A `FIN` among them is not yet known to its session.
+    pub(crate) fn arrivals_unseen(&self) -> bool {
+        let state = self.stream_state.load(Ordering::SeqCst);
+        state & STREAMING_MASK > 0
+            || self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
+    }
+
+    /// No response streams, but the last one ended and no read pass caught up
+    /// since: an end of stream that arrived meanwhile may be unread while the
+    /// connection is idle.
+    pub(crate) fn idle_catch_up_pending(&self) -> bool {
+        let state = self.stream_state.load(Ordering::SeqCst);
+        state & STREAMING_MASK == 0
+            && self.caught_up.load(Ordering::SeqCst) < state >> STREAMING_BITS
+    }
+
+    /// Registers a one-shot callback fired atomically on the first physical
+    /// transport failure (before waking sessions), with a probe answering whether
+    /// a session retired the connection (see [`PhysicalFailureHook`]). A callback
+    /// registered after the failure was published runs at once, on the caller's
+    /// thread: the driver task can fail before its caller registers.
+    pub(crate) fn set_on_physical_failure(
+        &self,
+        hook: impl Fn(&dyn Fn() -> bool) + Send + Sync + 'static,
+    ) {
+        let mut slot = self
+            .on_physical_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // `mark_dead` publishes `dead` before it takes the hook under this lock, so
+        // the hook runs exactly once: there, or here.
+        if !self.dead.load(Ordering::Acquire) {
+            *slot = Some(Box::new(hook));
+            return;
+        }
+        drop(slot);
+        hook(&|| self.retire_requested());
+    }
+
+    /// Asks the driver to abort the physical stream at its next poll.
+    pub(crate) fn request_abort(&self) {
+        self.abort_requested.store(true, Ordering::Release);
+        self.driver_waker.wake();
+    }
+
+    /// Asks the driver to end the connection as [`FatalSmpError::Retired`], and
+    /// marks it retired even when it already failed, so its failure hook never
+    /// recovers it. It takes no lock, so it is safe from any `Drop`; the hook runs
+    /// on the driver task.
+    pub(crate) fn request_retire(&self) {
+        self.retire_requested.store(true, Ordering::Release);
+        self.request_abort();
+    }
+
+    /// Registers the driver's waker, then reports whether an abort was requested.
+    pub(crate) fn poll_abort_requested(&self, cx: &Context<'_>) -> bool {
+        self.driver_waker.register(cx.waker());
+        self.abort_requested.load(Ordering::Acquire)
+    }
+
+    /// A session retired the connection (see [`Self::request_retire`]).
+    pub(crate) fn retire_requested(&self) -> bool {
+        self.retire_requested.load(Ordering::Acquire)
+    }
+
+    /// Dead once the driver failed, and already once an abort is requested, so
+    /// nothing is sent, and no session is opened or closed with a `FIN`, while the
+    /// driver catches up.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire) || self.abort_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn dead_error(&self) -> Error {
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(FatalSmpError::to_tds_error)
+            .unwrap_or_else(|| {
+                Error::ConnectionClosed("SMP transport connection is closed".to_string())
+            })
+    }
+
+    /// Marks the physical SMP transport dead, invokes any registered failure
+    /// hook once, and wakes every session reader and writer.
+    ///
+    /// A failure published after a retirement was requested is reported as
+    /// [`FatalSmpError::Retired`], whichever path publishes it (an abort, an end
+    /// of stream, a write error). The hook does not take that from the error: its
+    /// probe still answers a retirement requested after the failure is published.
+    pub(crate) fn mark_dead(&self, error: FatalSmpError) {
+        let error = if self.retire_requested() {
+            FatalSmpError::Retired(RETIRED_MESSAGE.to_string())
+        } else {
+            error
+        };
+        self.fatal_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(error);
+
+        let was_dead = self.dead.swap(true, Ordering::AcqRel);
+        if !was_dead {
+            let hook = self
+                .on_physical_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook(&|| self.retire_requested());
+            }
+        }
+
+        let entries: Vec<Arc<SmpSessionEntry>> = {
+            let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            table.entries.values().cloned().collect()
+        };
+        for entry in entries {
+            entry.recv_waker.wake();
+            entry.send_window_notify.notify_waiters();
+        }
+        self.caught_up_notify.notify_waiters();
+    }
+
+    /// Allocates a unique SID, inserts its session entry, and runs `enqueue_syn`
+    /// while holding the session-table lock so `SYN` commands reach the wire in
+    /// SID allocation order (`MC-SMP 3.3.2.2`).
+    ///
+    /// Rolls back both the entry insertion and `next_sid_hint` if `enqueue_syn`
+    /// returns `false`.
+    pub(crate) fn open_session_entry(
+        &self,
+        recv_window: SmpRecvWindow,
+        growth_pool: Arc<SmpRecvGrowthPool>,
+        enqueue_syn: impl FnOnce(&Arc<SmpSessionEntry>) -> bool,
+    ) -> TdsResult<Arc<SmpSessionEntry>> {
+        if self.is_dead() {
+            return Err(self.dead_error());
+        }
+
+        let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.is_dead() {
+            return Err(self.dead_error());
+        }
+        let prev_hint = table.next_sid_hint;
+        let sid = table
+            .allocate_sid()
+            .ok_or_else(|| Error::UsageError("Exhausted all 65,536 SMP session IDs".to_string()))?;
+        let entry = Arc::new(SmpSessionEntry::new(sid, recv_window, growth_pool));
+        table.entries.insert(sid, Arc::clone(&entry));
+        if !enqueue_syn(&entry) {
+            table.entries.remove(&sid);
+            table.next_sid_hint = prev_hint;
+            return Err(self.dead_error());
+        }
+        Ok(entry)
+    }
+
+    pub(crate) fn remove_sid(&self, sid: u16) {
+        let mut table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        table.entries.remove(&sid);
+    }
+
+    pub(crate) fn get_session(&self, sid: u16) -> Option<Arc<SmpSessionEntry>> {
+        let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        table.entries.get(&sid).cloned()
+    }
+
+    pub(crate) fn all_sessions(&self) -> Vec<Arc<SmpSessionEntry>> {
+        let table = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        table.entries.values().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_sid_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+    use std::future::Future;
+    use std::io;
+    use std::task::{Poll, Waker};
+
+    use crate::connection::transport::smp::header::INITIAL_SMP_WINDOW;
+
+    use super::*;
+
+    struct WakeCounter(AtomicUsize);
+
+    impl WakeCounter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn fixed_entry(sid: u16) -> Arc<SmpSessionEntry> {
+        Arc::new(SmpSessionEntry::new(
+            sid,
+            INITIAL_SMP_WINDOW.into(),
+            Arc::new(SmpRecvGrowthPool::new(0)),
+        ))
+    }
+
+    #[test]
+    fn fatal_smp_error_maps_all_variants_and_preserves_shared_io_source() {
+        // ProtocolError preserves inner message verbatim without double-prefixing.
+        let proto = FatalSmpError::protocol(Error::ProtocolError("bad seq".to_string()));
+        match proto.to_tds_error() {
+            Error::ProtocolError(msg) => assert_eq!(msg, "bad seq"),
+            other => panic!("expected ProtocolError, got {other:?}"),
+        }
+
+        // Non-ProtocolError variants stringify cleanly into ProtocolError.
+        let other_proto = FatalSmpError::protocol(Error::UsageError("invalid usage".to_string()));
+        match other_proto.to_tds_error() {
+            Error::ProtocolError(msg) => assert!(msg.contains("invalid usage"), "{msg}"),
+            other => panic!("expected ProtocolError, got {other:?}"),
+        }
+
+        match FatalSmpError::Closed("eof".to_string()).to_tds_error() {
+            Error::ConnectionClosed(msg) => assert_eq!(msg, "eof"),
+            other => panic!("expected ConnectionClosed, got {other:?}"),
+        }
+
+        match FatalSmpError::Retired("retired".to_string()).to_tds_error() {
+            Error::ConnectionClosed(msg) => assert_eq!(msg, "retired"),
+            other => panic!("expected ConnectionClosed, got {other:?}"),
+        }
+
+        let io_fatal = FatalSmpError::io(
+            "SMP read failed",
+            io::Error::new(io::ErrorKind::BrokenPipe, "pipe broke"),
+        );
+        let cloned = io_fatal.clone();
+        for err in [io_fatal.to_tds_error(), cloned.to_tds_error()] {
+            match err {
+                Error::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::BrokenPipe);
+                    assert_eq!(io_err.to_string(), "SMP read failed: pipe broke");
+                    let shared = io_err
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<SharedIoError>())
+                        .expect("Io error wraps SharedIoError");
+                    assert_eq!(shared.to_string(), "SMP read failed: pipe broke");
+                    let root = io_err
+                        .source()
+                        .expect("io::Error::source delegates to SharedIoError::source");
+                    let root_io = root
+                        .downcast_ref::<io::Error>()
+                        .expect("root source is original io::Error");
+                    assert_eq!(root_io.kind(), io::ErrorKind::BrokenPipe);
+                    assert_eq!(root_io.to_string(), "pipe broke");
+                }
+                other => panic!("expected Error::Io, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn send_credit_guard_drop_releases_credit_and_wakes_waiter_while_disarm_keeps_it() {
+        let entry = fixed_entry(7);
+        assert!(format!("{entry:?}").contains("sid: 7"));
+
+        let waker_counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&waker_counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // Armed drop releases reserved credit and wakes send_window_notify waiters.
+        {
+            let mut core = entry.core.lock().unwrap();
+            assert!(core.try_reserve_send());
+            assert_eq!(core.reserved_sends(), 1);
+        }
+        let notified = entry.send_window_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(notified.as_mut().poll(&mut cx).is_pending());
+
+        let guard = SendCreditGuard::new(Arc::clone(&entry));
+        drop(guard);
+
+        assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
+        assert_eq!(waker_counter.count(), 1);
+        assert!(matches!(notified.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        // Disarmed drop leaves reserved credit untouched and does not wake waiters.
+        {
+            let mut core = entry.core.lock().unwrap();
+            assert!(core.try_reserve_send());
+            assert_eq!(core.reserved_sends(), 1);
+        }
+        let notified2 = entry.send_window_notify.notified();
+        tokio::pin!(notified2);
+        notified2.as_mut().enable();
+        assert!(notified2.as_mut().poll(&mut cx).is_pending());
+
+        let mut guard2 = SendCreditGuard::new(Arc::clone(&entry));
+        guard2.disarm();
+        drop(guard2);
+
+        assert_eq!(entry.core.lock().unwrap().reserved_sends(), 1);
+        assert_eq!(waker_counter.count(), 1);
+        assert!(notified2.as_mut().poll(&mut cx).is_pending());
+
+        entry.core.lock().unwrap().release_reserved_send();
+    }
+
+    #[test]
+    fn session_table_allocates_monotonically_wraps_skips_occupied_and_detects_exhaustion() {
+        let mut table = SessionTable::default();
+        let sentinel = fixed_entry(0);
+
+        // Sequential allocation from 0.
+        assert_eq!(table.allocate_sid(), Some(0));
+        table.entries.insert(0, Arc::clone(&sentinel));
+        assert_eq!(table.allocate_sid(), Some(1));
+        table.entries.insert(1, Arc::clone(&sentinel));
+        assert_eq!(table.allocate_sid(), Some(2));
+        table.entries.insert(2, Arc::clone(&sentinel));
+
+        // Removing SID 1 does not rewind hint; next SID stays monotonic (MC-SMP 3.3.2.2).
+        table.entries.remove(&1);
+        assert_eq!(table.allocate_sid(), Some(3));
+        table.entries.insert(3, Arc::clone(&sentinel));
+
+        // Wrap around u16::MAX, skipping occupied SID 0 and recycling free SID 1.
+        table.next_sid_hint = u16::MAX - 1;
+        assert_eq!(table.allocate_sid(), Some(u16::MAX - 1));
+        table.entries.insert(u16::MAX - 1, Arc::clone(&sentinel));
+        assert_eq!(table.allocate_sid(), Some(u16::MAX));
+        table.entries.insert(u16::MAX, Arc::clone(&sentinel));
+        assert_eq!(table.allocate_sid(), Some(1));
+        assert_eq!(table.next_sid_hint, 2);
+
+        // Exhaust all 65,536 SIDs.
+        for sid in 0..=u16::MAX {
+            table
+                .entries
+                .entry(sid)
+                .or_insert_with(|| Arc::clone(&sentinel));
+        }
+        assert_eq!(table.entries.len(), 65_536);
+        assert_eq!(table.allocate_sid(), None);
+    }
+
+    #[test]
+    fn open_session_entry_registers_and_rolls_back_atomically_on_failure() {
+        let shared = SmpShared::new();
+        let pool = Arc::new(SmpRecvGrowthPool::new(0));
+        let win: SmpRecvWindow = INITIAL_SMP_WINDOW.into();
+
+        let mut seen_sids = Vec::new();
+        let e0 = shared
+            .open_session_entry(win, Arc::clone(&pool), |e| {
+                seen_sids.push(e.sid);
+                true
+            })
+            .expect("sid 0 opens");
+        assert_eq!(e0.sid, 0);
+        assert_eq!(shared.active_sid_count(), 1);
+        assert_eq!(shared.get_session(0).map(|e| e.sid), Some(0));
+        assert_eq!(shared.all_sessions().len(), 1);
+
+        // Enqueue failure removes entry and restores next_sid_hint so SID 1 is not skipped.
+        let err = shared
+            .open_session_entry(win, Arc::clone(&pool), |e| {
+                seen_sids.push(e.sid);
+                false
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::ConnectionClosed(_)));
+        assert_eq!(shared.active_sid_count(), 1);
+        assert!(shared.get_session(1).is_none());
+
+        let e1 = shared
+            .open_session_entry(win, Arc::clone(&pool), |e| {
+                seen_sids.push(e.sid);
+                true
+            })
+            .expect("sid 1 opens without skipping");
+        assert_eq!(e1.sid, 1);
+        assert_eq!(seen_sids, vec![0, 1, 1]);
+        assert_eq!(shared.active_sid_count(), 2);
+
+        shared.remove_sid(0);
+        assert!(shared.get_session(0).is_none());
+        assert_eq!(shared.active_sid_count(), 1);
+
+        // Dead transport rejects opens without invoking enqueue_syn.
+        shared.mark_dead(FatalSmpError::Protocol("boom".to_string()));
+        let mut called = false;
+        let dead_err = shared
+            .open_session_entry(win, Arc::clone(&pool), |_| {
+                called = true;
+                true
+            })
+            .unwrap_err();
+        assert!(!called);
+        match dead_err {
+            Error::ProtocolError(msg) => assert_eq!(msg, "boom"),
+            other => panic!("expected ProtocolError, got {other:?}"),
+        }
+
+        // Exhausting all 65,536 SIDs returns UsageError without invoking enqueue_syn.
+        let full = SmpShared::new();
+        {
+            let mut table = full.sessions.lock().unwrap();
+            let sentinel = fixed_entry(0);
+            for sid in 0..=u16::MAX {
+                table.entries.insert(sid, Arc::clone(&sentinel));
+            }
+        }
+        let mut called_when_full = false;
+        let full_err = full
+            .open_session_entry(win, Arc::clone(&pool), |_| {
+                called_when_full = true;
+                true
+            })
+            .unwrap_err();
+        assert!(!called_when_full);
+        assert!(matches!(full_err, Error::UsageError(msg) if msg.contains("65,536")));
+    }
+
+    #[test]
+    fn wake_impl_and_abort_request_wake_registered_driver_waker() {
+        let shared = Arc::new(SmpShared::new());
+        let counter = WakeCounter::new();
+        let driver_waker = Waker::from(Arc::clone(&counter));
+        let cx = Context::from_waker(&driver_waker);
+
+        assert!(!shared.poll_abort_requested(&cx));
+        assert!(!shared.is_dead());
+        assert_eq!(counter.count(), 0);
+
+        let shared_waker = Waker::from(Arc::clone(&shared));
+        shared_waker.wake_by_ref();
+        assert_eq!(counter.count(), 1);
+        assert!(!shared.poll_abort_requested(&cx));
+        shared_waker.wake();
+        assert_eq!(counter.count(), 2);
+
+        assert!(!shared.poll_abort_requested(&cx));
+        shared.request_abort();
+        assert_eq!(counter.count(), 3);
+        assert!(shared.is_dead());
+        assert!(shared.poll_abort_requested(&cx));
+        assert!(!shared.retire_requested());
+        match shared.dead_error() {
+            Error::ConnectionClosed(msg) => {
+                assert_eq!(msg, "SMP transport connection is closed");
+            }
+            other => panic!("expected default ConnectionClosed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mark_dead_publishes_first_error_runs_hook_once_and_wakes_all_sessions() {
+        let shared = Arc::new(SmpShared::new());
+        let pool = Arc::new(SmpRecvGrowthPool::new(0));
+        let win: SmpRecvWindow = INITIAL_SMP_WINDOW.into();
+
+        let e0 = shared
+            .open_session_entry(win, Arc::clone(&pool), |_| true)
+            .unwrap();
+        let e1 = shared
+            .open_session_entry(win, Arc::clone(&pool), |_| true)
+            .unwrap();
+
+        let r0 = WakeCounter::new();
+        let r1 = WakeCounter::new();
+        e0.recv_waker.register(&Waker::from(Arc::clone(&r0)));
+        e1.recv_waker.register(&Waker::from(Arc::clone(&r1)));
+
+        let s0_waker = WakeCounter::new();
+        let s1_waker = WakeCounter::new();
+        let cu_waker = WakeCounter::new();
+        let s0_notif = e0.send_window_notify.notified();
+        let s1_notif = e1.send_window_notify.notified();
+        let cu_notif = shared.caught_up_notified();
+        tokio::pin!(s0_notif, s1_notif, cu_notif);
+        s0_notif.as_mut().enable();
+        s1_notif.as_mut().enable();
+        cu_notif.as_mut().enable();
+        assert!(
+            s0_notif
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(
+                    &s0_waker
+                ))))
+                .is_pending()
+        );
+        assert!(
+            s1_notif
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(
+                    &s1_waker
+                ))))
+                .is_pending()
+        );
+        assert!(
+            cu_notif
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(
+                    &cu_waker
+                ))))
+                .is_pending()
+        );
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_saw_retired = Arc::new(AtomicBool::new(true));
+        let hc = Arc::clone(&hook_calls);
+        let hsr = Arc::clone(&hook_saw_retired);
+        shared.set_on_physical_failure(move |is_retired| {
+            hc.fetch_add(1, Ordering::SeqCst);
+            hsr.store(is_retired(), Ordering::SeqCst);
+        });
+
+        shared.mark_dead(FatalSmpError::Protocol("first".to_string()));
+        assert!(shared.is_dead());
+        match shared.dead_error() {
+            Error::ProtocolError(msg) => assert_eq!(msg, "first"),
+            other => panic!("expected first ProtocolError, got {other:?}"),
+        }
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert!(!hook_saw_retired.load(Ordering::SeqCst));
+        assert_eq!(r0.count(), 1);
+        assert_eq!(r1.count(), 1);
+        assert_eq!(s0_waker.count(), 1);
+        assert_eq!(s1_waker.count(), 1);
+        assert_eq!(cu_waker.count(), 1);
+
+        // Second mark_dead keeps first error and does not fire hook again.
+        shared.mark_dead(FatalSmpError::Closed("second".to_string()));
+        match shared.dead_error() {
+            Error::ProtocolError(msg) => assert_eq!(msg, "first"),
+            other => panic!("expected first error preserved, got {other:?}"),
+        }
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retire_overrides_error_and_late_failure_hook_runs_immediately_with_current_probe() {
+        // Retire before mark_dead converts any error into RETIRED_MESSAGE.
+        let shared = SmpShared::new();
+        let driver = WakeCounter::new();
+        let driver_waker = Waker::from(Arc::clone(&driver));
+        let cx = Context::from_waker(&driver_waker);
+        assert!(!shared.poll_abort_requested(&cx));
+
+        let retired_seen = Arc::new(AtomicBool::new(false));
+        let rs = Arc::clone(&retired_seen);
+        shared.set_on_physical_failure(move |probe| {
+            rs.store(probe(), Ordering::SeqCst);
+        });
+
+        shared.request_retire();
+        assert!(shared.retire_requested());
+        assert!(shared.is_dead());
+        assert_eq!(driver.count(), 1);
+
+        shared.mark_dead(FatalSmpError::Protocol("overridden".to_string()));
+        match shared.dead_error() {
+            Error::ConnectionClosed(msg) => assert_eq!(msg, RETIRED_MESSAGE),
+            other => panic!("expected retired ConnectionClosed, got {other:?}"),
+        }
+        assert!(retired_seen.load(Ordering::SeqCst));
+
+        // Hook registered after mark_dead runs immediately once, observing post-death retirement.
+        let late_shared = SmpShared::new();
+        late_shared.mark_dead(FatalSmpError::Closed("eof".to_string()));
+        let late_calls = Arc::new(AtomicUsize::new(0));
+        let late_retired = Arc::new(AtomicBool::new(true));
+        let lc = Arc::clone(&late_calls);
+        let lr = Arc::clone(&late_retired);
+        late_shared.set_on_physical_failure(move |probe| {
+            lc.fetch_add(1, Ordering::SeqCst);
+            lr.store(probe(), Ordering::SeqCst);
+        });
+        assert_eq!(late_calls.load(Ordering::SeqCst), 1);
+        assert!(!late_retired.load(Ordering::SeqCst));
+
+        late_shared.request_retire();
+        let post_retire_seen = Arc::new(AtomicBool::new(false));
+        let prs = Arc::clone(&post_retire_seen);
+        late_shared.set_on_physical_failure(move |probe| {
+            prs.store(probe(), Ordering::SeqCst);
+        });
+        assert!(post_retire_seen.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn demand_mode_catch_up_epochs_and_read_waiter_counters_transition_cleanly() {
+        let shared = SmpShared::new();
+        let a = fixed_entry(0);
+        let b = fixed_entry(1);
+
+        assert!(!shared.demand_mode());
+        assert_eq!(shared.catch_up_epoch(), 0);
+        assert!(shared.caught_up_to(0));
+        assert!(!shared.arrivals_unseen());
+        assert!(!shared.idle_catch_up_pending());
+
+        // Start streaming on A (idempotent second call does not double-count).
+        assert!(!shared.set_session_streaming(&a, true));
+        assert!(!shared.set_session_streaming(&a, true));
+        assert!(shared.demand_mode());
+        assert!(shared.arrivals_unseen());
+        assert!(!shared.idle_catch_up_pending());
+        assert_eq!(shared.catch_up_epoch(), 0);
+
+        // Start streaming on B, then stop A: demand mode stays on, epoch advances to 1.
+        assert!(!shared.set_session_streaming(&b, true));
+        assert!(!shared.set_session_streaming(&a, false));
+        assert!(!shared.set_session_streaming(&a, false));
+        assert!(shared.demand_mode());
+        assert_eq!(shared.catch_up_epoch(), 1);
+        assert!(shared.arrivals_unseen());
+        assert!(!shared.idle_catch_up_pending());
+
+        // Stopping B via clear_session_streaming ends demand mode and bumps epoch to 2.
+        assert!(shared.clear_session_streaming(&b));
+        assert!(!shared.clear_session_streaming(&b));
+        assert!(!shared.demand_mode());
+        assert_eq!(shared.catch_up_epoch(), 2);
+        assert!(shared.arrivals_unseen());
+        assert!(shared.idle_catch_up_pending());
+        assert!(!shared.caught_up_to(2));
+
+        // Advancing caught_up wakes waiters only when epoch strictly increases.
+        let wake1 = WakeCounter::new();
+        let n1 = shared.caught_up_notified();
+        tokio::pin!(n1);
+        n1.as_mut().enable();
+        assert!(
+            n1.as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(&wake1))))
+                .is_pending()
+        );
+        shared.note_caught_up(1);
+        assert_eq!(wake1.count(), 1);
+        assert!(shared.caught_up_to(1));
+        assert!(!shared.caught_up_to(2));
+        assert!(shared.arrivals_unseen());
+        assert!(shared.idle_catch_up_pending());
+
+        let wake_stale = WakeCounter::new();
+        let n_stale = shared.caught_up_notified();
+        tokio::pin!(n_stale);
+        n_stale.as_mut().enable();
+        assert!(
+            n_stale
+                .as_mut()
+                .poll(&mut Context::from_waker(&Waker::from(Arc::clone(
+                    &wake_stale
+                ))))
+                .is_pending()
+        );
+        shared.note_caught_up(1);
+        assert_eq!(wake_stale.count(), 0);
+
+        shared.note_caught_up(2);
+        assert_eq!(wake_stale.count(), 1);
+        assert!(shared.caught_up_to(2));
+        assert!(!shared.arrivals_unseen());
+        assert!(!shared.idle_catch_up_pending());
+
+        // end_stream helper bumps epoch atomically with no session attached.
+        shared.end_stream();
+        assert_eq!(shared.catch_up_epoch(), 3);
+        assert!(shared.idle_catch_up_pending());
+
+        // Read waiter and queued command counters.
+        assert!(!shared.has_read_waiters());
+        shared.add_read_waiter();
+        shared.add_read_waiter();
+        assert!(shared.has_read_waiters());
+        shared.remove_read_waiter();
+        assert!(shared.has_read_waiters());
+        shared.remove_read_waiter();
+        assert!(!shared.has_read_waiters());
+
+        assert!(!shared.has_queued_cmds());
+        shared.cmd_queued();
+        shared.cmd_queued();
+        assert!(shared.has_queued_cmds());
+        shared.cmd_taken();
+        assert!(shared.has_queued_cmds());
+        shared.cmd_taken();
+        assert!(!shared.has_queued_cmds());
+    }
+
+    #[test]
+    fn spare_frame_pool_reuses_allocation_clears_before_reserving_and_caps_at_spare_frames() {
+        let shared = SmpShared::new();
+
+        let mut b0 = shared.frame_buffer(256);
+        assert_eq!(shared.frame_buffers(), (1, 0));
+        assert!(b0.is_empty());
+        assert!(b0.capacity() >= 256);
+        b0.extend_from_slice(&[0xAB; 256]);
+        let ptr0 = b0.as_ptr();
+
+        shared.recycle_frame(b0);
+        assert_eq!(shared.frame_buffers(), (1, 1));
+
+        // Reusing a recycled buffer keeps the exact same backing allocation and clears it.
+        let b1 = shared.frame_buffer(256);
+        assert_eq!(shared.frame_buffers(), (1, 0));
+        assert!(b1.is_empty());
+        assert_eq!(b1.as_ptr(), ptr0);
+
+        // Growing a recycled buffer clears old bytes first so reserve_exact does not
+        // reserve `old_len + new_len`.
+        let mut small = Vec::with_capacity(1024);
+        small.resize(1024, 0xCC);
+        shared.recycle_frame(small);
+        let grown = shared.frame_buffer(2048);
+        assert_eq!(shared.frame_buffers(), (1, 0));
+        assert!(grown.is_empty());
+        assert!(grown.capacity() >= 2048);
+        assert!(
+            grown.capacity() < 3072,
+            "cleared before reserve_exact: cap={}",
+            grown.capacity()
+        );
+
+        // Recycling beyond SPARE_FRAMES drops surplus buffers.
+        for i in 0..(SPARE_FRAMES + 3) {
+            shared.recycle_frame(Vec::with_capacity(64 + i * 16));
+        }
+        assert_eq!(shared.frame_buffers(), (1, SPARE_FRAMES));
+        assert_eq!(shared.kept_frame_capacities().len(), SPARE_FRAMES);
+    }
+}
