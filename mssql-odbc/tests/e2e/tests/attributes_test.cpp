@@ -81,6 +81,18 @@
 //   56. CurrentCommandAdvancesThroughNonRowResults     - DML counts too
 //   57. QueryNotificationStringsRejectBadNegativeLengths - only SQL_NTS
 //   58. QueryNotificationTimeoutCeilingIsIntMax        - INT_MAX, not SQLULEN
+//
+// SQL Server vendor connection attributes (SQL_COPT_SS_*):
+//   59. EncryptAttributeOutranksTheKeyword              - attribute wins both ways
+//   60. OutOfRangeEncryptValueNormalizesToOn             - 7 becomes effective 1
+//   61. VendorConnectionAttributesAreRejectedAfterConnect - HY011 after connect
+//   62. VendorAttributeGetReportsTheEffectiveSetting     - negotiated values
+//   63. MultiSubnetFailoverReportsTheEffectiveSetting    - keyword and attr precedence
+//   64. TnirOffIsAcceptedAndOnIsUnsupported              - off accepted; on HYC00
+//   65. ConnectionIntegerGetsReportTheValueWidth         - StringLength is four
+//   66. ConnectRetryGettersReportTheKeywordValues        - 16-bit values, length 2
+//   67. ConnectRetryGettersRequireAConnection            - 08003 while disconnected
+//   68. ConnectRetryAttributesAreNotSettable             - HY092 after connect
 
 #include "odbc_test_fixture.h"
 #include "odbc_concurrent_test.h"

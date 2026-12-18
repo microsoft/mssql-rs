@@ -2301,6 +2301,98 @@ mod tests {
             .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
     }
 
+    #[test]
+    fn connect_retry_getters_report_values_from_the_negotiated_session() {
+        use crate::api::disconnect::sql_disconnect;
+        use crate::api::get_connect_attr::sql_get_connect_attr_w;
+        use crate::api::odbc_types::{
+            SQL_COPT_SS_CONNECT_RETRY_COUNT, SQL_COPT_SS_CONNECT_RETRY_INTERVAL, SqlInteger,
+            SqlPointer,
+        };
+        use mssql_mock_tds::MockTdsServer;
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Runtime::new().expect("failed to build mock-server runtime");
+        let (addr, registry, shutdown_tx, server_handle) = runtime.block_on(async {
+            let server = MockTdsServer::new("127.0.0.1:0")
+                .await
+                .expect("failed to start mock server");
+            let addr = server.local_addr();
+            let registry = server.query_registry();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(server.run_with_shutdown(rx));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (addr, registry, tx, handle)
+        });
+
+        for recovery_acknowledged in [false, true] {
+            runtime.block_on(async {
+                registry
+                    .lock()
+                    .await
+                    .set_session_recovery(recovery_acknowledged);
+            });
+
+            let h = TestHandles::with_env_dbc();
+            let conn_str: Vec<u16> = cs(&format!(
+                "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
+                 TrustServerCertificate=yes;ConnectRetryCount=3;ConnectRetryInterval=20",
+                addr.ip(),
+                addr.port()
+            ))
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+            let ret = unsafe {
+                sql_driver_connect_w(
+                    h.dbc,
+                    std::ptr::null_mut(),
+                    conn_str.as_ptr(),
+                    SQL_NTS,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    SQL_DRIVER_NOPROMPT,
+                )
+            };
+            assert!(
+                matches!(ret, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO),
+                "connect failed with session-recovery acknowledgement \
+                 {recovery_acknowledged}: {ret}"
+            );
+
+            let expected_count = if recovery_acknowledged { 3 } else { 0 };
+            for (attribute, expected) in [
+                (SQL_COPT_SS_CONNECT_RETRY_COUNT, expected_count),
+                (SQL_COPT_SS_CONNECT_RETRY_INTERVAL, 20),
+            ] {
+                let mut actual: SqlSmallInt = -1;
+                let mut string_length: SqlInteger = -1;
+                let get_ret = unsafe {
+                    sql_get_connect_attr_w(
+                        h.dbc,
+                        attribute,
+                        &mut actual as *mut SqlSmallInt as SqlPointer,
+                        std::mem::size_of::<SqlSmallInt>() as SqlInteger,
+                        &mut string_length,
+                    )
+                };
+                assert_eq!(
+                    get_ret, SQL_SUCCESS,
+                    "attribute {attribute}, recovery acknowledged: {recovery_acknowledged}"
+                );
+                assert_eq!(actual, expected);
+                assert_eq!(string_length, 2);
+            }
+
+            assert_eq!(unsafe { sql_disconnect(h.dbc) }, SQL_SUCCESS);
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(2), server_handle).await });
+    }
+
     fn connect_to_json_mock(h: &TestHandles, addr: std::net::SocketAddr) -> SqlReturn {
         let conn_str: Vec<u16> = cs(&format!(
             "Server=tcp:{},{};UID=sa;<PW>=unused;Database=master;Encrypt=no;\
