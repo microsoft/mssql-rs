@@ -5630,3 +5630,322 @@ async fn coalesced_separate_data_frames_on_same_sid_queue_requests_and_exempt_at
         );
     }
 }
+
+/// With a buffered `AsyncWrite` whose `poll_write` accepts whole frames before
+/// `poll_flush` drains them, accepted-but-unflushed `DATA` frames must still
+/// count as pending per SID until `flush()` succeeds (queueing same-SID
+/// requests and refusing cross-SID `COMMIT`/`ROLLBACK` with 3981), while a
+/// client `FIN` records the active request and clears the closed SID's
+/// unflushed tracking immediately.
+#[tokio::test]
+async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct FlushGate {
+        released: AtomicBool,
+        waker: std::sync::Mutex<Option<Waker>>,
+        buffered_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlushGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                released: AtomicBool::new(false),
+                waker: std::sync::Mutex::new(None),
+                buffered_bytes: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::Release);
+            if let Some(waker) = self.waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    struct GatedFlushIo {
+        inner: tokio::io::DuplexStream,
+        buf: Vec<u8>,
+        gate: Arc<FlushGate>,
+    }
+
+    impl AsyncRead for GatedFlushIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for GatedFlushIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            // Accept the whole frame immediately into the local buffer without
+            // forwarding to `inner` until `poll_flush` is released.
+            self.buf.extend_from_slice(data);
+            self.gate
+                .buffered_bytes
+                .store(self.buf.len(), Ordering::Release);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if !this.gate.released.load(Ordering::Acquire) {
+                *this.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            while !this.buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                    Poll::Ready(Ok(n)) => {
+                        this.buf.drain(..n);
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let first = build_sql_batch_packet("UPDATE T SET A = 1");
+    let second = build_sql_batch_packet("UPDATE T SET A = 2");
+    let commit = tds_packet(
+        PacketType::TransactionManager as u8,
+        0x01,
+        &tm_body(TM_COMMIT_XACT, 1),
+    );
+    let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+
+    // 1. While SID 0's accepted reply is unflushed: a second same-SID request
+    //    is queued (MS-TDS 3.2.5.8) AND a cross-SID COMMIT is refused (3981).
+    {
+        let gate = FlushGate::new();
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.set_update_count("UPDATE T SET A = 1", 1);
+            reg.set_update_count("UPDATE T SET A = 2", 2);
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = GatedFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, first.len(), 1, 8),
+            &first,
+        )
+        .await;
+        // Wait until the first reply is accepted into GatedFlushIo (popped from
+        // OutQueue::frames) while `poll_flush` remains Pending.
+        for _ in 0..100 {
+            if gate.buffered_bytes.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            gate.buffered_bytes.load(Ordering::Acquire) > 0,
+            "first reply must be accepted into buffered writer"
+        );
+
+        // Send a second same-SID request AND a cross-SID COMMIT before flush releases.
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, second.len(), 2, 8),
+            &second,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, commit.len(), 1, 8),
+            &commit,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        gate.release();
+
+        let mut wire0 = Vec::new();
+        let mut wire1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while messages_in(&wire0) < 2 || messages_in(&wire1) < 1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.flags == SmpFlags::Data {
+                    if hdr.sid == 0 {
+                        wire0.extend_from_slice(&body);
+                    } else if hdr.sid == 1 {
+                        wire1.extend_from_slice(&body);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("all buffered responses must drain after flush release");
+
+        assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
+        assert_eq!(
+            token_names(&message_payload(&wire1)),
+            ["ERROR 3981", "DONE"],
+            "cross-SID COMMIT must be refused while SID 0 output is unflushed"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert_eq!(details.tm_requests_beside_pending, [TM_COMMIT_XACT]);
+        assert!(
+            matches!(
+                &details.protocol_violations[..],
+                [only] if only.starts_with("SqlBatch on SID 0") && only.contains("MS-TDS 3.2.5.8")
+            ),
+            "second same-SID request must record early-request violation: {:?}",
+            details.protocol_violations
+        );
+    }
+
+    // 2. Client FIN on SID 0 while its reply is accepted-but-unflushed records
+    //    `fins_on_active_requests` AND clears SID 0's unflushed state so
+    //    recycling SID 0 (`SYN(0)`) before flush neither queues the recycled
+    //    session's first request nor triggers a bogus cross-SID COMMIT 3981.
+    {
+        let gate = FlushGate::new();
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.set_update_count("UPDATE T SET A = 1", 1);
+            reg.set_update_count("UPDATE T SET A = 2", 2);
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = GatedFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, first.len(), 1, 8),
+            &first,
+        )
+        .await;
+        for _ in 0..100 {
+            if gate.buffered_bytes.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.buffered_bytes.load(Ordering::Acquire) > 0);
+
+        // Close and recycle SID 0 while old SID 0's reply is unflushed, then
+        // COMMIT on SID 1 and run a fresh request on recycled SID 0 before flush.
+        write_frame(&mut client_io, SmpHeader::fin(0, 1, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, commit.len(), 1, 8),
+            &commit,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, second.len(), 1, 8),
+            &second,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        gate.release();
+
+        let mut saw_fin0 = false;
+        let mut wire0 = Vec::new();
+        let mut wire1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_fin0 || messages_in(&wire0) < 2 || messages_in(&wire1) < 1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.sid == 0 && hdr.flags == SmpFlags::Fin {
+                    saw_fin0 = true;
+                } else if hdr.flags == SmpFlags::Data {
+                    if hdr.sid == 0 {
+                        wire0.extend_from_slice(&body);
+                    } else if hdr.sid == 1 {
+                        wire1.extend_from_slice(&body);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("old reply, FIN, COMMIT, and recycled SID 0 reply must drain after flush");
+
+        assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
+        assert_eq!(
+            token_names(&message_payload(&wire1)),
+            ["ENVCHANGE 9", "DONE"],
+            "FIN on SID 0 must clear its unflushed state before recycled SID 0 / SID 1 COMMIT"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert_eq!(details.fins_on_active_requests, [0]);
+        assert!(details.tm_requests_beside_pending.is_empty());
+        assert!(
+            details.protocol_violations.is_empty(),
+            "recycled SID 0 must not inherit old unflushed pending state: {:?}",
+            details.protocol_violations
+        );
+    }
+}

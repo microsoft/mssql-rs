@@ -3,7 +3,7 @@
 
 //! `[MC-SMP]` server session state machine, framing loop, and outbound scheduler.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -255,6 +255,8 @@ fn renumber_packets(wire: &mut [u8], mut id: u8) {
 #[derive(Default)]
 struct OutQueue {
     frames: VecDeque<(Option<u16>, Bytes)>,
+    /// SIDs whose `DATA` frames were accepted by `poll_write` but not yet flushed.
+    unflushed_sids: HashSet<u16>,
     needs_flush: bool,
 }
 
@@ -268,23 +270,20 @@ impl OutQueue {
         self.frames.push_back((data_sid, buf.freeze()));
         self.needs_flush = true;
     }
-
     fn has_pending(&self) -> bool {
         !self.frames.is_empty() || self.needs_flush
     }
-
     fn has_data_for(&self, sid: u16) -> bool {
-        self.frames.iter().any(|&(s, _)| s == Some(sid))
+        self.unflushed_sids.contains(&sid) || self.frames.iter().any(|&(s, _)| s == Some(sid))
     }
-
     fn clear_data_sid(&mut self, sid: u16) {
+        self.unflushed_sids.remove(&sid);
         for (s, _) in &mut self.frames {
             if *s == Some(sid) {
                 *s = None;
             }
         }
     }
-
     async fn step<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<(), ProtocolError> {
         if let Some((_, front)) = self.frames.front_mut() {
             let n = writer.write_buf(front).await?;
@@ -295,12 +294,15 @@ impl OutQueue {
                 )
                 .into());
             }
-            if front.is_empty() {
-                self.frames.pop_front();
+            if front.is_empty()
+                && let Some((Some(sid), _)) = self.frames.pop_front()
+            {
+                self.unflushed_sids.insert(sid);
             }
         } else if self.needs_flush {
             writer.flush().await?;
             self.needs_flush = false;
+            self.unflushed_sids.clear();
         }
         Ok(())
     }
