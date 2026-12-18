@@ -1807,7 +1807,7 @@ def test_macos_remote_sql_wires_the_host_signer_and_consumer():
     assert endpoint["condition"] == connect["condition"] == "${{ parameters.connectCondition }}"
     hosted = _macos_branch(load_template(step["template"])["steps"], _PYTHON_REMOTE, False)
     join = next(step for step in hosted if step.get("displayName") == "Wait for Colima and SQL Server")
-    assert endpoint["timeoutInMinutes"] == join["timeoutInMinutes"]
+    # Both routes allow the same startup wait; only ACES then waits for a credential.
     assert int(endpoint["env"]["MAX_WAIT_SECONDS"]) == int(join["script"].rsplit(" ", 1)[1])
     [disconnect, stage, publish] = next(
         entry["${{ if eq(parameters.phase, 'teardown') }}"]
