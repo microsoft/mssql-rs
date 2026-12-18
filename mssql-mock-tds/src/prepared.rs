@@ -536,11 +536,7 @@ enum TdsTypeSpec {
     Plp { unicode: bool },
 }
 
-fn parse_type_spec(
-    type_id: u8,
-    rest: &[u8],
-    bulk_json_schema: bool,
-) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
+fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
     match type_id {
         NULLTYPE => Ok((TdsTypeSpec::Fixed(0), rest)),
         INT1 | BIT => Ok((TdsTypeSpec::Fixed(1), rest)),
@@ -642,20 +638,8 @@ fn parse_type_spec(
             }
             Ok((TdsTypeSpec::Plp { unicode: false }, next))
         }
-        JSON => {
-            let next = if bulk_json_schema {
-                let (&0, next) = rest
-                    .split_first()
-                    .ok_or_else(|| rpc_error("Truncated JSON schema flag"))?
-                else {
-                    return Err(rpc_error("Invalid JSON schema flag"));
-                };
-                next
-            } else {
-                rest
-            };
-            Ok((TdsTypeSpec::Plp { unicode: false }, next))
-        }
+        // MS-TDS 2.2.5.4.2: JSONTYPE (0xF4) has no schema-present byte.
+        JSON => Ok((TdsTypeSpec::Plp { unicode: false }, rest)),
         other => Err(rpc_error(format!(
             "Unsupported or invalid TDS type: 0x{other:02x}"
         ))),
@@ -790,7 +774,7 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
         TEXT => (RpcParamValue::Other, read_long_lob(after_type, 5)?.1),
         IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
         _ => {
-            let (spec, val_data) = parse_type_spec(type_id, after_type, false)?;
+            let (spec, val_data) = parse_type_spec(type_id, after_type)?;
             read_typed_value(spec, val_data, need_text)?
         }
     };
@@ -1106,7 +1090,14 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
                 "Encrypted BulkLoad columns require negotiated column encryption",
             ));
         }
-        let (spec, after_type) = parse_type_spec(head[6], &rest[7..], true)?;
+        // MS-TDS 2.2.6.8 forbids XMLTYPE in INSERT BULK; clients must send
+        // XML as NVARCHAR or NVARCHAR(MAX).
+        if head[6] == XML {
+            return Err(rpc_error(
+                "XMLTYPE (0xF1) is not allowed in BulkLoad (MS-TDS 2.2.6.8); use NVARCHAR or NVARCHAR(MAX)",
+            ));
+        }
+        let (spec, after_type) = parse_type_spec(head[6], &rest[7..])?;
         rest = read_b_varchar(after_type)?;
         cols.push(spec);
     }

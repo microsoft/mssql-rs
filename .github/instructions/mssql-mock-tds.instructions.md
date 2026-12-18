@@ -34,33 +34,42 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
-  alike — must continue from `next_id` rather than restarting packet numbering at `1`. When a
-  delayed acknowledgment races a held EOM timer, decide continuation packet numbering at completion
-  application time (after releasing any already-due held EOM) rather than at request arrival time,
-  and test shorter, equal, and longer acknowledgment delays against the held-EOM delay. Likewise,
-  delayed `Attention` exits must flow through the same post-dispatch finalization (such as
-  prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and asserting packet bounds) instead of
-  early-returning past it, without duplicating an acknowledgment already flushed in an earlier
-  partial write. Test delayed partial responses interrupted by `Attention` through a
-  packet-sequence oracle (single- and multi-packet prefixes), and cross `RESETCONNECTION` with
-  delays and `Attention` across every request kind.
-- **Stop draining buffered frames/packets as soon as a connection-closing response finishes
-  flushing, and reject EOF with trailing partial-frame bytes.** Every frame-draining and
-  packet-draining loop must check whether a connection-closing response has completed and break
-  immediately rather than waiting for the outer read loop, so coalesced subsequent requests in the
-  same read buffer are never dispatched. Conversely, EOF (`read == 0`) with a non-empty frame
-  buffer (truncated header or truncated payload) must return a framing `ProtocolError` rather than
-  treating it as a clean disconnect; test-side frame readers must similarly detect clean EOF only
-  before byte 0 and fail loudly on truncated frames or non-EOF I/O errors instead of collapsing
-  them with `.ok()?`. Test coalesced closing + follow-up frames/packets (same-session and
-  cross-session), truncated-header and truncated-payload EOFs, and partial-frame rejection in test
-  readers.
-- **Validate every accepted client request stream before acknowledging it.** Do not accept
-  arbitrary placeholder bytes for any request packet type (including `BulkLoad` `0x07`, which must
-  validate `COLMETADATA -> ROW* -> DONE` and declared column/row widths per MS-TDS 2.2.6.8 before
-  emitting `DONE`); permissive acceptance of malformed streams requires an explicit fault-injection
-  knob. Test valid multi-column/multi-row streams alongside missing/truncated tokens, invalid type
-  widths, unnegotiated encrypted columns, and trailing bytes after `DONE`.
+  alike — must continue from `next_id` rather than restarting packet numbering at `1`, including
+  preserving `next_id` on any replacement in-flight task when repeated `Attention` requests arrive
+  before a delayed acknowledgment completes. When a delayed acknowledgment races a held EOM timer,
+  decide continuation packet numbering at completion application time (after releasing any
+  already-due held EOM) rather than at request arrival time, and test shorter, equal, and longer
+  acknowledgment delays against the held-EOM delay alongside repeated `Attention`s before a delayed
+  acknowledgment finishes. Likewise, delayed `Attention` exits must flow through the same
+  post-dispatch finalization (such as prepending a still-owed `RESETCONNECTION` `ENVCHANGE` and
+  asserting packet bounds) instead of early-returning past it, without duplicating an
+  acknowledgment already flushed in an earlier partial write. Test delayed partial responses
+  interrupted by `Attention` through a packet-sequence oracle (single- and multi-packet prefixes),
+  and cross `RESETCONNECTION` with delays and `Attention` across every request kind.
+- **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
+  connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
+  Every frame-draining, packet-draining, and multi-session outbound flush loop must stop
+  immediately once a connection-closing session has flushed its final payload (prioritizing
+  closing sessions in multi-session flushes) rather than waiting for the outer read loop or
+  draining other sessions' queued frames/held EOMs after the closing response. Conversely, EOF
+  (`read == 0`) with a non-empty frame buffer (truncated header or truncated payload) must return a
+  framing `ProtocolError` rather than treating it as a clean disconnect; test-side frame readers
+  must similarly detect clean EOF only before byte 0 and fail loudly on truncated frames or non-EOF
+  I/O errors instead of collapsing them with `.ok()?`. Test coalesced closing + follow-up
+  frames/packets (same-session and cross-session), simultaneous held EOMs across closing and
+  non-closing sessions in both SID orderings, truncated-header and truncated-payload EOFs, and
+  partial-frame rejection in test readers.
+- **Validate every accepted client request stream against `[MS-TDS]` per-request rules before
+  acknowledging it.** Do not accept arbitrary placeholder bytes for any request packet type
+  (including `BulkLoad` `0x07`, which must validate `COLMETADATA -> ROW* -> DONE` and declared
+  column/row widths per MS-TDS 2.2.6.8 before emitting `DONE`, reject request-forbidden types such
+  as `XMLTYPE` `0xF1` in `INSERT BULK`, and match `[MS-TDS]` `TYPE_INFO` layouts such as native
+  `JSONTYPE` `0xF4` carrying no schema byte in MS-TDS 2.2.5.4.2 without copying client placeholder
+  quirks into test fixtures); permissive acceptance of malformed streams requires an explicit
+  fault-injection knob. Test valid multi-column/multi-row streams (including non-empty column names
+  after `JSONTYPE` and `NVARCHAR(MAX)` for XML data) alongside missing/truncated tokens, forbidden
+  `XMLTYPE`, misaligned `JSONTYPE` metadata, invalid type widths, unnegotiated encrypted columns,
+  and trailing bytes after `DONE`.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

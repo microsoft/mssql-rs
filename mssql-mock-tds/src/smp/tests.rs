@@ -4769,8 +4769,8 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xE7, 0xFF, 0xFF]);
     multi.extend_from_slice(&COLLATION);
     multi.push(0);
-    // 14: JSON (schema=0)
-    multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xF4, 0, 0]);
+    // 14: JSON (MS-TDS 2.2.5.4.2: no schema byte) with non-empty ColName "doc"
+    multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xF4, 3, b'd', 0, b'o', 0, b'c', 0]);
 
     // Row 1: non-NULL values for every column.
     multi.push(0xD1);
@@ -4838,7 +4838,7 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     with_trailing.push(0x00);
     let mut truncated_done = valid_bulk_load_stream(&[1]);
     truncated_done.pop();
-    let malformed: [(&str, Vec<u8>); 12] = [
+    let malformed: [(&str, Vec<u8>); 14] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -4850,6 +4850,19 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
             "unnegotiated fEncrypted column",
             vec![
                 0x81, 1, 0, 0, 0, 0, 0, 0x08, 0x08, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "forbidden XMLTYPE (0xF1) in BulkLoad (MS-TDS 2.2.6.8)",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF1, 0, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "JSONTYPE with bogus extra schema byte before ColName",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xF4, 0, 3, b'd', 0, b'o', 0, b'c', 0, 0xFD, 0, 0,
+                0, 0, 0, 0, 0, 0,
             ],
         ),
         (
@@ -4989,4 +5002,182 @@ async fn try_read_frame_rejects_truncated_frames_and_accepts_clean_eof() {
         partial_payload.is_err() && partial_payload.unwrap_err().is_panic(),
         "truncated SMP payload must panic"
     );
+}
+
+/// If a second `ATTENTION` arrives before a delayed first `ATTENTION`
+/// acknowledgment completes for an unfinished partial response (single- or
+/// multi-packet `BEGIN` prefix), the replacement `InFlight` must preserve the
+/// continuation packet ID (`[1, 2]` or `[1, 2, 3]`, never `[1, 1]`).
+#[tokio::test]
+async fn repeated_attentions_before_delayed_ack_preserve_continuation_packet_id() {
+    let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+    let begin = tds_packet(0x0E, 0x01, &tm_body(TM_BEGIN_XACT, 0));
+
+    for (case, info_chars, expected_ids) in [
+        ("single-packet BEGIN prefix", None, vec![1u8, 2]),
+        (
+            "multi-packet BEGIN prefix",
+            Some(2500usize),
+            vec![1u8, 2, 3],
+        ),
+    ] {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                TM_BEGIN_COMPLETION_DELAY_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_secs(30)),
+            );
+            reg.register(
+                ATTENTION_DELAY_KEY,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(Duration::from_millis(120)),
+            );
+            if let Some(chars) = info_chars {
+                reg.register(TM_INFO_KEY, tm_info("x".repeat(chars)));
+            }
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        let wndw = 8u32;
+        write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, begin.len(), 1, wndw),
+            &begin,
+        )
+        .await;
+
+        let mut msg_wire = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..(expected_ids.len() - 1) {
+            let (hdr, body) = read_frame_within(&mut client_io).await;
+            assert_eq!((hdr.sid, hdr.flags), (0, SmpFlags::Data), "{case}");
+            assert_eq!(body[1] & 0x01, 0, "{case}: prefix packet must not set EOM");
+            ids.push(body[6]);
+            msg_wire.extend_from_slice(&body);
+        }
+
+        // Send first ATTENTION, then a second ATTENTION before the 120ms ack completes.
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, attention.len(), 2, wndw),
+            &attention,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, attention.len(), 3, wndw),
+            &attention,
+        )
+        .await;
+
+        // Drain any SMP ACK before reading the final DONE_ATTN DATA frame.
+        let ack = loop {
+            let (hdr, body) = read_frame_within(&mut client_io).await;
+            if hdr.flags == SmpFlags::Data {
+                break body;
+            }
+        };
+        assert_eq!(ack[1] & 0x01, 0x01, "{case}: DONE_ATTN must set EOM");
+        assert_eq!(
+            &ack[PACKET_HEADER_SIZE..PACKET_HEADER_SIZE + 3],
+            &[0xFD, 0x20, 0x00],
+            "{case}: expected DONE_ATTN"
+        );
+        ids.push(ack[6]);
+        msg_wire.extend_from_slice(&ack);
+
+        // Independent packet-sequence oracle confirms strictly consecutive IDs 1..=N.
+        let _ = message_payload(&msg_wire);
+        assert_eq!(ids, expected_ids, "{case}");
+
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+    }
+}
+
+/// When two sessions both have held empty EOMs due in the same flush pass and
+/// one session has `close_connection_after`, `flush_all_outbound` must stop
+/// immediately after flushing the closing session's final EOM without draining
+/// the other session's held EOM (regardless of which SID is closing).
+#[tokio::test]
+async fn closing_session_flush_stops_before_draining_other_sessions_held_eom() {
+    let close_batch = build_sql_batch_packet("SELECT CLOSE_NOW");
+    let keep_batch = build_sql_batch_packet("SELECT KEEP_OPEN");
+
+    for (case, closing_sid, other_sid) in [
+        ("closing SID 0, other SID 1", 0u16, 1u16),
+        ("closing SID 1, other SID 0", 1u16, 0u16),
+    ] {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT CLOSE_NOW", QueryResponse::select_one());
+            reg.close_connection_after("SELECT CLOSE_NOW");
+            reg.register("SELECT KEEP_OPEN", QueryResponse::select_one());
+        }
+        let config = SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(Duration::from_millis(80)),
+            ..Default::default()
+        };
+        let (mut client_io, server_task) = spawn_mock_with(config, registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+
+        // Send both batches in one write so both held EOMs schedule at the same
+        // instant and become due together; test both SID orderings.
+        let both = [
+            frame_bytes(
+                SmpHeader::data(closing_sid, close_batch.len(), 1, 4),
+                &close_batch,
+            ),
+            frame_bytes(
+                SmpHeader::data(other_sid, keep_batch.len(), 1, 4),
+                &keep_batch,
+            ),
+        ]
+        .concat();
+        client_io.write_all(&both).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut received = Vec::new();
+        while let Some((hdr, body)) =
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("server must close promptly after closing EOM flushes")
+        {
+            if hdr.flags == SmpFlags::Data {
+                received.push((hdr.sid, body[1] & 0x01, body.len()));
+            }
+        }
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits cleanly")
+            .unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+
+        // The closing session's final EOM packet must be the last frame sent:
+        // no EOM (or any other DATA frame) for the non-closing session may follow it.
+        let closing_eom_pos = received
+            .iter()
+            .position(|&(sid, eom, len)| {
+                sid == closing_sid && eom == 0x01 && len == PACKET_HEADER_SIZE
+            })
+            .unwrap_or_else(|| panic!("{case}: missing closing EOM in {received:?}"));
+        assert_eq!(
+            closing_eom_pos + 1,
+            received.len(),
+            "{case}: unexpected frames sent after closing session's final EOM: {received:?}"
+        );
+        assert!(
+            !received
+                .iter()
+                .any(|&(sid, eom, _)| sid == other_sid && eom == 0x01),
+            "{case}: other session's held EOM must not be drained after closing session: {received:?}"
+        );
+    }
 }

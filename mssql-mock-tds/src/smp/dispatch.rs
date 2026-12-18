@@ -301,6 +301,7 @@ pub(super) async fn process_session_tds_packets(
                     build_attention_ack_packet_from(next_packet_id),
                     owes_reset_ack,
                     AfterResponse::Nothing,
+                    next_packet_id,
                     next_packet_id == 1,
                 );
             }
@@ -520,7 +521,7 @@ fn dispatch_response(
     after: AfterResponse,
 ) {
     dispatch_response_with_continuation(
-        session, resp_tx, config, delay, response, reset_ack, after, false,
+        session, resp_tx, config, delay, response, reset_ack, after, 1, false,
     );
 }
 
@@ -533,6 +534,7 @@ fn dispatch_response_with_continuation(
     response: BytesMut,
     reset_ack: bool,
     after: AfterResponse,
+    initial_next_packet_id: u8,
     continues_held_eom: bool,
 ) {
     let response = if reset_ack {
@@ -546,18 +548,22 @@ fn dispatch_response_with_continuation(
     };
     let tx = resp_tx.clone();
     let sid = session.sid;
-    session.in_flight = Some(InFlight::spawn(reset_ack, |request| async move {
-        tokio::time::sleep(delay).await;
-        let _ = tx.send(CompletedResponse {
-            sid,
-            request,
-            response,
-            after,
-            partial: false,
-            next_packet_id: 1,
-            continues_held_eom,
-        });
-    }));
+    session.in_flight = Some(InFlight::spawn(
+        reset_ack,
+        initial_next_packet_id,
+        |request| async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(CompletedResponse {
+                sid,
+                request,
+                response,
+                after,
+                partial: false,
+                next_packet_id: 1,
+                continues_held_eom,
+            });
+        },
+    ));
 }
 
 /// Sends a BEGIN response's `tokens` (after `delay`) in two parts, as
@@ -587,7 +593,7 @@ fn dispatch_begun_then_done(
     let (done, _) = frame_packets(PacketType::TabularResult, &tokens[split..], next_id, true);
     let tx = resp_tx.clone();
     let sid = session.sid;
-    session.in_flight = Some(InFlight::spawn(reset_ack, |request| async move {
+    session.in_flight = Some(InFlight::spawn(reset_ack, 1, |request| async move {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }

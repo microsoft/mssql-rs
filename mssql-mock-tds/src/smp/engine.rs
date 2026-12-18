@@ -72,8 +72,14 @@ pub(super) struct InFlight {
 }
 
 impl InFlight {
-    /// Spawns the task `produce` returns for a new request id.
-    pub(super) fn spawn<F>(reset_ack_owed: bool, produce: impl FnOnce(u64) -> F) -> Self
+    /// Spawns the task `produce` returns for a new request id, preserving
+    /// `next_packet_id` across replacement tasks (such as repeated `Attention`
+    /// acknowledgments for an unfinished message).
+    pub(super) fn spawn<F>(
+        reset_ack_owed: bool,
+        next_packet_id: u8,
+        produce: impl FnOnce(u64) -> F,
+    ) -> Self
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -84,7 +90,7 @@ impl InFlight {
             request,
             task,
             reset_ack_owed,
-            next_packet_id: 1,
+            next_packet_id,
         }
     }
 }
@@ -729,7 +735,9 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
     stalled: Option<u16>,
 ) -> Result<(), ProtocolError> {
     let mut sids: Vec<u16> = sessions.keys().copied().collect();
-    sids.sort_unstable();
+    // Flush connection-closing sessions first so once a closing response
+    // finishes draining, no other session's queued output is written after it.
+    sids.sort_by_key(|&sid| (!sessions[&sid].closes_connection, sid));
     for sid in sids {
         let Some(session) = sessions.get_mut(&sid) else {
             continue;
@@ -753,6 +761,9 @@ async fn flush_all_outbound<W: AsyncWrite + Unpin>(
                 session.last_high_water_for_recv,
             );
             write_smp_frame(writer, hdr, &payload).await?;
+        }
+        if session.closes_connection && !session.has_unsent_output() {
+            return Ok(());
         }
         // Whatever the session still owes goes out before its FIN, a held last
         // packet or an ATTENTION's acknowledgment still in flight included: a
