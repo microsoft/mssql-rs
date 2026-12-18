@@ -484,11 +484,11 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   stay unread.
 - **A request timeout must charge every wait to one deadline.** Flag any
   `timeout(budget, …)` on admission, lock/barrier wait, send, or response drain whose
-  budget is not derived from one absolute deadline taken at entry, any helper waiting on
-  an operation with a caller or operation-level absolute deadline whose signature takes
-  only a relative timeout, and any work budget (poll, frame, or byte cap) that is not a
-  single operation-wide budget charged by every consumer and never reset per call (full
-  `mssql-tds` rules in
+  budget is not derived from one absolute deadline taken at entry, any helper that waits
+  on behalf of an operation carrying a caller or operation-level absolute deadline but
+  whose signature takes only a relative timeout, and any work budget (poll, frame, or
+  byte cap) that is not a single operation-wide budget charged by every consumer and
+  never reset per call (full `mssql-tds` rules in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Check
   that per-command waits (admission, recovery, lock wait) are never double-charged when
   a request's relative budget was already derived from an earlier deadline. Require
