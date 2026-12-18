@@ -28,6 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   would reuse a statement's live handle through `sp_execute` rather than
   re-declare it after a reconnect or connection reset (AB#50911).
 
+- `mssql-mock-tds`: server-side `[MC-SMP]` (MARS) multiplexing engine,
+  `SmpMockConfig` fault injection, `SmpConnectionDetails` telemetry,
+  prepared-statement handle dispatch (`sp_prepexec`, `sp_execute`,
+  `sp_unprepare`), Python mock binding MARS telemetry/helpers
+  (`mssql-mock-tds-py`), raw-peer SMP receive-rule matrix, and an independent
+  `Microsoft.Data.SqlClient` plaintext/TLS reference check wired into PR CI.
+
 - `mssql-sqlcmd`: sqlcmd diagnose recognizes the certificate failures macOS's
   TLS stack reports (Security.framework's messages for an invalid or untrusted
   certificate chain, an expired or not yet valid certificate, and a host name

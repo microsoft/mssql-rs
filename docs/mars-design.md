@@ -6,6 +6,25 @@ Protocol references: [`docs/protocols/README.md`](./protocols/README.md) (`[MC-S
 
 ---
 
+## 1. Goals, Scope & Non-Goals
+
+### Goals
+- Support concurrent active requests and result sets on a single physical SQL Server connection via `[MC-SMP]` 1.0 (`MC-SMP 1.7`, `MS-TDS 1.4`).
+- Preserve zero breaking changes for non-MARS connections (`mars_enabled = false`, the default across all crates) and keep their hot path free of measurable overhead.
+- Provide an **Option C public API** (callers hold a single `TdsClient` and open concurrent request handles from `&TdsClient`) backed by an **Option A internal architecture** (a shared multiplexer + one internal session `TdsClient` per command running over an `[MC-SMP]` session).
+- Cache up to **10** idle logical SMP sessions per physical connection (matching `Microsoft.Data.SqlClient`'s `TdsParserSessionPool`), reusing sessions across commands and closing them on disposal.
+- Support standard TDS `ENVCHANGE` tokens (`MS-TDS 2.2.7.9`): Database (1), Language (2), CharacterSet (3), SqlCollation (7), standard SQL Server transactions (8, 9, 10, 11, 12, 17), and ResetConnection (18).
+- Honor SQL Server's **Batch Execution Environment Copying** and **Synchronous Interleaving & Atomic DDL/DML** semantics without client-side deadlocks or stale cross-batch cache poisoning.
+- Support MARS connections in **connection pooling** across `mssql-rs`, `mssql-py-core`, and `mssql-odbc`, strictly separated into distinct pools/partitions from non-MARS connections.
+- Support shared explicit transactions, `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN`, idle `SessionRecovery`, `BulkCopy`, and Data-at-Execution (DAE) streamed PLP/TVP parameters over MARS.
+
+### Non-Goals
+- **Legacy servers prior to SQL Server 2005 (TDS < 7.2):** SQL Server 7.0 / 2000 (major version < 9 or negotiated TDS < 7.2) are rejected with `Error::ProtocolError` when MARS is requested.
+- **Custom or out-of-spec transaction coordinator enlistments:** Only standard SQL Server transaction `ENVCHANGE` handling is supported; non-standard / custom TM enlistments remain rejected.
+- **MARS enabled by default:** MARS remains opt-in (`false`) across every crate, matching `msodbcsql` and `Microsoft.Data.SqlClient`.
+
+---
+
 ## 3. `[MC-SMP]` Wire Framing & Per-Session State Machine
 
 ### Wire Syntax (`MC-SMP 2.2.1–2.2.5`)
@@ -43,3 +62,14 @@ Where `[MC-SMP]` permits or specifies stricter/broader handling than `msodbcsql`
 - **Non-`FIN` packets (`DATA` and `ACK`) in `FinSent`:** `msodbcsql` (`smux.cpp:1322-1330`) drops non-`FIN` packets once `FIN` is sent or queued. `SmpSessionCore` follows `[MC-SMP] 3.1.5.1.1` Note and `3.1.5.1.2`: in `FinSent`, inbound `DATA` payloads are ignored without buffering into `recv_queue` or advancing `high_water_for_recv`, while `DATA` and `ACK` headers are still validated and advance `seq_num_for_recv` / `high_water_for_send` so out-of-order frames or regressed `WNDW` values before the peer's `FIN` are caught as protocol errors.
 - **Inbound `DATA` while `closing` (between `mark_closing()` and `stamp_fin()`):** `msodbcsql` (`smux.cpp:1322-1330`) drops non-`FIN` packets as soon as `FIN` is queued. In `SmpSessionCore`, `mark_closing()` only sets `closing = true` to block further outbound `DATA` reservations (`can_reserve_send() == false`) and suppress new ACKs and window growth (`!closing`) while already-queued outbound `DATA` ahead of `FIN` drains; `state` stays `Established` until `stamp_fin()` commits `FIN` to the wire and transitions to `FinSent`. Until `stamp_fin()` runs, inbound `DATA` continues to be validated and buffered in `recv_queue` (and any unread payloads are cleared on `FinSent -> Closed` when the peer's `FIN` arrives), keeping receive-side state transitions strictly tied to wire-committed `FIN` (`MC-SMP 3.1.1.2`).
 - **Wider receive windows & half-window ACKs:** `msodbcsql` uses a fixed 4-packet window (`SMUX_BUFFER_QUEUE_SIZE = 4`) with an ACK every 2 packets; `SmpSessionCore` supports configurable base windows up to 64 and adaptive growth up to 1024 packets with half-window ACKs (empirical rationale in [spec-ambiguities.md](./protocols/spec-ambiguities.md)).
+
+---
+
+## 8. CI & Validation
+
+### Correctness Coverage
+
+| Change | Why it is needed | Where it runs |
+| --- | --- | --- |
+| Include `mssql-mock-tds` in explicitly selected nextest archives, test runs, and coverage reports. | The mock implements MARS and is part of the test oracle. Its tests must run even where CI selects packages rather than the whole workspace. | [Native builds](../.pipeline/templates/build-template.yml), [container builds](../.pipeline/scripts/containerized-build.sh) and [tests](../.pipeline/scripts/containerized-test.sh), and [Alpine archives](../scripts/dockerentry/alpine-build.sh). |
+| Run `Microsoft.Data.SqlClient` against the mock's ordinary, typed, error, and MARS responses, unencrypted and over TLS. | An independent client can catch encoding mistakes that this repository's client and mock might otherwise share. This is interoperability evidence, not a SQL Server performance measurement. | [Linux x64 PR validation](../.pipeline/templates/build-template-container.yml), using a [separate script](../.pipeline/scripts/containerized-sqlclient-reference.sh) and nextest/JUnit profile. Requires .NET 10 and NuGet access; not enabled on ARM64. |

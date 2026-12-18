@@ -26,6 +26,9 @@ and pin them with a unit test rather than adding ledger noise.
 
 | Doc | Section | Topic | One-line resolution |
 | --- | --- | --- | --- |
+| `MS-TDS` | `2.2.5.3.2` | MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling | `mssql-mock-tds` validates the Transaction Descriptor header's presence and 18-byte size without rejecting `OutstandingRequestCount > 1` (`Microsoft.Data.SqlClient` sends its open-result count, e.g., `2`), and refuses `TM_COMMIT`/`TM_ROLLBACK` (error `3981`) and outer `TM_BEGIN` (error `3988`) while another SMP session has a pending request or unsent output |
+| `MS-TDS` | `2.2.5.3.3` | Rejecting a Trace Activity header below TDS 7.4 | The spec names no error; `mssql-mock-tds` answers with its own stand-in, ERROR 50000 and `DONE_ERROR`, keeps the connection, and records the violation; SQL Server's error is unverified |
+| `MS-TDS` | `2.2.5.4.3` / `2.2.7.4` | `INTNTYPE` columns without `fNullable` | Set `fNullable` on `INTNTYPE` columns in `mssql-mock-tds`; `Microsoft.Data.SqlClient` reads a non-nullable `INTNTYPE` column as fixed-length and misreads its length byte as data |
 | `MS-TDS` | `2.2.7.9` | `ENVCHANGE` type 17 (`TransactionEnded`) payload layout | Require outer `Length = 11` and accept either `(0, 8)` or `(8, 0)` descriptor layout (validating inner lengths before reading), clearing `transaction_descriptor` to `0` either way |
 | `MC-SMP` | `3.1.3.1` / `3.1.5.2.3` | Receive window wider than the initial four packets | SQL Server 2017–2025 honor a client `WNDW` of up to 1024 packets, and each client ACK costs the server sending time; `SmpSessionCore` supports configurable base windows up to 64 packets, grows ×4 up to 1024 from a shared pool at ≥ 32 MiB/s with half-window ACKs, and keeps 4 packets / ACK every 2 for fixed spec-default windows |
 
@@ -47,6 +50,90 @@ and pin them with a unit test rather than adding ledger noise.
 
 Keep entries sorted by document (`MS-TDS`, then `MC-SMP`) and then numerically by section number.
 Mirror each entry's one-line resolution into the index table above.
+
+## MS-TDS 2.2.5.3.2 — MARS `ALL_HEADERS` `OutstandingRequestCount` and error 3981 / 3988 modeling
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.2` defines `OutstandingRequestCount` as the
+number of requests currently active on the connection, and says "The TransactionDescriptor MUST be
+0, and OutstandingRequestCount MUST be 1 if the connection is operating in AutoCommit mode." It does
+not say how the two combine under MARS, where several autocommit requests can be active at once, nor
+whether rejecting `TM_COMMIT`/`TM_ROLLBACK` while another MARS session still has a pending result
+leaves the transaction active or ends it.
+
+**What really happens.** `Microsoft.Data.SqlClient` 8.0.0 writes its count of open results: under
+MARS, a second concurrent autocommit reader carries `2`, and a batch sent once both readers are
+closed carries `1` again. On live SQL Server 2025 (`17.0.4025.3`), `TM_COMMIT` while a sibling MARS
+session still has a pending multi-packet result fails with SQL Server error `3981` (`class 16`),
+ends the transaction server-side (`@@TRANCOUNT = 0`), and emits a transaction-end `ENVCHANGE`; an
+outer `TM_BEGIN` in the same situation fails with error `3988` (`class 16`) and begins nothing.
+
+**Resolution (what we do).** `mssql-mock-tds` records each request's `(TransactionDescriptor,
+OutstandingRequestCount)` in `transaction_descriptor_headers` and checks that the header is present,
+once, and 18 bytes long (`2.2.5.3`, `2.2.5.3.2`), without checking its values so a count above `1`
+in autocommit is tolerated (callers that expect particular values assert them directly). Over SMP,
+`mssql-mock-tds` refuses `TM_COMMIT`/`TM_ROLLBACK` with error `3981` and outer `TM_BEGIN` with
+error `3988` whenever another session still has a pending request or unsent output (including a held
+empty EOM configured via `SmpMockConfig::empty_eom_after_response` / `empty_eom_delay`).
+
+**Authoritative source.** `Microsoft.Data.SqlClient` 8.0.0 (`TdsParser.cs` `WriteMarsHeaderData`,
+which writes `IncrementAndObtainOpenResultCount`), observed against `mssql-mock-tds`; empirical
+measurement on live SQL Server 2025 (`17.0.4025.3`).
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`check_request_body`);
+`mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked` (its "batch,
+OutstandingRequestCount 2" row),
+`commit_while_another_request_has_unsent_output_fails_with_3981`,
+`begin_outside_a_transaction_while_another_request_has_unsent_output_fails_with_3988`;
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`, whose MARS connection carries `(0, 2)` and
+records no violation.
+
+## MS-TDS 2.2.5.3.3 — Rejecting a Trace Activity header below TDS 7.4
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.3.3` forbids a client to send a Trace
+Activity header when the negotiated TDS version is below 7.4, and says the server "MUST reject the
+request with a TDS protocol error". The spec defines no such error, neither number, class nor
+message; `3.3.5.9` only says a request that fails gets an error message and the server stays
+logged in.
+
+**What really happens.** Not measured: SQL Server's error for such a request is unverified.
+
+**Resolution (what we do).** `mssql-mock-tds` records the violation and answers the request with
+its own stand-in, without running it: ERROR 50000, class 16, "TDS protocol error: a Trace Activity
+header below TDS 7.4 (MS-TDS 2.2.5.3.3)", then `DONE_ERROR`. The connection stays open. A test
+asserts the rejection and the recorded violation, not the stand-in's number or text.
+
+**Authoritative source.** `[MS-TDS]` `2.2.5.3.3` and `3.3.5.9`. SQL Server's behavior is
+unmeasured.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` (`TRACE_ACTIVITY_REJECTION`,
+`check_request_body`); `mssql-mock-tds/src/smp/tests.rs` + `every_request_body_rule_is_checked`
+(its three "under TDS 7.3" rows) and `every_reset_carrying_request_is_acknowledged_first`;
+`mssql-mock-tds/tests/raw_peer.rs` + `raw_peer_frames_follow_every_mc_smp_receive_rule`.
+
+## MS-TDS 2.2.5.4.3 / 2.2.7.4 — `INTNTYPE` columns without `fNullable`
+
+**What the spec says / leaves open.** `[MS-TDS] 2.2.5.4.3` gives `INTNTYPE` (`0x26`) values a
+length byte and says nullable values use it, while `2.2.5.4.2` returns non-nullable values with
+fixed-length types such as `INT4TYPE`. Neither section nor the `COLMETADATA` `fNullable` flag in
+`2.2.7.4` says how a client reads an `INTNTYPE` column whose `fNullable` is `0`.
+
+**What really happens.** `Microsoft.Data.SqlClient` derives each column's row encoding from
+`fNullable` and reads a non-nullable `INTNTYPE` column as its fixed-length counterpart. It then
+takes the length byte as data — an `int` value of `1` arrives as `260` — and fails on the leftover
+byte with "Internal connection fatal error. Error state: 15, Token : 0".
+
+**Resolution (what we do).** `mssql-mock-tds` sets `fNullable` on every column it describes: each
+uses a length-prefixed type and can carry `NULL`.
+
+**Authoritative source.** `Microsoft.Data.SqlClient` (`TdsParser.cs`:
+`col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`), observed with
+`Microsoft.Data.SqlClient` 8.0.0 against `mssql-mock-tds`.
+
+**Pinned by.** `mssql-mock-tds/src/protocol.rs` + `test_select_one_result`,
+`string_column_metadata_carries_the_sql_latin1_collation`;
+`mssql-mock-tds/tests/sqlclient_reference.rs` +
+`sqlclient_reads_plain_typed_error_and_mars_responses`.
 
 ## MS-TDS 2.2.7.9 — `ENVCHANGE` type 17 (`TransactionEnded`) payload layout
 

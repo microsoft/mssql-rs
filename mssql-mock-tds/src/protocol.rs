@@ -288,8 +288,6 @@ pub(crate) struct SessionRecoveryRequest {
     pub(crate) carries_session_state: bool,
     /// `RecoveryDatabase` of `SessionRecoveryDataToBe`, absent when it keeps
     /// the initial database.
-    // Consumed by the follow-up mock server wave (Part of #953).
-    #[allow(dead_code)]
     pub(crate) database: Option<String>,
 }
 
@@ -1578,7 +1576,8 @@ fn append_result_set(
         // for nullable columns, and Microsoft.Data.SqlClient 8.0.0 (TdsParser.cs:
         // `col.TdsType = col.IsNullable ? col.MetaType.NullableType : col.MetaType.TDSType`)
         // reads a non-nullable INTN column as fixed-length INT4, misreading its
-        // length byte as data. Every column here accepts NULL, so all carry fNullable.
+        // length byte as data (`docs/protocols/spec-ambiguities.md`). Every column
+        // here accepts NULL, so all carry fNullable.
         result.put_u16_le(0x0001);
         result.put_u8(col.data_type.tds_type_code());
         if matches!(
@@ -1916,11 +1915,8 @@ pub fn parse_sql_batch(data: &[u8]) -> Result<String, ProtocolError> {
 
 /// Header types within ALL_HEADERS: Query Notifications (MS-TDS 2.2.5.3.1),
 /// Transaction Descriptor (2.2.5.3.2) and Trace Activity (2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const HEADER_TYPE_QUERY_NOTIFICATIONS: u16 = 0x0001;
 const HEADER_TYPE_TRANSACTION_DESCRIPTOR: u16 = 0x0002;
-#[allow(dead_code)]
 const HEADER_TYPE_TRACE_ACTIVITY: u16 = 0x0003;
 
 /// Parses the ALL_HEADERS block that leads a `SqlBatch`/`RpcRequest` packet
@@ -1986,24 +1982,19 @@ const TRANSACTION_DESCRIPTOR_HEADER_LENGTH: usize = 18;
 
 /// A Trace Activity header's HeaderLength: its own 6 bytes, then a 16-byte
 /// activity GUID and a 4-byte ActivitySequence (MS-TDS 2.2.5.3.3).
-// Consumed by the upcoming SMP dispatcher (Part of #953).
-#[allow(dead_code)]
 const TRACE_ACTIVITY_HEADER_LENGTH: usize = 26;
 
 /// The error answering a request `MS-TDS 2.2.5.3.3` requires the server to
 /// reject "with a TDS protocol error". Neither `2.2.5.3.3` nor `3.3.5.9` names
 /// a specific error number or message and SQL Server's is unverified, so this
-/// is the mock's own stand-in.
-#[allow(dead_code)]
+/// is the mock's own stand-in (`docs/protocols/spec-ambiguities.md`).
 pub(crate) const TRACE_ACTIVITY_REJECTION: &str =
     "TDS protocol error: a Trace Activity header below TDS 7.4 (MS-TDS 2.2.5.3.3)";
 
 /// The RequestTypes MS-TDS 2.2.6.9 defines for a transaction manager request.
-#[allow(dead_code)]
 const TM_REQUEST_TYPES: [u16; 7] = [0, 1, 5, 6, 7, 8, 9];
 
 /// What [`check_request_body`] found in the body of a request.
-#[allow(dead_code)]
 pub(crate) struct RequestBodyCheck {
     /// Every rule the body breaks, each naming its section.
     pub(crate) breaches: Vec<String>,
@@ -2025,12 +2016,11 @@ pub(crate) struct RequestBodyCheck {
 /// Header values are not checked: under MARS, `Microsoft.Data.SqlClient` 8.0.0
 /// (`TdsParser.cs` `WriteMarsHeaderData`, writing `IncrementAndObtainOpenResultCount`)
 /// sends an `OutstandingRequestCount` above 1 for concurrent autocommit readers
-/// (`MS-TDS 2.2.5.3.2`). SQLText is not decoded, as a lone
+/// (`MS-TDS 2.2.5.3.2` in `docs/protocols/spec-ambiguities.md`). SQLText is not decoded, as a lone
 /// surrogate is text rather than wire structure, and it follows ALL_HEADERS
 /// directly because the mock negotiates no enclave (2.2.6.7). The body starts
 /// with ALL_HEADERS, as every request parser in the mock assumes; TDS 7.0 and
 /// 7.1, which have none (2.2.5.3), are not modeled.
-#[allow(dead_code)]
 pub(crate) fn check_request_body(
     packet_type: PacketType,
     body: &[u8],

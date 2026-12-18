@@ -3,22 +3,25 @@
 
 //! Mock TDS Server implementation
 
+use crate::prepared::PreparedPlans;
 use crate::protocol::{
     FEATURE_EXT_DATA_CLASSIFICATION, FEATURE_EXT_ENHANCED_ROUTING, FEATURE_EXT_JSON,
     FEATURE_EXT_SESSION_RECOVERY, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError,
     answer_transaction_manager_request, build_attention_ack_packet,
     build_attention_ack_packet_from, build_done_token, build_error_response, build_feature_ext_ack,
     build_feature_ext_ack_fedauth, build_fedauth_challenge_response, build_login_ack,
-    build_prelogin_response, build_prelogin_response_with_fedauth, build_query_results,
-    build_reset_connection_envchange_token, build_routing_login_response,
+    build_login_ack_with_version, build_prelogin_response, build_prelogin_response_full,
+    build_query_results, build_reset_connection_envchange_token, build_routing_login_response,
     build_transaction_manager_response, build_update_count_response, debug_assert_packets_fit,
     frame_message, frame_packets, parse_fedauth_token, parse_login7, parse_login7_auth,
-    parse_sql_batch, parse_transaction_descriptor_header, parse_transaction_manager_flags,
-    parse_transaction_manager_request, prepend_env_changes, prepend_reset_connection_ack,
+    parse_prelogin_mars_requested, parse_sql_batch, parse_transaction_descriptor_header,
+    parse_transaction_manager_flags, parse_transaction_manager_request, prepend_env_changes,
+    prepend_reset_connection_ack,
 };
 use crate::query_response::{
-    ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry, RPC_DELAY_KEY,
+    ATTENTION_DELAY_KEY, DataClassificationAck, LOGIN_DELAY_KEY, QueryRegistry,
 };
+use crate::smp::{SmpConnectionDetails, SmpMockConfig, run_smp_connection};
 use bytes::BytesMut;
 use native_tls::Identity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,7 +149,13 @@ pub struct ConnectionProcessor {
     transaction_descriptor_headers: Vec<(u64, u32)>,
     /// See [`ConnectionInfo::transaction_manager_requests`].
     transaction_manager_requests: Vec<(u16, Option<u8>)>,
+    /// Statements `sp_prepexec` prepared on this connection.
+    prepared: PreparedPlans,
     login_details: LoginDetails,
+    /// SMP / MARS configuration for this connection.
+    smp_config: SmpMockConfig,
+    /// SMP / MARS telemetry recorded for this connection.
+    smp_details: SmpConnectionDetails,
     /// Set after answering a query registered with
     /// [`QueryRegistry::close_connection_after`]; the connection loop then
     /// closes the socket.
@@ -172,6 +181,26 @@ impl ConnectionProcessor {
         connection_store: Option<Arc<Mutex<ConnectionStore>>>,
         redirection: Option<RedirectionConfig>,
     ) -> Self {
+        Self::new_with_config(
+            conn_id,
+            addr,
+            query_registry,
+            connection_store,
+            redirection,
+            SmpMockConfig::default(),
+            false,
+        )
+    }
+
+    pub(crate) fn new_with_config(
+        conn_id: u64,
+        addr: SocketAddr,
+        query_registry: Arc<Mutex<QueryRegistry>>,
+        connection_store: Option<Arc<Mutex<ConnectionStore>>>,
+        redirection: Option<RedirectionConfig>,
+        smp_config: SmpMockConfig,
+        mars_negotiated: bool,
+    ) -> Self {
         Self {
             conn_id,
             addr,
@@ -190,9 +219,19 @@ impl ConnectionProcessor {
             connection_store,
             transaction_descriptor_headers: Vec::new(),
             transaction_manager_requests: Vec::new(),
+            prepared: PreparedPlans::default(),
             login_details: LoginDetails::default(),
+            smp_config,
+            smp_details: SmpConnectionDetails {
+                mars_negotiated,
+                ..Default::default()
+            },
             close_after_response: false,
         }
+    }
+
+    pub(crate) fn should_enter_smp(&self) -> bool {
+        self.is_authenticated && self.redirection.is_none() && self.smp_details.mars_negotiated
     }
 
     /// Get the unique connection id
@@ -289,7 +328,10 @@ impl ConnectionProcessor {
     /// finished after a FedAuth challenge uses it too, so it acknowledges the
     /// same features as a direct one.
     async fn login_response_packet(&self, fedauth: bool) -> BytesMut {
-        let mut response = build_login_ack();
+        let mut response = build_login_ack_with_version(
+            self.smp_config.login_ack_tds_version,
+            self.smp_config.prelogin_major_version,
+        );
         if fedauth {
             debug!("Including FeatureExtAck for FedAuth");
             response.extend_from_slice(&build_feature_ext_ack_fedauth());
@@ -433,11 +475,19 @@ impl ConnectionProcessor {
 
             let packet_data = self.buffer.split_to(header.length as usize);
 
-            // A batch larger than the packet size spans several packets, and
-            // only the last carries EOM. Answer once, for the whole batch.
-            if header.packet_type == PacketType::SqlBatch {
+            // A request larger than the packet size spans several packets, and
+            // only the last carries EOM. Answer once, for the whole message.
+            if matches!(
+                header.packet_type,
+                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+            ) {
+                if !self.pending_batch.is_empty()
+                    && self.pending_batch[0] != header.packet_type as u8
+                {
+                    self.pending_batch.clear();
+                }
                 if header.status.is_ignore() {
-                    // MS-TDS 2.2.1.7: the server discards a withdrawn batch
+                    // MS-TDS 2.2.1.7: the server discards a withdrawn request
                     // and answers with a single DONE carrying DONE_ERROR.
                     self.pending_batch.clear();
                     let done = crate::protocol::build_done_token_with_status(0x0002, 0); // DONE_ERROR
@@ -468,13 +518,18 @@ impl ConnectionProcessor {
             break (header, packet_data);
         };
 
-        // A reassembled batch keeps its first header, which carries RESETCONNECTION.
-        let mut reset_ack_pending = self.is_authenticated
+        // A reassembled request keeps its first header, which carries RESETCONNECTION.
+        let reset_requested = self.is_authenticated
             && matches!(
                 header.packet_type,
                 PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
             )
-            && packet_data[1] & 0x18 != 0
+            && packet_data[1] & 0x18 != 0;
+        if reset_requested {
+            self.prepared.clear_plans();
+        }
+        let mut reset_ack_pending = reset_requested
+            && !self.smp_config.omit_reset_connection_ack
             && self.query_registry.lock().await.reset_connection_ack();
 
         // Process the packet and build response
@@ -517,6 +572,7 @@ impl ConnectionProcessor {
                 self.login_details = LoginDetails {
                     data_classification_requested: auth_info.data_classification_version,
                     recovery_login: recovery.carries_session_state,
+                    recovery_database: recovery.database,
                 };
 
                 // Check if redirection is configured
@@ -745,75 +801,16 @@ impl ConnectionProcessor {
                     self.record_transaction_descriptor_header(packet_body);
                     self.record_to_store().await;
 
-                    // No general RPC parameter parser: a registered response is
-                    // matched by finding its (upper-cased) SQL text as a UTF-16LE
-                    // substring of the request body, which is sufficient for
-                    // `sp_prepexec` / `sp_execute`'s `@stmt` parameter — see
-                    // `QueryRegistry::get_by_contained_utf16_text`.
-                    let registered = {
-                        let registry = self.query_registry.lock().await;
-                        registry
-                            .find_by_contained_utf16_text(packet_body)
-                            .and_then(|query| {
-                                registry.get(query).map(|response| {
-                                    (
-                                        response.clone(),
-                                        registry.data_classification(query).to_vec(),
-                                        registry.following_result_sets(query).to_vec(),
-                                        registry.trailing_info(query).to_vec(),
-                                    )
-                                })
-                            })
-                    };
-                    if let Some((
-                        response_data,
-                        data_classification,
-                        following_result_sets,
-                        trailing_info,
-                    )) = registered
+                    let answer = self
+                        .prepared
+                        .answer(packet_body, &*self.query_registry.lock().await)?;
+                    match self
+                        .wait_out_delay_or_attention(socket, answer.delay, 1)
+                        .await?
                     {
-                        info!("Found registered response for RPC request");
-                        match self
-                            .wait_out_delay_or_attention(socket, response_data.delay, 1)
-                            .await?
-                        {
-                            DelayOutcome::Attention(ack) => Some(ack),
-                            DelayOutcome::Closed => None,
-                            DelayOutcome::Elapsed => Some(build_query_results(
-                                &response_data,
-                                &data_classification,
-                                &following_result_sets,
-                                &trailing_info,
-                            )),
-                        }
-                    } else {
-                        info!("No registered response for RPC request, returning empty result");
-                        // A test can still delay this answer via the reserved
-                        // `RPC_DELAY_KEY`, which is how a catalog /
-                        // `sp_datatype_info` / `sp_describe_undeclared_parameters`
-                        // call — whose lower-case proc name the substring match
-                        // cannot address — is held back long enough to prove
-                        // SQL_ATTR_QUERY_TIMEOUT bounds the RPC itself.
-                        let delay = self
-                            .query_registry
-                            .lock()
-                            .await
-                            .get(RPC_DELAY_KEY)
-                            .and_then(|r| r.delay);
-                        match self.wait_out_delay_or_attention(socket, delay, 1).await? {
-                            DelayOutcome::Attention(ack) => Some(ack),
-                            DelayOutcome::Closed => None,
-                            DelayOutcome::Elapsed => {
-                                let response = build_done_token(0);
-                                let total_length = (PACKET_HEADER_SIZE + response.len()) as u16;
-                                let mut packet = BytesMut::with_capacity(total_length as usize);
-                                let resp_header =
-                                    PacketHeader::new(PacketType::TabularResult, total_length, 1);
-                                resp_header.write(&mut packet);
-                                packet.extend_from_slice(&response);
-                                Some(packet)
-                            }
-                        }
+                        DelayOutcome::Attention(ack) => Some(ack),
+                        DelayOutcome::Closed => None,
+                        DelayOutcome::Elapsed => Some(answer.response),
                     }
                 }
             }
@@ -946,6 +943,8 @@ pub struct ConnectionStore {
     /// Login7 details beyond [`ConnectionInfo`], under the same ids. Held
     /// apart so the published `ConnectionInfo` keeps its shape.
     login_details: BTreeMap<u64, LoginDetails>,
+    /// SMP / MARS telemetry per connection id.
+    smp_details: BTreeMap<u64, SmpConnectionDetails>,
     closed_transports: BTreeSet<u64>,
 }
 
@@ -958,6 +957,9 @@ pub struct LoginDetails {
     pub data_classification_requested: Option<u8>,
     /// Whether Login7 carried session-recovery state, i.e. was a reconnect.
     pub recovery_login: bool,
+    /// Database a reconnect asked to return to, when it differs from the
+    /// initial one (`SessionRecoveryDataToBe`, MS-TDS 2.2.6.4 SESSIONRECOVERY).
+    pub recovery_database: Option<String>,
 }
 
 /// Snapshot of received authentication and request state.
@@ -1037,6 +1039,22 @@ impl ConnectionStore {
         self.connections.insert(processor.conn_id(), info);
         self.login_details
             .insert(processor.conn_id(), processor.login_details.clone());
+        self.smp_details
+            .insert(processor.conn_id(), processor.smp_details.clone());
+    }
+
+    pub(crate) fn update_smp_snapshot(
+        &mut self,
+        conn_id: u64,
+        details: &SmpConnectionDetails,
+        tx_headers: &[(u64, u32)],
+        tm_requests: &[(u16, Option<u8>)],
+    ) {
+        self.smp_details.insert(conn_id, details.clone());
+        if let Some(info) = self.connections.get_mut(&conn_id) {
+            info.transaction_descriptor_headers = tx_headers.to_vec();
+            info.transaction_manager_requests = tm_requests.to_vec();
+        }
     }
 
     /// Get connection info by connection id
@@ -1047,6 +1065,11 @@ impl ConnectionStore {
     /// Login7 details for a connection id
     pub fn login_details(&self, conn_id: u64) -> Option<&LoginDetails> {
         self.login_details.get(&conn_id)
+    }
+
+    /// SMP / MARS telemetry for a connection id
+    pub fn smp_details(&self, conn_id: u64) -> Option<&SmpConnectionDetails> {
+        self.smp_details.get(&conn_id)
     }
 
     /// Whether the connection handler has finished and released its transport.
@@ -1069,6 +1092,7 @@ impl ConnectionStore {
     pub fn clear(&mut self) {
         self.connections.clear();
         self.login_details.clear();
+        self.smp_details.clear();
         self.closed_transports.clear();
     }
 }
@@ -1088,6 +1112,8 @@ pub struct MockTdsServer {
     connection_store: Arc<Mutex<ConnectionStore>>,
     /// Optional redirection configuration for testing client redirection behavior
     redirection: Option<RedirectionConfig>,
+    /// SMP / MARS configuration for mock server negotiation and fault injection
+    smp_config: SmpMockConfig,
     /// Monotonic counter assigning a unique id to each accepted connection
     connection_counter: Arc<AtomicU64>,
 }
@@ -1171,7 +1197,8 @@ impl MockTdsServer {
                 if strict_mode {
                     builder.accept_alpn(&[mssql_tds::core::TDS_8_ALPN_PROTOCOL]);
                 } else {
-                    // SQL Server requires TDS 8.0 for TLS 1.3.
+                    // SQL Server's TDS 7.x PRELOGIN handshake supports TLS through 1.2:
+                    // https://learn.microsoft.com/sql/relational-databases/security/networking/tds-8
                     builder.max_protocol_version(Some(native_tls::Protocol::Tlsv12));
                 }
                 builder.build().map(TlsAcceptor::from).map_err(|error| {
@@ -1213,8 +1240,15 @@ impl MockTdsServer {
             strict_mode,
             connection_store: Arc::new(Mutex::new(ConnectionStore::new())),
             redirection,
+            smp_config: SmpMockConfig::default(),
             connection_counter: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Configure server-side MARS / SMP negotiation and fault-injection options.
+    pub fn with_smp_config(mut self, config: SmpMockConfig) -> Self {
+        self.smp_config = config;
+        self
     }
 
     /// Get a reference to the query registry for registering custom responses
@@ -1241,6 +1275,7 @@ impl MockTdsServer {
         let strict_mode = self.strict_mode;
         let connection_store = self.connection_store;
         let redirection = self.redirection.map(Arc::new);
+        let smp_config = Arc::new(self.smp_config);
         let connection_counter = self.connection_counter;
 
         loop {
@@ -1252,6 +1287,7 @@ impl MockTdsServer {
             let tls_acceptor_clone = tls_acceptor.clone();
             let store_clone = Arc::clone(&connection_store);
             let redirection_clone = redirection.clone();
+            let smp_config_clone = Arc::clone(&smp_config);
 
             // Spawn a task to handle this connection
             tokio::spawn(async move {
@@ -1264,6 +1300,7 @@ impl MockTdsServer {
                     strict_mode,
                     Arc::clone(&store_clone),
                     redirection_clone,
+                    smp_config_clone,
                 )
                 .await
                 {
@@ -1285,6 +1322,7 @@ impl MockTdsServer {
         let strict_mode = self.strict_mode;
         let connection_store = self.connection_store;
         let redirection = self.redirection.map(Arc::new);
+        let smp_config = Arc::new(self.smp_config);
         let connection_counter = self.connection_counter;
 
         tokio::select! {
@@ -1301,9 +1339,22 @@ impl MockTdsServer {
                             let tls_acceptor_clone = tls_acceptor.clone();
                             let store_clone = Arc::clone(&connection_store);
                             let redirection_clone = redirection.clone();
+                            let smp_config_clone = Arc::clone(&smp_config);
 
                             tokio::spawn(async move {
-                                if let Err(e) = handle_connection_with_tls(socket, addr, conn_id, registry_clone, tls_acceptor_clone, strict_mode, Arc::clone(&store_clone), redirection_clone).await {
+                                if let Err(e) = handle_connection_with_tls(
+                                    socket,
+                                    addr,
+                                    conn_id,
+                                    registry_clone,
+                                    tls_acceptor_clone,
+                                    strict_mode,
+                                    Arc::clone(&store_clone),
+                                    redirection_clone,
+                                    smp_config_clone,
+                                )
+                                .await
+                                {
                                     error!("Error handling connection from {}: {}", addr, e);
                                 }
                                 store_clone.lock().await.closed_transports.insert(conn_id);
@@ -1336,6 +1387,7 @@ async fn handle_connection_with_tls(
     strict_mode: bool,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
+    smp_config: Arc<SmpMockConfig>,
 ) -> Result<(), ProtocolError> {
     if strict_mode {
         // TDS 8.0 Strict mode: TLS handshake happens immediately on the socket
@@ -1365,13 +1417,14 @@ async fn handle_connection_with_tls(
             query_registry,
             connection_store,
             redirection,
+            smp_config,
         )
         .await
     } else {
         // TDS 7.4 mode: First handle PreLogin, then optionally do TDS-wrapped TLS
         let supports_tls = tls_acceptor.is_some();
-        let (prelogin_socket, should_encrypt) =
-            handle_prelogin_negotiation(socket, addr, supports_tls).await?;
+        let (prelogin_socket, should_encrypt, mars_negotiated) =
+            handle_prelogin_negotiation(socket, addr, supports_tls, &smp_config).await?;
 
         if should_encrypt && tls_acceptor.is_some() {
             // For TDS 7.4, the client wraps TLS handshake data in TDS PreLogin packets.
@@ -1403,6 +1456,8 @@ async fn handle_connection_with_tls(
                 query_registry,
                 connection_store,
                 redirection,
+                smp_config,
+                mars_negotiated,
             )
             .await
         } else {
@@ -1414,59 +1469,113 @@ async fn handle_connection_with_tls(
                 query_registry,
                 connection_store,
                 redirection,
+                smp_config,
+                mars_negotiated,
             )
             .await
         }
     }
 }
 
-/// Handle PreLogin packet to negotiate encryption.
+/// Handle PreLogin packet to negotiate encryption and MARS.
 /// Always advertises FedAuth support.
 async fn handle_prelogin_negotiation(
     mut socket: TcpStream,
     addr: SocketAddr,
     supports_tls: bool,
-) -> Result<(TcpStream, bool), ProtocolError> {
+    smp_config: &SmpMockConfig,
+) -> Result<(TcpStream, bool, bool), ProtocolError> {
     let mut buffer = BytesMut::with_capacity(4096);
 
-    // Read PreLogin packet
-    let n = socket.read_buf(&mut buffer).await?;
-    if n == 0 {
-        return Err(ProtocolError::Io(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Connection closed during PreLogin",
-        )));
-    }
+    // Read full PreLogin packet
+    let header = loop {
+        let n = socket.read_buf(&mut buffer).await?;
+        if n == 0 {
+            return Err(ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Connection closed during PreLogin",
+            )));
+        }
+        debug!("Received {} bytes from {} (PreLogin)", n, addr);
+        if buffer.len() >= PACKET_HEADER_SIZE {
+            let header = PacketHeader::parse(&mut &buffer[..])?;
+            if header.packet_type != PacketType::PreLogin {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Expected PreLogin, got {:?}", header.packet_type),
+                )));
+            }
+            if buffer.len() >= header.length as usize {
+                break header;
+            }
+        }
+    };
 
-    debug!("Received {} bytes from {} (PreLogin)", n, addr);
+    let prelogin_body = &buffer[PACKET_HEADER_SIZE..header.length as usize];
+    let client_mars = parse_prelogin_mars_requested(prelogin_body);
+    let mars_negotiated = client_mars && smp_config.mars_supported;
 
-    if buffer.len() < PACKET_HEADER_SIZE {
-        return Err(ProtocolError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Incomplete PreLogin packet",
-        )));
-    }
-
-    let mut buf_clone = buffer.clone();
-    let header = PacketHeader::parse(&mut buf_clone)?;
-
-    if header.packet_type != PacketType::PreLogin {
-        return Err(ProtocolError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Expected PreLogin, got {:?}", header.packet_type),
-        )));
-    }
-
-    debug!("Handling PreLogin negotiation");
+    debug!(
+        client_mars,
+        mars_negotiated,
+        major_version = smp_config.prelogin_major_version,
+        "Handling PreLogin negotiation for {}",
+        addr
+    );
 
     // Build PreLogin response - always advertise FedAuth support
-    let response = build_prelogin_response_with_fedauth(supports_tls, true);
+    let response = build_prelogin_response_full(
+        supports_tls,
+        true,
+        mars_negotiated,
+        smp_config.prelogin_major_version,
+    );
 
     debug!("Sending {} bytes PreLogin response", response.len());
     socket.write_all(&response).await?;
 
-    // Return socket and whether client should encrypt
-    Ok((socket, supports_tls))
+    // Return socket, whether client should encrypt, and whether MARS was negotiated
+    Ok((socket, supports_tls, mars_negotiated))
+}
+
+/// Switches a post-login connection into the server-side `[MC-SMP]` multiplexing loop.
+async fn run_post_login_smp<S>(
+    socket: S,
+    mut processor: ConnectionProcessor,
+    query_registry: Arc<Mutex<QueryRegistry>>,
+    connection_store: Arc<Mutex<ConnectionStore>>,
+) -> Result<(), ProtocolError>
+where
+    S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let conn_id = processor.conn_id();
+    let config = processor.smp_config.clone();
+    let store_for_cb = Arc::clone(&connection_store);
+    let res = run_smp_connection(
+        socket,
+        query_registry,
+        config,
+        &mut processor.smp_details,
+        &mut processor.transaction_descriptor_headers,
+        &mut processor.transaction_manager_requests,
+        |details, tx_headers, tm_requests| {
+            let store = Arc::clone(&store_for_cb);
+            let details = details.clone();
+            let tx_headers = tx_headers.to_vec();
+            let tm_requests = tm_requests.to_vec();
+            async move {
+                store.lock().await.update_smp_snapshot(
+                    conn_id,
+                    &details,
+                    &tx_headers,
+                    &tm_requests,
+                );
+            }
+        },
+    )
+    .await;
+    connection_store.lock().await.store(&processor);
+    res
 }
 
 /// Handle strict mode encrypted connection (TDS 8.0)
@@ -1480,6 +1589,7 @@ async fn handle_strict_encrypted_connection(
     query_registry: Arc<Mutex<QueryRegistry>>,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
+    smp_config: Arc<SmpMockConfig>,
 ) -> Result<(), ProtocolError> {
     handle_strict_stream(
         socket,
@@ -1488,6 +1598,7 @@ async fn handle_strict_encrypted_connection(
         query_registry,
         connection_store,
         redirection,
+        smp_config,
     )
     .await
 }
@@ -1519,17 +1630,20 @@ async fn handle_strict_stream<S>(
     query_registry: Arc<Mutex<QueryRegistry>>,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
+    smp_config: Arc<SmpMockConfig>,
 ) -> Result<(), ProtocolError>
 where
     S: AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let redir_config = redirection.as_deref().cloned();
-    let mut processor = ConnectionProcessor::new_with_redirection(
+    let mut processor = ConnectionProcessor::new_with_config(
         conn_id,
         addr,
-        query_registry,
+        Arc::clone(&query_registry),
         Some(Arc::clone(&connection_store)),
         redir_config,
+        (*smp_config).clone(),
+        false,
     );
     let mut prelogin_handled = false;
 
@@ -1546,11 +1660,19 @@ where
 
         // In strict mode, we need to handle PreLogin first, then other packets
         if !prelogin_handled {
-            if take_prelogin_packet(processor.buffer_mut())?.is_some() {
+            if let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? {
                 debug!("Handling PreLogin in strict mode");
+                let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..]);
+                let mars_negotiated = client_mars && smp_config.mars_supported;
+                processor.smp_details.mars_negotiated = mars_negotiated;
 
                 // Send PreLogin response - strict mode already has encryption, always include FedAuth
-                let response = build_prelogin_response_with_fedauth(true, true);
+                let response = build_prelogin_response_full(
+                    true,
+                    true,
+                    mars_negotiated,
+                    smp_config.prelogin_major_version,
+                );
                 debug!(
                     "Sending {} bytes PreLogin response (strict mode)",
                     response.len()
@@ -1570,6 +1692,10 @@ where
             socket.write_all(&response).await?;
             if processor.close_requested() {
                 break;
+            }
+            if processor.should_enter_smp() {
+                return run_post_login_smp(socket, processor, query_registry, connection_store)
+                    .await;
             }
         }
         if processor.close_requested() {
@@ -1638,6 +1764,7 @@ async fn handle_encrypted_connection(
 /// After the TLS handshake completes, subsequent TDS packets (Login7, SqlBatch, etc.)
 /// are sent encrypted through TLS, but no longer wrapped in PreLogin packets.
 /// Always supports FedAuth and username/password authentication.
+#[allow(clippy::too_many_arguments)]
 async fn handle_encrypted_tds_wrapped_connection(
     mut socket: TlsStream<crate::tds_tls_wrapper::TdsTlsWrapper>,
     addr: SocketAddr,
@@ -1645,14 +1772,18 @@ async fn handle_encrypted_tds_wrapped_connection(
     query_registry: Arc<Mutex<QueryRegistry>>,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
+    smp_config: Arc<SmpMockConfig>,
+    mars_negotiated: bool,
 ) -> Result<(), ProtocolError> {
     let redir_config = redirection.as_deref().cloned();
-    let mut processor = ConnectionProcessor::new_with_redirection(
+    let mut processor = ConnectionProcessor::new_with_config(
         conn_id,
         addr,
-        query_registry,
+        Arc::clone(&query_registry),
         Some(Arc::clone(&connection_store)),
         redir_config,
+        (*smp_config).clone(),
+        mars_negotiated,
     );
 
     loop {
@@ -1676,6 +1807,10 @@ async fn handle_encrypted_tds_wrapped_connection(
             if processor.close_requested() {
                 break;
             }
+            if processor.should_enter_smp() {
+                return run_post_login_smp(socket, processor, query_registry, connection_store)
+                    .await;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1692,6 +1827,7 @@ async fn handle_encrypted_tds_wrapped_connection(
 
 /// Handle unencrypted connection (after PreLogin or no TLS)
 /// Always supports FedAuth and username/password authentication.
+#[allow(clippy::too_many_arguments)]
 async fn handle_unencrypted_connection(
     mut socket: TcpStream,
     addr: SocketAddr,
@@ -1699,14 +1835,18 @@ async fn handle_unencrypted_connection(
     query_registry: Arc<Mutex<QueryRegistry>>,
     connection_store: Arc<Mutex<ConnectionStore>>,
     redirection: Option<Arc<RedirectionConfig>>,
+    smp_config: Arc<SmpMockConfig>,
+    mars_negotiated: bool,
 ) -> Result<(), ProtocolError> {
     let redir_config = redirection.as_deref().cloned();
-    let mut processor = ConnectionProcessor::new_with_redirection(
+    let mut processor = ConnectionProcessor::new_with_config(
         conn_id,
         addr,
-        query_registry,
+        Arc::clone(&query_registry),
         Some(Arc::clone(&connection_store)),
         redir_config,
+        (*smp_config).clone(),
+        mars_negotiated,
     );
 
     loop {
@@ -1726,6 +1866,10 @@ async fn handle_unencrypted_connection(
             socket.write_all(&response).await?;
             if processor.close_requested() {
                 break;
+            }
+            if processor.should_enter_smp() {
+                return run_post_login_smp(socket, processor, query_registry, connection_store)
+                    .await;
             }
         }
         if processor.close_requested() {
@@ -2246,6 +2390,7 @@ mod tests {
                 registry,
                 store,
                 None,
+                Arc::new(SmpMockConfig::default()),
             ));
 
             if *do_prelogin {
@@ -2680,9 +2825,38 @@ mod tests {
             ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry.clone(), None);
         processor.is_authenticated = true;
 
-        let rpc_body = |text: &str| -> Vec<u8> {
-            let mut body = Vec::from(4u32.to_le_bytes());
-            body.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        // Spec-framed ALL_HEADERS carrying an autocommit TransactionDescriptor (MS-TDS 2.2.5.3.2).
+        let autocommit_all_headers = || -> Vec<u8> {
+            let mut h = 22u32.to_le_bytes().to_vec();
+            h.extend_from_slice(&18u32.to_le_bytes());
+            h.extend_from_slice(&2u16.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes());
+            h.extend_from_slice(&1u32.to_le_bytes());
+            h
+        };
+        // Spec-framed sp_executesql (ProcID 10) carrying `@stmt` as NVARCHAR (MS-TDS 2.2.6.6).
+        let rpc_executesql = |sql: &str| -> Vec<u8> {
+            let mut body = autocommit_all_headers();
+            body.extend_from_slice(&[0xFF, 0xFF, 10, 0, 0, 0]);
+            let utf16: Vec<u8> = sql.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let byte_len = u16::try_from(utf16.len()).unwrap();
+            body.push(0); // unnamed param
+            body.push(0); // StatusFlags
+            body.push(0xE7); // NVARCHARTYPE
+            body.extend_from_slice(&byte_len.to_le_bytes());
+            body.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]); // collation
+            body.extend_from_slice(&byte_len.to_le_bytes());
+            body.extend_from_slice(&utf16);
+            body
+        };
+        // Spec-framed named procedure with no parameters (MS-TDS 2.2.6.6).
+        let rpc_named = |name: &str| -> Vec<u8> {
+            let mut body = autocommit_all_headers();
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let chars = u16::try_from(utf16.len() / 2).unwrap();
+            body.extend_from_slice(&chars.to_le_bytes());
+            body.extend_from_slice(&utf16);
+            body.extend_from_slice(&[0, 0]); // OptionFlags
             body
         };
         let mut begin_body = Vec::from(4u32.to_le_bytes());
@@ -2699,13 +2873,13 @@ mod tests {
                 "delayed registered RPC + RESETCONNECTIONSKIPTRAN",
                 PacketType::RpcRequest,
                 0x10u8,
-                rpc_body("RPC SLOW"),
+                rpc_executesql("RPC SLOW"),
             ),
             (
                 "delayed unmatched RPC (RPC_DELAY_KEY) + RESETCONNECTION",
                 PacketType::RpcRequest,
                 0x08u8,
-                rpc_body("sp_datatype_info"),
+                rpc_named("sp_datatype_info"),
             ),
             (
                 "delayed TransactionManager BEGIN + RESETCONNECTION",
@@ -2840,5 +3014,381 @@ mod tests {
 
         shutdown_tx.send(()).unwrap();
         let _ = task.await;
+    }
+
+    /// A login response that outgrows one packet, here through a long JSON
+    /// FEATUREEXTACK payload, is framed into packets that fit.
+    #[tokio::test]
+    async fn login_response_with_a_long_feature_ack_spans_packets() {
+        use crate::protocol::test_oracle::message_payload;
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.set_json_ack(Some(vec![0x01; 5000]));
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.requested_feature_ids = vec![FEATURE_EXT_JSON];
+
+        let payload = message_payload(&processor.login_response_packet(false).await);
+        let done = &payload[payload.len() - build_done_token(0).len()..];
+        assert!(
+            payload.len() > 5000 && done[0] == 0xFD,
+            "{} bytes",
+            payload.len()
+        );
+    }
+
+    /// An update count keeps the delay and `close_connection_after` registered
+    /// for its batch; only the result set gives way to a DONE_COUNT.
+    #[tokio::test]
+    async fn an_update_count_keeps_its_batchs_delay_and_close() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const UPDATE: &str = "UPDATE T SET A = 1";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount 2 (MS-TDS 2.2.7.6).
+        const DONE_COUNT_2: [u8; 13] = [0xFD, 0x10, 0x00, 0xC5, 0x00, 2, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        for (delayed, closes) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("delayed {delayed}, closes {closes}");
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            {
+                let mut registry = registry.lock().await;
+                let response = QueryResponse::new(Vec::new(), Vec::new());
+                registry.register(
+                    UPDATE,
+                    if delayed {
+                        response.with_delay(delay)
+                    } else {
+                        response
+                    },
+                );
+                registry.set_update_count(UPDATE, 2);
+                if closes {
+                    registry.close_connection_after(UPDATE);
+                }
+            }
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01,
+                &batch_body(UPDATE),
+            ));
+            let (_client, mut socket) = tokio::io::duplex(1024);
+            let sent = tokio::time::Instant::now();
+            let response = processor
+                .process_packet(&mut socket)
+                .await
+                .unwrap()
+                .unwrap();
+            let waited = sent.elapsed();
+
+            assert_eq!(message_payload(&response), DONE_COUNT_2, "{case}");
+            assert!(
+                !delayed || waited >= delay,
+                "{case}: answered after {waited:?}"
+            );
+            assert_eq!(processor.close_requested(), closes, "{case}");
+        }
+    }
+
+    /// A batch sent while the response to the previous one is still delayed
+    /// waits for that response, as MS-TDS 3.3.5.9 asks of a server.
+    #[tokio::test]
+    async fn a_batch_sent_during_a_delayed_response_waits_for_it() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        const FIRST: &str = "UPDATE T SET A = 1";
+        const SECOND: &str = "UPDATE T SET A = 2";
+        // DONE with DONE_COUNT, CurCmd 0xC5 (UPDATE) and DoneRowCount (MS-TDS 2.2.7.6).
+        let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+        let delay = Duration::from_millis(200);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut registry = registry.lock().await;
+            registry.register(
+                FIRST,
+                QueryResponse::new(Vec::new(), Vec::new()).with_delay(delay),
+            );
+            registry.set_update_count(FIRST, 1);
+            registry.set_update_count(SECOND, 2);
+        }
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body(FIRST),
+        ));
+        let (mut client, mut socket) = tokio::io::duplex(1024);
+        client
+            .write_all(&packet(PacketType::SqlBatch, 0x01, &batch_body(SECOND)))
+            .await
+            .unwrap();
+
+        let sent = tokio::time::Instant::now();
+        let first = processor
+            .process_packet(&mut socket)
+            .await
+            .unwrap()
+            .unwrap();
+        let waited = sent.elapsed();
+        let second = processor
+            .process_packet(&mut socket)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [message_payload(&first), message_payload(&second)],
+            [done_count(1), done_count(2)]
+        );
+        assert!(waited >= delay, "answered after {waited:?}");
+    }
+
+    /// An ATTENTION that reached the mock in the same read as its request
+    /// cancels the request's delayed response at once (MS-TDS 3.3.5.9).
+    #[tokio::test]
+    async fn an_attention_read_with_its_request_cancels_the_delay() {
+        use crate::protocol::test_oracle::message_payload;
+        use crate::query_response::QueryResponse;
+
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            "SELECT 1",
+            QueryResponse::select_one().with_delay(Duration::from_secs(30)),
+        );
+        let mut processor =
+            ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+        processor.is_authenticated = true;
+        processor.buffer_mut().extend_from_slice(&packet(
+            PacketType::SqlBatch,
+            0x01,
+            &batch_body("SELECT 1"),
+        ));
+        processor
+            .buffer_mut()
+            .extend_from_slice(&packet(PacketType::Attention, 0x01, &[]));
+        let (_client, mut socket) = tokio::io::duplex(1024);
+
+        let ack = tokio::time::timeout(
+            Duration::from_secs(5),
+            processor.process_packet(&mut socket),
+        )
+        .await
+        .expect("the ATTENTION ends the delay")
+        .unwrap()
+        .unwrap();
+        let done = message_payload(&ack);
+        assert_eq!(
+            (done.len(), done[0], u16::from_le_bytes([done[1], done[2]])),
+            (13, 0xFD, 0x0020)
+        );
+    }
+
+    /// On non-SMP connections, applied `RESETCONNECTION` / `RESETCONNECTIONSKIPTRAN`
+    /// clears prepared plans (keeping subsequent handle IDs monotonic) even when
+    /// `SmpMockConfig::omit_reset_connection_ack` suppresses ENVCHANGE type 18,
+    /// while `IGNORE`-withdrawn single- and multi-packet reset requests preserve
+    /// prepared plans and emit no reset acknowledgement.
+    #[tokio::test]
+    async fn non_smp_reset_clears_prepared_plans_after_ignore_withdrawal() {
+        use crate::prepared::{SP_EXECUTE, SP_PREPEXEC};
+        use crate::protocol::test_oracle::{message_payload, token_names};
+
+        let all_headers = || -> Vec<u8> {
+            let mut h = 22u32.to_le_bytes().to_vec();
+            h.extend_from_slice(&18u32.to_le_bytes());
+            h.extend_from_slice(&2u16.to_le_bytes());
+            h.extend_from_slice(&0u64.to_le_bytes());
+            h.extend_from_slice(&1u32.to_le_bytes());
+            h
+        };
+        let push_int_param = |body: &mut Vec<u8>, value: Option<i32>, by_ref: bool| {
+            body.push(0); // unnamed
+            body.push(if by_ref { 0x01 } else { 0x00 });
+            body.push(0x26); // INTN
+            body.push(4);
+            match value {
+                Some(v) => {
+                    body.push(4);
+                    body.extend_from_slice(&v.to_le_bytes());
+                }
+                None => body.push(0),
+            }
+        };
+        let push_nvarchar_param = |body: &mut Vec<u8>, text: &str| {
+            let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let byte_len = u16::try_from(utf16.len()).unwrap();
+            body.push(0); // unnamed
+            body.push(0);
+            body.push(0xE7); // NVARCHARTYPE
+            body.extend_from_slice(&byte_len.to_le_bytes());
+            body.extend_from_slice(&[0x09, 0x04, 0xD0, 0x00, 0x34]);
+            body.extend_from_slice(&byte_len.to_le_bytes());
+            body.extend_from_slice(&utf16);
+        };
+        let prepexec_body = |sql: &str| -> Vec<u8> {
+            let mut body = all_headers();
+            body.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            body.extend_from_slice(&SP_PREPEXEC.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            push_int_param(&mut body, None, true);
+            push_nvarchar_param(&mut body, "");
+            push_nvarchar_param(&mut body, sql);
+            body
+        };
+        let execute_body = |handle: i32| -> Vec<u8> {
+            let mut body = all_headers();
+            body.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            body.extend_from_slice(&SP_EXECUTE.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            push_int_param(&mut body, Some(handle), false);
+            body
+        };
+        let returned_handle = |payload: &[u8]| -> i32 {
+            // RETURNVALUE (0xAC) ends with INTN(0x26, 4) + len(4) + i32 LE right before DONEPROC.
+            let doneproc_pos = payload.len() - 13;
+            i32::from_le_bytes(
+                payload[doneproc_pos - 4..doneproc_pos]
+                    .try_into()
+                    .expect("4-byte handle"),
+            )
+        };
+
+        for (omit_ack, reset_bit) in [(false, 0x08u8), (true, 0x10u8)] {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let mut processor = ConnectionProcessor::new_with_config(
+                0,
+                "127.0.0.1:1".parse().unwrap(),
+                registry,
+                None,
+                None,
+                SmpMockConfig {
+                    omit_reset_connection_ack: omit_ack,
+                    ..Default::default()
+                },
+                false,
+            );
+            processor.is_authenticated = true;
+
+            // Prepare handle 1 via sp_prepexec.
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::RpcRequest,
+                0x01,
+                &prepexec_body("SELECT 1"),
+            ));
+            let prep = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let h1 = returned_handle(&prep);
+            assert_eq!(h1, 1);
+
+            // Single-packet IGNORE | RESETCONNECTION withdraws without clearing plans or emitting ENVCHANGE 18.
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01 | 0x02 | reset_bit,
+                &batch_body("SELECT 1"),
+            ));
+            let withdrawn_single = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(token_names(&withdrawn_single), ["DONE"]);
+
+            // Multi-packet IGNORE withdrawal with reset bit on first packet also preserves plans.
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                reset_bit,
+                &batch_body("SELECT 1"),
+            ));
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01 | 0x02,
+                &[],
+            ));
+            let withdrawn_multi = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(token_names(&withdrawn_multi), ["DONE"]);
+
+            // Handle 1 still executes and returns rows (COLMETADATA = 0x81).
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::RpcRequest,
+                0x01,
+                &execute_body(h1),
+            ));
+            let exec_before = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(exec_before[0], 0x81);
+
+            // Applied reset clears pre-reset plans regardless of omit_reset_connection_ack.
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::SqlBatch,
+                0x01 | reset_bit,
+                &batch_body("SELECT 1"),
+            ));
+            let reset_reply = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            if omit_ack {
+                assert_eq!(reset_reply[0], 0x81);
+            } else {
+                assert_eq!(&reset_reply[..6], &[0xE3, 3, 0, 0x12, 0, 0]);
+                assert_eq!(reset_reply[6], 0x81);
+            }
+
+            // Handle 1 is now unknown -> empty DONE (no COLMETADATA).
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::RpcRequest,
+                0x01,
+                &execute_body(h1),
+            ));
+            let exec_after = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(token_names(&exec_after), ["DONE"]);
+
+            // Re-preparing advances the handle ID monotonically to 2.
+            processor.buffer_mut().extend_from_slice(&packet(
+                PacketType::RpcRequest,
+                0x01,
+                &prepexec_body("SELECT 1"),
+            ));
+            let prep2 = message_payload(
+                &processor
+                    .process_packet(&mut tokio::io::empty())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(returned_handle(&prep2), 2);
+        }
     }
 }

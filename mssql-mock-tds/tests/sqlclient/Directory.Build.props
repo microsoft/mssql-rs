@@ -1,0 +1,7 @@
+<Project>
+  <!-- Keep restore and build output in the repository's ignored target directory. -->
+  <PropertyGroup>
+    <UseArtifactsOutput>true</UseArtifactsOutput>
+    <ArtifactsPath>$(MSBuildThisFileDirectory)../../../target/sqlclient-reference</ArtifactsPath>
+  </PropertyGroup>
+</Project>

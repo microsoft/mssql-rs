@@ -1,5 +1,5 @@
 ---
-description: "Use when modifying the mssql-mock-tds test server: its TDS handling, its configuration knobs, or the tests that pin them."
+description: "Use when modifying the mssql-mock-tds test server: its TDS and SMP handling, its configuration knobs, or the tests that pin them."
 applyTo: "mssql-mock-tds/**"
 ---
 
@@ -192,16 +192,28 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   next request still succeeds after each exit.
 - **Emit conformant server output by default, in every state.** Unless a test explicitly enables a
   server-side fault-injection knob to exercise client handling of broken or malicious servers,
-  every site that writes a packet — responses, acknowledgments, server-initiated close, timers,
-  and background tasks included — stays conformant in every connection state and under every hold,
-  stall, and delay option (for example, respecting the negotiated packet size in MS-TDS 2.2.3.1.3).
+  every site that writes a packet or frame — responses, acknowledgments, server-initiated close,
+  timers, and background tasks included — stays conformant in every session and connection state
+  (open, after its own `FIN`, after an error) and under every hold, stall, and delay option: no
+  packet longer than the negotiated size (MS-TDS 2.2.3.1.3), nothing after its own `FIN`, and one
+  `FIN` per session (MC-SMP 3.1.5.1.1–3.1.5.1.3).
 - After prepending or appending response tokens, does the actual buffer's header-inclusive length
   fit the advertised limit, not merely its decoded integer field? Test immediately below, at and
   above that transformed boundary, including an oversized buffer with a wrapped length field;
-  rejection must leave the unsent packet unchanged.
+  rejection must leave the unsent packet unchanged (or re-frame into conformant packets when
+  multi-packet framing applies).
+- **Tests that expect success prove the client conformed.** They assert that no violation was
+  recorded (`protocol_violations.is_empty()`), not only that the client got its answer, and each
+  binding that exposes mock connection telemetry (such as `mssql-mock-tds-py`) exposes the
+  violation list too.
+- Known gap: the non-MARS path records no violations yet (#989).
 
 ## Combinations, not single knobs
 
+- A new or changed SMP receive rule joins the receive-rule matrix (`tests/raw_peer.rs`): packet
+  type × session state × rule, each row asserting the exact frames sent back and the violations
+  recorded ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md)). A new frame-emitting site
+  joins the send-order table across hold, stall, and delay options.
 - When adding or changing a configuration knob (delays, close-after, errors, info tokens, TLS,
   redirection, session recovery, or explicit fault injection), test its combinations with other
   knobs acting on the same response path — including the unregistered fallback path. Each row
@@ -219,16 +231,20 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   this commit, and whether it works on both registered and unregistered requests, and test the
   observable wire response through the server processor alongside sibling knobs (delays,
   close-after, reset ack) rather than only on the registry or token builders in isolation.
-- Keep package-facing inventory tables and limitations in
-  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) in step with public modules and
-  supported behavior, using absolute links.
+- Keep package-facing API descriptions, inventory tables, and limitations in
+  [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md) and
+  [`mssql-mock-tds-py/README.md`](../../mssql-mock-tds-py/README.md) in step with public modules,
+  methods, getters, and supported behavior, using absolute links.
 
 ## Validation
 
-- `cargo nextest run --frozen -p mssql-mock-tds`, plus
-  `cargo nextest run --frozen -p mssql-tds --test test_mock_server` (and any ignored
-  reference-driver tests documented in [`mssql-mock-tds/README.md`](../../mssql-mock-tds/README.md)
-  when the .NET SDK is installed; TLS runs need the test certificates).
+- `cargo nextest run --frozen -p mssql-mock-tds` and
+  `cargo nextest run --frozen -p mssql-tds --test test_mock_server`, plus
+  `cargo nextest run --frozen -p mssql-mock-tds --test sqlclient_reference --run-ignored only`
+  when the .NET SDK is installed. It runs SqlClient against the mock unencrypted and over TLS; the
+  TLS run needs the test certificates (`scripts/generate_mock_tds_server_certs.ps1` or `.sh`).
+- Known gap: CI runs the SqlClient check only in the Linux x64 container, where SqlClient and the
+  mock both use OpenSSL. Their SChannel pairing on Windows runs only locally (#997).
 - `cargo bfmt` and `cargo bclippy` cover only the workspace. Run `.\scripts\bfmt.ps1` and
   `.\scripts\bclippy.ps1` (or the `.sh` scripts) when modifying `mssql-mock-tds-py/`; they also
   check that excluded crate.
