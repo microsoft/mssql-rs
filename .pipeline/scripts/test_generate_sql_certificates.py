@@ -46,7 +46,9 @@ $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.Function
 function Get-SqlInstanceIds {{ @{{ MSSQLSERVER = 'MSSQL17.MSSQLSERVER' }} }}
 function Get-SqlServiceName($n) {{ $n }}
 function Get-SqlStartupParameters($id) {{ @{{ d = 'C:\data\master.mdf' }} }}
-function Save-SqlDiagnostic($dir, $name, $block) {{ & $block | Out-Null }}
+function Save-SqlDiagnostic($dir, $name, $block) {{ try {{ & $block | Out-Null }} catch {{ }} }}
+function Get-CimInstance {{ [pscustomobject]@{{ Name = 'stub'; LastBootUpTime = Get-Date }} }}
+function Get-WinEvent {{ }}
 function fsutil.exe {{ $global:calls += 'fsutil.exe'; $global:LASTEXITCODE = 5; 'Error 5: Access is denied.' }}
 function sc.exe {{ $global:calls += 'sc.exe'; $global:LASTEXITCODE = 1060 }}
 function netstat.exe {{ $global:calls += 'netstat.exe'; $global:LASTEXITCODE = 1 }}
