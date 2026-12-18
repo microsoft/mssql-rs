@@ -4844,7 +4844,34 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
     with_trailing.push(0x00);
     let mut truncated_done = valid_bulk_load_stream(&[1]);
     truncated_done.pop();
-    let malformed: [(&str, Vec<u8>); 14] = [
+    let zero_row_done_with_status = |status: u16, wide: bool| {
+        let mut s = vec![0x81, 1, 0, 0, 0, 0, 0, 0x08, 0, 0x38, 0, 0xFD];
+        s.extend_from_slice(&status.to_le_bytes());
+        s.extend_from_slice(&0u16.to_le_bytes());
+        s.extend_from_slice(if wide { &[0u8; 8][..] } else { &[0u8; 4][..] });
+        s
+    };
+    // Defined DONE status bits (e.g. DONE_COUNT 0x0010) remain valid on both DONE widths.
+    for (case, wide) in [
+        ("9-byte DONE DONE_COUNT", false),
+        ("13-byte DONE DONE_COUNT", true),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x07, 0x01, &zero_row_done_with_status(0x0010, wide));
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+        let (_, body) = read_frame_within(&mut client_io).await;
+        assert_eq!(
+            &body[PACKET_HEADER_SIZE..],
+            &[0xFD, 0x10, 0x00, 0xC1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+            "{case}"
+        );
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+    }
+    let malformed: [(&str, Vec<u8>); 18] = [
         ("empty body", vec![]),
         ("arbitrary non-token bytes", b"rows".to_vec()),
         (
@@ -4900,6 +4927,22 @@ async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
         ),
         ("truncated DONE token", truncated_done),
         ("trailing byte after DONE", with_trailing),
+        (
+            "zero-row 9-byte DONE undefined Status 0x8000",
+            zero_row_done_with_status(0x8000, false),
+        ),
+        (
+            "zero-row 13-byte DONE undefined Status 0x8000",
+            zero_row_done_with_status(0x8000, true),
+        ),
+        (
+            "zero-row 9-byte DONE undefined Status bit 0x0008",
+            zero_row_done_with_status(0x0008, false),
+        ),
+        (
+            "zero-row 13-byte DONE undefined Status bit 0x0080",
+            zero_row_done_with_status(0x0080, true),
+        ),
     ];
 
     for (case, bad) in malformed {

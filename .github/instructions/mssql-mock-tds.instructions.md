@@ -86,14 +86,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Validate every accepted client request stream against `[MS-TDS]` per-request rules before
   acknowledging it.** Do not accept arbitrary placeholder bytes or unvalidated payloads for any
   request packet type — including `BulkLoad` `0x07` (which must validate `COLMETADATA -> ROW* ->
-  DONE`, reject `XMLTYPE` `0xF1` per MS-TDS 2.2.6.8, and match MS-TDS 2.2.5.4.2 native `JSONTYPE`
-  `0xF4` without an invented schema byte) and `TransactionManager` `0x0E` (which must validate the
+  DONE`, reject `XMLTYPE` `0xF1` per MS-TDS 2.2.6.8, match MS-TDS 2.2.5.4.2 native `JSONTYPE`
+  `0xF4` without an invented schema byte, and validate terminal `DONE` Status flags against
+  MS-TDS 2.2.7.6 across both accepted 8- and 12-byte body widths rather than checking length alone)
+  and `TransactionManager` `0x0E` (which must validate the
   complete `RequestPayload` for every defined `RequestType` per MS-TDS 2.2.6.9 — `ISOLATION_LEVEL`,
   UTF-16LE name lengths, `XACT_FLAGS` reserved bits, `fBeginXact` follow-up payloads, non-empty
   `SAVE_XACT_NAME`, exact lengths, and zero trailing bytes — rather than only checking the 2-byte
   `RequestType` header); permissive acceptance of malformed streams requires an explicit
   fault-injection knob. Test valid payloads for every request variant alongside truncated fields,
-  invalid enum/flag values, odd/empty names, forbidden types, and trailing bytes.
+  invalid enum/flag values (across every accepted token width), odd/empty names, forbidden types,
+  and trailing bytes.
 - **Require exact lengths and checked slice bounds on fixed-width options and headers.** When a
   spec defines an option, header, or TLV payload as `N` bytes, require `length == N` and verify
   `offset + length <= buf.len()` with checked arithmetic — never `length >= N` reading only a

@@ -1068,18 +1068,16 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
             body[0]
         )));
     };
-    let count_bytes: [u8; 2] = rest
-        .get(..2)
-        .ok_or_else(|| rpc_error("Truncated BulkLoad COLMETADATA column count"))?
-        .try_into()
-        .unwrap();
-    let col_count = u16::from_le_bytes(count_bytes);
+    let &[c0, c1, ref rest @ ..] = rest else {
+        return Err(rpc_error("Truncated BulkLoad COLMETADATA column count"));
+    };
+    let col_count = u16::from_le_bytes([c0, c1]);
     if col_count == u16::MAX {
         return Err(rpc_error(
-            "BulkLoad COLMETADATA cannot carry NO_METADATA (0xFFFF)",
+            "BulkLoad COLMETADATA cannot be NO_METADATA (0xFFFF)",
         ));
     }
-    let mut rest = &rest[2..];
+    let mut rest = rest;
     let mut cols = Vec::with_capacity(usize::from(col_count));
     for _ in 0..col_count {
         let head = rest
@@ -1087,14 +1085,13 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
             .ok_or_else(|| rpc_error("Truncated BulkLoad column descriptor"))?;
         if u16::from_le_bytes([head[4], head[5]]) & 0x0800 != 0 {
             return Err(rpc_error(
-                "Encrypted BulkLoad columns require negotiated column encryption",
+                "Encrypted BulkLoad columns require negotiated encryption",
             ));
         }
-        // MS-TDS 2.2.6.8 forbids XMLTYPE in INSERT BULK; clients must send
-        // XML as NVARCHAR or NVARCHAR(MAX).
+        // MS-TDS 2.2.6.8 forbids XMLTYPE in INSERT BULK; send XML as NVARCHAR.
         if head[6] == XML {
             return Err(rpc_error(
-                "XMLTYPE (0xF1) is not allowed in BulkLoad (MS-TDS 2.2.6.8); use NVARCHAR or NVARCHAR(MAX)",
+                "XMLTYPE (0xF1) is not allowed in BulkLoad (MS-TDS 2.2.6.8)",
             ));
         }
         let (spec, after_type) = parse_type_spec(head[6], &rest[7..])?;
@@ -1120,6 +1117,14 @@ pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolErro
         return Err(rpc_error(format!(
             "Invalid BulkLoad terminal DONE body length: {} (expected 8 or 12)",
             after_done.len()
+        )));
+    }
+    // MS-TDS 2.2.7.6: Status MUST be a bitwise OR of defined DONE flags only.
+    const DONE_STATUS_DEFINED: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x0100;
+    let status = u16::from_le_bytes([after_done[0], after_done[1]]);
+    if status & !DONE_STATUS_DEFINED != 0 {
+        return Err(rpc_error(format!(
+            "Invalid BulkLoad terminal DONE status: 0x{status:04x} (MS-TDS 2.2.7.6)"
         )));
     }
     Ok(rows)
