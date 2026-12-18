@@ -23,7 +23,8 @@
 #   CSR_ARTIFACT_NAME, EXPECTED_CN (Exact CN the CSR must carry),
 #   AGENT_TEMPDIRECTORY.
 #   wait also: the artifact-lib.sh env (build id, collection, project and
-#   System.AccessToken). sign does not take the build token.
+#   System.AccessToken), EXPECTED_CONSUMERS, SYSTEM_STAGENAME and
+#   SYSTEM_STAGEATTEMPT. sign does not take the build token.
 #   sign also: CERT_ARTIFACT_NAME, KEY_VAULT (vault holding the root and the
 #   profile), ROOT_CERT_NAME (Key Vault certificate with exportable key, the
 #   CA), ROOT_ACTIVE_SECRET (secret whose value is the root version to sign
@@ -58,11 +59,40 @@ CSR_WAIT_SECONDS="${CSR_WAIT_SECONDS:-5400}"
 # sign step of the same job.
 csr_dir="${AGENT_TEMPDIRECTORY}/${CSR_ARTIFACT_NAME}"
 
+consumer_already_done() {
+    local timeline report
+    if ! timeline="$(curl -sS -f --connect-timeout 10 --max-time "$1" \
+        -H "Authorization: Bearer ${SYSTEM_ACCESSTOKEN}" -H "Accept: application/json" \
+        "$(_vpn_build_url)/timeline?api-version=7.1")" ||
+        ! report="$(printf '{"timeline":%s,"artifacts":{"value":[]}}' "${timeline}" |
+            python3 "$(dirname "$0")/../sql-host/consumer-state.py")"; then
+        echo "WARN: Could not classify the macOS job; continuing to wait for its CSR." >&2
+        return 1
+    fi
+    # No current sentinel is supplied: only retained success or a skipped job
+    # can complete with no active or failed record.
+    [ "${report}" = $'complete\ttrue' ]
+}
+
 if [ "${phase}" = "wait" ]; then
+    : "${EXPECTED_CONSUMERS:?}" "${SYSTEM_STAGENAME:?}" "${SYSTEM_STAGEATTEMPT:?}"
+    if ! [[ "${SYSTEM_STAGEATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: SYSTEM_STAGEATTEMPT must be a positive integer." >&2
+        exit 2
+    fi
+    completion_check=""
+    if [ "${SYSTEM_STAGEATTEMPT}" != 1 ]; then
+        completion_check=consumer_already_done
+    fi
     echo "=== Waiting for CSR ${CSR_ARTIFACT_NAME} ==="
     rc=0
-    vpn_wait_and_download "${CSR_ARTIFACT_NAME}" "${csr_dir}" "${CSR_WAIT_SECONDS}" "${ABORT_ARTIFACT_NAME:-}" || rc=$?
-    if [ "${rc}" -eq 2 ]; then
+    vpn_wait_and_download "${CSR_ARTIFACT_NAME}" "${csr_dir}" "${CSR_WAIT_SECONDS}" \
+        "${ABORT_ARTIFACT_NAME:-}" "${completion_check}" || rc=$?
+    if [ "${rc}" -eq 3 ]; then
+        echo "The macOS job is already complete; skipping certificate signing."
+        echo "##vso[task.setvariable variable=VPN_CONSUMER_ALREADY_DONE]true"
+        exit 0
+    elif [ "${rc}" -eq 2 ]; then
         echo "##vso[task.logissue type=warning]The macOS job finished without requesting a certificate; nothing to sign."
         exit 0
     elif [ "${rc}" -ne 0 ]; then
