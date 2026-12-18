@@ -10,6 +10,7 @@ use std::time::Instant;
 use mssql_tds::connection::tds_client::{BatchErrorMode, ExecuteOptions, StreamedParamStatus};
 
 use super::escape::{CallSite, translate_for_execution};
+use super::exec_common::SpikeOutcome;
 use super::exec_common::{
     BoundParamSet, ParamsWithDae, build_named_params, build_positional_params, claim_connection,
     deduct_query_timeout, fail_with_tds, finish_execute_with_param_warning,
@@ -584,17 +585,18 @@ fn sql_exec_direct_w_operation(
         // individually navigable via SQLMoreResults. finish_execute inspects the
         // resulting client state. The *translated* text is sent: a statement
         // with no parameter markers can still carry escapes.
-        dbc.runtime
-            .block_on(
-                client.execute(
-                    rewritten_sql,
-                    ExecuteOptions::new()
-                        .timeout_secs(query_timeout)
-                        .on_error(BatchErrorMode::Continue)
-                        .cancel(&cancel_handle),
-                ),
-            )
-            .map(|_| ())
+        let options = ExecuteOptions::new()
+            .timeout_secs(query_timeout)
+            .on_error(BatchErrorMode::Continue)
+            .cancel(&cancel_handle);
+        match super::exec_common::try_batch_spike(&mut client, &rewritten_sql, &options) {
+            SpikeOutcome::Done(result) => result.map_err(|error| *error),
+            SpikeOutcome::Sent => super::exec_common::finish_spike_send(dbc, &mut client),
+            SpikeOutcome::NotStarted => dbc
+                .runtime
+                .block_on(client.execute(rewritten_sql, options))
+                .map(|_| ()),
+        }
     };
     if let Err(e) = exec_result {
         error!(%e, "SQLExecDirectW: execution failed");

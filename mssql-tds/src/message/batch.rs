@@ -83,4 +83,44 @@ mod tests {
         let batch = SqlBatch::default();
         assert_eq!(batch.packet_type() as u8, PacketType::SqlBatch as u8);
     }
+
+    /// The sync spike's batch packet against the async `serialize`.
+    #[test]
+    fn sync_batch_packet_matches_the_async_wire() {
+        use crate::io::packet_writer::TdsPacketWriterUnchecked;
+        use crate::io::packet_writer::tests::MockNetworkWriter;
+        use crate::message::headers::encode_transaction_headers;
+
+        let mut context = ExecutionContext::new();
+        context.set_transaction_descriptor(0x1122_3344_5566_7788);
+        for sql in ["SELECT 1", "SELECT N'héllo 😀'", ""] {
+            let batch = SqlBatch::new(sql.to_string(), &context);
+            let mut scratch = MockNetworkWriter::new(4096);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut scratch, None, None);
+            let headers = encode_transaction_headers(&batch.headers).unwrap();
+            assert!(writer.has_space(headers.len() + 1));
+            writer.write_bytes_within_packet(&headers);
+            assert!(writer.try_write_utf16_within_packet(sql));
+            let sync = writer.seal_single_packet().unwrap().to_vec();
+            drop(writer);
+            assert!(scratch.data.is_empty());
+
+            let mut mock = MockNetworkWriter::new(4096);
+            let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut mock, None, None);
+            futures::executor::block_on(batch.serialize(&mut writer)).unwrap();
+            drop(writer);
+            assert_eq!(sync, mock.data, "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn sync_batch_text_declines_reaching_the_packet_boundary() {
+        use crate::io::packet_writer::tests::MockNetworkWriter;
+        let mut scratch = MockNetworkWriter::new(512);
+        let mut writer = PacketWriter::new(PacketType::SqlBatch, &mut scratch, None, None);
+        let max_payload = 512 - 8;
+        assert!(!writer.try_write_utf16_within_packet(&"x".repeat(max_payload / 2)));
+        assert_eq!(writer.position(), 0);
+        assert!(writer.try_write_utf16_within_packet(&"x".repeat(max_payload / 2 - 1)));
+    }
 }
