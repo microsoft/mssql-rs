@@ -81,6 +81,19 @@ parameters:
   type: boolean
   default: false
 
+# False on ACES macOS agents, which have no UsePythonVersion@0 tool cache;
+# prepare-macos-aces.sh provides Python there.
+- name: usePythonVersionTask
+  type: boolean
+  default: true
+
+# SQL Server is remote: ACES macOS reaches it over the P2S VPN, and
+# macos-vpn-template.yml's connect phase sets DB_HOST/DB_PORT. The SQL-backed
+# test steps then also run outside PR validation; coverage stays PR-only.
+- name: remoteSql
+  type: boolean
+  default: false
+
 steps:
 - template: coverage-attempt-template.yml
   parameters:
@@ -173,7 +186,7 @@ steps:
   - ${{ if eq(parameters.osType, 'MacOS') }}:
     - script: ./.pipeline/scripts/install-coverage-tools-macos.sh
       displayName: Install llvm-cov and nextest
-      ${{ if eq(parameters.runSqlPoolKeyTests, false) }}:
+      ${{ if and(eq(parameters.runSqlPoolKeyTests, false), eq(parameters.remoteSql, false)) }}:
         condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ if ne(parameters.osType, 'MacOS') }}:
@@ -197,14 +210,20 @@ steps:
 
   - script: cargo llvm-cov clean --workspace
     displayName: Clean up old coverage files
-    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.remoteSql, true) }}:
+      condition: succeeded()
+    ${{ else }}:
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   # `none()` builds and lists every test binary without running any. With
   # --no-report, cargo-llvm-cov keeps the build for the run step.
   - ${{ if eq(parameters.prebuildTests, true) }}:
     - script: cargo llvm-cov nextest -E 'none()' --no-tests=pass --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --profile ci
       displayName: Build tests (Rust workspace driver packages)
-      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+      ${{ if eq(parameters.remoteSql, true) }}:
+        condition: succeeded()
+      ${{ else }}:
+        condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
 
   - ${{ parameters.beforeTestSteps }}
 
@@ -212,14 +231,23 @@ steps:
         export CERT_HOST_NAME="sql1"
         cargo llvm-cov nextest ${{ parameters.testFilter }} --frozen --no-report --all-targets --package mssql-tds --package mssql-rs --package mssqlodbc --package mssql-sqlcmd --features mssql-rs/arrow,mssql-rs/jiff,mssql-rs/serde,mssql-rs/time --no-fail-fast --profile ci --success-output immediate
     displayName: Run tests (Rust workspace driver packages)
-    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.remoteSql, true) }}:
+      condition: succeeded()
+    ${{ else }}:
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       SQL_PASSWORD: $(SQL_PASSWORD)
       RUST_BACKTRACE: full
       SSPI_TEST: '1'
+      ${{ if eq(parameters.remoteSql, true) }}:
+        DB_HOST: $(DB_HOST)
+        DB_PORT: $(DB_PORT)
 
   - task: PublishTestResults@2
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.remoteSql, true) }}:
+      condition: succeededOrFailed()
+    ${{ else }}:
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     displayName: "Publish test results"
     inputs:
       testResultsFormat: "JUnit"
@@ -252,19 +280,29 @@ steps:
   - script: cargo fetch && cargo nextest run --frozen --lib -E "test(pool::)" --profile ci --no-fail-fast && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql --no-fail-fast
     workingDirectory: "$(Build.SourcesDirectory)/mssql-py-core"
     displayName: Run pool contracts, stack regression and live SQL tests (mssql-py-core)
-    condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.remoteSql, true) }}:
+      condition: succeeded()
+    ${{ else }}:
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'))
     env:
       ${{ if eq(parameters.runSqlPoolKeyTests, true) }}:
         PYO3_PYTHON: $(POOL_KEY_PYTHON)
       SQL_PASSWORD: $(SQL_PASSWORD)
-      DB_HOST: localhost
-      DB_PORT: '1433'
+      ${{ if eq(parameters.remoteSql, true) }}:
+        DB_HOST: $(DB_HOST)
+        DB_PORT: $(DB_PORT)
+      ${{ else }}:
+        DB_HOST: localhost
+        DB_PORT: '1433'
       DB_USERNAME: sa
       TRUST_SERVER_CERTIFICATE: 'true'
 
   - task: PublishTestResults@2
     displayName: Publish pool test results (mssql-py-core)
-    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+    ${{ if eq(parameters.remoteSql, true) }}:
+      condition: succeededOrFailed()
+    ${{ else }}:
+      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
     inputs:
       testResultsFormat: JUnit
       testResultsFiles: |
@@ -300,9 +338,8 @@ steps:
         SQL_PASSWORD: $(SQL_PASSWORD)
 
   # Coverage is not published to the ADO coverage tab from the individual OS
-  # jobs. Each OS produces its own Rust Cobertura report as a per-OS
-  # artifact; the Coverage stage merges the Windows/Linux/macOS Rust reports
-  # with the mssql-py-core Python report and publishes the single combined
+  # jobs. The Coverage stage merges the Windows and Linux Rust Cobertura
+  # artifacts with the mssql-py-core Python report and publishes the combined
   # report to the ADO coverage tab, because ADO does not merge coverage across
   # stages/jobs. The merged report is what the GitHub diff-cover workflow uses.
   # `test_client_support.rs` is test-only scaffolding (gated behind the
@@ -472,21 +509,35 @@ steps:
       testRunTitle: $(System.PhaseName)-Js
 
 - ${{ if eq(parameters.runRecoveryAuthTests, true) }}:
-  - task: UsePythonVersion@0
-    inputs:
-      versionSpec: '3.13'
-      addToPath: true
-    displayName: Use Python 3.13 for recovery authentication tests
+  - ${{ if eq(parameters.usePythonVersionTask, true) }}:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.13'
+        addToPath: true
+      displayName: Use Python 3.13 for recovery authentication tests
 
   - pwsh: |
       $ErrorActionPreference = 'Stop'
-      python .pipeline/scripts/run_recovery_auth_tests.py
+      $python = 'python'
+      if ('${{ lower(parameters.usePythonVersionTask) }}' -eq 'false') {
+        if (-not $env:ACES_PYTHON) { throw 'ACES prep must set the Python interpreter' }
+        $python = $env:ACES_PYTHON
+      }
+      & $python .pipeline/scripts/run_recovery_auth_tests.py
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ${{ if eq(parameters.osType, 'Windows') }}:
+      timeoutInMinutes: 20
     ${{ if and(eq(parameters.includePythonLifecycleTests, true), eq(variables['Build.Reason'], 'PullRequest')) }}:
       displayName: Build extensions and run Python recovery and lifecycle tests
       env:
         RUN_PLATFORM_LIFECYCLE_TESTS: 'true'
         LIFECYCLE_SQL_PASSWORD: $(SQL_PASSWORD)
+    ${{ elseif and(eq(parameters.includePythonLifecycleTests, true), eq(parameters.remoteSql, true)) }}:
+      displayName: Build extensions and run Python recovery and lifecycle tests
+      env:
+        RUN_PLATFORM_LIFECYCLE_TESTS: 'true'
+        LIFECYCLE_SQL_PASSWORD: $(SQL_PASSWORD)
+        LIFECYCLE_SQL_SERVER: $(DB_HOST),$(DB_PORT)
     ${{ else }}:
       displayName: Build extensions and verify Python recovery authentication
 
@@ -502,8 +553,11 @@ steps:
 
   - ${{ if eq(parameters.includePythonLifecycleTests, true) }}:
     - task: PublishTestResults@2
-      displayName: Publish Python lifecycle test results (macOS)
-      condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
+      displayName: Publish Python lifecycle test results
+      ${{ if eq(parameters.remoteSql, true) }}:
+        condition: succeededOrFailed()
+      ${{ else }}:
+        condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))
       inputs:
         testResultsFormat: JUnit
         testResultsFiles: $(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml

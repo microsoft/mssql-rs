@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
+use tokio::io::ReadBuf;
 
 impl TdsClient {
     pub(crate) fn active_plp_reached_end(&self) -> bool {
@@ -30,7 +31,7 @@ impl TdsClient {
         }
     }
 
-    pub(crate) async fn read_active_plp_bytes(&mut self, out: &mut [u8]) -> TdsResult<usize> {
+    async fn read_active_plp_bytes(&mut self, out: &mut ReadBuf<'_>) -> TdsResult<usize> {
         let ActiveRowReadState::PlpPaused(plp_state) = &mut self.active_row_read_state else {
             // No active stream is a sequencing error, not EOF: returning `Ok(0)`
             // here is indistinguishable from a legitimately exhausted stream, so
@@ -79,8 +80,20 @@ impl TdsClient {
     /// [`read_row_column`](Self::read_row_column). This is a sequencing error,
     /// deliberately distinct from a legitimately exhausted stream (which reports
     /// `read == 0, reached_end == true`).
-    #[instrument(skip(self, out), level = "info")]
     pub async fn read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<PlpChunk> {
+        self.read_active_plp_chunk_into(&mut ReadBuf::new(out))
+            .await
+    }
+
+    /// Like [`read_active_plp_chunk`](Self::read_active_plp_chunk), but appends to a
+    /// [`ReadBuf`] that may wrap uninitialized storage. [`PlpChunk::read`] counts
+    /// only newly filled bytes. A successful read leaves unused space untouched.
+    /// On error, the buffer may contain a partial chunk.
+    #[instrument(skip(self, out), level = "info", name = "read_active_plp_chunk")]
+    pub async fn read_active_plp_chunk_into(
+        &mut self,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<PlpChunk> {
         let read = self.read_active_plp_bytes(out).await?;
         Ok(PlpChunk {
             read,
@@ -92,13 +105,22 @@ impl TdsClient {
 
     /// Attempts to consume the next PLP output chunk entirely from buffered bytes.
     pub fn try_read_active_plp_chunk(&mut self, out: &mut [u8]) -> TdsResult<CursorPoll<PlpChunk>> {
+        self.try_read_active_plp_chunk_into(&mut ReadBuf::new(out))
+    }
+
+    /// Buffered counterpart of [`read_active_plp_chunk_into`](Self::read_active_plp_chunk_into).
+    /// [`CursorPoll::Pending`] leaves `out` unchanged for the async continuation.
+    pub fn try_read_active_plp_chunk_into(
+        &mut self,
+        out: &mut ReadBuf<'_>,
+    ) -> TdsResult<CursorPoll<PlpChunk>> {
         let result = self.try_read_active_plp_chunk_inner(out);
         self.end_walk_on_try_read_error(result)
     }
 
     pub(super) fn try_read_active_plp_chunk_inner(
         &mut self,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<CursorPoll<PlpChunk>> {
         if self
             .cancel_handle
@@ -1349,7 +1371,7 @@ impl TdsClient {
                     plp_state,
                     self.remaining_request_timeout,
                     self.cancel_handle.as_ref(),
-                    &mut buffer,
+                    &mut ReadBuf::new(&mut buffer),
                 )
                 .await;
             self.update_remaining_timeout(start);

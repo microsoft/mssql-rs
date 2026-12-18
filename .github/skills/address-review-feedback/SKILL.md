@@ -127,6 +127,14 @@ land the guidance in the home for the escape class
 When a reviewer could have caught the class, also add its audit question to
 [`code-review`](../code-review/SKILL.md) "Where Reviews Have Failed to Look".
 
+**Verify any "already covered" claim before skipping a guidance update.** Do not cite an existing
+rule as already covering an escaped class without re-reading its exact text and checking that it
+explicitly names all three pieces — the generic **pattern**, the **audit question**, and the
+**required test shape** — for the specific mechanism that escaped. If the cited rule does not name
+them, it did not cover the class: tighten the rule or add a dedicated entry. If the cited rule
+already *did* name all three yet the bug still slipped through, explain in the reply why the rule
+was not applied and strengthen the gate, checklist, or wording so the escape cannot repeat.
+
 Before pushing, apply each prevention that lands in the round to the round's own diff: audit all of
 the changed code for the pattern the new guidance names, not only the spot the finding named.
 

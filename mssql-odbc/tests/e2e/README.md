@@ -47,8 +47,9 @@ tests/e2e/
 
 ### Linux / macOS
 
-macOS PR validation runs this suite natively in `Test_MacOS`, using unixODBC
-and the SQL Server container already running under Colima. The job builds the
+macOS CI validation runs this suite natively in `Test_MacOS` on an ACES Mac,
+using unixODBC and a remote SQL Server reached over the P2S VPN. PR validation
+only builds macOS and does not run this suite. The job builds the
 Rust `.dylib` and C++ tests, retries failing test executables up to three times,
 and publishes JUnit results even when tests fail. Failed tests or missing results
 fail the job. This leg tests the Rust driver only, without msodbcsql comparison
@@ -333,6 +334,15 @@ To select just this test executable:
 ```powershell
 .\run_e2e.ps1 -FilterTests '^cancel_test$' -CompareWithMsodbcsql
 ```
+
+### Session recovery diagnostics
+
+`session_recovery_test` uses a loopback relay to break an idle connection and
+refuse reconnects. Two successive calls must each report `08S01` followed by
+`IMC01` on exhaustion, or only `HYT00` when the query deadline prevents the
+next retry. Set `ODBC_TEST_SERVER` to a direct TCP endpoint and supply
+`ODBC_TEST_UID` and `ODBC_TEST_PWD`; a full connection-string override, named
+instance or integrated login skips these cases.
 
 ### Windows (requires Administrator)
 

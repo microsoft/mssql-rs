@@ -53,6 +53,20 @@ on the `master` branch.
   the Driver Manager prevents the claim from being measured through a normal
   application path, a source citation alone is admissible if the entry states
   its evidence level and names the measurement that would close it.
+- Measure every arm of the claim, not only the single-threaded case of a
+  populated result. A state selector's expected SQLSTATE is a parity claim for
+  each state it distinguishes, and an existing unit test's expectation is no
+  evidence on its own. Cross the result's shape (with columns, without columns,
+  an error result) with how the statement got there (fresh, prepared, executed,
+  closed or cancelled). Treat a call made while another thread is inside the
+  statement as its own arm. Driver Managers serialize same-handle calls (the
+  Windows DM, and unixODBC at `Threading` 1-3), so measure that arm with the
+  driver DLL loaded directly. A unit test that sets a state flag proves this
+  driver's branch, not the reference's behavior. Likewise, an e2e expectation
+  for what a Driver Manager answers itself needs a run under that DM, not a
+  source reading: default unixODBC builds leave NR_PROBE off, so every
+  successfully executed statement is in S5 and its metadata calls reach the
+  driver.
 - CI compares against the version pinned by `msodbcsqlVersion` in
   `.pipeline/validation-pipeline.yml`. Use the e2e runner's
   `--compare-with-msodbcsql` mode for observable parity checks.
@@ -145,6 +159,10 @@ on the `master` branch.
 
 ## 4. Diagnostics and error handling
 
+- For best-effort cleanup before another command, did the connection check admit
+  the cleanup? Propagate pre-admission failures by phase, not by an error list.
+  Reject a recovery login and assert one attempt, the original diagnostic, a
+  retained handle and no command. Contrast an admitted cleanup RPC failure.
 - All fallible internal functions should return `Result<T, E>` — never panic on
   failure.
 - Map errors early: convert `Result` from external crates into the crate's own
@@ -562,6 +580,14 @@ on; these guarantees were verified against msodbcsql's behavior.
 
 ## 10. Testing
 
+- When conversion drops or normalizes input, ask whether declared-length checks
+  count application bytes or retained bytes. Cross odd per-call WCHAR lengths
+  with exact, short and excess declared totals through the exported DAE calls;
+  assert payload bytes, error timing and SQLSTATE independently.
+- Platform codec success and error recovery are distinct contracts. Ask whether
+  each backend reports the same invalid sequence as an error before sharing an
+  expected replacement. Pin fixed input/output bytes per backend and retain
+  separate recovery cases; a Linux-only run does not establish Darwin behavior.
 - Unit tests for pure logic go in `#[cfg(test)]` modules inside the source file.
 - Cover the exported entry point as the application calls it; an inner-function
   test alone does not prove that production traffic reaches the tested branch.
@@ -578,6 +604,10 @@ on; these guarantees were verified against msodbcsql's behavior.
 - End-to-end tests that exercise the loadable `.so`/`.dll` through a real
   Driver Manager live in `tests/e2e/` as a CMake-built C++ suite (run via
   `tests/e2e/run_e2e.sh` / `.ps1`).
+- An e2e file's header comment lists the tests it verifies and the outcome each
+  expects. Add a new test to that list, and when a change alters an outcome that
+  sibling files repeat (such as the fresh-statement row each metadata API's file
+  carries), grep the siblings and update every copy in the same change.
 - Tag any live e2e test that can only assert the observable *outcome* (a value
   round-trips, the connection stays healthy) and cannot see the underlying TDS
   RPC sequence with a `Benefits-from-mock-tds:` comment above the `TEST_F`,
