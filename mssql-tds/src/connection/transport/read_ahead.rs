@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Holds a maximum-size TLS 1.2 record (16 KiB plaintext plus expansion).
+/// Matches the TLS 1.2 ciphertext fragment limit, excluding the 5-byte record header (RFC 5246 §6.2.3).
 const READ_AHEAD_CAPACITY: usize = 18 * 1024;
 
 pub(crate) struct ReadAheadStream {
