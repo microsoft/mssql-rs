@@ -1531,7 +1531,6 @@ fn stage_execution_claimed(
         let query_timeout = stmt_state.query_timeout;
         stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
         stmt_state.clear_result_metadata();
-        stmt_state.ended_batch_columns = None;
         stmt_state.reset_row_stream();
         stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
         stmt_state.pending_row_counts.clear();
@@ -1577,7 +1576,6 @@ fn stage_execution_claimed(
     let query_timeout = stmt_state.query_timeout;
     stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
     stmt_state.clear_result_metadata();
-    stmt_state.ended_batch_columns = None;
     stmt_state.reset_row_stream();
     stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
     stmt_state.pending_row_counts.clear();
@@ -5125,7 +5123,12 @@ mod tests {
         set_prepared(h.stmt, "SELECT 1");
         let orphan = StatementId::from_raw_for_test(42);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner.lock().unwrap().pending_unprepare = Some(orphan);
+        {
+            let mut state = stmt.inner.lock().unwrap();
+            state.pending_unprepare = Some(orphan);
+            state.set_state(crate::handles::stmt::STMT_STATE_PREPARED);
+            state.ended_batch_description = Some(mssql_tds::test_client_support::int_columns(1));
+        }
 
         let ret = unsafe { sql_execute(h.stmt) };
         assert_eq!(ret, SQL_ERROR);
@@ -5146,6 +5149,11 @@ mod tests {
             "the pending orphan must be restored so its drop is not lost"
         );
         assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+        assert_eq!(
+            state.described_columns().map(<[_]>::len),
+            Some(1),
+            "a rejected execute keeps the ended batch's description"
+        );
     }
 
     #[test]

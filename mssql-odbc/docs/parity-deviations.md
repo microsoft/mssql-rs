@@ -1944,24 +1944,18 @@ msodbcsql build is measured.
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
 
-57. **A row-returning procedure's output diagnostics come from the terminal
-    `SQLMoreResults`, not the final `SQLFetch`.** With the default forward-only
-    cursor, msodbcsql reads the return tokens while the last fetch drains the
-    final row set, so a truncated or unconvertible output is reported there:
-    `SQLFetch` returns `SQL_NO_DATA` with `01004`, or `SQL_ERROR` with `22018`,
-    and the following `SQLMoreResults` returns `SQL_NO_DATA` with no records.
-    With `SQL_ATTR_ROW_ARRAY_SIZE` above 1 it opens a server cursor and reports
-    them on `SQLMoreResults` instead. Measured with `SQL_DRIVER_VER` 18.07.0001
-    against SQL Server 17.00.4025 LocalDB, through the Windows Driver Manager.
-    This driver stops reading at the end of the row set and writes outputs back
-    when `SQLMoreResults` ends the batch, so `SQLFetch` returns `SQL_NO_DATA`
-    with no records and `SQLMoreResults` returns `SQL_NO_DATA` with `01004`, or
-    `SQL_ERROR` with `22018`. Either way the output buffers and indicators match
-    msodbcsql once the batch ends, which is when ODBC makes output parameters
-    available, and a `SQL_SUCCEEDED` loop over `SQLMoreResults` stops at the
-    same place. unixODBC hides warnings returned with `SQL_NO_DATA` for both
-    drivers. Pinned by `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce`
-    in `tests/e2e/tests/output_params_test.cpp`. Kept in `SQLMoreResults` at the
-    user's direction in
-    [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128); maintainer sign-off
-    is pending review.
+57. **A block cursor requested before execute does not move a row-returning
+    procedure's output diagnostics to `SQLMoreResults`.** With
+    `SQL_ATTR_ROW_ARRAY_SIZE` above 1 before execute, msodbcsql opens a server
+    cursor (`01000` at execute) and reads the return tokens only when
+    `SQLMoreResults` closes it, so a truncated or unconvertible output is
+    reported there: `SQL_NO_DATA` with `01004`, or `SQL_ERROR` with `22018`.
+    This driver has no server cursors: as with msodbcsql's default
+    forward-only cursor, the fetch that reads the return tokens reports them
+    (`SQL_SUCCESS_WITH_INFO` with `01004` or `22018` for the short final
+    rowset) and `SQLMoreResults` returns `SQL_NO_DATA` with no records. Output
+    buffers and indicators match msodbcsql once the batch ends. Measured with
+    `SQL_DRIVER_VER` 18.07.0001 against SQL Server 17.00.4025 LocalDB. Pinned by
+    `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce` in
+    `tests/e2e/tests/output_params_test.cpp`; see
+    [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128).

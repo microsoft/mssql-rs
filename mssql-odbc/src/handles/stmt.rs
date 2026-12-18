@@ -723,16 +723,19 @@ pub(crate) struct StmtState {
     /// one per result set begun. msodbcsql holds the final value once the batch
     /// is exhausted rather than advancing past it.
     pub(crate) current_command: SqlULen,
-    /// Column count of this execution's first row-returning result set. It
-    /// stands in for the server description msodbcsql's `GetIRDField` gives a
-    /// prepared statement without a result (`GetServerMetadata`,
-    /// `sqlcdesc.cpp:6046-6055`), which this driver does not request (AB#52131).
-    pub(crate) first_row_set_columns: Option<SqlSmallInt>,
-    /// What `SQLNumResultCols` reports for a prepared statement after
-    /// `SQLMoreResults` ended its batch: msodbcsql keeps the prepared
-    /// description there (`KEEP_PREPARED_INFO`, `sqlcresl.cpp:221-231`).
-    /// Cleared when the statement is prepared or executed again.
-    pub(crate) ended_batch_columns: Option<SqlSmallInt>,
+    /// This execution's first row-returning result set once a later result has
+    /// replaced it, moved rather than copied, and kept only for a prepared
+    /// statement. It stands in for the server description msodbcsql's
+    /// `GetIRDField` gives a prepared statement without a result
+    /// (`GetServerMetadata`, `sqlcdesc.cpp:6046-6055`), which this driver does
+    /// not request (AB#52131).
+    pub(crate) first_row_set: Option<Vec<ColumnMetadata>>,
+    /// What `SQLNumResultCols`, `SQLColAttribute` and `SQLDescribeCol` describe
+    /// for a prepared statement after `SQLMoreResults` ended its batch: msodbcsql
+    /// keeps the prepared description there (`KEEP_PREPARED_INFO`,
+    /// `sqlcresl.cpp:221-231`). Kept until the statement's next result or
+    /// prepare, so an execute that never runs leaves it in place.
+    pub(crate) ended_batch_description: Option<Vec<ColumnMetadata>>,
 }
 
 /// Statement attributes msodbcsql stores and round-trips without acting on,
@@ -2054,11 +2057,13 @@ impl StmtState {
     /// a new execution goes through [`Self::begin_batch`] instead, so that the
     /// command ordinal restarts rather than climbing across executions.
     pub(crate) fn begin_result_set(&mut self, metadata: Vec<ColumnMetadata>) {
-        if self.first_row_set_columns.is_none() && !metadata.is_empty() {
-            self.first_row_set_columns =
-                Some(SqlSmallInt::try_from(metadata.len()).unwrap_or(SqlSmallInt::MAX));
+        let replaced = std::mem::replace(&mut self.column_metadata, metadata);
+        if self.first_row_set.is_none()
+            && !replaced.is_empty()
+            && self.has_state(STMT_STATE_PREPARED)
+        {
+            self.first_row_set = Some(replaced);
         }
-        self.column_metadata = metadata;
         self.result_generation = self.result_generation.wrapping_add(1);
         self.refresh_metadata_caches();
         self.rows_returned = 0;
@@ -2092,9 +2097,24 @@ impl StmtState {
     /// query reports 1 again rather than continuing to climb.
     pub(crate) fn begin_batch(&mut self, metadata: Vec<ColumnMetadata>) {
         self.current_command = 0;
-        self.first_row_set_columns = None;
-        self.ended_batch_columns = None;
+        self.column_metadata.clear();
+        self.first_row_set = None;
+        self.ended_batch_description = None;
         self.begin_result_set(metadata);
+    }
+
+    /// The columns `SQLNumResultCols`, `SQLColAttribute` and `SQLDescribeCol`
+    /// describe: the current result's, or once `SQLMoreResults` has ended a
+    /// prepared statement's batch, its retained first row set. `None` when
+    /// there is nothing to describe, including while an execution is under way.
+    pub(crate) fn described_columns(&self) -> Option<&[ColumnMetadata]> {
+        if self.has_state(STMT_STATE_EXEC_CONTEXT) {
+            Some(&self.column_metadata)
+        } else if self.has_state(STMT_STATE_PREPARED) && !self.has_state(STMT_STATE_EXEC_STARTED) {
+            self.ended_batch_description.as_deref()
+        } else {
+            None
+        }
     }
 
     /// Whether `SQL_ATTR_MAX_ROWS` has already been satisfied for the current
@@ -2634,8 +2654,8 @@ impl StmtHandle {
                 qn_msgtext: String::new(),
                 qn_options: String::new(),
                 current_command: 0,
-                first_row_set_columns: None,
-                ended_batch_columns: None,
+                first_row_set: None,
+                ended_batch_description: None,
             }),
         }
     }

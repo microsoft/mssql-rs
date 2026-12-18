@@ -1281,7 +1281,10 @@ async fn peek_past_current_row_reports_end_of_set_and_releases_batch() {
 
 #[tokio::test]
 async fn complete_current_result_drains_rpc_tail_and_captures_prepared_handle() {
+    // The second DONEINPROC is the EXEC statement of a prepared procedure call:
+    // no count, so navigation would skip it and the tail reads through it.
     let transport = TestTransport::with_tokens(vec![
+        done_in_proc_more(),
         done_in_proc_more(),
         Tokens::ReturnValue(ae_return_value_token("@handle", ColumnValues::Int(9), None)),
         Tokens::ReturnStatus(ReturnStatusToken { value: 0 }),

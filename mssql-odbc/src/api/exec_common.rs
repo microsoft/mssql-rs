@@ -2341,7 +2341,23 @@ pub(super) fn finish_execute(
         }
         return SQL_ERROR;
     }
-    if has_server_info {
+    // An empty final row set read the return tokens with its DONE, so
+    // msodbcsql reports the outputs from this call: `01004` with
+    // SQL_SUCCESS_WITH_INFO, `22018` with SQL_ERROR and no cursor to fetch
+    // (measured on 18.07.0001).
+    let output_rc = if batch_exhausted {
+        crate::api::output_params::deliver_pending_output_params(stmt)
+    } else {
+        SQL_SUCCESS
+    };
+    if output_rc == SQL_ERROR {
+        if let Ok(mut stmt_state) = stmt.inner.lock() {
+            super::close_cursor::reset_cursor_state(&mut stmt_state);
+        }
+        super::ird::clear_ird_classification(stmt);
+        return SQL_ERROR;
+    }
+    if has_server_info || output_rc != SQL_SUCCESS {
         SQL_SUCCESS_WITH_INFO
     } else {
         SQL_SUCCESS
@@ -2672,7 +2688,7 @@ mod tests {
     }
 
     #[test]
-    fn finish_execute_completes_empty_rpc_result_and_retains_outputs() {
+    fn finish_execute_completes_empty_rpc_result_and_delivers_outputs() {
         use crate::api::bind_param::sql_bind_parameter;
         use crate::api::more_results::sql_more_results;
         use crate::api::odbc_types::{SQL_C_SLONG, SQL_PARAM_OUTPUT};
@@ -2736,7 +2752,8 @@ mod tests {
             let stmt_state = stmt.inner.lock().unwrap();
             assert!(stmt_state.result_set_exhausted);
             assert!(stmt_state.batch_exhausted);
-            assert!(stmt_state.pending_output_params.is_some());
+            // msodbcsql 18.07 delivers outputs at execute when the row set is empty.
+            assert!(stmt_state.pending_output_params.is_none());
             assert!(
                 stmt_state
                     .diag_records
@@ -2744,12 +2761,8 @@ mod tests {
                     .any(|record| record.native_error == 50000)
             );
         }
-        assert_eq!(buffers, [-1, -1]);
-        assert_eq!(lengths, [-1, -1]);
-        assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
         assert_eq!(buffers, [17, 73]);
         assert_eq!(lengths, [4, 4]);
-        assert!(stmt.inner.lock().unwrap().pending_output_params.is_none());
         buffers.fill(-2);
         lengths.fill(-2);
         assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);

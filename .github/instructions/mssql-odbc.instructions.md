@@ -82,6 +82,17 @@ on the `master` branch.
   [the e2e README](../../mssql-odbc/tests/e2e/README.md).
 - A consumer-based divergence requires evidence from both the consumer's
   routing path and its delivery path.
+- Parity covers which call reports a diagnostic, not only its SQLSTATE. Ask
+  which API call reads the tokens that produce it (the fetch that reads past a
+  row set's DONE, the execute that finds an empty row set, or
+  `SQLMoreResults`). Measure each call shape that can do so: bound and unbound
+  columns, single-row and block fetches, empty row sets, and array size set
+  before or after execute. Pin each driver's reporting call in e2e. A test
+  that accepts the diagnostic from whichever call happens to post it cannot
+  fail when delivery moves.
+- Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,
+  the IRD) must read one description source. When a fix changes what one of
+  them answers in a statement state, assert the others in that same state.
 - Record every deliberate deviation that meets the registry's
   [entry criteria](../../mssql-odbc/docs/parity-deviations.md#updating-this-document)
   in that file as part of the same change. The registry entry must state what

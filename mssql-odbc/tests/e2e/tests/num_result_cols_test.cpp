@@ -8,7 +8,7 @@
 //   4. DmlReturnsZeroColumns               - CREATE/INSERT → colCount = 0
 //   5. NullOutPtrIsTolerated               - null ColumnCountPtr → SQL_SUCCESS
 //   6. MultiStatementBatchReportsFirstResultSet - SELECT 1; SELECT 1,2,3 → colCount = 1,
-//      also once SQLMoreResults ends the prepared batch
+//      also from SQLColAttribute and SQLDescribeCol once SQLMoreResults ends the\n//      prepared batch
 
 #include "odbc_concurrent_test.h"
 #include "odbc_test_fixture.h"
@@ -107,4 +107,24 @@ ODBC_TEST_F_MODES(NumResultColsLiveTest, MultiStatementBatchReportsFirstResultSe
     colCount = -1;
     ASSERT_SQL_OK(SQLNumResultCols(stmt_, &colCount), SQL_HANDLE_STMT, stmt_);
     EXPECT_EQ(1, colCount);
+    // The other describe calls read the same description.
+    SQLLEN count = -1;
+    ASSERT_SQL_OK(SQLColAttribute(stmt_, 0, SQL_DESC_COUNT, nullptr, 0, nullptr, &count),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ(1, count);
+    SQLTCHAR name[16] = {};
+    SQLSMALLINT name_length = 0;
+    ASSERT_SQL_OK(SQLColAttribute(stmt_, 1, SQL_DESC_NAME, name, sizeof(name), &name_length,
+                                  nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("a", ODBCTestUtils::ToNarrow(SqlTString(name)));
+    SQLSMALLINT data_type = 0;
+    ASSERT_SQL_OK(SQLDescribeCol(stmt_, 1, name, 16, &name_length, &data_type, nullptr,
+                                 nullptr, nullptr),
+                  SQL_HANDLE_STMT, stmt_);
+    EXPECT_EQ("a", ODBCTestUtils::ToNarrow(SqlTString(name)));
+    EXPECT_EQ(SQL_INTEGER, data_type);
+    EXPECT_SQL_ERROR(SQLColAttribute(stmt_, 2, SQL_DESC_NAME, name, sizeof(name),
+                                     &name_length, nullptr));
+    EXPECT_EQ("07009", ODBCTestUtils::GetDiagState(SQL_HANDLE_STMT, stmt_));
 }

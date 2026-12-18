@@ -476,8 +476,9 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
 /// `SQL_DRIVER_VER` 18.07.0001 against SQL Server 17.00.4025: `SQL_NO_DATA`
 /// with `01004` after a DML count, or with `42000` after a last parameter set
 /// that failed without a result; `SQL_ERROR` with `22018`, or with `42000` when
-/// no status array is bound. Where msodbcsql reports a row-returning
-/// procedure's outputs is parity deviation 57.
+/// no status array is bound. A row-returning procedure's outputs are reported
+/// by the fetch or execute that reads its return tokens instead, and this call
+/// only sees them when nothing fetched to the end of the final row set.
 fn terminal_return(array_rc: SqlReturn, output_rc: SqlReturn) -> SqlReturn {
     if array_rc == SQL_ERROR || output_rc == SQL_ERROR {
         SQL_ERROR
@@ -487,16 +488,23 @@ fn terminal_return(array_rc: SqlReturn, output_rc: SqlReturn) -> SqlReturn {
 }
 
 /// Closes the statement's cursor once `SQLMoreResults` ends its batch. A
-/// prepared statement keeps answering `SQLNumResultCols` from its first row set,
-/// standing in for the description msodbcsql keeps (`KEEP_PREPARED_INFO`,
-/// `sqlcresl.cpp:221-231`) and reads back in `GetIRDField`
-/// (`sqlcdesc.cpp:6046-6055`): measured on 18.07.0001, 1 after `SELECT 7` then
-/// `SELECT 8, 9, 10`, 2 after a DML count then `SELECT 8, 9`, and 0 without
-/// a row set.
+/// prepared statement keeps describing its first row set to `SQLNumResultCols`,
+/// `SQLColAttribute` and `SQLDescribeCol`, standing in for the description
+/// msodbcsql keeps (`KEEP_PREPARED_INFO`, `sqlcresl.cpp:221-231`) and reads
+/// back in `GetIRDField` (`sqlcdesc.cpp:6046-6055`): measured on 18.07.0001,
+/// 1 column named `a` after `SELECT 1 AS a` then `SELECT 1 AS a, 2 AS b,
+/// 3 AS c`, 2 after a DML count then `SELECT 8, 9`, and 0 without a row set.
+/// Its IRD stays empty, as msodbcsql's does.
 fn end_batch(stmt_state: &mut StmtState) {
+    let description = stmt_state.has_state(STMT_STATE_PREPARED).then(|| {
+        stmt_state
+            .first_row_set
+            .take()
+            .unwrap_or_else(|| std::mem::take(&mut stmt_state.column_metadata))
+    });
     reset_cursor_state(stmt_state);
-    if stmt_state.has_state(STMT_STATE_PREPARED) {
-        stmt_state.ended_batch_columns = Some(stmt_state.first_row_set_columns.unwrap_or(0));
+    if description.is_some() {
+        stmt_state.ended_batch_description = description;
     }
 }
 
@@ -764,8 +772,13 @@ mod tests {
     #[test]
     fn more_results_advances_to_next_rowset_then_ends_the_batch() {
         use crate::api::bind_param::sql_bind_parameter;
+        use crate::api::col_attribute::sql_col_attribute_w;
+        use crate::api::describe_col::sql_describe_col_w;
+        use crate::api::fetch::sql_fetch;
         use crate::api::num_result_cols::sql_num_result_cols;
-        use crate::api::odbc_types::{SQL_C_CHAR, SQL_PARAM_OUTPUT, SQL_VARCHAR};
+        use crate::api::odbc_types::{
+            SQL_C_CHAR, SQL_DESC_COUNT, SQL_INTEGER, SQL_PARAM_OUTPUT, SQL_VARCHAR,
+        };
         use mssql_tds::datatypes::column_values::ColumnValues;
         use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
         use mssql_tds::query::result::ReturnValue;
@@ -831,7 +844,9 @@ mod tests {
         );
         assert_eq!(stmt.inner.lock().unwrap().column_metadata.len(), 3);
 
-        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        // msodbcsql 18.07 reports the outputs on the fetch that reads the
+        // return tokens, leaving the terminal SQLMoreResults clean.
+        assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
         assert_eq!(&buffer, b"abc\0");
         assert_eq!(length, 8);
         {
@@ -839,12 +854,64 @@ mod tests {
             assert_eq!(state.diag_records.len(), 1);
             assert_eq!(state.diag_records[0].sql_state, *b"01004");
         }
+        assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
         let mut columns = -1;
         assert_eq!(
             unsafe { sql_num_result_cols(h.stmt, &raw mut columns) },
             SQL_SUCCESS
         );
         assert_eq!(columns, 2);
+        let mut count = -1;
+        assert_eq!(
+            unsafe {
+                sql_col_attribute_w(
+                    h.stmt,
+                    0,
+                    SQL_DESC_COUNT,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut count,
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(count, 2);
+        let mut data_type = 0;
+        assert_eq!(
+            unsafe {
+                sql_describe_col_w(
+                    h.stmt,
+                    2,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut data_type,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_SUCCESS
+        );
+        assert_eq!(data_type, SQL_INTEGER);
+        assert_eq!(
+            unsafe {
+                sql_describe_col_w(
+                    h.stmt,
+                    3,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &raw mut data_type,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            SQL_ERROR
+        );
         assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
         assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
     }
