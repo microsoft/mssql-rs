@@ -6136,3 +6136,103 @@ async fn coalesced_over_window_data_frames_are_rejected_before_credit_is_flushed
         assert_eq!(details.protocol_violations.len(), 1);
     }
 }
+
+/// Receive credit carried by an ACK (or earlier frame) must commit as soon as
+/// that frame flushes — not wait for unrelated later frames in `OutQueue` to
+/// drain: when SID 0's `ACK(WNDW=6)` reaches the peer while a subsequent large
+/// SID 1 response hits backpressure on a 256-byte duplex, legal SID 0 `DATA`
+/// with `SEQNUM=5` must be accepted cleanly instead of closing the connection.
+#[tokio::test]
+async fn flushed_ack_commits_receive_credit_before_later_session_response_blocks() {
+    let big_rows: Vec<Row> = (0..2_000)
+        .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+        .collect();
+    let big_resp = QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], big_rows);
+    let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+    registry.lock().await.register("SELECT BIG", big_resp);
+
+    let (mut client_io, server_io) = tokio::io::duplex(256);
+    let server_task = tokio::spawn(async move {
+        let mut details = SmpConnectionDetails::default();
+        let (mut tx, mut tm) = (Vec::new(), Vec::new());
+        let res = run_smp_connection(
+            server_io,
+            registry,
+            SmpMockConfig::default(),
+            &mut details,
+            &mut tx,
+            &mut tm,
+            |_, _, _| async {},
+        )
+        .await;
+        (res, details)
+    });
+
+    write_frame(&mut client_io, SmpHeader::syn(0, 16), &[]).await;
+    write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+
+    // Coalesce 2 empty DATA frames on SID 0 (queuing ACK WNDW=6) followed by
+    // SELECT BIG on SID 1 (queuing ~12 KB of DATA right behind SID 0's ACK).
+    let big_req = build_sql_batch_packet("SELECT BIG");
+    let burst = [
+        frame_bytes(SmpHeader::data(0, 0, 1, 16), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 2, 16), &[]),
+        frame_bytes(SmpHeader::data(1, big_req.len(), 1, 16), &big_req),
+    ]
+    .concat();
+    client_io.write_all(&burst).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    // Read ONLY SID 0's ACK(WNDW=6), leaving SID 1's 12 KB response blocked on
+    // the 256-byte server->client duplex buffer.
+    let (ack_hdr, ack_body) =
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut client_io))
+            .await
+            .expect("server must flush SID 0 ACK");
+    assert_eq!(ack_hdr, SmpHeader::ack(0, 0, 6));
+    assert!(ack_body.is_empty());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Send legal SID 0 DATA frames SEQNUM 3, 4, and 5 (using WNDW=6 just
+    // received) while SID 1's response is still backpressured.
+    let sid0_more = [
+        frame_bytes(SmpHeader::data(0, 0, 3, 16), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 4, 16), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 5, 16), &[]),
+    ]
+    .concat();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        client_io.write_all(&sid0_more).await.unwrap();
+        client_io.flush().await.unwrap();
+    })
+    .await
+    .expect("sending legal SID 0 frames within WNDW=6 must not stall");
+
+    // Now drain SID 1's complete 2,000-row response and confirm zero errors.
+    let mut wire1 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while messages_in(&wire1) < 1 {
+            let (hdr, body) = read_frame(&mut client_io).await;
+            if hdr.sid == 1 && hdr.flags == SmpFlags::Data {
+                wire1.extend_from_slice(&body);
+            }
+        }
+    })
+    .await
+    .expect("SID 1 response must complete after legal SID 0 SEQNUM 5");
+    let payload1 = message_payload(&wire1);
+    assert_eq!(payload1[0], 0x81);
+    assert_eq!(
+        &payload1[payload1.len() - 13..],
+        &[0xFD, 0x00, 0x00, 0xC1, 0x00, 0xD0, 0x07, 0, 0, 0, 0, 0, 0],
+    );
+
+    drop(client_io);
+    let (res, details) = server_task.await.unwrap();
+    res.unwrap();
+    assert!(
+        details.protocol_violations.is_empty(),
+        "legal SID 0 SEQNUM 5 after flushed ACK must record no violation: {:?}",
+        details.protocol_violations
+    );
+}

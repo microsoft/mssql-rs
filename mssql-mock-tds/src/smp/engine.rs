@@ -271,7 +271,7 @@ struct OutQueue {
     frames: VecDeque<OutFrame>,
     unflushed_sids: HashSet<u16>,
     unflushed_credits: Vec<(u16, u32)>,
-    needs_flush: bool,
+    flush_pending: bool,
 }
 
 impl OutQueue {
@@ -292,7 +292,6 @@ impl OutQueue {
             credit,
             bytes: buf.freeze(),
         });
-        self.needs_flush = true;
     }
     fn push_ack(&mut self, s: &mut ServerSmpSession) {
         s.last_high_water_for_recv = s.high_water_for_recv;
@@ -300,7 +299,7 @@ impl OutQueue {
         self.push(None, Some((s.sid, s.last_high_water_for_recv)), ack, &[]);
     }
     fn has_pending(&self) -> bool {
-        !self.frames.is_empty() || self.needs_flush
+        self.flush_pending || !self.frames.is_empty()
     }
     fn has_data_for(&self, sid: u16) -> bool {
         self.unflushed_sids.contains(&sid) || self.frames.iter().any(|f| f.data_sid == Some(sid))
@@ -322,7 +321,18 @@ impl OutQueue {
         writer: &mut W,
         sessions: &mut HashMap<u16, ServerSmpSession>,
     ) -> Result<(), ProtocolError> {
-        if let Some(front) = self.frames.front_mut() {
+        if self.flush_pending {
+            writer.flush().await?;
+            self.flush_pending = false;
+            self.unflushed_sids.clear();
+            for (sid, wndw) in self.unflushed_credits.drain(..) {
+                if let Some(s) = sessions.get_mut(&sid)
+                    && seq_ge(wndw, s.advertised_high_water_for_recv)
+                {
+                    s.advertised_high_water_for_recv = wndw;
+                }
+            }
+        } else if let Some(front) = self.frames.front_mut() {
             let n = writer.write_buf(&mut front.bytes).await?;
             if n == 0 {
                 return Err(std::io::Error::new(
@@ -340,17 +350,7 @@ impl OutQueue {
                 if let Some(c) = done.credit {
                     self.unflushed_credits.push(c);
                 }
-            }
-        } else if self.needs_flush {
-            writer.flush().await?;
-            self.needs_flush = false;
-            self.unflushed_sids.clear();
-            for (sid, wndw) in self.unflushed_credits.drain(..) {
-                if let Some(s) = sessions.get_mut(&sid)
-                    && seq_ge(wndw, s.advertised_high_water_for_recv)
-                {
-                    s.advertised_high_water_for_recv = wndw;
-                }
+                self.flush_pending = true;
             }
         }
         Ok(())
