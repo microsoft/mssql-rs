@@ -1589,6 +1589,150 @@ def _macos_branch(entries, selector, remote):
     return steps
 
 
+def test_macos_keys_run_in_build_job_without_sql_setup_or_coverage():
+    build = next(s for s in load_template("validation-stages.yml")["stages"] if s["stage"] == "Build")
+    for remote in (False, True):
+        jobs = {job["job"]: job for job in _macos_branch(build["jobs"], _MACOS_REMOTE, remote) if "job" in job}
+        mac = jobs["Build_MacOS"]
+        params = next(step["parameters"] for step in mac["steps"] if step.get("template") == "build-template.yml")
+        assert params["runSqlPoolKeyTests"] is True
+        assert params["enableTests"] is False
+        assert "dependsOn" not in mac
+        assert all(step.get("template") != "sql-setup-template.yml" for step in mac["steps"])
+        windows = next(step["parameters"] for step in jobs["Build_Windows"]["steps"] if step.get("template") == "build-template.yml")
+        assert windows["runSqlPoolKeyTests"] is True
+        if remote:
+            sql = next(step["parameters"] for step in jobs["Test_MacOS"]["steps"] if step.get("template") == "build-template.yml")
+            assert not sql.get("runSqlPoolKeyTests")
+        else:
+            assert "Test_MacOS" not in jobs
+
+    steps = load_template("build-template.yml")["steps"]
+    keys_only = (
+        "${{ if and(eq(parameters.osType, 'MacOS'), eq(parameters.enableTests, false), "
+        "eq(parameters.runSqlPoolKeyTests, true)) }}"
+    )
+    install, = next(step[keys_only] for step in steps if keys_only in step)
+    assert install["script"] == "./.pipeline/scripts/install-coverage-tools-macos.sh --nextest-only"
+    assert "condition" not in install
+    key_steps = _macos_branch(steps, "${{ if eq(parameters.runSqlPoolKeyTests, true) }}", True)
+    run = next(step for step in key_steps if "run-sql-pool-keys.py" in step.get("script", ""))
+    assert not run.get("env")
+
+
+def test_recovery_auth_contracts_run_in_existing_platform_jobs():
+    build = next(s for s in load_template("validation-stages.yml")["stages"] if s["stage"] == "Build")
+    for remote, expected in (
+        (False, {"Build_Linux", "Build_Windows"}),
+        (True, {"Build_Linux", "Build_Windows", "Test_MacOS"}),
+    ):
+        assert {
+            job["job"]
+            for job in _macos_branch(build["jobs"], _MACOS_REMOTE, remote)
+            for step in job.get("steps", [])
+            if step.get("parameters", {}).get("runRecoveryAuthTests")
+        } == expected
+
+    for name, condition in (
+        ("build-template.yml", "succeededOrFailed()"),
+        ("build-template-container.yml", "and(succeededOrFailed(), ne(variables['Build.Reason'], 'PullRequest'))"),
+    ):
+        steps = _macos_branch(load_template(name)["steps"], "${{ if eq(parameters.runRecoveryAuthTests, true) }}", True)
+        assert any("run_recovery_auth_tests.py" in str(step) for step in steps)
+        publish = next(
+            step for step in steps
+            if step.get("task") == "PublishTestResults@2"
+            and "recovery-auth-junit.xml" in step["inputs"]["testResultsFiles"]
+        )
+        assert publish["condition"] == condition
+        assert publish["inputs"]["failTaskOnFailedTests"] is True
+        assert publish["inputs"]["failTaskOnMissingResultsFile"] is True
+
+
+def test_native_pool_validation_runs_after_sql_ready_and_reports_both_runs():
+    selector = "${{ if eq(parameters.enableTests, true) }}"
+    steps = [
+        step
+        for group in load_template("build-template.yml")["steps"]
+        for step in group.get(selector, [])
+    ]
+    run = next(
+        step for step in steps if isinstance(step, dict)
+        and step.get("displayName") == "Run pool contracts, stack regression and live SQL tests (mssql-py-core)"
+    )
+    assert steps.index(run) > steps.index("${{ parameters.beforeTestSteps }}")
+    command = run["script"]
+    assert command.startswith("cargo fetch && cargo nextest run --frozen ")
+    assert '--lib -E "test(pool::)" --profile ci' in command
+    assert ' && cargo nextest run --frozen --test pool_sql -E "test(live_) | test(mock_recovery_keeps)" --run-ignored all --profile pool-sql' in command
+    assert run["workingDirectory"] == "$(Build.SourcesDirectory)/mssql-py-core"
+    assert run[_ELSE]["condition"] == _PR
+    assert run[_PYTHON_REMOTE]["condition"] == "succeeded()"
+    assert run["env"] == {
+        "SQL_PASSWORD": "$(SQL_PASSWORD)",
+        "DB_USERNAME": "sa",
+        "TRUST_SERVER_CERTIFICATE": "true",
+        "${{ if eq(parameters.runSqlPoolKeyTests, true) }}": {"PYO3_PYTHON": "$(POOL_KEY_PYTHON)"},
+        _ELSE: {"DB_HOST": "localhost", "DB_PORT": "1433"},
+        _PYTHON_REMOTE: {"DB_HOST": "$(DB_HOST)", "DB_PORT": "$(DB_PORT)"},
+    }
+    publish = next(
+        step for step in steps if isinstance(step, dict)
+        and step.get("displayName") == "Publish pool test results (mssql-py-core)"
+    )
+    assert steps.index(publish) > steps.index(run)
+    assert publish[_ELSE]["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
+    assert publish[_PYTHON_REMOTE]["condition"] == "succeededOrFailed()"
+    assert publish["inputs"]["failTaskOnFailedTests"] is True
+    for profile in ("ci", "pool-sql"):
+        assert f"/target/nextest/{profile}/junit.xml" in publish["inputs"]["testResultsFiles"]
+
+
+def test_windows_and_macos_run_python_lifecycle_tests():
+    build = next(s for s in load_template("validation-stages.yml")["stages"] if s["stage"] == "Build")
+    for remote, name in ((False, "Build_Windows"), (True, "Test_MacOS")):
+        job = next(job for job in _macos_branch(build["jobs"], _MACOS_REMOTE, remote) if job.get("job") == name)
+        steps = job["steps"]
+        params = next(step["parameters"] for step in steps if step.get("template") == "build-template.yml")
+        assert params["runRecoveryAuthTests"] is True
+        assert params["includePythonLifecycleTests"] is True
+        assert params.get("remoteSql", False) is remote
+        assert all("maturin develop" not in step.get("script", step.get("pwsh", "")) for step in steps)
+
+    selector = "${{ if eq(parameters.runRecoveryAuthTests, true) }}"
+    steps = next(group[selector] for group in load_template("build-template.yml")["steps"] if selector in group)
+    run = next(step for step in steps if "run_recovery_auth_tests.py" in step.get("pwsh", ""))
+    pr_lifecycle = (
+        "${{ if and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(variables['Build.Reason'], 'PullRequest')) }}"
+    )
+    remote_lifecycle = (
+        "${{ elseif and(eq(parameters.includePythonLifecycleTests, true), "
+        "eq(parameters.remoteSql, true)) }}"
+    )
+    env = {"RUN_PLATFORM_LIFECYCLE_TESTS": "true", "LIFECYCLE_SQL_PASSWORD": "$(SQL_PASSWORD)"}
+    assert run[pr_lifecycle]["env"] == env
+    assert run[remote_lifecycle]["env"] == {**env, "LIFECYCLE_SQL_SERVER": "$(DB_HOST),$(DB_PORT)"}
+    assert "env" not in run
+    assert "env" not in run[_ELSE]
+    assert run["${{ if eq(parameters.osType, 'Windows') }}"] == {"timeoutInMinutes": 20}
+    assert "timeoutInMinutes" not in run
+    selector = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
+    publication = next(group for group in steps if selector in group)
+    assert steps.index(run) < steps.index(publication)
+    publish, = publication[selector]
+    assert publish["task"] == "PublishTestResults@2"
+    assert publish[_ELSE]["condition"] == _PR.replace("succeeded()", "succeededOrFailed()")
+    assert publish[_PYTHON_REMOTE]["condition"] == "succeededOrFailed()"
+    assert publish["inputs"] == {
+        "testResultsFormat": "JUnit",
+        "testResultsFiles": "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml",
+        "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
+        "failTaskOnFailedTests": True,
+        "failTaskOnMissingResultsFile": False,
+    }
+
+
 def test_obsolete_mssql_python_linux_build_is_removed():
     stages = load_template("validation-stages.yml")["stages"]
     stage = next(stage for stage in stages if stage["stage"] == "Build_mssql_python")
