@@ -66,6 +66,11 @@ pub const SQL_COPT_SS_INTEGRATED_SECURITY: SqlInteger = 1203;
 pub const SQL_COPT_SS_ENCRYPT: SqlInteger = 1223;
 pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
 
+// Read-only, post-connect views of the ConnectRetryCount / ConnectRetryInterval
+// keywords (msodbcsql.h: SQL_COPT_SS_BASE+34 / +35).
+pub const SQL_COPT_SS_CONNECT_RETRY_COUNT: SqlInteger = 1234;
+pub const SQL_COPT_SS_CONNECT_RETRY_INTERVAL: SqlInteger = 1235;
+
 // SQL_COPT_SS_ENCRYPT values. 0/1 are the historical off/on pair; 2 selects the
 // TDS 8.0 "strict" mode Driver 18 added. Measured: any other value is treated
 // as "on" rather than rejected.

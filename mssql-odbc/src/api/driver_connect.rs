@@ -19,7 +19,9 @@ use crate::api::txn::apply_post_connect_txn_settings;
 use crate::api::util::{copy_with_nul, write_if_some};
 use crate::error::{free_errors, post_sql_error};
 use crate::handles::DbcHandle;
-use crate::handles::dbc::{ConnectionIdentity, ConnectionState, DbcState, VendorConnOverrides};
+use crate::handles::dbc::{
+    ConnectRetrySettings, ConnectionIdentity, ConnectionState, DbcState, VendorConnOverrides,
+};
 use crate::handles::{HandleType, handle_from_raw};
 
 use mssql_tds::connection::client_context::{ClientContext, DriverVersion, IPAddressPreference};
@@ -454,6 +456,7 @@ fn do_connect(
     // failed attempt does not leave a reusable DBC requesting a size it never
     // actually established.
     let resolved_packet_size = u32::from(context.packet_size);
+    let configured_retry = (context.connect_retry_count, context.connect_retry_interval);
 
     // Connect via mssql-tds. The caller's DBC lock is still held across this
     // I/O, so other entry points block here rather than observing 'Connecting'.
@@ -517,6 +520,14 @@ fn do_connect(
     // slot; the negotiated value only resizes msodbcsql's own TDS buffer
     // (`TdsHlp.cpp: BATCHCTX::NewPacketSize`), a separate internal detail.
     state.effective_packet_size = Some(resolved_packet_size);
+    // msodbcsql reports the configured values, except that it zeroes the count
+    // when the server did not acknowledge session recovery (`sqlcconn.cpp:943`):
+    // such a session can never be recovered, which mssql-tds also enforces.
+    state.connect_retry = Some(ConnectRetrySettings::effective(
+        configured_retry.0,
+        configured_retry.1,
+        client.is_session_recovery_enabled(),
+    ));
     state.client = Some(client);
     state.connection_state = ConnectionState::Connected;
     debug!("SQLDriverConnectW: connected successfully");

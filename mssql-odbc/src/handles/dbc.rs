@@ -196,6 +196,48 @@ pub(crate) struct DbcState {
     /// `SQL_DATA_SOURCE_NAME`, `SQL_SERVER_NAME`, and `SQL_USER_NAME` without a
     /// round trip. Populated on a successful connect, cleared on disconnect.
     pub(crate) identity: ConnectionIdentity,
+    /// Idle connection resiliency settings in effect for the current session,
+    /// answering `SQL_COPT_SS_CONNECT_RETRY_COUNT` / `_INTERVAL`. `Some` exactly
+    /// while connected: populated on a successful connect, cleared on
+    /// disconnect, so `None` is the "not connected" (`08003`) answer.
+    pub(crate) connect_retry: Option<ConnectRetrySettings>,
+}
+
+/// Effective `ConnectRetryCount` / `ConnectRetryInterval` for a session,
+/// mirroring msodbcsql's `conninfo.bConnectRetryCount` /
+/// `bConnectRetryInterval` (`sqlsrv.h:714-715`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectRetrySettings {
+    /// The configured count, or `0` when the server did not acknowledge the
+    /// session-recovery feature extension and the session therefore cannot
+    /// be recovered (msodbcsql `sqlcconn.cpp:943`).
+    pub(crate) count: u8,
+    /// The configured interval in seconds. Not zeroed alongside `count`.
+    pub(crate) interval: u8,
+}
+
+impl ConnectRetrySettings {
+    /// Derives the effective settings from the values the login requested and
+    /// whether the server acknowledged session recovery.
+    ///
+    /// Both inputs are range-validated by the connection-string parser
+    /// (0-255, 1-60) or are the 1 / 10 defaults, so the narrowing to msodbcsql's
+    /// `BYTE` storage is lossless; it saturates rather than wraps regardless.
+    pub(crate) fn effective(
+        configured_count: u32,
+        configured_interval: u32,
+        recovery_acknowledged: bool,
+    ) -> Self {
+        let narrow = |v: u32| u8::try_from(v).unwrap_or(u8::MAX);
+        Self {
+            count: if recovery_acknowledged {
+                narrow(configured_count)
+            } else {
+                0
+            },
+            interval: narrow(configured_interval),
+        }
+    }
 }
 
 /// The parts of a connection's identity that `SQLGetInfo` reports back to the
@@ -241,6 +283,7 @@ impl std::fmt::Debug for DbcState {
             .field("current_catalog", &self.current_catalog)
             .field("stmt_query_timeout", &self.stmt_query_timeout)
             .field("identity", &self.identity)
+            .field("connect_retry", &self.connect_retry)
             .finish()
     }
 }
@@ -283,6 +326,7 @@ impl DbcHandle {
                 current_catalog: None,
                 stmt_query_timeout: 0,
                 identity: ConnectionIdentity::default(),
+                connect_retry: None,
             }),
         }
     }

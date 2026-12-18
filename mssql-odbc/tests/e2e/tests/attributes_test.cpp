@@ -2080,3 +2080,141 @@ TEST_F(AttributesTest, VendorAttributeGetReportsTheEffectiveSetting) {
     SQLDisconnect(encrypted);
     SQLFreeHandle(SQL_HANDLE_DBC, encrypted);
 }
+
+// ===========================================================================
+// Connection resiliency getters (SQL_COPT_SS_CONNECT_RETRY_*).
+//
+// Both are get-only and describe the live connection, so msodbcsql answers
+// 08003 without one (sqlcmisc.cpp). The value is written as a SQLSMALLINT, and
+// StringLength reports 2, whatever buffer length the caller passed. The count
+// is the `ConnectRetryCount` keyword (default 1) unless the server declined
+// session recovery, in which case it reads 0. The interval is the
+// `ConnectRetryInterval` keyword (default 10) either way.
+// ===========================================================================
+
+#define SQL_COPT_SS_CONNECT_RETRY_COUNT 1234
+#define SQL_COPT_SS_CONNECT_RETRY_INTERVAL 1235
+
+namespace {
+
+// Reads a retry attribute into a SQLULEN pre-filled with ones, so the caller
+// can see exactly how many bytes the driver wrote.
+SQLULEN GetRetryAttr(SQLHDBC dbc, SQLINTEGER attribute, SQLRETURN* rc,
+                     SQLINTEGER* written) {
+    SQLULEN value = ~static_cast<SQLULEN>(0);
+    *written = -1;
+    *rc = SQLGetConnectAttr(dbc, attribute, &value, sizeof(value), written);
+    return value;
+}
+
+constexpr SQLULEN kHighFill = ~static_cast<SQLULEN>(0xFFFF);
+
+}  // namespace
+
+// -------------------------------------------------------------------
+// Variation 63 - the retry getters report the keyword values (or the
+// defaults) as a 16-bit value with StringLength 2. Only the low two bytes of
+// a SQLULEN buffer change.
+// -------------------------------------------------------------------
+TEST_F(AttributesTest, ConnectRetryGettersReportTheKeywordValues) {
+    struct Case {
+        const char* keywords;
+        SQLULEN count;
+        SQLULEN interval;
+    };
+    const Case cases[] = {
+        {"", 1, 10},
+        {"ConnectRetryCount=3;ConnectRetryInterval=20;", 3, 20},
+        {"ConnectRetryCount=255;ConnectRetryInterval=60;", 255, 60},
+        {"ConnectRetryCount=0;ConnectRetryInterval=1;", 0, 1},
+    };
+
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.keywords);
+
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+        ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, c.keywords)))
+            << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+
+        SQLRETURN rc = SQL_ERROR;
+        SQLINTEGER written = 0;
+        const SQLULEN count =
+            GetRetryAttr(dbc, SQL_COPT_SS_CONNECT_RETRY_COUNT, &rc, &written);
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(2, written);
+        EXPECT_EQ(kHighFill, count & kHighFill) << "wrote past two bytes";
+        // Every server this suite targets acknowledges session recovery, so
+        // the count is not zeroed here.
+        EXPECT_EQ(c.count, count & 0xFFFF);
+
+        const SQLULEN interval =
+            GetRetryAttr(dbc, SQL_COPT_SS_CONNECT_RETRY_INTERVAL, &rc, &written);
+        EXPECT_EQ(SQL_SUCCESS, rc);
+        EXPECT_EQ(2, written);
+        EXPECT_EQ(kHighFill, interval & kHighFill) << "wrote past two bytes";
+        EXPECT_EQ(c.interval, interval & 0xFFFF);
+
+        SQLDisconnect(dbc);
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+}
+
+// -------------------------------------------------------------------
+// Variation 64 - without a live connection the getters fail with 08003, both
+// before the first connect and after SQLDisconnect on a reusable handle.
+// -------------------------------------------------------------------
+TEST_F(AttributesTest, ConnectRetryGettersRequireAConnection) {
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+
+    auto expect_not_connected = [&](const char* when) {
+        SCOPED_TRACE(when);
+        for (SQLINTEGER attribute : {SQL_COPT_SS_CONNECT_RETRY_COUNT,
+                                     SQL_COPT_SS_CONNECT_RETRY_INTERVAL}) {
+            SCOPED_TRACE(attribute);
+            SQLRETURN rc = SQL_SUCCESS;
+            SQLINTEGER written = 0;
+            GetRetryAttr(dbc, attribute, &rc, &written);
+            EXPECT_EQ(SQL_ERROR, rc);
+            EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "08003");
+        }
+    };
+
+    expect_not_connected("before connect");
+
+    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "ConnectRetryCount=2;")))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+    SQLRETURN rc = SQL_ERROR;
+    SQLINTEGER written = 0;
+    EXPECT_EQ(2u, GetRetryAttr(dbc, SQL_COPT_SS_CONNECT_RETRY_COUNT, &rc,
+                               &written) & 0xFFFF);
+    EXPECT_EQ(SQL_SUCCESS, rc);
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLDisconnect(dbc)));
+
+    expect_not_connected("after disconnect");
+
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}
+
+// -------------------------------------------------------------------
+// Variation 65 - the retry attributes are get-only. Setting either one on a
+// live connection fails with HY092; the keywords are the only way to
+// configure them. (Before connect the Driver Manager may cache driver-specific
+// attributes rather than forwarding them, so that case is unit-tested.)
+// -------------------------------------------------------------------
+TEST_F(AttributesTest, ConnectRetryAttributesAreNotSettable) {
+    SQLHDBC dbc = SQL_NULL_HDBC;
+    ASSERT_TRUE(SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env_, &dbc)));
+    ASSERT_TRUE(SQL_SUCCEEDED(ConnectWith(dbc, "")))
+        << ODBCTestUtils::GetDiagMessage(SQL_HANDLE_DBC, dbc);
+    for (SQLINTEGER attribute : {SQL_COPT_SS_CONNECT_RETRY_COUNT,
+                                 SQL_COPT_SS_CONNECT_RETRY_INTERVAL}) {
+        SCOPED_TRACE(attribute);
+        EXPECT_EQ(SQL_ERROR, SetVendorAttr(dbc, attribute, 5));
+        EXPECT_SQLSTATE(SQL_HANDLE_DBC, dbc, "HY092");
+    }
+
+    SQLDisconnect(dbc);
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+}

@@ -69,6 +69,8 @@ mssql-python, so `SQL_ATTR_CONNECTION_POOLING` is out of scope.
 | `SQL_COPT_SS_INTEGRATED_SECURITY` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_ENCRYPT` | ✅ | ✅ | attribute overrides keyword |
 | `SQL_COPT_SS_TRUST_SERVER_CERTIFICATE` | ✅ | ✅ | reports effective policy |
+| `SQL_COPT_SS_CONNECT_RETRY_COUNT` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected; 0 if the server declined session recovery |
+| `SQL_COPT_SS_CONNECT_RETRY_INTERVAL` | ✗ `HY092` | ✅ | AB#52141; `SQLSMALLINT`, `StringLength` 2; `08003` unless connected |
 
 The remaining recognized connection attributes are pending in S5b and return
 their measured not-implemented diagnostic; an unknown identifier returns `HY092`.
@@ -539,10 +541,13 @@ the value reported back through `SQLGetConnectAttr`, pinned by a unit test, so
 the two cannot drift.
 
 **Deliberately not routed:** `APPLICATION_INTENT`, `MULTISUBNET_FAILOVER`,
-`CONNECT_RETRY_COUNT`/`_INTERVAL`, `SERVER_SPN`, `AUTHENTICATION` and the rest of
-the vendor band have S1 sweep return codes but no *confirmed routing*. They are
+`SERVER_SPN`, `AUTHENTICATION` and the rest of the vendor band have S1 sweep
+return codes but no *confirmed routing*. They are
 left to S5b rather than wired up on the assumption that they behave like the
 three above — which the `CURRENT_CATALOG` contrast shows is not safe.
+`CONNECT_RETRY_COUNT`/`_INTERVAL` turned out not to route at all: msodbcsql
+treats both as get-only (`HY092` on set) and reports the live connection's
+values, so they shipped as getters under AB#52141 (§2).
 
 **Size:** M. **Depends on:** S1, S3.
 
@@ -555,7 +560,7 @@ three above — which the `CURRENT_CATALOG` contrast shows is not safe.
 **Scope**
 - **Route the remaining keyword-equivalent attributes (F5)**, each one measured
   first: `AUTHENTICATION`, `APPLICATION_INTENT`, `MULTISUBNET_FAILOVER`, `TNIR`,
-  `CONNECT_RETRY_COUNT`, `CONNECT_RETRY_INTERVAL`, `SERVER_SPN`,
+  `SERVER_SPN`,
   `FAILOVER_PARTNER`, `FAILOVER_PARTNER_SPN`, `ATTACHDBFILENAME`, `OLDPWD`.
 - **Read-only/diagnostic:** `SQL_COPT_SS_CLIENT_CONNECTION_ID`, `SQL_COPT_SS_SPID`,
   `SQL_COPT_SS_USER_DATA`.
