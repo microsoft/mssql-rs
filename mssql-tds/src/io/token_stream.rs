@@ -531,14 +531,19 @@ pub(crate) fn buffered_control_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
     Some((token, 1 + DONE_PAYLOAD_LEN))
 }
 
-/// [`buffered_control_token`], plus an INFO token held whole in `bytes`; see
-/// [`buffered_info_token`](crate::token::parsers::info_parser::buffered_info_token).
+/// [`buffered_control_token`], plus an INFO or RETURNVALUE token held whole in
+/// `bytes`; see [`buffered_info_token`](crate::token::parsers::info_parser::buffered_info_token)
+/// and [`buffered_return_value_token`](crate::token::parsers::returnvalue_parser::buffered_return_value_token).
 pub(crate) fn buffered_tail_token(bytes: &[u8]) -> Option<(Tokens, usize)> {
-    if let Some((&kind, payload)) = bytes.split_first()
-        && kind == TokenType::Info as u8
-    {
+    let (&kind, payload) = bytes.split_first()?;
+    if kind == TokenType::Info as u8 {
         let (token, length) = crate::token::parsers::info_parser::buffered_info_token(payload)?;
         return Some((Tokens::Info(token), 1 + length));
+    }
+    if kind == TokenType::ReturnValue as u8 {
+        let (token, length) =
+            crate::token::parsers::returnvalue_parser::buffered_return_value_token(payload)?;
+        return Some((Tokens::ReturnValue(token), 1 + length));
     }
     buffered_control_token(bytes)
 }
