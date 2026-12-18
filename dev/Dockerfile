@@ -1,5 +1,5 @@
-# Use Ubuntu 22.04 as the base image
-FROM mcr.microsoft.com/mirror/docker/library/ubuntu:22.04
+# Use Ubuntu 24.04 as the base image (system Python 3.12)
+FROM mcr.microsoft.com/mirror/docker/library/ubuntu:24.04
 
 
 # Define a build-time argument for the Rust version
@@ -23,8 +23,8 @@ RUN apt update && apt install -y \
     lsb-release \
     python-is-python3 \
     sudo \
-    python3.10-venv \
-    pip \
+    python3-venv \
+    python3-pip \
     && wget -q https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb \
     && dpkg -i packages-microsoft-prod.deb \
     && apt update \

@@ -1,7 +1,7 @@
 # Python wheel build containers
 
 Linux wheels are built in PyPA-based manylinux and musllinux containers for
-x64 and ARM64. Each build produces one `cp310-abi3` wheel, not one wheel per
+x64 and ARM64. Each build produces one `cp311-abi3` wheel, not one wheel per
 Python minor version. Windows x64/ARM64 and macOS universal2 wheels are built
 natively. See the [release guide](../docs/release-management.md#wheel-matrix-9-wheels)
 for the complete wheel matrix and platform requirements.
@@ -86,8 +86,8 @@ login and the remaining release steps.
 
 ## Stable ABI floor
 
-To change the CPython 3.10 stable ABI floor, update PyO3's `abi3-py310` feature
-and all `cp310-abi3` wheel selection and validation logic together. `abi3` does
+To change the CPython 3.11 stable ABI floor, update PyO3's `abi3-py311` feature
+and all `cp311-abi3` wheel selection and validation logic together. `abi3` does
 not support free-threaded CPython.
 
 ## References

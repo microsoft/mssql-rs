@@ -141,7 +141,7 @@ if [ "$RUN_MSSQL_PYTHON" = true ]; then
         apt-get update
         apt-get install -y cmake
         if ! dpkg -l 2>/dev/null | grep -q msodbcsql18; then
-            curl -sSL -O https://packages.microsoft.com/config/ubuntu/22.04/packages-microsoft-prod.deb
+            curl -sSL -O "https://packages.microsoft.com/config/ubuntu/$(. /etc/os-release && echo "$VERSION_ID")/packages-microsoft-prod.deb"
             dpkg -i packages-microsoft-prod.deb || true
             rm packages-microsoft-prod.deb
             apt-get update

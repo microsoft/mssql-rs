@@ -31,7 +31,7 @@ _SPEC.loader.exec_module(wheel_install)
 
 
 def write_wheel(path: Path, name: str = "mssql_python_rs") -> Path:
-    wheel = path / "mssql_python_rs-0.1.0-cp310-abi3-win_amd64.whl"
+    wheel = path / "mssql_python_rs-0.1.0-cp311-abi3-win_amd64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr(
             "mssql_python_rs-0.1.0.dist-info/METADATA",
@@ -62,7 +62,7 @@ def test_linux_installs_use_mirrored_consumer_images() -> None:
 def test_linux_installs_cover_release_matrix() -> None:
     """The Linux install-test matrix must track the same canonical sources as
     the Windows/macOS side, not restate its own literals. The wheel is a
-    single stable-ABI (cp310-abi3) build per platform, so there is no
+    single stable-ABI (cp311-abi3) build per platform, so there is no
     per-version wheel-tag list left in verify-python-wheels.ps1; instead, tie
     the Linux interpreter list to the install template's own `pythonVersions`
     default - the same source that already gates Windows/macOS - so all
@@ -117,7 +117,7 @@ def test_select_driver_uses_native_slice_for_universal2(
 
     driver = wheel_install.select_driver(
         Distribution(),
-        "mssql_python_rs-0.1.0-cp310-abi3-macosx_15_0_universal2.whl",
+        "mssql_python_rs-0.1.0-cp311-abi3-macosx_15_0_universal2.whl",
     )
 
     assert driver.parts[-3:] == ("arm64", "lib", "mssqlodbc.dylib")
@@ -127,27 +127,27 @@ def test_select_driver_uses_native_slice_for_universal2(
     ("wheel_name", "expected"),
     [
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-win_amd64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-win_amd64.whl",
             "mssql_py_core/libs/windows/x64/mssqlodbc.dll",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-win_arm64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-win_arm64.whl",
             "mssql_py_core/libs/windows/arm64/mssqlodbc.dll",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl",
             "mssql_py_core/libs/linux/glibc/x86_64/lib/mssqlodbc.so",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-manylinux_2_28_aarch64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-manylinux_2_28_aarch64.whl",
             "mssql_py_core/libs/linux/glibc/arm64/lib/mssqlodbc.so",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-musllinux_1_2_x86_64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-musllinux_1_2_x86_64.whl",
             "mssql_py_core/libs/linux/musl/x86_64/lib/mssqlodbc.so",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-musllinux_1_2_aarch64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-musllinux_1_2_aarch64.whl",
             "mssql_py_core/libs/linux/musl/arm64/lib/mssqlodbc.so",
         ),
     ],
@@ -162,11 +162,11 @@ def test_expected_driver_path_matches_consumer_resolver(
     ("wheel_name", "wrong_path"),
     [
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-manylinux_2_34_x86_64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl",
             "mssql_py_core/libs/linux/glibc/arm64/lib/mssqlodbc.so",
         ),
         (
-            "mssql_python_rs-0.1.0-cp310-abi3-win_amd64.whl",
+            "mssql_python_rs-0.1.0-cp311-abi3-win_amd64.whl",
             "mssql_py_core/libs/windows/arm64/mssqlodbc.dll",
         ),
     ],
@@ -345,7 +345,7 @@ def test_verify_install_rejects_module_outside_distribution(
     monkeypatch.setitem(sys.modules, "mssql_py_core", module)
 
     with pytest.raises(RuntimeError, match="outside the installed distribution"):
-        wheel_install.verify_install("0.1.0", "package-0.1-cp310-abi3-win_amd64.whl")
+        wheel_install.verify_install("0.1.0", "package-0.1-cp311-abi3-win_amd64.whl")
 
 
 def test_install_verification_uses_isolated_python(

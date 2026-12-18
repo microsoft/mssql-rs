@@ -23,7 +23,7 @@ this package supplies its native components:
 
 ## Platforms
 
-Prebuilt wheels for CPython 3.10+:
+Prebuilt wheels for CPython 3.11+:
 
 - **Windows** — x64, and ARM64 (CPython 3.11+)
 - **macOS 15+** — universal2 (x86_64 + arm64)
