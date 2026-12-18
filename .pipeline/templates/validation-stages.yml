@@ -175,7 +175,8 @@ stages:
       jobCondition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'))
   - ${{ if eq(parameters.macOSRemoteSql, true) }}:
     # ACES macOS agents cannot run Colima, so Test_MacOS reaches this host
-    # through the P2S VPN. The lifetime covers ACES queueing plus the build.
+    # through the P2S VPN. Allow 90 minutes for the CSR, 180 for the Mac job
+    # and 5 for release propagation. The outer timeout also allows for setup.
     - template: sql-host-template.yml
       parameters:
         poolName: ${{ parameters.poolName }}
@@ -185,13 +186,15 @@ stages:
           - job: Test_MacOS.__default
             sentinel: test_macos
         sqlImageTag: ${{ parameters.sqlImageTag }}
-        maxLifetimeMinutes: 230
+        maxLifetimeMinutes: 275
+        jobTimeoutMinutes: 300
         forceEncryption: false
     - template: vpn-signer-template.yml
       parameters:
         clientId: test_macos
         consumerSentinel: test_macos
         consumerJob: Test_MacOS.__default
+        jobTimeoutMinutes: 300
         poolName: ${{ parameters.poolName }}
         poolImageOverride: imageOverride -equals ${{ parameters.linuxImage }}
         serviceConnection: ${{ parameters.vpnSignerServiceConnection }}
@@ -952,7 +955,8 @@ stages:
           - job: Build_mssql_python_MacOS.__default
             sentinel: py_macos
         sqlImageTag: ${{ parameters.sqlImageTag }}
-        maxLifetimeMinutes: 200
+        # 90 minutes for the CSR, 120 for the Mac job and 5 for release.
+        maxLifetimeMinutes: 215
         forceEncryption: false
     - template: vpn-signer-template.yml
       parameters:

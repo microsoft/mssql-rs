@@ -1682,6 +1682,42 @@ def test_aces_vpn_is_not_selected_for_pr_or_public_validation():
     assert stage_parameters("validation-pipeline-ci.yml")["macOSRemoteSql"] is True
 
 
+@pytest.mark.parametrize("stage_name", ["Build", "Build_mssql_python"])
+def test_aces_macos_producers_cover_queue_and_job_budgets(stage_name):
+    stages = load_template("validation-stages.yml")["stages"]
+    stage = next(stage for stage in stages if stage["stage"] == stage_name)
+    jobs = _macos_branch(stage["jobs"], _MACOS_REMOTE, True)
+    signer = next(job["parameters"] for job in jobs if job.get("template") == "vpn-signer-template.yml")
+    consumer = next(job for job in jobs if job.get("job") == signer["consumerJob"].split(".")[0])
+    host = next(job["parameters"] for job in jobs
+                if job.get("template") == "sql-host-template.yml"
+                and any(peer["job"] == signer["consumerJob"] for peer in job["parameters"]["expectedConsumers"]))
+    def job_timeout(template, passed_parameters):
+        [job] = template["jobs"]
+        timeout = job["timeoutInMinutes"]
+        if isinstance(timeout, int):
+            return timeout
+        name = re.fullmatch(r"\$\{\{ parameters\.(\w+) \}\}", timeout)[1]
+        default = next(p["default"] for p in template["parameters"] if p["name"] == name)
+        return passed_parameters.get(name, default)
+
+    sql_template = load_template("sql-host-template.yml")
+    signer_template = load_template("vpn-signer-template.yml")
+    [signer_job] = signer_template["jobs"]
+    wait = next(step for step in signer_job["steps"] if step.get("displayName") == "Wait for VPN CSR")
+    watch = next(step for step in signer_job["steps"] if step.get("displayName") == "Wait for the macOS job")
+    signer_script = (_ROOT / ".pipeline" / "scripts" / "vpn" / "sign-csr.sh").read_text(encoding="utf-8")
+    default_csr_wait = re.search(r"\$\{CSR_WAIT_SECONDS:-(\d+)\}", signer_script)[1]
+    queue_seconds = int(wait["env"].get("CSR_WAIT_SECONDS", default_csr_wait))
+    assert queue_seconds == 90 * 60
+
+    consumer_minutes = consumer["timeoutInMinutes"]
+    assert host["maxLifetimeMinutes"] * 60 >= queue_seconds + (consumer_minutes + 5) * 60
+    assert job_timeout(sql_template, host) >= host["maxLifetimeMinutes"] + 20
+    assert int(watch["env"]["MAX_LIFETIME_MINUTES"]) >= consumer_minutes + 5
+    assert job_timeout(signer_template, signer) * 60 >= queue_seconds + (consumer_minutes + 20) * 60
+
+
 @pytest.mark.parametrize(
     "template",
     ["test-mssql-python-macos-template.yml", "test-mssql-python-odbc-template.yml"],

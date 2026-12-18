@@ -49,6 +49,8 @@ When removing one artifact producer, ask which tests also cover the remaining pr
 
 On failed-job retries, a peer that already succeeded may not run again or publish artifacts for the new attempt. Ask whether each wait can recognize that retained success before it times out. Test a retry where only the waiting job reruns and one where the publisher also reruns; never treat missing timeline data as proof that the publisher is done.
 
+When a producer and consumer queue independently, can the producer expire while the consumer is still within its supported queue and run budgets? Test each lane's actual template values: the producer lifetime must cover both budgets plus release time, its job timeout must allow setup and cleanup, and a watcher that starts later must cover the consumer time still remaining.
+
 When setup runs a process as a different user, ask whether teardown can read its control files with the job's permissions and verify termination independently of the signal's exit status. Test unreadable and malformed control files, a process that exits after signaling, and one that survives the bounded wait. A failure must not skip unrelated cleanup.
 
 Do not signal a persisted PID without checking that it still identifies the process started by this job. Test PID reuse before the first signal and between graceful and forced termination. Before mounting a downloaded disk image or running its tools, verify a pinned digest from the publisher; test that a mismatched download cannot reach the mount.
