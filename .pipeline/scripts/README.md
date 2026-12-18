@@ -85,7 +85,9 @@ previous attempt's XML in the merge.
 `Coverage_Comment` job: diff coverage from diff-cover against the merge commit's
 first parent, overall coverage and the lowest-covered files. It edits its own
 earlier comment, found by a hidden marker, and skips posting when a newer build
-already wrote it or the PR head has moved past the build's commit.
+already wrote it or the PR head has moved past the build's commit. The job loads
+the script and its requirements from the target branch; only when the target
+branch lacks them does it fall back to the PR's own copy, with a warning.
 
 ### Windows Python certificate bootstrap
 

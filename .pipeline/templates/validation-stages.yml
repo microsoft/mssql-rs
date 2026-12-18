@@ -1581,8 +1581,10 @@ stages:
             artifactName: 'CoberturaCoverage_$(mergedCoverageAttempt)'
             targetPath: '$(Pipeline.Workspace)/coverage'
         # The comment script and its requirements come from the target branch
-        # (HEAD^1), not the PR. Python runs isolated (-I) so it cannot load
-        # modules planted in the checkout.
+        # (HEAD^1), not the PR. Until the target branch has them, they come
+        # from the PR head (HEAD^2) so the PR that adds them still gets a
+        # comment; fork builds only get a read-only token. Python runs
+        # isolated (-I) so it cannot load modules planted in the checkout.
         - bash: |
             set -euo pipefail
             config_status=0
@@ -1594,9 +1596,19 @@ stages:
             fi
             tools="$(Agent.TempDirectory)/coverage-comment"
             mkdir -p "$tools"
-            for file in coverage-comment.py coverage-comment-requirements.txt; do
-              if ! git show "HEAD^1:.pipeline/scripts/$file" > "$tools/$file"; then
-                echo "##vso[task.logissue type=warning]The target branch has no .pipeline/scripts/$file; skipping the coverage comment"
+            files="coverage-comment.py coverage-comment-requirements.txt"
+            source=HEAD^1
+            for file in $files; do
+              if ! git cat-file -e "HEAD^1:.pipeline/scripts/$file" 2>/dev/null; then
+                source=HEAD^2
+              fi
+            done
+            if [ "$source" = HEAD^2 ]; then
+              echo "##vso[task.logissue type=warning]The target branch has no coverage comment script; using the PR's own copy"
+            fi
+            for file in $files; do
+              if ! git show "$source:.pipeline/scripts/$file" > "$tools/$file"; then
+                echo "##vso[task.logissue type=warning]$source has no .pipeline/scripts/$file; skipping the coverage comment"
                 exit 0
               fi
             done
