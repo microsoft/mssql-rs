@@ -263,7 +263,9 @@ recovery and one permits one attempt. `connect_retry_interval` applies between
 attempts, not before the first. Recovery is a pre-send check on an eligible idle
 session; it never replays an interrupted statement, result fetch or commit.
 Recovery and the subsequent request share the command timeout. Without one,
-recovery uses the connection timeout.
+recovery uses the connection timeout. If that budget expires before or during
+an attempt, or the next retry interval cannot fit, recovery returns
+`Error::TimeoutError` rather than `Error::SessionRecoveryFailed`.
 
 By default the pre-send check polls the socket before every request. A nonzero
 `ClientContext::liveness_check_interval` skips the poll while the last complete
@@ -286,6 +288,18 @@ Recovery uses the same transient-error classification as initial connection
 opening. Cancellation and permanent login, TLS or configuration errors propagate
 without further retries or retry-exhaustion wrapping. Successful recovery invalidates
 session-bound prepared handles and restores only protocol-supported state.
+
+Exhausting transient retries returns `Error::SessionRecoveryFailed`. A later
+command can try again. In contrast, if a replacement login does not acknowledge
+recovery or changes the TDS version, server major version, encryption level or
+MARS setting, the client rejects it permanently. `is_session_recovery_enabled()`
+then returns `false`. Subsequent commands that would attempt recovery return
+`Error::SessionRecoveryDisabled` without another login. Open a new connection.
+
+Code matching `Error::ReconnectionValidationFailed(message)` must now match
+`Error::ReconnectionValidationFailed { kind, message }` and handle the new
+`Error::SessionRecoveryDisabled` variant. Use `mssql_tds::error::ReconnectionValidationKind`
+to identify the first failed check without parsing the message.
 
 Pool-owned initialization, reset and return cleanup do not reconnect instead of
 validating the existing session. A dead session or missing reset acknowledgement

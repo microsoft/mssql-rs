@@ -1117,6 +1117,18 @@ pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether SQL Server reads each write to this stream on its own: a TLS
+    /// record, or a message on one of its named pipes, which are message-type.
+    /// Each must hold whole `[MC-SMP]` frames of at most one packet plus its SMP
+    /// header in total, so an SMP driver never merges frames into one write on
+    /// such a stream (`[MC-SMP] 2.1`).
+    ///
+    /// No default: a stream wrapping another must forward to it, since a
+    /// default of `false` would misreport `TlsOverTdsStream` as non-delimiting
+    /// after a login-only TLS handshake leaves it wrapping a message-type named
+    /// pipe.
+    fn delimits_writes(&self) -> bool;
 }
 
 impl Stream for TcpStream {
@@ -1145,6 +1157,10 @@ impl Stream for TcpStream {
             Ok(_) => false,
         }
     }
+
+    fn delimits_writes(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for Box<dyn Stream> {
@@ -1166,6 +1182,10 @@ impl Stream for Box<dyn Stream> {
 
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         (**self).channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        (**self).delimits_writes()
     }
 }
 
@@ -1270,6 +1290,10 @@ impl Stream for SharedStream {
     /// Exposes the physical stream's TLS channel binding for authentication.
     fn channel_binding_token(&self) -> Option<Vec<u8>> {
         self.lock().channel_binding_token()
+    }
+
+    fn delimits_writes(&self) -> bool {
+        self.lock().delimits_writes()
     }
 }
 
@@ -2475,7 +2499,12 @@ impl NetworkTransport {
     async fn discard_paused_plp(&mut self, mut plp_state: PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, &mut plp_state, &mut buffer).await?;
+            let read = read_active_plp_bytes_internal(
+                self,
+                &mut plp_state,
+                &mut ReadBuf::new(&mut buffer),
+            )
+            .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding a PLP value".to_string(),
@@ -2492,7 +2521,9 @@ impl NetworkTransport {
     async fn discard_active_plp(&mut self, plp_state: &mut PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, plp_state, &mut buffer).await?;
+            let read =
+                read_active_plp_bytes_internal(self, plp_state, &mut ReadBuf::new(&mut buffer))
+                    .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding an active PLP value"
@@ -3312,7 +3343,7 @@ impl NetworkTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         loop {
             if let Some((used, written)) = plp_state
@@ -3756,7 +3787,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
         let attention_stream = self.stream.as_ref().cloned();
@@ -3904,7 +3935,7 @@ impl TdsTokenStreamReader for NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         NetworkTransport::read_active_plp_bytes(
             self,
@@ -4612,6 +4643,10 @@ pub(crate) mod tests {
         fn tls_handshake_completed(&mut self) {
             // No-op for duplex streams
         }
+
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     pub(crate) fn create_readable_network_transport(
@@ -4674,6 +4709,9 @@ pub(crate) mod tests {
     impl Stream for ErroringStream {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     struct HookTrackingStream {
@@ -4767,6 +4805,10 @@ pub(crate) mod tests {
         fn channel_binding_token(&self) -> Option<Vec<u8>> {
             Some(vec![1, 2, 3])
         }
+
+        fn delimits_writes(&self) -> bool {
+            self.inner.delimits_writes()
+        }
     }
 
     #[tokio::test]
@@ -4806,6 +4848,80 @@ pub(crate) mod tests {
                 if message.contains("still holds it")
         ));
         drop(outstanding.into_inner().unwrap());
+    }
+
+    /// A stream that only answers whether its writes are delimited.
+    struct Delimiting(bool);
+
+    impl AsyncRead for Delimiting {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Delimiting {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for Delimiting {
+        fn tls_handshake_starting(&mut self) {}
+        fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// Whether SQL Server reads each write on its own belongs to the physical
+    /// stream, so each wrapper the transport can hold reports its inner stream's
+    /// answer, both ways. `TlsOverTdsStream` is what login-only TLS leaves
+    /// around a named pipe (`[MC-SMP] 2.1`).
+    #[test]
+    fn every_stream_wrapper_reports_whether_its_inner_stream_delimits_writes() {
+        use crate::connection::transport::ssl_handler::TlsOverTdsStream;
+
+        for delimits in [true, false] {
+            let leaf = || -> Box<dyn Stream> { Box::new(Delimiting(delimits)) };
+            let (_handle, extractable) = extractable_stream::ExtractableStreamHandle::new(leaf());
+            let wrappers: [(&str, Box<dyn Stream>); 4] = [
+                ("Box<dyn Stream>", leaf()),
+                ("SharedStream", Box::new(SharedStream::new(leaf()))),
+                ("TlsOverTdsStream", Box::new(TlsOverTdsStream::new(leaf()))),
+                ("ExtractableStream", Box::new(extractable)),
+            ];
+            for (wrapper, stream) in &wrappers {
+                assert_eq!(
+                    stream.delimits_writes(),
+                    delimits,
+                    "{wrapper} over a stream whose writes are delimited: {delimits}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_stream_does_not_delimit_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, _server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        assert!(!client.unwrap().delimits_writes());
     }
 
     #[tokio::test]
@@ -5277,20 +5393,24 @@ pub(crate) mod tests {
             },
             plp_stream: stream.unwrap(),
         };
-        let mut out = vec![0; 1300];
+        let mut storage = vec![std::mem::MaybeUninit::uninit(); 1301];
+        let mut out = ReadBuf::uninit(&mut storage);
+        out.put_slice(&[42]);
 
         assert!(matches!(
             transport.try_read_buffered_plp(&mut plp_state, &mut out),
             Ok(None)
         ));
+        assert_eq!(out.filled(), &[42]);
         assert_eq!(
             transport
                 .read_active_plp_bytes(&mut plp_state, None, None, &mut out)
                 .await
                 .unwrap(),
-            out.len()
+            1300
         );
-        assert!(out.iter().all(|byte| *byte == 0xAB));
+        assert_eq!(out.filled()[0], 42);
+        assert_eq!(out.filled()[1..], [0xAB; 1300]);
     }
 
     #[tokio::test]
@@ -8418,7 +8538,8 @@ pub(crate) mod tests {
             transport_responding_after_attention(Vec::new(), completion_packet).await;
         let parent = CancelHandle::new();
         let child = parent.child_handle();
-        let mut out = [0_u8; 1];
+        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+        let mut out = ReadBuf::uninit(&mut storage);
 
         let result = {
             let mut read = std::pin::pin!(transport.read_active_plp_bytes(

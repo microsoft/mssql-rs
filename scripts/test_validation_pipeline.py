@@ -2502,7 +2502,6 @@ def test_mssql_python_odbc_job_deselects_only_timing_flaky_tests():
     params = {p["name"]: p["default"] for p in template["parameters"]}
     assert params["pytestDeselect"] == [
         "tests/test_021_concurrent_connection_perf.py::test_concurrent_connection_gil_release",
-        "tests/test_004_cursor_arrow.py::test_arrow_reader_cancel_from_other_thread",
     ]
     step = next(
         step for step in template["steps"]
@@ -2782,32 +2781,14 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     build = next(stage for stage in stages if stage["stage"] == "Build")
     jobs = {job.get("job"): job for job in build["jobs"]}
 
-    windows = jobs["Build_Windows"]["steps"]
-    step = next(
-        item for item in windows
-        if item.get("displayName") == "Run Python lifecycle tests (Windows)"
-    )
-    assert "tests/run_platform_lifecycle_tests.py" in step["pwsh"]
-    assert step["condition"] == _PR
-    assert step["timeoutInMinutes"] == 20
-    assert step["env"] == {
-        "SQL_SERVER": "localhost,1433",
-        "SQL_DATABASE": "master",
-        "DB_USERNAME": "sa",
-        "SQL_PASSWORD": "$(SQL_PASSWORD)",
-        "TRUST_SERVER_CERTIFICATE": "true",
-    }
-    windows_publish = next(
-        item for item in windows
-        if item.get("displayName") == "Publish Python lifecycle test results (Windows)"
-    )
-    assert windows.index(step) < windows.index(windows_publish)
-
-    macos = jobs["Test_MacOS"]["steps"]
-    template = next(item for item in macos if item.get("template") == "build-template.yml")
-    assert template["parameters"]["runRecoveryAuthTests"] is True
-    assert template["parameters"]["includePythonLifecycleTests"] is True
-    assert all("maturin develop" not in item.get("script", "") for item in macos)
+    for job in ("Build_Windows", "Test_MacOS"):
+        steps = jobs[job]["steps"]
+        template = next(item for item in steps if item.get("template") == "build-template.yml")
+        assert template["parameters"]["runRecoveryAuthTests"] is True
+        assert template["parameters"]["includePythonLifecycleTests"] is True
+        assert all(
+            "maturin develop" not in item.get("script", item.get("pwsh", "")) for item in steps
+        )
     recovery = next(
         group["${{ if eq(parameters.runRecoveryAuthTests, true) }}"]
         for group in load_template("build-template.yml")["steps"]
@@ -2824,25 +2805,25 @@ def test_windows_and_macos_run_python_lifecycle_tests():
     }
     assert "env" not in combined
     assert "env" not in combined["${{ else }}"]
+    assert combined["${{ if eq(parameters.osType, 'Windows') }}"] == {"timeoutInMinutes": 20}
+    assert "timeoutInMinutes" not in combined
     lifecycle_publish = "${{ if eq(parameters.includePythonLifecycleTests, true) }}"
     publish_step = next(item for item in recovery if lifecycle_publish in item)
     assert recovery.index(combined) < recovery.index(publish_step)
-    macos_publish, = publish_step[lifecycle_publish]
-
-    for publish in (windows_publish, macos_publish):
-        assert publish["task"] == "PublishTestResults@2"
-        assert publish["condition"] == (
-            "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
-        )
-        assert publish["inputs"] == {
-            "testResultsFormat": "JUnit",
-            "testResultsFiles": (
-                "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml"
-            ),
-            "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
-            "failTaskOnFailedTests": True,
-            "failTaskOnMissingResultsFile": False,
-        }
+    publish, = publish_step[lifecycle_publish]
+    assert publish["task"] == "PublishTestResults@2"
+    assert publish["condition"] == (
+        "and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'))"
+    )
+    assert publish["inputs"] == {
+        "testResultsFormat": "JUnit",
+        "testResultsFiles": (
+            "$(Build.SourcesDirectory)/mssql-py-core/pytest-platform-lifecycle-results.xml"
+        ),
+        "testRunTitle": "$(System.PhaseName)-PythonLifecycle",
+        "failTaskOnFailedTests": True,
+        "failTaskOnMissingResultsFile": False,
+    }
 
     runner_path = _ROOT / "mssql-py-core" / "tests" / "run_platform_lifecycle_tests.py"
     runner_spec = importlib.util.spec_from_file_location("platform_lifecycle_runner", runner_path)

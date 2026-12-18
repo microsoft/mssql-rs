@@ -204,6 +204,21 @@ impl std::fmt::Display for VectorOperation {
     }
 }
 
+/// The first property that prevented adoption of a replacement session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconnectionValidationKind {
+    /// The server did not acknowledge session recovery on the new login.
+    NotAcknowledged,
+    /// The negotiated TDS version changed.
+    TdsVersion,
+    /// The server's major version changed.
+    ServerMajorVersion,
+    /// The negotiated encryption level changed.
+    Encryption,
+    /// Multiple Active Result Sets support changed.
+    Mars,
+}
+
 /// All errors produced by the TDS client.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -407,8 +422,17 @@ pub enum Error {
     SessionNotRecoverable(String),
 
     /// Reconnected server properties don't match original.
-    #[error("Reconnection validation failed: {0}")]
-    ReconnectionValidationFailed(String),
+    #[error("Reconnection validation failed: {message}")]
+    ReconnectionValidationFailed {
+        /// The property that failed validation.
+        kind: ReconnectionValidationKind,
+        /// Details of the mismatch, including original and replacement values when available.
+        message: String,
+    },
+
+    /// An earlier replacement login failed validation; no further login is attempted.
+    #[error("Session recovery disabled after a previous reconnection validation failure")]
+    SessionRecoveryDisabled,
 
     /// Cryptographic failure in the Always Encrypted column-encryption data path.
     #[error("Column encryption error: {0}")]

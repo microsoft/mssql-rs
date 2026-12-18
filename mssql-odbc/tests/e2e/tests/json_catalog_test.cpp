@@ -258,16 +258,14 @@ ODBC_TEST_F_MODES(JsonCatalogLiveTest, TypeInfoEqualsServerRowsForJsonAllTypesAn
     }
 }
 
-// Both drivers leave VECTOR off by default, so default catalogs use the legacy
-// procedures and omit native JSON rows.
-ODBC_TEST_F_MODES(JsonCatalogDefaultLiveTest, DefaultsUseTheLegacyCatalogProcedures,
+// sqlcdd.cpp::UseKauaiCatalogProcedures also selects modern catalogs for JSON.
+ODBC_TEST_F_MODES(JsonCatalogDefaultLiveTest, DefaultsUseModernCatalogsWhenJsonIsAcknowledged,
                   kCatalogModes) {
-    const std::string suffix = "100";
+    const std::string suffix = "170";
     Rows expected;
     ASSERT_NO_FATAL_FAILURE(ServerRows("EXEC sys.sp_columns_" + suffix +
         " @table_name=N'" + table_ + "', @table_owner=N'dbo', @ODBCVer=3", expected));
-    // The legacy procedure omits the two native JSON columns.
-    ASSERT_EQ(4u, expected.size());
+    ASSERT_EQ(6u, expected.size());
     ASSERT_SQL_OK(SQLColumnsA(stmt_, nullptr, 0,
         reinterpret_cast<SQLCHAR*>(const_cast<char*>("dbo")), SQL_NTS,
         reinterpret_cast<SQLCHAR*>(table_.data()), SQL_NTS, nullptr, 0),
@@ -284,7 +282,9 @@ ODBC_TEST_F_MODES(JsonCatalogDefaultLiveTest, DefaultsUseTheLegacyCatalogProcedu
     actual.clear();
     ASSERT_NO_FATAL_FAILURE(ReadRows(stmt_, actual));
     EXPECT_EQ(expected, actual);
-    EXPECT_EQ(0u, actual.size());
+    ASSERT_EQ(1u, actual.size());
+    EXPECT_EQ(Cell(u"json"), actual[0][0]);
+    EXPECT_EQ(Cell(u"-157"), actual[0][1]);
     std::cout << "Default SQLGetTypeInfo(SQL_SS_JSON) rows=" << actual.size()
               << ", expected procedure sp_datatype_info_" << suffix << std::endl;
 }

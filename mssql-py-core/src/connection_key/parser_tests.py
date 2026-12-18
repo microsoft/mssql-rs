@@ -3,6 +3,7 @@
 
 """Real consumer parsing exercised inside the Rust unit-test executable."""
 
+from importlib.metadata import version
 from unittest import TestCase
 
 from mssql_python.async_query._connection_context import build_async_connection_context
@@ -168,8 +169,20 @@ def verify_pool_keys(same_key):
     ):
         with check.assertRaises((ConnectionStringParseError, ValueError)):
             build_async_connection_context(_connection_string(invalid), 15)
-    with check.assertRaises(NotSupportedError):
-        _context("Authentication", "ActiveDirectoryDefault")
+    # 1.20 added direct async Entra auth, not pooling for ambient credentials.
+    consumer_release = tuple(map(int, version("mssql-python").split(".")[:2]))
+    if consumer_release < (1, 20):
+        with check.assertRaises(NotSupportedError):
+            _context("Authentication", "ActiveDirectoryDefault")
+    else:
+        entra = build_async_connection_context(
+            "Server=tcp:localhost,1433;Authentication=ActiveDirectoryDefault", 15
+        )
+        check.assertEqual(entra["authentication"], "ActiveDirectoryDefault")
+        with check.assertRaisesRegex(
+            ValueError, "^Invalid or unsupported pooled connection options$"
+        ):
+            same_key(baseline, entra)
     with check.assertRaises(ValueError):
         same_key(baseline, _context("Trusted_Connection", "Yes"))
     for requested, effective in (("0", "8000"), ("1", "512"), ("32769", "32768")):
@@ -193,9 +206,8 @@ def verify_managed_identity_pool_keys(same_key):
     check = TestCase()
     parser = _ConnectionStringParser(validate_keywords=True)
 
-    # Released mssql-python (v1.19.0) still rejects non-SqlPassword auth in
-    # build_async_connection_context, so adapt with the helper it delegates to.
-    # Switch to the async builder once a release supports managed identity.
+    # Use the shared adapter so this key check also runs on pre-1.20 consumers,
+    # whose async context builder rejects managed identity.
     def adapt(value):
         return helpers.connstr_to_pycore_params(parser._parse(value), strict=True)
 

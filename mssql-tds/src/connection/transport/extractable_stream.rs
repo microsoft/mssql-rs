@@ -167,6 +167,14 @@ impl Stream for ExtractableStream {
             .and_then(|guard| guard.as_ref().map(|stream| stream.is_connection_dead()))
             .unwrap_or(true)
     }
+
+    fn delimits_writes(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|stream| stream.delimits_writes()))
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -184,16 +192,23 @@ mod tests {
         handshake_started: Arc<AtomicBool>,
         /// Flag to track if `tls_handshake_completed()` was called.
         handshake_completed: Arc<AtomicBool>,
+        /// Value reported by `Stream::delimits_writes()`.
+        delimits: bool,
     }
 
     impl MockStream {
         fn new() -> (Self, tokio::io::DuplexStream) {
+            Self::with_delimits(false)
+        }
+
+        fn with_delimits(delimits: bool) -> (Self, tokio::io::DuplexStream) {
             let (client, server) = duplex(1024);
             (
                 MockStream {
                     inner: client,
                     handshake_started: Arc::new(AtomicBool::new(false)),
                     handshake_completed: Arc::new(AtomicBool::new(false)),
+                    delimits,
                 },
                 server,
             )
@@ -238,6 +253,10 @@ mod tests {
 
         fn tls_handshake_completed(&mut self) {
             self.handshake_completed.store(true, Ordering::SeqCst);
+        }
+
+        fn delimits_writes(&self) -> bool {
+            self.delimits
         }
     }
 
@@ -390,5 +409,17 @@ mod tests {
         // Second handle should see the stream as already extracted
         let extracted_again = handle2.extract().unwrap();
         assert!(extracted_again.is_none());
+    }
+
+    #[test]
+    fn test_delimits_writes_delegates_and_defaults_false_after_extract() {
+        for expected in [true, false] {
+            let (mock_stream, _server) = MockStream::with_delimits(expected);
+            let (handle, extractable) = ExtractableStreamHandle::new(Box::new(mock_stream));
+            assert_eq!(extractable.delimits_writes(), expected);
+            let extracted = handle.extract().unwrap().unwrap();
+            assert_eq!(extracted.delimits_writes(), expected);
+            assert!(!extractable.delimits_writes());
+        }
     }
 }
