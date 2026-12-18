@@ -6448,6 +6448,12 @@
       "message": "The SPN was not looked up: the client's credentials are network-only (runas /netonly), and Windows has no ticket for them yet, so the realm whose forest would be searched is not known.",
       "translation": "The SPN was not looked up: the client's credentials are network-only (runas /netonly), and Windows has no ticket for them yet, so the realm whose forest would be searched is not known.",
       "placeholders": []
+    },
+    {
+      "id": "diagnose.limitation.spn_lookup_visible_accounts",
+      "message": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
+      "translation": "The search finds only accounts the client may read: an account the directory's permissions hide from it is not found.",
+      "placeholders": []
     }
   ]
 }

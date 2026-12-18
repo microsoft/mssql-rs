@@ -420,6 +420,15 @@ fn searched_report(
                     ),
                 },
             ));
+            // The search binds as the client: an account whose SPN the
+            // directory's permissions hide from it does not match (MS-ADTS
+            // 3.1.1.4), though the KDC still finds it.
+            reported.limitations.push(LocalizedText::new(
+                "diagnose.limitation.spn_lookup_visible_accounts",
+                "The search finds only accounts the client may read: an account the directory's \
+                 permissions hide from it is not found.",
+                vec![],
+            ));
             // A host-based name's host can be canonicalized before the KDC
             // is asked for it.
             if !requested.contains('/') {
@@ -715,6 +724,7 @@ mod tests {
             ids(&reported.limitations),
             [
                 "diagnose.limitation.spn_lookup_forest",
+                "diagnose.limitation.spn_lookup_visible_accounts",
                 "diagnose.limitation.spn_lookup_host_canonicalized",
             ]
         );
@@ -746,6 +756,11 @@ mod tests {
                 Certainty::Confirmed,
                 Some("diagnose.finding.spn_registered_more_than_once_domain")
             )]
+        );
+        // Accounts the client cannot read can hide more, never fewer.
+        assert!(
+            !ids(&reported.limitations)
+                .contains(&"diagnose.limitation.spn_lookup_visible_accounts")
         );
     }
 

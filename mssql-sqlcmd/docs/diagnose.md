@@ -635,7 +635,10 @@ not sealed. `spnLookup` is `found`, `notFound` or
 than one, is a confirmed finding, and one account is shown (`spnAccounts`, a
 label) with its `spnAccountType` and, from a domain controller, the
 `spnAccountEncryptionTypes` it allows (`notSet` for none); a global catalog
-does not hold them, and a limitation says so. `noDirectory`, `noCredentials`,
+does not hold them, and a limitation says so. The search binds as the user,
+so it finds only accounts the user may read: with no account found, a
+limitation says that one the directory's permissions hide is not found,
+though the KDC still finds it. `noDirectory`, `noCredentials`,
 `realmUnknown`, `refused`, `failed` and `notChecked` (no time left) claim
 nothing about the
 SPN: a limitation says so, and a directory's own error follows the attempt's
