@@ -244,7 +244,7 @@ function Invoke-AbLeg {
 
 # SCRATCH (#939 Arrow diagnosis, never merge): a WPR CPU profile around candidate
 # cursorfetch legs, kept for the first two slow and first two fast legs.
-$script:S2Wpr = $true
+$script:S2Wpr = $false  # counters-only: traces overflowed the artifact upload in 201517
 $script:S2Slow = 0
 $script:S2Fast = 0
 
@@ -417,15 +417,6 @@ function Invoke-AbMeasurement {
     }
 
     $orderText = "mirrored random order per round of: $((Get-AbArms) -join ' ') (seed=$($script:AbSeed))"
-    $symbols = Join-Path $s2TraceDir 'symbols'
-    New-Item -ItemType Directory -Force -Path $symbols | Out-Null
-    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\odbc-candidate\release') -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -in 'mssqlodbc.dll', 'mssqlodbc.pdb' } |
-        Copy-Item -Destination $symbols
-    Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'target\odbc-bench') -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -in 'mssql_odbc_bench.exe', 'mssql_odbc_bench.pdb' } |
-        Copy-Item -Destination $symbols -Force
-    Write-Host ">>> S2: traces slow=$($script:S2Slow) fast=$($script:S2Fast); symbols: $((Get-ChildItem $symbols).Name -join ' ')"
     $msText = if ($script:AbMs) { $MicrosoftVersion } else { 'not measured (ms=false)' }
     $filterText = if ($script:AbFilter) { $script:AbFilter } else { 'none' }
     $primaryText = if ($script:AbPrimary) { $script:AbPrimary } else { 'none' }
