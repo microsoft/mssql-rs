@@ -5787,8 +5787,14 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
     );
     let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
 
-    // 1. While SID 0's accepted reply is unflushed: a second same-SID request
-    //    is queued (MS-TDS 3.2.5.8) AND a cross-SID COMMIT is refused (3981).
+    // 1. While SID 0's multi-frame reply has frame 1 accepted-but-unflushed and
+    //    frame 2 still queued in OutQueue (genuinely unfinished): a second
+    //    same-SID request is queued (MS-TDS 3.2.5.8) AND a cross-SID COMMIT is
+    //    refused (3981).
+    let multi_frame_cfg = SmpMockConfig {
+        split_smp_data_chunk_size: Some(12),
+        ..SmpMockConfig::default()
+    };
     {
         let gate = FlushGate::new();
         let registry = Arc::new(Mutex::new(QueryRegistry::new()));
@@ -5803,13 +5809,14 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
             buf: Vec::new(),
             gate: Arc::clone(&gate),
         };
+        let cfg = multi_frame_cfg.clone();
         let server_task = tokio::spawn(async move {
             let mut details = SmpConnectionDetails::default();
             let (mut tx, mut tm) = (Vec::new(), Vec::new());
             let res = run_smp_connection(
                 io,
                 registry,
-                SmpMockConfig::default(),
+                cfg,
                 &mut details,
                 &mut tx,
                 &mut tm,
@@ -5819,11 +5826,11 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
             (res, details)
         });
 
-        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
-        write_frame(&mut client_io, SmpHeader::syn(1, 8), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(0, 64), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 64), &[]).await;
         write_frame(
             &mut client_io,
-            SmpHeader::data(0, first.len(), 1, 8),
+            SmpHeader::data(0, first.len(), 1, 64),
             &first,
         )
         .await;
@@ -5843,13 +5850,13 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         // Send a second same-SID request AND a cross-SID COMMIT before flush releases.
         write_frame(
             &mut client_io,
-            SmpHeader::data(0, second.len(), 2, 8),
+            SmpHeader::data(0, second.len(), 2, 64),
             &second,
         )
         .await;
         write_frame(
             &mut client_io,
-            SmpHeader::data(1, commit.len(), 1, 8),
+            SmpHeader::data(1, commit.len(), 1, 64),
             &commit,
         )
         .await;
@@ -5913,13 +5920,14 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
             buf: Vec::new(),
             gate: Arc::clone(&gate),
         };
+        let cfg = multi_frame_cfg.clone();
         let server_task = tokio::spawn(async move {
             let mut details = SmpConnectionDetails::default();
             let (mut tx, mut tm) = (Vec::new(), Vec::new());
             let res = run_smp_connection(
                 io,
                 registry,
-                SmpMockConfig::default(),
+                cfg,
                 &mut details,
                 &mut tx,
                 &mut tm,
@@ -5961,7 +5969,7 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         let mut wire0 = Vec::new();
         let mut wire1 = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !saw_fin0 || messages_in(&wire0) < 1 || messages_in(&wire1) < 1 {
+            while !saw_fin0 || messages_in(&wire1) < 1 {
                 let (hdr, body) = read_frame(&mut client_io).await;
                 if hdr.sid == 0 && hdr.flags == SmpFlags::Fin {
                     saw_fin0 = true;
@@ -5985,10 +5993,19 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
             &second,
         )
         .await;
-        let (_, recycled_body) = read_frame_within(&mut client_io).await;
-        wire0.extend_from_slice(&recycled_body);
+        let mut recycled_wire = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while messages_in(&recycled_wire) < 1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.sid == 0 && hdr.flags == SmpFlags::Data {
+                    recycled_wire.extend_from_slice(&body);
+                }
+            }
+        })
+        .await
+        .expect("recycled SID 0 reply must complete");
 
-        assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
+        assert_eq!(message_payloads(&recycled_wire), [done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
             ["ENVCHANGE 9", "DONE"],
@@ -6778,5 +6795,270 @@ async fn delivered_ack_or_fin_during_pending_flush_defers_dependent_frames_and_r
         assert!(details.protocol_violations.is_empty());
         assert_eq!(details.opened_sids, [0, 0]);
         assert_eq!(details.fin_sids, [0]);
+    }
+
+    // 4. Terminal response EOM delivered inside poll_flush while poll_flush stays
+    //    Pending: legal follow-up batch at SEQNUM=2/WNDW=4 on SID 0, legal
+    //    cross-SID COMMIT on SID 1, and legal FIN(0) all succeed without false
+    //    early-request violations, 3981 refusals, or fins_on_active_requests.
+    {
+        let first = build_sql_batch_packet("UPDATE T SET A = 1");
+        let second = build_sql_batch_packet("UPDATE T SET A = 2");
+        let commit = tds_packet(
+            PacketType::TransactionManager as u8,
+            0x01,
+            &tm_body(TM_COMMIT_XACT, 1),
+        );
+        let done_count = |rows: u8| vec![0xFD, 0x10, 0x00, 0xC5, 0x00, rows, 0, 0, 0, 0, 0, 0, 0];
+
+        // 4a. Delivered EOM -> legal next batch on SID 0 (SEQNUM=2, WNDW=4) + legal COMMIT on SID 1.
+        let gate = FlushGate::new();
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.set_update_count("UPDATE T SET A = 1", 1);
+            reg.set_update_count("UPDATE T SET A = 2", 2);
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, first.len(), 1, 4),
+            &first,
+        )
+        .await;
+        // Receive the delivered final EOM response while poll_flush is still Pending.
+        let (resp1_hdr, resp1_body) = read_frame_within(&mut client_io).await;
+        assert_eq!((resp1_hdr.sid, resp1_hdr.flags), (0, SmpFlags::Data));
+        assert_eq!(message_payload(&resp1_body), done_count(1));
+
+        // Client legally sends cross-SID COMMIT and next SID 0 batch at SEQNUM=2/WNDW=4.
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, commit.len(), 1, 4),
+            &commit,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, second.len(), 2, 4),
+            &second,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        gate.release();
+
+        let mut wire0 = Vec::new();
+        let mut wire1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while messages_in(&wire0) < 1 || messages_in(&wire1) < 1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.flags == SmpFlags::Data {
+                    if hdr.sid == 0 {
+                        wire0.extend_from_slice(&body);
+                    } else if hdr.sid == 1 {
+                        wire1.extend_from_slice(&body);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("COMMIT and follow-up batch must complete once terminal flush settles");
+
+        assert_eq!(message_payload(&wire0), done_count(2));
+        assert_eq!(
+            token_names(&message_payload(&wire1)),
+            ["ENVCHANGE 9", "DONE"],
+            "cross-SID COMMIT after delivered EOM must not be refused with 3981"
+        );
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(
+            details.protocol_violations.is_empty(),
+            "legal SEQNUM=2 batch after delivered EOM must not record early violation: {:?}",
+            details.protocol_violations
+        );
+        assert!(details.tm_requests_beside_pending.is_empty());
+
+        // 4b. Delivered EOM -> legal FIN(0) while poll_flush stays Pending must not
+        //     record fins_on_active_requests.
+        let gate = FlushGate::new();
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch.len(), 1, 4),
+            &batch,
+        )
+        .await;
+        let (resp_hdr, _) = read_frame_within(&mut client_io).await;
+        assert_eq!((resp_hdr.sid, resp_hdr.flags), (0, SmpFlags::Data));
+        write_frame(&mut client_io, SmpHeader::fin(0, 1, 4), &[]).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.release();
+        let (fin_reply, _) = read_frame_within(&mut client_io).await;
+        assert_eq!((fin_reply.sid, fin_reply.flags), (0, SmpFlags::Fin));
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.fins_on_active_requests.is_empty());
+        assert!(details.protocol_violations.is_empty());
+
+        // 4c. Genuinely unfinished multi-frame response where frame 1 (non-EOM)
+        //     is delivered during pending poll_flush while frame 2 (EOM) is
+        //     still queued in OutQueue: early SEQNUM=2 batch and cross-SID
+        //     COMMIT are caught immediately (3.2.5.8 + 3981) BEFORE flush settles.
+        let gate = FlushGate::new();
+        let tm_before_flush = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tm_seen = Arc::clone(&tm_before_flush);
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.set_update_count("UPDATE T SET A = 1", 1);
+            reg.set_update_count("UPDATE T SET A = 2", 2);
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = DeliverThenPendingFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                registry,
+                SmpMockConfig {
+                    split_smp_data_chunk_size: Some(12),
+                    ..SmpMockConfig::default()
+                },
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |d, _, _| {
+                    tm_seen.store(
+                        d.tm_requests_beside_pending.len(),
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    async {}
+                },
+            )
+            .await;
+            (res, details)
+        });
+        write_frame(&mut client_io, SmpHeader::syn(0, 64), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 64), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, first.len(), 1, 64),
+            &first,
+        )
+        .await;
+        let (part1_hdr, part1_body) = read_frame_within(&mut client_io).await;
+        assert_eq!((part1_hdr.sid, part1_hdr.flags), (0, SmpFlags::Data));
+        assert_eq!(part1_body.len(), 12);
+
+        // Send early next batch and cross-SID COMMIT before frame 2 (EOM) is even written.
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, second.len(), 2, 64),
+            &second,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(1, commit.len(), 1, 64),
+            &commit,
+        )
+        .await;
+        for _ in 0..100 {
+            if tm_before_flush.load(std::sync::atomic::Ordering::Acquire) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            tm_before_flush.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "unfinished multi-frame COMMIT must be refused immediately without deferring on flush"
+        );
+        gate.release();
+
+        let mut wire0 = part1_body;
+        let mut wire1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while messages_in(&wire0) < 2 || messages_in(&wire1) < 1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.flags == SmpFlags::Data {
+                    if hdr.sid == 0 {
+                        wire0.extend_from_slice(&body);
+                    } else if hdr.sid == 1 {
+                        wire1.extend_from_slice(&body);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("unfinished multi-frame replies must drain after flush");
+        assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
+        assert_eq!(
+            token_names(&message_payload(&wire1)),
+            ["ERROR 3981", "DONE"]
+        );
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert_eq!(details.tm_requests_beside_pending, [TM_COMMIT_XACT]);
+        assert!(
+            matches!(&details.protocol_violations[..], [only] if only.contains("MS-TDS 3.2.5.8")),
+            "{:?}",
+            details.protocol_violations
+        );
     }
 }

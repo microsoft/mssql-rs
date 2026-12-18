@@ -305,40 +305,30 @@ impl OutQueue {
     fn has_pending(&self) -> bool {
         self.unflushed.is_some() || !self.frames.is_empty()
     }
+    fn has_queued(&self, owner: FrameOwner) -> bool {
+        self.frames.iter().any(|f| f.owner == owner)
+    }
+    fn has_unflushed(&self, owner: FrameOwner) -> bool {
+        self.unflushed.is_some_and(|(o, _)| o == owner)
+    }
     fn has_data_for(&self, sid: u16) -> bool {
-        self.unflushed
-            .is_some_and(|(o, _)| o == FrameOwner::Data(sid))
-            || self.frames.iter().any(|f| f.owner == FrameOwner::Data(sid))
-    }
-    fn has_queued_fin(&self, sid: u16) -> bool {
-        self.frames.iter().any(|f| f.owner == FrameOwner::Fin(sid))
-    }
-    fn has_unflushed_fin(&self, sid: u16) -> bool {
-        self.unflushed
-            .is_some_and(|(o, _)| o == FrameOwner::Fin(sid))
-    }
-    fn unflushed_credit_for(&self, sid: u16) -> Option<u32> {
-        self.unflushed
-            .and_then(|(_, c)| c)
-            .filter(|&(s, _)| s == sid)
-            .map(|(_, w)| w)
+        let o = FrameOwner::Data(sid);
+        self.has_unflushed(o) || self.has_queued(o)
     }
     fn clear_session(&mut self, sid: u16) {
-        if let Some((owner, credit)) = &mut self.unflushed {
-            if *owner == FrameOwner::Data(sid) {
-                *owner = FrameOwner::None;
+        let clear = |o: &mut FrameOwner, c: &mut Option<(u16, u32)>| {
+            if *o == FrameOwner::Data(sid) {
+                *o = FrameOwner::None;
             }
-            if credit.is_some_and(|(cs, _)| cs == sid) {
-                *credit = None;
+            if c.is_some_and(|(cs, _)| cs == sid) {
+                *c = None;
             }
+        };
+        if let Some((o, c)) = &mut self.unflushed {
+            clear(o, c);
         }
         for f in &mut self.frames {
-            if f.owner == FrameOwner::Data(sid) {
-                f.owner = FrameOwner::None;
-            }
-            if f.credit.is_some_and(|(cs, _)| cs == sid) {
-                f.credit = None;
-            }
+            clear(&mut f.owner, &mut f.credit);
         }
     }
     async fn step<W: AsyncWrite + Unpin>(
@@ -359,8 +349,7 @@ impl OutQueue {
                 self.unflushed = Some((done.owner, done.credit));
             }
         }
-        // Flush in the same turn so unbuffered transports commit credit and FIN
-        // completion before `select!` can read a peer frame unlocked by them.
+        // Flush in-turn so unbuffered writers commit credit/FIN/EOM before `select!`.
         if self.unflushed.is_some() {
             writer.flush().await?;
             if let Some((_, Some((sid, wndw)))) = self.unflushed.take()
@@ -374,27 +363,47 @@ impl OutQueue {
     }
 }
 
-/// True when `header` relies on receive credit or a `FIN` handshake currently
-/// in `writer.flush()`, so a writer that delivered those bytes before returning
-/// `Pending` cannot trigger a false-positive violation.
+/// True when `header` relies on receive credit, a `FIN` reply, or a terminal
+/// response frame currently in `writer.flush()`.
 fn should_defer_frame(
     header: &SmpHeader,
     sessions: &HashMap<u16, ServerSmpSession>,
     out: &OutQueue,
 ) -> bool {
+    let Some((u_owner, u_credit)) = out.unflushed else {
+        return false;
+    };
+    let terminal_sid = match u_owner {
+        FrameOwner::Data(sid)
+            if !out.has_queued(FrameOwner::Data(sid))
+                && sessions.get(&sid).is_some_and(|s| !s.request_pending()) =>
+        {
+            Some(sid)
+        }
+        _ => None,
+    };
     match header.flags {
         SmpFlags::Syn => {
             !sessions.contains_key(&header.sid)
-                && !out.has_queued_fin(header.sid)
-                && out.has_unflushed_fin(header.sid)
+                && !out.has_queued(FrameOwner::Fin(header.sid))
+                && u_owner == FrameOwner::Fin(header.sid)
         }
         SmpFlags::Data | SmpFlags::Fin => sessions.get(&header.sid).is_some_and(|s| {
-            (header.flags == SmpFlags::Fin || header.seqnum == s.seq_num_for_recv.wrapping_add(1))
+            let max_wndw = u_credit
+                .filter(|&(cs, w)| cs == header.sid && seq_ge(w, s.advertised_high_water_for_recv))
+                .map_or(s.advertised_high_water_for_recv, |(_, w)| w);
+            let valid_seq = header.flags == SmpFlags::Fin
+                || header.seqnum == s.seq_num_for_recv.wrapping_add(1);
+            let needs_flush = !seq_le(header.seqnum, s.advertised_high_water_for_recv)
+                || if header.flags == SmpFlags::Data {
+                    terminal_sid.is_some()
+                } else {
+                    terminal_sid == Some(header.sid)
+                };
+            valid_seq
                 && seq_ge(header.wndw, s.high_water_for_send)
-                && !seq_le(header.seqnum, s.advertised_high_water_for_recv)
-                && out
-                    .unflushed_credit_for(header.sid)
-                    .is_some_and(|w| seq_le(header.seqnum, w))
+                && seq_le(header.seqnum, max_wndw)
+                && needs_flush
         }),
         SmpFlags::Ack => false,
     }
@@ -484,9 +493,10 @@ where
 
                 match header.flags {
                     SmpFlags::Syn => {
+                        let fin = FrameOwner::Fin(header.sid);
                         if sessions.contains_key(&header.sid)
-                            || out.has_queued_fin(header.sid)
-                            || out.has_unflushed_fin(header.sid)
+                            || out.has_queued(fin)
+                            || out.has_unflushed(fin)
                         {
                             return Err(proto_err(format!(
                                 "Duplicate SMP SYN for active SID {}",
@@ -787,28 +797,16 @@ fn queue_outbound(
         let Some(session) = sessions.get_mut(&sid) else {
             continue;
         };
-        while !session.pending_sends.is_empty()
-            && seq_lt(session.seq_num_for_send, session.high_water_for_send)
+        while seq_lt(session.seq_num_for_send, session.high_water_for_send)
+            && let Some(payload) = session.pending_sends.pop_front()
         {
-            let Some(payload) = session.pending_sends.pop_front() else {
-                break;
-            };
             session.seq_num_for_send = session.seq_num_for_send.wrapping_add(1);
             if stalled != Some(sid) {
                 session.last_high_water_for_recv = session.high_water_for_recv;
             }
-            let hdr = SmpHeader::data(
-                session.sid,
-                payload.len(),
-                session.seq_num_for_send,
-                session.last_high_water_for_recv,
-            );
-            out.push(
-                FrameOwner::Data(sid),
-                Some((sid, session.last_high_water_for_recv)),
-                hdr,
-                &payload,
-            );
+            let wndw = session.last_high_water_for_recv;
+            let hdr = SmpHeader::data(sid, payload.len(), session.seq_num_for_send, wndw);
+            out.push(FrameOwner::Data(sid), Some((sid, wndw)), hdr, &payload);
         }
         if session.closes_connection && !session.has_unsent_output() {
             return true;
@@ -820,17 +818,9 @@ fn queue_outbound(
             if stalled != Some(sid) {
                 session.last_high_water_for_recv = session.high_water_for_recv;
             }
-            let fin = SmpHeader::fin(
-                session.sid,
-                session.seq_num_for_send,
-                session.last_high_water_for_recv,
-            );
-            out.push(
-                FrameOwner::Fin(sid),
-                Some((sid, session.last_high_water_for_recv)),
-                fin,
-                &[],
-            );
+            let wndw = session.last_high_water_for_recv;
+            let fin = SmpHeader::fin(sid, session.seq_num_for_send, wndw);
+            out.push(FrameOwner::Fin(sid), Some((sid, wndw)), fin, &[]);
         }
     }
     false

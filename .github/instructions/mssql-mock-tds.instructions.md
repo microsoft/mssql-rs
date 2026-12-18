@@ -56,9 +56,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   credit (flushing each completed outbound frame in the same turn as its final write before
   yielding back to `select!` or starting the next frame so unbuffered transports commit credit and
   `FIN` completion before `select!` can read peer frames unlocked by them, and deferring validation
-  of incoming frames that rely on an in-progress `poll_flush` credit or `FIN` checkpoint until
-  `poll_flush` settles while continuing to buffer reads and still immediately rejecting queued-FIN
-  reuse and genuinely over-window frames; clearing queued/unflushed credit on `FIN`), reject
+  of incoming frames that rely on an in-progress `poll_flush` credit, `FIN`, or terminal-response
+  EOM checkpoint until `poll_flush` settles while continuing to buffer reads and still immediately
+  enforcing genuinely unfinished multi-frame responses, queued-FIN reuse, and genuinely over-window
+  frames; clearing queued/unflushed credit on `FIN`), reject
   premature session-ID reuse (`SYN`) while a `FIN` frame for that SID is still queued (`MC-SMP
   3.1.4.4`), and include both queued and accepted-but-unflushed per-session outbound
   frames (until `poll_flush` succeeds, clearing a session on `FIN`) in every session pending-output
@@ -68,9 +69,10 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   multi-KB uploads and multi-KB responses over a small-buffer duplex (e.g., 256 bytes) before the
   peer reads any response bytes, for both open and connection-closing responses, coalesced
   separate-frame same-session requests and `Attention`, a buffered writer whose `poll_flush`
-  remains pending, a writer that delivers `ACK` or `FIN` inside `poll_flush` before returning
-  `Pending` (covering legal follow-up `DATA`, recycled `SYN`, clean EOF, and immediate rejection of
-  genuinely over-window frames), simultaneously ready queued sessions where one closes the
+  remains pending, a writer that delivers `ACK`, `FIN`, or a terminal response EOM inside
+  `poll_flush` before returning `Pending` (covering legal follow-up `DATA`, cross-session `COMMIT`,
+  `FIN`, recycled `SYN`, clean EOF, immediate rejection of genuinely over-window frames, and
+  genuinely unfinished multi-frame early-request/`3981` enforcement), simultaneously ready queued sessions where one closes the
   connection, coalesced over-window `DATA` frames rejected before credit flushes, legal peer `DATA`
   immediately ready during an unbuffered `ACK` write or while a later session's response is
   backpressured, and premature `FIN`+`SYN` reuse vs reuse after receiving the `FIN` reply.
