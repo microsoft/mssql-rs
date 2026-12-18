@@ -236,16 +236,13 @@ struct Srv {
 }
 
 /// The SRV records DNS has for `name`, in the order to try them: by
-/// priority, then the heaviest first. Two queries must not run at once:
-/// Apple's libresolv shares its state (`_res`) across threads for a program
-/// built for macOS before 15.4, as sqlcmd is (glibc's is per thread, and
-/// musl keeps none). The only query left to finish alone, for the global
-/// catalogs of a child domain's forest, is the last of a lookup, and a
-/// diagnosis runs one lookup.
+/// priority, then the heaviest first, asked for in the process's turn at
+/// the resolver ([`resolver_turn`]).
 fn srv(name: &str) -> Vec<Srv> {
     let (Some(query), Ok(name)) = (res_query(), std::ffi::CString::new(name)) else {
         return Vec::new();
     };
+    let _turn = resolver_turn();
     let mut answer = vec![0u8; 4096];
     loop {
         // SAFETY: `answer` holds `len` writable bytes and `name` is a C string.
@@ -270,6 +267,20 @@ fn srv(name: &str) -> Vec<Srv> {
 }
 
 type ResQuery = unsafe extern "C" fn(*const c_char, c_int, c_int, *mut u8, c_int) -> c_int;
+
+/// The process's turn at the resolver, which a query holds while it runs,
+/// one left to finish alone past its lookup's time included: Apple's
+/// libresolv shares its state (`_res`) across threads for a program built
+/// for macOS before 15.4, as sqlcmd is (glibc's is per thread, and musl
+/// keeps none), and a later diagnosis's query must not run beside one still
+/// running. Waiting for it is bounded as the query would be: by the
+/// lookup's time limit, or a detour's.
+fn resolver_turn() -> std::sync::MutexGuard<'static, ()> {
+    static RESOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RESOLVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The resolver's `res_query`: libc's own (glibc 2.34 and later, musl), else
 /// the resolver library's, loaded at run time.
@@ -1107,6 +1118,29 @@ mod tests {
         let mut content = ber::number(0x02, id);
         content.extend_from_slice(operation);
         ber::tlv(0x30, &content)
+    }
+
+    /// One query at a time at the resolver in the process: a query left to
+    /// finish alone past its lookup's time, as a diagnosis that ran out of
+    /// time leaves it, keeps a later diagnosis's waiting until it is done,
+    /// rather than running beside it.
+    #[test]
+    fn a_query_left_running_keeps_a_later_one_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        let (holding, held) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let left_behind = finished_by(deadline, move || {
+            let _turn = resolver_turn();
+            RUNNING.store(true, SeqCst);
+            let _ = holding.send(());
+            std::thread::sleep(Duration::from_secs(1));
+            RUNNING.store(false, SeqCst);
+        });
+        assert!(left_behind.is_none());
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _turn = resolver_turn();
+        assert!(!RUNNING.load(SeqCst));
     }
 
     #[test]
@@ -2179,6 +2213,26 @@ mod tests {
             domain_controllers("example.local", srv),
             std::slice::from_ref(&dc)
         );
+        // A query waits its turn at the resolver while another holds it, as
+        // one left to finish alone does.
+        let (holding, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _turn = resolver_turn();
+            let _ = holding.send(());
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        held.recv().unwrap();
+        let asked = Instant::now();
+        assert_eq!(
+            domain_controllers("example.local", srv),
+            std::slice::from_ref(&dc)
+        );
+        assert!(
+            asked.elapsed() >= Duration::from_millis(400),
+            "{:?}",
+            asked.elapsed()
+        );
+        holder.join().unwrap();
         let expected = std::env::var("KERBEROS_TEST_SQL_ETYPES")
             .ok()
             .map(|types| types.parse::<u32>().unwrap());
