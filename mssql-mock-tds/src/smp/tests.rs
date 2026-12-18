@@ -1407,15 +1407,12 @@ async fn a_response_due_before_its_sessions_fin_is_read_is_dropped() {
         }
         let mut client_io =
             dispatched_on_sid_0(&registry, &build_sql_batch_packet("SELECT 1")).await;
-        let mut then = frame_bytes(SmpHeader::fin(0, 1, 4), &[]);
-        if !closes_connection {
-            then.extend(frame_bytes(SmpHeader::syn(0, 4), &[]));
-        }
+        let fin = frame_bytes(SmpHeader::fin(0, 1, 4), &[]);
         send_with_loop_frozen(
             &registry,
             &mut client_io,
             2,
-            &then,
+            &fin,
             Duration::from_millis(600),
         )
         .await;
@@ -1425,6 +1422,15 @@ async fn a_response_due_before_its_sessions_fin_is_read_is_dropped() {
             [(SmpFlags::Fin, None)],
             "{case}: only the mock's FIN follows the client's"
         );
+        if !closes_connection {
+            // MC-SMP 3.1.4.4: SID 0 may be reused once both FIN frames have completed.
+            write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+            assert_eq!(
+                frames_on(&mut client_io, 0, Duration::from_millis(200)).await,
+                [],
+                "{case}: stale response must not reach reopened SID 0"
+            );
+        }
         // A closed connection fails the write or ends the read.
         let quick = build_sql_batch_packet("SELECT 2");
         let next = frame_bytes(SmpHeader::data(1, quick.len(), 3, 4), &quick);
@@ -5631,6 +5637,94 @@ async fn coalesced_separate_data_frames_on_same_sid_queue_requests_and_exempt_at
     }
 }
 
+struct FlushGate {
+    released: std::sync::atomic::AtomicBool,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+    buffered_bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl FlushGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            released: std::sync::atomic::AtomicBool::new(false),
+            waker: std::sync::Mutex::new(None),
+            buffered_bytes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct GatedFlushIo {
+    inner: tokio::io::DuplexStream,
+    buf: Vec<u8>,
+    gate: Arc<FlushGate>,
+}
+
+impl AsyncRead for GatedFlushIo {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GatedFlushIo {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        // Accept the whole frame immediately into the local buffer without
+        // forwarding to `inner` until `poll_flush` is released.
+        self.buf.extend_from_slice(data);
+        self.gate
+            .buffered_bytes
+            .store(self.buf.len(), std::sync::atomic::Ordering::Release);
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this
+            .gate
+            .released
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            *this.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        while !this.buf.is_empty() {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
+                std::task::Poll::Ready(Ok(n)) => {
+                    this.buf.drain(..n);
+                }
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// With a buffered `AsyncWrite` whose `poll_write` accepts whole frames before
 /// `poll_flush` drains them, accepted-but-unflushed `DATA` frames must still
 /// count as pending per SID until `flush()` succeeds (queueing same-SID
@@ -5639,89 +5733,7 @@ async fn coalesced_separate_data_frames_on_same_sid_queue_requests_and_exempt_at
 /// unflushed tracking immediately.
 #[tokio::test]
 async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
-    use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Poll, Waker};
-
-    struct FlushGate {
-        released: AtomicBool,
-        waker: std::sync::Mutex<Option<Waker>>,
-        buffered_bytes: std::sync::atomic::AtomicUsize,
-    }
-
-    impl FlushGate {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                released: AtomicBool::new(false),
-                waker: std::sync::Mutex::new(None),
-                buffered_bytes: std::sync::atomic::AtomicUsize::new(0),
-            })
-        }
-
-        fn release(&self) {
-            self.released.store(true, Ordering::Release);
-            if let Some(waker) = self.waker.lock().unwrap().take() {
-                waker.wake();
-            }
-        }
-    }
-
-    struct GatedFlushIo {
-        inner: tokio::io::DuplexStream,
-        buf: Vec<u8>,
-        gate: Arc<FlushGate>,
-    }
-
-    impl AsyncRead for GatedFlushIo {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.inner).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for GatedFlushIo {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            data: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            // Accept the whole frame immediately into the local buffer without
-            // forwarding to `inner` until `poll_flush` is released.
-            self.buf.extend_from_slice(data);
-            self.gate
-                .buffered_bytes
-                .store(self.buf.len(), Ordering::Release);
-            Poll::Ready(Ok(data.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            let this = self.get_mut();
-            if !this.gate.released.load(Ordering::Acquire) {
-                *this.gate.waker.lock().unwrap() = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            while !this.buf.is_empty() {
-                match Pin::new(&mut this.inner).poll_write(cx, &this.buf) {
-                    Poll::Ready(Ok(n)) => {
-                        this.buf.drain(..n);
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
-                }
-            }
-            Pin::new(&mut this.inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
+    use std::sync::atomic::Ordering;
 
     let first = build_sql_batch_packet("UPDATE T SET A = 1");
     let second = build_sql_batch_packet("UPDATE T SET A = 2");
@@ -5841,9 +5853,9 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
     }
 
     // 2. Client FIN on SID 0 while its reply is accepted-but-unflushed records
-    //    `fins_on_active_requests` AND clears SID 0's unflushed state so
-    //    recycling SID 0 (`SYN(0)`) before flush neither queues the recycled
-    //    session's first request nor triggers a bogus cross-SID COMMIT 3981.
+    //    `fins_on_active_requests` AND clears SID 0's pending state for a
+    //    cross-SID COMMIT before flush; once the FIN reply flushes, recycling
+    //    SID 0 (`SYN(0)`) succeeds cleanly without inheriting old pending state.
     {
         let gate = FlushGate::new();
         let registry = Arc::new(Mutex::new(QueryRegistry::new()));
@@ -5890,20 +5902,12 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         }
         assert!(gate.buffered_bytes.load(Ordering::Acquire) > 0);
 
-        // Close and recycle SID 0 while old SID 0's reply is unflushed, then
-        // COMMIT on SID 1 and run a fresh request on recycled SID 0 before flush.
+        // Close SID 0 while old SID 0's reply is unflushed, then COMMIT on SID 1 before flush.
         write_frame(&mut client_io, SmpHeader::fin(0, 1, 8), &[]).await;
-        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
         write_frame(
             &mut client_io,
             SmpHeader::data(1, commit.len(), 1, 8),
             &commit,
-        )
-        .await;
-        write_frame(
-            &mut client_io,
-            SmpHeader::data(0, second.len(), 1, 8),
-            &second,
         )
         .await;
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5914,7 +5918,7 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         let mut wire0 = Vec::new();
         let mut wire1 = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !saw_fin0 || messages_in(&wire0) < 2 || messages_in(&wire1) < 1 {
+            while !saw_fin0 || messages_in(&wire0) < 1 || messages_in(&wire1) < 1 {
                 let (hdr, body) = read_frame(&mut client_io).await;
                 if hdr.sid == 0 && hdr.flags == SmpFlags::Fin {
                     saw_fin0 = true;
@@ -5928,13 +5932,24 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
             }
         })
         .await
-        .expect("old reply, FIN, COMMIT, and recycled SID 0 reply must drain after flush");
+        .expect("old reply, FIN, and COMMIT must drain after flush");
+
+        // Recycle SID 0 after the FIN handshake completes.
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, second.len(), 1, 8),
+            &second,
+        )
+        .await;
+        let (_, recycled_body) = read_frame_within(&mut client_io).await;
+        wire0.extend_from_slice(&recycled_body);
 
         assert_eq!(message_payloads(&wire0), [done_count(1), done_count(2)]);
         assert_eq!(
             token_names(&message_payload(&wire1)),
             ["ENVCHANGE 9", "DONE"],
-            "FIN on SID 0 must clear its unflushed state before recycled SID 0 / SID 1 COMMIT"
+            "FIN on SID 0 must clear its unflushed state before SID 1 COMMIT"
         );
 
         drop(client_io);
@@ -6235,4 +6250,224 @@ async fn flushed_ack_commits_receive_credit_before_later_session_response_blocks
         "legal SID 0 SEQNUM 5 after flushed ACK must record no violation: {:?}",
         details.protocol_violations
     );
+}
+
+/// On an unbuffered transport, `OutQueue::step` must flush and commit receive
+/// credit in the same turn as the completed `ACK` write: even if the peer's
+/// legal `DATA` frames (`SEQNUM 3..=5`) become readable synchronously during
+/// `poll_write` of `ACK(WNDW=6)`, unbiased `select!` must never read `SEQNUM 5`
+/// while the enforced window is still 4.
+#[tokio::test]
+async fn immediate_peer_data_on_ack_write_sees_committed_receive_credit() {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct ReplyOnAckWriteIo {
+        incoming: VecDeque<u8>,
+        on_ack_reply: Option<Vec<u8>>,
+        ack_written: bool,
+    }
+
+    impl AsyncRead for ReplyOnAckWriteIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            if this.incoming.is_empty() {
+                if this.ack_written {
+                    // Clean EOF once the post-ACK frames have been consumed.
+                    return Poll::Ready(Ok(()));
+                }
+                return Poll::Pending;
+            }
+            let n = buf.remaining().min(this.incoming.len());
+            for _ in 0..n {
+                buf.put_slice(&[this.incoming.pop_front().unwrap()]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ReplyOnAckWriteIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if data.len() >= SMP_HEADER_SIZE
+                && data[0] == SMP_ID
+                && data[1] == SmpFlags::Ack as u8
+                && let Some(reply) = this.on_ack_reply.take()
+            {
+                // Make SEQNUM 3..=5 immediately readable before poll_write even returns.
+                this.incoming.extend(reply);
+                this.ack_written = true;
+            }
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let initial = [
+        frame_bytes(SmpHeader::syn(0, 8), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 1, 8), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 2, 8), &[]),
+    ]
+    .concat();
+    let follow_up = [
+        frame_bytes(SmpHeader::data(0, 0, 3, 8), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 4, 8), &[]),
+        frame_bytes(SmpHeader::data(0, 0, 5, 8), &[]),
+    ]
+    .concat();
+
+    // Repeat 20 times to defeat any `tokio::select!` random-branch luck.
+    for iter in 0..20 {
+        let io = ReplyOnAckWriteIo {
+            incoming: VecDeque::from(initial.clone()),
+            on_ack_reply: Some(follow_up.clone()),
+            ack_written: false,
+        };
+        let mut details = SmpConnectionDetails::default();
+        let (mut tx, mut tm) = (Vec::new(), Vec::new());
+        let res = run_smp_connection(
+            io,
+            Arc::new(Mutex::new(QueryRegistry::new())),
+            SmpMockConfig::default(),
+            &mut details,
+            &mut tx,
+            &mut tm,
+            |_, _, _| async {},
+        )
+        .await;
+        res.unwrap_or_else(|e| {
+            panic!("iteration {iter}: legal SEQNUM 5 after unbuffered ACK write failed: {e}")
+        });
+        assert!(
+            details.protocol_violations.is_empty(),
+            "iteration {iter}: {:?}",
+            details.protocol_violations
+        );
+    }
+}
+
+/// `MC-SMP 3.1.4.4`: a session ID cannot be recycled until both `FIN` frames
+/// have been sent and received. Coalescing `FIN(0)` + `SYN(0)` before the
+/// server's `FIN` reply flushes must be rejected, while sending `SYN(0)` after
+/// receiving the server's `FIN` reply succeeds cleanly.
+#[tokio::test]
+async fn premature_syn_before_fin_reply_flushes_is_rejected_and_reuse_after_fin_succeeds() {
+    use std::sync::atomic::Ordering;
+    // 1. Coalesced FIN(0) + SYN(0) in one write: server has not sent FIN reply yet.
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let premature = [
+            frame_bytes(SmpHeader::fin(0, 0, 4), &[]),
+            frame_bytes(SmpHeader::syn(0, 4), &[]),
+        ]
+        .concat();
+        client_io.write_all(&premature).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("premature SYN reuse must disconnect promptly"),
+            None
+        );
+        let (res, details) = server_task.await.unwrap();
+        assert!(
+            matches!(res, Err(ProtocolError::Protocol(ref m)) if m.contains("Duplicate SMP SYN")),
+            "expected Duplicate SMP SYN error, got {res:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1);
+    }
+
+    // 2. Buffered writer where the server's FIN reply is accepted by write_buf
+    //    but poll_flush has not yet completed: SYN(0) before flush must still fail.
+    {
+        let gate = FlushGate::new();
+        let (mut client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let io = GatedFlushIo {
+            inner: server_io,
+            buf: Vec::new(),
+            gate: Arc::clone(&gate),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                io,
+                Arc::new(Mutex::new(QueryRegistry::new())),
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        for _ in 0..100 {
+            if gate.buffered_bytes.load(Ordering::Acquire) >= SMP_HEADER_SIZE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.buffered_bytes.load(Ordering::Acquire) >= SMP_HEADER_SIZE);
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let (res, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("premature SYN before FIN flush must disconnect promptly")
+            .unwrap();
+        assert!(
+            matches!(res, Err(ProtocolError::Protocol(ref m)) if m.contains("Duplicate SMP SYN")),
+            "unflushed FIN reply must still reject premature SYN(0), got {res:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1);
+    }
+
+    // 3. Reuse after receiving the server's FIN reply succeeds cleanly.
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        write_frame(&mut client_io, SmpHeader::fin(0, 0, 4), &[]).await;
+        let (fin_reply, payload) = read_frame_within(&mut client_io).await;
+        assert_eq!(fin_reply.flags, SmpFlags::Fin);
+        assert!(payload.is_empty());
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let batch = build_sql_batch_packet("SELECT 1");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, batch.len(), 1, 4),
+            &batch,
+        )
+        .await;
+        let (resp_hdr, resp_body) = read_frame_within(&mut client_io).await;
+        assert_eq!((resp_hdr.sid, resp_hdr.flags), (0, SmpFlags::Data));
+        assert_eq!(resp_body[PACKET_HEADER_SIZE], 0x81);
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.opened_sids, [0, 0]);
+        assert_eq!(details.fin_sids, [0]);
+    }
 }

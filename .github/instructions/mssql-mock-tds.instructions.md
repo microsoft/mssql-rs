@@ -53,21 +53,23 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   frames in a cancellation-safe outbound write scheduler polled alongside incoming reads in
   `select!` (and continue draining unread peer bytes without dispatching while flushing a
   connection-closing response), separate queued receive-window credit from transmitted/flushed
-  credit (flushing each completed outbound frame before starting the next frame so earlier credit
-  and session-flush checkpoints commit independently of unrelated backpressured frames behind them,
-  advancing the enforced incoming window only after the ACK, DATA, or FIN carrying that `WNDW`
-  flushes, and clearing queued/unflushed credit on `FIN`), and include both queued and
-  accepted-but-unflushed per-session outbound frames (until `poll_flush` succeeds, clearing a
-  session on `FIN`) in every session pending-output check (same-session request admission while
-  keeping `Attention` exempt, queued request release — checking for connection closure after each
-  released session in deterministic SID order — cross-session transaction-refusal checks, and
-  active-request `FIN` telemetry). Test simultaneous multi-KB uploads and multi-KB responses over a
-  small-buffer duplex (e.g., 256 bytes) before the peer reads any response bytes, for both open and
-  connection-closing responses, coalesced separate-frame same-session requests and `Attention`, a
-  buffered writer whose `poll_flush` remains pending, simultaneously ready queued sessions where
-  one closes the connection, coalesced over-window `DATA` frames rejected before credit flushes,
-  and legal peer `DATA` using a flushed `ACK`'s credit while a later session's response is
-  backpressured on a small duplex.
+  credit (flushing each completed outbound frame in the same turn as its final write before
+  yielding back to `select!` or starting the next frame so unbuffered transports commit credit and
+  `FIN` completion before `select!` can read peer frames unlocked by them, while still allowing
+  reads when `poll_flush` genuinely blocks; clearing queued/unflushed credit on `FIN`), reject
+  premature session-ID reuse (`SYN`) while a `FIN` frame for that SID is still queued or unflushed
+  (`MC-SMP 3.1.4.4`), and include both queued and accepted-but-unflushed per-session outbound
+  frames (until `poll_flush` succeeds, clearing a session on `FIN`) in every session pending-output
+  check (same-session request admission while keeping `Attention` exempt, queued request release —
+  checking for connection closure after each released session in deterministic SID order —
+  cross-session transaction-refusal checks, and active-request `FIN` telemetry). Test simultaneous
+  multi-KB uploads and multi-KB responses over a small-buffer duplex (e.g., 256 bytes) before the
+  peer reads any response bytes, for both open and connection-closing responses, coalesced
+  separate-frame same-session requests and `Attention`, a buffered writer whose `poll_flush`
+  remains pending, simultaneously ready queued sessions where one closes the connection, coalesced
+  over-window `DATA` frames rejected before credit flushes, legal peer `DATA` immediately ready
+  during an unbuffered `ACK` write or while a later session's response is backpressured, and
+  premature `FIN`+`SYN` reuse vs reuse after receiving the `FIN` reply.
 - **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
   connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
   Every frame-draining, packet-draining, and multi-session outbound flush loop must stop
