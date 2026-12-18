@@ -1820,6 +1820,82 @@ pub extern "C" fn mssql_sqlcmd_diagnostics_cancel() -> i32 {
         MSSQL_SQLCMD_UNSUPPORTED
     }
 }
+
+/// Whether `argument`, the first on sqlcmd's command line, names one of the
+/// modern commands (`create`, `start`, `stop`, `delete` and their aliases) or
+/// is `--help`, which lists them; [`mssql_sqlcmd_modern_run`] runs them. Returns
+/// 1 when it does and 0 when it does not; 32-bit builds have no modern commands
+/// and return 0.
+///
+/// # Safety
+/// `argument` must satisfy [`read_text`]'s pointer and length requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_modern_is_command(argument: MssqlSqlcmdText) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: forwarded from the caller's guarantees.
+        let Some(argument) = (unsafe { read_text(argument) }) else {
+            return 0;
+        };
+        #[cfg(target_pointer_width = "64")]
+        {
+            i32::from(crate::modern::is_modern_command(&argument))
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = argument;
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Runs a modern command, which prints what it has to say itself, and stores
+/// the exit code of the process in `exit_code`.
+///
+/// `arguments` are the `count` command line arguments, the program's name
+/// first. Returns [`MSSQL_SQLCMD_OK`] when the command ran, whatever its exit
+/// code; [`MSSQL_SQLCMD_NULL_ARGUMENT`] for a null pointer;
+/// [`MSSQL_SQLCMD_INTERNAL_ERROR`] when the command panicked, with exit code 1;
+/// and [`MSSQL_SQLCMD_UNSUPPORTED`] in a 32-bit build.
+///
+/// # Safety
+/// `arguments` must point to `count` texts that each satisfy [`read_text`]'s
+/// requirements, and `exit_code` to a writable `i32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mssql_sqlcmd_modern_run(
+    arguments: *const MssqlSqlcmdText,
+    count: usize,
+    exit_code: *mut i32,
+) -> i32 {
+    if arguments.is_null() || exit_code.is_null() {
+        return MSSQL_SQLCMD_NULL_ARGUMENT;
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        // SAFETY: the caller guarantees `count` readable texts.
+        let texts = unsafe { std::slice::from_raw_parts(arguments, count) };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the caller guarantees each text's pointer and length.
+            let arguments: Vec<String> = texts
+                .iter()
+                .map(|text| unsafe { read_text(*text) }.unwrap_or_default())
+                .collect();
+            crate::modern::run(arguments)
+        }));
+        let (status, code) = match outcome {
+            Ok(code) => (MSSQL_SQLCMD_OK, code),
+            Err(_) => (MSSQL_SQLCMD_INTERNAL_ERROR, 1),
+        };
+        // SAFETY: the caller guarantees `exit_code` is writable.
+        unsafe { *exit_code = code };
+        status
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let _ = count;
+        MSSQL_SQLCMD_UNSUPPORTED
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1833,6 +1909,79 @@ mod tests {
 
     fn utf16(value: &str) -> Vec<u16> {
         value.encode_utf16().collect()
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn modern_commands_are_recognized_by_their_first_argument() {
+        for (argument, expected) in [
+            ("create", 1),
+            ("drop", 1),
+            ("--help", 1),
+            ("-S", 0),
+            ("query", 0),
+            ("", 0),
+        ] {
+            let units = utf16(argument);
+            let text = MssqlSqlcmdText {
+                data: units.as_ptr(),
+                len: units.len(),
+            };
+            // SAFETY: `text` points at `units`, which outlives the call.
+            assert_eq!(
+                unsafe { mssql_sqlcmd_modern_is_command(text) },
+                expected,
+                "{argument}"
+            );
+        }
+        let null = MssqlSqlcmdText {
+            data: std::ptr::null(),
+            len: 0,
+        };
+        // SAFETY: a null text is allowed.
+        assert_eq!(unsafe { mssql_sqlcmd_modern_is_command(null) }, 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_modern_command_that_is_misused_exits_with_one() {
+        let arguments: Vec<Vec<u16>> = ["sqlcmd", "start", "unexpected"].map(utf16).to_vec();
+        let texts: Vec<MssqlSqlcmdText> = arguments
+            .iter()
+            .map(|units| MssqlSqlcmdText {
+                data: units.as_ptr(),
+                len: units.len(),
+            })
+            .collect();
+        let mut exit_code = -1;
+        // SAFETY: `texts` points at `arguments`, which outlive the call.
+        let status =
+            unsafe { mssql_sqlcmd_modern_run(texts.as_ptr(), texts.len(), &mut exit_code) };
+        assert_eq!(status, MSSQL_SQLCMD_OK);
+        assert_eq!(exit_code, 1);
+    }
+
+    #[test]
+    fn running_a_modern_command_needs_arguments_and_somewhere_to_put_the_exit_code() {
+        let mut exit_code = 0;
+        // SAFETY: null pointers are rejected before they are read.
+        unsafe {
+            assert_eq!(
+                mssql_sqlcmd_modern_run(std::ptr::null(), 0, &mut exit_code),
+                MSSQL_SQLCMD_NULL_ARGUMENT
+            );
+            assert_eq!(
+                mssql_sqlcmd_modern_run(
+                    &MssqlSqlcmdText {
+                        data: std::ptr::null(),
+                        len: 0
+                    },
+                    1,
+                    std::ptr::null_mut()
+                ),
+                MSSQL_SQLCMD_NULL_ARGUMENT
+            );
+        }
     }
 
     fn text(units: &[u16]) -> MssqlSqlcmdText {

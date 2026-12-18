@@ -70,6 +70,23 @@ returns `MSSQL_SQLCMD_UNSUPPORTED`.
 See the [diagnose reference](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/diagnose.md)
 for the depths, the report, the exit codes and what is shown or labelled.
 
+## Modern commands
+
+`sqlcmd create mssql`, `start`, `stop` and `delete` (also `install`, `uninstall`,
+`drop`, `remove`) make and manage SQL Server containers, as go-sqlcmd's do.
+Native sqlcmd hands them the command line through `mssql_sqlcmd_modern_run`
+when its first argument names one or is `--help`, which lists them
+(`mssql_sqlcmd_modern_is_command`); the
+classic options never reach this crate. They keep their state in
+`~/.sqlcmd/sqlconfig` in go-sqlcmd's format, so either tool can manage the
+containers the other made. Docker is the container tool today; the others
+(Podman, nerdctl, ...) are added behind the same `ContainerRuntime` trait. Like
+diagnose, the modern commands need `mssql-tds` and are left out of `win-x86`
+builds.
+
+See the [modern commands guide](https://github.com/microsoft/mssql-rs/blob/main/mssql-sqlcmd/docs/modern-commands.md)
+for how they differ from go-sqlcmd and how to add a container tool.
+
 ## Localization
 
 The diagnose reports, text and JSON, follow the locale native sqlcmd resolved

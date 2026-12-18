@@ -6079,6 +6079,711 @@
       "message": "The Kerberos credentials cache is a thread keyring, which only the thread that holds it can read, and diagnose reads the credentials on a thread of its own, so whether a valid ticket was available is not known.",
       "translation": "The Kerberos credentials cache is a thread keyring, which only the thread that holds it can read, and diagnose reads the credentials on a thread of its own, so whether a valid ticket was available is not known.",
       "placeholders": []
+    },
+    {
+      "id": "modern.common.no_current_context",
+      "message": "No current context",
+      "translation": "No current context",
+      "placeholders": []
+    },
+    {
+      "id": "modern.common.hint_view_contexts",
+      "message": "To view available contexts",
+      "translation": "To view available contexts",
+      "placeholders": []
+    },
+    {
+      "id": "modern.common.hint_view_contexts_long",
+      "message": "View available contexts",
+      "translation": "View available contexts",
+      "placeholders": []
+    },
+    {
+      "id": "modern.common.no_container",
+      "message": "Current context does not have a container",
+      "translation": "Current context does not have a container",
+      "placeholders": []
+    },
+    {
+      "id": "modern.eula.not_accepted",
+      "message": "EULA not accepted",
+      "translation": "EULA not accepted",
+      "placeholders": []
+    },
+    {
+      "id": "modern.eula.hint_flag",
+      "message": "Either, add the {flag} flag to the command-line",
+      "translation": "Either, add the {flag} flag to the command-line",
+      "placeholders": [
+        {
+          "id": "flag",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "flag"
+        }
+      ]
+    },
+    {
+      "id": "modern.eula.hint_environment",
+      "message": "Or, set the environment variable i.e. {keyword} {variable}=YES",
+      "translation": "Or, set the environment variable i.e. {keyword} {variable}=YES",
+      "placeholders": [
+        {
+          "id": "keyword",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "keyword"
+        },
+        {
+          "id": "variable",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "variable"
+        }
+      ]
+    },
+    {
+      "id": "modern.hint.run_query",
+      "message": "Run a query",
+      "translation": "Run a query",
+      "placeholders": []
+    },
+    {
+      "id": "modern.hint.interactive",
+      "message": "Start interactive session",
+      "translation": "Start interactive session",
+      "placeholders": []
+    },
+    {
+      "id": "modern.hint.change_context",
+      "message": "Change current context",
+      "translation": "Change current context",
+      "placeholders": []
+    },
+    {
+      "id": "modern.hint.view_config",
+      "message": "View sqlcmd configuration",
+      "translation": "View sqlcmd configuration",
+      "placeholders": []
+    },
+    {
+      "id": "modern.hint.connection_strings",
+      "message": "See connection strings",
+      "translation": "See connection strings",
+      "placeholders": []
+    },
+    {
+      "id": "modern.hint.remove",
+      "message": "Remove",
+      "translation": "Remove",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.database_name_invalid",
+      "message": "--user-database {name} contains non-ASCII chars and/or quotes",
+      "translation": "--user-database {name} contains non-ASCII chars and/or quotes",
+      "placeholders": [
+        {
+          "id": "name",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "name"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.downloading",
+      "message": "Downloading {image}",
+      "translation": "Downloading {image}",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.starting",
+      "message": "Starting {image}",
+      "translation": "Starting {image}",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.context_created",
+      "message": "Created context \"{context}\" in \"{file}\", configuring user account...",
+      "translation": "Created context \"{context}\" in \"{file}\", configuring user account...",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        },
+        {
+          "id": "file",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.sa_disabled",
+      "message": "Disabled \"sa\" account (and rotated \"sa\" password). Creating user \"{user}\"",
+      "translation": "Disabled \"sa\" account (and rotated \"sa\" password). Creating user \"{user}\"",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.creating_database",
+      "message": "Creating default database [{database}]",
+      "translation": "Creating default database [{database}]",
+      "placeholders": [
+        {
+          "id": "database",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "database"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.ready",
+      "message": "Now ready for client connections on port {port}",
+      "translation": "Now ready for client connections on port {port}",
+      "placeholders": [
+        {
+          "id": "port",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "port"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.download_failed",
+      "message": "Unable to download image {image}",
+      "translation": "Unable to download image {image}",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.hint_runtime_installed",
+      "message": "Is a container runtime installed on this machine (e.g. Podman or Docker)?\n\tIf not, download desktop engine from:\n\t\thttps://podman-desktop.io/\n\t\tor\n\t\thttps://docs.docker.com/get-docker/",
+      "translation": "Is a container runtime installed on this machine (e.g. Podman or Docker)?\n\tIf not, download desktop engine from:\n\t\thttps://podman-desktop.io/\n\t\tor\n\t\thttps://docs.docker.com/get-docker/",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.hint_runtime_running",
+      "message": "Is a container runtime running?  (Try `{podman}` or `{docker}` (list containers), does it return without error?)",
+      "translation": "Is a container runtime running?  (Try `{podman}` or `{docker}` (list containers), does it return without error?)",
+      "placeholders": [
+        {
+          "id": "podman",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "podman"
+        },
+        {
+          "id": "docker",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "docker"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.hint_pull_by_hand",
+      "message": "If `podman ps` or `docker ps` works, try downloading the image with:\n\t`podman|docker pull {image}`",
+      "translation": "If `podman ps` or `docker ps` works, try downloading the image with:\n\t`podman|docker pull {image}`",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.using_invalid",
+      "message": "{value} is not a valid URL for --using flag",
+      "translation": "{value} is not a valid URL for --using flag",
+      "placeholders": [
+        {
+          "id": "value",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "value"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.using_hint_scheme",
+      "message": "--using URL must be http or https",
+      "translation": "--using URL must be http or https",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_hint_path",
+      "message": "--using URL must have a path to .bak file",
+      "translation": "--using URL must have a path to .bak file",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_type_invalid",
+      "message": "Invalid --using file type",
+      "translation": "Invalid --using file type",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_hint_type",
+      "message": "--using file URL must be a .bak file",
+      "translation": "--using file URL must be a .bak file",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.download_file_failed",
+      "message": "Unable to download file",
+      "translation": "Unable to download file",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_hint_missing",
+      "message": "File does not exist at URL",
+      "translation": "File does not exist at URL",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.downloading_file",
+      "message": "Downloading {file}",
+      "translation": "Downloading {file}",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.download_into_container_failed",
+      "message": "Unable to download {file} into the container",
+      "translation": "Unable to download {file} into the container",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.restoring",
+      "message": "Restoring database {database}",
+      "translation": "Restoring database {database}",
+      "placeholders": [
+        {
+          "id": "database",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "database"
+        }
+      ]
+    },
+    {
+      "id": "modern.start.starting",
+      "message": "Starting \"{image}\" for context \"{context}\"",
+      "translation": "Starting \"{image}\" for context \"{context}\"",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        },
+        {
+          "id": "context",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.start.hint_create",
+      "message": "Create new context with a sql container",
+      "translation": "Create new context with a sql container",
+      "placeholders": []
+    },
+    {
+      "id": "modern.stop.stopping",
+      "message": "Stopping \"{image}\" for context \"{context}\"",
+      "translation": "Stopping \"{image}\" for context \"{context}\"",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        },
+        {
+          "id": "context",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.stop.hint_create",
+      "message": "Create a new context with a SQL Server container",
+      "translation": "Create a new context with a SQL Server container",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.no_endpoints",
+      "message": "No endpoints to uninstall",
+      "translation": "No endpoints to uninstall",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.completed",
+      "message": "Operation completed successfully",
+      "translation": "Operation completed successfully",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.current_is_now",
+      "message": "Current context is now {context}",
+      "translation": "Current context is now {context}",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.confirm",
+      "message": "Current context is \"{context}\". Do you want to continue? (Y/N)",
+      "translation": "Current context is \"{context}\". Do you want to continue? (Y/N)",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.cancelled",
+      "message": "Operation cancelled.",
+      "translation": "Operation cancelled.",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.verifying",
+      "message": "Verifying no user (non-system) database (.mdf) files",
+      "translation": "Verifying no user (non-system) database (.mdf) files",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.removing",
+      "message": "Removing context {context}",
+      "translation": "Removing context {context}",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.stopping",
+      "message": "Stopping {image}",
+      "translation": "Stopping {image}",
+      "placeholders": [
+        {
+          "id": "image",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "image"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.already_gone",
+      "message": "Container \"{id}\" no longer exists, continuing to remove context...",
+      "translation": "Container \"{id}\" no longer exists, continuing to remove context...",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.hint_create_context",
+      "message": "Create context",
+      "translation": "Create context",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.hint_create_mssql",
+      "message": "Create context with SQL Server container",
+      "translation": "Create context with SQL Server container",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.hint_add_context",
+      "message": "Add a context manually",
+      "translation": "Add a context manually",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.user_database_present",
+      "message": "Unable to continue, a user (non-system) database ({file}) is present",
+      "translation": "Unable to continue, a user (non-system) database ({file}) is present",
+      "placeholders": [
+        {
+          "id": "file",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "file"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.hint_drop_database",
+      "message": "If the database is mounted, run {command}",
+      "translation": "If the database is mounted, run {command}",
+      "placeholders": [
+        {
+          "id": "command",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "command"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.hint_force",
+      "message": "Pass in the flag {flag} to override this safety check for user (non-system) databases",
+      "translation": "Pass in the flag {flag} to override this safety check for user (non-system) databases",
+      "placeholders": [
+        {
+          "id": "flag",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "flag"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.container_shared",
+      "message": "Context \"{context}\" still uses the container, leaving it in place",
+      "translation": "Context \"{context}\" still uses the container, leaving it in place",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.scan_failed",
+      "message": "Unable to check that no user (non-system) database is present",
+      "translation": "Unable to check that no user (non-system) database is present",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.scan_exit",
+      "message": "the search exited with code {code}",
+      "translation": "the search exited with code {code}",
+      "placeholders": [
+        {
+          "id": "code",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "code"
+        }
+      ]
+    },
+    {
+      "id": "modern.delete.scan_killed",
+      "message": "the search was ended before it finished",
+      "translation": "the search was ended before it finished",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.scan_incomplete",
+      "message": "the search did not list SQL Server's own databases",
+      "translation": "the search did not list SQL Server's own databases",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.using_hint_file_name",
+      "message": "The backup file name must not contain a path separator or control character",
+      "translation": "The backup file name must not contain a path separator or control character",
+      "placeholders": []
+    },
+    {
+      "id": "modern.create.hint_remove_container",
+      "message": "Container \"{id}\" is still there, remove it with {command}",
+      "translation": "Container \"{id}\" is still there, remove it with {command}",
+      "placeholders": [
+        {
+          "id": "id",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "id"
+        },
+        {
+          "id": "command",
+          "string": "%[2]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 2,
+          "expr": "command"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.creating_user",
+      "message": "Creating user \"{user}\"",
+      "translation": "Creating user \"{user}\"",
+      "placeholders": [
+        {
+          "id": "user",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "user"
+        }
+      ]
+    },
+    {
+      "id": "modern.create.sa_disabled_done",
+      "message": "Disabled \"sa\" account (and rotated \"sa\" password)",
+      "translation": "Disabled \"sa\" account (and rotated \"sa\" password)",
+      "placeholders": []
+    },
+    {
+      "id": "modern.delete.changed",
+      "message": "Context \"{context}\" changed while waiting, nothing was deleted",
+      "translation": "Context \"{context}\" changed while waiting, nothing was deleted",
+      "placeholders": [
+        {
+          "id": "context",
+          "string": "%[1]s",
+          "type": "string",
+          "underlyingType": "string",
+          "argNum": 1,
+          "expr": "context"
+        }
+      ]
     }
   ]
 }
