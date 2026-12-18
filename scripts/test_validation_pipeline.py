@@ -1981,7 +1981,7 @@ def test_aces_jobs_prepare_before_dependencies_and_always_restore_the_openssl_li
 @pytest.mark.parametrize(
     ("remote", "expected"),
     [
-        (False, {"osType": "MacOS", "architecture": "arm64"}),
+        (False, {"osType": "MacOS"}),
         (True, {"osType": "MacOS", "architecture": "x64", "usePythonVersionTask": False}),
     ],
 )
@@ -1998,6 +1998,10 @@ def test_macos_non_pr_wheel_interpreter_matches_agent(remote, expected):
         if key not in (_MACOS_REMOTE, _ELSE)
     }
     selected.update(parameters[_MACOS_REMOTE if remote else _ELSE])
+    if not remote:
+        image = job["pool"][_ELSE]["vmImage"]
+        image_architecture = "arm64" if image.lower().endswith("-arm64") else "x64"
+        assert selected.pop("architecture") == image_architecture, image
     assert selected == expected
 
 
