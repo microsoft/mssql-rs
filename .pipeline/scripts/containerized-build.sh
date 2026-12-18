@@ -51,10 +51,12 @@ fi
 
 # Verify fuzz targets compile (PR builds only)
 if [ "$IS_PR_BUILD" = "true" ]; then
+  # Keep the ARM checks on the same nightly as the PR fuzz builds (issue #1109).
+  read -r fuzz_toolchain < .pipeline/fuzz-toolchain.txt
   echo '==> Installing nightly toolchain for fuzz build check...'
-  rustup toolchain install nightly --profile minimal
+  rustup toolchain install "$fuzz_toolchain" --profile minimal
   echo '==> Checking fuzz targets compile...'
-  RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-tds/fuzz/Cargo.toml
-  RUSTFLAGS="--cfg fuzzing" cargo +nightly check --manifest-path mssql-odbc/fuzz/Cargo.toml
+  RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" check --manifest-path mssql-tds/fuzz/Cargo.toml
+  RUSTFLAGS="--cfg fuzzing" cargo "+$fuzz_toolchain" check --manifest-path mssql-odbc/fuzz/Cargo.toml
   echo '==> Fuzz build check passed.'
 fi
