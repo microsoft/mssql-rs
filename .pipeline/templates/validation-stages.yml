@@ -711,8 +711,6 @@ stages:
             phase: teardown
             clientId: test_macos
             sentinelName: test_macos
-
-      - ${{ if eq(parameters.macOSRemoteSql, true) }}:
         - template: macos-aces-cleanup-template.yml
 
 # Kerberos tests for PRs (fast - 2 distros: ubuntu22 + alpine318)
