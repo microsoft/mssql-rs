@@ -153,7 +153,12 @@ fn directory_servers(realm: &str, resolve: Resolve) -> Vec<Server> {
 /// The global catalogs `resolve` lists for the forest whose root domain is
 /// `forest` (a DNS name): only the forest's root has their records.
 fn global_catalogs(forest: &str, resolve: Resolve) -> Vec<Server> {
-    resolve(&format!("_gc._tcp.{forest}"))
+    catalog_servers(resolve(&format!("_gc._tcp.{forest}")))
+}
+
+/// The global catalogs `records` list, the first few.
+fn catalog_servers(records: Vec<Srv>) -> Vec<Server> {
+    records
         .into_iter()
         .take(SERVERS_PER_KIND)
         .map(|record| Server {
@@ -163,6 +168,27 @@ fn global_catalogs(forest: &str, resolve: Resolve) -> Vec<Server> {
             base: String::new(),
         })
         .collect()
+}
+
+/// The records `resolve` lists for `name`, if it answers by `deadline`, else
+/// none. It may block on DNS for longer: it runs on a thread of its own,
+/// which is left to finish alone. Each thread has its own resolver state
+/// (glibc's and Apple's `_res`; musl's resolver keeps none), so one left
+/// running does not meet a later query.
+fn resolve_by(resolve: Resolve, name: String, deadline: Instant) -> Vec<Srv> {
+    let Some(left) = left(deadline) else {
+        return Vec::new();
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let resolving = std::thread::Builder::new()
+        .name("sqlcmd-diagnose-srv".to_string())
+        .spawn(move || {
+            let _ = sender.send(resolve(&name));
+        });
+    match resolving {
+        Ok(_) => receiver.recv_timeout(left).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// The DNS name of a domain's naming context (`DC=contoso,DC=com`), if it
@@ -531,6 +557,8 @@ struct Connection {
     layer: Option<Layer>,
     /// What was read (and unwrapped) but not yet taken as a message.
     received: Vec<u8>,
+    /// What was read of the layer's next buffer, while it is not whole yet.
+    wrapped: Vec<u8>,
     next_id: i64,
 }
 
@@ -553,6 +581,7 @@ impl Connection {
                         deadline,
                         layer: None,
                         received: Vec::new(),
+                        wrapped: Vec::new(),
                         next_id: 1,
                     });
                 }
@@ -565,16 +594,17 @@ impl Connection {
     /// Binds, then searches for the SPN, and says what it came to. On a
     /// domain controller of a domain that is not its forest's root, a
     /// global catalog of the forest is searched first, as only it covers
-    /// the forest; the domain, when none completes the search. The global
-    /// catalogs have the time left but one share of it, which the domain's
-    /// own search, on this connection already bound, keeps.
+    /// the forest; the domain, when none completes the search. That detour,
+    /// from reading the root's name and finding its catalogs to their
+    /// search, has half the time left when it starts: the domain's own
+    /// search, on this connection already bound, keeps the other half,
+    /// whatever the detour comes to.
     fn lookup(&mut self, server: &Server, query: &Query, directory: Directory) -> Lookup {
         let looked_up = (directory.bind)(self, &server.host).and_then(|()| {
-            if let Some(catalogs) = self.forest_catalogs(server, directory.resolve) {
-                let left = left(query.deadline).unwrap_or_default();
-                let reserved = left / u32::try_from(catalogs.len() + 1).unwrap_or(u32::MAX);
+            let detour = query.deadline - left(query.deadline).unwrap_or_default() / 2;
+            if let Some(catalogs) = self.forest_catalogs(server, directory.resolve, detour) {
                 let forest = Query {
-                    deadline: query.deadline - reserved,
+                    deadline: detour,
                     ..query.clone()
                 };
                 if let found @ Lookup::Searched { .. } = lookup_on(&catalogs, &forest, directory) {
@@ -591,16 +621,26 @@ impl Connection {
     /// domain's forest when its domain is not the forest's root, as its
     /// RootDSE names the root: a child domain has none under its own name.
     /// `None` on a global catalog, for a forest's root domain, or when the
-    /// root could not be read.
-    fn forest_catalogs(&mut self, server: &Server, resolve: Resolve) -> Option<Vec<Server>> {
+    /// root could not be read. The root is read, and its catalogs' records
+    /// found, by `by`.
+    fn forest_catalogs(
+        &mut self,
+        server: &Server,
+        resolve: Resolve,
+        by: Instant,
+    ) -> Option<Vec<Server>> {
         if server.scope != Scope::Domain {
             return None;
         }
-        let root = self.root_domain_naming_context()?;
+        let deadline = std::mem::replace(&mut self.deadline, by);
+        let root = self.root_domain_naming_context();
+        self.deadline = deadline;
+        let root = root?;
         if root.eq_ignore_ascii_case(&server.base) {
             return None;
         }
-        Some(global_catalogs(&dns_name(&root)?, resolve))
+        let records = resolve_by(resolve, format!("_gc._tcp.{}", dns_name(&root)?), by);
+        Some(catalog_servers(records))
     }
 
     /// The naming context of the forest's root domain, as the server's
@@ -659,10 +699,11 @@ impl Connection {
                     let id = self.send(&bind_request(&wrapped)).map_err(Lookup::Failed)?;
                     match self.receive(id).map_err(Lookup::Failed)? {
                         Operation::Bind { result, .. } if result.code == 0 => {
-                            self.layer = Some(Layer {
+                            self.establish(Layer {
                                 context: Box::new(context),
                                 seal,
-                            });
+                            })
+                            .map_err(Lookup::Failed)?;
                             return Ok(());
                         }
                         Operation::Bind { result, .. } => return Err(ldap_failure(result)),
@@ -673,6 +714,18 @@ impl Connection {
             }
         }
         Err(Lookup::Failed(protocol_failure()))
+    }
+
+    /// Puts `layer` in place once the bind completed: every message after
+    /// the final bind response is protected by it, so anything already read
+    /// past that response, unprotected, fails the lookup rather than being
+    /// taken as the directory's.
+    fn establish(&mut self, layer: Layer) -> Result<(), Failure> {
+        if !self.received.is_empty() {
+            return Err(protocol_failure());
+        }
+        self.layer = Some(layer);
+        Ok(())
     }
 
     /// Searches for the accounts whose `attribute` is `value`.
@@ -771,14 +824,25 @@ impl Connection {
     fn fill(&mut self) -> Result<(), Failure> {
         let more = match &mut self.layer {
             Some(layer) => {
-                let mut length = [0u8; 4];
-                read_exact(&mut self.stream, self.deadline, &mut length)?;
-                let length = u32::from_be_bytes(length) as usize;
-                if length > MAX_MESSAGE {
-                    return Err(protocol_failure());
-                }
-                let mut token = vec![0u8; length];
-                read_exact(&mut self.stream, self.deadline, &mut token)?;
+                // The buffer's length, then the buffer, kept as they come: a
+                // read that runs out of time partway leaves the rest to the
+                // next, so what follows is still read in step.
+                let token = loop {
+                    let whole = match self.wrapped.first_chunk::<4>() {
+                        Some(length) => match u32::from_be_bytes(*length) as usize {
+                            length if length <= MAX_MESSAGE => 4 + length,
+                            _ => return Err(protocol_failure()),
+                        },
+                        None => 4,
+                    };
+                    let have = self.wrapped.len();
+                    if have == whole {
+                        break std::mem::take(&mut self.wrapped).split_off(4);
+                    }
+                    let mut buffer = vec![0u8; (whole - have).min(16 << 10)];
+                    let read = read(&mut self.stream, self.deadline, &mut buffer)?;
+                    self.wrapped.extend_from_slice(&buffer[..read]);
+                };
                 let (message, sealed) = layer.context.unwrap(&token).map_err(Failure::Security)?;
                 if layer.seal && !sealed {
                     return Err(not_sealed());
@@ -786,7 +850,16 @@ impl Connection {
                 message
             }
             None => {
-                let mut buffer = vec![0u8; 16 << 10];
+                // Only up to the end of the message under way, its header a
+                // byte at a time: what follows the final bind response is the
+                // security layer's (RFC 4422, 3.7), which `unwrap` checks.
+                let wanted =
+                    match ber::framed_length(&self.received).map_err(|()| protocol_failure())? {
+                        Some(length) => length.saturating_sub(self.received.len()),
+                        None => 1,
+                    }
+                    .clamp(1, 16 << 10);
+                let mut buffer = vec![0u8; wanted];
                 let read = read(&mut self.stream, self.deadline, &mut buffer)?;
                 buffer.truncate(read);
                 buffer
@@ -808,14 +881,6 @@ fn read(stream: &mut TcpStream, deadline: Instant, buffer: &mut [u8]) -> Result<
         0 => Err(closed()),
         read => Ok(read),
     }
-}
-
-fn read_exact(stream: &mut TcpStream, deadline: Instant, buffer: &mut [u8]) -> Result<(), Failure> {
-    let mut at = 0;
-    while at < buffer.len() {
-        at += read(stream, deadline, &mut buffer[at..])?;
-    }
-    Ok(())
 }
 
 /// The time left before `deadline`, if any.
@@ -1154,6 +1219,100 @@ mod tests {
         assert!(matches!(signed.receive(1), Ok(Operation::Done(_))));
     }
 
+    /// An established context whose tokens carry its own mark, as a real
+    /// one's carry its signature: it unwraps only those.
+    struct Marking;
+
+    impl Protect for Marking {
+        fn wrap(&mut self, _: bool, message: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+            Ok(([&b"MIC:"[..], message].concat(), false))
+        }
+
+        fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+            token
+                .strip_prefix(b"MIC:")
+                .map(|message| (message.to_vec(), false))
+                .ok_or(SecurityError::InvalidToken)
+        }
+    }
+
+    /// The final bind response with an unprotected answer behind it, sent
+    /// together as a tampered stream would: the answer is the security
+    /// layer's to check, so it is read only once the layer is in place, and
+    /// refused, whether framed as a layer's buffer or not. Anything read
+    /// past the bind response before then refuses the layer itself.
+    #[test]
+    fn nothing_after_the_final_bind_response_is_taken_unprotected() {
+        let forged = message(3, &result(0x65, 0, "", &[]));
+        let mut framed = u32::try_from(forged.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend(&forged);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for after in [forged.clone(), framed] {
+            let mut stream = message(2, &result(0x61, 0, "", &[]));
+            stream.extend(&after);
+            let mut connection =
+                Connection::open(&sending_server(stream), deadline, deadline).unwrap();
+            assert!(matches!(
+                connection.receive(2),
+                Ok(Operation::Bind { result, .. }) if result.code == 0
+            ));
+            connection
+                .establish(Layer {
+                    context: Box::new(Marking),
+                    seal: false,
+                })
+                .unwrap();
+            assert!(connection.receive(3).is_err());
+        }
+
+        let mut over_read =
+            Connection::open(&sending_server(Vec::new()), deadline, deadline).unwrap();
+        over_read.received = forged;
+        let layer = Layer {
+            context: Box::new(Marking),
+            seal: false,
+        };
+        assert!(over_read.establish(layer).is_err());
+        assert!(over_read.layer.is_none());
+    }
+
+    /// A protected answer the deadline cuts off, in its length or in its
+    /// buffer, is read on by the next read from where it stopped: what
+    /// follows a read that ran out of time is still read in step.
+    #[test]
+    fn a_protected_answer_cut_off_by_the_deadline_is_read_on_where_it_stopped() {
+        let done = message(3, &result(0x65, 0, "", &[]));
+        let token = [&b"MIC:"[..], &done].concat();
+        let mut framed = u32::try_from(token.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend(&token);
+        for at in [2, 6] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = Server {
+                host: "127.0.0.1".to_string(),
+                port: listener.local_addr().unwrap().port(),
+                scope: Scope::Domain,
+                base: String::new(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut connection = Connection::open(&server, deadline, deadline).unwrap();
+            connection.layer = Some(Layer {
+                context: Box::new(Marking),
+                seal: false,
+            });
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&framed[..at]).unwrap();
+            connection.deadline = Instant::now() + Duration::from_millis(300);
+            assert!(connection.receive(3).is_err());
+            assert_eq!(connection.wrapped.len(), at);
+            stream.write_all(&framed[at..]).unwrap();
+            connection.deadline = Instant::now() + Duration::from_secs(5);
+            assert!(matches!(
+                connection.receive(3),
+                Ok(Operation::Done(result)) if result.code == 0
+            ));
+        }
+    }
+
     /// A server on this computer that reads one message and answers it with
     /// `answer`, then holds the connection until the client is done.
     fn answering_server(answer: Vec<u8>) -> Server {
@@ -1294,7 +1453,7 @@ mod tests {
         let catalogs = |root: &str, server: &Server| {
             let answering = answering_server(rootdse_answer(root));
             let mut connection = Connection::open(&answering, deadline, deadline).unwrap();
-            connection.forest_catalogs(server, resolve)
+            connection.forest_catalogs(server, resolve, deadline)
         };
         assert_eq!(
             catalogs("DC=contoso,DC=com", &servers[0]),
@@ -1324,15 +1483,14 @@ mod tests {
     /// domain controller searches its own domain, on the same connection.
     #[test]
     fn a_child_domains_search_goes_to_its_forests_global_catalog() {
-        thread_local! {
-            static CATALOG_PORT: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
-        }
+        // Read by the resolver, on a thread of its own.
+        static CATALOG_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
         fn resolve(name: &str) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
                     weight: 100,
-                    port: CATALOG_PORT.get(),
+                    port: CATALOG_PORT.load(std::sync::atomic::Ordering::SeqCst),
                     target: "127.0.0.1".to_string(),
                 }],
                 _ => Vec::new(),
@@ -1347,7 +1505,7 @@ mod tests {
             bind: bound,
         };
         let look_up = |catalog_port: u16| {
-            CATALOG_PORT.set(catalog_port);
+            CATALOG_PORT.store(catalog_port, std::sync::atomic::Ordering::SeqCst);
             // The RootDSE names the forest's root, then the domain's search.
             let dc = Server {
                 base: "DC=child,DC=contoso,DC=com".to_string(),
@@ -1484,15 +1642,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_forest_catalog_that_never_connects_leaves_the_domain_its_time() {
-        thread_local! {
-            static CATALOG_PORT: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
-        }
+        // Read by the resolver, on a thread of its own.
+        static CATALOG_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
         fn resolve(name: &str) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
                     weight: 100,
-                    port: CATALOG_PORT.get(),
+                    port: CATALOG_PORT.load(std::sync::atomic::Ordering::SeqCst),
                     target: "127.0.0.1".to_string(),
                 }],
                 _ => Vec::new(),
@@ -1502,7 +1659,7 @@ mod tests {
             Ok(())
         }
         let (unconnectable, _listener, _queued) = unconnectable_server();
-        CATALOG_PORT.set(unconnectable.port);
+        CATALOG_PORT.store(unconnectable.port, std::sync::atomic::Ordering::SeqCst);
         let dc = Server {
             base: "DC=child,DC=contoso,DC=com".to_string(),
             ..conversing_server(vec![
@@ -1535,6 +1692,52 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// A child domain whose forest's catalogs DNS does not name in time, or
+    /// whose domain controller does not answer for the forest's root, keeps
+    /// its domain's search: the detour to the forest has half the time left
+    /// when it starts, and the domain controller's own search, on its
+    /// connection already bound, the rest.
+    #[test]
+    fn a_forest_detour_that_stalls_leaves_the_domain_its_time() {
+        fn stalled(name: &str) -> Vec<Srv> {
+            if name == "_gc._tcp.contoso.com" {
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            Vec::new()
+        }
+        fn bound(_: &mut Connection, _: &str) -> Result<(), Lookup> {
+            Ok(())
+        }
+        // The RootDSE answered, then not answered at all.
+        for rootdse in [rootdse_answer("DC=contoso,DC=com"), Vec::new()] {
+            let dc = Server {
+                base: "DC=child,DC=contoso,DC=com".to_string(),
+                ..conversing_server(vec![rootdse, account_answer(2, "DOMAIN$")])
+            };
+            let started = Instant::now();
+            let query = Query {
+                spn: "MSSQLSvc/sql.child.contoso.com:1433".to_string(),
+                realm: Some("CHILD.CONTOSO.COM".to_string()),
+                credentials_unread: false,
+                deadline: started + Duration::from_secs(4),
+            };
+            let mut connection = Connection::open(&dc, query.deadline, query.deadline).unwrap();
+            let directory = Directory {
+                resolve: stalled,
+                bind: bound,
+            };
+            match connection.lookup(&dc, &query, directory) {
+                Lookup::Searched { scope, accounts } => {
+                    assert_eq!(scope, Scope::Domain);
+                    let names: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
+                    assert_eq!(names, ["DOMAIN$"]);
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
     }
 
     /// More than one account is all a search needs: a server that sends
