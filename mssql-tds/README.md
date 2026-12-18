@@ -95,6 +95,13 @@ Set `default-features = false` to omit integrated authentication and use
 separately. Linux builds require OpenSSL development libraries; Unix integrated
 authentication loads GSSAPI at runtime.
 
+For Unix Kerberos over TCP, the generated service principal is
+`MSSQLSvc/<hostname>:<port>` after hostname canonicalization. The port is
+preserved when importing the name into GSSAPI. Explicit `server_spn` values
+support `service/host:port`, `service/host:port@REALM`, and GSSAPI's
+`service@host:port` form. Port and instance suffixes are retained; there is no
+automatic retry with a portless principal.
+
 `azure-authentication` adds the Azure SDK and its dependencies, so it is opt-in.
 Enabling it registers nothing and starts no authentication: the application
 picks a factory for each connection and inserts it into

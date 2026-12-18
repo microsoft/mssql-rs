@@ -6903,7 +6903,7 @@ impl Diagnosis {
                 .fields
                 .push(Field::plain("kerberosTicketCache", "notApplicable")),
             Some(lookup) => {
-                let spn = self.spn.clone();
+                let spn = self.spn.as_deref().map(platform_spn);
                 // Read on a thread of its own as the identity this one has:
                 // the client it impersonates, whose login they are for.
                 let caller = identity::CallerIdentity::capture();
@@ -8265,14 +8265,14 @@ fn spn_endpoint(target: &Target, group: &Transport) -> Option<(String, u16)> {
 }
 
 /// An SPN in the form the platform's security package takes: GSSAPI's
-/// host-based `service@host` off Windows, as the client converts the SPNs
-/// it makes.
+/// host-based `service@host[:port]` off Windows, as the client converts
+/// unqualified SPNs; explicit realm-qualified principals stay unchanged.
 fn platform_spn(spn: &str) -> String {
     if cfg!(unix)
+        && !spn.contains('@')
         && let Some((service, rest)) = spn.split_once('/')
     {
-        let host = rest.rfind(':').map_or(rest, |at| &rest[..at]);
-        return format!("{service}@{host}");
+        return format!("{service}@{rest}");
     }
     spn.to_string()
 }
@@ -11216,11 +11216,28 @@ pub(crate) mod tests {
             Some(("localhost".to_string(), 1433))
         );
         let expected = if cfg!(unix) {
-            "MSSQLSvc@fe80::1"
+            "MSSQLSvc@fe80::1:1433"
         } else {
             "MSSQLSvc/fe80::1:1433"
         };
         assert_eq!(platform_spn("MSSQLSvc/fe80::1:1433"), expected);
+    }
+
+    #[test]
+    fn platform_spns_preserve_suffixes_and_explicit_realms() {
+        for (spn, unix) in [
+            ("MSSQLSvc/sql:1433", "MSSQLSvc@sql:1433"),
+            ("MSSQLSvc/sql:1500", "MSSQLSvc@sql:1500"),
+            ("MSSQLSvc/sql:INSTANCE", "MSSQLSvc@sql:INSTANCE"),
+            ("MSSQLSvc/::1:1433", "MSSQLSvc@::1:1433"),
+            (
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+                "MSSQLSvc/sql:1433@EXAMPLE.LOCAL",
+            ),
+            ("MSSQLSvc@sql:1433", "MSSQLSvc@sql:1433"),
+        ] {
+            assert_eq!(platform_spn(spn), if cfg!(unix) { unix } else { spn });
+        }
     }
 
     #[test]
@@ -19685,6 +19702,11 @@ pub(crate) mod tests {
     /// A valid ticket-granting ticket for alice, and a service ticket with
     /// RC4 for the SPN the attempt asked for.
     fn alices_credentials(spn: Option<String>) -> kerberos::Credentials {
+        let lookup = if cfg!(unix) {
+            "MSSQLSvc@db01.contoso.com:1433"
+        } else {
+            "MSSQLSvc/db01.contoso.com:1433"
+        };
         let mut credentials = cache_credentials(kerberos::State::Valid, false);
         credentials.principal = Some("alice@CONTOSO.COM".to_string());
         credentials.tgt = Some(kerberos::Ticket {
@@ -19693,16 +19715,14 @@ pub(crate) mod tests {
             session_key: Some(18),
             ..kerberos::Ticket::default()
         });
-        credentials.service_ticket = Some(
-            spn.filter(|spn| spn == "MSSQLSvc/db01.contoso.com:1433")
-                .map(|_| kerberos::Ticket {
-                    ends: Some(1_900_000_000),
-                    encryption: Some(23),
-                    session_key: Some(23),
-                    key_version: Some(3),
-                    ..kerberos::Ticket::default()
-                }),
-        );
+        credentials.service_ticket =
+            Some(spn.filter(|spn| spn == lookup).map(|_| kerberos::Ticket {
+                ends: Some(1_900_000_000),
+                encryption: Some(23),
+                session_key: Some(23),
+                key_version: Some(3),
+                ..kerberos::Ticket::default()
+            }));
         credentials
     }
 
@@ -21084,6 +21104,80 @@ pub(crate) mod tests {
             Some("MSSQLSvc/alias.contoso.com:1433")
         );
         assert_shows_the_given_server_spn(&diagnosis.finish(0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_server_spns_use_import_semantics_only_for_the_cache_lookup() {
+        fn ticket_only(spn: Option<String>) -> kerberos::Credentials {
+            let mut credentials = cache_credentials(kerberos::State::NoTicket, false);
+            credentials.principal = Some("alice@EXAMPLE.LOCAL".to_string());
+            credentials.read_tickets(
+                &[kerberos::Listed {
+                    client: "alice@EXAMPLE.LOCAL".to_string(),
+                    server: "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL".to_string(),
+                    ticket: kerberos::Ticket {
+                        ends: Some(200),
+                        ..kerberos::Ticket::default()
+                    },
+                }],
+                spn.as_deref(),
+            );
+            credentials
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (spn, found, another_host) in [
+            ("MSSQLSvc/SQL.Example.Local:1433", true, false),
+            ("MSSQLSvc/sql:1433", false, true),
+            ("MSSQLSvc/SQL.Example.Local:1434", false, false),
+            ("MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL", true, false),
+            (
+                "MSSQLSvc/SQL.Example.Local:1433@EXAMPLE.LOCAL",
+                false,
+                false,
+            ),
+            ("MSSQLSvc/sql.example.local:1433@OTHER.LOCAL", false, false),
+            ("MSSQLSvc@SQL.Example.Local:1433", true, false),
+        ] {
+            let mut given = request("tcp:db01,1433", Depth::ConnectionAttempt);
+            given.authentication = Authentication::Integrated;
+            given.server_spn = Some(spn.to_string());
+            given.driver = Some(fake_driver(driver::DriverOutcome::default()).0);
+            let mut diagnosis = Diagnosis::new(given);
+            diagnosis.credentials_lookup = Some(cache_lookup(ticket_only));
+            diagnosis.checks.push(Check::new(
+                CheckId::ConnectionAttempt,
+                Coverage::Inconclusive,
+            ));
+            runtime.block_on(diagnosis.enrich_driver_check(
+                0,
+                Some(&("db01".to_string(), 1433)),
+                Instant::now() + Duration::from_secs(8),
+            ));
+            let check = &diagnosis.checks[0];
+            assert_eq!(check.field("spn"), Some(spn));
+            assert_eq!(check.field("spnSource"), Some(SPN_SERVER_SPN));
+            assert_eq!(
+                check.field("serviceTicket"),
+                Some(if found { "found" } else { "notFound" }),
+                "{spn}"
+            );
+            let read = diagnosis.kerberos_credentials.as_ref().unwrap();
+            assert_eq!(read.tgt, None);
+            assert_eq!(read.valid_ticket_for_another_host, another_host, "{spn}");
+            assert_eq!(
+                read.missing_ticket_finding().and_then(|text| text.id),
+                if found || another_host {
+                    None
+                } else {
+                    Some("diagnose.finding.kerberos_no_tgt")
+                },
+                "{spn}"
+            );
+        }
     }
 
     /// The driver's check shows the given ServerSPN once, as such, with the
@@ -24712,6 +24806,11 @@ pub(crate) mod tests {
     fn the_driver_check_shows_the_credentials_read_for_the_spn_it_shows() {
         // The SPN the mock security context requests, where it was sent.
         const REQUESTED: &str = "MSSQLSvc/mock:1433";
+        const LOOKUP: &str = if cfg!(unix) {
+            "MSSQLSvc@mock:1433"
+        } else {
+            REQUESTED
+        };
         // A valid ticket-granting ticket, and a service ticket encrypted with
         // `etype`.
         fn valid(etype: i32, key_version: u32) -> kerberos::Credentials {
@@ -24730,7 +24829,7 @@ pub(crate) mod tests {
             spn: Option<String>,
             other: fn() -> kerberos::Credentials,
         ) -> kerberos::Credentials {
-            let mut credentials = if spn.as_deref() == Some(REQUESTED) {
+            let mut credentials = if spn.as_deref() == Some(LOOKUP) {
                 valid(18, 7)
             } else {
                 other()
@@ -24775,7 +24874,7 @@ pub(crate) mod tests {
                 "{report:#?}"
             );
             assert_eq!(attempt.field("spn"), Some(REQUESTED), "{attempt:#?}");
-            assert_eq!(attempt.field("kerberosPrincipal"), Some(REQUESTED));
+            assert_eq!(attempt.field("kerberosPrincipal"), Some(LOOKUP));
             assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));
             assert_eq!(attempt.field("serviceTicketKeyVersion"), Some("7"));
             assert!(
@@ -24863,9 +24962,14 @@ pub(crate) mod tests {
             });
             let attempt = checked(&report, CheckId::ConnectionAttempt);
             let spn = attempt.field("spn").expect("the SPN is shown");
+            let lookup = if cfg!(unix) && server_spn.is_some() {
+                "MSSQLSvc@mock:1433"
+            } else {
+                spn
+            };
             assert_eq!(
                 attempt.field("kerberosPrincipal"),
-                Some(spn),
+                Some(lookup),
                 "{attempt:#?}"
             );
             assert_eq!(attempt.field("ticketGrantingTicket"), Some("valid"));

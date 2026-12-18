@@ -25,6 +25,8 @@ mod credentials;
 #[cfg(windows)]
 mod lsa;
 
+#[cfg(all(test, unix))]
+pub(super) use credentials::Listed;
 pub(super) use credentials::{
     Credentials, FIELD_KEYS, not_checked_fields, not_checked_limitation, value_words,
 };

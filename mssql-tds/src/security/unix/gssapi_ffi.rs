@@ -39,6 +39,8 @@ pub(crate) type GssNameT = *mut c_void;
 
 /// GSSAPI OID structure
 #[repr(C)]
+// MIT and Apple Heimdal gssapi.h pack the ABI to 2 bytes on Intel macOS.
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), repr(packed(2)))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GssOidDesc {
     pub length: GssOmUint32,
@@ -283,6 +285,18 @@ pub(super) fn spnego_mechanism() -> GssOid {
     &GSS_SPNEGO_MECHANISM_DESC.0 as *const GssOidDesc as *mut GssOidDesc
 }
 
+// RFC 1964 section 2.1.1: GSS_KRB5_NT_PRINCIPAL_NAME (1.2.840.113554.1.2.2.1).
+static GSS_KRB5_NT_PRINCIPAL_NAME_BYTES: [u8; 10] =
+    [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x01];
+static GSS_KRB5_NT_PRINCIPAL_NAME_DESC: SyncOidDesc = SyncOidDesc(GssOidDesc {
+    length: 10,
+    elements: GSS_KRB5_NT_PRINCIPAL_NAME_BYTES.as_ptr() as *mut c_void,
+});
+
+pub(super) fn kerberos_principal_name() -> GssOid {
+    &GSS_KRB5_NT_PRINCIPAL_NAME_DESC.0 as *const GssOidDesc as *mut GssOidDesc
+}
+
 // =============================================================================
 // Static OID Definition (fallback)
 // =============================================================================
@@ -297,7 +311,7 @@ pub(super) fn spnego_mechanism() -> GssOid {
 ///
 /// This OID is standardized by RFC 2078 and has not changed since 1997.
 /// It tells the GSSAPI library how to interpret a name string - in this case,
-/// that the string is a "host-based service name" like `MSSQLSvc/server:1433`.
+/// that the string is a "host-based service name" like `MSSQLSvc@server:1433`.
 ///
 /// The OID is a LOCAL instruction to the GSSAPI library only - it is NOT
 /// transmitted over the wire. The library uses it to construct a Kerberos
@@ -1002,8 +1016,9 @@ mod tests {
                 "OID should not be null when GSSAPI is available"
             );
             let oid_desc = unsafe { &*oid };
-            assert!(oid_desc.length > 0, "OID length should be > 0");
-            println!("GSS_C_NT_HOSTBASED_SERVICE OID length: {}", oid_desc.length);
+            let length = oid_desc.length;
+            assert!(length > 0, "OID length should be > 0");
+            println!("GSS_C_NT_HOSTBASED_SERVICE OID length: {}", length);
         } else {
             println!("Skipping OID test - GSSAPI not available (krb5 not installed)");
         }
@@ -1014,7 +1029,8 @@ mod tests {
         // Test that our static fallback OID is valid
         let oid = &GSS_C_NT_HOSTBASED_SERVICE_DESC.0 as *const GssOidDesc;
         let oid_desc = unsafe { &*oid };
-        assert_eq!(oid_desc.length, 10, "Static OID should have length 10");
+        let length = oid_desc.length;
+        assert_eq!(length, 10, "Static OID should have length 10");
         assert!(
             !oid_desc.elements.is_null(),
             "Static OID elements should not be null"

@@ -121,6 +121,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- When tightening a shared authentication fixture, enumerate its existing consumers, including
+  ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
+  registered principal and retain wrong-target rejection; token-only tests do not cover login.
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config
   `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` pass before workspace `cargo bclippy`),
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).

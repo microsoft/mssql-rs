@@ -434,6 +434,10 @@ driver forms its own SPN and reports neither it nor the package it negotiated,
 and a limitation says so (it says sqlcmd's own connection forms its own SPN);
 with a `ServerSPN`, the limitation says only that sqlcmd's own connection does
 not report the package it negotiated.
+On Unix, derived SPNs retain the TCP port in `MSSQLSvc@host:port` form;
+explicit realm-qualified principals retain their given form.
+An explicit `ServerSPN` is displayed verbatim; cache lookup follows the same
+platform name-import rules as authentication.
 These Kerberos entries (`spn`, `spnSource`, the client's Kerberos credentials
 with their records and findings, and the limitations about the SPN, the
 credentials and Kerberos encryption types) appear only for endpoints where
@@ -530,8 +534,8 @@ security package failed at the login without a code that explains it, and the
 cache held no valid ticket-granting ticket and no valid service ticket for the
 SPN, the login had no Kerberos credentials to present: a confirmed finding. It
 is not drawn when the login may have used other credentials: a valid ticket for
-a host-based SPN's service on another host name (`service/host`, without a
-port or another component), which the Kerberos library can
+a host-based SPN's service on another host name, with the same port or instance
+suffix when one was requested and no extra component, which the Kerberos library can
 canonicalize the SPN's host name to, a valid ticket for SQL Server's service
 (`MSSQLSvc/...`, any host or port) when the SPN the
 login requested is not known, a valid ticket-granting ticket for another

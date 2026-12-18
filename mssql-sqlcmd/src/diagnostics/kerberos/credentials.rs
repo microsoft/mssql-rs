@@ -895,10 +895,11 @@ fn same_name(one: &str, other: &str) -> bool {
 }
 
 /// Whether `server`, a ticket's service principal, is the one `spn` names:
-/// `service/host[:port]` as it is, or a host-based `service@host` as the
-/// Kerberos library turns it into a principal, `service/host`, the host in
-/// lower case. A realm the SPN names must be the ticket's; without one, any
-/// realm matches. Names compare as the platform's library compares them.
+/// `service/host[:port]` as it is, or a host-based `service@host[:port]` as the
+/// Kerberos library turns it into a principal, the host in lower case with
+/// the port or instance suffix unchanged. A realm the SPN names must be the
+/// ticket's; without one, any realm matches. Names compare as the platform's
+/// library compares them.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
     let (server, server_realm) = server.rsplit_once('@').unwrap_or((server, ""));
@@ -907,7 +908,13 @@ pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
         (name.to_string(), realm)
     } else {
         match spn.split_once('@') {
-            Some((service, host)) => (format!("{service}/{}", host.to_ascii_lowercase()), ""),
+            Some((service, host)) => {
+                let (host, trailer) = host_and_trailer(host);
+                (
+                    format!("{service}/{}{trailer}", host.to_ascii_lowercase()),
+                    "",
+                )
+            }
             None => (spn.to_string(), ""),
         }
     };
@@ -915,10 +922,8 @@ pub(crate) fn names_spn(server: &str, spn: &str) -> bool {
 }
 
 /// Whether `server`, a ticket's service principal, is for the service a
-/// host-based `spn` (`service@host`) names, on another host name: the
-/// `service/host` principal the Kerberos library makes for the SPN when it
-/// canonicalizes the host name, without a port or instance or another
-/// component, which it never adds.
+/// host-based `spn` names, on another host name with the same port or instance
+/// suffix, if any. MIT krb5's sn2princ.c canonicalize_princ retains that trailer.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 fn for_another_host(server: &str, spn: &str) -> bool {
     let Some((service, host)) = spn
@@ -927,12 +932,27 @@ fn for_another_host(server: &str, spn: &str) -> bool {
     else {
         return false;
     };
+    let (host, trailer) = host_and_trailer(host);
     let name = server.rsplit_once('@').map_or(server, |(name, _)| name);
     name.split_once('/').is_some_and(|(other, other_host)| {
-        !other_host.contains(['/', ':'])
+        let (other_host, other_trailer) = host_and_trailer(other_host);
+        !other_host.contains('/')
+            && same_name(other_trailer, trailer)
             && same_name(other, service)
             && !same_name(other_host, &host.to_ascii_lowercase())
     })
+}
+
+/// MIT krb5 sn2princ.c split_trailer: one colon with a nonempty trailer,
+/// never an IPv6 address.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn host_and_trailer(host: &str) -> (&str, &str) {
+    match host.split_once(':') {
+        Some((name, trailer)) if !trailer.is_empty() && !trailer.contains(':') => {
+            host.split_at(name.len())
+        }
+        _ => (host, ""),
+    }
 }
 
 /// A Kerberos encryption type as IANA names it, else its number.
@@ -1243,8 +1263,8 @@ mod tests {
             names_spn(server, "MSSQLSvc/sql.example.local:1433@example.local"),
             cfg!(windows)
         );
-        // A host-based name becomes `service/host`, without a port, the host
-        // in lower case, as the library puts it in the principal.
+        // A portless host-based name becomes `service/host`, the host in
+        // lower case, as the library puts it in the principal.
         let host_based = "MSSQLSvc/sql.example.local@EXAMPLE.LOCAL";
         assert!(names_spn(host_based, "MSSQLSvc@sql.example.local"));
         assert!(names_spn(host_based, "MSSQLSvc@SQL.Example.Local"));
@@ -1335,6 +1355,101 @@ mod tests {
                 session_key: Some(etype),
                 key_version: None,
             },
+        }
+    }
+
+    #[test]
+    fn a_port_qualified_service_ticket_serves_the_derived_spn_without_a_tgt() {
+        let spn = crate::diagnostics::platform_spn("MSSQLSvc/sql.example.local:1433");
+        let mut read = cache(false);
+        read.read_tickets(
+            &[listed(
+                "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+                200,
+                false,
+                18,
+            )],
+            Some(&spn),
+        );
+        assert_eq!(read.tgt, None);
+        assert_eq!(
+            read.service_ticket.flatten().and_then(|t| t.ends),
+            Some(200)
+        );
+        assert_eq!(read.missing_ticket_finding(), None);
+    }
+
+    #[test]
+    fn host_based_service_tickets_lowercase_only_the_host() {
+        for (spn, server) in [
+            ("MSSQLSvc@SQL:1433", "MSSQLSvc/sql:1433@EXAMPLE.LOCAL"),
+            (
+                "MSSQLSvc@SQL:INSTANCE",
+                "MSSQLSvc/sql:INSTANCE@EXAMPLE.LOCAL",
+            ),
+            (
+                "MSSQLSvc@FE80::AB:1433",
+                "MSSQLSvc/fe80::ab:1433@EXAMPLE.LOCAL",
+            ),
+        ] {
+            assert!(names_spn(server, spn), "{spn}");
+        }
+    }
+
+    #[test]
+    fn canonicalized_service_tickets_require_the_same_suffix() {
+        for (spn, server, usable) in [
+            (
+                "MSSQLSvc@sql:1433",
+                "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+                true,
+            ),
+            (
+                "MSSQLSvc@sql:INSTANCE",
+                "MSSQLSvc/sql.example.local:INSTANCE@EXAMPLE.LOCAL",
+                true,
+            ),
+            (
+                "MSSQLSvc@sql:1433",
+                "MSSQLSvc/sql.example.local:1434@EXAMPLE.LOCAL",
+                false,
+            ),
+            (
+                "MSSQLSvc@sql:1433",
+                "MSSQLSvc/sql.example.local@EXAMPLE.LOCAL",
+                false,
+            ),
+            (
+                "MSSQLSvc@sql",
+                "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+                false,
+            ),
+            (
+                "MSSQLSvc@sql:INSTANCE",
+                "MSSQLSvc/sql.example.local:other@EXAMPLE.LOCAL",
+                false,
+            ),
+            (
+                "MSSQLSvc@sql:1433",
+                "MSSQLSvc/sql.example.local/extra:1433@EXAMPLE.LOCAL",
+                false,
+            ),
+        ] {
+            let mut read = cache(false);
+            read.read_tickets(&[listed(server, 200, false, 18)], Some(spn));
+            assert_eq!(
+                read.valid_ticket_for_another_host, usable,
+                "{spn}: {server}"
+            );
+            assert_eq!(
+                read.missing_ticket_finding().and_then(|text| text.id),
+                if usable {
+                    None
+                } else {
+                    Some("diagnose.finding.kerberos_no_tgt")
+                },
+                "{spn}: {server}"
+            );
         }
     }
 
@@ -1715,7 +1830,7 @@ mod tests {
             ported.missing_ticket_finding().and_then(|text| text.id),
             Some("diagnose.finding.kerberos_no_tgt")
         );
-        // A host-based SPN is asked for without a port, on the host name or
+        // A portless host-based SPN is asked for on the host name or
         // its canonical one: a valid ticket for the service with a port, or
         // with another component, is not one the login could have used.
         for server in [
