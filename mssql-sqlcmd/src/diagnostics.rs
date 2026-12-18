@@ -4990,22 +4990,6 @@ impl Diagnosis {
         if own_details {
             self.note_diagnostic_client();
         }
-        // When diagnose makes no login of its own to show what the driver's
-        // attempt went through (a refused login or database is not repeated,
-        // and a login method diagnose does not model is not made), read the
-        // certificate and the pre-login and TLS times with a handshake that
-        // stops before logging in, as for a connected driver: no credentials
-        // are sent. It needs the TCP connection to have been reached.
-        if !missing_driver && !evidence && !cancel_requested() && endpoint.is_some() {
-            let transport = outcome
-                .cell(driver::column::TRANSPORT)
-                .map(driver::transport_name)
-                .filter(|transport| *transport != "other");
-            if on_the_tcp_path(transport, preliminary) {
-                self.certificate_from_steps(driver_check, preliminary);
-                self.certificate_attempt(driver_check).await;
-            }
-        }
         // The Kerberos evidence of a login found to use SSPI only now. After a
         // routing redirect the SPN is the one the client requested where it
         // was sent, if it got that far, never one made for the gateway. An SPN
@@ -5032,6 +5016,24 @@ impl Diagnosis {
                     .fields
                     .extend(reported.fields.iter().cloned());
                 self.spn_lookup_reported(reported);
+            }
+        }
+        // When diagnose makes no login of its own to show what the driver's
+        // attempt went through (a refused login or database is not repeated,
+        // and a login method diagnose does not model is not made), read the
+        // certificate and the pre-login and TLS times with a handshake that
+        // stops before logging in, as for a connected driver: no credentials
+        // are sent. It needs the TCP connection to have been reached. It has
+        // a time limit of its own, so it comes after the Kerberos evidence and
+        // the lookup, which have only what the driver's attempt left of its.
+        if !missing_driver && !evidence && !cancel_requested() && endpoint.is_some() {
+            let transport = outcome
+                .cell(driver::column::TRANSPORT)
+                .map(driver::transport_name)
+                .filter(|transport| *transport != "other");
+            if on_the_tcp_path(transport, preliminary) {
+                self.certificate_from_steps(driver_check, preliminary);
+                self.certificate_attempt(driver_check).await;
             }
         }
         self.add_check_time(driver_check, inspecting);
@@ -21328,6 +21330,44 @@ pub(crate) mod tests {
                 "{attempt:#?}"
             );
         }
+    }
+
+    /// The lookup for sqlcmd's own driver comes before diagnose's own
+    /// handshake, which has a time limit of its own: after a quick 18452, a
+    /// handshake that is not answered does not take the lookup's time.
+    #[test]
+    fn a_driver_lookup_comes_before_a_handshake_of_its_own() {
+        let (_listener, silent) = silent_listener();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (hook, _) = fake_driver(driver_failure(
+            "28000",
+            18452,
+            "Login failed. The login is from an untrusted domain and cannot be used with \
+             Integrated authentication.",
+        ));
+        let mut integrated = request("tcp:db01.contoso.com,1433", Depth::ConnectionAttempt);
+        integrated.authentication = Authentication::Integrated;
+        integrated.login_timeout_seconds = 1;
+        integrated.driver = Some(hook.clone());
+        let mut diagnosis = Diagnosis::new(integrated);
+        diagnosis.credentials_lookup = Some(cache_lookup(realm_credentials));
+        diagnosis.spn_directory = Some(echoing_directory);
+        let target = input(&mut diagnosis).unwrap();
+        // diagnose's own handshake goes to a server that never answers.
+        diagnosis.client_server = silent;
+        runtime.block_on(diagnosis.driver_attempt(
+            hook,
+            &target,
+            Some(("db01.contoso.com".to_string(), 1433)),
+            &[],
+        ));
+        let report = diagnosis.finish(0, 0);
+        let attempt = checked(&report, CheckId::ConnectionAttempt);
+        assert_eq!(attempt.field("spnLookup"), Some("found"), "{attempt:#?}");
+        assert_eq!(handshake_findings(&report), [HANDSHAKE_TIMED_OUT]);
     }
 
     /// An expired or not yet valid certificate is a finding, by this

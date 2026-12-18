@@ -240,7 +240,12 @@ struct Srv {
 /// priority, then the heaviest first, asked for in the process's turn at
 /// the resolver if it comes by `deadline` ([`resolver_turn`]).
 fn srv(name: &str, deadline: Instant) -> Vec<Srv> {
-    let (Some(query), Ok(name)) = (res_query(), std::ffi::CString::new(name)) else {
+    srv_with(res_query(), name, deadline)
+}
+
+/// [`srv`], asked of `query`: the resolver's `res_query`, or a test's.
+fn srv_with(query: Option<ResQuery>, name: &str, deadline: Instant) -> Vec<Srv> {
+    let (Some(query), Ok(name)) = (query, std::ffi::CString::new(name)) else {
         return Vec::new();
     };
     let Some(_turn) = resolver_turn(deadline) else {
@@ -1181,6 +1186,46 @@ mod tests {
         let turn = resolver_turn(Instant::now() + Duration::from_secs(10));
         assert!(turn.is_some());
         assert!(!RUNNING.load(SeqCst));
+    }
+
+    /// `srv` asks the resolver in the process's turn, holding it while it
+    /// asks, and does not ask at all when another holds the turn past its
+    /// deadline.
+    #[test]
+    fn srv_asks_in_its_turn_and_never_past_its_deadline() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static IN_TURN: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn query(
+            _: *const c_char,
+            _: c_int,
+            _: c_int,
+            _: *mut u8,
+            _: c_int,
+        ) -> c_int {
+            ASKED.fetch_add(1, SeqCst);
+            let busy = *RESOLVER_BUSY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            IN_TURN.store(busy, SeqCst);
+            -1
+        }
+        let in_time = Instant::now() + Duration::from_secs(10);
+        assert!(srv_with(Some(query), "_gc._tcp.contoso.com", in_time).is_empty());
+        assert_eq!(ASKED.load(SeqCst), 1);
+        assert!(IN_TURN.load(SeqCst));
+
+        let (holding, held) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _turn = resolver_turn(Instant::now() + Duration::from_secs(10));
+            let _ = holding.send(());
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        held.recv().unwrap();
+        let by = Instant::now() + Duration::from_millis(100);
+        assert!(srv_with(Some(query), "_gc._tcp.contoso.com", by).is_empty());
+        assert_eq!(ASKED.load(SeqCst), 1);
+        holder.join().unwrap();
     }
 
     #[test]
