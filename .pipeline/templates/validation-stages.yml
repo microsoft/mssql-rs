@@ -592,7 +592,8 @@ stages:
           - ImageOverride -equals ${{ parameters.macOSAcesImage }}
       ${{ else }}:
         name: Azure Pipelines
-        vmImage: macOS-latest
+        # Apple silicon preview image; this org is still enrolled, new orgs are not.
+        vmImage: macOS-15-arm64
     variables:
       # For details on this CARGO_TARGET_DIR setting, see https://eng.ms/docs/more/rust/topics/onebranch-workaround
       CARGO_TARGET_DIR: $(Build.SourcesDirectory)
@@ -622,9 +623,11 @@ stages:
         - template: build-python-wheels-template.yml
           parameters:
             osType: MacOS
-            architecture: x64
             ${{ if eq(parameters.macOSRemoteSql, true) }}:
+              architecture: x64
               usePythonVersionTask: false
+            ${{ else }}:
+              architecture: arm64
       - ${{ if eq(parameters.macOSRemoteSql, true) }}:
         - template: macos-aces-cleanup-template.yml
 
