@@ -457,34 +457,38 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   confirmation) and that per-request state resets on entry across every prior-request
   exit (full `mssql-tds` rules in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Check
-  that no release guard infers normal completion from held state (such as an open result
-  set or parked write) when a call is dropped mid-hold, and that post-`.await`
+  that each release guard knows its call completed rather than inferring normal
+  completion from held state (such as an open result set or parked write) that a normal
+  return can also leave, and that post-`.await`
   reconciliation of side effects a callee may commit before yielding `Pending`
   (completion, sequence, or reset accounting) uses an RAII drop guard armed before
   `.await` so an external future drop (outer `select!` or `timeout`) cannot bypass it.
   Require: an exit-kind matrix — success, server error after final DONE, early server
   error, client failure after admission before send, drop at each `.await` (including
-  calls continuing a held resource, asserting it is settled and the next call reports
-  the interruption), and timeout — with each row leaving state free for a sibling;
-  before- and after-commit poll-then-drop tests across every framing variant, including
-  direct drop without detaching; and a reset-on-entry test crossing each way the
-  previous request ended with the next request's entry.
+  calls continuing a held resource while held, asserting it is settled and the next call
+  reports the interruption), and timeout — with each row leaving state free for a
+  sibling; before- and after-commit poll-then-drop tests across every framing variant,
+  including direct drop without detaching; and a reset-on-entry test crossing each way
+  the previous request ended with the next request's entry.
 - **A length-prefixed token parser must validate outer and inner `Length` prefixes before
-  reading payloads.** When a token or subtype header carries an outer length
+  reading payloads.** When a token or subtype header carries an outer byte length
   (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
-  (`B_VARBYTE`/`US_VARBYTE`), check that no branch discards the outer length or calls an
-  unbounded `read_*_varbyte` helper before validating the inner length prefix (avoiding
-  over-read into the next token, unread trailing bytes, or network I/O stalls). Require
-  tests varying the outer length independently of a valid inner body (with a trailing
-  sentinel), malformed inner lengths summing to the valid outer length, and a valid
-  outer length paired with an oversized inner length (`expected + 1` with trailing
-  sentinel and `u8::MAX` with no extra bytes) asserting payload and sentinel stay unread.
+  (`B_VARBYTE`/`US_VARBYTE`), check that every branch validates both the outer length
+  and each fixed-size inner length prefix before consuming payload bytes — never
+  discarding the outer length or calling an unbounded `read_*_varbyte` helper first
+  (avoiding over-read into the next token, misinterpreted trailing bytes, or network I/O
+  stalls). Require tests varying the outer length independently of a valid inner body
+  (with a trailing sentinel), malformed inner lengths summing to the valid outer length,
+  and a valid outer length paired with an oversized inner length (`expected + 1` with
+  trailing sentinel and `u8::MAX` with no extra bytes) asserting payload and sentinel
+  stay unread.
 - **A request timeout must charge every wait to one deadline.** Flag any
   `timeout(budget, …)` on admission, lock/barrier wait, send, or response drain whose
   budget is not derived from one absolute deadline taken at entry, any helper waiting on
-  an operation with an absolute deadline whose signature takes only a relative timeout,
-  and any work budget (poll, frame, or byte cap) reset per call rather than charged
-  once per operation (full `mssql-tds` rules in
+  an operation with a caller or operation-level absolute deadline whose signature takes
+  only a relative timeout, and any work budget (poll, frame, or byte cap) that is not a
+  single operation-wide budget charged by every consumer and never reset per call (full
+  `mssql-tds` rules in
   [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Check
   that per-command waits (admission, recovery, lock wait) are never double-charged when
   a request's relative budget was already derived from an earlier deadline. Require
