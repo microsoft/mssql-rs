@@ -62,8 +62,8 @@ pub(super) fn lookup(query: Query) -> Lookup {
     look_up_in(&realm.to_ascii_lowercase(), &query, DIRECTORY)
 }
 
-/// How SRV records are found: DNS, or a test's.
-type Resolve = fn(&str) -> Vec<Srv>;
+/// How SRV records are found, by a deadline: DNS, or a test's.
+type Resolve = fn(&str, Instant) -> Vec<Srv>;
 
 /// How a connection is bound: a SASL GSSAPI bind, or a test's.
 type Bind = fn(&mut Connection, &str) -> Result<(), Lookup>;
@@ -141,28 +141,28 @@ fn default_credentials_realm() -> Option<String> {
 /// catalog from being searched; the catalogs' connections leave them their
 /// share of the time.
 fn look_up_in(domain: &str, query: &Query, directory: Directory) -> Lookup {
-    let catalogs = global_catalogs(domain, directory.resolve);
+    let catalogs = global_catalogs(domain, directory.resolve, query.deadline);
     let unreachable = match lookup_on(&catalogs, SERVERS_PER_KIND, query, directory) {
         Lookup::NoDirectory(unreachable) => unreachable,
         looked_up => return looked_up,
     };
-    let controllers = domain_controllers(domain, directory.resolve);
+    let controllers = domain_controllers(domain, directory.resolve, query.deadline);
     match lookup_on(&controllers, 0, query, directory) {
         Lookup::NoDirectory(None) => Lookup::NoDirectory(unreachable),
         looked_up => looked_up,
     }
 }
 
-/// The domain controllers `resolve` lists for `domain`, a DNS name, the
-/// first few: each searches its domain.
-fn domain_controllers(domain: &str, resolve: Resolve) -> Vec<Server> {
+/// The domain controllers `resolve` lists for `domain`, a DNS name, by `by`,
+/// the first few: each searches its domain.
+fn domain_controllers(domain: &str, resolve: Resolve, by: Instant) -> Vec<Server> {
     let naming_context = domain
         .split('.')
         .filter(|label| !label.is_empty())
         .map(|label| format!("DC={label}"))
         .collect::<Vec<_>>()
         .join(",");
-    resolve(&format!("_ldap._tcp.dc._msdcs.{domain}"))
+    resolve(&format!("_ldap._tcp.dc._msdcs.{domain}"), by)
         .into_iter()
         .take(SERVERS_PER_KIND)
         .map(|record| Server {
@@ -174,10 +174,11 @@ fn domain_controllers(domain: &str, resolve: Resolve) -> Vec<Server> {
         .collect()
 }
 
-/// The global catalogs `resolve` lists for the forest whose root domain is
-/// `forest` (a DNS name): only the forest's root has their records.
-fn global_catalogs(forest: &str, resolve: Resolve) -> Vec<Server> {
-    catalog_servers(resolve(&format!("_gc._tcp.{forest}")))
+/// The global catalogs `resolve` lists, by `by`, for the forest whose root
+/// domain is `forest` (a DNS name): only the forest's root has their
+/// records.
+fn global_catalogs(forest: &str, resolve: Resolve, by: Instant) -> Vec<Server> {
+    catalog_servers(resolve(&format!("_gc._tcp.{forest}"), by))
 }
 
 /// The global catalogs `records` list, the first few.
@@ -237,12 +238,14 @@ struct Srv {
 
 /// The SRV records DNS has for `name`, in the order to try them: by
 /// priority, then the heaviest first, asked for in the process's turn at
-/// the resolver ([`resolver_turn`]).
-fn srv(name: &str) -> Vec<Srv> {
+/// the resolver if it comes by `deadline` ([`resolver_turn`]).
+fn srv(name: &str, deadline: Instant) -> Vec<Srv> {
     let (Some(query), Ok(name)) = (res_query(), std::ffi::CString::new(name)) else {
         return Vec::new();
     };
-    let _turn = resolver_turn();
+    let Some(_turn) = resolver_turn(deadline) else {
+        return Vec::new();
+    };
     let mut answer = vec![0u8; 4096];
     loop {
         // SAFETY: `answer` holds `len` writable bytes and `name` is a C string.
@@ -273,13 +276,42 @@ type ResQuery = unsafe extern "C" fn(*const c_char, c_int, c_int, *mut u8, c_int
 /// libresolv shares its state (`_res`) across threads for a program built
 /// for macOS before 15.4, as sqlcmd is (glibc's is per thread, and musl
 /// keeps none), and a later diagnosis's query must not run beside one still
-/// running. Waiting for it is bounded as the query would be: by the
-/// lookup's time limit, or a detour's.
-fn resolver_turn() -> std::sync::MutexGuard<'static, ()> {
-    static RESOLVER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    RESOLVER
+/// running. It is waited for until `deadline` at most: a query whose time
+/// has run out by then is not asked, so that none outlives, waiting, the
+/// lookup that wanted it.
+fn resolver_turn(deadline: Instant) -> Option<ResolverTurn> {
+    let mut busy = RESOLVER_BUSY
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        let left = left(deadline)?;
+        if !*busy {
+            break;
+        }
+        busy = RESOLVER_FREED
+            .wait_timeout(busy, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    *busy = true;
+    Some(ResolverTurn)
+}
+
+/// Whether a query has the resolver's turn, and the signal that it gave it
+/// up.
+static RESOLVER_BUSY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static RESOLVER_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// A query's turn at the resolver, given up when dropped.
+struct ResolverTurn;
+
+impl Drop for ResolverTurn {
+    fn drop(&mut self) {
+        *RESOLVER_BUSY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        RESOLVER_FREED.notify_one();
+    }
 }
 
 /// The resolver's `res_query`: libc's own (glibc 2.34 and later, musl), else
@@ -695,7 +727,7 @@ impl Connection {
             return None;
         }
         let name = format!("_gc._tcp.{}", dns_name(&root)?);
-        let records = finished_by(by, move || resolve(&name)).unwrap_or_default();
+        let records = finished_by(by, move || resolve(&name, by)).unwrap_or_default();
         Some(catalog_servers(records))
     }
 
@@ -1123,15 +1155,19 @@ mod tests {
     /// One query at a time at the resolver in the process: a query left to
     /// finish alone past its lookup's time, as a diagnosis that ran out of
     /// time leaves it, keeps a later diagnosis's waiting until it is done,
-    /// rather than running beside it.
+    /// rather than running beside it. A later one whose deadline comes
+    /// first, or has passed, is never asked.
     #[test]
-    fn a_query_left_running_keeps_a_later_one_waiting() {
+    fn a_query_left_running_keeps_a_later_one_waiting_until_its_deadline() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         static RUNNING: AtomicBool = AtomicBool::new(false);
+        assert!(resolver_turn(Instant::now()).is_none());
         let (holding, held) = std::sync::mpsc::channel();
         let deadline = Instant::now() + Duration::from_millis(100);
         let left_behind = finished_by(deadline, move || {
-            let _turn = resolver_turn();
+            let Some(_turn) = resolver_turn(Instant::now() + Duration::from_secs(10)) else {
+                return;
+            };
             RUNNING.store(true, SeqCst);
             let _ = holding.send(());
             std::thread::sleep(Duration::from_secs(1));
@@ -1139,7 +1175,11 @@ mod tests {
         });
         assert!(left_behind.is_none());
         held.recv_timeout(Duration::from_secs(5)).unwrap();
-        let _turn = resolver_turn();
+        let asked = Instant::now();
+        assert!(resolver_turn(asked + Duration::from_millis(200)).is_none());
+        assert!(asked.elapsed() < Duration::from_millis(800));
+        let turn = resolver_turn(Instant::now() + Duration::from_secs(10));
+        assert!(turn.is_some());
         assert!(!RUNNING.load(SeqCst));
     }
 
@@ -1588,7 +1628,7 @@ mod tests {
     /// needs none.
     #[test]
     fn a_child_domains_controller_names_the_forests_global_catalogs() {
-        fn resolve(name: &str) -> Vec<Srv> {
+        fn resolve(name: &str, _: Instant) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
@@ -1605,8 +1645,9 @@ mod tests {
                 _ => Vec::new(),
             }
         }
-        assert!(global_catalogs("child.contoso.com", resolve).is_empty());
-        let servers = domain_controllers("child.contoso.com", resolve);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(global_catalogs("child.contoso.com", resolve, deadline).is_empty());
+        let servers = domain_controllers("child.contoso.com", resolve, deadline);
         assert_eq!(
             servers,
             [Server {
@@ -1616,7 +1657,6 @@ mod tests {
                 base: "DC=child,DC=contoso,DC=com".to_string(),
             }]
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
         let catalogs = |root: &str, server: &Server| {
             let answering = answering_server(rootdse_answer(root));
             let mut connection = Connection::open(&answering, deadline, deadline).unwrap();
@@ -1652,7 +1692,7 @@ mod tests {
     fn a_child_domains_search_goes_to_its_forests_global_catalog() {
         // Read by the resolver, on a thread of its own.
         static CATALOG_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-        fn resolve(name: &str) -> Vec<Srv> {
+        fn resolve(name: &str, _: Instant) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
@@ -1790,7 +1830,7 @@ mod tests {
             0,
             &query,
             Directory {
-                resolve: |_| Vec::new(),
+                resolve: |_, _| Vec::new(),
                 ..DIRECTORY
             },
         );
@@ -1858,7 +1898,7 @@ mod tests {
     fn a_forest_catalog_that_never_connects_leaves_the_domain_its_time() {
         // Read by the resolver, on a thread of its own.
         static CATALOG_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-        fn resolve(name: &str) -> Vec<Srv> {
+        fn resolve(name: &str, _: Instant) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
@@ -1916,7 +1956,7 @@ mod tests {
     /// connection already bound, the rest.
     #[test]
     fn a_forest_detour_that_stalls_leaves_the_domain_its_time() {
-        fn stalled(name: &str) -> Vec<Srv> {
+        fn stalled(name: &str, _: Instant) -> Vec<Srv> {
             if name == "_gc._tcp.contoso.com" {
                 std::thread::sleep(Duration::from_secs(10));
             }
@@ -1965,7 +2005,7 @@ mod tests {
         use std::sync::atomic::{AtomicU16, Ordering::SeqCst};
         // Read by the resolver and the bind, on threads of their own.
         static CATALOG_PORT: AtomicU16 = AtomicU16::new(0);
-        fn resolve(name: &str) -> Vec<Srv> {
+        fn resolve(name: &str, _: Instant) -> Vec<Srv> {
             match name {
                 "_gc._tcp.contoso.com" => vec![Srv {
                     priority: 0,
@@ -2030,7 +2070,7 @@ mod tests {
         // Read by the resolver, on threads of their own.
         static CATALOG_PORT: AtomicU16 = AtomicU16::new(0);
         static CONTROLLER_PORT: AtomicU16 = AtomicU16::new(0);
-        fn resolve(name: &str) -> Vec<Srv> {
+        fn resolve(name: &str, _: Instant) -> Vec<Srv> {
             let port = match name {
                 "_gc._tcp.contoso.com" | "_gc._tcp.fabrikam.com" => &CATALOG_PORT,
                 "_ldap._tcp.dc._msdcs.contoso.com" => {
@@ -2201,7 +2241,7 @@ mod tests {
             base: "DC=example,DC=local".to_string(),
         };
         assert_eq!(
-            global_catalogs("example.local", srv),
+            global_catalogs("example.local", srv, deadline()),
             [Server {
                 port: 3268,
                 scope: Scope::Forest,
@@ -2210,21 +2250,24 @@ mod tests {
             }]
         );
         assert_eq!(
-            domain_controllers("example.local", srv),
+            domain_controllers("example.local", srv, deadline()),
             std::slice::from_ref(&dc)
         );
         // A query waits its turn at the resolver while another holds it, as
-        // one left to finish alone does.
+        // one left to finish alone does, but not past its own deadline: one
+        // whose time runs out first is never asked.
         let (holding, held) = std::sync::mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _turn = resolver_turn();
+            let _turn = resolver_turn(Instant::now() + Duration::from_secs(10));
             let _ = holding.send(());
             std::thread::sleep(Duration::from_millis(500));
         });
         held.recv().unwrap();
         let asked = Instant::now();
+        let by = asked + Duration::from_millis(200);
+        assert!(domain_controllers("example.local", srv, by).is_empty());
         assert_eq!(
-            domain_controllers("example.local", srv),
+            domain_controllers("example.local", srv, deadline()),
             std::slice::from_ref(&dc)
         );
         assert!(
