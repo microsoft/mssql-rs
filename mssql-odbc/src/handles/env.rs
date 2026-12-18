@@ -183,6 +183,131 @@ impl SharedRuntime {
     fn new(runtime: Runtime) -> Self {
         Self(ManuallyDrop::new(runtime))
     }
+
+    /// EXPERIMENT (A0′): drives `future` to completion on the calling thread.
+    ///
+    /// Shadows `Runtime::block_on` for every `dbc.runtime.block_on(..)` call.
+    /// Unless `MSSQLODBC_TOKIO_BLOCK_ON` is set, it enters only the runtime's
+    /// handle context, so Tokio timers, `spawn_blocking` and asynchronous
+    /// sockets still work (the runtime's worker drives their drivers), and
+    /// polls on a minimal park loop. That skips `enter_runtime` (a seed
+    /// generator mutex, an RNG swap and the blocking-region guard), Tokio's
+    /// parker and the per-poll coop budget.
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let direct = !tokio_block_on_requested();
+        // Box a large future before it moves again, as Tokio does, so this shim
+        // adds no second large copy to the caller's stack: the nested recovery
+        // path in `transaction_test` overflowed the stack in debug builds when
+        // the future was moved through here by value.
+        if size_of::<F>() > direct::BOX_FUTURE_THRESHOLD {
+            self.block_on_with(direct, Box::pin(future))
+        } else {
+            self.block_on_with(direct, future)
+        }
+    }
+
+    fn block_on_with<F: Future>(&self, direct: bool, future: F) -> F::Output {
+        if !direct || !direct::available() {
+            return self.0.block_on(future);
+        }
+        let _context = self.0.enter();
+        direct::block_on(std::pin::pin!(future))
+    }
+}
+
+/// EXPERIMENT (A0′): `MSSQLODBC_TOKIO_BLOCK_ON` restores `Runtime::block_on`,
+/// to compare the two executors in one build.
+fn tokio_block_on_requested() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| std::env::var_os("MSSQLODBC_TOKIO_BLOCK_ON").is_some())
+}
+
+/// A per-thread park loop: the waker sets `woken` before unparking, and the
+/// loop parks only while `woken` is clear, so a wake that lands during a poll,
+/// or an unpark token some other code consumed, is never lost.
+mod direct {
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::Thread;
+
+    /// Tokio's `BOX_FUTURE_THRESHOLD` (`runtime/mod.rs`).
+    pub(super) const BOX_FUTURE_THRESHOLD: usize =
+        if cfg!(debug_assertions) { 2048 } else { 16384 };
+
+    struct Unparker {
+        woken: AtomicBool,
+        thread: Thread,
+    }
+
+    impl Wake for Unparker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+
+    struct Parker {
+        unparker: Arc<Unparker>,
+        waker: Waker,
+        active: Cell<bool>,
+    }
+
+    thread_local! {
+        static PARKER: Parker = {
+            let unparker = Arc::new(Unparker {
+                woken: AtomicBool::new(false),
+                thread: std::thread::current(),
+            });
+            Parker {
+                waker: Waker::from(Arc::clone(&unparker)),
+                unparker,
+                active: Cell::new(false),
+            }
+        };
+    }
+
+    /// Whether this thread's parker is usable; it is not once thread-local
+    /// destructors have started.
+    pub(super) fn available() -> bool {
+        PARKER.try_with(|_| ()).is_ok()
+    }
+
+    struct Active<'a>(&'a Cell<bool>);
+
+    impl Drop for Active<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    pub(super) fn block_on<G: Future + Unpin>(mut future: G) -> G::Output {
+        PARKER.with(|parker| {
+            // Mirrors Tokio's refusal to block a thread that is already
+            // driving a `block_on`: the inner call would share this flag and
+            // could consume the outer future's wake.
+            assert!(
+                !parker.active.replace(true),
+                "Cannot block_on from within a block_on on the same thread"
+            );
+            let _active = Active(&parker.active);
+            let mut context = Context::from_waker(&parker.waker);
+            loop {
+                if let Poll::Ready(output) = Pin::new(&mut future).poll(&mut context) {
+                    return output;
+                }
+                while !parker.unparker.woken.swap(false, Ordering::Acquire) {
+                    std::thread::park();
+                }
+            }
+        })
+    }
 }
 
 impl std::ops::Deref for SharedRuntime {
@@ -500,5 +625,101 @@ mod tests {
                  assertion above proves nothing"
             );
         });
+    }
+
+    mod direct_block_on {
+        use super::*;
+
+        fn shared() -> SharedRuntime {
+            SharedRuntime::new(new_runtime().expect("failed to build runtime for test"))
+        }
+
+        /// Entering a second runtime from inside the future is what Tokio's
+        /// `enter_runtime` forbids, so it succeeds only when that is skipped.
+        fn enters_another_runtime(runtime: &SharedRuntime, direct: bool) -> bool {
+            let other = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on_with(direct, async { other.block_on(async {}) })
+            }))
+            .is_ok()
+        }
+
+        #[test]
+        fn the_direct_executor_skips_entering_the_runtime() {
+            let runtime = shared();
+            assert!(enters_another_runtime(&runtime, true));
+            assert!(
+                !enters_another_runtime(&runtime, false),
+                "Tokio's block_on enters the runtime, so the oracle must fail for it"
+            );
+        }
+
+        /// A sleep and a socket read complete only through the drivers the
+        /// runtime's worker runs, waking this thread across threads.
+        #[test]
+        fn tokio_timers_and_sockets_wake_the_parked_thread() {
+            use tokio::io::AsyncReadExt;
+            let runtime = shared();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let byte = runtime.block_on_with(true, async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let writer = thread::spawn(move || {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    thread::sleep(Duration::from_millis(20));
+                    std::io::Write::write_all(&mut peer, b"x").unwrap();
+                });
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await.unwrap();
+                writer.join().unwrap();
+                byte
+            });
+            assert_eq!(&byte, b"x");
+        }
+
+        #[test]
+        fn spawn_blocking_work_is_awaited() {
+            let runtime = shared();
+            let value = runtime.block_on_with(true, async {
+                tokio::task::spawn_blocking(|| 7).await.unwrap()
+            });
+            assert_eq!(value, 7);
+        }
+
+        /// A future above Tokio's boxing threshold is boxed before it moves on.
+        #[test]
+        fn a_large_future_is_driven_to_completion() {
+            let runtime = shared();
+            let large = [1u8; direct::BOX_FUTURE_THRESHOLD + 1];
+            let sum = runtime.block_on(async move {
+                tokio::task::yield_now().await;
+                large.iter().map(|&b| u32::from(b)).sum::<u32>()
+            });
+            assert_eq!(sum as usize, direct::BOX_FUTURE_THRESHOLD + 1);
+        }
+
+        /// A panic inside a poll must not leave the thread marked as driving
+        /// a `block_on`, or every later call on it would panic.
+        #[test]
+        fn a_panicking_future_leaves_the_thread_usable() {
+            let runtime = shared();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on_with(true, async { panic!("boom") })
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(runtime.block_on_with(true, async { 3 }), 3);
+        }
+
+        #[test]
+        fn a_nested_block_on_panics_instead_of_losing_a_wake() {
+            let runtime = shared();
+            let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on_with(true, async { runtime.block_on_with(true, async {}) })
+            }));
+            assert!(nested.is_err());
+        }
     }
 }
