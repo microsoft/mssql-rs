@@ -367,6 +367,14 @@ Successful getters report a four-byte value length when requested, except
 `SQL_COPT_SS_WARN_ON_CP_ERROR`, which writes the length only when the value
 pointer is non-NULL.
 
+## Chunked SQLGetData output
+
+When the requested representation matches the wire bytes, `SQLGetData`
+streams PLP data directly into the application buffer. A short read leaves
+bytes after the character terminator (or after the binary payload) untouched.
+Use the indicator and return code to determine the amount returned, not the
+contents of unused buffer space.
+
 ## Character encoding
 
 Narrow character results (`SQL_C_CHAR`) use the platform client encoding:

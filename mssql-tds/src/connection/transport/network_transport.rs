@@ -2497,7 +2497,12 @@ impl NetworkTransport {
     async fn discard_paused_plp(&mut self, mut plp_state: PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, &mut plp_state, &mut buffer).await?;
+            let read = read_active_plp_bytes_internal(
+                self,
+                &mut plp_state,
+                &mut ReadBuf::new(&mut buffer),
+            )
+            .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding a PLP value".to_string(),
@@ -2514,7 +2519,9 @@ impl NetworkTransport {
     async fn discard_active_plp(&mut self, plp_state: &mut PlpPauseState) -> TdsResult<()> {
         let mut buffer = vec![0u8; 8192];
         while !plp_state.reached_end() {
-            let read = read_active_plp_bytes_internal(self, plp_state, &mut buffer).await?;
+            let read =
+                read_active_plp_bytes_internal(self, plp_state, &mut ReadBuf::new(&mut buffer))
+                    .await?;
             if read == 0 && !plp_state.reached_end() {
                 return Err(crate::error::Error::ProtocolError(
                     "Attention drain made no progress while discarding an active PLP value"
@@ -3334,7 +3341,7 @@ impl NetworkTransport {
     pub(crate) fn try_read_buffered_plp(
         &mut self,
         plp_state: &mut PlpPauseState,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<Option<usize>> {
         loop {
             if let Some((used, written)) = plp_state
@@ -3778,7 +3785,7 @@ impl NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         self.attention_settlement = None;
         let attention_stream = self.stream.as_ref().cloned();
@@ -3926,7 +3933,7 @@ impl TdsTokenStreamReader for NetworkTransport {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         NetworkTransport::read_active_plp_bytes(
             self,
@@ -5384,20 +5391,24 @@ pub(crate) mod tests {
             },
             plp_stream: stream.unwrap(),
         };
-        let mut out = vec![0; 1300];
+        let mut storage = vec![std::mem::MaybeUninit::uninit(); 1301];
+        let mut out = ReadBuf::uninit(&mut storage);
+        out.put_slice(&[42]);
 
         assert!(matches!(
             transport.try_read_buffered_plp(&mut plp_state, &mut out),
             Ok(None)
         ));
+        assert_eq!(out.filled(), &[42]);
         assert_eq!(
             transport
                 .read_active_plp_bytes(&mut plp_state, None, None, &mut out)
                 .await
                 .unwrap(),
-            out.len()
+            1300
         );
-        assert!(out.iter().all(|byte| *byte == 0xAB));
+        assert_eq!(out.filled()[0], 42);
+        assert_eq!(out.filled()[1..], [0xAB; 1300]);
     }
 
     #[tokio::test]
@@ -8525,7 +8536,8 @@ pub(crate) mod tests {
             transport_responding_after_attention(Vec::new(), completion_packet).await;
         let parent = CancelHandle::new();
         let child = parent.child_handle();
-        let mut out = [0_u8; 1];
+        let mut storage = [std::mem::MaybeUninit::uninit(); 1];
+        let mut out = ReadBuf::uninit(&mut storage);
 
         let result = {
             let mut read = std::pin::pin!(transport.read_active_plp_bytes(

@@ -525,7 +525,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _plp_state: &mut PlpPauseState,
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
-        _out: &mut [u8],
+        _out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         Err(crate::error::Error::ConnectionClosed("test".to_string()))
     }
@@ -1257,7 +1257,7 @@ pub(crate) mod byte_stream {
             _plp_state: &mut PlpPauseState,
             _remaining_request_timeout: Option<Duration>,
             _cancel_handle: Option<&CancelHandle>,
-            _out: &mut [u8],
+            _out: &mut tokio::io::ReadBuf<'_>,
         ) -> TdsResult<usize> {
             Err(crate::error::Error::ConnectionClosed("test".to_string()))
         }

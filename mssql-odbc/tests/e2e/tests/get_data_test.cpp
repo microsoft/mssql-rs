@@ -51,8 +51,7 @@ std::string RepeatToken(const std::string& token, size_t count) {
 }
 
 size_t CharChunkWrittenLength(const SQLCHAR* buf, size_t capacity, SQLRETURN rc, SQLLEN ind) {
-    // Direct wire reads may initialize unused output slots. The final indicator
-    // counts payload bytes, including embedded NULs, rather than initialized slots.
+    // The final indicator counts payload bytes, including embedded NULs.
     if (rc == SQL_SUCCESS && ind >= 0 && static_cast<size_t>(ind) < capacity) {
         return static_cast<size_t>(ind) + 1;
     }
@@ -2433,6 +2432,38 @@ ODBC_TEST_F_MODES(GetDataUtf16Test, PlpWideningFillsRemainingCapacityWithoutOver
         }
         EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, 1, SQL_C_BINARY, rest, sizeof(rest), &ind));
         ASSERT_SQL_OK(SQLCloseCursor(stmt_), SQL_HANDLE_STMT, stmt_);
+    }
+}
+
+// msodbcsql's GetChunkBytes (Parse.cpp) copies only the remaining payload;
+// InternalGetColData (sqlcdata.h) appends a terminator only for text.
+ODBC_TEST_F_MODES(GetDataLiveTest, PlpShortFinalReadPreservesBufferTail,
+                  odbc_concurrency::kAllModes) {
+    ASSERT_SQL_OK(ExecDirect("SELECT CAST(N'ABC' AS nvarchar(max)), "
+                             "CAST(0x414243 AS varbinary(max)), CAST('ABC' AS varchar(max))"),
+                  SQL_HANDLE_STMT, stmt_);
+    ASSERT_SQL_OK(SQLFetch(stmt_), SQL_HANDLE_STMT, stmt_);
+
+    SQLUSMALLINT column = 0;
+    for (SQLSMALLINT target : {SQL_C_WCHAR, SQL_C_BINARY, SQL_C_CHAR}) {
+        SCOPED_TRACE(target);
+        ++column;
+        const size_t width = target == SQL_C_WCHAR ? sizeof(SQLWCHAR) : 1;
+        const size_t terminator = target == SQL_C_BINARY ? 0 : width;
+        SQLLEN indicator = -1;
+        SQLCHAR output[16];
+        ASSERT_EQ(SQL_SUCCESS_WITH_INFO, SQLGetData(stmt_, column, target, output,
+                                                    2 * width + terminator, &indicator));
+        EXPECT_SQLSTATE(SQL_HANDLE_STMT, stmt_, "01004");
+        std::memset(output, 0xCC, sizeof(output));
+        ASSERT_EQ(SQL_SUCCESS, SQLGetData(stmt_, column, target, output, sizeof(output), &indicator));
+        EXPECT_EQ(static_cast<SQLLEN>(width), indicator);
+        SQLCHAR expected[sizeof(output)];
+        std::memset(expected, 0xCC, sizeof(expected));
+        std::memset(expected, 0, width + terminator);
+        expected[0] = 'C';
+        EXPECT_EQ(0, std::memcmp(expected, output, sizeof(output)));
+        EXPECT_EQ(SQL_NO_DATA, SQLGetData(stmt_, column, target, output, sizeof(output), &indicator));
     }
 }
 
