@@ -248,12 +248,29 @@ $script:S2Wpr = $true
 $script:S2Slow = 0
 $script:S2Fast = 0
 
+# ab.ps1 runs with ErrorActionPreference=Stop, under which Windows PowerShell
+# turns a native command's redirected stderr into a terminating error; wpr
+# writes to stderr whenever no session is running, so every call goes through here.
+function Invoke-S2Wpr {
+    param([string[]]$WprArgs)
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $text = & wpr.exe @WprArgs 2>&1 | Out-String
+        [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
+    } catch {
+        [pscustomobject]@{ Code = -1; Text = "$_" }
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+
 function Start-S2Trace {
     if (-not $script:S2Wpr -or ($script:S2Slow -ge 2 -and $script:S2Fast -ge 2)) { return $false }
-    & wpr.exe -cancel 2>&1 | Out-Null
-    $text = & wpr.exe -start CPU 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host ">>> S2: wpr -start failed (exit $LASTEXITCODE); tracing off: $text"
+    Invoke-S2Wpr -WprArgs '-cancel' | Out-Null
+    $started = Invoke-S2Wpr -WprArgs '-start', 'CPU'
+    if ($started.Code -ne 0) {
+        Write-Host ">>> S2: wpr -start failed (exit $($started.Code)); tracing off: $($started.Text)"
         $script:S2Wpr = $false
         return $false
     }
@@ -277,24 +294,23 @@ function Stop-S2Trace {
         elseif ($us -lt 12000 -and $script:S2Fast -lt 2) { $kind = 'fast' }
     }
     if (-not $kind) {
-        & wpr.exe -cancel 2>&1 | Out-Null
+        Invoke-S2Wpr -WprArgs '-cancel' | Out-Null
         return
     }
     $etl = Join-Path $TraceDir "$kind-$Name.etl"
-    $text = & wpr.exe -stop $etl -compress 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host ">>> S2: wpr -stop -compress failed (exit $LASTEXITCODE): $text; retrying without -compress"
-        $text = & wpr.exe -stop $etl 2>&1 | Out-String
+    $stopped = Invoke-S2Wpr -WprArgs '-stop', $etl, '-compress'
+    if ($stopped.Code -ne 0) {
+        Write-Host ">>> S2: wpr -stop -compress failed (exit $($stopped.Code)): $($stopped.Text); retrying without -compress"
+        $stopped = Invoke-S2Wpr -WprArgs '-stop', $etl
     }
-    Write-Host ">>> S2: $kind trace $etl (us_per_call=$us, exit $LASTEXITCODE)"
-    if ($LASTEXITCODE -eq 0) {
+    Write-Host ">>> S2: $kind trace $etl (us_per_call=$us, exit $($stopped.Code))"
+    if ($stopped.Code -eq 0) {
         if ($kind -eq 'slow') { $script:S2Slow++ } else { $script:S2Fast++ }
     } else {
-        Write-Host $text
-        & wpr.exe -cancel 2>&1 | Out-Null
+        Write-Host $stopped.Text
+        Invoke-S2Wpr -WprArgs '-cancel' | Out-Null
     }
 }
-
 function Invoke-AbMeasurement {
     param(
         [Parameter(Mandatory)][string[]]$KnownScenarios,
@@ -366,7 +382,7 @@ function Invoke-AbMeasurement {
                 try {
                     $hasResults = Invoke-AbLeg -Scenario $scenario -Driver $driver -Output $legOutput
                 } catch {
-                    if ($s2Trace) { & wpr.exe -cancel 2>&1 | Out-Null }
+                    if ($s2Trace) { Invoke-S2Wpr -WprArgs '-cancel' | Out-Null }
                     throw
                 }
                 if ($s2Trace) {
