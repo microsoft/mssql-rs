@@ -52,14 +52,18 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   before reading results, both sides deadlock despite available protocol credit. Queue encoded
   frames in a cancellation-safe outbound write scheduler polled alongside incoming reads in
   `select!` (and continue draining unread peer bytes without dispatching while flushing a
-  connection-closing response), and include both queued and accepted-but-unflushed per-session
-  outbound frames (until `poll_flush` succeeds, clearing a session on `FIN`) in every session
-  pending-output check (same-session request admission while keeping `Attention` exempt, queued
-  request release, cross-session transaction-refusal checks, and active-request `FIN` telemetry).
-  Test simultaneous multi-KB uploads and multi-KB responses over a small-buffer duplex (e.g., 256
-  bytes) before the peer reads any response bytes, for both open and connection-closing responses,
-  coalesced separate-frame same-session requests and `Attention`, and a buffered writer whose
-  `poll_flush` remains pending.
+  connection-closing response), separate queued receive-window credit from transmitted/flushed
+  credit (advancing the enforced incoming window only after the ACK, DATA, or FIN carrying that
+  `WNDW` flushes, and clearing queued/unflushed credit on `FIN`), and include both queued and
+  accepted-but-unflushed per-session outbound frames (until `poll_flush` succeeds, clearing a
+  session on `FIN`) in every session pending-output check (same-session request admission while
+  keeping `Attention` exempt, queued request release — checking for connection closure after each
+  released session in deterministic SID order — cross-session transaction-refusal checks, and
+  active-request `FIN` telemetry). Test simultaneous multi-KB uploads and multi-KB responses over a
+  small-buffer duplex (e.g., 256 bytes) before the peer reads any response bytes, for both open and
+  connection-closing responses, coalesced separate-frame same-session requests and `Attention`, a
+  buffered writer whose `poll_flush` remains pending, simultaneously ready queued sessions where
+  one closes the connection, and coalesced over-window `DATA` frames rejected before credit flushes.
 - **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
   connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
   Every frame-draining, packet-draining, and multi-session outbound flush loop must stop

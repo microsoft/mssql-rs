@@ -5949,3 +5949,190 @@ async fn buffered_writer_unflushed_output_keeps_session_pending_until_flush() {
         );
     }
 }
+
+/// When two queued sessions become ready together and the first runs a
+/// `close_connection_after` batch while the second holds a queued malformed
+/// RPC, releasing the first session must immediately stop dispatching further
+/// queued sessions so the closing reply is sent intact and the connection
+/// closes cleanly (`Ok(())`).
+#[tokio::test]
+async fn queued_closing_session_stops_dispatching_other_ready_sessions() {
+    let rows: Vec<Row> = (0..1_000)
+        .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+        .collect();
+    let two_packet = QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], rows);
+    let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+    {
+        let mut reg = registry.lock().await;
+        reg.register("SELECT HOLD", two_packet);
+        reg.register("SELECT CLOSE_QUEUED", QueryResponse::select_one());
+        reg.close_connection_after("SELECT CLOSE_QUEUED");
+    }
+    let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+    // Window = 1 holds SELECT HOLD's second packet in pending_sends on both SIDs.
+    write_frame(&mut client_io, SmpHeader::syn(0, 1), &[]).await;
+    write_frame(&mut client_io, SmpHeader::syn(1, 1), &[]).await;
+
+    let hold = build_sql_batch_packet("SELECT HOLD");
+    let close_queued = build_sql_batch_packet("SELECT CLOSE_QUEUED");
+    // Malformed RPC (undefined ProcID 0) that would fail the connection with
+    // ProtocolError if dispatched after SID 0's closing batch.
+    let bad_rpc = tds_packet(
+        0x03,
+        0x01,
+        &[&tm_body(0, 0)[..22], &[0xFF, 0xFF, 0, 0, 0, 0]].concat(),
+    );
+
+    // Queue SELECT CLOSE_QUEUED behind SELECT HOLD on SID 0 and bad_rpc behind
+    // SELECT HOLD on SID 1, then read the first packet on each SID.
+    for (sid, follow) in [(0u16, &close_queued[..]), (1u16, &bad_rpc[..])] {
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(sid, hold.len(), 1, 1),
+            &hold,
+        )
+        .await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(sid, follow.len(), 2, 1),
+            follow,
+        )
+        .await;
+    }
+    let mut sid0_wire = Vec::new();
+    let mut sid1_wire = Vec::new();
+    let (mut got0, mut got1) = (false, false);
+    while !got0 || !got1 {
+        let (hdr, body) = read_frame_within(&mut client_io).await;
+        if hdr.flags == SmpFlags::Data {
+            if hdr.sid == 0 {
+                sid0_wire.extend_from_slice(&body);
+                got0 = true;
+            } else if hdr.sid == 1 {
+                sid1_wire.extend_from_slice(&body);
+                got1 = true;
+            }
+        }
+    }
+
+    // Open both windows in a single write so both SIDs drain SELECT HOLD and
+    // enter `ready` in the same loop pass.
+    let acks = [
+        frame_bytes(SmpHeader::ack(0, 2, 8), &[]),
+        frame_bytes(SmpHeader::ack(1, 2, 8), &[]),
+    ]
+    .concat();
+    client_io.write_all(&acks).await.unwrap();
+    client_io.flush().await.unwrap();
+
+    while let Some((hdr, body)) =
+        tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+            .await
+            .expect("server must close cleanly after queued closing batch")
+    {
+        if hdr.flags == SmpFlags::Data {
+            if hdr.sid == 0 {
+                sid0_wire.extend_from_slice(&body);
+            } else if hdr.sid == 1 {
+                sid1_wire.extend_from_slice(&body);
+            }
+        }
+    }
+    assert_eq!(
+        messages_in(&sid0_wire),
+        2,
+        "SID 0 must receive both SELECT HOLD and SELECT CLOSE_QUEUED whole"
+    );
+    assert!(
+        messages_in(&sid1_wire) <= 1,
+        "SID 1 must not receive any response past SELECT HOLD"
+    );
+
+    let (res, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server exits cleanly")
+        .unwrap();
+    res.unwrap();
+    // Both queued requests recorded their arrival MS-TDS 3.2.5.8 violations,
+    // and no malformed-RPC violation was triggered.
+    assert!(
+        details
+            .protocol_violations
+            .iter()
+            .all(|v| v.contains("MS-TDS 3.2.5.8")),
+        "unexpected violations: {:?}",
+        details.protocol_violations
+    );
+}
+
+/// Receive credit must not be considered advertised until its ACK / piggybacked
+/// DATA / FIN frame has been flushed to the transport: five empty `DATA` frames
+/// coalesced in one read exceed `INITIAL_SMP_WINDOW` (4) and must be rejected
+/// immediately with a window violation, and piggybacked `DATA` credit must not
+/// open the window before `flush()` succeeds either.
+#[tokio::test]
+async fn coalesced_over_window_data_frames_are_rejected_before_credit_is_flushed() {
+    // 1. Five empty DATA frames (SEQNUM 1..=5) coalesced in a single write after
+    //    SYN(0, 8): frames 2 and 4 queue ACKs, but none are flushed yet, so frame 5
+    //    exceeds the advertised window of 4 and closes the connection.
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        let mut five = Vec::new();
+        for seq in 1..=INITIAL_SMP_WINDOW + 1 {
+            five.extend_from_slice(&frame_bytes(SmpHeader::data(0, 0, seq, 8), &[]));
+        }
+        client_io.write_all(&five).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("over-window coalesced frames must disconnect promptly"),
+            None,
+            "expected immediate EOF with no ACK flushed"
+        );
+        let (res, details) = server_task.await.unwrap();
+        assert!(
+            matches!(
+                res,
+                Err(ProtocolError::Protocol(ref msg))
+                    if msg.contains("beyond the advertised window") && msg.contains("SEQNUM 5, WNDW 4")
+            ),
+            "expected over-window ProtocolError, got {res:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1);
+    }
+
+    // 2. Piggybacked DATA credit (frame 1 batch + 4 empty frames coalesced in one
+    //    read): frame 1 queues a DATA reply carrying WNDW=5, but it has not been
+    //    flushed yet, so frame 5 must still be rejected against WNDW 4.
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 8), &[]).await;
+        let batch = build_sql_batch_packet("SELECT 1");
+        let mut five = frame_bytes(SmpHeader::data(0, batch.len(), 1, 8), &batch);
+        for seq in 2..=INITIAL_SMP_WINDOW + 1 {
+            five.extend_from_slice(&frame_bytes(SmpHeader::data(0, 0, seq, 8), &[]));
+        }
+        client_io.write_all(&five).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("over-window coalesced frames after DATA must disconnect promptly"),
+            None
+        );
+        let (res, details) = server_task.await.unwrap();
+        assert!(
+            matches!(
+                res,
+                Err(ProtocolError::Protocol(ref msg))
+                    if msg.contains("beyond the advertised window") && msg.contains("SEQNUM 5, WNDW 4")
+            ),
+            "expected over-window ProtocolError on piggybacked DATA credit, got {res:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1);
+    }
+}

@@ -30,7 +30,10 @@ pub(super) struct ServerSmpSession {
     pub(super) high_water_for_send: u32,
     pub(super) seq_num_for_recv: u32,
     pub(super) high_water_for_recv: u32,
+    /// Highest `WNDW` queued in an outbound ACK/DATA/FIN frame.
     pub(super) last_high_water_for_recv: u32,
+    /// Highest `WNDW` flushed to the transport (enforced on incoming DATA/FIN).
+    pub(super) advertised_high_water_for_recv: u32,
     pub(super) pending_sends: VecDeque<Bytes>,
     pub(super) pending_server_fin: bool,
     pub(super) tds_buffer: BytesMut,
@@ -88,30 +91,22 @@ impl ServerSmpSession {
             high_water_for_send: initial_peer_wndw,
             high_water_for_recv: INITIAL_SMP_WINDOW,
             last_high_water_for_recv: INITIAL_SMP_WINDOW,
+            advertised_high_water_for_recv: INITIAL_SMP_WINDOW,
             tds_buffer: BytesMut::with_capacity(4096),
             ..Self::default()
         }
     }
-
-    /// Whether this session's request still runs or owes output.
     pub(super) fn request_pending(&self) -> bool {
         self.in_flight.is_some() || self.has_unsent_output()
     }
-
-    /// Whether output waits for the client's window or for its held EOM.
     pub(super) fn has_unsent_output(&self) -> bool {
         !self.pending_sends.is_empty() || self.held_eom.is_some()
     }
-
-    /// Ends the request in flight, so its task's completions are dropped, and
-    /// returns `(reset_ack_owed, next_packet_id)`.
     pub(super) fn abort_in_flight(&mut self) -> (bool, u8) {
-        self.in_flight.take().map_or((false, 1), |in_flight| {
-            (in_flight.reset_ack_owed, in_flight.next_packet_id)
-        })
+        self.in_flight
+            .take()
+            .map_or((false, 1), |f| (f.reset_ack_owed, f.next_packet_id))
     }
-
-    /// Queues a request's final response and what follows it.
     pub(super) fn finish_response(
         &mut self,
         mut response: BytesMut,
@@ -132,14 +127,27 @@ impl ServerSmpSession {
             self.closes_connection = true;
         }
     }
-
-    /// Whether part of a client message has arrived: whole packets of an
-    /// unfinished message, or the start of a packet.
+    fn check_peer_wndw(&self, kind: &str, wndw: u32) -> Result<(), ProtocolError> {
+        if !seq_ge(wndw, self.high_water_for_send) {
+            return Err(proto_err(format!(
+                "SMP {kind} WNDW regressed on SID {}",
+                self.sid
+            )));
+        }
+        Ok(())
+    }
+    fn check_recv_window(&self, kind: &str, seqnum: u32) -> Result<(), ProtocolError> {
+        if !seq_le(seqnum, self.advertised_high_water_for_recv) {
+            return Err(proto_err(format!(
+                "SMP {kind} beyond the advertised window on SID {}: SEQNUM {seqnum}, WNDW {}",
+                self.sid, self.advertised_high_water_for_recv
+            )));
+        }
+        Ok(())
+    }
     pub(super) fn holds_partial_message(&self) -> bool {
         !self.pending_batch.is_empty() || !self.tds_buffer.is_empty()
     }
-
-    /// Queues a held last packet once its time has come.
     pub(super) fn release_held_eom(&mut self, now: tokio::time::Instant) {
         if self.held_eom.as_ref().is_some_and(|&(_, at, _)| at <= now)
             && let Some((eom, _, _)) = self.held_eom.take()
@@ -250,43 +258,72 @@ fn renumber_packets(wire: &mut [u8], mut id: u8) {
     }
 }
 
+struct OutFrame {
+    data_sid: Option<u16>,
+    credit: Option<(u16, u32)>,
+    bytes: Bytes,
+}
+
 /// Cancellation-safe outbound SMP frame queue polled inside `tokio::select!`
 /// so backpressured transport writes never stall incoming frame reads.
 #[derive(Default)]
 struct OutQueue {
-    frames: VecDeque<(Option<u16>, Bytes)>,
-    /// SIDs whose `DATA` frames were accepted by `poll_write` but not yet flushed.
+    frames: VecDeque<OutFrame>,
     unflushed_sids: HashSet<u16>,
+    unflushed_credits: Vec<(u16, u32)>,
     needs_flush: bool,
 }
 
 impl OutQueue {
-    fn push(&mut self, data_sid: Option<u16>, header: SmpHeader, payload: &[u8]) {
+    fn push(
+        &mut self,
+        data_sid: Option<u16>,
+        credit: Option<(u16, u32)>,
+        header: SmpHeader,
+        payload: &[u8],
+    ) {
         let mut buf = BytesMut::with_capacity(SMP_HEADER_SIZE + payload.len());
         let mut raw = [0u8; SMP_HEADER_SIZE];
         header.encode(&mut raw);
         buf.extend_from_slice(&raw);
         buf.extend_from_slice(payload);
-        self.frames.push_back((data_sid, buf.freeze()));
+        self.frames.push_back(OutFrame {
+            data_sid,
+            credit,
+            bytes: buf.freeze(),
+        });
         self.needs_flush = true;
+    }
+    fn push_ack(&mut self, s: &mut ServerSmpSession) {
+        s.last_high_water_for_recv = s.high_water_for_recv;
+        let ack = SmpHeader::ack(s.sid, s.seq_num_for_send, s.high_water_for_recv);
+        self.push(None, Some((s.sid, s.last_high_water_for_recv)), ack, &[]);
     }
     fn has_pending(&self) -> bool {
         !self.frames.is_empty() || self.needs_flush
     }
     fn has_data_for(&self, sid: u16) -> bool {
-        self.unflushed_sids.contains(&sid) || self.frames.iter().any(|&(s, _)| s == Some(sid))
+        self.unflushed_sids.contains(&sid) || self.frames.iter().any(|f| f.data_sid == Some(sid))
     }
-    fn clear_data_sid(&mut self, sid: u16) {
+    fn clear_session(&mut self, sid: u16) {
         self.unflushed_sids.remove(&sid);
-        for (s, _) in &mut self.frames {
-            if *s == Some(sid) {
-                *s = None;
+        self.unflushed_credits.retain(|&(s, _)| s != sid);
+        for f in &mut self.frames {
+            if f.data_sid == Some(sid) {
+                f.data_sid = None;
+            }
+            if f.credit.is_some_and(|(cs, _)| cs == sid) {
+                f.credit = None;
             }
         }
     }
-    async fn step<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<(), ProtocolError> {
-        if let Some((_, front)) = self.frames.front_mut() {
-            let n = writer.write_buf(front).await?;
+    async fn step<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        sessions: &mut HashMap<u16, ServerSmpSession>,
+    ) -> Result<(), ProtocolError> {
+        if let Some(front) = self.frames.front_mut() {
+            let n = writer.write_buf(&mut front.bytes).await?;
             if n == 0 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
@@ -294,15 +331,27 @@ impl OutQueue {
                 )
                 .into());
             }
-            if front.is_empty()
-                && let Some((Some(sid), _)) = self.frames.pop_front()
+            if front.bytes.is_empty()
+                && let Some(done) = self.frames.pop_front()
             {
-                self.unflushed_sids.insert(sid);
+                if let Some(sid) = done.data_sid {
+                    self.unflushed_sids.insert(sid);
+                }
+                if let Some(c) = done.credit {
+                    self.unflushed_credits.push(c);
+                }
             }
         } else if self.needs_flush {
             writer.flush().await?;
             self.needs_flush = false;
             self.unflushed_sids.clear();
+            for (sid, wndw) in self.unflushed_credits.drain(..) {
+                if let Some(s) = sessions.get_mut(&sid)
+                    && seq_ge(wndw, s.advertised_high_water_for_recv)
+                {
+                    s.advertised_high_water_for_recv = wndw;
+                }
+            }
         }
         Ok(())
     }
@@ -359,7 +408,7 @@ where
                 }
                 let mut discard = [0u8; 1024];
                 tokio::select! {
-                    res = out.step(&mut writer) => res?,
+                    res = out.step(&mut writer, &mut sessions) => res?,
                     res = reader.read(&mut discard), if !peer_eof => {
                         if res? == 0 {
                             peer_eof = true;
@@ -372,17 +421,13 @@ where
             for session in sessions.values_mut() {
                 session.release_held_eom(now);
             }
-            if queue_outbound(
-                &mut out,
-                &mut sessions,
-                stalled_sid(&config, stall_released),
-            ) {
+            if queue_outbound(&mut out, &mut sessions, stalled_sid(&config, stall_released)) {
                 closing = true;
                 continue;
             }
-            // MS-TDS 3.3.5.9: a request queued behind its session's previous one
-            // runs once that one's response is complete.
-            let ready: Vec<u16> = sessions
+            // MS-TDS 3.3.5.9: run queued requests in deterministic SID order,
+            // stopping immediately if one produces a connection-closing reply.
+            let mut ready: Vec<u16> = sessions
                 .values()
                 .filter(|s| {
                     s.request_queued
@@ -393,6 +438,7 @@ where
                 .map(|s| s.sid)
                 .collect();
             if !ready.is_empty() {
+                ready.sort_unstable();
                 for sid in ready {
                     let requests_pending_elsewhere = sessions.iter().any(|(&other_sid, other)| {
                         other_sid != sid && (other.request_pending() || out.has_data_for(other_sid))
@@ -411,6 +457,14 @@ where
                         false,
                     )
                     .await?;
+                    if queue_outbound(
+                        &mut out,
+                        &mut sessions,
+                        stalled_sid(&config, stall_released),
+                    ) {
+                        closing = true;
+                        break;
+                    }
                 }
                 on_update(details, tx_headers, tm_requests).await;
                 continue;
@@ -422,7 +476,7 @@ where
                 .filter_map(|s| s.held_eom.as_ref().map(|&(_, at, _)| at))
                 .min();
             tokio::select! {
-                res = out.step(&mut writer), if out.has_pending() => res?,
+                res = out.step(&mut writer, &mut sessions), if out.has_pending() => res?,
                 () = sleep_opt(held_until) => {}
                 () = sleep_opt(release_at) => {
                     stall_release = None;
@@ -430,13 +484,7 @@ where
                     // Nothing follows a session's FIN, an ACK included (MC-SMP 3.1.5.1.2).
                     for session in sessions.values_mut().filter(|s| !s.fin_sent) {
                         if session.high_water_for_recv != session.last_high_water_for_recv {
-                            session.last_high_water_for_recv = session.high_water_for_recv;
-                            let ack = SmpHeader::ack(
-                                session.sid,
-                                session.seq_num_for_send,
-                                session.high_water_for_recv,
-                            );
-                            out.push(None, ack, &[]);
+                            out.push_ack(session);
                         }
                     }
                 }
@@ -467,16 +515,14 @@ where
                         match header.flags {
                             SmpFlags::Syn => {
                                 if sessions.contains_key(&header.sid) {
-                                    return Err(ProtocolError::Protocol(format!(
+                                    return Err(proto_err(format!(
                                         "Duplicate SMP SYN for active SID {}",
                                         header.sid
                                     )));
                                 }
-                                // MC-SMP 3.3.2.2 asks only for a unique SID; SQL Server also
-                                // closes on a SYN that skips past the next new SID.
                                 let sid = u32::from(header.sid);
                                 if sid > next_new_sid {
-                                    return Err(ProtocolError::Protocol(format!(
+                                    return Err(proto_err(format!(
                                         "SMP SYN for SID {sid} skips ahead of the next new SID \
                                          {next_new_sid}"
                                     )));
@@ -500,49 +546,28 @@ where
                                 on_update(details, tx_headers, tm_requests).await;
                             }
                             SmpFlags::Ack => {
-                                let session = sessions.get_mut(&header.sid).ok_or_else(|| {
-                                    ProtocolError::Protocol(format!(
-                                        "SMP ACK for unknown SID {}",
-                                        header.sid
-                                    ))
-                                })?;
+                                let session = sessions
+                                    .get_mut(&header.sid)
+                                    .ok_or_else(|| unknown_sid("ACK", header.sid))?;
                                 details
                                     .client_acks
                                     .push((header.sid, header.seqnum, header.wndw));
                                 if header.seqnum != session.seq_num_for_recv {
-                                    return Err(ProtocolError::Protocol(format!(
+                                    return Err(proto_err(format!(
                                         "SMP ACK SEQNUM mismatch on SID {}: expected {}, got {}",
                                         header.sid, session.seq_num_for_recv, header.seqnum
                                     )));
                                 }
-                                if !seq_ge(header.wndw, session.high_water_for_send) {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP ACK WNDW regressed on SID {}",
-                                        header.sid
-                                    )));
-                                }
+                                session.check_peer_wndw("ACK", header.wndw)?;
                                 session.high_water_for_send = header.wndw;
                                 on_update(details, tx_headers, tm_requests).await;
                             }
                             SmpFlags::Fin => {
-                                let Some(mut session) = sessions.remove(&header.sid) else {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP FIN for unknown SID {}",
-                                        header.sid
-                                    )));
-                                };
-                                if !seq_le(header.seqnum, session.last_high_water_for_recv) {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP FIN beyond the advertised window on SID {}: SEQNUM {}, WNDW {}",
-                                        header.sid, header.seqnum, session.last_high_water_for_recv
-                                    )));
-                                }
-                                if !seq_ge(header.wndw, session.high_water_for_send) {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP FIN WNDW regressed on SID {}",
-                                        header.sid
-                                    )));
-                                }
+                                let mut session = sessions
+                                    .remove(&header.sid)
+                                    .ok_or_else(|| unknown_sid("FIN", header.sid))?;
+                                session.check_recv_window("FIN", header.seqnum)?;
+                                session.check_peer_wndw("FIN", header.wndw)?;
                                 if header.seqnum != session.seq_num_for_recv {
                                     details.protocol_violations.push(format!(
                                         "SMP FIN SEQNUM {} on SID {} is not the last DATA SEQNUM {} \
@@ -553,15 +578,13 @@ where
                                 let active = session.request_pending()
                                     || session.holds_partial_message()
                                     || out.has_data_for(header.sid);
-                                out.clear_data_sid(header.sid);
+                                out.clear_session(header.sid);
                                 session.abort_in_flight();
                                 details.smp_fin_count += 1;
                                 details.fin_sids.push(header.sid);
                                 if active {
                                     details.fins_on_active_requests.push(header.sid);
                                 }
-                                // Publish before queuing the FIN reply so telemetry shows the FIN
-                                // and any FIN-time violation before the reply hits the wire.
                                 on_update(details, tx_headers, tm_requests).await;
                                 // MC-SMP 3.1.5.1.3 / 3.1.4.4: echo FIN only outside FIN SENT.
                                 if !session.fin_sent {
@@ -570,7 +593,7 @@ where
                                         session.seq_num_for_send,
                                         session.high_water_for_recv,
                                     );
-                                    out.push(None, reply, &[]);
+                                    out.push(None, None, reply, &[]);
                                 }
                             }
                             SmpFlags::Data => {
@@ -579,31 +602,18 @@ where
                                         sid != header.sid
                                             && (other.request_pending() || out.has_data_for(sid))
                                     });
-                                let session = sessions.get_mut(&header.sid).ok_or_else(|| {
-                                    ProtocolError::Protocol(format!(
-                                        "SMP DATA for unknown SID {}",
-                                        header.sid
-                                    ))
-                                })?;
+                                let session = sessions
+                                    .get_mut(&header.sid)
+                                    .ok_or_else(|| unknown_sid("DATA", header.sid))?;
                                 let expected = session.seq_num_for_recv.wrapping_add(1);
                                 if header.seqnum != expected {
-                                    return Err(ProtocolError::Protocol(format!(
+                                    return Err(proto_err(format!(
                                         "SMP DATA SEQNUM error on SID {}: expected {expected}, got {}",
                                         header.sid, header.seqnum
                                     )));
                                 }
-                                if !seq_le(header.seqnum, session.last_high_water_for_recv) {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP DATA beyond the advertised window on SID {}: SEQNUM {}, WNDW {}",
-                                        header.sid, header.seqnum, session.last_high_water_for_recv
-                                    )));
-                                }
-                                if !seq_ge(header.wndw, session.high_water_for_send) {
-                                    return Err(ProtocolError::Protocol(format!(
-                                        "SMP DATA WNDW regressed on SID {}",
-                                        header.sid
-                                    )));
-                                }
+                                session.check_recv_window("DATA", header.seqnum)?;
+                                session.check_peer_wndw("DATA", header.wndw)?;
                                 session.seq_num_for_recv = header.seqnum;
                                 session.high_water_for_send = header.wndw;
                                 // MC-SMP 3.1.5.1.1: DATA in FIN SENT is ignored after checks.
@@ -627,13 +637,7 @@ where
                                         .wrapping_sub(session.last_high_water_for_recv)
                                         >= 2
                                 {
-                                    session.last_high_water_for_recv = session.high_water_for_recv;
-                                    let ack = SmpHeader::ack(
-                                        session.sid,
-                                        session.seq_num_for_send,
-                                        session.high_water_for_recv,
-                                    );
-                                    out.push(None, ack, &[]);
+                                    out.push_ack(session);
                                 }
                                 let outbound_data_pending = out.has_data_for(session.sid);
                                 process_session_tds_packets(
@@ -712,6 +716,14 @@ where
     result
 }
 
+fn proto_err(msg: impl Into<String>) -> ProtocolError {
+    ProtocolError::Protocol(msg.into())
+}
+
+fn unknown_sid(kind: &str, sid: u16) -> ProtocolError {
+    proto_err(format!("SMP {kind} for unknown SID {sid}"))
+}
+
 async fn sleep_opt(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -754,7 +766,12 @@ fn queue_outbound(
                 session.seq_num_for_send,
                 session.last_high_water_for_recv,
             );
-            out.push(Some(sid), hdr, &payload);
+            out.push(
+                Some(sid),
+                Some((sid, session.last_high_water_for_recv)),
+                hdr,
+                &payload,
+            );
         }
         if session.closes_connection && !session.has_unsent_output() {
             return true;
@@ -771,7 +788,12 @@ fn queue_outbound(
                 session.seq_num_for_send,
                 session.last_high_water_for_recv,
             );
-            out.push(None, fin, &[]);
+            out.push(
+                None,
+                Some((sid, session.last_high_water_for_recv)),
+                fin,
+                &[],
+            );
         }
     }
     false

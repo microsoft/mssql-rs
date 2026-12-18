@@ -25,6 +25,17 @@ use crate::query_response::{ATTENTION_DELAY_KEY, QueryRegistry, TerminalError};
 use super::codec::{SmpConnectionDetails, SmpMockConfig, SmpTdsPacketRecord};
 use super::engine::{AfterResponse, CompletedResponse, InFlight, ServerSmpSession};
 
+fn has_all_headers(t: PacketType) -> bool {
+    matches!(
+        t,
+        PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
+    )
+}
+
+fn is_request(t: PacketType) -> bool {
+    has_all_headers(t) || t == PacketType::BulkLoad
+}
+
 /// Whether the TDS version a LOGINACK names requires a client packet that does
 /// not end its request to have the negotiated size: from TDS 7.3 on (MS-TDS
 /// 2.2.3.1.3). LOGINACK names TDS 7.0 to 7.2 with a leading byte of 0x07, 0x71
@@ -65,13 +76,7 @@ pub(super) async fn process_session_tds_packets(
         // once that response is complete (MS-TDS 3.3.5.9), so the request
         // stays in `tds_buffer` until then, and so does what follows it.
         if session.pending_batch.is_empty()
-            && matches!(
-                header.packet_type,
-                PacketType::SqlBatch
-                    | PacketType::RpcRequest
-                    | PacketType::BulkLoad
-                    | PacketType::TransactionManager
-            )
+            && is_request(header.packet_type)
             && (session.request_pending() || outbound_data_pending)
         {
             if !session.request_queued {
@@ -93,11 +98,7 @@ pub(super) async fn process_session_tds_packets(
             packet_type: packet_type as u8,
             status: header.status.bits(),
             length: header.length,
-            transaction_descriptor: if first_of_message
-                && matches!(
-                    packet_type,
-                    PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
-                ) {
+            transaction_descriptor: if first_of_message && has_all_headers(packet_type) {
                 parse_transaction_descriptor_header(&packet_data[PACKET_HEADER_SIZE..])
             } else {
                 None
@@ -135,12 +136,7 @@ pub(super) async fn process_session_tds_packets(
         }
         if resets && !first_of_message {
             breaches.push("sets a reset bit but does not start its message");
-        } else if resets
-            && !matches!(
-                packet_type,
-                PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
-            )
-        {
+        } else if resets && !has_all_headers(packet_type) {
             breaches.push(
                 "sets a reset bit, which only a batch, RPC or transaction manager request carries",
             );
@@ -157,13 +153,7 @@ pub(super) async fn process_session_tds_packets(
             details.reset_connection_count += 1;
         }
 
-        if matches!(
-            packet_type,
-            PacketType::SqlBatch
-                | PacketType::RpcRequest
-                | PacketType::BulkLoad
-                | PacketType::TransactionManager
-        ) {
+        if is_request(packet_type) {
             if header.status.is_ignore() {
                 session.pending_batch.clear();
                 session.current_message_reset = false;
@@ -180,8 +170,6 @@ pub(super) async fn process_session_tds_packets(
                 }
                 // From TDS 7.3 on, a client packet that does not end its
                 // request has the negotiated packet size (MS-TDS 2.2.3.1.3).
-                // SQL Server's reaction is unverified, so the mock reassembles
-                // the request as before and only records the violation.
                 if length != MAX_PACKET_SIZE
                     && !session.short_packet_recorded
                     && requires_full_packets(config.login_ack_tds_version)
@@ -219,17 +207,8 @@ pub(super) async fn process_session_tds_packets(
         let packet_body = &full_packet[PACKET_HEADER_SIZE..];
         let sid = session.sid;
 
-        // MS-TDS constrains the body of a batch, RPC or transaction manager
-        // request (2.2.5.3, 2.2.6.7, 2.2.6.9). Where a rule names the server's
-        // reaction, the mock follows it: a request it must reject gets an error,
-        // and the server stays logged in (3.3.5.9). For RPC requests without an
-        // explicit error rejection, malformed ALL_HEADERS propagate as a
-        // protocol error and close the connection alongside malformed targets
-        // and parameters (`PreparedPlans::answer`, MS-TDS 2.2.6.6).
-        if matches!(
-            packet_type,
-            PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
-        ) {
+        // MS-TDS 2.2.5.3, 2.2.6.6, 2.2.6.7, 2.2.6.9 body rules.
+        if has_all_headers(packet_type) {
             let mut check =
                 check_request_body(packet_type, packet_body, config.login_ack_tds_version);
             let fatal = check.rejection.is_none()
