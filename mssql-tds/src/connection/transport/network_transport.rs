@@ -6143,6 +6143,23 @@ pub(crate) mod tests {
             }
         }
 
+        /// Fails once the deadline passes without polling the read again.
+        /// `tokio::time::timeout` polls the read before its timer, so a read
+        /// whose data arrived but whose wakeup was lost would pass on the
+        /// timer's own wakeup.
+        async fn read_or_lost_wakeup(
+            read: impl std::future::Future<Output = std::io::Result<usize>>,
+            what: &str,
+        ) {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep(Duration::from_secs(1)) => panic!("read wakeup lost {what}"),
+                result = read => {
+                    result.unwrap();
+                }
+            }
+        }
+
         async fn probe_then_round_trip_race() {
             const ITERATIONS: u32 = 1000;
             let (mut client, mut server) = connected_pair().await;
@@ -6159,10 +6176,8 @@ pub(crate) mod tests {
             for i in 0..ITERATIONS {
                 assert!(!client.is_connection_dead(), "iteration {i}");
                 client.write_all(&i.to_le_bytes()).await.unwrap();
-                tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut reply))
-                    .await
-                    .unwrap_or_else(|_| panic!("read wakeup lost at iteration {i}"))
-                    .unwrap();
+                read_or_lost_wakeup(client.read_exact(&mut reply), &format!("at iteration {i}"))
+                    .await;
                 assert_eq!(u32::from_le_bytes(reply), i);
             }
             peer.join().unwrap();
@@ -6185,10 +6200,11 @@ pub(crate) mod tests {
 
             server.write_all(&[0x5A]).unwrap();
             let mut byte = [0u8; 1];
-            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut byte))
-                .await
-                .expect("read wakeup lost after a probe with cleared readiness")
-                .unwrap();
+            read_or_lost_wakeup(
+                client.read_exact(&mut byte),
+                "after a probe with cleared readiness",
+            )
+            .await;
             assert_eq!(byte, [0x5A]);
 
             drain_tokio_readiness(&client);
