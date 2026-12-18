@@ -113,6 +113,8 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
   test for both byte streams and message-delimited streams, and rerun it on the combined head
   after merging a change to the stream trait.
+- For a buffering read wrapper, can an empty destination trigger a refill? Poll it with an idle,
+  open source and require immediate success for an empty destination and `Pending` for a nonempty one.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).

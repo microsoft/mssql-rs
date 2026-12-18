@@ -50,6 +50,9 @@ impl AsyncRead for ReadAheadStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         if this.start == this.end {
             if buf.remaining() >= this.buffer.len() {
@@ -234,6 +237,26 @@ mod tests {
         stream.read_exact(&mut out).await.unwrap();
         assert_eq!(out, data);
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn empty_read_does_not_wait_for_idle_peer() {
+        let (inner, _peer) = tokio::io::duplex(64);
+        let mut stream = ReadAheadStream::new(Box::new(inner));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut empty = ReadBuf::new(&mut []);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut empty),
+            Poll::Ready(Ok(()))
+        ));
+        let mut byte = [0];
+        let mut nonempty = ReadBuf::new(&mut byte);
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read(&mut cx, &mut nonempty)
+                .is_pending()
+        );
     }
 
     #[tokio::test]
