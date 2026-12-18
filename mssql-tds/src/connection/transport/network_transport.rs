@@ -1670,6 +1670,117 @@ impl NetworkTransport {
         }
     }
 
+    pub(crate) fn is_blocking_io(&self) -> bool {
+        self.blocking_io
+    }
+
+    /// EXPERIMENT (sync spike): a reset armed on the connection, which the
+    /// next request's first packet must carry.
+    pub(crate) fn has_pending_reset(&self) -> bool {
+        self.pending_reset != ResetConnectionMode::None
+    }
+
+    /// EXPERIMENT (sync spike): writes `data` whole on the blocking socket,
+    /// without polling a future. A blocking stream never returns `Pending`;
+    /// if one does, or the write fails, the connection is dead.
+    pub(crate) fn send_blocking(&mut self, data: &[u8]) -> TdsResult<()> {
+        let result = self.write_all_blocking(data);
+        if result.is_err() {
+            self.known_dead = true;
+        }
+        result
+    }
+
+    fn write_all_blocking(&mut self, mut data: &[u8]) -> TdsResult<()> {
+        let stream = self.stream.as_mut().ok_or_else(|| {
+            crate::error::Error::ConnectionClosed(
+                "Cannot send: connection has been closed".to_string(),
+            )
+        })?;
+        let mut context = Context::from_waker(Waker::noop());
+        while !data.is_empty() {
+            match Pin::new(&mut *stream).poll_write(&mut context, data) {
+                Poll::Ready(Ok(0)) => return Err(Error::from(ErrorKind::WriteZero).into()),
+                Poll::Ready(Ok(written)) => data = &data[written..],
+                Poll::Ready(Err(error)) => return Err(error.into()),
+                Poll::Pending => {
+                    return Err(Error::other("a blocking socket write returned Pending").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// EXPERIMENT (sync spike): blocks until the response's next packet is
+    /// appended. `false` when the message has ended or another packet would
+    /// not fit, having read nothing.
+    fn read_packet_blocking(&mut self) -> TdsResult<bool> {
+        if self.tds_read_buffer.end_of_message {
+            return Ok(false);
+        }
+        let remaining_bytes = self.tds_read_buffer.get_remaining_byte_count();
+        if remaining_bytes.saturating_add(self.tds_read_buffer.max_packet_size)
+            > self.tds_read_buffer.working_buffer.len()
+        {
+            return Ok(false);
+        }
+        if remaining_bytes > 0 {
+            self.tds_read_buffer.shift_data_to_front();
+        } else {
+            self.tds_read_buffer.reset_to_length(0);
+        }
+        match self.poll_new_tds_packet(&mut Context::from_waker(Waker::noop()))? {
+            Some(packet_size) => {
+                self.tds_read_buffer.remove_header_from_packet(packet_size);
+                Ok(true)
+            }
+            None => {
+                self.known_dead = true;
+                Err(Error::other("a blocking socket read returned Pending").into())
+            }
+        }
+    }
+
+    /// EXPERIMENT (sync spike): when the response begins with a COLMETADATA
+    /// identical to the cached one, consumes it and returns its metadata.
+    /// Reads at most one packet, blocking. Anything else is left unread for
+    /// the async parser, with the receive bookkeeping `receive_token` applies
+    /// before any read. When `classification_possible`, the token after the
+    /// COLMETADATA must already be buffered and not be a DATACLASSIFICATION,
+    /// which is what `receive_data_classification` would then conclude.
+    pub(crate) fn try_take_cached_colmetadata_blocking(
+        &mut self,
+        column_encryption_supported: bool,
+        classification_possible: bool,
+    ) -> TdsResult<Option<Arc<ColMetadataToken>>> {
+        self.column_encryption_supported = column_encryption_supported;
+        self.attention_settlement = None;
+        if self.tds_read_buffer.get_buffered_slice().is_empty() && !self.read_packet_blocking()? {
+            return Ok(None);
+        }
+        let Some(cache) = self.colmetadata_cache.as_deref() else {
+            return Ok(None);
+        };
+        let Some((&kind, payload)) = self.tds_read_buffer.get_buffered_slice().split_first() else {
+            return Ok(None);
+        };
+        if kind != TokenType::ColMetadata as u8
+            || !cache.matches(payload, column_encryption_supported)
+        {
+            return Ok(None);
+        }
+        if classification_possible
+            && payload
+                .get(cache.payload_len())
+                .is_none_or(|&next| next == TokenType::DataClassification as u8)
+        {
+            return Ok(None);
+        }
+        log_received_token(&TokenType::ColMetadata, kind);
+        self.tds_read_buffer.consume_bytes(1)?;
+        Ok(cache.take(&mut self.tds_read_buffer, column_encryption_supported))
+    }
+
     pub(crate) fn notify_encryption_negotiation(
         &mut self,
         encryption: NegotiatedEncryptionSetting,
