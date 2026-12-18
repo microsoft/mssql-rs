@@ -45,6 +45,11 @@ steps:
       addToPath: true
     displayName: 'Use Python 3.13 on macOS'
 
+  # Intel images ship unixODBC; Apple silicon images do not, and ddbc_bindings
+  # needs its headers. ACES gets it from prepare-macos-aces.sh.
+  - script: bash .pipeline/scripts/ensure-macos-brew-pkg.sh unixodbc
+    displayName: 'Install unixODBC'
+
 - template: cargo-authenticate-template.yml
   parameters:
     osType: MacOS
