@@ -551,12 +551,35 @@ async fn a_client_fin_is_published_before_its_fin_reply_is_written() {
     );
 }
 
+/// Builds a valid `MS-TDS 2.2.6.8` `BulkLoadBCP` token stream with one `INT4`
+/// column named `"id"`, one `ROW` (`0xD1`) per value in `rows`, and a 9-byte
+/// client BCP `DONE` (`0xFD`) token.
+fn valid_bulk_load_stream(rows: &[i32]) -> Vec<u8> {
+    let mut stream = vec![
+        0x81, // COLMETADATA
+        1, 0, // 1 column
+        0, 0, 0, 0, // UserType
+        0x08, 0x00, // Flags (updatable, non-null)
+        0x38, // INT4
+        2, b'i', 0, b'd', 0, // ColName "id" (B_VARCHAR)
+    ];
+    for &value in rows {
+        stream.push(0xD1); // ROW
+        stream.extend_from_slice(&value.to_le_bytes());
+    }
+    // 9-byte client BCP DONE (Status=0, CurCmd=0, RowCount=0 u32).
+    stream.extend_from_slice(&[0xFD, 0, 0, 0, 0, 0, 0, 0, 0]);
+    stream
+}
+
 #[tokio::test]
 async fn bulk_load_message_is_answered_with_done() {
     let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
     write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
-    let first = tds_packet(0x07, 0x00, b"rows-1");
-    let last = tds_packet(0x07, 0x01, b"rows-2");
+    let payload = valid_bulk_load_stream(&[10, 20]);
+    let (head, tail) = payload.split_at(payload.len() / 2);
+    let first = tds_packet(0x07, 0x00, head);
+    let last = tds_packet(0x07, 0x01, tail);
     write_frame(
         &mut client_io,
         SmpHeader::data(0, first.len(), 1, 4),
@@ -568,7 +591,11 @@ async fn bulk_load_message_is_answered_with_done() {
     let (hdr, body) = read_frame_within(&mut client_io).await;
     assert_eq!((hdr.flags, hdr.sid), (SmpFlags::Data, 0));
     assert_eq!(body[0], PacketType::TabularResult as u8);
-    assert_eq!(body[PACKET_HEADER_SIZE], 0xFD, "DONE token");
+    assert_eq!(
+        &body[PACKET_HEADER_SIZE..],
+        &[0xFD, 0x10, 0x00, 0xC1, 0x00, 2, 0, 0, 0, 0, 0, 0, 0],
+        "DONE_COUNT must report the 2 validated rows"
+    );
 
     drop(client_io);
     let (result, details) = server_task.await.unwrap();
@@ -963,14 +990,27 @@ fn frame_bytes(hdr: SmpHeader, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// The next frame, or `None` once the mock has closed the connection.
+/// The next frame, or `None` once the mock has closed the connection cleanly
+/// at a frame boundary. Panics on a truncated header/payload or any non-EOF
+/// read error so tests cannot mistake partial frames for clean disconnects.
 async fn try_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Option<(SmpHeader, Vec<u8>)> {
     let mut raw = [0u8; SMP_HEADER_SIZE];
-    r.read_exact(&mut raw).await.ok()?;
+    let first = r
+        .read(&mut raw[..1])
+        .await
+        .expect("read first SMP header byte");
+    if first == 0 {
+        return None;
+    }
+    r.read_exact(&mut raw[1..])
+        .await
+        .expect("truncated SMP header before EOF");
     let hdr = SmpHeader::decode(&raw).unwrap();
     let mut body = vec![0u8; hdr.payload_len()];
     if !body.is_empty() {
-        r.read_exact(&mut body).await.ok()?;
+        r.read_exact(&mut body)
+            .await
+            .expect("truncated SMP payload before EOF");
     }
     Some((hdr, body))
 }
@@ -1899,7 +1939,10 @@ async fn every_kind_of_request_on_a_busy_session_is_queued_and_recorded_once() {
             "TransactionManager",
             vec![tds_packet(0x0E, 0x01, &tm_body(TM_BEGIN_XACT, 0))],
         ),
-        ("BulkLoad", vec![tds_packet(0x07, 0x01, b"rows")]),
+        (
+            "BulkLoad",
+            vec![tds_packet(0x07, 0x01, &valid_bulk_load_stream(&[1]))],
+        ),
     ];
     for (kind, packets) in cases {
         let case = format!("{kind} in {} packets", packets.len());
@@ -2558,7 +2601,7 @@ async fn a_request_packet_that_does_not_end_its_message_has_the_packet_size() {
         (
             "BulkLoad in 2 short packets",
             TDS_7_4,
-            vec![message(0x07, b"rows", &[2])],
+            vec![message(0x07, &valid_bulk_load_stream(&[1]), &[2])],
             vec![short("BulkLoad", 10)],
         ),
         (
@@ -2733,7 +2776,7 @@ async fn every_status_rule_on_a_client_packet_is_checked() {
         ),
         (
             "bulk load, reset bit",
-            one(0x07, 0x09, b"rows"),
+            one(0x07, 0x09, &valid_bulk_load_stream(&[1])),
             reset.clone(),
             vec![carrier("BulkLoad")],
         ),
@@ -4513,4 +4556,437 @@ async fn smp_control_window_and_fin_sent_guards_enforce_mc_smp_rules() {
         // Only the pre-FIN batch was dispatched into TDS packet telemetry.
         assert_eq!(details.tds_packets.len(), 1);
     }
+}
+
+/// Coalesced follow-up requests arriving in the same read buffer (same-SID
+/// frame, cross-SID frame, or second TDS packet inside one SMP DATA frame)
+/// after a `close_connection_after` batch must never be dispatched or answered.
+#[tokio::test]
+async fn closing_response_stops_draining_coalesced_frames_and_packets() {
+    let close_batch = build_sql_batch_packet("SELECT CLOSE_NOW");
+    let follow_up = build_sql_batch_packet("SELECT AFTER_CLOSE");
+
+    for (case, setup_sid1, payload) in [
+        (
+            "same-SID coalesced DATA frames",
+            false,
+            [
+                frame_bytes(SmpHeader::data(0, close_batch.len(), 1, 4), &close_batch),
+                frame_bytes(SmpHeader::data(0, follow_up.len(), 2, 4), &follow_up),
+            ]
+            .concat(),
+        ),
+        (
+            "cross-SID coalesced DATA frames",
+            true,
+            [
+                frame_bytes(SmpHeader::data(0, close_batch.len(), 1, 4), &close_batch),
+                frame_bytes(SmpHeader::data(1, follow_up.len(), 1, 4), &follow_up),
+            ]
+            .concat(),
+        ),
+        ("two TDS packets inside one SMP DATA frame", false, {
+            let combined = [&close_batch[..], &follow_up[..]].concat();
+            frame_bytes(SmpHeader::data(0, combined.len(), 1, 4), &combined)
+        }),
+    ] {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT CLOSE_NOW", QueryResponse::select_one());
+            reg.close_connection_after("SELECT CLOSE_NOW");
+            reg.register("SELECT AFTER_CLOSE", QueryResponse::select_one());
+        }
+        let (mut client_io, server_task) = spawn_mock_with(SmpMockConfig::default(), registry);
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        if setup_sid1 {
+            write_frame(&mut client_io, SmpHeader::syn(1, 4), &[]).await;
+        }
+        // Single write guarantees both requests arrive in one transport read.
+        client_io.write_all(&payload).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let (hdr, body) = read_frame_within(&mut client_io).await;
+        assert_eq!((hdr.sid, hdr.flags), (0, SmpFlags::Data), "{case}");
+        assert_eq!(
+            body[PACKET_HEADER_SIZE], 0x81,
+            "{case}: closing batch response"
+        );
+
+        // Must disconnect immediately without answering the follow-up request.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("server must close immediately after closing response"),
+            None,
+            "{case}: follow-up request must not be answered"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits cleanly")
+            .unwrap();
+        result.unwrap();
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: {:?}",
+            details.protocol_violations
+        );
+        assert_eq!(
+            details.tds_packets.len(),
+            1,
+            "{case}: follow-up packet must not be dispatched"
+        );
+    }
+}
+
+/// A delayed `ATTENTION` acknowledgment racing `empty_eom_delay` must choose
+/// its packet ID when applied: shorter delay continues the unfinished message
+/// (`[1, 2, 3]`), longer delay starts a second message (`[1, 2]` + `[1, 2]`),
+/// and equal delay produces valid consecutive IDs either way — never `[1, 1, 2]`.
+#[tokio::test]
+async fn delayed_attention_against_held_eom_keeps_valid_packet_ids() {
+    let batch = build_sql_batch_packet("SELECT 1");
+    let attention = tds_packet(PacketType::Attention as u8, 0x01, &[]);
+    let combined = [&batch[..], &attention[..]].concat();
+
+    fn split_message_packet_ids(wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut messages = Vec::new();
+        let mut current = Vec::new();
+        let mut msg_bytes = Vec::new();
+        let mut pos = 0usize;
+        while pos < wire.len() {
+            let len = usize::from(u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]));
+            let pkt = &wire[pos..pos + len];
+            current.push(pkt[6]);
+            msg_bytes.extend_from_slice(pkt);
+            if pkt[1] & 0x01 != 0 {
+                // Independent packet-sequence oracle: asserts IDs 1..=N and EOM on last only.
+                let _ = message_payload(&msg_bytes);
+                messages.push(std::mem::take(&mut current));
+                msg_bytes.clear();
+            }
+            pos += len;
+        }
+        assert!(current.is_empty(), "unfinished TDS message in {wire:02X?}");
+        messages
+    }
+
+    for (case, attn_delay, eom_delay, expected) in [
+        (
+            "shorter attention delay continues unfinished message",
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+            Some(vec![vec![1u8, 2, 3]]),
+        ),
+        (
+            "longer attention delay starts fresh message after held EOM",
+            Duration::from_millis(220),
+            Duration::from_millis(50),
+            Some(vec![vec![1u8, 2], vec![1u8, 2]]),
+        ),
+        (
+            "equal delay produces valid consecutive IDs either ordering",
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            None,
+        ),
+    ] {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        registry.lock().await.register(
+            ATTENTION_DELAY_KEY,
+            QueryResponse::new(Vec::new(), Vec::new()).with_delay(attn_delay),
+        );
+        let config = SmpMockConfig {
+            empty_eom_after_response: true,
+            empty_eom_delay: Some(eom_delay),
+            ..Default::default()
+        };
+        let (mut client_io, server_task) = spawn_mock_with(config, registry);
+        let mut wndw = 8u32;
+        write_frame(&mut client_io, SmpHeader::syn(0, wndw), &[]).await;
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, combined.len(), 1, wndw),
+            &combined,
+        )
+        .await;
+
+        let mut wire = Vec::new();
+        while let Ok(Some((hdr, body))) =
+            tokio::time::timeout(Duration::from_millis(450), try_read_frame(&mut client_io)).await
+        {
+            if hdr.sid == 0 && hdr.flags == SmpFlags::Data {
+                wire.extend_from_slice(&body);
+                wndw = wndw.wrapping_add(1);
+            }
+        }
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+
+        let observed = split_message_packet_ids(&wire);
+        if let Some(want) = expected {
+            assert_eq!(observed, want, "{case}");
+        } else {
+            assert!(
+                observed == vec![vec![1, 2, 3]] || observed == vec![vec![1, 2], vec![1, 2]],
+                "{case}: unexpected packet IDs {observed:?}"
+            );
+        }
+    }
+}
+
+/// `BulkLoad` (`0x07`, `MS-TDS 2.2.6.8`) validates `COLMETADATA -> ROW* -> DONE`
+/// across fixed, nullable, temporal, decimal, bounded string/binary, and PLP/XML/JSON
+/// columns (accepting both 9-byte client BCP `DONE` and 13-byte TDS 7.2+ `DONE`)
+/// and rejects malformed token streams immediately with EOF.
+#[tokio::test]
+async fn bulk_load_validates_token_stream_and_rejects_malformed_payloads() {
+    const COLLATION: [u8; 5] = [0x09, 0x04, 0xD0, 0x00, 0x34];
+
+    // 1. Multi-column valid BulkLoad covering all validated column classes + 13-byte DONE.
+    let mut multi = vec![
+        0x81, 14, 0, // COLMETADATA, 14 columns
+        // 1: INT4 (fixed 4)
+        0, 0, 0, 0, 0x08, 0, 0x38, 0, // 2: INTN(4)
+        0, 0, 0, 0, 0x09, 0, 0x26, 4, 0, // 3: BITN(1)
+        0, 0, 0, 0, 0x09, 0, 0x68, 1, 0, // 4: FLTN(8)
+        0, 0, 0, 0, 0x09, 0, 0x6D, 8, 0, // 5: GUID(16)
+        0, 0, 0, 0, 0x09, 0, 0x24, 16, 0, // 6: DATEN
+        0, 0, 0, 0, 0x09, 0, 0x28, 0, // 7: TIMEN(scale=7 -> 5 bytes)
+        0, 0, 0, 0, 0x09, 0, 0x29, 7, 0, // 8: DATETIME2N(scale=3 -> 7 bytes)
+        0, 0, 0, 0, 0x09, 0, 0x2A, 3, 0, // 9: DATETIMEOFFSETN(scale=0 -> 8 bytes)
+        0, 0, 0, 0, 0x09, 0, 0x2B, 0, 0, // 10: DECIMALN(max=9, p=10, s=2)
+        0, 0, 0, 0, 0x09, 0, 0x6A, 9, 10, 2, 0, // 11: NVARCHAR(10 bytes) + collation
+        0, 0, 0, 0, 0x09, 0, 0xE7, 10, 0,
+    ];
+    multi.extend_from_slice(&COLLATION);
+    multi.push(0); // empty ColName
+    // 12: BIGVARBINARY(8)
+    multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xA5, 8, 0, 0]);
+    // 13: NVARCHAR(MAX) PLP + collation
+    multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xE7, 0xFF, 0xFF]);
+    multi.extend_from_slice(&COLLATION);
+    multi.push(0);
+    // 14: JSON (schema=0)
+    multi.extend_from_slice(&[0, 0, 0, 0, 0x09, 0, 0xF4, 0, 0]);
+
+    // Row 1: non-NULL values for every column.
+    multi.push(0xD1);
+    multi.extend_from_slice(&42i32.to_le_bytes()); // INT4
+    multi.extend_from_slice(&[4, 1, 0, 0, 0]); // INTN(4)
+    multi.extend_from_slice(&[1, 1]); // BITN(1)
+    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0]); // FLTN(8)
+    multi.extend_from_slice(&[16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]); // GUID
+    multi.extend_from_slice(&[3, 1, 2, 3]); // DATEN
+    multi.extend_from_slice(&[5, 0, 0, 0, 0, 0]); // TIMEN(7)
+    multi.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]); // DATETIME2N(3)
+    multi.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0, 0]); // DATETIMEOFFSETN(0)
+    multi.extend_from_slice(&[5, 1, 10, 0, 0, 0]); // DECIMALN(5 <= 9)
+    multi.extend_from_slice(&[4, 0, b'h', 0, b'i', 0]); // NVARCHAR "hi"
+    multi.extend_from_slice(&[2, 0, 0xAA, 0xBB]); // BIGVARBINARY
+    // NVARCHAR(MAX) PLP: unknown len + 2-byte chunk + terminator
+    multi.extend_from_slice(&(u64::MAX - 1).to_le_bytes());
+    multi.extend_from_slice(&2u32.to_le_bytes());
+    multi.extend_from_slice(&[b'a', 0]);
+    multi.extend_from_slice(&0u32.to_le_bytes());
+    // JSON PLP NULL
+    multi.extend_from_slice(&u64::MAX.to_le_bytes());
+
+    // Row 2: NULL for all nullable columns.
+    multi.push(0xD1);
+    multi.extend_from_slice(&99i32.to_le_bytes()); // INT4
+    multi.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0]); // INTN..DECIMALN NULL
+    multi.extend_from_slice(&[0xFF, 0xFF]); // NVARCHAR NULL
+    multi.extend_from_slice(&[0xFF, 0xFF]); // BIGVARBINARY NULL
+    multi.extend_from_slice(&u64::MAX.to_le_bytes()); // NVARCHAR(MAX) NULL
+    multi.extend_from_slice(&u64::MAX.to_le_bytes()); // JSON NULL
+
+    // 13-byte TDS 7.2+ DONE token.
+    multi.extend_from_slice(&[0xFD, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+    for (case, stream, expected_rows) in [
+        (
+            "0-row valid BCP stream (9-byte DONE)",
+            valid_bulk_load_stream(&[]),
+            0u64,
+        ),
+        ("multi-column 2-row stream (13-byte DONE)", multi, 2u64),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x07, 0x01, &stream);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+        let (hdr, body) = read_frame_within(&mut client_io).await;
+        assert_eq!((hdr.sid, hdr.flags), (0, SmpFlags::Data), "{case}");
+        let mut expected_done = vec![0xFD, 0x10, 0x00, 0xC1, 0x00];
+        expected_done.extend_from_slice(&expected_rows.to_le_bytes());
+        assert_eq!(
+            &body[PACKET_HEADER_SIZE..],
+            expected_done.as_slice(),
+            "{case}"
+        );
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty(), "{case}");
+    }
+
+    // 2. Malformed BulkLoad streams must disconnect immediately with EOF.
+    let mut with_trailing = valid_bulk_load_stream(&[1]);
+    with_trailing.push(0x00);
+    let mut truncated_done = valid_bulk_load_stream(&[1]);
+    truncated_done.pop();
+    let malformed: [(&str, Vec<u8>); 12] = [
+        ("empty body", vec![]),
+        ("arbitrary non-token bytes", b"rows".to_vec()),
+        (
+            "NO_METADATA 0xFFFF",
+            vec![0x81, 0xFF, 0xFF, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        ("truncated column descriptor", vec![0x81, 1, 0, 0, 0, 0]),
+        (
+            "unnegotiated fEncrypted column",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x08, 0x08, 0x38, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "invalid INTN max_len 3",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x26, 3, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "odd NVARCHAR max_len 5",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0xE7, 5, 0, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0,
+                0, 0, 0,
+            ],
+        ),
+        (
+            "invalid temporal scale 8",
+            vec![
+                0x81, 1, 0, 0, 0, 0, 0, 0x09, 0, 0x29, 8, 0, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ),
+        (
+            "truncated INT4 row value",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x08, 0, 0x38, 0, 0xD1, 1, 2],
+        ),
+        (
+            "missing terminal DONE",
+            vec![0x81, 1, 0, 0, 0, 0, 0, 0x08, 0, 0x38, 0, 0xD1, 1, 0, 0, 0],
+        ),
+        ("truncated DONE token", truncated_done),
+        ("trailing byte after DONE", with_trailing),
+    ];
+
+    for (case, bad) in malformed {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x07, 0x01, &bad);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("malformed BulkLoad must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on protocol error")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::Protocol(_))),
+            "{case}: expected ProtocolError::Protocol, got {result:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1, "{case}");
+    }
+}
+
+/// EOF with partial SMP header or partial SMP payload bytes still buffered must
+/// fail with a framing `ProtocolError` rather than returning a clean `Ok(())`,
+/// while EOF at a clean frame boundary still returns `Ok(())`.
+#[tokio::test]
+async fn truncated_smp_frame_on_eof_returns_protocol_error() {
+    // Clean EOF after a complete SYN frame succeeds.
+    {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        drop(client_io);
+        let (result, details) = server_task.await.unwrap();
+        result.unwrap();
+        assert!(details.protocol_violations.is_empty());
+    }
+
+    // Truncated header (1, 8, 15 bytes) and truncated DATA payload (declares 10, sends 4).
+    let syn_bytes = frame_bytes(SmpHeader::syn(0, 4), &[]);
+    let mut partial_payload = frame_bytes(SmpHeader::data(0, 10, 1, 4), &[1, 2, 3, 4]);
+    partial_payload.truncate(SMP_HEADER_SIZE + 4);
+
+    for (case, bytes) in [
+        ("1-byte truncated header", syn_bytes[..1].to_vec()),
+        ("8-byte truncated header", syn_bytes[..8].to_vec()),
+        ("15-byte truncated header", syn_bytes[..15].to_vec()),
+        (
+            "truncated DATA payload after SYN",
+            [syn_bytes.clone(), partial_payload].concat(),
+        ),
+    ] {
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        client_io.write_all(&bytes).await.unwrap();
+        client_io.flush().await.unwrap();
+        drop(client_io);
+
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on EOF")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::Protocol(ref msg)) if msg.contains("Truncated SMP frame")),
+            "{case}: expected truncated-frame ProtocolError, got {result:?}"
+        );
+        assert_eq!(details.protocol_violations.len(), 1, "{case}");
+    }
+}
+
+/// `try_read_frame` must return `None` only on clean EOF before byte 0 and
+/// panic loudly on truncated SMP headers or payloads so tests cannot mistake
+/// partial server frames for clean disconnects.
+#[tokio::test]
+async fn try_read_frame_rejects_truncated_frames_and_accepts_clean_eof() {
+    // Clean EOF returns None.
+    let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+    assert_eq!(try_read_frame(&mut empty).await, None);
+
+    // Truncated header (7 bytes) panics instead of returning None.
+    let syn = frame_bytes(SmpHeader::syn(0, 4), &[]);
+    let partial_header = tokio::spawn(async move {
+        let mut cur = std::io::Cursor::new(syn[..7].to_vec());
+        let _ = try_read_frame(&mut cur).await;
+    })
+    .await;
+    assert!(
+        partial_header.is_err() && partial_header.unwrap_err().is_panic(),
+        "truncated SMP header must panic"
+    );
+
+    // Truncated payload (declares 10 payload bytes, delivers 3) panics instead of returning None.
+    let mut hdr_raw = [0u8; SMP_HEADER_SIZE];
+    SmpHeader::data(0, 10, 1, 4).encode(&mut hdr_raw);
+    let mut partial_data = hdr_raw.to_vec();
+    partial_data.extend_from_slice(&[1, 2, 3]);
+    let partial_payload = tokio::spawn(async move {
+        let mut cur = std::io::Cursor::new(partial_data);
+        let _ = try_read_frame(&mut cur).await;
+    })
+    .await;
+    assert!(
+        partial_payload.is_err() && partial_payload.unwrap_err().is_panic(),
+        "truncated SMP payload must panic"
+    );
 }

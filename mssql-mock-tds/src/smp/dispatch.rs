@@ -10,7 +10,7 @@ use bytes::BytesMut;
 use tokio::sync::{Mutex, mpsc};
 use tracing::warn;
 
-use crate::prepared::PreparedPlans;
+use crate::prepared::{PreparedPlans, validate_bulk_load_stream};
 use crate::protocol::{
     MAX_PACKET_SIZE, PACKET_HEADER_SIZE, PacketHeader, PacketType, ProtocolError, TM_BEGIN_XACT,
     TM_COMMIT_XACT, TM_ROLLBACK_XACT, answer_transaction_manager_request,
@@ -171,7 +171,7 @@ pub(super) async fn process_session_tds_packets(
                 let mut pkt = BytesMut::with_capacity(total as usize);
                 PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
                 pkt.extend_from_slice(&done);
-                session.finish_response(pkt, AfterResponse::Nothing, config);
+                session.finish_response(pkt, AfterResponse::Nothing, false, config);
                 continue;
             }
             if !header.status.is_end_of_message() {
@@ -287,19 +287,13 @@ pub(super) async fn process_session_tds_packets(
                 // SQL Server sends the reset acknowledgment of a request it
                 // cancels ahead of the DONE_ATTN, however soon the ATTENTION
                 // follows (MS-TDS 2.2.1.7, 2.2.3.1.2, 3.2.5.9).
-                let (owes_reset_ack, mut next_packet_id) = session.abort_in_flight();
+                let (owes_reset_ack, next_packet_id) = session.abort_in_flight();
                 let delay = query_registry
                     .lock()
                     .await
                     .get(ATTENTION_DELAY_KEY)
                     .and_then(|r| r.delay);
-                if delay.is_none()
-                    && next_packet_id == 1
-                    && let Some(&(_, _, held_id)) = session.held_eom.as_ref()
-                {
-                    next_packet_id = held_id;
-                }
-                dispatch_response(
+                dispatch_response_with_continuation(
                     session,
                     resp_tx,
                     config,
@@ -307,6 +301,7 @@ pub(super) async fn process_session_tds_packets(
                     build_attention_ack_packet_from(next_packet_id),
                     owes_reset_ack,
                     AfterResponse::Nothing,
+                    next_packet_id == 1,
                 );
             }
             PacketType::SqlBatch => {
@@ -480,8 +475,11 @@ pub(super) async fn process_session_tds_packets(
                 }
             }
             PacketType::BulkLoad => {
-                // Rows are not stored; a final DONE completes the bulk load.
-                let done = build_done_token(0);
+                // Validate the MS-TDS 2.2.6.8 COLMETADATA -> ROW* -> DONE token
+                // stream before acknowledging; rows are not stored, and the
+                // final DONE reports the validated row count.
+                let rows = validate_bulk_load_stream(packet_body)?;
+                let done = build_done_token_with_status(0x0010, rows);
                 let total = (PACKET_HEADER_SIZE + done.len()) as u16;
                 let mut pkt = BytesMut::with_capacity(total as usize);
                 PacketHeader::new(PacketType::TabularResult, total, 1).write(&mut pkt);
@@ -502,6 +500,9 @@ pub(super) async fn process_session_tds_packets(
                 )));
             }
         }
+        if session.closes_connection {
+            break;
+        }
     }
     Ok(())
 }
@@ -518,13 +519,29 @@ fn dispatch_response(
     reset_ack: bool,
     after: AfterResponse,
 ) {
+    dispatch_response_with_continuation(
+        session, resp_tx, config, delay, response, reset_ack, after, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_response_with_continuation(
+    session: &mut ServerSmpSession,
+    resp_tx: &mpsc::UnboundedSender<CompletedResponse>,
+    config: &SmpMockConfig,
+    delay: Option<Duration>,
+    response: BytesMut,
+    reset_ack: bool,
+    after: AfterResponse,
+    continues_held_eom: bool,
+) {
     let response = if reset_ack {
         prepend_reset_connection_ack(response)
     } else {
         response
     };
     let Some(delay) = delay else {
-        session.finish_response(response, after, config);
+        session.finish_response(response, after, continues_held_eom, config);
         return;
     };
     let tx = resp_tx.clone();
@@ -538,6 +555,7 @@ fn dispatch_response(
             after,
             partial: false,
             next_packet_id: 1,
+            continues_held_eom,
         });
     }));
 }
@@ -580,6 +598,7 @@ fn dispatch_begun_then_done(
             after: AfterResponse::Nothing,
             partial: true,
             next_packet_id: next_id,
+            continues_held_eom: false,
         });
         tokio::time::sleep(completion_delay).await;
         let _ = tx.send(CompletedResponse {
@@ -589,6 +608,7 @@ fn dispatch_begun_then_done(
             after: AfterResponse::Nothing,
             partial: false,
             next_packet_id: 1,
+            continues_held_eom: false,
         });
     }));
 }

@@ -141,10 +141,14 @@ impl ServerSmpSession {
     /// Queues a request's final response and what follows it.
     pub(super) fn finish_response(
         &mut self,
-        response: BytesMut,
+        mut response: BytesMut,
         after: AfterResponse,
+        continues_held_eom: bool,
         config: &SmpMockConfig,
     ) {
+        if continues_held_eom && let Some(&(_, _, held_id)) = self.held_eom.as_ref() {
+            renumber_packets(&mut response, held_id);
+        }
         self.enqueue_tds_response(response, config);
         if config.server_fin_after_response_on_sid == Some(self.sid)
             || after == AfterResponse::FinSession
@@ -253,6 +257,30 @@ pub(super) struct CompletedResponse {
     pub(super) partial: bool,
     /// Next TDS packet ID following `response` when `partial` is true.
     pub(super) next_packet_id: u8,
+    /// True for an `Attention` acknowledgment starting at packet ID 1, so if a
+    /// held empty EOM is still unreleased when this completion is applied, it
+    /// continues that unfinished message's packet ID sequence instead of
+    /// restarting at 1.
+    pub(super) continues_held_eom: bool,
+}
+
+fn renumber_packets(wire: &mut [u8], mut id: u8) {
+    let mut pos = 0usize;
+    while pos + PACKET_HEADER_SIZE <= wire.len() {
+        let pkt_len = u16::from_be_bytes([wire[pos + 2], wire[pos + 3]]) as usize;
+        if pkt_len < PACKET_HEADER_SIZE || pos + pkt_len > wire.len() {
+            break;
+        }
+        wire[pos + 6] = id;
+        id = id.wrapping_add(1);
+        pos += pkt_len;
+    }
+}
+
+fn ready_to_close(sessions: &HashMap<u16, ServerSmpSession>) -> bool {
+    sessions
+        .values()
+        .any(|session| session.closes_connection && !session.has_unsent_output())
 }
 
 /// What the server does once a response is sent.
@@ -329,7 +357,7 @@ where
     let mut next_new_sid: u32 = 0;
     let mut prepared = PreparedPlans::default();
 
-    loop {
+    'conn: loop {
         let now = tokio::time::Instant::now();
         for session in sessions.values_mut() {
             session.release_held_eom(now);
@@ -341,11 +369,8 @@ where
             stalled_sid(&config, stall_released),
         )
         .await?;
-        if sessions
-            .values()
-            .any(|session| session.closes_connection && !session.has_unsent_output())
-        {
-            break;
+        if ready_to_close(&sessions) {
+            break 'conn;
         }
         // MS-TDS 3.3.5.9: a request queued behind its session's previous one
         // runs once that one's response is complete.
@@ -416,8 +441,14 @@ where
             read_res = reader.read_buf(&mut read_buf) => {
                 let n = read_res?;
                 if n == 0 {
+                    if !read_buf.is_empty() {
+                        return Err(ProtocolError::Protocol(format!(
+                            "Truncated SMP frame on EOF ({} trailing bytes)",
+                            read_buf.len()
+                        )));
+                    }
                     debug!("SMP client closed connection");
-                    break;
+                    break 'conn;
                 }
                 while read_buf.len() >= SMP_HEADER_SIZE {
                     let raw_hdr: [u8; SMP_HEADER_SIZE] = read_buf[..SMP_HEADER_SIZE]
@@ -637,9 +668,19 @@ where
                         }
                     }
                     flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
+                    if ready_to_close(&sessions) {
+                        break 'conn;
+                    }
                 }
             }
             Some(completed) = resp_rx.recv() => {
+                // Release any held EOM whose timer has already expired before
+                // deciding whether a delayed ATTENTION ack continues that
+                // unfinished message or starts a fresh one.
+                let now = tokio::time::Instant::now();
+                for session in sessions.values_mut() {
+                    session.release_held_eom(now);
+                }
                 // The client reads up to an ATTENTION's acknowledgment (MS-TDS
                 // 2.2.1.7), so a completion of the request it ended would land
                 // in the next request's response.
@@ -659,10 +700,18 @@ where
                         session.enqueue_tds_response(completed.response, &config);
                     } else {
                         session.in_flight = None;
-                        session.finish_response(completed.response, completed.after, &config);
+                        session.finish_response(
+                            completed.response,
+                            completed.after,
+                            completed.continues_held_eom,
+                            &config,
+                        );
                     }
                 }
                 flush_all_outbound(&mut writer, &mut sessions, stalled_sid(&config, stall_released)).await?;
+                if ready_to_close(&sessions) {
+                    break 'conn;
+                }
             }
         }
     }

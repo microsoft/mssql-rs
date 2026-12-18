@@ -199,21 +199,6 @@ fn rpc_error(msg: impl Into<String>) -> ProtocolError {
     ProtocolError::Protocol(msg.into())
 }
 
-/// Validates `INTNTYPE` metadata and instance length (MS-TDS 2.2.5.4.3):
-/// valid widths are 1, 2, 4, and 8 bytes, with value length 0 for NULL or
-/// equal to the declared width.
-fn validate_intn_lengths(max_len: u8, len: u8) -> Result<(), ProtocolError> {
-    if !matches!(max_len, 1 | 2 | 4 | 8) {
-        return Err(rpc_error(format!("Invalid INTN max length: {max_len}")));
-    }
-    if len != 0 && len != max_len {
-        return Err(rpc_error(format!(
-            "Invalid INTN value length {len} for max length {max_len}"
-        )));
-    }
-    Ok(())
-}
-
 fn decode_utf16le(bytes: &[u8]) -> Result<String, ProtocolError> {
     let (chunks, remainder) = bytes.as_chunks::<2>();
     if !remainder.is_empty() {
@@ -538,25 +523,229 @@ fn read_long_lob(
     Ok((Some(bytes), &rest[len..]))
 }
 
-fn read_scaled_temporal(after_type: &[u8], base_len: u8) -> Result<&[u8], ProtocolError> {
-    let &[scale, len, ref value @ ..] = after_type else {
-        return Err(rpc_error("Truncated scaled temporal parameter header"));
-    };
-    let time_len = match scale {
-        0..=2 => 3,
-        3..=4 => 4,
-        5..=7 => 5,
-        _ => return Err(rpc_error(format!("Invalid temporal scale: {scale}"))),
-    };
-    let expected = base_len + time_len;
-    if len != 0 && len != expected {
-        return Err(rpc_error(format!(
-            "Invalid temporal value length {len} for scale {scale}"
-        )));
+/// Parsed `TYPE_INFO` (`MS-TDS 2.2.5.4`) shared between RPC parameters
+/// (`MS-TDS 2.2.6.6`) and `BulkLoadBCP` columns (`MS-TDS 2.2.6.8`).
+#[derive(Clone, Copy)]
+enum TdsTypeSpec {
+    Fixed(usize),
+    Int4,
+    IntN4,
+    ByteLenExact(u8),
+    DecimalN(u8),
+    UShort { max_len: u16, unicode: bool },
+    Plp { unicode: bool },
+}
+
+fn parse_type_spec(
+    type_id: u8,
+    rest: &[u8],
+    bulk_json_schema: bool,
+) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
+    match type_id {
+        NULLTYPE => Ok((TdsTypeSpec::Fixed(0), rest)),
+        INT1 | BIT => Ok((TdsTypeSpec::Fixed(1), rest)),
+        INT2 => Ok((TdsTypeSpec::Fixed(2), rest)),
+        INT4 => Ok((TdsTypeSpec::Int4, rest)),
+        DATETIM4 | FLT4 | MONEY4 => Ok((TdsTypeSpec::Fixed(4), rest)),
+        MONEY | DATETIME | FLT8 | INT8 => Ok((TdsTypeSpec::Fixed(8), rest)),
+        INTN | BITN | FLTN | MONEYN | DATETIMN | GUID => {
+            let (&max_len, next) = rest
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated nullable type max length"))?;
+            let valid = match type_id {
+                INTN => matches!(max_len, 1 | 2 | 4 | 8),
+                BITN => max_len == 1,
+                GUID => max_len == 16,
+                _ => matches!(max_len, 4 | 8),
+            };
+            if !valid {
+                return Err(rpc_error(format!(
+                    "Invalid max length {max_len} for type 0x{type_id:02x}"
+                )));
+            }
+            let spec = if type_id == INTN && max_len == 4 {
+                TdsTypeSpec::IntN4
+            } else {
+                TdsTypeSpec::ByteLenExact(max_len)
+            };
+            Ok((spec, next))
+        }
+        DATEN => Ok((TdsTypeSpec::ByteLenExact(3), rest)),
+        TIMEN | DATETIME2N | DATETIMEOFFSETN => {
+            let (&scale, next) = rest
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated temporal scale"))?;
+            let time_len = match scale {
+                0..=2 => 3,
+                3..=4 => 4,
+                5..=7 => 5,
+                _ => return Err(rpc_error(format!("Invalid temporal scale: {scale}"))),
+            };
+            let base = match type_id {
+                TIMEN => 0,
+                DATETIME2N => 3,
+                _ => 5,
+            };
+            Ok((TdsTypeSpec::ByteLenExact(base + time_len), next))
+        }
+        DECIMALN | NUMERICN => {
+            let &[max_len, precision, scale, ref next @ ..] = rest else {
+                return Err(rpc_error("Truncated DECIMALN/NUMERICN metadata"));
+            };
+            if !matches!(max_len, 5 | 9 | 13 | 17)
+                || !(1..=38).contains(&precision)
+                || scale > precision
+            {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
+                )));
+            }
+            Ok((TdsTypeSpec::DecimalN(max_len), next))
+        }
+        NVARCHAR | NCHAR | BIGVARCHAR | BIGCHAR | BIGVARBINARY | BIGBINARY => {
+            let unicode = matches!(type_id, NVARCHAR | NCHAR);
+            let has_collation = !matches!(type_id, BIGVARBINARY | BIGBINARY);
+            let plp_allowed = matches!(type_id, NVARCHAR | BIGVARCHAR | BIGVARBINARY);
+            let meta_len = if has_collation { 7 } else { 2 };
+            let meta = rest
+                .get(..meta_len)
+                .ok_or_else(|| rpc_error("Truncated variable-length type metadata"))?;
+            let max_len = u16::from_le_bytes([meta[0], meta[1]]);
+            let next = &rest[meta_len..];
+            if max_len == u16::MAX && plp_allowed {
+                Ok((TdsTypeSpec::Plp { unicode }, next))
+            } else if max_len > MAX_BOUNDED_STRING_BYTES || (unicode && !max_len.is_multiple_of(2))
+            {
+                Err(rpc_error(format!(
+                    "Invalid bounded max length {max_len} for type 0x{type_id:02x}"
+                )))
+            } else {
+                Ok((TdsTypeSpec::UShort { max_len, unicode }, next))
+            }
+        }
+        XML => {
+            let (&schema_present, mut next) = rest
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated XML schema flag"))?;
+            match schema_present {
+                0 => {}
+                1 => {
+                    next = read_b_varchar(next)?;
+                    next = read_b_varchar(next)?;
+                    next = read_us_varchar(next)?;
+                }
+                _ => {
+                    return Err(rpc_error(format!(
+                        "Invalid XML schema_present flag: {schema_present}"
+                    )));
+                }
+            }
+            Ok((TdsTypeSpec::Plp { unicode: false }, next))
+        }
+        JSON => {
+            let next = if bulk_json_schema {
+                let (&0, next) = rest
+                    .split_first()
+                    .ok_or_else(|| rpc_error("Truncated JSON schema flag"))?
+                else {
+                    return Err(rpc_error("Invalid JSON schema flag"));
+                };
+                next
+            } else {
+                rest
+            };
+            Ok((TdsTypeSpec::Plp { unicode: false }, next))
+        }
+        other => Err(rpc_error(format!(
+            "Unsupported or invalid TDS type: 0x{other:02x}"
+        ))),
     }
-    value
-        .get(usize::from(len)..)
-        .ok_or_else(|| rpc_error("Truncated temporal parameter value"))
+}
+
+fn read_typed_value(
+    spec: TdsTypeSpec,
+    data: &[u8],
+    decode_text: bool,
+) -> Result<(RpcParamValue, &[u8]), ProtocolError> {
+    match spec {
+        TdsTypeSpec::Fixed(n) => Ok((
+            RpcParamValue::Other,
+            data.get(n..)
+                .ok_or_else(|| rpc_error("Truncated fixed-width value"))?,
+        )),
+        TdsTypeSpec::Int4 => {
+            let bytes: [u8; 4] = data
+                .get(..4)
+                .ok_or_else(|| rpc_error("Truncated INT4 value"))?
+                .try_into()
+                .unwrap();
+            Ok((RpcParamValue::Int32(i32::from_le_bytes(bytes)), &data[4..]))
+        }
+        TdsTypeSpec::IntN4 => {
+            let (&len, val) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated INTN value length"))?;
+            if len != 0 && len != 4 {
+                return Err(rpc_error(format!(
+                    "Invalid INTN value length {len} for max length 4"
+                )));
+            }
+            let bytes = val
+                .get(..usize::from(len))
+                .ok_or_else(|| rpc_error("Truncated INTN value"))?;
+            let parsed = if len == 4 {
+                RpcParamValue::Int32(i32::from_le_bytes(bytes.try_into().unwrap()))
+            } else {
+                RpcParamValue::Other
+            };
+            Ok((parsed, &val[usize::from(len)..]))
+        }
+        TdsTypeSpec::ByteLenExact(expected) => {
+            let (&len, val) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated nullable value length"))?;
+            if len != 0 && len != expected {
+                return Err(rpc_error(format!(
+                    "Invalid value length {len} for declared width {expected}"
+                )));
+            }
+            Ok((
+                RpcParamValue::Other,
+                val.get(usize::from(len)..)
+                    .ok_or_else(|| rpc_error("Truncated nullable value"))?,
+            ))
+        }
+        TdsTypeSpec::DecimalN(max_len) => {
+            let (&len, val) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value length"))?;
+            if len != 0 && (!matches!(len, 5 | 9 | 13 | 17) || len > max_len) {
+                return Err(rpc_error(format!(
+                    "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
+                )));
+            }
+            Ok((
+                RpcParamValue::Other,
+                val.get(usize::from(len)..)
+                    .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN value"))?,
+            ))
+        }
+        TdsTypeSpec::UShort { max_len, unicode } => {
+            if unicode {
+                read_ushort_utf16(max_len, data, decode_text)
+            } else {
+                let (_, rest) = read_ushort_bytes(max_len, data)?;
+                Ok((RpcParamValue::Other, rest))
+            }
+        }
+        TdsTypeSpec::Plp { unicode } => {
+            if unicode {
+                read_plp_utf16(data, decode_text)
+            } else {
+                Ok((RpcParamValue::Other, skip_plp_bytes(data)?))
+            }
+        }
+    }
 }
 
 /// Reads and validates one `ParameterData` entry (MS-TDS 2.2.6.6, 2.2.5.4).
@@ -582,220 +771,6 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
     let is_default = status & DEFAULT_VALUE_FLAG != 0;
     let need_text = decode_text && !is_default;
     let (value, next) = match type_id {
-        NULLTYPE => (RpcParamValue::Other, after_type),
-        INT1 | BIT => (
-            RpcParamValue::Other,
-            after_type
-                .get(1..)
-                .ok_or_else(|| rpc_error("Truncated 1-byte fixed parameter"))?,
-        ),
-        INT2 => (
-            RpcParamValue::Other,
-            after_type
-                .get(2..)
-                .ok_or_else(|| rpc_error("Truncated 2-byte fixed parameter"))?,
-        ),
-        INT4 => {
-            let bytes: [u8; 4] = after_type
-                .get(..4)
-                .ok_or_else(|| rpc_error("Truncated INT4 parameter value"))?
-                .try_into()
-                .unwrap();
-            (
-                RpcParamValue::Int32(i32::from_le_bytes(bytes)),
-                &after_type[4..],
-            )
-        }
-        DATETIM4 | FLT4 | MONEY4 => (
-            RpcParamValue::Other,
-            after_type
-                .get(4..)
-                .ok_or_else(|| rpc_error("Truncated 4-byte fixed parameter"))?,
-        ),
-        MONEY | DATETIME | FLT8 | INT8 => (
-            RpcParamValue::Other,
-            after_type
-                .get(8..)
-                .ok_or_else(|| rpc_error("Truncated 8-byte fixed parameter"))?,
-        ),
-        INTN => {
-            let &[max_len, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated INTN parameter header"));
-            };
-            validate_intn_lengths(max_len, len)?;
-            let bytes = value
-                .get(..usize::from(len))
-                .ok_or_else(|| rpc_error("Truncated INTN parameter value"))?;
-            let parsed = if max_len == 4 && len == 4 {
-                RpcParamValue::Int32(i32::from_le_bytes(bytes.try_into().unwrap()))
-            } else {
-                RpcParamValue::Other
-            };
-            (parsed, &value[usize::from(len)..])
-        }
-        BITN => {
-            let &[max_len, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated BITN parameter header"));
-            };
-            if max_len != 1 || (len != 0 && len != 1) {
-                return Err(rpc_error(format!(
-                    "Invalid BITN lengths: max_len={max_len}, len={len}"
-                )));
-            }
-            let next = value
-                .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated BITN parameter value"))?;
-            (RpcParamValue::Other, next)
-        }
-        FLTN | MONEYN | DATETIMN => {
-            let &[max_len, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated nullable 4/8-byte parameter header"));
-            };
-            if !matches!(max_len, 4 | 8) || (len != 0 && len != max_len) {
-                return Err(rpc_error(format!(
-                    "Invalid nullable 4/8-byte lengths: max_len={max_len}, len={len}"
-                )));
-            }
-            let next = value
-                .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated nullable 4/8-byte parameter value"))?;
-            (RpcParamValue::Other, next)
-        }
-        GUID => {
-            let &[max_len, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated GUID parameter header"));
-            };
-            if max_len != 16 || (len != 0 && len != 16) {
-                return Err(rpc_error(format!(
-                    "Invalid GUID lengths: max_len={max_len}, len={len}"
-                )));
-            }
-            let next = value
-                .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated GUID parameter value"))?;
-            (RpcParamValue::Other, next)
-        }
-        DATEN => {
-            let &[len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated DATEN parameter header"));
-            };
-            if len != 0 && len != 3 {
-                return Err(rpc_error(format!("Invalid DATEN length: {len}")));
-            }
-            let next = value
-                .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated DATEN parameter value"))?;
-            (RpcParamValue::Other, next)
-        }
-        TIMEN => (RpcParamValue::Other, read_scaled_temporal(after_type, 0)?),
-        DATETIME2N => (RpcParamValue::Other, read_scaled_temporal(after_type, 3)?),
-        DATETIMEOFFSETN => (RpcParamValue::Other, read_scaled_temporal(after_type, 5)?),
-        DECIMALN | NUMERICN => {
-            let &[max_len, precision, scale, len, ref value @ ..] = after_type else {
-                return Err(rpc_error("Truncated DECIMALN/NUMERICN parameter header"));
-            };
-            if !matches!(max_len, 5 | 9 | 13 | 17)
-                || !(1..=38).contains(&precision)
-                || scale > precision
-            {
-                return Err(rpc_error(format!(
-                    "Invalid DECIMALN/NUMERICN metadata: max_len={max_len}, precision={precision}, scale={scale}"
-                )));
-            }
-            if len != 0 && (!matches!(len, 5 | 9 | 13 | 17) || len > max_len) {
-                return Err(rpc_error(format!(
-                    "Invalid DECIMALN/NUMERICN length {len} for max length {max_len}"
-                )));
-            }
-            let next = value
-                .get(usize::from(len)..)
-                .ok_or_else(|| rpc_error("Truncated DECIMALN/NUMERICN parameter value"))?;
-            (RpcParamValue::Other, next)
-        }
-        NVARCHAR => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated NVARCHAR max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            // 2-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
-            let data = after_type
-                .get(7..)
-                .ok_or_else(|| rpc_error("Truncated NVARCHAR collation"))?;
-            if max_len == u16::MAX {
-                read_plp_utf16(data, need_text)?
-            } else {
-                read_ushort_utf16(max_len, data, need_text)?
-            }
-        }
-        NCHAR => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated NCHAR max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            let data = after_type
-                .get(7..)
-                .ok_or_else(|| rpc_error("Truncated NCHAR collation"))?;
-            read_ushort_utf16(max_len, data, need_text)?
-        }
-        BIGVARCHAR => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated BIGVARCHAR max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            let data = after_type
-                .get(7..)
-                .ok_or_else(|| rpc_error("Truncated BIGVARCHAR collation"))?;
-            if max_len == u16::MAX {
-                (RpcParamValue::Other, skip_plp_bytes(data)?)
-            } else {
-                let (_, rest) = read_ushort_bytes(max_len, data)?;
-                (RpcParamValue::Other, rest)
-            }
-        }
-        BIGCHAR => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated BIGCHAR max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            let data = after_type
-                .get(7..)
-                .ok_or_else(|| rpc_error("Truncated BIGCHAR collation"))?;
-            let (_, rest) = read_ushort_bytes(max_len, data)?;
-            (RpcParamValue::Other, rest)
-        }
-        BIGVARBINARY => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated BIGVARBINARY max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            let data = &after_type[2..];
-            if max_len == u16::MAX {
-                (RpcParamValue::Other, skip_plp_bytes(data)?)
-            } else {
-                let (_, rest) = read_ushort_bytes(max_len, data)?;
-                (RpcParamValue::Other, rest)
-            }
-        }
-        BIGBINARY => {
-            let max_len_bytes: [u8; 2] = after_type
-                .get(..2)
-                .ok_or_else(|| rpc_error("Truncated BIGBINARY max length"))?
-                .try_into()
-                .unwrap();
-            let max_len = u16::from_le_bytes(max_len_bytes);
-            let (_, rest) = read_ushort_bytes(max_len, &after_type[2..])?;
-            (RpcParamValue::Other, rest)
-        }
         NTEXT => {
             // 4-byte max length + 5-byte COLLATION (MS-TDS 2.2.5.6).
             let (bytes, rest) = read_long_lob(after_type, 5)?;
@@ -812,38 +787,11 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
                 }
             }
         }
-        TEXT => {
-            let (_, rest) = read_long_lob(after_type, 5)?;
-            (RpcParamValue::Other, rest)
-        }
-        IMAGE => {
-            let (_, rest) = read_long_lob(after_type, 0)?;
-            (RpcParamValue::Other, rest)
-        }
-        XML => {
-            let (&schema_present, mut rest) = after_type
-                .split_first()
-                .ok_or_else(|| rpc_error("Truncated XML schema flag"))?;
-            match schema_present {
-                0 => {}
-                1 => {
-                    rest = read_b_varchar(rest)?;
-                    rest = read_b_varchar(rest)?;
-                    rest = read_us_varchar(rest)?;
-                }
-                _ => {
-                    return Err(rpc_error(format!(
-                        "Invalid XML schema_present flag: {schema_present}"
-                    )));
-                }
-            }
-            (RpcParamValue::Other, skip_plp_bytes(rest)?)
-        }
-        JSON => (RpcParamValue::Other, skip_plp_bytes(after_type)?),
-        other => {
-            return Err(rpc_error(format!(
-                "Unsupported or invalid RPC parameter type: 0x{other:02x}"
-            )));
+        TEXT => (RpcParamValue::Other, read_long_lob(after_type, 5)?.1),
+        IMAGE => (RpcParamValue::Other, read_long_lob(after_type, 0)?.1),
+        _ => {
+            let (spec, val_data) = parse_type_spec(type_id, after_type, false)?;
+            read_typed_value(spec, val_data, need_text)?
         }
     };
     Ok(ParsedParam {
@@ -1118,6 +1066,72 @@ impl PreparedPlans {
             response,
         })
     }
+}
+
+/// Validates a client `BulkLoadBCP` (`0x07`, `MS-TDS 2.2.6.8`) token stream:
+/// `COLMETADATA (0x81) -> ROW (0xD1)* -> DONE (0xFD)`, returning the validated
+/// row count. Accepts both the 9-byte client BCP `DONE` (4-byte row count, as
+/// emitted by `.NET SqlBulkCopy` / `mssql-tds`) and the 13-byte TDS 7.2+ `DONE`
+/// (`MS-TDS 2.2.7.6`), rejecting truncated tokens, invalid metadata/widths,
+/// unnegotiated `fEncrypted` columns, and trailing bytes after `DONE`.
+pub(crate) fn validate_bulk_load_stream(body: &[u8]) -> Result<u64, ProtocolError> {
+    let (&0x81, rest) = body
+        .split_first()
+        .ok_or_else(|| rpc_error("Empty BulkLoad body; expected COLMETADATA (0x81)"))?
+    else {
+        return Err(rpc_error(format!(
+            "BulkLoad stream must start with COLMETADATA (0x81), got 0x{:02x}",
+            body[0]
+        )));
+    };
+    let count_bytes: [u8; 2] = rest
+        .get(..2)
+        .ok_or_else(|| rpc_error("Truncated BulkLoad COLMETADATA column count"))?
+        .try_into()
+        .unwrap();
+    let col_count = u16::from_le_bytes(count_bytes);
+    if col_count == u16::MAX {
+        return Err(rpc_error(
+            "BulkLoad COLMETADATA cannot carry NO_METADATA (0xFFFF)",
+        ));
+    }
+    let mut rest = &rest[2..];
+    let mut cols = Vec::with_capacity(usize::from(col_count));
+    for _ in 0..col_count {
+        let head = rest
+            .get(..7)
+            .ok_or_else(|| rpc_error("Truncated BulkLoad column descriptor"))?;
+        if u16::from_le_bytes([head[4], head[5]]) & 0x0800 != 0 {
+            return Err(rpc_error(
+                "Encrypted BulkLoad columns require negotiated column encryption",
+            ));
+        }
+        let (spec, after_type) = parse_type_spec(head[6], &rest[7..], true)?;
+        rest = read_b_varchar(after_type)?;
+        cols.push(spec);
+    }
+
+    let mut rows = 0u64;
+    while let Some((&0xD1, after_row)) = rest.split_first() {
+        rest = after_row;
+        for &spec in &cols {
+            rest = read_typed_value(spec, rest, false)?.1;
+        }
+        rows += 1;
+    }
+
+    let Some((&0xFD, after_done)) = rest.split_first() else {
+        return Err(rpc_error(
+            "BulkLoad stream missing terminal DONE (0xFD) token",
+        ));
+    };
+    if !matches!(after_done.len(), 8 | 12) {
+        return Err(rpc_error(format!(
+            "Invalid BulkLoad terminal DONE body length: {} (expected 8 or 12)",
+            after_done.len()
+        )));
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
