@@ -45,6 +45,25 @@ pub(crate) trait NetworkWriter: Send + Sync + TransportSslHandler {
     /// [`note_reset_dispatched`](Self::note_reset_dispatched).
     fn take_reset_dispatched(&mut self) -> bool;
 
+    /// Whether this transport commits each packet whole or not at all, so a
+    /// dropped [`send`](Self::send) can never leave a partial packet on the wire.
+    /// True for `[MC-SMP]` sessions, whose `DATA` frames the multiplexer writes
+    /// whole once committed (MC-SMP 3.1.4.3); false for a byte stream.
+    fn atomic_packet_sends(&self) -> bool {
+        false
+    }
+
+    /// Forgets the commit record of an earlier send. Called before every send
+    /// on a transport with [`atomic_packet_sends`](Self::atomic_packet_sends).
+    fn begin_packet_send(&mut self) {}
+
+    /// Reads and clears whether the packet passed to the last
+    /// [`send`](Self::send) was committed, even if that send was dropped or
+    /// failed afterwards.
+    fn take_last_send_committed(&mut self) -> bool {
+        false
+    }
+
     /// Returns the TLS channel binding token (`tls-unique`, RFC 5929 §3) for
     /// the active connection, if one is available.
     ///

@@ -331,7 +331,7 @@ fn close(h: &TestHandles) {
 
 #[test]
 fn a_default_connection_ignores_an_unsolicited_vector_ack() {
-    let server = Server::start(true, true);
+    let server = Server::start(true, false);
     let h = TestHandles::with_env_dbc_stmt();
     server.connect_with(&h, "");
     server.queue(empty(18));
@@ -348,7 +348,7 @@ fn a_default_connection_ignores_an_unsolicited_vector_ack() {
 }
 
 #[test]
-fn vector_ack_selects_modern_catalogs_independently_of_json_ack() {
+fn either_negotiated_json_or_vector_selects_modern_catalogs() {
     for (vector, json) in [(false, false), (false, true), (true, false), (true, true)] {
         let server = Server::start(vector, json);
         let h = TestHandles::with_env_dbc_stmt();
@@ -360,7 +360,7 @@ fn vector_ack_selects_modern_catalogs_independently_of_json_ack() {
         server.queue(empty(19));
         assert_eq!(unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) }, SQL_SUCCESS);
         assert_eq!(unsafe { SQLFetch(h.stmt) }, SQL_NO_DATA);
-        let suffix = if vector { "170" } else { "100" };
+        let suffix = if vector || json { "170" } else { "100" };
         assert_eq!(
             server.calls(),
             [
@@ -369,6 +369,22 @@ fn vector_ack_selects_modern_catalogs_independently_of_json_ack() {
             ]
         );
     }
+}
+
+#[test]
+fn json_ack_selects_modern_catalogs_with_vector_off() {
+    let server = Server::start(false, true);
+    let h = TestHandles::with_env_dbc_stmt();
+    server.connect_with(&h, ";VectorTypeSupport=off");
+    server.queue(empty(18));
+    assert_eq!(columns(&h, None), SQL_SUCCESS);
+    close(&h);
+    server.queue(empty(19));
+    assert_eq!(unsafe { SQLGetTypeInfoW(h.stmt, SQL_SS_JSON) }, SQL_SUCCESS);
+    assert_eq!(
+        server.calls(),
+        ["[sys].sp_columns_170", "[sys].sp_datatype_info_170"]
+    );
 }
 
 #[test]
@@ -499,7 +515,7 @@ fn recovery_cache_forgets_old_sessions_but_preserves_database_entries_within_a_s
 #[test]
 fn session_recovery_reselects_catalogs_before_sending_on_the_new_session() {
     for recovered_vector in [false, true] {
-        let server = Server::start_recoverable(true, true, recovered_vector);
+        let server = Server::start_recoverable(true, false, recovered_vector);
         let h = TestHandles::with_env_dbc_stmt();
         server.connect(&h);
         server.queue(failure(2812));

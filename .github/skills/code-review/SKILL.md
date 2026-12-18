@@ -328,6 +328,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   CI logs with untrusted text, check the emitted output, not just the input
   replacement. Probe two, three, and longer consecutive hashes in ordinary
   output and warning text, and require no command prefix in either payload.
+- **Normalization can conflate supplied and retained lengths.** When truncation,
+  padding or code-unit rounding discards bytes, does the declared-length promise
+  count the original application input? Require exact/short/excess declared-total
+  tests crossed with per-call discarded bytes, checking payload and diagnostics.
 - **An audit command can report changes the PR did not make.** Does it compare against the
   merge base and distinguish configuration keys from shell text? Try it on a diff containing
   actual settings and shell references to the same names.
@@ -413,6 +417,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **A parity claim can cover only some arms of the state it selects on.** For a
+  state-dependent SQLSTATE in `mssql-odbc`, ask which arms the measurement exercised:
+  each result shape (with columns, without columns, error), each way the statement got
+  there, and a call from a second thread while the statement executes. Driver Managers
+  serialize same-handle calls, so that last arm needs the driver loaded directly. Treat
+  an unmeasured expectation in an existing test as unverified, not as the reference, and
+  ask for a run under each Driver Manager an e2e expectation branches on.
 - **Scaffolding meant for this PR only must not merge.** Read every changed file
   under `.pipeline/` and other CI config, not only the code. Flag as blocking any
   addition that names this PR or its branch — "temporary", "for #N", "remove before
@@ -436,6 +447,22 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   from state a normal return can also leave. Ask for a test that drops each call
   continuing a held resource at an `.await` reached while the resource is held, and
   asserts the resource is settled and the next call reports the interruption.
+  Similarly, when post-`.await` code reconciles a side effect an underlying callee may have
+  committed before yielding `Pending`, ask whether an external future drop (outer `select!` or
+  `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
+  stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
+  and after commit across every framing variant, including direct drop without detaching.
+- **A length-prefixed token parser must validate outer and inner `Length` prefixes before reading payloads.**
+  When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`) or inner
+  length-prefixed fields (`B_VARBYTE`/`US_VARBYTE`), ask whether any branch discards the outer
+  length or calls an unbounded `read_*_varbyte` helper before checking the inner length prefix,
+  which lets a malformed outer or inner length consume the next token's bytes, leave trailing bytes
+  to be misinterpreted, or stall awaiting network I/O. Require validating both the outer length and
+  each fixed-size inner length prefix before consuming payload bytes, with tests that vary the
+  outer length independently of a valid inner body (plus a trailing sentinel byte), tests with
+  malformed inner lengths whose sum still equals the valid outer length, and tests with a valid
+  outer length plus an oversized inner length (`expected + 1` with trailing sentinel and `u8::MAX`
+  with no extra bytes) asserting the payload and sentinel remain unread.
 - **A request timeout must charge every wait to one deadline.** A budget applied per
   phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
   allowance each time lets the total exceed what the caller asked for. Flag any
@@ -593,6 +620,10 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
+- **Mock parsers, encoders, split responses, and knobs must be checked at every caller and exit.**
+  When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or exposes a
+  carved knob, audit each connection loop, delayed exit, packet-type arm, and handler against
+  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for

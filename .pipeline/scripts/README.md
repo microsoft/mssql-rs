@@ -304,12 +304,6 @@ wall-clock speedup for 10 concurrent connects; CI agents measure 1.88x-2.82x, so
 it fails without a GIL or driver regression
 ([#762](https://github.com/microsoft/mssql-rs/issues/762)). Remove it once the
 upstream test checks GIL release directly instead of a speedup ratio.
-The list also holds `test_arrow_reader_cancel_from_other_thread` while the
-Arrow reader close/`SQLCancel` race is fixed upstream
-([microsoft/mssql-python#890](https://github.com/microsoft/mssql-python/issues/890)).
-Remove that exclusion per
-[AB#50265](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50265)
-once the Python-side fix is pinned.
 
 The macOS job owns the locally built Rust and source-matched ODBC wheels and
 installs upstream editable with `--no-deps`. Its `requirements.txt` supplies
@@ -362,6 +356,15 @@ Generates and installs self-signed certificates for SQL Server TLS encryption.
 - Installs the certificate in the SQL Server registry configuration
 - Copies the certificate to the trusted root store
 - Restarts SQL Server service to apply changes
+
+When SQL Server is found already crashed before the step (a Stopped auto-start
+instance with a non-zero exit code), or fails to restart, the script prints a
+diagnostics summary (service state, ERRORLOG tails, SQL Server and Service
+Control Manager events, the bound certificate and its key provider and key-file
+ACL, which are read even when the private key cannot be opened) and publishes the
+full set, including all ERRORLOG files, as the
+`sql-startup-diagnostics-<job>-attempt<N>` pipeline artifact. Healthy runs
+collect nothing.
 
 ### Enable-SqlBrowser.ps1
 Enables and starts the SQL Server Browser service.
