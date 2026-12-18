@@ -10,6 +10,13 @@
 # gateway rejects. The previous root stays trusted so 24h certificates issued
 # just before rotation keep working.
 #
+# If setting ROOT_ACTIVE_SECRET reports an error, the script stops before
+# pruning and leaves both roots trusted: Key Vault may have accepted the write.
+# Read ROOT_ACTIVE_SECRET to confirm which version is active. Do not remove
+# the new root if it may have signed client certificates. A same-day retry
+# refuses while the new root is present; rerun on a later UTC day and let
+# normal retention remove it when safe.
+#
 # The root is a real CA (basicConstraints CA:TRUE, pathlen:0). Key Vault
 # certificate policies cannot set basicConstraints, so the root is generated
 # with openssl in a private temp dir, imported as a new version of
