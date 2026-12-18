@@ -20,14 +20,17 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checks, verify the rules `[MS-TDS]` puts on the client and follow the server reaction the spec
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
-- **Propagate framing and header parse errors on every connection path, and never silently ignore
-  accepted packet types.** Whenever a packet-header or frame parser rejects malformed peer input,
-  every connection loop, pre-handshake reader, and mid-delay attention reader must propagate the
-  error to close the connection rather than returning `Ok(None)` or continuing with unconsumed
-  bytes pinned at the head of the buffer. Similarly, never accept a request packet type in the
-  header parser without a live response or disconnect path, and reject unexpected packet types in
-  the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls clients. Pin
-  each path and unexpected packet type with a socket-level test asserting immediate EOF.
+- **Propagate framing, header, and request-body parse errors on every connection and dispatch
+  path, and never silently ignore accepted packet types.** Whenever a packet-header, frame, or
+  request-body/parameter parser rejects malformed peer input, every connection loop, pre-handshake
+  reader, mid-delay attention reader, and request dispatcher must return `Result` and propagate
+  the error rather than collapsing malformed requests into `Ok(None)`, a lookup-miss `DONE`, or
+  unconsumed bytes pinned at the head of the buffer. Similarly, never accept a request packet type
+  in the header parser without a live response or disconnect path, and reject unexpected packet
+  types in the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls
+  clients. Pin each path and unexpected packet type with a socket-level test asserting immediate
+  EOF, and test malformed request headers/parameters separately from valid lookup misses so both
+  outcomes stay distinct.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
@@ -59,16 +62,43 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   checked arithmetic before reading inner fields. Test declared length `0` followed by valid
   trailing bytes, a length shorter than the inner field, and a length extending past the outer
   buffer.
-- **Thread the completion-token family and failure status through every statement and procedure
-  branch.** When a response builder is parameterized by completion token (`DONE` for batches vs
-  `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch that closes a statement —
-  leading errors, terminal errors, and row sets alike — must emit that parameter rather than
-  calling a hard-coded `DONE` helper or early-returning a batch builder unless a recorded SQL
-  Server trace in `docs/protocols/spec-ambiguities.md` proves that divergence, and an enclosing
-  `DONEPROC` must carry `DONE_ERROR` when the procedure ended in a terminal error (while staying
-  `0x0000` when a succeeding result set followed a non-terminal error). Test each error and
-  result-set combination (including first-set terminal errors) under both batch and procedure
-  contexts.
+- **Validate peer `ALL_HEADERS` structure, `TYPE_INFO` metadata bounds, identifier limits, discrete
+  widths, and the complete parameter/batch tail before dispatch or state mutation.** Request
+  parsers must validate enclosed `ALL_HEADERS` sub-header types, lengths, bounds, and required
+  entries (MS-TDS 2.2.5.3, reusing `protocol::check_request_body`) rather than only checking
+  `TotalLength`, enforce enum/ID ranges and identifier caps (such as `ProcID` `1..=15` and
+  `ProcName` `<= 1,046` bytes in MS-TDS 2.2.6.6) before decoding, reject out-of-range type metadata
+  (such as bounded UTF-16 `max_len` above 8,000 bytes or odd byte widths, or legacy LOB `max_len`
+  above 2 GB) and enforce discrete nullable-type width sets (such as `INTN` widths `{1, 2, 4, 8}`
+  with value length `0` for NULL or equal to the declared width, MS-TDS 2.2.5.4.2–2.2.5.4.3)
+  rather than checking only `len <= max_len`, and parse through the entire parameter stream and any
+  trailing batch/no-exec delimiter (`BatchFlag` `0xFF`, `NoExecFlag` `0xFE`) before executing or
+  mutating connection state.   Honor or explicitly reject parameter `StatusFlags` (such as `fByRefValue` `0x01` gating
+  `RETURNVALUE` output, `fDefaultValue` `0x02` — including excluding default-valued parameter bytes
+  from any raw fallback lookup — and unnegotiated `fEncrypted` `0x08`) instead of acting on raw
+  wire payloads, validate unused Unicode parameters' byte lengths and 2-byte alignment without
+  UTF-16 `String` decoding (SQL Server preserves unpaired UTF-16 surrogates in user data), and
+  model in/out lifecycle side effects (such as releasing a piggybacked input handle before
+  preparing its replacement) only after validation and `NoExecFlag` checks. Ask whether malformed
+  `ALL_HEADERS`, an invalid ID, overlong identifier, invalid declared width, `fByRefValue` (`0` vs
+  `1`), `fDefaultValue` (on direct or fallback paths), unpaired surrogate in an unused Unicode
+  parameter, malformed trailing parameter, or trailing `NoExecFlag` can bypass validation or
+  corrupt handle state, and test valid boundaries alongside malformed `ALL_HEADERS`, out-of-range
+  metadata (with both NULL and short valid payloads), malformed tails after valid leading
+  parameters, `fByRefValue` (`0` vs `1`), `fDefaultValue` on both direct and fallback lookup arms,
+  unpaired surrogates in unused Unicode parameters, in/out handle replacement, and
+  `BatchFlag`/`NoExecFlag` terminators.
+- **Thread the completion-token family and failure status through every statement, procedure
+  branch, and dispatcher arm.** When a response builder is parameterized by completion token
+  (`DONE` for batches vs `DONEINPROC` inside procedures, MS-TDS 2.2.7.6–2.2.7.8), every branch and
+  caller arm that closes a statement or procedure — leading errors, terminal errors, and row sets
+  alike — must emit that parameter rather than calling a hard-coded `DONE` helper or falling
+  through to a batch builder unless a recorded SQL Server trace in
+  `docs/protocols/spec-ambiguities.md` proves that divergence, and an enclosing `DONEPROC` must
+  carry `DONE_ERROR` when the procedure ended in a terminal error (while staying `0x0000` when a
+  succeeding result set followed a non-terminal error). Test each error and result-set combination
+  (including first-set terminal errors on both prepare and execute paths) under both batch and
+  procedure contexts.
 - **Settle a request's state however it ends.** A request ends answered, failed, rejected,
   withdrawn by `EOM | IGNORE`, or cancelled by `ATTENTION` (MS-TDS 2.2.1.7), and an `ATTENTION`
   can come before its response starts, after its first part, or after its end. Whatever the

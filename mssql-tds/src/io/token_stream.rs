@@ -26,6 +26,7 @@ use core::convert::From;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::ReadBuf;
 use tracing::debug;
 
 #[cfg(fuzzing)]
@@ -299,7 +300,7 @@ pub(crate) trait TdsTokenStreamReader {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize>;
 }
 
@@ -377,7 +378,7 @@ pub trait TdsTokenStreamReader {
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize>;
 }
 
@@ -984,7 +985,7 @@ pub(crate) async fn resume_row_into_internal<
 pub(crate) async fn read_active_plp_bytes_internal<R: TdsPacketReader + Send + Sync>(
     reader: &mut R,
     plp_state: &mut PlpPauseState,
-    out: &mut [u8],
+    out: &mut ReadBuf<'_>,
 ) -> TdsResult<usize> {
     plp_state.plp_stream.read_into(reader, out).await
 }
@@ -1032,7 +1033,8 @@ where
 #[async_trait]
 impl<T, R> TdsTokenStreamReader for TokenStreamReader<T, R>
 where
-    T: TdsPacketReader + Send + Sync,
+    // Both fuzz readers own their input; the row futures need this bound to be Send.
+    T: TdsPacketReader + Send + Sync + 'static,
     R: TokenParserRegistry + Send + Sync,
 {
     async fn receive_token(
@@ -1178,7 +1180,7 @@ where
         plp_state: &mut PlpPauseState,
         remaining_request_timeout: Option<Duration>,
         cancel_handle: Option<&CancelHandle>,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> TdsResult<usize> {
         let cancellable = CancelHandle::run_until_cancelled(
             cancel_handle,

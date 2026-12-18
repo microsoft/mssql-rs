@@ -324,6 +324,10 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **Normalization can conflate supplied and retained lengths.** When truncation,
+  padding or code-unit rounding discards bytes, does the declared-length promise
+  count the original application input? Require exact/short/excess declared-total
+  tests crossed with per-call discarded bytes, checking payload and diagnostics.
 - **An audit command can report changes the PR did not make.** Does it compare against the
   merge base and distinguish configuration keys from shell text? Try it on a diff containing
   actual settings and shell references to the same names.
@@ -409,6 +413,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
   them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
   to the five-digit `&#26085;` (U+65E5) example nearby.
+- **A parity claim can cover only some arms of the state it selects on.** For a
+  state-dependent SQLSTATE in `mssql-odbc`, ask which arms the measurement exercised:
+  each result shape (with columns, without columns, error), each way the statement got
+  there, and a call from a second thread while the statement executes. Driver Managers
+  serialize same-handle calls, so that last arm needs the driver loaded directly. Treat
+  an unmeasured expectation in an existing test as unverified, not as the reference, and
+  ask for a run under each Driver Manager an e2e expectation branches on.
 - **Scaffolding meant for this PR only must not merge.** Read every changed file
   under `.pipeline/` and other CI config, not only the code. Flag as blocking any
   addition that names this PR or its branch — "temporary", "for #N", "remove before

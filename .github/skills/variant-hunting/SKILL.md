@@ -43,10 +43,22 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      and a length overrunning the outer buffer. For length-prefixed UTF-16 wire strings and token
      bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
      whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`. For
-     parameterized token emitters (such as batch `DONE` vs procedure `DONEINPROC`), cross every
-     error branch (leading and terminal) with every completion-token context.
+     For incoming peer request headers (`ALL_HEADERS` sub-header types/lengths/bounds) and
+     `TYPE_INFO` / parameter decoders, cross valid boundary enum/ID values, identifier limits (BMP
+     and supplementary characters), metadata maxima, and discrete nullable-type widths against
+     out-of-range values (paired with both NULL and short valid payloads), mismatched non-NULL
+     value lengths, parameter `StatusFlags` (`fDefaultValue` on direct and raw-fallback lookup
+     arms, `fEncrypted`), unpaired UTF-16 surrogates vs odd byte counts in unused Unicode
+     parameters, in/out handle lifecycle replacement, malformed trailing parameters after valid
+     leading ones, and trailing batch/suppression flags (`BatchFlag`, `NoExecFlag`), verifying
+     malformed inputs return a distinct parse error without mutating state rather than a
+     lookup-miss response. For parameterized token emitters and their
+     dispatchers (such as batch `DONE` vs procedure `DONEINPROC`), cross every error branch
+     (leading and terminal, first-set and following-set) with every completion-token context.
    - **Scale / threshold:** trivial fixture hiding a threshold (e.g., payload below vs above
      `PacketWriter` `max_payload_size`, 2 packets vs 15+ packets, 3 bulk rows vs thousands).
+     Cross declared input totals with per-call truncation or code-unit rounding:
+     exact, short and excess application bytes can differ from retained payload bytes.
      For token insertion, test the final header-inclusive size below, at and above the peer's
      advertised limit, not only the wire field's numeric range. Include an oversized output
      buffer whose serialized length field has wrapped. For length-prefixed tokens whose test
