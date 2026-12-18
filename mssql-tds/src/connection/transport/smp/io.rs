@@ -492,6 +492,9 @@ pub(crate) fn write_inline(
     payload: &[u8],
     deadline: Option<Instant>,
 ) -> InlineWrite {
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return InlineWrite::NotNow;
+    }
     let Some(cell) = cell.upgrade() else {
         return InlineWrite::NotNow;
     };
@@ -2035,6 +2038,56 @@ mod tests {
             write_inline(&weak, &shared, &driver, &entry, b"z", None),
             InlineWrite::NotNow
         ));
+    }
+
+    #[test]
+    fn write_inline_rejects_expired_deadline_without_writing_or_advancing_seq() {
+        let shared = Arc::new(SmpShared::new());
+        let entry = open_session(&shared);
+        let _ = entry.core.lock().unwrap().stamp_syn();
+        let driver_wake = WakeCounter::new();
+        let driver_wake_handle = Waker::from(Arc::clone(&driver_wake));
+        assert!(!shared.poll_abort_requested(&Context::from_waker(&driver_wake_handle)));
+        let driver = Waker::from(Arc::clone(&shared));
+
+        let (stream, log) = MockStream::new(false);
+        let cell = Arc::new(SmpReadCell::new(Box::new(stream)));
+        let weak = Arc::downgrade(&cell);
+
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        assert!(matches!(
+            write_inline(&weak, &shared, &driver, &entry, b"late", Some(expired)),
+            InlineWrite::NotNow
+        ));
+        {
+            let l = log.lock().unwrap();
+            assert!(l.written.is_empty());
+            assert_eq!(l.write_calls, 0);
+            assert_eq!(l.flush_calls, 0);
+        }
+        assert_eq!(entry.core.lock().unwrap().reserved_sends(), 0);
+        assert_eq!(driver_wake.count(), 0);
+
+        // Next valid send emits SEQNUM = 1 (sequence accounting remained untouched).
+        let valid_dl = Instant::now() + Duration::from_secs(30);
+        assert!(matches!(
+            write_inline(&weak, &shared, &driver, &entry, b"ok", Some(valid_dl)),
+            InlineWrite::Written
+        ));
+        let expected: [u8; 18] = [
+            0x53, // SMID
+            0x08, // DATA
+            0x00, 0x00, // SID = 0
+            0x12, 0x00, 0x00, 0x00, // LENGTH = 18 (16 + 2)
+            0x01, 0x00, 0x00, 0x00, // SEQNUM = 1
+            0x04, 0x00, 0x00, 0x00, // WNDW = 4
+            b'o', b'k',
+        ];
+        let l = log.lock().unwrap();
+        assert_eq!(l.written, expected);
+        assert_eq!(l.flush_calls, 1);
     }
 
     #[test]

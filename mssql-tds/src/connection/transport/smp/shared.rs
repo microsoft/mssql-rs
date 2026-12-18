@@ -105,6 +105,9 @@ pub(crate) struct SmpSessionEntry {
     pub(crate) send_window_notify: Notify,
     /// A response is being streamed to this session (`SmpShared::set_session_streaming`).
     streaming: AtomicBool,
+    /// Serializes transitions of [`Self::streaming`] with [`SmpShared::stream_state`]
+    /// so a concurrent start and clear cannot interleave between flag and count updates.
+    streaming_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for SmpSessionEntry {
@@ -127,6 +130,7 @@ impl SmpSessionEntry {
             recv_waker: AtomicWaker::new(),
             send_window_notify: Notify::new(),
             streaming: AtomicBool::new(false),
+            streaming_lock: Mutex::new(()),
         }
     }
 }
@@ -226,6 +230,10 @@ pub(crate) struct SmpShared {
     /// Queued `DATA` frames that found no spare buffer.
     #[cfg(test)]
     frame_buffers_allocated: AtomicUsize,
+    /// Test synchronization point invoked inside `set_session_streaming(..., true)`
+    /// right before incrementing `stream_state`.
+    #[cfg(test)]
+    before_streaming_count: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Bits of [`SmpShared::stream_state`] counting streaming sessions, more than
@@ -265,6 +273,8 @@ impl SmpShared {
             spare_frames: Mutex::new(Vec::new()),
             #[cfg(test)]
             frame_buffers_allocated: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_streaming_count: Mutex::new(None),
         }
     }
 
@@ -314,24 +324,68 @@ impl SmpShared {
 
     /// Updates `entry`'s streaming state. Returns `true` when `entry` stopped
     /// streaming and was the last streaming session on this connection.
+    ///
+    /// Steady-state calls with no change avoid locking via an `Acquire` load.
+    /// Actual transitions serialize under `entry.streaming_lock` and update
+    /// `stream_state` before publishing `entry.streaming` (`Release`), so a
+    /// concurrent `clear_session_streaming` or opposing toggle can never observe
+    /// a flipped flag ahead of its paired counter update.
     pub(crate) fn set_session_streaming(&self, entry: &SmpSessionEntry, streaming: bool) -> bool {
-        if entry.streaming.load(Ordering::Relaxed) == streaming
-            || entry.streaming.swap(streaming, Ordering::AcqRel) == streaming
-        {
+        if entry.streaming.load(Ordering::Acquire) == streaming {
             return false;
         }
-        if streaming {
+        let _guard = entry
+            .streaming_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if entry.streaming.load(Ordering::Relaxed) == streaming {
+            return false;
+        }
+        let ended_last = if streaming {
+            #[cfg(test)]
+            self.run_before_streaming_count();
             self.add_streaming_session();
             false
         } else {
             self.remove_streaming_session()
-        }
+        };
+        entry.streaming.store(streaming, Ordering::Release);
+        ended_last
     }
 
     /// Clears `entry`'s streaming flag when its session drops. Returns `true`
     /// when it was the last streaming session on this connection.
     pub(crate) fn clear_session_streaming(&self, entry: &SmpSessionEntry) -> bool {
-        entry.streaming.swap(false, Ordering::AcqRel) && self.remove_streaming_session()
+        let _guard = entry
+            .streaming_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !entry.streaming.load(Ordering::Relaxed) {
+            return false;
+        }
+        let ended_last = self.remove_streaming_session();
+        entry.streaming.store(false, Ordering::Release);
+        ended_last
+    }
+
+    #[cfg(test)]
+    fn set_before_streaming_count(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_streaming_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_before_streaming_count(&self) {
+        let hook = self
+            .before_streaming_count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(crate) fn catch_up_epoch(&self) -> u64 {
@@ -1188,5 +1242,90 @@ mod tests {
         }
         assert_eq!(shared.frame_buffers(), (1, SPARE_FRAMES));
         assert_eq!(shared.kept_frame_capacities().len(), SPARE_FRAMES);
+    }
+
+    #[test]
+    fn start_and_clear_streaming_interleaving_serializes_flag_and_count_without_missed_wake() {
+        let shared = Arc::new(SmpShared::new());
+        let entry = fixed_entry(0);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let hook_active = Arc::new(AtomicBool::new(false));
+        let cleared_during_hook = Arc::new(AtomicBool::new(false));
+
+        let b_hook = Arc::clone(&barrier);
+        let active_hook = Arc::clone(&hook_active);
+        shared.set_before_streaming_count(move || {
+            active_hook.store(true, Ordering::SeqCst);
+            b_hook.wait();
+            // Give an unserialized clear thread ample room to overtake before count increments.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            active_hook.store(false, Ordering::SeqCst);
+        });
+
+        let shared_clear = Arc::clone(&shared);
+        let entry_clear = Arc::clone(&entry);
+        let b_clear = Arc::clone(&barrier);
+        let active_clear = Arc::clone(&hook_active);
+        let during_clear = Arc::clone(&cleared_during_hook);
+        let clear_thread = std::thread::spawn(move || {
+            b_clear.wait();
+            let ended_last = shared_clear.clear_session_streaming(&entry_clear);
+            if active_clear.load(Ordering::SeqCst) {
+                during_clear.store(true, Ordering::SeqCst);
+            }
+            ended_last
+        });
+
+        let start_ended = shared.set_session_streaming(&entry, true);
+        let clear_ended = clear_thread.join().expect("clear thread succeeded");
+
+        assert!(
+            !cleared_during_hook.load(Ordering::SeqCst),
+            "clear_session_streaming must wait for in-flight set_session_streaming transition"
+        );
+        assert!(!start_ended);
+        assert!(
+            clear_ended,
+            "last streaming session exiting must report true for catch-up wake"
+        );
+        assert!(!shared.demand_mode());
+        assert!(shared.idle_catch_up_pending());
+        assert_eq!(shared.catch_up_epoch(), 1);
+        assert!(!entry.streaming.load(Ordering::Acquire));
+
+        // Concurrent toggle/clear rounds keep flag and stream_state count strictly consistent.
+        for _ in 0..200 {
+            let round_shared = Arc::new(SmpShared::new());
+            let round_entry = fixed_entry(0);
+            let round_barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let s2 = Arc::clone(&round_shared);
+            let e2 = Arc::clone(&round_entry);
+            let b2 = Arc::clone(&round_barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                s2.clear_session_streaming(&e2)
+            });
+
+            round_barrier.wait();
+            let r1 = round_shared.set_session_streaming(&round_entry, true);
+            let r2 = t2.join().expect("round thread succeeded");
+
+            let flag = round_entry.streaming.load(Ordering::Acquire);
+            let count = round_shared.stream_state.load(Ordering::SeqCst) & STREAMING_MASK;
+            assert_eq!(count, u64::from(flag));
+            assert!(!r1);
+            if !flag {
+                assert!(
+                    r2,
+                    "idle final state after start/clear race must report last-stream exit"
+                );
+                assert!(round_shared.idle_catch_up_pending());
+            } else {
+                assert!(!r2);
+                assert!(round_shared.demand_mode());
+            }
+        }
     }
 }
