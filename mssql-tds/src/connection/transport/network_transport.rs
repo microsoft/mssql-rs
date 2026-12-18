@@ -1141,17 +1141,23 @@ impl Stream for TcpStream {
     }
 
     fn is_connection_dead(&self) -> bool {
-        // Non-blocking socket poll to detect a dead connection.
-        // try_read will consume a byte if data is available, but this is safe because
-        // is_connection_dead() is only called on idle connections (before sending a new
-        // command, when no TDS response data is expected on the socket).
-        // WouldBlock means the socket is alive (no data available, connection still open).
-        // Ok(0) means EOF (server closed connection). Any other error means broken.
-        // Ok(n > 0) means unexpected data — treat connection as alive; the data loss is
-        // not an issue because the connection state is already invalid if unsolicited data
-        // arrives.
-        match self.try_read(&mut [0u8; 1]) {
-            Err(ref e) if e.kind() == ErrorKind::WouldBlock => false,
+        // Non-blocking MSG_PEEK on the socket, as SNI's `SNICheckConnection`
+        // does. Peeking never consumes a byte, so this is safe however much of
+        // a response is still unread — SQL_COPT_SS_CONNECTION_DEAD may probe
+        // mid-result-set, or under TLS. The syscall goes straight to the
+        // socket, bypassing tokio's readiness tracking, so it cannot clear a
+        // readiness event a pending read is waiting on.
+        // WouldBlock: open, nothing to read. Ok(0): the peer closed it.
+        // Ok(n > 0): data waiting, so open. Any other error: broken.
+        // This is msodbcsql's Unix probe (`sni_tcpwsaprovider.cpp`,
+        // `CheckConnection`). On Windows msodbcsql polls with `WSAPoll`, which
+        // also reports a close queued behind unread bytes; here, as on Unix,
+        // that reads alive until the bytes are consumed.
+        let mut byte = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+        match socket2::SockRef::from(self).peek(&mut byte) {
+            Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                false
+            }
             Ok(0) => true,
             Err(_) => true,
             Ok(_) => false,
@@ -5993,6 +5999,32 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
 
             assert!(client.is_connection_dead());
+        }
+
+        /// The probe may run while a response is still unread, so it must
+        /// leave every byte, and tokio's readiness for it, to the reader.
+        #[tokio::test]
+        async fn tcp_stream_probe_does_not_consume_pending_data() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+
+            server.write_all(&[1, 2, 3]).await.unwrap();
+            client.readable().await.unwrap();
+            for _ in 0..3 {
+                assert!(!client.is_connection_dead());
+            }
+
+            let mut read = [0u8; 3];
+            tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut read))
+                .await
+                .expect("the probe must not leave the pending read unwoken")
+                .unwrap();
+            assert_eq!(read, [1, 2, 3]);
+            assert!(!client.is_connection_dead());
         }
 
         #[tokio::test]

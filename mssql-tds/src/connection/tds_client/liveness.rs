@@ -30,7 +30,31 @@ impl TdsClient {
     /// dead socket delivers none, so the next check polls again.
     pub(super) fn connection_found_dead(&self) -> bool {
         self.transport.connection_known_dead()
+            || self.probe_found_dead
             || (!self.liveness_poll_skipped() && self.transport.is_connection_dead())
+    }
+
+    /// Forced liveness probe: the cached dead verdict, else a non-blocking
+    /// socket poll that ignores [`ClientContext::liveness_check_interval`].
+    /// Backs msodbcsql's `SQL_COPT_SS_CONNECTION_DEAD`, which calls
+    /// `CheckConnection(force = true)`.
+    ///
+    /// The poll peeks and never consumes response bytes, so it is safe while a
+    /// result set is still pending on the wire.
+    ///
+    /// A dead poll is remembered so the next pre-send check recovers even
+    /// inside the interval window, as msodbcsql's `SetFIsDead` makes its next
+    /// `CheckOrRecoverConnection` do. It deliberately does not mark the
+    /// transport known-dead: msodbcsql's probe leaves the cached
+    /// `SQL_ATTR_CONNECTION_DEAD` verdict unchanged until a request fails, so
+    /// [`is_connection_dead`](Self::is_connection_dead) keeps reporting `false`
+    /// and, with recovery off, the next request is still sent and fails as it
+    /// does there. Recovery clears the verdict with the old transport.
+    pub fn probe_connection_dead(&mut self) -> bool {
+        if !self.transport.connection_known_dead() && !self.probe_found_dead {
+            self.probe_found_dead = self.transport.is_connection_dead();
+        }
+        self.transport.connection_known_dead() || self.probe_found_dead
     }
 
     fn liveness_poll_skipped(&self) -> bool {

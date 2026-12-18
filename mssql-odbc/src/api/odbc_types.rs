@@ -121,6 +121,9 @@ pub const SQL_ATTR_ANSI_APP: SqlInteger = 115;
 // out.
 pub const SQL_ATTR_RESET_CONNECTION: SqlInteger = 116;
 pub const SQL_ATTR_CONNECTION_DEAD: SqlInteger = 1209;
+// msodbcsql's forced liveness probe: unlike `SQL_ATTR_CONNECTION_DEAD`, it
+// polls the socket on every read. Same `SQL_CD_*` values.
+pub const SQL_COPT_SS_CONNECTION_DEAD: SqlInteger = 1244;
 // Callers reaching us through the Windows Driver Manager must use the msodbcsql
 // spelling: the DM reserves SQL_ATTR_RESET_CONNECTION for its own pooling
 // protocol and rejects it from applications. Callers that load this driver

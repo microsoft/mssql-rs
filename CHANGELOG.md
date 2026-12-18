@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-odbc`: `SQL_COPT_SS_CONNECTION_DEAD` (1244) probes the socket on
+  every call, regardless of the liveness interval, as msodbcsql does. A dead
+  verdict sends the next request through session recovery; without recovery
+  that request fails with 08S01. `SQL_ATTR_CONNECTION_DEAD` still reports the
+  cached state. `mssql-tds`: `TdsClient::probe_connection_dead`, and the TCP
+  liveness probe now peeks instead of consuming a byte (AB#52138).
+
 - `mssql-tds`: `ClientContext::liveness_check_interval`, zero by default
   (probe the socket before every request, unchanged). A nonzero interval
   skips the probe while the last complete server response is newer than the
