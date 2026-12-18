@@ -156,6 +156,19 @@ every form of DNS outage can be recovered within the login timeout.
 The deliberate differences from msodbcsql's eager cache are recorded in the
 [ODBC parity registry](https://github.com/microsoft/mssql-rs/blob/main/mssql-odbc/docs/parity-deviations.md).
 
+## TLS read buffering
+
+The socket-backed TLS paths allocate an 18 KiB read-ahead buffer per
+connection. OpenSSL can use one socket read for a TLS record's header and
+body, at the cost of copying buffered bytes into the TLS engine. Reads
+of 18 KiB or more bypass an empty buffer; Schannel-direct takes that path
+after the handshake once any prefetched bytes are drained.
+
+Login-only encryption keeps the buffer when it removes TLS, so unread
+bytes stay with the connection and small plaintext reads still use it.
+Connections that never enable TLS, and macOS Strict TCP connections using
+Network.framework, do not allocate this buffer.
+
 ## TLS on macOS
 
 SQL Server negotiates TLS 1.3 only for TDS 8.0 (`Encrypt=Strict`), where the

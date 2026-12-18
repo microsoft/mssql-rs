@@ -247,4 +247,60 @@ mod tests {
         stream.read_exact(&mut rest).await.unwrap();
         assert!(stream.is_connection_dead());
     }
+
+    #[tokio::test]
+    async fn trailing_bytes_before_tcp_fin_keep_the_same_first_probe_verdict() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::time::{Duration, timeout};
+
+        // The socket probe cannot distinguish TLS control bytes from data.
+        const TRAILER: [u8; 7] = [21, 3, 3, 0, 2, 1, 0];
+        const WIRE: [u8; 8] = [42, 21, 3, 3, 0, 2, 1, 0];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        for read_ahead in [false, true] {
+            let mut socket = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(&WIRE).await.unwrap();
+            peer.shutdown().await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                let mut pending = [0; WIRE.len()];
+                while socket.peek(&mut pending).await.unwrap() < WIRE.len() {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(pending, WIRE);
+            })
+            .await
+            .unwrap();
+
+            if read_ahead {
+                let mut stream = ReadAheadStream::new(Box::new(socket));
+                assert_eq!(stream.read_u8().await.unwrap(), 42);
+                assert_eq!(&stream.buffer[stream.start..stream.end], &TRAILER);
+                timeout(Duration::from_secs(5), async {
+                    while !stream.inner.is_connection_dead() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(!stream.is_connection_dead());
+                let mut trailing = [0; TRAILER.len()];
+                stream.read_exact(&mut trailing).await.unwrap();
+                assert_eq!(trailing, TRAILER);
+                assert!(stream.is_connection_dead());
+            } else {
+                assert_eq!(socket.read_u8().await.unwrap(), 42);
+                assert!(!socket.is_connection_dead());
+                let mut trailing = [0; TRAILER.len() - 1];
+                socket.read_exact(&mut trailing).await.unwrap();
+                assert_eq!(trailing, TRAILER[1..]);
+                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                assert!(socket.is_connection_dead());
+            }
+        }
+    }
 }
