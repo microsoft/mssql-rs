@@ -55,7 +55,8 @@ yarn format:check        # Prettier
 - **Mock server:** `mssql-mock-tds` crate for unit/integration tests without a live SQL Server
 - **Integration tests** require a `.env` file with connection details (uses `dotenv` crate)
 - **Rust tests:** Unit tests in `#[cfg(test)]` inline modules for pure logic; integration tests in `tests/` directory (do not add `#[cfg(test)]` modules for integration tests)
-- **Python tests:** Shared fixtures, helpers, and env-loading conventions live in `conftest.py` — do not invent new test patterns; reuse existing patterns from `conftest.py` and sibling test files
+- **Python tests:** Shared fixtures, helpers, and env-loading conventions live in `conftest.py`
+- **Test patterns:** Do not invent new test patterns; reuse existing fixtures, helpers, and env-loading conventions from sibling test files (`conftest.py` for Python)
 - **Kerberos tests:** Gated by `KERBEROS_TEST=1` env var; CI uses Docker-based Kerberos setup in `kerberos-test/`
 
 ## Code Conventions
