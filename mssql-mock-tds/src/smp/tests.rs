@@ -5349,3 +5349,195 @@ async fn malformed_transaction_manager_payloads_record_violation_and_close() {
         );
     }
 }
+
+/// A backpressured outbound response filling a tiny duplex buffer must not
+/// stall the frame-reading loop: a concurrent multi-packet upload on another
+/// SID completes before the peer reads any response bytes, and both responses
+/// then drain intact (also verified when the backpressured response closes the
+/// connection).
+#[tokio::test]
+async fn backpressured_response_writes_do_not_deadlock_concurrent_upload() {
+    let big_rows: Vec<Row> = (0..2_000)
+        .map(|i| Row::new(vec![ColumnValue::Int(i)]))
+        .collect();
+    let big_resp = QueryResponse::new(vec![ColumnDefinition::new("n", SqlDataType::Int)], big_rows);
+    // ~10 KB SQLBatch spanning 3 TDS packets (2 full 4,096-byte packets + tail),
+    // fitting inside INITIAL_SMP_WINDOW (4) while dwarfing the 256-byte duplex.
+    let upload_sql = format!("SELECT UPLOAD_{}", "A".repeat(4_800));
+    let upload_body = build_sql_batch_packet(&upload_sql)[PACKET_HEADER_SIZE..].to_vec();
+    let chunk = MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
+    let upload_packets = [
+        tds_packet(0x01, 0x00, &upload_body[..chunk]),
+        tds_packet(0x01, 0x00, &upload_body[chunk..2 * chunk]),
+        tds_packet(0x01, 0x01, &upload_body[2 * chunk..]),
+    ];
+
+    // 1. Both sessions stay open: SID 0 fills the 256-byte server->client duplex
+    //    while client uploads all 3 packets (~10 KB) on SID 1 before reading.
+    {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT BIG", big_resp.clone());
+            reg.register(&upload_sql, QueryResponse::select_one());
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256);
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                server_io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 16), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+        let big_req = build_sql_batch_packet("SELECT BIG");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, big_req.len(), 1, 16),
+            &big_req,
+        )
+        .await;
+        // Let server dispatch SELECT BIG and fill the 256-byte server->client buffer.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Upload ~10 KB on SID 1 BEFORE reading a single byte from server.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (i, pkt) in upload_packets.iter().enumerate() {
+                write_frame(
+                    &mut client_io,
+                    SmpHeader::data(1, pkt.len(), (i + 1) as u32, 16),
+                    pkt,
+                )
+                .await;
+            }
+        })
+        .await
+        .expect("backpressured response write deadlocked concurrent upload on SID 1");
+
+        // Now drain both complete responses from the 256-byte duplex.
+        let mut wire0 = Vec::new();
+        let mut wire1 = Vec::new();
+        let (mut done0, mut done1) = (false, false);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done0 || !done1 {
+                let (hdr, body) = read_frame(&mut client_io).await;
+                if hdr.flags == SmpFlags::Data {
+                    if hdr.sid == 0 {
+                        wire0.extend_from_slice(&body);
+                        if body[1] & 0x01 != 0 {
+                            done0 = true;
+                        }
+                    } else if hdr.sid == 1 {
+                        wire1.extend_from_slice(&body);
+                        if body[1] & 0x01 != 0 {
+                            done1 = true;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both responses must complete");
+
+        let payload0 = message_payload(&wire0);
+        assert_eq!(payload0[0], 0x81);
+        assert_eq!(
+            &payload0[payload0.len() - 13..],
+            &[0xFD, 0x00, 0x00, 0xC1, 0x00, 0xD0, 0x07, 0, 0, 0, 0, 0, 0],
+            "SID 0 must deliver all 2,000 rows"
+        );
+        let payload1 = message_payload(&wire1);
+        assert_eq!(payload1[0], 0x81);
+        assert_eq!(payload1[payload1.len() - 13], 0xFD);
+
+        drop(client_io);
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.tds_packets.len(), 4);
+    }
+
+    // 2. Backpressured closing response on SID 0 + concurrent large upload on SID 1:
+    //    no deadlock while draining closing response, and SID 1 upload is never dispatched.
+    {
+        let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+        {
+            let mut reg = registry.lock().await;
+            reg.register("SELECT BIG", big_resp);
+            reg.close_connection_after("SELECT BIG");
+            reg.register(&upload_sql, QueryResponse::select_one());
+        }
+        let (mut client_io, server_io) = tokio::io::duplex(256);
+        let server_task = tokio::spawn(async move {
+            let mut details = SmpConnectionDetails::default();
+            let (mut tx, mut tm) = (Vec::new(), Vec::new());
+            let res = run_smp_connection(
+                server_io,
+                registry,
+                SmpMockConfig::default(),
+                &mut details,
+                &mut tx,
+                &mut tm,
+                |_, _, _| async {},
+            )
+            .await;
+            (res, details)
+        });
+
+        write_frame(&mut client_io, SmpHeader::syn(0, 16), &[]).await;
+        write_frame(&mut client_io, SmpHeader::syn(1, 16), &[]).await;
+        let big_req = build_sql_batch_packet("SELECT BIG");
+        write_frame(
+            &mut client_io,
+            SmpHeader::data(0, big_req.len(), 1, 16),
+            &big_req,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Upload on SID 1 while SID 0's closing response is backpressured on the 256-byte duplex.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (i, pkt) in upload_packets.iter().enumerate() {
+                write_frame(
+                    &mut client_io,
+                    SmpHeader::data(1, pkt.len(), (i + 1) as u32, 16),
+                    pkt,
+                )
+                .await;
+            }
+        })
+        .await
+        .expect("backpressured closing response must not deadlock concurrent upload");
+
+        let mut wire0 = Vec::new();
+        while let Some((hdr, body)) =
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("closing response must finish and close")
+        {
+            assert_eq!((hdr.sid, hdr.flags), (0, SmpFlags::Data));
+            wire0.extend_from_slice(&body);
+        }
+        let payload0 = message_payload(&wire0);
+        assert_eq!(payload0[0], 0x81);
+        assert_eq!(
+            &payload0[payload0.len() - 13..],
+            &[0xFD, 0x00, 0x00, 0xC1, 0x00, 0xD0, 0x07, 0, 0, 0, 0, 0, 0],
+        );
+
+        let (res, details) = server_task.await.unwrap();
+        res.unwrap();
+        assert!(details.protocol_violations.is_empty());
+        assert_eq!(details.tds_packets.len(), 1);
+    }
+}

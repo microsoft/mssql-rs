@@ -46,6 +46,15 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   acknowledgment already flushed in an earlier partial write. Test delayed partial responses
   interrupted by `Attention` through a packet-sequence oracle (single- and multi-packet prefixes),
   and cross `RESETCONNECTION` with delays and `Attention` across every request kind.
+- **Keep reads progressing during backpressured writes on multiplexed connections.** Never `.await`
+  blocking transport writes inline inside a multiplexed connection's sole frame-reading loop: if a
+  large outbound response fills the transport buffer while the peer is uploading on another session
+  before reading results, both sides deadlock despite available protocol credit. Queue encoded
+  frames in a cancellation-safe outbound write scheduler polled alongside incoming reads in
+  `select!` (and continue draining unread peer bytes without dispatching while flushing a
+  connection-closing response). Test simultaneous multi-KB uploads and multi-KB responses over a
+  small-buffer duplex (e.g., 256 bytes) before the peer reads any response bytes, for both open and
+  connection-closing responses.
 - **Stop draining buffered frames/packets and multi-session outbound queues as soon as a
   connection-closing response finishes flushing, and reject EOF with trailing partial-frame bytes.**
   Every frame-draining, packet-draining, and multi-session outbound flush loop must stop
