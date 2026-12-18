@@ -1022,6 +1022,54 @@ fn command_futures_stay_small() {
     }
 }
 
+/// Every request builds, embeds and copies these futures, so each must be no
+/// larger than its own request and response handling. A branch that only a
+/// failure, a cancellation, an orphaned handle or Always Encrypted reaches is
+/// awaited boxed: inlined, any one of them sets the size of the whole chain.
+#[test]
+fn request_futures_exclude_rarely_taken_branches() {
+    let mut client = create_test_client();
+    let mut prepared = PreparedStatement::new(String::new());
+    let mut orphaned = None;
+    let context = ParserContext::None(());
+
+    let next_response_token = std::mem::size_of_val(&client.next_response_token(&context));
+    let settle_rpc_terminator = std::mem::size_of_val(&client.settle_rpc_terminator(&context));
+    let advance_to_result_boundary =
+        std::mem::size_of_val(&client.advance_to_result_boundary());
+    let execute = std::mem::size_of_val(&client.execute(String::new(), ()));
+    let execute_sp_executesql =
+        std::mem::size_of_val(&client.execute_sp_executesql(String::new(), Vec::new(), ()));
+    let execute_stored_procedure =
+        std::mem::size_of_val(&client.execute_stored_procedure(String::new(), None, None, ()));
+    let execute_prepared = std::mem::size_of_val(&client.execute_prepared(
+        &mut prepared,
+        Vec::new(),
+        &mut orphaned,
+        (),
+    ));
+    let execute_sp_prepare =
+        std::mem::size_of_val(&client.execute_sp_prepare(String::new(), Vec::new(), false, ()));
+    let rollback_transaction = std::mem::size_of_val(&client.rollback_transaction(None, None));
+
+    for (name, size, max) in [
+        ("next_response_token", next_response_token, 1536),
+        ("settle_rpc_terminator", settle_rpc_terminator, 1792),
+        ("advance_to_result_boundary", advance_to_result_boundary, 2304),
+        ("execute", execute, 2560),
+        ("execute_sp_executesql", execute_sp_executesql, 3072),
+        ("execute_stored_procedure", execute_stored_procedure, 3328),
+        ("execute_prepared", execute_prepared, 3328),
+        ("execute_sp_prepare", execute_sp_prepare, 3840),
+        ("rollback_transaction", rollback_transaction, 2560),
+    ] {
+        assert!(
+            size <= max,
+            "{name} future is {size} B, expected <= {max} B"
+        );
+    }
+}
+
 #[test]
 fn prepare_reset_connection_routes_mode_to_transport() {
     let mut client = create_test_client();
