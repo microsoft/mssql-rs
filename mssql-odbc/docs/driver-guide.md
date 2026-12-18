@@ -99,10 +99,8 @@ decoder is not incremental; a partial terminal code-page character also returns
 (`HYC00`). Materialized truncated outputs report the complete converted length;
 native unknown-length PLP output's `SQL_NO_TOTAL` behavior is not yet preserved.
 These are implementation gaps for tasks 50720/50721, not deliberate deviations.
-JSON TVP columns remain unsupported (`HYC00`) until their separate text
-transport is implemented under
-[task 50723](https://sqlclientdrivers.visualstudio.com/msodbcsql/_workitems/edit/50723);
-they are never sent with native JSON TVP metadata.
+JSON TVP columns use a separate [text transport](#json-table-valued-parameter-columns),
+never native JSON TVP metadata.
 Unsupported numeric and temporal C-type bindings retain the existing `HYC00`
 conversion policy.
 Selected reference scenarios are ported from msodbcsql `feature/JsonFeature`
@@ -112,12 +110,12 @@ JSON-enabled reference driver and SQL Server. No retail parity is claimed.
 ### Catalog discovery
 
 `SQLColumns` and `SQLGetTypeInfo` select `sp_columns_170` and
-`sp_datatype_info_170` only when the current session negotiated VECTOR support.
-JSON acknowledgement alone does not select these procedures. Otherwise they
-use the existing `_100` procedures. VECTOR is off by default, as in msodbcsql,
-so a default connection uses `_100` and its catalogs can omit native JSON
-rows; set `VectorTypeSupport=v1` or `v2` to select `_170` (see
-[Vectors](#vectors)).
+`sp_datatype_info_170` when the current session acknowledged JSON or negotiated
+VECTOR support, matching msodbcsql `feature/JsonFeature`'s
+`sqlcdd.cpp::UseKauaiCatalogProcedures`. Without either acknowledgement they
+use the existing `_100` procedures. VECTOR remains off by default, but JSON
+acknowledgement alone selects `_170`; requesting a feature without its server
+acknowledgement does not.
 
 A missing modern procedure (server error 2812) retries its `_100` counterpart.
 The negative cache is independent for columns and type information, keyed by
@@ -143,9 +141,52 @@ catalog dispatch remain outside the implemented catalog surface.
 This follows the procedure selection and 2812 fallback in msodbcsql's
 `sqlcdd.cpp` (`DoDD`, `SQLGetTypeInfoW`, `CatalogProcedureIsMissing`) on
 `feature/JsonFeature`, read at commit
-`f112bcf703ff64cd2e46c9bee606e50289980ea5`. Source evidence is not a measured
+`3f85a26073051fe14fb1c1da19d18211d1bdb95e`. Source evidence is not a measured
 retail-driver parity claim. Native JSON comparison requires a JSON-enabled
 reference build; retail Driver 18 is not a substitute.
+
+Negotiated native JSON support and JSON TVP transport are distinct: TVP
+columns always use the text representation described below.
+
+## JSON table-valued parameter columns
+
+Bind JSON columns as `SQL_SS_JSON` while the TVP is the parameter focus.
+Their descriptors retain that type; the TVP wire metadata and values use
+`nvarchar(max)`, including NULLs, regardless of JSON negotiation,
+`ColumnSize`, or `LongAsMax`.
+
+`SQL_C_CHAR` uses the connection's client encoding, `SQL_C_WCHAR` uses
+UTF-16LE, and `SQL_C_BINARY` uses UTF-8, not UTF-16LE or the client code page.
+`SQL_C_DEFAULT` resolves to `SQL_C_WCHAR`. Like ordinary TVP text, CHAR input
+uses non-strict client decoding, preserving the platform codec's output and
+substituting its default character when it reports invalid input. WCHAR input
+copies complete UTF-16 code units, including unmatched surrogates, and drops
+an odd trailing byte from a bound value or each `SQLPutData` contribution.
+`SQL_LEN_DATA_AT_EXEC(n)` still counts all application-supplied bytes, including
+those dropped trailing bytes; a total other than `n` fails with `22026`.
+Invalid binary UTF-8 fails with
+`22018`. SQL Server validates JSON syntax.
+
+Unix legacy-code-page recovery follows the native converter: when iconv
+reports an invalid sequence, recovery can consume the following non-NUL byte,
+even in a single-byte code page. For example, on glibc CP1253 bytes `D2 78`
+become `?`, not `?x`. Darwin's system codec can instead discard an invalid
+sequence without reporting an error: CP932 bytes `61 82 20 62` produce `ab`.
+Do not rely on malformed CHAR input preserving subsequent bytes.
+
+These rules follow the descriptor rewrite in native `feature/JsonFeature`'s
+`sqlcmisc.cpp` and `sqlccmd.cpp`, at the revision cited above, rather than
+scalar JSON validation. They are source-aligned, not measured retail parity;
+the comparison requirements are in the [testing guide](testing.md).
+
+Column-wise and row-wise bindings share the existing TVP layout rules.
+Each JSON DAE cell is buffered until complete, then converted and written into
+the streaming table. A deferred execution can collect the table before opening
+its RPC. Narrow characters and surrogate pairs may be split across
+`SQLPutData` calls, but individual WCHAR code units must remain whole.
+Wide DAE input
+transfers its existing UTF-16LE allocation to the table value without an
+intermediate UTF-8 representation.
 
 ## Connection-operation timeouts
 
