@@ -113,8 +113,8 @@ impl Stream for ReadAheadStream {
         self.inner.abort();
     }
 
-    /// Buffered bytes prove the peer was alive; the socket probe would have
-    /// consumed one of them anyway.
+    /// Buffered bytes are pending data, which the socket probe also reports as
+    /// alive; probing the socket instead would see past them to a FIN.
     fn is_connection_dead(&self) -> bool {
         self.start == self.end && self.inner.is_connection_dead()
     }
@@ -318,10 +318,9 @@ mod tests {
             } else {
                 assert_eq!(socket.read_u8().await.unwrap(), 42);
                 assert!(!socket.is_connection_dead());
-                let mut trailing = [0; TRAILER.len() - 1];
+                let mut trailing = [0; TRAILER.len()];
                 socket.read_exact(&mut trailing).await.unwrap();
-                assert_eq!(trailing, TRAILER[1..]);
-                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                assert_eq!(trailing, TRAILER);
                 assert!(socket.is_connection_dead());
             }
         }
