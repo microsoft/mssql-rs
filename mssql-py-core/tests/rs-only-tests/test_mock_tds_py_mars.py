@@ -132,11 +132,36 @@ def test_register_int_rows_returns_registered_rows_and_validates_shape():
             server.register_int_rows("SELECT BAD", ["a", "b"], [[1]])
 
         server.register_int_rows("SELECT CUSTOM", ["a", "b"], [[11, 12], [21, 22]])
+
+        # Wire metadata bounds: COLMETADATA column count < 65,535 (0xFFFF is NoMetaData)
+        # and B_VARCHAR column name <= 255 UTF-16 code units (BMP and surrogate pairs).
+        # Rejected calls must leave an existing registration untouched.
+        for bad_columns in (
+            ["a" * 256],
+            ["\U0001f600" * 128],  # 128 scalars, 256 UTF-16 code units
+            ["c"] * 65535,
+        ):
+            with pytest.raises(ValueError):
+                server.register_int_rows("SELECT CUSTOM", bad_columns, [])
+
+        # Boundary names at exactly 255 UTF-16 code units (BMP and surrogate pair) succeed on wire.
+        bmp_max = "a" * 255
+        surrogate_max = "\U0001f600" * 127 + "z"  # 254 + 1 = 255 UTF-16 code units
+        server.register_int_rows("SELECT MAXNAME", [bmp_max, surrogate_max], [[7, 8]])
+
         with _connect_and_login(server.port, mars=False) as sock:
             sock.sendall(_sql_batch("SELECT CUSTOM"))
             packets = _read_tds_message(sock)
-        payload = b"".join(pkt[8:] for pkt in packets)
-        assert _parse_int_rows(payload) == (["a", "b"], [[11, 12], [21, 22]])
+            assert _parse_int_rows(b"".join(pkt[8:] for pkt in packets)) == (
+                ["a", "b"],
+                [[11, 12], [21, 22]],
+            )
+            sock.sendall(_sql_batch("SELECT MAXNAME"))
+            packets = _read_tds_message(sock)
+            assert _parse_int_rows(b"".join(pkt[8:] for pkt in packets)) == (
+                [bmp_max, surrogate_max],
+                [[7, 8]],
+            )
 
 
 def test_mars_telemetry_reports_negotiation_sids_and_violations():
@@ -160,12 +185,14 @@ def test_mars_telemetry_reports_negotiation_sids_and_violations():
             sock.sendall(_smp_frame(0x08, 0, 2, 4, _MALFORMED_BATCH))
             _read_smp_message(sock, sid=0)
             broken = _wait_for_connection(server, lambda c: len(c.protocol_violations) >= 2)
+        closed = _wait_for_connection(server, lambda c: c.transport_closed)
         expected_prefixes = [
             "SqlBatch message on SID 0 has no Transaction Descriptor header",
             "SqlBatch message on SID 0 has a SQLText of 3 bytes",
         ]
         assert len(broken.protocol_violations) == 2
-        for violation, prefix in zip(broken.protocol_violations, expected_prefixes):
+        assert closed.protocol_violations == broken.protocol_violations
+        for violation, prefix in zip(closed.protocol_violations, expected_prefixes):
             assert violation.startswith(prefix), violation
 
 
@@ -179,6 +206,8 @@ def test_empty_eom_delay_ms_holds_back_the_payload_free_eom_packet():
             sock.sendall(_smp_frame(0x08, 0, 1, 4, batch))
             packets = _read_smp_message(sock, sid=0)
             elapsed = time.monotonic() - started
+        closed = _wait_for_connection(server, lambda c: c.transport_closed)
+        assert closed.protocol_violations == []
         assert len(packets) >= 2
         assert len(packets[-1]) == 8 and (packets[-1][1] & 0x01) == 0x01
         assert elapsed >= (delay_ms / 1000.0) * 0.85, f"EOM arrived in {elapsed:.3f}s"

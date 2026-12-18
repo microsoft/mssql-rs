@@ -1352,3 +1352,109 @@ async fn raw_prelogin_activates_mars_only_when_requested() {
         assert!(!store.is_transport_closed(id));
     }
 }
+
+/// `MockTdsServer::run_with_shutdown` joins only the accept loop; connection
+/// handlers run detached. Reading `ConnectionStore` right after shutdown can
+/// therefore miss a late protocol violation recorded on teardown/EOF unless the
+/// caller first waits for `is_transport_closed`.
+#[tokio::test]
+async fn telemetry_waits_for_detached_handler_close_to_observe_late_eof_violation() {
+    let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr();
+    server
+        .query_registry()
+        .lock()
+        .await
+        .register("SELECT A", rows(&[11, 12]));
+    let store = server.connection_store();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let prelogin = [
+        0x12, 1, 0, 0x20, 0, 0, 1, 0, 0, 0, 0x10, 0, 6, 1, 0, 0x16, 0, 1, 4, 0, 0x17, 0, 1, 0xff,
+        16, 0, 0, 0, 0, 0, 2, 1,
+    ];
+    client.write_all(&prelogin).await.unwrap();
+    let mut prelogin_resp = [0; 38];
+    tokio::time::timeout(WAIT, client.read_exact(&mut prelogin_resp))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut login = [0; 102];
+    login[..8].copy_from_slice(&[0x10, 1, 0, 0x66, 0, 0, 1, 0]);
+    login[8..20].copy_from_slice(&[94, 0, 0, 0, 4, 0, 0, 0x74, 0, 0x10, 0, 0]);
+    client.write_all(&login).await.unwrap();
+    let mut hdr = [0; 8];
+    tokio::time::timeout(WAIT, client.read_exact(&mut hdr))
+        .await
+        .unwrap()
+        .unwrap();
+    let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+    let mut login_resp = vec![0; len - 8];
+    tokio::time::timeout(WAIT, client.read_exact(&mut login_resp))
+        .await
+        .unwrap()
+        .unwrap();
+
+    client.write_all(&frame(1, 0, 0, 4, &[])).await.unwrap();
+    client
+        .write_all(&frame(8, 0, 1, 4, &BATCH_A))
+        .await
+        .unwrap();
+    let (_reply_hdr, reply_payload) = read_frame(&mut client).await;
+    assert_eq!(reply_payload, RESULT_A);
+
+    // Stop the accept loop while the detached connection handler is still alive.
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let id = *store
+        .lock()
+        .await
+        .all()
+        .keys()
+        .next()
+        .expect("logged-in connection");
+    assert!(
+        !store.lock().await.is_transport_closed(id),
+        "run_with_shutdown returns while detached handlers are still open"
+    );
+    assert!(
+        store
+            .lock()
+            .await
+            .smp_details(id)
+            .unwrap()
+            .protocol_violations
+            .is_empty(),
+        "pre-close snapshot has not yet observed teardown violations"
+    );
+
+    // Send a truncated SMP frame and close so the violation lands during teardown.
+    client
+        .write_all(&frame(8, 0, 2, 4, &BATCH_A)[..10])
+        .await
+        .unwrap();
+    drop(client);
+
+    tokio::time::timeout(WAIT, async {
+        while !store.lock().await.is_transport_closed(id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("detached handler must publish transport closure");
+
+    let locked = store.lock().await;
+    let violations = &locked.smp_details(id).unwrap().protocol_violations;
+    assert_eq!(
+        violations,
+        &["Truncated SMP frame on EOF (10 trailing bytes)"],
+        "waiting for is_transport_closed must observe late teardown violations"
+    );
+}

@@ -475,17 +475,28 @@ impl ConnectionProcessor {
 
             let packet_data = self.buffer.split_to(header.length as usize);
 
+            // MS-TDS 2.2.1.7: an unfinished multi-packet request must finish
+            // (with EOM or EOM | IGNORE) before any other packet type arrives.
+            if !self.pending_batch.is_empty() && self.pending_batch[0] != header.packet_type as u8 {
+                let pending_type = self.pending_batch[0];
+                self.pending_batch.clear();
+                let message = if header.packet_type == PacketType::Attention {
+                    "ATTENTION in the middle of a request message (MS-TDS 2.2.1.7)".to_string()
+                } else {
+                    format!(
+                        "{:?} packet in the middle of a 0x{:02x} message",
+                        header.packet_type, pending_type
+                    )
+                };
+                return Err(ProtocolError::Protocol(message));
+            }
+
             // A request larger than the packet size spans several packets, and
             // only the last carries EOM. Answer once, for the whole message.
             if matches!(
                 header.packet_type,
                 PacketType::SqlBatch | PacketType::RpcRequest | PacketType::TransactionManager
             ) {
-                if !self.pending_batch.is_empty()
-                    && self.pending_batch[0] != header.packet_type as u8
-                {
-                    self.pending_batch.clear();
-                }
                 if header.status.is_ignore() {
                     // MS-TDS 2.2.1.7: the server discards a withdrawn request
                     // and answers with a single DONE carrying DONE_ERROR.
@@ -512,8 +523,6 @@ impl ConnectionProcessor {
                     batch.extend_from_slice(&packet_data[PACKET_HEADER_SIZE..]);
                     break (header, batch);
                 }
-            } else {
-                self.pending_batch.clear();
             }
             break (header, packet_data);
         };
@@ -1512,7 +1521,7 @@ async fn handle_prelogin_negotiation(
     };
 
     let prelogin_body = &buffer[PACKET_HEADER_SIZE..header.length as usize];
-    let client_mars = parse_prelogin_mars_requested(prelogin_body);
+    let client_mars = parse_prelogin_mars_requested(prelogin_body)?;
     let mars_negotiated = client_mars && smp_config.mars_supported;
 
     debug!(
@@ -1662,7 +1671,7 @@ where
         if !prelogin_handled {
             if let Some(pkt) = take_prelogin_packet(processor.buffer_mut())? {
                 debug!("Handling PreLogin in strict mode");
-                let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..]);
+                let client_mars = parse_prelogin_mars_requested(&pkt[PACKET_HEADER_SIZE..])?;
                 let mars_negotiated = client_mars && smp_config.mars_supported;
                 processor.smp_details.mars_negotiated = mars_negotiated;
 
@@ -1928,6 +1937,7 @@ async fn handle_connection(
             let response = match header.packet_type {
                 PacketType::PreLogin => {
                     debug!("Handling PreLogin");
+                    let _ = parse_prelogin_mars_requested(&packet_data[PACKET_HEADER_SIZE..])?;
                     Some(build_prelogin_response())
                 }
 
@@ -2114,6 +2124,12 @@ mod tests {
         body
     }
 
+    /// Minimal valid MS-TDS 2.2.6.5 PRELOGIN packet carrying the required first
+    /// 6-byte VERSION token and TERMINATOR.
+    const MINIMAL_PRELOGIN: [u8; 20] = [
+        0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, 0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, 16, 0, 0, 0, 0, 0,
+    ];
+
     /// The reply's first token type and, for a DONE, its status.
     async fn first_token_of_reply(
         processor: &mut ConnectionProcessor,
@@ -2137,7 +2153,6 @@ mod tests {
         const COLMETADATA: u8 = 0x81;
         const DONE: u8 = 0xFD;
         const DONE_ERROR: u16 = 0x0002;
-        const DONE_ATTN: u16 = 0x0020;
 
         let registry = Arc::new(Mutex::new(QueryRegistry::new()));
         registry.lock().await.register(
@@ -2164,13 +2179,18 @@ mod tests {
             COLMETADATA
         );
 
-        // A different message type abandons the partial batch.
+        // MS-TDS 2.2.1.7: sending ATTENTION (or any other packet type) mid-batch
+        // without ending the batch with EOM | IGNORE is a protocol error and clears
+        // the abandoned partial batch.
         let partial = packet(PacketType::SqlBatch, 0x00, &batch_body("SELECT 2 /*"));
         let attention = packet(PacketType::Attention, 0x01, &[]);
-        assert_eq!(
-            first_token_of_reply(&mut processor, &[partial, attention]).await,
-            (DONE, DONE_ATTN)
-        );
+        processor.buffer_mut().extend_from_slice(&partial);
+        processor.buffer_mut().extend_from_slice(&attention);
+        assert!(matches!(
+            processor.process_packet(&mut tokio::io::empty()).await,
+            Err(ProtocolError::Protocol(_))
+        ));
+        assert!(processor.pending_batch.is_empty());
         assert_eq!(
             first_token_of_reply(&mut processor, &[select_one]).await.0,
             COLMETADATA
@@ -2341,11 +2361,7 @@ mod tests {
 
             // Post-PreLogin phase (process_packet).
             let mut client = TcpStream::connect(addr).await.unwrap();
-            // Minimal valid PreLogin packet (header 8 + terminator 0xFF = 9 bytes).
-            client
-                .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
-                .await
-                .unwrap();
+            client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
             let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
             client.read_exact(&mut resp_hdr).await.unwrap();
             let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
@@ -2394,10 +2410,7 @@ mod tests {
             ));
 
             if *do_prelogin {
-                client
-                    .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
-                    .await
-                    .unwrap();
+                client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
                 let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
                 client.read_exact(&mut resp_hdr).await.unwrap();
                 let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
@@ -2661,10 +2674,7 @@ mod tests {
             ("post-handshake PreLogin 0x12", 0x12u8),
         ] {
             let mut client = TcpStream::connect(addr).await.unwrap();
-            client
-                .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
-                .await
-                .unwrap();
+            client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
             let mut resp_hdr = [0u8; PACKET_HEADER_SIZE];
             client.read_exact(&mut resp_hdr).await.unwrap();
             let resp_len = usize::from(u16::from_be_bytes([resp_hdr[2], resp_hdr[3]]));
@@ -2963,10 +2973,7 @@ mod tests {
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         // PreLogin
-        client
-            .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
-            .await
-            .unwrap();
+        client.write_all(&MINIMAL_PRELOGIN).await.unwrap();
         let mut hdr = [0u8; PACKET_HEADER_SIZE];
         client.read_exact(&mut hdr).await.unwrap();
         let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
@@ -3389,6 +3396,262 @@ mod tests {
                     .unwrap(),
             );
             assert_eq!(returned_handle(&prep2), 2);
+        }
+    }
+
+    /// Changing packet type in the middle of an unfinished non-SMP request
+    /// (without ending it with `EOM | IGNORE`, MS-TDS 2.2.1.7) must return a
+    /// protocol error and close the connection rather than discarding the
+    /// unfinished message and executing the second packet.
+    #[tokio::test]
+    async fn unfinished_request_rejects_packet_type_change_on_non_smp() {
+        let minimal_prelogin = [
+            0x12, 0x01, 0x00, 0x14, 0, 0, 1, 0, // header (20 bytes)
+            0x00, 0x00, 0x06, 0x00, 0x06, 0xFF, // VERSION at 6 len 6 + TERMINATOR
+            16, 0, 0, 0, 0, 0, // VERSION data
+        ];
+        let cases = [
+            (
+                "non-EOM RpcRequest followed by SqlBatch",
+                PacketType::RpcRequest,
+                PacketType::SqlBatch,
+                batch_body("SELECT 1"),
+            ),
+            (
+                "non-EOM SqlBatch followed by RpcRequest",
+                PacketType::SqlBatch,
+                PacketType::RpcRequest,
+                batch_body("SELECT 1"),
+            ),
+            (
+                "non-EOM SqlBatch followed by TransactionManager",
+                PacketType::SqlBatch,
+                PacketType::TransactionManager,
+                [&4u32.to_le_bytes()[..], &5u16.to_le_bytes(), &[0, 0]].concat(),
+            ),
+            (
+                "non-EOM TransactionManager followed by SqlBatch",
+                PacketType::TransactionManager,
+                PacketType::SqlBatch,
+                batch_body("SELECT 1"),
+            ),
+            (
+                "non-EOM SqlBatch followed by Attention",
+                PacketType::SqlBatch,
+                PacketType::Attention,
+                Vec::new(),
+            ),
+            (
+                "non-EOM RpcRequest followed by Attention",
+                PacketType::RpcRequest,
+                PacketType::Attention,
+                Vec::new(),
+            ),
+            (
+                "non-EOM RpcRequest followed by SqlBatch EOM|IGNORE",
+                PacketType::RpcRequest,
+                PacketType::SqlBatch,
+                Vec::new(),
+            ),
+        ];
+
+        for (case, first_type, second_type, second_body) in &cases {
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let mut processor =
+                ConnectionProcessor::new(0, "127.0.0.1:1".parse().unwrap(), registry, None);
+            processor.is_authenticated = true;
+            let second_status = if case.contains("IGNORE") { 0x03 } else { 0x01 };
+            processor
+                .buffer_mut()
+                .extend_from_slice(&packet(*first_type, 0x00, &[0x04, 0, 0, 0]));
+            processor.buffer_mut().extend_from_slice(&packet(
+                *second_type,
+                second_status,
+                second_body,
+            ));
+            let err = processor
+                .process_packet(&mut tokio::io::empty())
+                .await
+                .expect_err(&format!("{case} must return ProtocolError"));
+            assert!(
+                matches!(err, ProtocolError::Protocol(_)),
+                "{case}: expected ProtocolError::Protocol, got {err:?}"
+            );
+        }
+
+        // Socket-level check: non-EOM RPC followed by SELECT 1 closes with immediate EOF.
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&minimal_prelogin).await.unwrap();
+        let mut hdr = [0u8; PACKET_HEADER_SIZE];
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+        client
+            .write_all(&packet(PacketType::Login7, 0x01, &[0u8; 94]))
+            .await
+            .unwrap();
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+
+        let bad_seq = [
+            packet(PacketType::RpcRequest, 0x00, &[0x04, 0, 0, 0]),
+            packet(PacketType::SqlBatch, 0x01, &batch_body("SELECT 1")),
+        ]
+        .concat();
+        client.write_all(&bad_seq).await.unwrap();
+        let mut reply = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+            .await
+            .expect("server must close immediately on mid-request type change")
+            .unwrap();
+        assert_eq!(n, 0, "mid-request packet-type change must close socket");
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+    }
+
+    /// MS-TDS 2.2.6.5 requires `VERSION` (`0x00`, 6 bytes) as the first PRELOGIN
+    /// option, terminated by `0xFF` with all option slices in bounds; invalid
+    /// PRELOGIN bodies must close both plain and strict-TLS connections without
+    /// answering or enabling MARS.
+    #[tokio::test]
+    async fn invalid_prelogin_directory_closes_plain_and_strict_connections() {
+        let invalid_bodies: &[(&str, &[u8])] = &[
+            ("empty body", &[]),
+            ("terminator only without VERSION", &[0xFF]),
+            (
+                "MARS before/without VERSION",
+                &[0x04, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x01],
+            ),
+            (
+                "VERSION second after MARS",
+                &[
+                    0x04, 0x00, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x0C, 0x00, 0x06, 0xFF, 0x01, 16, 0,
+                    0, 0, 0, 0,
+                ],
+            ),
+            (
+                "VERSION length 5",
+                &[0x00, 0x00, 0x06, 0x00, 0x05, 0xFF, 16, 0, 0, 0, 0],
+            ),
+            (
+                "missing TERMINATOR",
+                &[0x00, 0x00, 0x05, 0x00, 0x06, 16, 0, 0, 0, 0, 0],
+            ),
+            (
+                "MARS data overlapping directory",
+                &[
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x04, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "MARS data past end",
+                &[
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "MARS invalid length 2",
+                &[
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x01, 0x00,
+                ],
+            ),
+            (
+                "MARS invalid byte value 2",
+                &[
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x02,
+                ],
+            ),
+        ];
+
+        // 1. Plain MockTdsServer
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr();
+        let store = server.connection_store();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        for (case, body) in invalid_bodies {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(&packet(PacketType::PreLogin, 0x01, body))
+                .await
+                .unwrap();
+            let mut reply = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("plain PreLogin stalled on {case}"))
+                .unwrap();
+            assert_eq!(n, 0, "plain PreLogin must close socket on {case}");
+        }
+        {
+            let locked = store.lock().await;
+            assert!(
+                locked
+                    .all()
+                    .keys()
+                    .all(|id| !locked.smp_details(*id).is_some_and(|d| d.mars_negotiated)),
+                "no rejected PreLogin may negotiate MARS"
+            );
+        }
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
+
+        // 2. Strict-TLS stream handler
+        for (case, body) in invalid_bodies {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(local).await.unwrap();
+            let (server_sock, peer) = listener.accept().await.unwrap();
+            let registry = Arc::new(Mutex::new(QueryRegistry::new()));
+            let store = Arc::new(Mutex::new(ConnectionStore::new()));
+            let handler = tokio::spawn(handle_strict_stream(
+                server_sock,
+                peer,
+                0,
+                registry,
+                Arc::clone(&store),
+                None,
+                Arc::new(SmpMockConfig::default()),
+            ));
+            client
+                .write_all(&packet(PacketType::PreLogin, 0x01, body))
+                .await
+                .unwrap();
+            let mut reply = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("strict PreLogin stalled on {case}"))
+                .unwrap();
+            assert_eq!(n, 0, "strict PreLogin must close socket on {case}");
+            assert!(
+                handler.await.unwrap().is_err(),
+                "strict PreLogin must return Err on {case}"
+            );
+            assert!(
+                !store
+                    .lock()
+                    .await
+                    .smp_details(0)
+                    .is_some_and(|d| d.mars_negotiated),
+                "strict PreLogin must not set mars_negotiated on {case}"
+            );
         }
     }
 }

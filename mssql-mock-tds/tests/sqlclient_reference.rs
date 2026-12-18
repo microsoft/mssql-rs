@@ -217,9 +217,33 @@ async fn check_reference_run(server: MockTdsServer, tls: bool) {
         .unwrap()
         .unwrap()
         .unwrap();
+    // `run_with_shutdown` only joins the accept loop; detached connection handlers
+    // may still be processing the client's final FIN/EOF, so wait until every
+    // connection reports `is_transport_closed` before inspecting final telemetry.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let locked = store.lock().await;
+            if locked.all().len() == 2
+                && locked
+                    .all()
+                    .keys()
+                    .all(|&id| locked.is_transport_closed(id))
+            {
+                break;
+            }
+            drop(locked);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both detached connection handlers must close before telemetry inspection");
     let store = store.lock().await;
     let ids: Vec<u64> = store.all().keys().copied().collect();
     assert_eq!(ids.len(), 2, "expected one plain and one MARS connection");
+    assert!(
+        ids.iter().all(|&id| store.is_transport_closed(id)),
+        "all connections must have released their transport"
+    );
     let server_name = format!("tcp:127.0.0.1,{port}");
     // MS-TDS 2.2.5.3.2: autocommit descriptors. Under MARS SqlClient sends its
     // count of open results (TdsParser.WriteMarsHeaderData), so 2 for reader B,

@@ -46,7 +46,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    counts) but not the violations the mock recorded while answering is this smell: the mock may
    still answer deviations a server tolerates, so the evidence looks right for a broken client.
    *Falsify:* a record carrying one tolerated violation, or a client mutant that commits one, must
-   fail the check and name it. A **partial emitted-value oracle** is the same smell: asserting a
+   fail the check and name it. Reading a mock server's telemetry right after stopping its accept
+   loop without first waiting for every detached connection handler to close (`is_transport_closed`)
+   is the same smell: late teardown/`FIN`/EOF violations are published only when each handler exits.
+   *Audit question:* does the test wait (with a timeout) for every detached handler to mark its
+   transport closed before asserting final `protocol_violations`? *Falsify:* inject a late
+   teardown/EOF violation after accept-loop shutdown and confirm waiting for transport closure
+   observes it. A **partial emitted-value oracle** is the same smell: asserting a
    stable prefix or command marker in generated shell, CLI or YAML output can stay green after a
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;

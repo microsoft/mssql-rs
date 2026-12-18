@@ -288,7 +288,22 @@ impl PyMockTdsServer {
         columns: Vec<String>,
         rows: Vec<Vec<i32>>,
     ) -> PyResult<()> {
-        if columns.is_empty() || rows.iter().any(|row| row.len() != columns.len()) {
+        // MS-TDS 2.2.7.4 reserves 0xFFFF for NoMetaData and encodes column names as B_VARCHAR
+        // (at most 255 UTF-16 code units); validate before mutating the registry so execution never panics.
+        if columns.is_empty() || columns.len() >= usize::from(u16::MAX) {
+            return Err(PyValueError::new_err(
+                "column list must contain between 1 and 65,534 columns",
+            ));
+        }
+        if columns
+            .iter()
+            .any(|column| column.encode_utf16().count() > usize::from(u8::MAX))
+        {
+            return Err(PyValueError::new_err(
+                "each column name must be at most 255 UTF-16 code units",
+            ));
+        }
+        if rows.iter().any(|row| row.len() != columns.len()) {
             return Err(PyValueError::new_err("each row must match the column list"));
         }
         let response = QueryResponse::new(

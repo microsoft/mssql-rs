@@ -40,10 +40,17 @@ the original instance; variant hunting proactively sweeps its neighbors before u
      `N - 1`, `N`, and `N + 1` (both fitting inside the buffer and overrunning its end) rather
      than holding the declared length at `N`. For sequential or nested length-prefixed sub-blocks,
      cross declared length `0` with trailing valid bytes, a length shorter than the inner field,
-     and a length overrunning the outer buffer. For length-prefixed UTF-16 wire strings and token
-     bodies, cross `max` BMP units, `max + 1` BMP units, and supplementary surrogate-pair strings
-     whose scalar count fits `<= max` while their UTF-16 code-unit count exceeds `max`. For
-     For incoming peer request headers (`ALL_HEADERS` sub-header types/lengths/bounds) and
+     and a length overrunning the outer buffer.      For length-prefixed UTF-16 wire strings, column-count sentinels (`0xFFFF`), and token bodies
+     (including through FFI/binding registry wrappers), cross `max` BMP units, `max + 1` BMP units,
+     supplementary surrogate-pair strings whose scalar count fits `<= max` while their UTF-16
+     code-unit count exceeds `max`, and reserved count bounds, verifying rejection leaves prior
+     state unchanged. For option-directory handshakes (such as `PRELOGIN`), cross missing or
+     non-first required tokens, wrong fixed token lengths, missing terminators, truncated entries,
+     duplicate tokens, option ranges overlapping the directory or running past the body, and
+     invalid option enum values across every transport listener (plain, wrapped TLS, strict TLS).
+     For multi-packet request reassemblers, cross every unfinished request type interrupted by
+     every other packet type (including `ATTENTION` and mismatched `IGNORE`) on both multiplexed
+     and non-multiplexed paths. For incoming peer request headers (`ALL_HEADERS` sub-header types/lengths/bounds) and
      `TYPE_INFO` / parameter decoders, cross valid boundary enum/ID values, identifier limits (BMP
      and supplementary characters), metadata maxima, and discrete nullable-type widths against
      out-of-range values (paired with both NULL and short valid payloads), mismatched non-NULL

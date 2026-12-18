@@ -509,26 +509,101 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
     (auth_info, recovery)
 }
 
-/// Parses the `MARS` (`0x04`) option from a client PRELOGIN packet body (`MS-TDS 2.2.6.5`).
-pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> bool {
+/// Validates a client PRELOGIN option directory and returns whether `MARS` (`0x04`)
+/// was requested (`MS-TDS 2.2.6.5`).
+///
+/// Enforces that `VERSION` (`0x00`, 6 bytes) is the first token, that the directory
+/// ends with `TERMINATOR` (`0xFF`), that every option payload lies after the
+/// directory within `packet_body`, and that any `MARS` option is 1 byte (`0x00` or
+/// `0x01`) and appears at most once.
+pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, ProtocolError> {
+    const PL_VERSION: u8 = 0x00;
+    const PL_MARS: u8 = 0x04;
+    const PL_TERMINATOR: u8 = 0xFF;
+
     let mut pos = 0usize;
-    while pos < packet_body.len() {
-        let token = packet_body[pos];
-        if token == 0xFF {
-            break;
+    let mut entries = Vec::new();
+    let data_start = loop {
+        let Some(&token) = packet_body.get(pos) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory missing TERMINATOR (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        if token == PL_TERMINATOR {
+            break pos + 1;
         }
-        if pos + 5 > packet_body.len() {
-            break;
-        }
-        let offset = u16::from_be_bytes([packet_body[pos + 1], packet_body[pos + 2]]) as usize;
-        let length = u16::from_be_bytes([packet_body[pos + 3], packet_body[pos + 4]]) as usize;
+        let Some(entry) = packet_body.get(pos..pos + 5) else {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN option directory entry is truncated (MS-TDS 2.2.6.5)".into(),
+            ));
+        };
+        let offset = u16::from_be_bytes([entry[1], entry[2]]) as usize;
+        let length = u16::from_be_bytes([entry[3], entry[4]]) as usize;
+        entries.push((token, offset, length));
         pos += 5;
-        // MS-TDS 2.2.6.5: MARS option data is a single BYTE.
-        if token == 0x04 {
-            return length == 1 && packet_body.get(offset) == Some(&0x01);
+    };
+
+    // MS-TDS 2.2.6.5: VERSION MUST be the first token, and its payload is 6 bytes
+    // (UL_VERSION 4 bytes + US_SUBBUILD 2 bytes); otherwise the server MUST close.
+    let Some(&(first_token, _, first_len)) = entries.first() else {
+        return Err(ProtocolError::Protocol(
+            "PRELOGIN option directory missing required first VERSION token (MS-TDS 2.2.6.5)"
+                .into(),
+        ));
+    };
+    if first_token != PL_VERSION {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN first token must be VERSION (0x00), got 0x{first_token:02x} (MS-TDS 2.2.6.5)"
+        )));
+    }
+    if first_len != 6 {
+        return Err(ProtocolError::Protocol(format!(
+            "PRELOGIN VERSION option length must be 6, got {first_len} (MS-TDS 2.2.6.5)"
+        )));
+    }
+
+    let mut mars_requested = None;
+    for (index, &(token, offset, length)) in entries.iter().enumerate() {
+        if index > 0 && token == PL_VERSION {
+            return Err(ProtocolError::Protocol(
+                "PRELOGIN contains duplicate VERSION token (MS-TDS 2.2.6.5)".into(),
+            ));
+        }
+        let end = offset.checked_add(length).ok_or_else(|| {
+            ProtocolError::Protocol("PRELOGIN option offset + length overflow".into())
+        })?;
+        if end > packet_body.len() || (length > 0 && offset < data_start) {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN option 0x{token:02x} data range {offset}..{end} is out of bounds \
+                 for directory end {data_start} and body length {} (MS-TDS 2.2.6.5)",
+                packet_body.len()
+            )));
+        }
+        if token == PL_MARS {
+            if mars_requested.is_some() {
+                return Err(ProtocolError::Protocol(
+                    "PRELOGIN contains duplicate MARS token (MS-TDS 2.2.6.5)".into(),
+                ));
+            }
+            if length != 1 {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN MARS option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            mars_requested = Some(match packet_body[offset] {
+                0x00 => false,
+                0x01 => true,
+                other => {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN MARS option value must be 0x00 or 0x01, got 0x{other:02x} \
+                         (MS-TDS 2.2.6.5)"
+                    )));
+                }
+            });
         }
     }
-    false
+
+    Ok(mars_requested.unwrap_or(false))
 }
 
 /// Build a PreLogin response packet
@@ -2432,11 +2507,10 @@ mod tests {
         }
     }
 
-    /// The client's MARS option is read wherever a well-formed directory puts
-    /// it (MS-TDS 2.2.6.5). The parser checks bounds, not the directory's
-    /// shape: an entry that ends the body is still read, even with its data
-    /// inside the directory, and one that would read past the end reads as no
-    /// request.
+    /// Validates client PRELOGIN option directories (MS-TDS 2.2.6.5): VERSION
+    /// (6 bytes) must come first, TERMINATOR (0xFF) must end the directory, all
+    /// option data ranges must stay after the directory and within the body, and
+    /// MARS (when present) must be 1 byte of 0x00 or 0x01.
     #[test]
     fn prelogin_mars_option_is_read_up_to_the_edges_of_the_body() {
         // VERSION at 11 and MARS at 17, after two entries and the terminator.
@@ -2444,38 +2518,133 @@ mod tests {
             0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x01, 0xFF,
         ];
         let version = [16, 0, 0, 0, 0, 0];
-        for (case, body, requested) in [
+        let version_only = [0x00, 0x00, 0x06, 0x00, 0x06, 0xFF];
+        // VERSION + zero-length optional INSTOPT (offset 11, len 0) + terminator.
+        let with_empty_opt = [
+            0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x11, 0x00, 0x00, 0xFF,
+        ];
+        for (case, body, expected) in [
+            (
+                "VERSION only (no MARS)",
+                [&version_only[..], &version].concat(),
+                false,
+            ),
+            (
+                "VERSION + empty optional token",
+                [&with_empty_opt[..], &version].concat(),
+                false,
+            ),
             ("MARS on", [&directory[..], &version, &[1]].concat(), true),
             ("MARS off", [&directory[..], &version, &[0]].concat(), false),
+        ] {
+            assert_eq!(
+                parse_prelogin_mars_requested(&body).expect(case),
+                expected,
+                "{case}"
+            );
+        }
+
+        for (case, body) in [
+            ("empty body", vec![]),
+            ("terminator only (missing VERSION)", vec![0xFF]),
+            (
+                "MARS without VERSION",
+                vec![0x04, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x01],
+            ),
+            (
+                "VERSION not first",
+                vec![
+                    0x04, 0x00, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x0C, 0x00, 0x06, 0xFF, 0x01, 16, 0,
+                    0, 0, 0, 0,
+                ],
+            ),
+            (
+                "duplicate VERSION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x00, 0x00, 0x0B, 0x00, 0x06, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "VERSION length 5",
+                vec![0x00, 0x00, 0x06, 0x00, 0x05, 0xFF, 16, 0, 0, 0, 0],
+            ),
+            (
+                "VERSION length 7",
+                vec![0x00, 0x00, 0x06, 0x00, 0x07, 0xFF, 16, 0, 0, 0, 0, 0, 0],
+            ),
             (
                 "MARS length 2 running past body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 2 inside body",
-                vec![0x04, 0x00, 0x06, 0x00, 0x02, 0xFF, 0x01, 0x00],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x02, 0xFF,
+                    ][..],
+                    &version,
+                    &[0x01, 0x00],
+                ]
+                .concat(),
             ),
             (
                 "MARS length 0",
-                vec![0x04, 0x00, 0x06, 0x00, 0x00, 0xFF, 0x01],
-                false,
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x11, 0x00, 0x00, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
-                "an entry ending the body, its data inside it",
-                vec![0x04, 0x00, 0x04, 0x00, 0x01],
-                true,
+                "MARS invalid value 2",
+                [&directory[..], &version, &[2]].concat(),
+            ),
+            (
+                "duplicate MARS",
+                [
+                    &[
+                        0x00, 0x00, 0x10, 0x00, 0x06, 0x04, 0x00, 0x16, 0x00, 0x01, 0x04, 0x00,
+                        0x16, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                    &[1],
+                ]
+                .concat(),
+            ),
+            (
+                "data overlapping directory",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x04, 0x00, 0x04, 0x00, 0x01, 0xFF,
+                    ][..],
+                    &version,
+                ]
+                .concat(),
             ),
             (
                 "data offset at the end",
-                vec![0x04, 0x00, 0x05, 0x00, 0x01],
-                false,
+                [&directory[..], &version].concat(),
             ),
-            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x00], false),
-            ("an entry cut short", vec![0x04, 0x00], false),
+            ("no terminator", vec![0x00, 0x00, 0x05, 0x00, 0x06]),
+            ("an entry cut short", vec![0x00, 0x00]),
         ] {
-            assert_eq!(parse_prelogin_mars_requested(&body), requested, "{case}");
+            assert!(
+                matches!(
+                    parse_prelogin_mars_requested(&body),
+                    Err(ProtocolError::Protocol(_))
+                ),
+                "{case} must return ProtocolError"
+            );
         }
     }
 

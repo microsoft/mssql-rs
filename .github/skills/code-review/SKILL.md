@@ -536,8 +536,17 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   and benchmark harnesses that read the mock's telemetry as evidence. A binding that
   exposes that telemetry exposes the violation list with it. Read every parser the mock
   applies to peer input: an error arm that only answers, or a fallback such as
-  `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
-  message unless it records it. The message grammar is part of the rules.
+  `unwrap_or(default)` or a `bool` option parser that reads a malformed field or
+  option directory as a valid value (or a multi-packet reassembler that silently clears
+  an unfinished request when a different packet type arrives), hides a malformed
+  message unless it rejects or records it. The message grammar is part of the rules.
+- **FFI fixture wrappers and detached server telemetry can bypass wire-limit and teardown checks.**
+  When a binding or helper registers test fixtures into a mock server, ask whether it validates
+  the wire metadata limits (`B_VARCHAR` UTF-16 code-unit width including surrogate pairs, reserved
+  column-count sentinels like `0xFFFF`) before mutating state so execution cannot panic later.
+  When a test inspects mock-server telemetry after stopping the accept loop, ask whether
+  connection handlers are detached and whether the test waits (with a timeout) for every
+  connection to report transport closure before asserting `protocol_violations` is empty.
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame

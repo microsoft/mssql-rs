@@ -21,16 +21,24 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   names (closing the connection or rejecting the request as required) rather than silently falling
   back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets.
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
-  path, and never silently ignore accepted packet types.** Whenever a packet-header, frame, or
-  request-body/parameter parser rejects malformed peer input, every connection loop, pre-handshake
-  reader, mid-delay attention reader, and request dispatcher must return `Result` and propagate
-  the error rather than collapsing malformed requests into `Ok(None)`, a lookup-miss `DONE`, or
-  unconsumed bytes pinned at the head of the buffer. Similarly, never accept a request packet type
-  in the header parser without a live response or disconnect path, and reject unexpected packet
-  types in the dispatcher rather than falling into a wildcard returning `Ok(None)` that stalls
-  clients. Pin each path and unexpected packet type with a socket-level test asserting immediate
-  EOF, and test malformed request headers/parameters separately from valid lookup misses so both
-  outcomes stay distinct.
+  path, and never silently ignore accepted packet types.** Whenever a packet-header, frame,
+  PRELOGIN option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
+  `TERMINATOR`, non-overlapping in-bounds option data ranges, and exact 1-byte `0x00`/`0x01`
+  `MARS` option without duplicates), or request-body/parameter parser rejects malformed peer input,
+  every connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
+  mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
+  rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
+  unconsumed bytes pinned at the head of the buffer. Similarly, never silently discard an
+  unfinished multi-packet request when a different packet type arrives mid-message (`MS-TDS
+  2.2.1.7` requires `EOM | IGNORE` before ending an incomplete request): reject packet-type
+  changes mid-message with a `ProtocolError` on both SMP and non-SMP paths, never accept a request
+  packet type in the header parser without a live response or disconnect path, and reject
+  unexpected packet types in the dispatcher rather than falling into a wildcard returning
+  `Ok(None)` that stalls clients. Pin each path, malformed PRELOGIN directory (missing/non-first
+  `VERSION`, missing `TERMINATOR`, overlapping/out-of-bounds option data, invalid `MARS`),
+  mid-message packet-type change, and unexpected packet type with a socket-level test asserting
+  immediate EOF, and test malformed request headers/parameters separately from valid lookup misses
+  so both outcomes stay distinct.
 - **Continue in-flight packet numbering and route every cancellation exit through response
   finalization.** When a response flushes non-EOM packet(s) before a wait or delay, every exit
   that finishes that response — normal completion and an interrupting `Attention` acknowledgment
@@ -134,12 +142,16 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   maxima.** Every serialized string, column count, row-value length, and token-body length
   (`B_VARCHAR`, `US_VARCHAR`, `USHORT`, `DWORD`, `USHORTCHARBINLEN`) must convert via `try_from` /
   checked arithmetic and enforce the spec's or declared `COLMETADATA`'s maximum width (such as
-  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding) rather
-  than only the integer field's max (`u16::MAX`). Public setters whose values flow into narrow
-  wire fields must validate those limits before mutating state. Ask whether a value between the
-  declared metadata limit and the integer type's max, or a supplementary-character string whose
-  `chars().count()` fits, can still overflow its UTF-16 code-unit or byte bound, and test `max`
-  BMP, `max + 1` BMP, and supplementary characters crossing `max`.
+  8,000 bytes for bounded strings, sharing one constant between metadata and row encoding, and
+  `< 0xFFFF` column counts per `MS-TDS 2.2.7.4`) rather than only the integer field's max
+  (`u16::MAX`). Public setters — including FFI/binding registry wrappers such as
+  `mssql-mock-tds-py` — whose values flow into narrow wire fields must validate those limits
+  (returning an explicit error without mutating existing registrations) before mutating state. Ask
+  whether a value between the declared metadata limit and the integer type's max, a reserved count
+  sentinel (`0xFFFF`), or a supplementary-character string whose `chars().count()` fits, can still
+  overflow its UTF-16 code-unit or byte bound when registered through a wrapper, and test `max`
+  BMP, `max + 1` BMP, supplementary characters crossing `max`, and reserved count rejection
+  verifying non-mutation.
 - **Bound every sequential or nested length-prefixed sub-block by its own declared length.**
   Never skip a sub-block's length field with a fixed offset addition and decode from the enclosing
   slice; read the length field and slice the sub-block to `[header..header + declared_len]` with
@@ -202,10 +214,14 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   above that transformed boundary, including an oversized buffer with a wrapped length field;
   rejection must leave the unsent packet unchanged (or re-frame into conformant packets when
   multi-packet framing applies).
-- **Tests that expect success prove the client conformed.** They assert that no violation was
-  recorded (`protocol_violations.is_empty()`), not only that the client got its answer, and each
-  binding that exposes mock connection telemetry (such as `mssql-mock-tds-py`) exposes the
-  violation list too.
+- **Tests that expect success prove the client conformed — after detached handlers close.** They
+  assert that no violation was recorded (`protocol_violations.is_empty()`), not only that the
+  client got its answer, and each binding that exposes mock connection telemetry (such as
+  `mssql-mock-tds-py`) exposes the violation list too. Because `run_with_shutdown` joins only the
+  accept loop while connection handlers run detached, every test asserting final connection
+  telemetry must wait (with a timeout) until every expected connection reports
+  `is_transport_closed` (`transport_closed` in bindings) before reading `protocol_violations` or
+  final packet/header logs, so late `FIN`/EOF violations cannot escape unread.
 - Known gap: the non-MARS path records no violations yet (#989).
 
 ## Combinations, not single knobs

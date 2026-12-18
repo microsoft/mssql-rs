@@ -64,11 +64,12 @@ That list is complete once `transport_closed` is true: the mock records a
 connection's last frames, such as its FINs, after the client closes it.
 
 `register_int_rows(query, columns, rows)` registers a result of INT columns for
-`query`; it raises `ValueError` when `columns` is empty or any row's length
-differs from `columns`. These bindings otherwise do not expose the full Rust
-query-registration API. Unregistered queries receive an empty DONE response;
-the default registered queries include `SELECT 1`. See the Rust README for
-protocol limitations.
+`query`; it raises `ValueError` (leaving any prior registration unchanged) when
+`columns` is empty or has 65,535 or more entries, when any column name exceeds
+255 UTF-16 code units, or when any row's length differs from `columns`. These
+bindings otherwise do not expose the full Rust query-registration API.
+Unregistered queries receive an empty DONE response; the default registered
+queries include `SELECT 1`. See the Rust README for protocol limitations.
 
 ## TLS
 
