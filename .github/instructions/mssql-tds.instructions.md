@@ -112,17 +112,21 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   both delimited and coalesced streams, assert exact per-poll frame counts, self-wake on budget
   exhaustion, and out-of-band abort preemption between polls (plus skipped-entry budget accounting
   with zero empty writes), and falsify by removing the teardown budget guard. Keep full-duplex
-  teardown draining physical reads while any outbound write, flush, or shutdown remains pending
-  (treating peer EOF as half-close and budgeting reads per poll) so a backpressured peer cannot
-  deadlock graceful shutdown, and observe command-channel closure during active `Writing`/`Flushing`
-  states — not only `Idle` — so dropping the last sender never wedges the driver task and retains
-  the stream indefinitely. *Audit question:* can a backpressured peer filling the receive buffer
-  deadlock graceful shutdown, or can dropping the last command sender during a no-deadline pending
-  write/flush leave the driver task pending forever? *Required test shape:* run graceful shutdown
-  over a small-capacity duplex against a peer writing more than the buffer capacity before reading
-  client frames (plus budgeted drain, half-close EOF, and read-error legs), and drop the last
+  teardown draining physical reads while any outbound write, flush, or shutdown remains pending —
+  including once a graceful teardown command is already *staged* behind an active write/flush —
+  (treating peer EOF as half-close and budgeting reads per poll) so a backpressured or half-closing
+  peer cannot deadlock or abort graceful shutdown, and observe command-channel closure during active
+  `Writing`/`Flushing` states — not only `Idle` — so dropping the last sender never wedges the
+  driver task and retains the stream indefinitely. *Audit question:* can a backpressured peer
+  filling the receive buffer deadlock graceful shutdown, can peer half-close EOF while a graceful
+  shutdown is staged behind a pending write or flush abort outbound teardown, or can dropping the
+  last command sender during a no-deadline pending write/flush leave the driver task pending
+  forever? *Required test shape:* run graceful shutdown over a small-capacity duplex against a peer
+  writing more than the buffer capacity before reading client frames (plus budgeted drain,
+  half-close EOF during both active teardown and a *staged* graceful shutdown behind pending
+  `Writing` and `Flushing` with FIFO verification, and read-error legs), and drop the last
   command sender during both wedged `Writing` and wedged `Flushing` (with empty and non-empty
-  trailing queues plus a staged graceful-shutdown control), falsifying both guards independently. Test with a delay injected at each wait
+  trailing queues plus a staged graceful-shutdown control), falsifying each guard independently. Test with a delay injected at each wait
   before the response, waits inside helpers included: the total stays within the budget plus a
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the

@@ -280,11 +280,14 @@ impl SmpDriver {
         }
 
         // 2. Progress inbound reads (up to MAX_FRAMES_PER_POLL). Once a graceful
-        // shutdown starts, inline I/O stays stopped (`io.stopped = true`), while
-        // any pending outbound write/flush/shutdown continues budgeted physical
-        // read draining so a backpressured peer cannot deadlock teardown.
+        // shutdown is active or staged behind a pending write/flush, inline I/O
+        // stays stopped (`io.stopped = true`), while any pending outbound
+        // write/flush/shutdown continues budgeted physical read draining (treating
+        // peer EOF as half-close) so a backpressured or half-closing peer cannot
+        // deadlock or abort outbound teardown.
         if matches!(io.write, WriteState::ShuttingDown { .. })
             || self.pending_shutdown_done.is_some()
+            || self.has_staged_graceful_shutdown()
         {
             io.stopped = true;
             if !self.shutdown_read_eof && !matches!(io.write, WriteState::Idle) {
@@ -569,6 +572,12 @@ impl SmpDriver {
             .or_else(|| self.cmd_rx.try_recv().ok())
     }
 
+    fn has_staged_graceful_shutdown(&self) -> bool {
+        self.staged_cmds
+            .iter()
+            .any(|cmd| matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }))
+    }
+
     /// Registers `cx.waker()` on `cmd_rx` during active writes/flushes by staging
     /// up to `MAX_FRAMES_PER_POLL` queued commands per poll until `Pending` or
     /// closure, aborting immediately if all senders drop (unless a graceful
@@ -593,11 +602,7 @@ impl SmpDriver {
                     staged += 1;
                 }
                 Poll::Ready(None) => {
-                    if self
-                        .staged_cmds
-                        .iter()
-                        .any(|c| matches!(c, SmpDriverCmd::Shutdown { graceful: true, .. }))
-                    {
+                    if self.has_staged_graceful_shutdown() {
                         return LoopStep::Pending;
                     }
                     debug!(
@@ -3542,6 +3547,95 @@ mod tests {
             shut3_rx.await.unwrap(),
             Err(Error::Io(e)) if e.kind() == ErrorKind::ConnectionReset
         ));
+
+        // 4. Staged graceful Shutdown behind a pending DATA write OR pending
+        // DATA flush enters teardown-read mode so peer half-close EOF does not
+        // abort outbound DATA/FIN and FIFO order is preserved.
+        for pending_in_flush in [false, true] {
+            let (mut s, l) = ScriptedStream::new(true);
+            if pending_in_flush {
+                s.writes.extend([
+                    WriteAction::AcceptAll, // SYN
+                    WriteAction::AcceptAll, // DATA 1 writes
+                    WriteAction::AcceptAll, // DATA 2 writes
+                    WriteAction::AcceptAll, // FIN writes
+                ]);
+                s.flushes.extend([
+                    FlushAction::Ok,      // SYN flush
+                    FlushAction::Pending, // DATA 1 flush pending when Shutdown stages + peer EOF
+                    FlushAction::Ok,      // DATA 1 flush finishes
+                    FlushAction::Ok,      // DATA 2 flush
+                    FlushAction::Ok,      // FIN flush
+                ]);
+            } else {
+                s.writes.extend([
+                    WriteAction::AcceptAll, // SYN
+                    WriteAction::Pending,   // DATA 1 write pending when Shutdown stages + peer EOF
+                    WriteAction::AcceptAll, // DATA 1 finishes
+                    WriteAction::AcceptAll, // DATA 2 writes
+                    WriteAction::AcceptAll, // FIN writes
+                ]);
+            }
+            s.reads.extend([
+                ReadAction::Bytes(vec![0x01, 0x02]), // partial pre-buffered bytes before shutdown
+                ReadAction::Pending,                 // after SYN
+                ReadAction::Eof,                     // peer half-closes while DATA 1 pending
+            ]);
+            let sh = Arc::new(SmpShared::new());
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut drv = SmpDriver::new(Box::new(s), Arc::clone(&sh), rx);
+            let e = open_session(&sh, &tx, INITIAL_SMP_WINDOW);
+            assert!(drv.poll_loop(&mut cx).is_pending());
+            l.lock().unwrap().written.clear();
+
+            // Queue DATA 1 -> DATA 2 -> graceful Shutdown on a delimited stream so
+            // DATA 2 and Shutdown are staged while DATA 1 is pending.
+            let d1 = enqueue_data(&sh, &tx, &e, b"first-data", None, true).unwrap();
+            let d2 = enqueue_data(&sh, &tx, &e, b"second-data", None, true).unwrap();
+            let (stx, srx) = oneshot::channel();
+            assert!(send_cmd(
+                &sh,
+                &tx,
+                SmpDriverCmd::Shutdown {
+                    graceful: true,
+                    done_tx: stx,
+                }
+            ));
+
+            // Poll 1: DATA 1 pending (Writing or Flushing), Shutdown staged, peer
+            // sends EOF -> treated as half-close, NOT fatal!
+            assert!(drv.poll_loop(&mut cx).is_pending());
+            assert_eq!(l.lock().unwrap().abort_calls, 0);
+            assert!(!sh.is_dead());
+
+            // Poll 2: DATA 1, DATA 2, FIN, and poll_shutdown all finish in FIFO order.
+            assert!(drv.poll_loop(&mut cx).is_ready());
+            d1.await.unwrap().unwrap();
+            d2.await.unwrap().unwrap();
+            srx.await.unwrap().unwrap();
+            let guard = l.lock().unwrap();
+            assert_eq!(guard.abort_calls, 0);
+            assert_eq!(guard.shutdown_calls, 1);
+            let frames = decode_all_frames(&guard.written);
+            assert_eq!(frames.len(), 3);
+            assert_eq!(
+                (
+                    frames[0].0.flags,
+                    frames[0].0.seqnum,
+                    frames[0].1.as_slice()
+                ),
+                (SmpFlags::Data, 1, b"first-data".as_slice())
+            );
+            assert_eq!(
+                (
+                    frames[1].0.flags,
+                    frames[1].0.seqnum,
+                    frames[1].1.as_slice()
+                ),
+                (SmpFlags::Data, 2, b"second-data".as_slice())
+            );
+            assert_eq!((frames[2].0.flags, frames[2].0.seqnum), (SmpFlags::Fin, 2));
+        }
     }
 
     /// Dropping the last command sender during a wedged `Writing` or `Flushing`
