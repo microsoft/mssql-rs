@@ -62,10 +62,21 @@ if [ "$USER_READY" != true ]; then
 fi
 echo -e "${GREEN}✓ Test user ready${NC}"
 
-# Add MSSQLSvc SPNs to SQL$ computer account
+# Keep only the TCP SPN so a client that drops the port cannot authenticate.
 echo -e "${YELLOW}Registering SQL Server SPNs...${NC}"
-docker exec samba-dc samba-tool spn add MSSQLSvc/sql.example.local SQL$ 2>/dev/null || echo "SPN exists"
-docker exec samba-dc samba-tool spn add MSSQLSvc/sql.example.local:1433 SQL$ 2>/dev/null || echo "SPN exists"
+SPNS="$(docker exec samba-dc samba-tool spn list 'SQL$')"
+if grep -qiE '^[[:space:]]*MSSQLSvc/sql\.example\.local$' <<< "$SPNS"; then
+    docker exec samba-dc samba-tool spn delete MSSQLSvc/sql.example.local 'SQL$'
+fi
+if ! grep -qiE '^[[:space:]]*MSSQLSvc/sql\.example\.local:1433$' <<< "$SPNS"; then
+    docker exec samba-dc samba-tool spn add MSSQLSvc/sql.example.local:1433 'SQL$'
+fi
+SPNS="$(docker exec samba-dc samba-tool spn list 'SQL$')"
+if grep -qiE '^[[:space:]]*MSSQLSvc/sql\.example\.local$' <<< "$SPNS" ||
+   ! grep -qiE '^[[:space:]]*MSSQLSvc/sql\.example\.local:1433$' <<< "$SPNS"; then
+    echo "ERROR: Expected only the port-qualified SQL Server SPN"
+    exit 1
+fi
 echo -e "${GREEN}✓ SPNs registered${NC}"
 
 # Export keytab from Samba AD
@@ -73,7 +84,6 @@ echo -e "${YELLOW}Exporting keytab from AD...${NC}"
 docker exec samba-dc bash -c '
     rm -f /tmp/mssql.keytab
     samba-tool domain exportkeytab /tmp/mssql.keytab --principal=SQL\$@EXAMPLE.LOCAL
-    samba-tool domain exportkeytab /tmp/mssql.keytab --principal=MSSQLSvc/sql.example.local@EXAMPLE.LOCAL
     samba-tool domain exportkeytab /tmp/mssql.keytab --principal=MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL
     samba-tool domain exportkeytab /tmp/mssql.keytab --principal=host/sql.example.local@EXAMPLE.LOCAL
 '

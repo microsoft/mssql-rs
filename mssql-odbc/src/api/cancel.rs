@@ -169,80 +169,136 @@ mod tests {
         }
     }
 
+    /// After the close, the result metadata readers report what msodbcsql 18.6.2.1
+    /// does for an unprepared statement (`HY007`, and `07005` for
+    /// `SQLDescribeCol`); a prepared one keeps `HY010` until this driver
+    /// describes it from the server (AB#52131).
     #[test]
     fn idle_cancel_closes_cursor_and_releases_connection_like_free_stmt() {
         use crate::api::odbc_types::*;
         use mssql_mock_tds::{ColumnDefinition, ColumnValue, QueryResponse, Row, SqlDataType};
 
-        for cancel in [false, true] {
-            for fetched in [0, 1, 3] {
-                let mut h = TestHandles::with_env_dbc_stmt();
-                let other = h.alloc_extra_stmt();
-                let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-                let dbc = stmt.parent_dbc();
-                let rows = (1..=3)
-                    .map(|n| Row::new(vec![ColumnValue::Int(n)]))
-                    .collect();
-                let _server = crate::test_support::connect_mock_server(
-                    dbc,
-                    "SELECT 1",
-                    QueryResponse::new(vec![ColumnDefinition::new("", SqlDataType::Int)], rows),
-                );
-                let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
-                let exec = |handle| unsafe {
-                    crate::api::SQLExecDirectW(
-                        handle,
-                        sql.as_ptr(),
-                        i32::try_from(sql.len()).unwrap(),
-                    )
-                };
-                assert_eq!(SQL_SUCCESS, exec(h.stmt));
-                for _ in 0..fetched {
-                    assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
-                }
-                if fetched < 3 {
-                    assert_eq!(SQL_ERROR, exec(other));
-                    assert_eq!(
-                        dbc.inner.lock().unwrap().wire.statement_owner(),
-                        Some(h.stmt)
+        for prepared in [false, true] {
+            for cancel in [false, true] {
+                for fetched in [0, 1, 3] {
+                    let mut h = TestHandles::with_env_dbc_stmt();
+                    let other = h.alloc_extra_stmt();
+                    let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+                    let dbc = stmt.parent_dbc();
+                    let rows = (1..=3)
+                        .map(|n| Row::new(vec![ColumnValue::Int(n)]))
+                        .collect();
+                    let _server = crate::test_support::connect_mock_server(
+                        dbc,
+                        "SELECT 1",
+                        QueryResponse::new(vec![ColumnDefinition::new("", SqlDataType::Int)], rows),
                     );
-                } else {
-                    assert_eq!(SQL_NO_DATA, unsafe { crate::api::SQLFetch(h.stmt) });
-                }
+                    let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+                    let sql_len = i32::try_from(sql.len()).unwrap();
+                    let exec = |handle| unsafe {
+                        crate::api::SQLExecDirectW(handle, sql.as_ptr(), sql_len)
+                    };
+                    let run = || {
+                        if prepared {
+                            unsafe { crate::api::SQLExecute(h.stmt) }
+                        } else {
+                            exec(h.stmt)
+                        }
+                    };
+                    if prepared {
+                        assert_eq!(SQL_SUCCESS, unsafe {
+                            crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), sql_len)
+                        });
+                    }
+                    assert_eq!(SQL_SUCCESS, run());
+                    for _ in 0..fetched {
+                        assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(h.stmt) });
+                    }
+                    if fetched < 3 {
+                        assert_eq!(SQL_ERROR, exec(other));
+                        assert_eq!(
+                            dbc.inner.lock().unwrap().wire.statement_owner(),
+                            Some(h.stmt)
+                        );
+                    } else {
+                        assert_eq!(SQL_NO_DATA, unsafe { crate::api::SQLFetch(h.stmt) });
+                    }
 
-                if cancel {
-                    assert_eq!(SQL_SUCCESS_WITH_INFO, unsafe {
-                        crate::api::SQLCancel(h.stmt)
+                    if cancel {
+                        assert_eq!(SQL_SUCCESS_WITH_INFO, unsafe {
+                            crate::api::SQLCancel(h.stmt)
+                        });
+                        assert_eq!(
+                            stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                            *b"01S05"
+                        );
+                    } else {
+                        assert_eq!(SQL_SUCCESS, unsafe {
+                            crate::api::SQLFreeStmt(h.stmt, SQL_CLOSE)
+                        });
+                    }
+                    assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
+                    let only_state = || {
+                        let state = stmt.inner.lock().unwrap();
+                        let [record] = state.diag_records.as_slice() else {
+                            panic!("expected one record: {:?}", state.diag_records);
+                        };
+                        record.sql_state
+                    };
+                    let (not_prepared, not_cursor) = if prepared {
+                        (*b"HY010", *b"HY010")
+                    } else {
+                        (*b"HY007", *b"07005")
+                    };
+                    let mut columns = -1;
+                    assert_eq!(SQL_ERROR, unsafe {
+                        crate::api::SQLNumResultCols(h.stmt, &mut columns)
                     });
-                    assert_eq!(
-                        stmt.inner.lock().unwrap().diag_records[0].sql_state,
-                        *b"01S05"
-                    );
-                } else {
+                    assert_eq!(columns, -1);
+                    assert_eq!(only_state(), not_prepared);
+                    let mut data_type = 0;
+                    assert_eq!(SQL_ERROR, unsafe {
+                        crate::api::SQLDescribeColW(
+                            h.stmt,
+                            1,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut data_type,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        )
+                    });
+                    assert_eq!(only_state(), not_cursor);
+                    let mut count = -1;
+                    assert_eq!(SQL_ERROR, unsafe {
+                        crate::api::SQLColAttributeW(
+                            h.stmt,
+                            0,
+                            SQL_DESC_COUNT,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut count,
+                        )
+                    });
+                    assert_eq!(count, -1);
+                    assert_eq!(only_state(), not_prepared);
+                    assert_eq!(SQL_ERROR, unsafe { crate::api::SQLFetch(h.stmt) });
+                    assert_eq!(only_state(), *b"24000");
+                    assert_eq!(SQL_SUCCESS, exec(other));
+                    assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(other) });
                     assert_eq!(SQL_SUCCESS, unsafe {
-                        crate::api::SQLFreeStmt(h.stmt, SQL_CLOSE)
+                        crate::api::SQLFreeStmt(other, SQL_CLOSE)
                     });
+                    assert_eq!(SQL_SUCCESS, run());
+                    columns = -1;
+                    assert_eq!(SQL_SUCCESS, unsafe {
+                        crate::api::SQLNumResultCols(h.stmt, &mut columns)
+                    });
+                    assert_eq!(columns, 1);
                 }
-                assert!(dbc.inner.lock().unwrap().wire.statement_owner().is_none());
-                let mut columns = -1;
-                assert_eq!(SQL_ERROR, unsafe {
-                    crate::api::SQLNumResultCols(h.stmt, &mut columns)
-                });
-                assert_eq!(
-                    stmt.inner.lock().unwrap().diag_records[0].sql_state,
-                    *b"HY010"
-                );
-                assert_eq!(SQL_ERROR, unsafe { crate::api::SQLFetch(h.stmt) });
-                assert_eq!(
-                    stmt.inner.lock().unwrap().diag_records[0].sql_state,
-                    *b"24000"
-                );
-                assert_eq!(SQL_SUCCESS, exec(other));
-                assert_eq!(SQL_SUCCESS, unsafe { crate::api::SQLFetch(other) });
-                assert_eq!(SQL_SUCCESS, unsafe {
-                    crate::api::SQLFreeStmt(other, SQL_CLOSE)
-                });
-                assert_eq!(SQL_SUCCESS, exec(h.stmt));
             }
         }
     }
@@ -1435,11 +1491,9 @@ mod tests {
         cancel_blocked_then(h, execute, || {});
     }
 
-    fn cancel_blocked_then(
-        h: &TestHandles,
-        execute: impl FnOnce(SqlHandle) -> SqlReturn + Send,
-        before_reuse: impl FnOnce(),
-    ) {
+    /// Runs `execute` on a worker, cancels it once its request is in flight and
+    /// checks it unwound with `HY008` and released a live connection.
+    fn cancel_in_flight(h: &TestHandles, execute: impl FnOnce(SqlHandle) -> SqlReturn + Send) {
         use std::time::{Duration, Instant};
         let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
         let raw = h.stmt as usize;
@@ -1476,6 +1530,75 @@ mod tests {
             assert!(state.wire.owner().is_none());
             assert!(!state.wire.client().unwrap().is_connection_dead());
         }
+    }
+
+    /// An active cancel leaves no result, so the metadata readers answer as
+    /// after a close: msodbcsql 18.6.2.1 reports `HY007` for an unprepared
+    /// statement, measured without a Driver Manager.
+    #[test]
+    fn active_cancel_leaves_metadata_readers_without_a_result() {
+        use crate::api::odbc_types::*;
+        use mssql_mock_tds::QueryResponse;
+        use std::time::Duration;
+
+        for prepared in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            let slow = "WAITFOR DELAY '00:00:08'; SELECT 2";
+            let server = crate::test_support::connect_mock_server(
+                dbc,
+                slow,
+                QueryResponse::select_one().with_delay(Duration::from_secs(8)),
+            );
+            server.register_query("SELECT 1", QueryResponse::select_one());
+            let sql: Vec<u16> = slow.encode_utf16().collect();
+            let sql_len = i32::try_from(sql.len()).unwrap();
+            if prepared {
+                assert_eq!(SQL_SUCCESS, unsafe {
+                    crate::api::SQLPrepareW(h.stmt, sql.as_ptr(), sql_len)
+                });
+            }
+            cancel_in_flight(&h, |raw| unsafe {
+                if prepared {
+                    crate::api::SQLExecute(raw)
+                } else {
+                    crate::api::SQLExecDirectW(raw, sql.as_ptr(), sql_len)
+                }
+            });
+            let expected = if prepared { *b"HY010" } else { *b"HY007" };
+            let mut columns = -1;
+            assert_eq!(SQL_ERROR, unsafe {
+                crate::api::SQLNumResultCols(h.stmt, &mut columns)
+            });
+            assert_eq!(columns, -1);
+            assert_eq!(
+                stmt.inner.lock().unwrap().diag_records[0].sql_state,
+                expected,
+                "prepared={prepared}"
+            );
+            let reuse: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLExecDirectW(
+                    h.stmt,
+                    reuse.as_ptr(),
+                    i32::try_from(reuse.len()).unwrap(),
+                )
+            });
+            assert_eq!(SQL_SUCCESS, unsafe {
+                crate::api::SQLNumResultCols(h.stmt, &mut columns)
+            });
+            assert_eq!(columns, 1);
+        }
+    }
+
+    fn cancel_blocked_then(
+        h: &TestHandles,
+        execute: impl FnOnce(SqlHandle) -> SqlReturn + Send,
+        before_reuse: impl FnOnce(),
+    ) {
+        cancel_in_flight(h, execute);
+        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert_eq!(SQL_SUCCESS_WITH_INFO, unsafe {
             crate::api::SQLCancel(h.stmt)
         });

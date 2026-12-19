@@ -135,16 +135,17 @@ pub(super) fn next_stop(dae: &mut DaeState, run: &mut Vec<SqlType>) -> Stop {
                         Stop::OpenCell
                     };
                 }
-                let value = match unsafe { bound_tvp_cell_to_value(&binding) } {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return failed(ParamBuildError::TvpCellConversion {
-                            row: row_index,
-                            column: column_index,
-                            diagnostic: error.diag(),
-                        });
-                    }
-                };
+                let value =
+                    match unsafe { bound_tvp_cell_to_value(&binding, param.client_encoding) } {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return failed(ParamBuildError::TvpCellConversion {
+                                row: row_index,
+                                column: column_index,
+                                diagnostic: error.diag(),
+                            });
+                        }
+                    };
                 let large = is_large(&value);
                 run.push(value);
                 dae.advance();
@@ -296,39 +297,38 @@ pub(super) fn close_collected_cell(
     statement_handle: SqlHandle,
     value_ptr_ptr: *mut SqlPointer,
 ) -> SqlReturn {
-    let converted =
-        {
-            let Ok(mut stmt_state) = stmt.inner.lock() else {
-                error!("SQLParamData: stmt mutex poisoned closing a TVP cell");
-                return SQL_ERROR;
-            };
-            let Some(dae) = stmt_state.dae.as_mut() else {
-                error!("SQLParamData: DAE sequence vanished closing a TVP cell");
-                return SQL_ERROR;
-            };
-            let Some((
-                DaeTarget::TvpCell {
-                    tvp_index,
-                    row_index,
-                    column_index,
-                },
-                binding,
-            )) = dae
-                .current_param()
-                .map(|param| (param.target, param.binding))
-            else {
-                drop(stmt_state);
-                return abort_internal(
-                    dbc,
-                    stmt,
-                    statement_handle,
-                    "the open data-at-execution token is not a TVP cell",
-                );
-            };
-            // A trailing partial SQL_C_WCHAR unit is floored here exactly as the
-            // collected-table path does.
-            let bytes = std::mem::take(&mut dae.progress.buffer);
-            let converted = buffered_tvp_cell_to_value(&binding, &bytes, dae.progress.is_null)
+    let converted = {
+        let Ok(mut stmt_state) = stmt.inner.lock() else {
+            error!("SQLParamData: stmt mutex poisoned closing a TVP cell");
+            return SQL_ERROR;
+        };
+        let Some(dae) = stmt_state.dae.as_mut() else {
+            error!("SQLParamData: DAE sequence vanished closing a TVP cell");
+            return SQL_ERROR;
+        };
+        let Some((
+            DaeTarget::TvpCell {
+                tvp_index,
+                row_index,
+                column_index,
+            },
+            binding,
+            client_encoding,
+        )) = dae
+            .current_param()
+            .map(|param| (param.target, param.binding, param.client_encoding))
+        else {
+            drop(stmt_state);
+            return abort_internal(
+                dbc,
+                stmt,
+                statement_handle,
+                "the open data-at-execution token is not a TVP cell",
+            );
+        };
+        let mut bytes = std::mem::take(&mut dae.progress.buffer);
+        let converted =
+            buffered_tvp_cell_to_value(&binding, &mut bytes, dae.progress.is_null, client_encoding)
                 .map_err(|error| ParamRowBuildError::Conversion {
                     parameter: tvp_index + 1,
                     source: ParamBuildError::TvpCellConversion {
@@ -337,11 +337,11 @@ pub(super) fn close_collected_cell(
                         diagnostic: error.diag(),
                     },
                 });
-            if converted.is_ok() {
-                dae.advance();
-            }
-            converted
-        };
+        if converted.is_ok() {
+            dae.advance();
+        }
+        converted
+    };
     match converted {
         Ok(value) => drive_streaming(dbc, stmt, statement_handle, value_ptr_ptr, vec![value]),
         Err(error) => abort_with_row_error(dbc, stmt, statement_handle, &error),

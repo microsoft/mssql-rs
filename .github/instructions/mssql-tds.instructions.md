@@ -15,6 +15,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Follow module layout: `foo.rs` declares `pub mod` items; implementations live under `foo/`.
 - Prefix core public types with `Tds` (`TdsClient`, `TdsTransport`, `TdsResult`, etc.); default new
   internal helpers to `pub(crate)`.
+- Encapsulate protocol state-machine internals: keep transition, sequence/window accounting, and
+  queue fields private and expose only minimal read-only `&self` accessors needed by callers so
+  external code cannot bypass validated transitions (inline `#[cfg(test)]` modules can inspect
+  private fields directly without widening visibility).
 
 ## Wire Correctness & Spec Discipline
 
@@ -27,8 +31,29 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   ([`spec-cited-comments`](../skills/spec-cited-comments/SKILL.md)).
 - Keep endianness explicit (`byteorder` / `*_le` / `*_be`). TDS is predominantly little-endian,
   while packet-header `Length`/`SPID` and `PRELOGIN` offsets/lengths are big-endian.
+- Validate the outer `Length` field of every length-prefixed token or sub-block — and each inner
+  fixed-size field's length prefix — *before* consuming payload bytes (never call an unbounded
+  `read_*_varbyte` helper before checking the length prefix) so a malformed outer or inner length
+  cannot read into the next token, leave trailing bytes unparsed, or stall on network I/O. Test
+  malformed outer lengths (`0`, short, `expected - 1`, `expected + 1`) paired with valid inner
+  bytes and a trailing sentinel byte (asserting a protocol error with zero payload bytes
+  over-read), malformed inner field lengths whose sum still equals the valid outer length, and a
+  valid outer length paired with an oversized inner length (`expected + 1` with a trailing
+  sentinel and `u8::MAX` with no extra bytes) asserting `ProtocolError` with the payload and
+  trailing sentinel left unread.
 - Remember packet flush boundaries: `PacketWriter` buffers until `max_payload_size` overflow or
   `finalize()`; trace failure/cancellation blast radius both before and after a wire flush.
+- Keep fallible protocol state transitions atomic: validate inputs and construct any fallible wire
+  header or length encoding *before* advancing sequence numbers, credit/window watermarks, or
+  rate-accounting fields so a rejected call leaves the state machine intact. Test each error exit
+  of a mutating transition by asserting that accounting state is unchanged and that the next valid
+  transition emits the unskipped sequence and owed credit.
+- Preserve relational constructor invariants across asymmetric clamping: when a configuration type
+  holds coupled bounds with different upper limits (such as a fixed `base == max` range where
+  `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
+  into an adaptive range. Preserve the fixed invariant in both the constructor and normalizer, and
+  test constructor + normalizer against hand-computed literals at `below_min`, `min`, `max_base`,
+  `max_base + 1`, and `u32::MAX` (plus an end-to-end consumer with a non-empty budget/pool).
 
 ## Errors, Async & Performance
 
@@ -39,11 +64,19 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   server-side transaction is released through one RAII guard or one release path covering each
   `?`, early `return`, `break`, drop or cancellation at an `.await`, and timeout. For a server-side
   state change (BEGIN, SET, INSERT BULK), arm the guard *before* sending, disarm it only when the
-  server confirms, and retire the session or connection when it drops still armed. Reset
+  server confirms, and retire the session or connection when it drops still armed. When an async
+  send or operation reconciles side effects that a callee may already have committed before
+  yielding `Pending` (such as an atomic frame commit, end-of-message boundary, sequence counter, or
+  reset dispatch), perform that reconciliation through an RAII drop guard armed before the `.await`
+  so an external future drop leaves every state field and transport hook accurate even without a
+  caller-side detach step. Reset
   per-request state at entry, and test the reset by crossing each way the previous request ended
   with the next request's entry. Test the release with an exit-kind matrix — success, a server
   error after the final DONE, an early server error, a client failure after admission but before
   the send, drop at each await, and timeout — each row asserting a sibling sees the state free.
+  For post-`.await` commit reconciliation, test external future drop (poll to `Pending`, then drop
+  the future) both before and after commit across non-final, final, header-only, and abort/ignore
+  sends, plus direct owner drop without detaching.
 - Charge every wait to one deadline. Derive one absolute deadline when an operation starts, from
   the caller's deadline or the operation's own timeout, and charge every await to it: admission,
   lock or barrier waits, the send and the response drain. A `timeout(budget, …)` whose budget is
@@ -56,6 +89,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the
   first attempt, between attempts or during the last one. Assert the error and admission count.
+  Non-blocking or inline fast paths that accept an `Option<Instant>` deadline only to forward it
+  on `Pending` must still reject an already-expired deadline (`Instant::now() >= deadline`) before
+  reserving credit, advancing sequence accounting, or writing to an immediately-ready stream.
+  *Audit question:* does every fast path accepting a deadline check expiration before mutating
+  state or emitting wire bytes when the stream completes synchronously? *Required test shape:* call
+  the fast path on an immediately-ready stream with an already-expired deadline, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify by deleting the deadline guard.
+- Serialize paired per-entity flags and shared aggregate counters. Updating a per-entity atomic
+  flag and a shared connection-wide counter (or packed count+epoch word) in separate unsynchronized
+  steps lets a concurrent clear or opposing toggle interleave between them, underflowing the count
+  or letting both callers miss a last-exit wake. Keep an `Acquire` atomic load fast path for
+  unchanged steady-state calls if needed, serialize actual transitions under a per-entity mutex,
+  and update the shared counter before publishing the flag (`Release`). *Audit question:* can a
+  concurrent clear or opposing toggle observe a flipped per-entity flag before its paired shared
+  counter update completes, leaving an idle final state with no caller observing the exit?
+  *Required test shape:* deterministically pause between transition steps while a second thread
+  clears or toggles, assert serialization, exact flag/count agreement, and that the exiting caller
+  reports the last-exit transition, and falsify by removing the lock. Whenever a lock-free
+  fast-path pre-check or try-lock is paired with an under-lock recheck or post-fence retry, also
+  test the pre-lock/pre-retry race window with a deterministic `#[cfg(test)]` hook that applies
+  the competing transition (clear, duplicate toggle, death, or unlock) before the lock or retry is
+  acquired, assert exact state/accounting/error outcomes, and falsify by deleting the under-lock
+  recheck or post-fence retry (and its flag reset).
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle or session captured before it. Install
@@ -66,18 +123,58 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
   test scaffolding into the default public API.
 - Follow hot-path borrowing/zero-copy rules in [copilot-instructions.md](../copilot-instructions.md#performance-and-data-movement).
-- Enforce compile-time field exhaustiveness on every `reset_*` / `clear_*` method of a pooled or
-  reused struct — and recursively on every nested helper it delegates to — using `*self = Self::new()`,
-  a full struct-literal overwrite, or `let Self { ... } = self;` destructuring rather than manual
-  `self.field = ...` lists that silently miss newly added fields.
+- Enforce compile-time field exhaustiveness on every `reset` / `reset_*` / `clear` / `clear_*`
+  method of a pooled or reused struct — and recursively on every nested helper it delegates to —
+  using `*self = Self::new()`, a full struct-literal overwrite, or `let Self { ... } = self;`
+  destructuring rather than manual `self.field = ...` lists that silently miss newly added fields.
+  When carrying or adding any `clear*`/`reset*` helper, sweep every touched `clear*`/`reset*`
+  method in the diff for exhaustiveness before pushing.
 
 ## Testing & Validation
 
+- For a stream wrapper used during TLS setup, which handshake entry points install it, and
+  which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
+  than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
+  test for both byte streams and message-delimited streams, and rerun it on the combined head
+  after merging a change to the stream trait.
+- For a buffering read wrapper, can an empty destination trigger a refill? Poll it with an idle,
+  open source and require immediate success for an empty destination and `Pending` for a nonempty one.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).
+- Pin every dark-launched protocol classifier or default-no-op trait hook in the commit that
+  introduces it: pair a flag-matrix unit test with a counting or recording test implementation of
+  the trait, and falsify it by dropping each bit from the classifier mask. Do not let a no-op
+  default trait body leave the dispatch path unexercised until a later PR.
+- When a refactor introduces a new transport or mode branch alongside an existing live path (such
+  as atomic packet sends alongside byte-stream sends), pin every live-path mutation in unit tests
+  too — including buffer/cursor restoration on pre-send early returns and committed-state
+  advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- When tightening a shared authentication fixture, enumerate its existing consumers, including
+  ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
+  registered principal and retain wrong-target rejection; token-only tests do not cover login.
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config
   `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` pass before workspace `cargo bclippy`),
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).
+- In a dark-launched (`#[allow(dead_code)]`) protocol module or multi-state machine, unit-test
+  every `pub(crate)` / `test-util` helper and every intermediate-state bookkeeping update (such as
+  sequence/window tracking across multiple ignored frames and accepted control packets during
+  closing states) in the PR that introduces it, falsified by dropping each bookkeeping line and
+  mutating comparison boundaries. When a resource-refund or cleanup helper is called at multiple
+  state-transition sites, deleting an earlier call site can be masked by a later close, drain, or
+  `Drop` fallback — ask whether deleting each individual call site fails a test immediately after
+  that transition, test both empty-queue and non-empty-queue preconditions, and falsify every call
+  site independently. When an adaptive transition also updates derived limits (such as a byte
+  budget or ACK threshold alongside a grown window), exercise it at maximum frame size across the
+  full new limit — not only small payloads that stay under the base limit — and falsify by
+  dropping each derived-field update.
+- Enforce identical lifecycle guards on every wait, park, or eligibility predicate paired with a
+  lifecycle-gated action: if an action predicate rejects closing or terminal states, a paired
+  wait/park predicate that omits those guards lets a caller wake once on close or peer
+  termination and park indefinitely. *Audit question:* does every readiness or wait predicate
+  return `false` in every closing and terminal state where its paired action can never succeed?
+  *Required test shape:* drive a baseline eligible/spent session through real local-first and
+  peer-first close transitions, assert both predicates return `false` in every non-open state,
+  and falsify by dropping each lifecycle guard independently.

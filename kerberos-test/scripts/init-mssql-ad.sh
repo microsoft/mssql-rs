@@ -114,7 +114,6 @@ echo "$ADMIN_PASSWORD" | adcli add-service \
     --domain-controller=$DC_HOST \
     --login-user=Administrator \
     --stdin-password \
-    --service-name=MSSQLSvc/$SQL_HOSTNAME.example.local \
     --service-name=MSSQLSvc/$SQL_HOSTNAME.example.local:1433 \
     --computer-name=SQL 2>&1 || echo "SPNs may already exist"
 

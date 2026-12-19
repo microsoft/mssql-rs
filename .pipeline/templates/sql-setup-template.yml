@@ -267,6 +267,7 @@ steps:
       exit 0
     displayName: "Update CA certificates on the client"
 
+# No current validation job selects this branch. Retained for hosted SQL rollback.
 - ${{ if eq(parameters.buildTarget, 'MacOS') }}:
   - template: macos-docker-steps.yml
 

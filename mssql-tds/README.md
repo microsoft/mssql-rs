@@ -62,6 +62,11 @@ before connecting; certificate validation remains enabled.
 cancellation, and other per-command settings. Use `advance()` for subsequent
 results in a batch. See the [API reference](https://docs.rs/mssql-tds).
 
+For a streaming PLP column, `read_active_plp_chunk` and
+`try_read_active_plp_chunk` take an initialized byte slice. Their `_into`
+variants append to a `tokio::io::ReadBuf`, which can wrap uninitialized
+storage. `PlpChunk::read` counts only the bytes added by this call.
+
 `command_is_busy()` includes unfinished streamed parameter writes, unlike
 `has_open_batch()`. Draining results with `close_query()` does not complete such
 a write; finish its parameters or cancel it before issuing another command.
@@ -89,6 +94,13 @@ Set `default-features = false` to omit integrated authentication and use
 `native-tls` on all platforms. Individual auth and TLS features can be enabled
 separately. Linux builds require OpenSSL development libraries; Unix integrated
 authentication loads GSSAPI at runtime.
+
+For Unix Kerberos over TCP, the generated service principal is
+`MSSQLSvc/<hostname>:<port>` after hostname canonicalization. The port is
+preserved when importing the name into GSSAPI. Explicit `server_spn` values
+support `service/host:port`, `service/host:port@REALM`, and GSSAPI's
+`service@host:port` form. Port and instance suffixes are retained; there is no
+automatic retry with a portless principal.
 
 `azure-authentication` adds the Azure SDK and its dependencies, so it is opt-in.
 Enabling it registers nothing and starts no authentication: the application

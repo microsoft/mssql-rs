@@ -1147,26 +1147,26 @@ def test_crate_templates_resolve_in_self_repository():
             "Windows_x64",
             "Windows",
             "x64",
-            ["3.10", "3.11", "3.12", "3.13", "3.14"],
+            ["3.11", "3.12", "3.13", "3.14"],
         ),
         ("Windows_ARM64", "Windows", "arm64", ["3.11", "3.12", "3.13", "3.14"]),
         (
             "Linux_x64",
             "Linux",
             "x64",
-            ["3.10", "3.11", "3.12", "3.13", "3.14"],
+            ["3.11", "3.12", "3.13", "3.14"],
         ),
         (
             "Linux_ARM64",
             "Linux",
             "arm64",
-            ["3.10", "3.11", "3.12", "3.13", "3.14"],
+            ["3.11", "3.12", "3.13", "3.14"],
         ),
         (
             "MacOS_universal2",
             "MacOS",
             "universal2",
-            ["3.10", "3.11", "3.12", "3.13", "3.14"],
+            ["3.11", "3.12", "3.13", "3.14"],
         ),
     ],
 )
@@ -1246,7 +1246,7 @@ def _wheel_requires_python_floor() -> str:
     """The minimum Python version the released wheel declares support for,
     read from verify-python-wheels.ps1's Requires-Python assertion - the
     canonical source the release gate enforces. Since the wheel is a single
-    stable-ABI (cp310-abi3) build, there is no per-version tag list to track
+    stable-ABI (cp311-abi3) build, there is no per-version tag list to track
     anymore; the floor is the one canonical constraint left to drift-check
     the install-test matrix against."""
     ps1 = _VERIFY_WHEELS_SCRIPT.read_text(encoding="utf-8")
@@ -1258,8 +1258,8 @@ def _wheel_requires_python_floor() -> str:
 def test_windows_and_macos_install_matrix_tracks_release_python_tags() -> None:
     """Guards the same class of drift the Linux fix in 9ed77aa7 closed: unlike
     the Linux script, Windows/macOS install coverage is driven by this
-    template's own `pythonVersions` default (and the Windows ARM64 override in
-    stages.yml), neither of which was cross-checked against the canonical
+    template's own `pythonVersions` default (which Windows ARM64 must not
+    override in stages.yml), and was not cross-checked against the canonical
     Requires-Python floor in verify-python-wheels.ps1."""
     floor = _wheel_requires_python_floor()
 
@@ -1287,10 +1287,9 @@ def test_windows_and_macos_install_matrix_tracks_release_python_tags() -> None:
     build = next(stage for stage in pipeline["stages"] if stage["stage"] == "Build")
     jobs = {job["job"]: job for job in build["jobs"] if "job" in job}
 
-    # win_arm64 excludes the floor version today (limited hosted-agent
-    # support for it, per the comment in stages.yml), nothing else. Official
-    # wheels are install-tested in the job that repacks them after signing.
-    expected_arm64_versions = set(default_versions) - {floor}
+    # win_arm64 uses the shared defaults; an override here would let its
+    # matrix drift from the floor unnoticed. Official wheels are install-tested
+    # in the job that repacks them after signing.
     for job_name, template_name in (
         ("Windows_ARM64", "build-python-wheels-template.yml"),
         ("Windows_ARM64_Finalize", "test-python-wheel-installs-template.yml"),
@@ -1300,7 +1299,7 @@ def test_windows_and_macos_install_matrix_tracks_release_python_tags() -> None:
             for step in jobs[job_name]["steps"]
             if step.get("template") == f"/.pipeline/templates/{template_name}"
         )
-        assert set(step["parameters"]["pythonVersions"]) == expected_arm64_versions
+        assert "pythonVersions" not in step["parameters"]
 
     repack = next(
         step
@@ -1308,7 +1307,7 @@ def test_windows_and_macos_install_matrix_tracks_release_python_tags() -> None:
         if step.get("template") == _SIGN_WINDOWS_WHEELS_REF
     )
     assert repack["parameters"]["phase"] == "repack"
-    assert repack["parameters"]["pythonVersion"] in expected_arm64_versions
+    assert repack["parameters"]["pythonVersion"] in default_versions
 
 
 def _build_jobs(**overrides) -> dict[str, dict]:
@@ -1694,7 +1693,7 @@ requires = ["maturin>=1.0,<2.0"]
 [project]
 name = "mssql-python-rs"
 version = "0.3.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [project.urls]
 Source = "https://github.com/microsoft/mssql-rs"
@@ -1805,9 +1804,9 @@ def test_stamp_requires_exactly_one_project_version(
 
 _TWINE_UPLOAD = _ROOT / ".pipeline" / "scripts" / "twine-upload.ps1"
 _WHEELS = (
-    "mssql_python_rs-1.0.0.dev1-cp310-abi3-win_amd64.whl",
-    "mssql_python_rs-1.0.0.dev1-cp310-abi3-manylinux_2_34_x86_64.whl",
-    "mssql_python_rs-1.0.0.dev1-cp310-abi3-macosx_15_0_universal2.whl",
+    "mssql_python_rs-1.0.0.dev1-cp311-abi3-win_amd64.whl",
+    "mssql_python_rs-1.0.0.dev1-cp311-abi3-manylinux_2_34_x86_64.whl",
+    "mssql_python_rs-1.0.0.dev1-cp311-abi3-macosx_15_0_universal2.whl",
 )
 
 

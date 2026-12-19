@@ -129,6 +129,37 @@ pub fn serialized_value_wire_bytes(
 /// path it was written to avoid.
 pub const CAPTURE_PACKET_SIZE: u32 = 4096;
 
+/// Captures a complete positional RPC parameter, including TVP metadata and
+/// rows, through the production serializer with packet headers removed.
+pub fn serialized_rpc_parameter_wire_bytes(
+    parameter: &crate::message::parameters::rpc_parameters::RpcParameter,
+    collation: &crate::token::tokens::SqlCollation,
+) -> TdsResult<Vec<u8>> {
+    use crate::datatypes::encoder::GenericEncoder;
+    use crate::io::packet_writer::{PacketWriter, TdsPacketWriter};
+    use crate::message::messages::PacketType;
+
+    let mut sink = CapturingWriter {
+        size: CAPTURE_PACKET_SIZE,
+        sent: Vec::new(),
+    };
+    {
+        let mut writer = PacketWriter::new(PacketType::RpcRequest, &mut sink, None, None);
+        futures::executor::block_on(parameter.serialize(
+            &mut writer,
+            collation,
+            true,
+            &GenericEncoder::new(),
+        ))?;
+        futures::executor::block_on(writer.finalize())?;
+    }
+    let mut out = Vec::new();
+    for packet in sink.sent {
+        out.extend_from_slice(&packet[PacketWriter::PACKET_HEADER_SIZE..]);
+    }
+    Ok(out)
+}
+
 /// A [`NetworkWriter`] that keeps whatever is sent to it.
 ///
 /// Deliberately not a discard sink: `PacketWriter` flushes completed packets
@@ -525,7 +556,7 @@ impl TdsTokenStreamReader for TokenReplayTransport {
         _plp_state: &mut PlpPauseState,
         _remaining_request_timeout: Option<Duration>,
         _cancel_handle: Option<&CancelHandle>,
-        _out: &mut [u8],
+        _out: &mut tokio::io::ReadBuf<'_>,
     ) -> TdsResult<usize> {
         Err(crate::error::Error::ConnectionClosed("test".to_string()))
     }
@@ -1086,6 +1117,15 @@ pub fn env_change_reset_connection() -> ScriptedToken {
     }))
 }
 
+/// A terminal DONE token carrying a row count, as a single DML statement ends.
+pub fn done_with_count(row_count: u64) -> ScriptedToken {
+    ScriptedToken(Tokens::Done(DoneToken {
+        status: DoneStatus::FINAL | DoneStatus::COUNT,
+        cur_cmd: CurrentCommand::Update,
+        row_count,
+    }))
+}
+
 /// A DONE token carrying a row count and the MORE flag (e.g. a DML statement
 /// followed by more statements in the batch).
 pub fn done_more_with_count(row_count: u64) -> ScriptedToken {
@@ -1257,7 +1297,7 @@ pub(crate) mod byte_stream {
             _plp_state: &mut PlpPauseState,
             _remaining_request_timeout: Option<Duration>,
             _cancel_handle: Option<&CancelHandle>,
-            _out: &mut [u8],
+            _out: &mut tokio::io::ReadBuf<'_>,
         ) -> TdsResult<usize> {
             Err(crate::error::Error::ConnectionClosed("test".to_string()))
         }
