@@ -326,6 +326,7 @@ impl BoundParam {
         ipd_state: &DescState,
         odbc_version: OdbcVersion,
         long_as_max: bool,
+        client_encoding: crate::conversion::client_encoding::ClientEncoding,
     ) -> Vec<Option<ParamSnapshot>> {
         apd_state
             .records
@@ -336,7 +337,7 @@ impl BoundParam {
                 let param = Self::from_records(apd_record, ipd_record, odbc_version)?;
                 Some(ParamSnapshot {
                     param,
-                    client_encoding: crate::conversion::client_encoding::ClientEncoding::UTF8,
+                    client_encoding,
                     long_as_max,
                     // Filtered to match the doc on the field, and for the same
                     // reason `parameter_definition` filters: `classify_field`
@@ -802,8 +803,13 @@ mod tests {
             .records
             .push(DescRecord::default_for(DescKind::AppParam));
 
-        let params =
-            BoundParam::all_from_descriptor_states(&apd_state, &ipd_state, ODBC_VERSION, false);
+        let params = BoundParam::all_from_descriptor_states(
+            &apd_state,
+            &ipd_state,
+            ODBC_VERSION,
+            false,
+            crate::conversion::client_encoding::ClientEncoding::UTF8,
+        );
         assert_eq!(params.len(), 2);
         assert!(params[0].is_some());
         assert!(params[1].is_none());
@@ -828,8 +834,13 @@ mod tests {
         apd_state.records.push(apd);
         ipd_state.records.push(ipd);
 
-        let params =
-            BoundParam::all_from_descriptor_states(&apd_state, &ipd_state, ODBC_VERSION, false);
+        let params = BoundParam::all_from_descriptor_states(
+            &apd_state,
+            &ipd_state,
+            ODBC_VERSION,
+            false,
+            crate::conversion::client_encoding::ClientEncoding::UTF8,
+        );
         assert!(
             params[0].as_ref().unwrap().udt_names.is_none(),
             "a scalar parameter must carry no UDT identity"

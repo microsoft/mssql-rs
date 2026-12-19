@@ -9202,6 +9202,7 @@ mod tests {
                 &ipd.inner.lock().unwrap(),
                 OdbcVersion::Odbc3_80,
                 false,
+                crate::conversion::client_encoding::ClientEncoding::UTF8,
             );
             let binding = snapshots[0].as_ref().unwrap().param;
             let (value, _) = unsafe { bound_param_to_value(&binding) }.unwrap();
