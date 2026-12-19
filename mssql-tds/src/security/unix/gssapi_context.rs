@@ -45,12 +45,14 @@
 //! - Client must be able to reach the KDC (Key Distribution Center)
 
 use super::gssapi_ffi::{
-    self, GSS_C_DELEG_FLAG, GSS_C_MUTUAL_FLAG, GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_CONTEXT,
-    GSS_C_NO_CREDENTIAL, GSS_C_NO_OID, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc,
-    GssCtxIdT, GssNameT, GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error,
-    gss_delete_sec_context, gss_import_name, gss_init_sec_context, gss_release_buffer,
-    gss_release_name, spnego_mechanism,
+    self, GSS_C_CONF_FLAG, GSS_C_DELEG_FLAG, GSS_C_INTEG_FLAG, GSS_C_MUTUAL_FLAG,
+    GSS_C_NO_CHANNEL_BINDINGS, GSS_C_NO_CONTEXT, GSS_C_NO_CREDENTIAL, GSS_C_NO_OID,
+    GSS_C_SEQUENCE_FLAG, GSS_S_COMPLETE, GSS_S_CONTINUE_NEEDED, GssBufferDesc, GssCtxIdT, GssNameT,
+    GssOid, GssOmUint32, get_gss_nt_service_name, get_gssapi_error, gss_delete_sec_context,
+    gss_import_name, gss_init_sec_context, gss_release_buffer, gss_release_name,
+    kerberos_principal_name, spnego_mechanism,
 };
+use crate::security::error::gssapi_status;
 use crate::security::{
     IntegratedAuthConfig, Negotiation, SecurityContext, SecurityError, SspiAuthToken,
     spn::make_spn_canonicalized,
@@ -103,8 +105,7 @@ pub struct GssapiContext {
     /// The SPN being used for authentication
     spn: String,
 
-    /// The name handed to `gss_import_name`: `spn` as given, or converted to
-    /// `service@host` for a generated SPN.
+    /// The name handed to `gss_import_name`, preserving the port and realm.
     imported_name: String,
 
     /// GSSAPI context handle
@@ -125,6 +126,10 @@ pub struct GssapiContext {
 
     /// The mechanism gss_init_sec_context reported using, once it did.
     mechanism: Option<String>,
+
+    /// Whether the established context provides confidentiality (sealing),
+    /// as the library reported when it completed.
+    confidentiality: bool,
 }
 
 /// What a [GssapiContext] authenticates to, which fixes its mechanism and
@@ -137,6 +142,11 @@ enum ContextPurpose {
     /// HTTP Negotiate (RFC 4559): SPNEGO with mutual authentication and no
     /// delegation, so the TGT is never forwarded to the web server.
     HttpNegotiate,
+    /// A SASL GSSAPI bind to an LDAP server (RFC 4752): Kerberos V5 itself,
+    /// with mutual authentication, sequencing, integrity and confidentiality
+    /// for the security layer, and no delegation. A completed context
+    /// without the first three is refused.
+    Directory,
 }
 
 impl ContextPurpose {
@@ -144,6 +154,7 @@ impl ContextPurpose {
         match self {
             Self::TdsLogin => GSS_C_NO_OID,
             Self::HttpNegotiate => spnego_mechanism(),
+            Self::Directory => gssapi_ffi::kerberos_mechanism(),
         }
     }
 
@@ -151,6 +162,9 @@ impl ContextPurpose {
         match self {
             Self::TdsLogin => GSS_C_MUTUAL_FLAG | GSS_C_DELEG_FLAG,
             Self::HttpNegotiate => GSS_C_MUTUAL_FLAG,
+            Self::Directory => {
+                GSS_C_MUTUAL_FLAG | GSS_C_SEQUENCE_FLAG | GSS_C_INTEG_FLAG | GSS_C_CONF_FLAG
+            }
         }
     }
 }
@@ -187,18 +201,11 @@ impl GssapiContext {
         // Check GSSAPI availability first
         Self::check_availability()?;
 
-        // Determine SPN and whether it was user-provided
-        // For auto-generated SPNs, canonicalize the hostname via DNS lookup
-        // to ensure it matches the SPN registered in Active Directory
-        let (spn, is_user_provided) = match &config.server_spn {
-            Some(user_spn) => (user_spn.clone(), true),
-            None => (make_spn_canonicalized(server, None, port), false),
-        };
-
-        // Import the SPN as a GSSAPI name
-        // Only convert auto-generated SPNs; user-provided SPNs are used as-is
-        let imported_name = gssapi_name(&spn, is_user_provided);
-        let target_name = import_name(&spn, is_user_provided)?;
+        let spn = config
+            .server_spn
+            .clone()
+            .unwrap_or_else(|| make_spn_canonicalized(server, None, port));
+        let (imported_name, target_name) = import_name(&spn)?;
 
         Ok(Self {
             spn,
@@ -209,6 +216,7 @@ impl GssapiContext {
             channel_bindings: config.channel_bindings.clone(),
             purpose: ContextPurpose::TdsLogin,
             mechanism: None,
+            confidentiality: false,
         })
     }
 
@@ -221,9 +229,9 @@ impl GssapiContext {
     pub fn for_http_negotiate(host: &str) -> Result<Self, SecurityError> {
         Self::check_availability()?;
         let spn = format!("HTTP@{host}");
-        let target_name = import_name(&spn, true)?;
+        let (imported_name, target_name) = import_name(&spn)?;
         Ok(Self {
-            imported_name: spn.clone(),
+            imported_name,
             spn,
             ctx_handle: GssCtxHandle::default(),
             target_name: GssNameHandle(target_name),
@@ -231,7 +239,100 @@ impl GssapiContext {
             channel_bindings: None,
             purpose: ContextPurpose::HttpNegotiate,
             mechanism: None,
+            confidentiality: false,
         })
+    }
+
+    /// Creates a context for a SASL GSSAPI bind (RFC 4752) to the LDAP
+    /// service on `host` (`ldap@host`), such as a directory lookup: the
+    /// user's Kerberos credentials are never delegated to it.
+    pub fn for_ldap(host: &str) -> Result<Self, SecurityError> {
+        Self::check_availability()?;
+        let spn = format!("ldap@{host}");
+        let (imported_name, target_name) = import_name(&spn)?;
+        Ok(Self {
+            imported_name,
+            spn,
+            ctx_handle: GssCtxHandle::default(),
+            target_name: GssNameHandle(target_name),
+            is_complete: false,
+            channel_bindings: None,
+            purpose: ContextPurpose::Directory,
+            mechanism: None,
+            confidentiality: false,
+        })
+    }
+
+    /// `message` protected for the peer once the context is established:
+    /// signed, and sealed when `seal`. The token, and whether it was sealed.
+    /// Exclusive, as GSSAPI does not let two threads use one context at once:
+    /// wrapping advances its sequence state.
+    pub fn wrap(&mut self, seal: bool, message: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+        let context = self.established()?;
+        // SAFETY: an established context of this library, used by this
+        // thread alone.
+        unsafe { gssapi_ffi::wrap(context, seal, message) }
+    }
+
+    /// The message in a token from the peer, verified (and unsealed) once
+    /// the context is established, and whether it was sealed. Exclusive, as
+    /// [`wrap`](Self::wrap) is.
+    pub fn unwrap(&mut self, token: &[u8]) -> Result<(Vec<u8>, bool), SecurityError> {
+        let context = self.established()?;
+        // SAFETY: an established context of this library, used by this
+        // thread alone.
+        unsafe { gssapi_ffi::unwrap(context, token) }
+    }
+
+    /// The most a message may hold, once the context is established, for its
+    /// token from [`wrap`](Self::wrap) to take no more than `token` bytes:
+    /// signed, and sealed when `seal`. A SASL security layer's buffers are
+    /// kept to the size the peer takes this way (RFC 4752 3.1).
+    pub fn wrap_size_limit(&self, seal: bool, token: usize) -> Result<usize, SecurityError> {
+        let context = self.established()?;
+        let token = u32::try_from(token).unwrap_or(u32::MAX);
+        // SAFETY: an established context of this library, which the call
+        // only reads.
+        let most = unsafe { gssapi_ffi::wrap_size_limit(context, seal, token) }?;
+        Ok(usize::try_from(most).unwrap_or(usize::MAX))
+    }
+
+    fn established(&self) -> Result<GssCtxIdT, SecurityError> {
+        if self.is_complete && self.ctx_handle.0 != GSS_C_NO_CONTEXT {
+            Ok(self.ctx_handle.0)
+        } else {
+            Err(SecurityError::InternalError(
+                "the security context is not established".to_string(),
+            ))
+        }
+    }
+
+    /// Whether the established context provides confidentiality, so that a
+    /// message can be sealed: for a SASL security layer, which RFC 4752 lets
+    /// offer it only then.
+    pub fn confidentiality(&self) -> bool {
+        self.is_complete && self.confidentiality
+    }
+
+    /// Takes the context as complete, as gss_init_sec_context reported it:
+    /// with `actual_mech` and `ret_flags`, whose confidentiality it keeps. A
+    /// directory bind's context must be one RFC 4752 lets a security layer be
+    /// agreed on.
+    fn completed(
+        &mut self,
+        actual_mech: GssOid,
+        ret_flags: GssOmUint32,
+    ) -> Result<(), SecurityError> {
+        self.confidentiality = if self.purpose == ContextPurpose::Directory {
+            // SAFETY: the library's answer to the call that completed the
+            // context, or a test's.
+            let kerberos = unsafe { gssapi_ffi::is_kerberos_mechanism(actual_mech) };
+            directory_protection(kerberos, ret_flags)?
+        } else {
+            ret_flags & GSS_C_CONF_FLAG != 0
+        };
+        self.is_complete = true;
+        Ok(())
     }
 
     /// Checks if GSSAPI is available on this system.
@@ -254,7 +355,7 @@ impl GssapiContext {
 impl SecurityContext for GssapiContext {
     fn package_name(&self) -> &str {
         match self.purpose {
-            ContextPurpose::TdsLogin => "Kerberos",
+            ContextPurpose::TdsLogin | ContextPurpose::Directory => "Kerberos",
             ContextPurpose::HttpNegotiate => "Negotiate",
         }
     }
@@ -355,9 +456,8 @@ impl SecurityContext for GssapiContext {
             }
         }
 
-        // Update completion state
         if is_complete {
-            self.is_complete = true;
+            self.completed(actual_mech, ret_flags)?;
         }
 
         Ok(SspiAuthToken {
@@ -385,6 +485,41 @@ impl SecurityContext for GssapiContext {
             retried_without_spn: false,
         }
     }
+}
+
+/// Whether a completed SASL GSSAPI context (RFC 4752) is one a security
+/// layer can be agreed on: Kerberos V5, which the bind requests, mutually
+/// authenticated, with integrity and sequencing; and whether it also
+/// provides confidentiality. Another mechanism, or a context without one of
+/// those protections, is GSSAPI's own failure to give them.
+fn directory_protection(kerberos: bool, ret_flags: GssOmUint32) -> Result<bool, SecurityError> {
+    if !kerberos {
+        return Err(SecurityError::GssapiError {
+            major: gssapi_status::GSS_S_BAD_MECH,
+            minor: 0,
+            message: "The directory's security context did not use Kerberos V5".to_string(),
+        });
+    }
+    let missing: Vec<&str> = [
+        (GSS_C_MUTUAL_FLAG, "mutual authentication"),
+        (GSS_C_INTEG_FLAG, "integrity"),
+        (GSS_C_SEQUENCE_FLAG, "sequencing"),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| ret_flags & flag == 0)
+    .map(|(_, name)| name)
+    .collect();
+    if !missing.is_empty() {
+        return Err(SecurityError::GssapiError {
+            major: gssapi_status::GSS_S_UNAVAILABLE,
+            minor: 0,
+            message: format!(
+                "The directory's security context lacks {}",
+                missing.join(", ")
+            ),
+        });
+    }
+    Ok(ret_flags & GSS_C_CONF_FLAG != 0)
 }
 
 /// The name of the GSSAPI mechanism whose OID the library wrote as `oid`:
@@ -435,33 +570,16 @@ impl Drop for GssapiContext {
     }
 }
 
-/// Imports an SPN string into a GSSAPI name handle.
-///
-/// GSSAPI expects service names in `service@host` format when using
-/// GSS_C_NT_HOSTBASED_SERVICE. For auto-generated SPNs, this function converts
-/// the Windows-style SPN format `MSSQLSvc/host:port` to `MSSQLSvc@host`.
-/// User-provided SPNs are passed through unchanged to allow full control.
-///
-/// # Arguments
-///
-/// * `spn` - The SPN string to import
-/// * `user_provided` - If true, the SPN is used as-is without conversion
-fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError> {
+fn import_name(spn: &str) -> Result<(String, GssNameT), SecurityError> {
     let mut minor_status: GssOmUint32 = 0;
     let mut target_name: GssNameT = ptr::null_mut();
 
-    let gssapi_name = gssapi_name(spn, user_provided);
-    if !user_provided && gssapi_name != spn {
-        tracing::debug!(
-            "Converted auto-generated SPN '{}' to GSSAPI format '{}'",
-            spn,
-            gssapi_name
-        );
-    }
+    let (gssapi_name, name_type) = gssapi_name(spn);
     let mut name_buffer = GssBufferDesc::from_str(&gssapi_name);
-
-    // Use GSS_C_NT_HOSTBASED_SERVICE for "service@host" format
-    let name_type = get_gss_nt_service_name();
+    let name_type = match name_type {
+        GssapiNameType::HostBasedService => get_gss_nt_service_name(),
+        GssapiNameType::KerberosPrincipal => kerberos_principal_name(),
+    };
 
     let major_status = unsafe {
         gss_import_name(
@@ -480,52 +598,29 @@ fn import_name(spn: &str, user_provided: bool) -> Result<GssNameT, SecurityError
         )));
     }
 
-    Ok(target_name)
+    Ok((gssapi_name, target_name))
 }
 
-/// The name imported for `spn`: as given when user-provided, otherwise in
-/// GSSAPI host-based service format.
-fn gssapi_name(spn: &str, user_provided: bool) -> String {
-    if user_provided {
-        spn.to_string()
-    } else {
-        convert_spn_to_gssapi_format(spn)
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum GssapiNameType {
+    HostBasedService,
+    KerberosPrincipal,
 }
 
-/// Converts a Windows-style SPN to GSSAPI host-based service format.
-///
-/// Windows SPNs use the format `MSSQLSvc/host:port` or `MSSQLSvc/host:instance`,
-/// but GSSAPI's GSS_C_NT_HOSTBASED_SERVICE expects `service@host`.
-///
-/// # Examples
-/// - `MSSQLSvc/sql.example.local:1433` → `MSSQLSvc@sql.example.local`
-/// - `MSSQLSvc/server:INSTANCE1` → `MSSQLSvc@server`
-/// - `MSSQLSvc@host` (already in GSSAPI format) → `MSSQLSvc@host`
-fn convert_spn_to_gssapi_format(spn: &str) -> String {
-    // If already in GSSAPI format (contains @), return as-is
-    if spn.contains('@') && !spn.contains('/') {
-        return spn.to_string();
-    }
-
-    // Parse Windows SPN format: service/host:port or service/host:instance
-    if let Some(slash_pos) = spn.find('/') {
-        let service = &spn[..slash_pos];
-        let rest = &spn[slash_pos + 1..];
-
-        // Extract host: everything before the last colon, which starts the
-        // port or instance (an IPv6 host has colons of its own), or the whole
-        // string if there is no colon
-        let host = if let Some(colon_pos) = rest.rfind(':') {
-            &rest[..colon_pos]
+// Match .NET pal_gssapi.c NetSecurityNative_ImportPrincipalName: preserve an
+// explicit realm as a principal; otherwise change only the service separator.
+fn gssapi_name(spn: &str) -> (String, GssapiNameType) {
+    if let Some((service, host)) = spn.split_once('/') {
+        if spn.contains('@') {
+            (spn.to_string(), GssapiNameType::KerberosPrincipal)
         } else {
-            rest
-        };
-
-        format!("{}@{}", service, host)
+            (
+                format!("{service}@{host}"),
+                GssapiNameType::HostBasedService,
+            )
+        }
     } else {
-        // Unexpected format, return as-is
-        spn.to_string()
+        (spn.to_string(), GssapiNameType::HostBasedService)
     }
 }
 
@@ -542,7 +637,7 @@ mod tests {
         // but should at least not panic
         if let Ok(ctx) = result {
             assert_eq!(ctx.spn(), "MSSQLSvc/server.contoso.com:1433");
-            assert_eq!(ctx.imported_name(), "MSSQLSvc@server.contoso.com");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc@server.contoso.com:1433");
             assert!(!ctx.is_complete());
         }
     }
@@ -552,21 +647,39 @@ mod tests {
         let config = IntegratedAuthConfig::with_spn("MSSQLSvc/custom:5000".to_string());
         if let Ok(ctx) = GssapiContext::new(&config, "server", 1433) {
             assert_eq!(ctx.spn(), "MSSQLSvc/custom:5000");
-            assert_eq!(ctx.imported_name(), "MSSQLSvc/custom:5000");
+            assert_eq!(ctx.imported_name(), "MSSQLSvc@custom:5000");
         }
     }
 
     #[test]
     fn the_imported_name_is_the_one_gssapi_receives() {
-        // A generated SPN is converted to service@host; an explicit one is not.
-        assert_eq!(
-            gssapi_name("MSSQLSvc/server.contoso.com:1433", false),
-            "MSSQLSvc@server.contoso.com"
-        );
-        assert_eq!(
-            gssapi_name("MSSQLSvc/server.contoso.com:1433", true),
-            "MSSQLSvc/server.contoso.com:1433"
-        );
+        if !gssapi_ffi::is_gssapi_available() {
+            println!("Skipping GSSAPI import test: library unavailable");
+            return;
+        }
+        for (config, spn, imported) in [
+            (
+                IntegratedAuthConfig::new(),
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            (
+                IntegratedAuthConfig::with_spn("MSSQLSvc/sql.example.local:14333".to_string()),
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            (
+                IntegratedAuthConfig::with_spn(
+                    "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL".to_string(),
+                ),
+                "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL",
+                "MSSQLSvc/sql.example.local:14333@EXAMPLE.LOCAL",
+            ),
+        ] {
+            let ctx = GssapiContext::new(&config, "sql.example.local", 14333).unwrap();
+            assert_eq!(ctx.spn(), spn);
+            assert_eq!(ctx.imported_name(), imported);
+        }
     }
 
     #[test]
@@ -651,7 +764,8 @@ mod tests {
         assert_ne!(flags & GSS_C_MUTUAL_FLAG, 0);
         let oid = unsafe { &*ContextPurpose::HttpNegotiate.mechanism() };
         let bytes = unsafe { std::slice::from_raw_parts(oid.elements as *const u8, 6) };
-        assert_eq!(oid.length, 6);
+        let length = oid.length;
+        assert_eq!(length, 6);
         assert_eq!(bytes, [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]);
         // The TDS login path keeps its existing mechanism and flags.
         assert!(ContextPurpose::TdsLogin.mechanism().is_null());
@@ -670,39 +784,159 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_spn_to_gssapi_format() {
-        // Standard port-based SPN
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/sql.example.local:1433"),
-            "MSSQLSvc@sql.example.local"
-        );
+    fn test_gssapi_hostbased_names_preserve_suffixes() {
+        for (spn, expected) in [
+            (
+                "MSSQLSvc/sql.example.local:1433",
+                "MSSQLSvc@sql.example.local:1433",
+            ),
+            (
+                "MSSQLSvc/sql.example.local:14333",
+                "MSSQLSvc@sql.example.local:14333",
+            ),
+            ("MSSQLSvc/server:INSTANCE1", "MSSQLSvc@server:INSTANCE1"),
+            ("MSSQLSvc@host", "MSSQLSvc@host"),
+            ("MSSQLSvc@host:14333", "MSSQLSvc@host:14333"),
+            ("MSSQLSvc/server", "MSSQLSvc@server"),
+            ("MSSQLSvc/::1:1433", "MSSQLSvc@::1:1433"),
+            (
+                "MSSQLSvc/[2001:db8::1]:14333",
+                "MSSQLSvc@[2001:db8::1]:14333",
+            ),
+            ("HTTP@adfs.contoso.com", "HTTP@adfs.contoso.com"),
+        ] {
+            assert_eq!(
+                gssapi_name(spn),
+                (expected.to_string(), GssapiNameType::HostBasedService),
+                "{spn}"
+            );
+        }
+    }
 
-        // Instance-based SPN
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/server:INSTANCE1"),
-            "MSSQLSvc@server"
-        );
+    #[test]
+    fn a_directory_bind_protects_its_messages_without_delegation() {
+        // A directory lookup has no reason to forward the user's TGT.
+        let flags = ContextPurpose::Directory.req_flags();
+        assert_eq!(flags & GSS_C_DELEG_FLAG, 0);
+        for wanted in [
+            GSS_C_MUTUAL_FLAG,
+            GSS_C_SEQUENCE_FLAG,
+            GSS_C_INTEG_FLAG,
+            GSS_C_CONF_FLAG,
+        ] {
+            assert_ne!(flags & wanted, 0, "{wanted}");
+        }
+        // RFC 4752's GSSAPI mechanism is Kerberos V5 itself, not SPNEGO or
+        // the library's default.
+        assert!(unsafe {
+            gssapi_ffi::is_kerberos_mechanism(ContextPurpose::Directory.mechanism())
+        });
+        assert!(!unsafe { gssapi_ffi::is_kerberos_mechanism(spnego_mechanism()) });
+        assert!(!unsafe { gssapi_ffi::is_kerberos_mechanism(ptr::null_mut()) });
+        if let Ok(mut ctx) = GssapiContext::for_ldap("dc.example.local") {
+            assert_eq!(ctx.spn(), "ldap@dc.example.local");
+            assert_eq!(ctx.package_name(), "Kerberos");
+            // Nothing is protected before the context is established.
+            assert!(matches!(
+                ctx.wrap(true, b"message"),
+                Err(SecurityError::InternalError(_))
+            ));
+            assert!(matches!(
+                ctx.unwrap(b"token"),
+                Err(SecurityError::InternalError(_))
+            ));
+            assert!(matches!(
+                ctx.wrap_size_limit(true, 1 << 16),
+                Err(SecurityError::InternalError(_))
+            ));
+            assert!(!ctx.confidentiality());
+        }
+    }
 
-        // Already in GSSAPI format
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc@host"),
-            "MSSQLSvc@host"
-        );
+    /// A context for `purpose` as one under way, with no library state.
+    fn under_way(purpose: ContextPurpose) -> GssapiContext {
+        GssapiContext {
+            spn: "ldap@dc.example.local".to_string(),
+            imported_name: "ldap@dc.example.local".to_string(),
+            ctx_handle: GssCtxHandle::default(),
+            target_name: GssNameHandle::default(),
+            is_complete: false,
+            channel_bindings: None,
+            purpose,
+            mechanism: None,
+            confidentiality: false,
+        }
+    }
 
-        // SPN without port (unusual but possible)
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/server"),
-            "MSSQLSvc@server"
-        );
+    /// A directory bind's context completes only as one RFC 4752 lets a
+    /// security layer be agreed on: Kerberos V5's, mutually authenticated,
+    /// with integrity and sequencing, as the library reports it. Another
+    /// mechanism, or any of those missing, is refused and the context is
+    /// not taken as established; confidentiality is offered only when the
+    /// library reports it. Other contexts complete as the library says, with
+    /// the confidentiality it reports.
+    #[test]
+    fn a_directory_context_completes_only_with_kerberos_and_its_protections() {
+        let protections = GSS_C_MUTUAL_FLAG | GSS_C_INTEG_FLAG | GSS_C_SEQUENCE_FLAG;
+        let kerberos = gssapi_ffi::kerberos_mechanism();
 
-        // An IPv6 host keeps its colons; only the port is dropped.
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/::1:1433"),
-            "MSSQLSvc@::1"
-        );
-        assert_eq!(
-            convert_spn_to_gssapi_format("MSSQLSvc/fe80::1:INST"),
-            "MSSQLSvc@fe80::1"
-        );
+        let mut sealed = under_way(ContextPurpose::Directory);
+        sealed
+            .completed(kerberos, protections | GSS_C_CONF_FLAG)
+            .unwrap();
+        assert!(sealed.is_complete() && sealed.confidentiality());
+
+        let mut signed = under_way(ContextPurpose::Directory);
+        signed.completed(kerberos, protections).unwrap();
+        assert!(signed.is_complete() && !signed.confidentiality());
+
+        let mut other = under_way(ContextPurpose::Directory);
+        match other.completed(spnego_mechanism(), protections | GSS_C_CONF_FLAG) {
+            Err(SecurityError::GssapiError { major, .. }) => {
+                assert_eq!(major, gssapi_status::GSS_S_BAD_MECH)
+            }
+            result => panic!("{result:?}"),
+        }
+        assert!(!other.is_complete());
+
+        for missing in [GSS_C_MUTUAL_FLAG, GSS_C_INTEG_FLAG, GSS_C_SEQUENCE_FLAG] {
+            let mut lacking = under_way(ContextPurpose::Directory);
+            match lacking.completed(kerberos, (protections | GSS_C_CONF_FLAG) & !missing) {
+                Err(SecurityError::GssapiError { major, .. }) => {
+                    assert_eq!(major, gssapi_status::GSS_S_UNAVAILABLE, "{missing}")
+                }
+                result => panic!("{missing}: {result:?}"),
+            }
+            assert!(!lacking.is_complete(), "{missing}");
+            assert!(!lacking.confidentiality(), "{missing}");
+        }
+
+        let mut login = under_way(ContextPurpose::TdsLogin);
+        login.completed(ptr::null_mut(), GSS_C_MUTUAL_FLAG).unwrap();
+        assert!(login.is_complete());
+        // With the confidentiality the library reports.
+        assert!(!login.confidentiality());
+        for purpose in [ContextPurpose::TdsLogin, ContextPurpose::HttpNegotiate] {
+            let mut sealing = under_way(purpose);
+            sealing
+                .completed(ptr::null_mut(), GSS_C_MUTUAL_FLAG | GSS_C_CONF_FLAG)
+                .unwrap();
+            assert!(sealing.is_complete() && sealing.confidentiality());
+        }
+    }
+
+    #[test]
+    fn test_gssapi_realm_qualified_names_are_principals() {
+        for spn in [
+            "MSSQLSvc/sql.example.local:1433@EXAMPLE.LOCAL",
+            "MSSQLSvc/sql.example.local:14333@OTHER.REALM",
+            "MSSQLSvc/server:INSTANCE1@EXAMPLE.LOCAL",
+            "MSSQLSvc/server@EXAMPLE.LOCAL",
+        ] {
+            assert_eq!(
+                gssapi_name(spn),
+                (spn.to_string(), GssapiNameType::KerberosPrincipal)
+            );
+        }
     }
 }

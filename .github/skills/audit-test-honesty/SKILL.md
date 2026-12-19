@@ -51,12 +51,20 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    discriminating suffix, argument or quoting change. Ask which one-token mutation the assertion
    still accepts. *Fix:* compare the complete independently expected value in every emitter branch;
    for a validator, execute accepted and rejected inputs. *Falsify:* delete a required suffix or
-   accept an invalid input and confirm the test fails for that mutation.
+   accept an invalid input and confirm the test fails for that mutation. Likewise, asserting only
+   one field of a multi-field state-machine outcome struct (such as one wake or cleanup flag)
+   leaves sibling flags unpinned — ask whether flipping any other field still passes; *fix:* assert
+   full struct equality (`assert_eq!`) on every transition arm and falsify by flipping each boolean
+   field independently.
 4. **Assertion-free smoke test.** Unwraps operations and asserts nothing without stating in a
    comment that it is strictly a no-panic smoke check.
 5. **Vacuously satisfied loop or branch.** `assert!` inside a `for`/`while`/`if` that can run zero
-   times (e.g., an empty result set or token stream). *Fix:* assert the expected count first
-   (`assert_eq!(row_count, N)`).
+   times (e.g., an empty result set or token stream), or a seeded-PRNG stress loop whose branch
+   is double-gated behind both a random draw and a periodic step condition so one arm never runs.
+   *Fix:* assert the expected count first (`assert_eq!(row_count, N)`); for a seeded stress loop,
+   schedule periodic transitions outside the random draw and assert non-zero (or exact) execution
+   counts for every arm. *Falsify:* re-gate or skip one arm and confirm the execution-count
+   assertion fails.
 6. **Swallowed failure.** An error on the tested path becomes a value the assertion accepts:
    - `unwrap_or(None)`, `unwrap_or_default()` or `unwrap_or_else(|_| …)` on a `Result`, turning
      the error into the "no value" the test then expects;
@@ -81,6 +89,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    is tested alone while the other options acting on the same output are never combined with it.
    *Fix:* enumerate load-bearing dimensions, exit kinds and knob combinations included, and run
    [`variant-hunting`](../variant-hunting/SKILL.md).
+   Authentication fixtures with multiple principal aliases on one account can hide a wrong target.
+   Ask whether removing the intended port or realm would still authenticate through an alias.
+   Require a fixture with only the intended principal, a wrong-target rejection, and exact
+   imported-name/name-type assertions for generated and explicit targets.
 10. **Diverted path: the test never runs the branch it names.** Setup or the harness sends
     execution elsewhere while the outcome assertion still passes:
     - setup pokes internal state (a private setter clears a cache tag, a generation counter is
@@ -93,7 +105,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     - the input takes another route than the one named (handled inline where the test means
       queued, or before the state the test set up exists);
     - an earlier or sibling guard rejects first with the same outcome (a liveness check ahead of
-      a rollback, a write error ahead of an end of stream, a later check rejecting the same input);
+      a rollback, a write error ahead of an end of stream, a later check rejecting the same input,
+      or a multi-guard test reusing an already-exhausted fixture — such as a session with zero
+      remaining credit — so a later eligibility check masks deleting an earlier compound-guard
+      clause); *Audit question:* in a multi-clause guard test, is every other precondition still
+      satisfied (explicitly asserted on a fresh or reset fixture) right before tripping the clause
+      under test? *Required test shape:* assert eligibility immediately before tripping each clause
+      of a compound guard and falsify by deleting every clause independently;
     - a timeout guard (e.g. tokio's `Timeout`) polls its inner future once more on expiry, so a
       test that counts polls or wakes through the guard can pass while the future never yielded;
     - a gate or check whose failure path no test executes, so a green run says nothing about
@@ -191,6 +209,13 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
     *Fix:* assert the reused resource itself: its capacity, its identity or address, or the
     allocation count around the hit.
     *Falsify:* a mutant that reallocates the resource on reuse must fail the test.
+    When asserting zero-copy slice identity by address after a multi-step read that may grow its
+    backing buffer (such as a partial read triggering `reserve`), compare the returned slice
+    against the buffer's *post-split* live pointer rather than a pre-read base address that
+    `realloc` may legitimately move on another allocator. *Audit question:* can a legitimate
+    reallocation between setup and split move the backing allocation away from a pre-captured base
+    pointer? *Falsify:* drive a reallocation before the split and confirm the zero-copy assertion
+    still passes while a copy mutant still fails.
 14. **Undereferenced index or offset.** A test checks that a generated index, offset, or pointer
     contains an expected key without dereferencing every entry against the target output, and
     without testing multi-line or boundary inputs that shift physical offsets.

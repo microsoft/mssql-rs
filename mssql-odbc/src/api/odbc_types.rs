@@ -70,6 +70,11 @@ pub const SQL_COPT_SS_TRUST_SERVER_CERTIFICATE: SqlInteger = 1228;
 pub const SQL_COPT_SS_MULTISUBNET_FAILOVER: SqlInteger = 1248;
 pub const SQL_COPT_SS_TNIR: SqlInteger = 1249;
 
+/// `SQL_COPT_SS_USER_DATA` (`SQL_COPT_SS_BASE + 5`): an opaque application
+/// pointer stored on the connection. See
+/// [`DbcState::user_data`](crate::handles::dbc::DbcState::user_data).
+pub const SQL_COPT_SS_USER_DATA: SqlInteger = 1205;
+
 /// Physical client connection GUID string. Get-only; requires a connection.
 pub const SQL_COPT_SS_CLIENT_CONNECTION_ID: SqlInteger = 1233;
 

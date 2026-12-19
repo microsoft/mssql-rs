@@ -387,6 +387,76 @@ async fn try_read_active_plp_chunk_reads_a_buffered_chunk_and_updates_the_timeou
 }
 
 #[tokio::test]
+async fn plp_chunk_into_appends_only_payload_to_uninitialized_storage() {
+    use std::mem::MaybeUninit;
+    use tokio::io::ReadBuf;
+
+    for buffered in [true, false] {
+        for length in [4_i64, -2] {
+            let mut wire = length.to_le_bytes().to_vec();
+            wire.extend_from_slice(&[1, 0, 0, 0, b'o']);
+            wire.extend_from_slice(&[3, 0, 0, 0, 0, b'k', 0]);
+            wire.extend_from_slice(&[0; 4]);
+            let (mut client, _writer) = positioned_before_buffered_plp_column(&wire).await;
+            assert!(matches!(
+                client.try_read_row_column(2).unwrap(),
+                CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+            ));
+            let mut storage = [MaybeUninit::uninit(); 8];
+            storage[5..].fill(MaybeUninit::new(0xcc));
+            let mut out = ReadBuf::uninit(&mut storage);
+            out.put_slice(&[42]);
+            let chunk = if buffered {
+                let CursorPoll::Ready(chunk) =
+                    client.try_read_active_plp_chunk_into(&mut out).unwrap()
+                else {
+                    panic!("both PLP chunks were buffered");
+                };
+                chunk
+            } else {
+                client.read_active_plp_chunk_into(&mut out).await.unwrap()
+            };
+            assert_eq!(chunk.read, 4);
+            assert_eq!(chunk.total_read, 4);
+            assert_eq!(chunk.known_total, (length == 4).then_some(4));
+            assert!(chunk.reached_end);
+            assert_eq!(out.filled(), &[42, b'o', 0, b'k', 0]);
+            // SAFETY: the tail was initialized to the sentinel before the read.
+            assert_eq!(unsafe { storage[5..].assume_init_ref() }, &[0xcc; 3]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn plp_chunk_into_full_buffer_still_consumes_the_terminator() {
+    use tokio::io::ReadBuf;
+
+    for buffered in [true, false] {
+        let (mut client, _writer) = positioned_before_buffered_plp_column(&[0; 12]).await;
+        assert!(matches!(
+            client.try_read_row_column(2).unwrap(),
+            CursorPoll::Ready(CursorColumn::PlpStreaming { .. })
+        ));
+        let mut storage = [0; 2];
+        let mut out = ReadBuf::new(&mut storage);
+        out.put_slice(b"AB");
+        let chunk = if buffered {
+            let CursorPoll::Ready(chunk) = client.try_read_active_plp_chunk_into(&mut out).unwrap()
+            else {
+                panic!("the PLP header was buffered");
+            };
+            chunk
+        } else {
+            client.read_active_plp_chunk_into(&mut out).await.unwrap()
+        };
+        assert_eq!(out.filled(), b"AB");
+        assert_eq!(chunk.read, 0);
+        assert_eq!(chunk.total_read, 0);
+        assert!(chunk.reached_end);
+    }
+}
+
+#[tokio::test]
 async fn try_read_active_plp_chunk_defers_when_the_socket_has_no_more_data_yet() {
     // The chunk header is only partially buffered and the peer stays
     // connected without sending more, so `try_read_buffered_plp` must fall
@@ -1048,7 +1118,7 @@ async fn plp_read_bytes_no_active_stream_errors() {
     // With no PLP stream positioned this is a sequencing error, not EOF:
     // an `Ok(0)` here would be indistinguishable from an exhausted stream.
     let err = client
-        .read_active_plp_bytes(&mut buf)
+        .read_active_plp_chunk(&mut buf)
         .await
         .expect_err("read with no active PLP stream must error");
 

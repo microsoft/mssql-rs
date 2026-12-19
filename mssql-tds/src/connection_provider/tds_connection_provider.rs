@@ -43,7 +43,7 @@ pub(crate) static PARSER_REGISTRY: LazyLock<GenericTokenParserRegistry> =
 const MAX_REDIRECTS: u32 = 10;
 
 /// What a completed login yields, ready to become a [`TdsClient`].
-type ConnectionParts = (
+pub(crate) type ConnectionParts = (
     AnyTransport,
     crate::handler::handler_factory::NegotiatedSettings,
     crate::connection::execution_context::ExecutionContext,
@@ -1328,6 +1328,9 @@ mod tests {
     impl network_transport::Stream for StalledShutdown {
         fn tls_handshake_starting(&mut self) {}
         fn tls_handshake_completed(&mut self) {}
+        fn delimits_writes(&self) -> bool {
+            false
+        }
     }
 
     impl Drop for StalledShutdown {
