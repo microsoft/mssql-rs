@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 
 //! Internal Python adapter; scheduling and physical ownership stay in the Rust pool.
-//! Exact-token preparation is intentionally crate-private until each public
-//! authentication mode supplies its own validated boundary.
+//! Exact-token preparation stays crate-private; a caller-owned `token_provider`
+//! is the only mode that resolves a token before lookup.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,7 +27,10 @@ use crate::async_handle::{ConnHandle, LogicalConnection};
 use crate::connection_key::PreparedSqlConnection;
 use crate::pool::auth::RecoveryAuth;
 use crate::pool::config::PoolConfig;
-use crate::pool::connection::{ConnectionFactory, SqlConnectionFactory, TokenValidity};
+use crate::pool::connection::{
+    ConnectSpec, ConnectionFactory, ExactTokenConnectionFactory, PoolKey, SqlConnectionFactory,
+    TokenValidity,
+};
 use crate::pool::control::AcquireControl;
 use crate::pool::error::{AcquireStage, OpenError};
 use crate::pool::error::{PoolError, PoolResult};
@@ -385,12 +388,37 @@ impl Drop for ConnectDelivery {
     }
 }
 
+/// Azure Public SQL resource requested from a pooled caller-owned provider.
+const SQL_RESOURCE_SPN: &str = "https://database.windows.net/";
+/// No FEDAUTHINFO authority exists before lookup, and a caller-owned provider
+/// receives only its scope and keeps its own authority and tenant policy.
+/// The bridge never forwards this value to custom providers.
+const CUSTOM_PROVIDER_STS_URL: &str = "";
+
+/// Authentication work still owed before the pool key is known.
+enum PendingConnection {
+    Prepared {
+        key: PoolKey,
+        spec: ConnectSpec,
+        factory: Box<dyn ConnectionFactory>,
+    },
+    /// The caller-owned provider is awaited once per logical connect, before lookup.
+    ExactToken {
+        context: ClientContext,
+        adapter: AsyncPythonEntraIdTokenFactory,
+    },
+}
+
+fn preparation_error(py: Python<'_>, error: PyErr) -> PyErr {
+    if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
+        InterfaceError::new_err("Invalid or unsupported pooled connection options")
+    } else {
+        InternalError::new_err("Failed to prepare pooled connection options")
+    }
+}
+
 /// Resolves on the adapter's captured caller loop, then freezes that one token
 /// into both the Rust key and the only physical-open spec for this acquisition.
-#[allow(
-    dead_code,
-    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
-)]
 pub(crate) async fn resolve_exact_token_connection(
     context: ClientContext,
     factory: &AsyncPythonEntraIdTokenFactory,
@@ -422,7 +450,7 @@ pub(crate) fn connect<'py>(
     options: &Bound<'_, PyDict>,
     timeout: Option<&Bound<'_, PyAny>>,
     level: Option<&str>,
-    token_provider: bool,
+    token_provider: Option<Py<PyAny>>,
     entra_tenant: Option<&str>,
     managed_identity_tenant: Option<&str>,
     managed_identity_principal_id: Option<&str>,
@@ -436,10 +464,16 @@ pub(crate) fn connect<'py>(
         .transpose()?
         .unwrap_or(pool.inner.config.acquire_timeout());
     let requested = isolation(level)?;
-    if token_provider {
-        return Err(InterfaceError::new_err(
-            "Pooled connections support only SQL password, managed identity, or client-secret service principal authentication",
-        ));
+    if token_provider.is_some() {
+        if entra_tenant.is_some()
+            || managed_identity_tenant.is_some()
+            || managed_identity_principal_id.is_some()
+        {
+            return Err(InterfaceError::new_err(
+                "token_provider cannot be combined with Entra binding options",
+            ));
+        }
+        crate::async_connection::validate_custom_token_context(options)?;
     }
     let options = options.copy()?;
     if let Some(value) = options.get_item("connect_retry_count")? {
@@ -466,69 +500,81 @@ pub(crate) fn connect<'py>(
         }
     };
     options.set_item("packet_size", packet_size)?;
-    let prepared = crate::connection_key::prepare_connection(
-        &options,
-        entra_tenant,
-        managed_identity_tenant,
-        managed_identity_principal_id,
-    )
-    .map_err(|error| {
-        if error.is_instance_of::<pyo3::exceptions::PyValueError>(py) {
-            InterfaceError::new_err("Invalid or unsupported pooled connection options")
-        } else {
-            InternalError::new_err("Failed to prepare pooled connection options")
-        }
-    })?;
-    let (key, spec) = prepared.into_parts();
     let mut auth_cancellation_callback = None;
-    // Build on the caller's running loop; the per-key manager never stores it.
-    let factory: Box<dyn ConnectionFactory> = match spec.context().tds_authentication_method {
-        TdsAuthenticationMethod::Password => Box::new(SqlConnectionFactory),
-        TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
-        | TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
-            let tenant = spec.entra_tenant().ok_or_else(|| {
-                InterfaceError::new_err("Invalid or unsupported pooled connection options")
-            })?;
-            let credential = if matches!(
-                spec.context().tds_authentication_method,
-                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
-            ) {
-                let client_id = (!spec.context().user_name.is_empty())
-                    .then(|| spec.context().user_name.clone());
-                let exclude_workload_identity = client_id.is_none();
-                BuiltInEntraCredential::ManagedIdentity {
-                    client_id,
-                    exclude_workload_identity,
-                }
-            } else {
-                BuiltInEntraCredential::ClientSecret {
-                    client_id: spec.context().user_name.clone(),
-                    secret: spec.context().password.clone(),
-                }
-            };
-            let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
-                // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
+    let pending = match token_provider {
+        Some(provider) => {
+            // Fully validated before the provider is awaited or any socket opens.
+            let context = crate::connection_key::prepare_exact_token_context(&options)
+                .map_err(|error| preparation_error(py, error))?;
+            // Captures the caller loop and contextvars; the driver never closes it.
+            let adapter = AsyncPythonEntraIdTokenFactory::new(py, provider)?
+                // Pool shutdown waits for the provider task, even after the connect ends.
                 .with_cleanup_guard(Arc::new(pool.inner.register()?));
             auth_cancellation_callback = Some(adapter.connection_cancellation_callback(py)?);
-            let binding = spec.expected_auth().clone();
-            let retained =
-                RecoveryAuth::new(binding.clone(), tenant.to_owned()).map_err(map_pool_error)?;
-            // The built-in mode is immutable configuration, so its
-            // prepared binding is the current identity epoch for this call.
-            Box::new(
-                retained
-                    .activate(
-                        adapter,
-                        move || Ok(binding.clone()),
-                        pool.inner.config.token_refresh_margin(),
-                    )
-                    .map_err(map_pool_error)?,
-            )
+            PendingConnection::ExactToken { context, adapter }
         }
-        _ => {
-            return Err(InterfaceError::new_err(
-                "Invalid or unsupported pooled connection options",
-            ));
+        None => {
+            let prepared = crate::connection_key::prepare_connection(
+                &options,
+                entra_tenant,
+                managed_identity_tenant,
+                managed_identity_principal_id,
+            )
+            .map_err(|error| preparation_error(py, error))?;
+            let (key, spec) = prepared.into_parts();
+            // Build on the caller's running loop; the per-key manager never stores it.
+            let factory: Box<dyn ConnectionFactory> = match spec.context().tds_authentication_method
+            {
+                TdsAuthenticationMethod::Password => Box::new(SqlConnectionFactory),
+                TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+                | TdsAuthenticationMethod::ActiveDirectoryServicePrincipal => {
+                    let tenant = spec.entra_tenant().ok_or_else(|| {
+                        InterfaceError::new_err("Invalid or unsupported pooled connection options")
+                    })?;
+                    let credential = if matches!(
+                        spec.context().tds_authentication_method,
+                        TdsAuthenticationMethod::ActiveDirectoryManagedIdentity
+                    ) {
+                        let client_id = (!spec.context().user_name.is_empty())
+                            .then(|| spec.context().user_name.clone());
+                        let exclude_workload_identity = client_id.is_none();
+                        BuiltInEntraCredential::ManagedIdentity {
+                            client_id,
+                            exclude_workload_identity,
+                        }
+                    } else {
+                        BuiltInEntraCredential::ClientSecret {
+                            client_id: spec.context().user_name.clone(),
+                            secret: spec.context().password.clone(),
+                        }
+                    };
+                    let adapter = AsyncPythonEntraIdTokenFactory::built_in(py, credential)?
+                        // Pool shutdown waits for owned-credential cleanup, even after the connect ends.
+                        .with_cleanup_guard(Arc::new(pool.inner.register()?));
+                    auth_cancellation_callback =
+                        Some(adapter.connection_cancellation_callback(py)?);
+                    let binding = spec.expected_auth().clone();
+                    let retained = RecoveryAuth::new(binding.clone(), tenant.to_owned())
+                        .map_err(map_pool_error)?;
+                    // The built-in mode is immutable configuration, so its
+                    // prepared binding is the current identity epoch for this call.
+                    Box::new(
+                        retained
+                            .activate(
+                                adapter,
+                                move || Ok(binding.clone()),
+                                pool.inner.config.token_refresh_margin(),
+                            )
+                            .map_err(map_pool_error)?,
+                    )
+                }
+                _ => {
+                    return Err(InterfaceError::new_err(
+                        "Invalid or unsupported pooled connection options",
+                    ));
+                }
+            };
+            PendingConnection::Prepared { key, spec, factory }
         }
     };
     let attempt = pool.inner.register()?;
@@ -547,6 +593,26 @@ pub(crate) fn connect<'py>(
         let deadline = control.deadline();
         let cancel = control.cancellation().clone();
         let margin = pool.config.token_refresh_margin();
+        let (key, spec, factory) = match pending {
+            PendingConnection::Prepared { key, spec, factory } => (key, spec, factory),
+            PendingConnection::ExactToken { context, adapter } => {
+                // The only provider call for this logical connect, hit or miss.
+                let prepared = resolve_exact_token_connection(
+                    context,
+                    &adapter,
+                    SQL_RESOURCE_SPN,
+                    CUSTOM_PROVIDER_STS_URL,
+                    &control,
+                    margin,
+                )
+                .await;
+                // Physical misses reuse the frozen token and never reach the provider.
+                drop(adapter);
+                let (key, spec) = prepared?.into_parts();
+                let factory: Box<dyn ConnectionFactory> = Box::new(ExactTokenConnectionFactory);
+                (key, spec, factory)
+            }
+        };
         let (handle, validity) = match pool
             .manager
             .acquire(key, &spec, factory.as_ref(), requested.clone(), control)

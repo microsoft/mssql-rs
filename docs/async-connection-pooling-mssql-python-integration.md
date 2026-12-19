@@ -830,10 +830,12 @@ with READ COMMITTED. Requested isolation therefore survives transaction starts
 and subsequent commit/rollback on direct, fresh pooled and reused connections.
 
 Pooled options go through Rust's private key/spec preparation, not a Python key.
-SQL password and explicit user-assigned managed identity are the enabled pooled
-modes. Unsupported fields, trusted/token/provider authentication, other Entra
+SQL password, explicit user-assigned managed identity and a caller-owned async
+`token_provider` (keyed by its exact token, section 5.3) are the enabled pooled
+modes. Unsupported fields, trusted/raw-token authentication, other Entra
 modes, MARS, and Always Encrypted are rejected before network I/O, including when
-a manager is disabled.
+a manager is disabled. A pooled `token_provider` combined with another
+authentication source is rejected before the provider is called.
 
 Managed identity requires `authentication="ActiveDirectoryMSI"`, the client ID in
 `user_name`, no password, and the trusted concrete Azure Public tenant in

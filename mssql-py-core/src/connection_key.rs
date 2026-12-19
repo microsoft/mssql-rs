@@ -195,16 +195,28 @@ fn process_key() -> PyResult<&'static [u8; 32]> {
         .map_err(|message| PyRuntimeError::new_err(*message))
 }
 
-/// Finalizes one pre-resolved token into the only spec a physical miss may use.
-#[allow(
-    dead_code,
-    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
-)]
-pub(crate) fn prepare_exact_token_connection(
-    mut context: ClientContext,
-    token: ResolvedAccessToken,
-    margin: Duration,
-) -> PyResult<PreparedSqlConnection> {
+/// Validates Python-adapted options for a caller-owned token provider before
+/// the provider is awaited. The returned context is unprepared; the resolved
+/// token is installed and the context finalized by
+/// [`prepare_exact_token_connection`], which repeats every check.
+pub(crate) fn prepare_exact_token_context(options: &Bound<'_, PyDict>) -> PyResult<ClientContext> {
+    let options = validate_options(options)?;
+    let context =
+        PyCoreConnection::dict_to_client_context(&options).map_err(|_| invalid_options())?;
+    // The provider is the only authentication source; adapted SQL-password
+    // defaults with no principal are the sole accepted shape.
+    if context.tds_authentication_method != TdsAuthenticationMethod::Password {
+        return Err(invalid_options());
+    }
+    validate_exact_token_context(&context)?;
+    context
+        .clone()
+        .prepare_for_connect()
+        .map_err(|_| invalid_options())?;
+    Ok(context)
+}
+
+fn validate_exact_token_context(context: &ClientContext) -> PyResult<()> {
     if !context.attach_db_file.is_empty()
         || context.access_token.is_some()
         || !context.auth_method_map.is_empty()
@@ -226,6 +238,16 @@ pub(crate) fn prepare_exact_token_connection(
     {
         return Err(invalid_options());
     }
+    Ok(())
+}
+
+/// Finalizes one pre-resolved token into the only spec a physical miss may use.
+pub(crate) fn prepare_exact_token_connection(
+    mut context: ClientContext,
+    token: ResolvedAccessToken,
+    margin: Duration,
+) -> PyResult<PreparedSqlConnection> {
+    validate_exact_token_context(&context)?;
     context.tds_authentication_method = TdsAuthenticationMethod::AccessToken;
     context
         .prepare_for_connect()
@@ -430,10 +452,6 @@ fn fingerprint(
     Ok(PreparedSqlConnection { key, spec })
 }
 
-#[allow(
-    dead_code,
-    reason = "exact-token pooling is exercised internally before dependent modes are enabled"
-)]
 fn fingerprint_exact_token(
     mut context: ClientContext,
     token: ResolvedAccessToken,

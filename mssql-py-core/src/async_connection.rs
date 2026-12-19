@@ -37,7 +37,7 @@ use crate::python_logger_adapter::python_logger_dispatch;
 /// One-shot `FutureWarning` per process; silenceable via `warnings.filterwarnings`.
 static PREVIEW_WARNED: AtomicBool = AtomicBool::new(false);
 
-fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+pub(crate) fn validate_custom_token_context(dict: &Bound<'_, PyDict>) -> PyResult<()> {
     let optional_string = |key| -> PyResult<Option<String>> {
         dict.get_item(key)?
             .filter(|value| !value.is_none())
@@ -224,6 +224,12 @@ impl PyAsyncConnection {
     /// identity. System-assigned identity also requires its trusted current ARM
     /// `principalId` in `managed_identity_principal_id`. These values are part of
     /// the pool key; FEDAUTHINFO authorities must match the configured tenant.
+    /// With `pool`, `token_provider` is awaited exactly once per logical connect,
+    /// on the caller's loop and contextvars, for the Azure Public SQL scope
+    /// before pool lookup, including on hits. The resulting token keys the
+    /// lookup and is reused for any physical miss; no other identity is tried.
+    /// An integer `expires_on` is checked against the pool's refresh margin; a
+    /// missing or `None` value means unknown expiry with no refresh promise.
     #[classmethod]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_context_dict, python_logger=None, autocommit=false, *, token_provider=None, pool=None, acquire_timeout=None, isolation_level=None, entra_tenant=None, managed_identity_tenant=None, managed_identity_principal_id=None))]
@@ -256,7 +262,7 @@ impl PyAsyncConnection {
                 client_context_dict,
                 acquire_timeout,
                 isolation_level.as_deref(),
-                token_provider.is_some(),
+                token_provider,
                 entra_tenant.as_deref(),
                 managed_identity_tenant.as_deref(),
                 managed_identity_principal_id.as_deref(),
