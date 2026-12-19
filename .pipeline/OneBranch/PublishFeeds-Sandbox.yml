@@ -99,7 +99,7 @@ extends:
     # Build the abi3 wheel(s) for mssql-mock-tds-py (Linux x64 + Windows x64)
     # and (opt-in) twine upload to the feed's PyPI index.
     #
-    # abi3-py39 => ONE wheel per (OS, arch) covering Python >= 3.9. No loop over
+    # abi3-py311 => ONE wheel per (OS, arch) covering Python >= 3.11. No loop over
     # Python versions (unlike mssql-py-core).
     #
     # SANDBOX matrix: Linux x64/ARM64 (manylinux_2_34), musllinux x64/ARM64

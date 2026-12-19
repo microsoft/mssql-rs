@@ -53,9 +53,10 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
    `Ok(())` look right for a broken client. *Audit question:* does any success test destructure
    `(result, _)` or skip asserting `protocol_violations.is_empty()`? *Falsify:* a record carrying
    one tolerated violation, or a client mutant that commits one (such as a nonzero `SYN` `SEQNUM`),
-   must fail the check and name it. Reading a mock server's telemetry right after stopping its accept
-   loop without first waiting for every detached connection handler to close (`is_transport_closed`)
-   is the same smell: late teardown/`FIN`/EOF violations are published only when each handler exits.
+   must fail the check and name it. Reading a mock server's telemetry right after stopping its
+   accept loop without first waiting for every detached connection handler to close
+   (`is_transport_closed`) is the same smell: late teardown/`FIN`/EOF violations are published
+   only when each handler exits.
    *Audit question:* does the test wait (with a timeout) for every detached handler to mark its
    transport closed before asserting final `protocol_violations`? *Falsify:* inject a late
    teardown/EOF violation after accept-loop shutdown and confirm waiting for transport closure

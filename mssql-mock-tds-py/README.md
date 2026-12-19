@@ -11,7 +11,7 @@ not a public PyPI release workflow.
 
 ## Build from source
 
-Requires Python 3.9 or later and the repository's Rust toolchain. Non-Windows
+Requires Python 3.11 or later and the repository's Rust toolchain. Non-Windows
 builds also need OpenSSL development libraries. From a repository checkout,
 with a Python virtual environment activated:
 

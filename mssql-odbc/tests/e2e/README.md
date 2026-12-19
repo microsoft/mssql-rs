@@ -298,7 +298,7 @@ through `cargo llvm-cov` (`show-env` to instrument the build, `report` to emit
 the report), so the LLVM version that reads the `.profraw` always matches the
 rustc that produced the instrumented `.so`. In CI, the Linux x64 PR build sets
 `ODBC_E2E_COVERAGE=1`, publishes the report as `CoberturaCoverageOdbcE2E_Linux`,
-and the Merge Coverage stage unions it into the diff-coverage report.
+and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 ### Cancellation PR coverage
 
@@ -403,7 +403,7 @@ This uses the same mechanism as `run_e2e.sh --coverage`: everything runs through
 report), so the LLVM version that reads the `.profraw` always matches the rustc
 that produced the instrumented DLL. In CI, the Windows x64 PR build runs the
 suite with `-Coverage`, publishes the report as `CoberturaCoverageOdbcE2E_Windows`,
-and the Merge Coverage stage unions it into the diff-coverage report.
+and the Merge Coverage stage unions it into the merged report behind the PR coverage comment.
 
 Both scripts:
 1. Build the Rust cdylib (`cargo build` from `mssql-odbc/`)

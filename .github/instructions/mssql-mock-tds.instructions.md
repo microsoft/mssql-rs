@@ -27,11 +27,12 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC`
   without rows) or classify unimplemented spec-valid procedures as `UnsupportedByMock`. Whenever
   the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
-  types, unimplemented system procedures, or multi-command request batching), verify every token ID, parameter/column flag bit (including
-  `StatusFlags` zero requirements on TVP and unnegotiated `fEncrypted`), context-specific allowed
-  type set (such as `MS-TDS 2.2.5.5.3.3` forbidding legacy fixed/non-nullable types in TVP columns),
-  header format/version, required-zero field (such as TVP `DbName` and `ColName`), identifier length cap, max-length
-  bound (such as 2 GB `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
+  types, unimplemented system procedures, or multi-command request batching), verify every token ID,
+  parameter/column flag bit (including `StatusFlags` zero requirements on TVP and unnegotiated
+  `fEncrypted`), context-specific allowed type set (such as `MS-TDS 2.2.5.5.3.3` forbidding legacy
+  fixed/non-nullable types in TVP columns), header format/version, required-zero field (such as
+  TVP `DbName` and `ColName`), identifier length cap, max-length bound (such as 2 GB
+  `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
   `0x00`/`0x01` and `BIT`/`BITN` `0x00`/`0x01` consistently across RPC, TVP, BulkLoad, and
   `sql_variant`) against the exact `[MS-TDS]` section
@@ -51,7 +52,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   `IGNORE`, `RESETCONNECTION`, undefined status bits, any EOF or non-`PreLogin` packet before
   PRELOGIN completes — guarded on the phase-completion boolean rather than accumulator emptiness so
   0-byte EOF, truncated headers, truncated payloads, empty continuation packets followed by EOF or
-  `LOGIN7`, and direct `LOGIN7` without `PreLogin` all fail — and mid-PRELOGIN packet-type changes) and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
+  `LOGIN7`, and direct `LOGIN7` without `PreLogin` all fail — and mid-PRELOGIN packet-type changes)
+  and option-directory (`MS-TDS 2.2.6.5`: required first 6-byte `VERSION` token, `0xFF`
   `TERMINATOR`, no duplicate or undefined option tokens, all offsets at or after the directory and
   within the body, exact contiguous non-overlapping partition of the data section with no gaps or
   trailing bytes, NUL-terminated `INSTOPT`, and exact lengths and client value domains for every
@@ -62,7 +64,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
   mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
   rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
-  unconsumed bytes pinned at the head of the buffer.   Whenever a connection transitions between protocol phases (such as `PRELOGIN` → `LOGIN7` or
+  unconsumed bytes pinned at the head of the buffer. Whenever a connection transitions between
+  protocol phases (such as `PRELOGIN` → `LOGIN7` or
   `LOGIN7`/`FedAuthToken` → `[MC-SMP]`), never discard bytes already read into the previous
   phase's buffer — and during a delayed handshake wait (such as `LOGIN_DELAY_KEY` on a
   MARS-negotiated connection), do not parse buffered next-phase framing (such as `[MC-SMP]`
