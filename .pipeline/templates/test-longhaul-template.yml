@@ -96,11 +96,11 @@ steps:
       -e LONGHAUL_BATCH_SIZE="${{ parameters.batchSize }}" \
       -w /workspace \
       $BUILD_IMAGE \
+      bash /workspace/.pipeline/scripts/run-with-ci-python.sh \
       bash -c '
         set -e
         update-ca-certificates
         source ~/.cargo/env
-        export PATH="/usr/local/bin:$PATH"
         
         echo "=================================="
         echo "Running long-haul BCP test"

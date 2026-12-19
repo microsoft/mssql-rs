@@ -15,7 +15,6 @@ parameters:
 - name: pythonVersions
   type: object
   default:
-  - '3.10'
   - '3.11'
   - '3.12'
   - '3.13'
@@ -48,13 +47,13 @@ steps:
         addToPath: true
     - pwsh: |
         $ErrorActionPreference = 'Stop'
-        # The wheel is a single stable-ABI (cp310-abi3) build per platform,
+        # The wheel is a single stable-ABI (cp311-abi3) build per platform,
         # forward-compatible with every interpreter in this loop - it is not
         # rebuilt or reselected per Python version.
         $platformTag = if ('${{ parameters.architecture }}' -eq 'arm64') { 'win_arm64' } else { 'win_amd64' }
-        $wheels = @(Get-ChildItem "$(ob_outputDirectory)\wheels" -File -Filter "mssql_python_rs-*-cp310-abi3-$platformTag.whl")
+        $wheels = @(Get-ChildItem "$(ob_outputDirectory)\wheels" -File -Filter "mssql_python_rs-*-cp311-abi3-$platformTag.whl")
         if ($wheels.Count -ne 1) {
-          throw "Expected one cp310-abi3 $platformTag wheel, found $($wheels.Count)"
+          throw "Expected one cp311-abi3 $platformTag wheel, found $($wheels.Count)"
         }
         python "$(Build.SourcesDirectory)\scripts\test-python-wheel-install.py" --wheel $wheels[0].FullName
       displayName: 'Clean-install Python ${{ pythonVersion }} wheel (Windows ${{ parameters.architecture }})'
@@ -68,14 +67,14 @@ steps:
       addToPath: true
   - script: |
       set -euo pipefail
-      # The wheel is a single stable-ABI (cp310-abi3) build per platform, so
+      # The wheel is a single stable-ABI (cp311-abi3) build per platform, so
       # its architecture layout and driver exports are invariant across
       # every interpreter tested below - verify them once here instead of
       # once per interpreter in the install loop.
       shopt -s nullglob
-      wheels=("$(ob_outputDirectory)/wheels"/mssql_python_rs-*-cp310-abi3-macosx_15_0_universal2.whl)
+      wheels=("$(ob_outputDirectory)/wheels"/mssql_python_rs-*-cp311-abi3-macosx_15_0_universal2.whl)
       if [ "${#wheels[@]}" -ne 1 ]; then
-        echo "Expected one cp310-abi3 macOS universal2 wheel, found ${#wheels[@]}" >&2
+        echo "Expected one cp311-abi3 macOS universal2 wheel, found ${#wheels[@]}" >&2
         exit 1
       fi
       echo "##vso[task.setvariable variable=macosWheelPath]${wheels[0]}"

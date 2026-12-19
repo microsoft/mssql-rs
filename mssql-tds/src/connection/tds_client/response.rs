@@ -1568,11 +1568,12 @@ impl TdsClient {
     /// [`complete_current_result`](Self::complete_current_result) without
     /// entering an async runtime, when it needs no I/O.
     ///
-    /// The RPC tail is settled here only when every token of it — RETURNSTATUS
-    /// tokens and the terminal DONEPROC — is already in the current packet.
-    /// Anything else the async look-ahead would park or process (RETURNVALUE,
-    /// ENVCHANGE, the next result, a DONEPROC with MORE or ERROR) returns
-    /// [`CursorPoll::Pending`], which consumes nothing.
+    /// The RPC tail is settled here only when every token of it — RETURNVALUE
+    /// and RETURNSTATUS tokens and the terminal DONEPROC — is already in the
+    /// current packet. Anything else the async look-ahead would park or process
+    /// (an encrypted or unsupported RETURNVALUE, ENVCHANGE, the next result, a
+    /// DONEPROC with MORE or ERROR) returns [`CursorPoll::Pending`], which
+    /// consumes nothing.
     pub fn try_complete_current_result(&mut self) -> TdsResult<CursorPoll<bool>> {
         if !self.current_result_set_has_been_read_till_end {
             return Ok(CursorPoll::Ready(false));
@@ -1597,20 +1598,15 @@ impl TdsClient {
             return Ok(CursorPoll::Pending);
         }
 
-        let mut offset = 0;
-        loop {
-            match self.transport.peek_buffered_tail_token(offset) {
-                Some((Tokens::ReturnStatus(_), length)) => offset += length,
-                Some((Tokens::DoneProc(done), _)) if !done.has_more() && !done.has_error() => {
-                    break;
-                }
-                _ => return Ok(CursorPoll::Pending),
-            }
+        if !self.buffered_rpc_tail_is_whole() {
+            return Ok(CursorPoll::Pending);
         }
 
         // Mirrors `settle_rpc_terminator` reading these tokens one at a time
         // through `next_response_token`.
-        while let Some((token, length)) = self.transport.peek_buffered_tail_token(0) {
+        while let Some((token, length)) = self.transport.peek_buffered_tail_token(0)
+            && Self::is_sync_rpc_tail_token(&token)
+        {
             let start = self.request_timeout_start();
             let consumed = self
                 .transport
@@ -1630,6 +1626,12 @@ impl TdsClient {
                 Tokens::ReturnStatus(return_status) => {
                     self.last_return_status = ReturnStatus::Received(return_status.value);
                 }
+                Tokens::ReturnValue(mut return_value_token) => {
+                    // Plaintext, so `finalize_return_value` would only restore
+                    // the name and convert it.
+                    self.restore_output_param_name(&mut return_value_token);
+                    self.push_return_value(return_value_token.into());
+                }
                 Tokens::DoneProc(_) => {
                     self.remaining_request_timeout = None;
                     self.cancel_handle = None;
@@ -1642,6 +1644,34 @@ impl TdsClient {
         Err(crate::error::Error::ImplementationError(
             "Buffered RPC tail changed between its scan and its read".to_string(),
         ))
+    }
+
+    /// Whether the RPC tail up to its final DONEPROC is in the current packet
+    /// and every token of it is one [`Self::is_sync_rpc_tail_token`] admits.
+    fn buffered_rpc_tail_is_whole(&self) -> bool {
+        let mut offset = 0;
+        while let Some((token, length)) = self.transport.peek_buffered_tail_token(offset)
+            && Self::is_sync_rpc_tail_token(&token)
+        {
+            if matches!(token, Tokens::DoneProc(_)) {
+                return true;
+            }
+            offset += length;
+        }
+        false
+    }
+
+    /// A procedure-tail token the synchronous reader handles as
+    /// `settle_rpc_terminator` does. An encrypted RETURNVALUE is excluded
+    /// because decrypting it can fail; `buffered_return_value_token` never
+    /// yields one, and this keeps both loops of the reader from relying on that.
+    fn is_sync_rpc_tail_token(token: &Tokens) -> bool {
+        match token {
+            Tokens::ReturnStatus(_) => true,
+            Tokens::ReturnValue(value) => value.column_metadata.crypto_metadata.is_none(),
+            Tokens::DoneProc(done) => !done.has_more() && !done.has_error(),
+            _ => false,
+        }
     }
 
     /// This functions returns to the next row in the result set.
@@ -1736,6 +1766,23 @@ impl TdsClient {
         name.strip_prefix('@').unwrap_or(name).to_ascii_uppercase()
     }
 
+    /// Gives an output parameter the server returned unnamed the name it was
+    /// sent with. The parser copies the wire name into both fields.
+    pub(super) fn restore_output_param_name(
+        &self,
+        token: &mut crate::token::tokens::ReturnValueToken,
+    ) {
+        if token.param_name.is_empty()
+            && let Some((_, name)) = self
+                .output_names_by_ordinal
+                .iter()
+                .find(|(ordinal, _)| *ordinal == token.param_ordinal)
+        {
+            token.param_name.clone_from(name);
+            token.column_metadata.column_name.clone_from(name);
+        }
+    }
+
     /// Converts a RETURNVALUE token into a [`ReturnValue`], decrypting the value
     /// when it is an encrypted Always Encrypted output parameter and result
     /// decryption is active for the current command.
@@ -1754,16 +1801,7 @@ impl TdsClient {
         &self,
         mut token: crate::token::tokens::ReturnValueToken,
     ) -> TdsResult<ReturnValue> {
-        if token.param_name.is_empty()
-            && let Some((_, name)) = self
-                .output_names_by_ordinal
-                .iter()
-                .find(|(ordinal, _)| *ordinal == token.param_ordinal)
-        {
-            // The parser copies the wire name into both fields.
-            token.param_name.clone_from(name);
-            token.column_metadata.column_name.clone_from(name);
-        }
+        self.restore_output_param_name(&mut token);
         // Only decrypt when the encrypted value carries crypto metadata and
         // result decryption is enabled for this command. Otherwise pass the value
         // through unchanged (plaintext, or ciphertext varbinary when encryption is

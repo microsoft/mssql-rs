@@ -42,15 +42,15 @@ Feed simple index (anonymous read):
 
 | Platform | Wheel tag | Supported CPython versions |
 |---|---|---|
-| Windows x64 (`win_amd64`) | `cp310-abi3` | 3.10+ |
-| Windows ARM64 (`win_arm64`) | `cp310-abi3` | 3.11+ |
-| Linux glibc 2.28 x64 (`manylinux_2_28_x86_64`) | `cp310-abi3` | 3.10+ |
-| Linux glibc 2.28 ARM64 (`manylinux_2_28_aarch64`) | `cp310-abi3` | 3.10+ |
-| Linux glibc 2.34 x64 (`manylinux_2_34_x86_64`) | `cp310-abi3` | 3.10+ |
-| Linux glibc 2.34 ARM64 (`manylinux_2_34_aarch64`) | `cp310-abi3` | 3.10+ |
-| Linux musl x64 (`musllinux_1_2_x86_64`) | `cp310-abi3` | 3.10+ |
-| Linux musl ARM64 (`musllinux_1_2_aarch64`) | `cp310-abi3` | 3.10+ |
-| macOS universal2 (`macosx_15_0_universal2`) | `cp310-abi3` | 3.10+ |
+| Windows x64 (`win_amd64`) | `cp311-abi3` | 3.11+ |
+| Windows ARM64 (`win_arm64`) | `cp311-abi3` | 3.11+ |
+| Linux glibc 2.28 x64 (`manylinux_2_28_x86_64`) | `cp311-abi3` | 3.11+ |
+| Linux glibc 2.28 ARM64 (`manylinux_2_28_aarch64`) | `cp311-abi3` | 3.11+ |
+| Linux glibc 2.34 x64 (`manylinux_2_34_x86_64`) | `cp311-abi3` | 3.11+ |
+| Linux glibc 2.34 ARM64 (`manylinux_2_34_aarch64`) | `cp311-abi3` | 3.11+ |
+| Linux musl x64 (`musllinux_1_2_x86_64`) | `cp311-abi3` | 3.11+ |
+| Linux musl ARM64 (`musllinux_1_2_aarch64`) | `cp311-abi3` | 3.11+ |
+| macOS universal2 (`macosx_15_0_universal2`) | `cp311-abi3` | 3.11+ |
 
 Each wheel uses Python's stable ABI and replaces the per-minor CPython wheels for
 its platform. Free-threaded CPython is not supported by `abi3`.
@@ -562,15 +562,15 @@ wheel per platform:
 
 ```
 mssql-python-rs 0.3.0.dev20260217140071
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-win_amd64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-win_arm64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-manylinux_2_28_x86_64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-manylinux_2_28_aarch64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-manylinux_2_34_x86_64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-manylinux_2_34_aarch64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-musllinux_1_2_x86_64.whl
-├── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-musllinux_1_2_aarch64.whl
-└── mssql_python_rs-0.3.0.dev20260217140071-cp310-abi3-macosx_15_0_universal2.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-win_amd64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-win_arm64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-manylinux_2_28_x86_64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-manylinux_2_28_aarch64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-manylinux_2_34_x86_64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-manylinux_2_34_aarch64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-musllinux_1_2_x86_64.whl
+├── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-musllinux_1_2_aarch64.whl
+└── mssql_python_rs-0.3.0.dev20260217140071-cp311-abi3-macosx_15_0_universal2.whl
 ```
 
 ## Traceability

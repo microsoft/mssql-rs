@@ -1568,6 +1568,9 @@ where
                 response.len()
             );
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1614,6 +1617,9 @@ async fn handle_encrypted_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} encrypted bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1667,6 +1673,9 @@ async fn handle_encrypted_tds_wrapped_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} encrypted bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -1715,6 +1724,9 @@ async fn handle_unencrypted_connection(
         while let Some(response) = processor.process_packet(&mut socket).await? {
             debug!("Sending {} bytes response", response.len());
             socket.write_all(&response).await?;
+            if processor.close_requested() {
+                break;
+            }
         }
         if processor.close_requested() {
             debug!("Closing connection {} after its closing query", addr);
@@ -2751,5 +2763,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(token_names(&message_payload(&reply)), ["DONE"]);
+    }
+
+    #[tokio::test]
+    async fn coalesced_closing_batch_does_not_answer_following_packet() {
+        use tokio::io::AsyncWriteExt;
+
+        let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+        let registry = server.query_registry();
+        {
+            let mut reg = registry.lock().await;
+            reg.register(
+                "SELECT CLOSE_NOW",
+                crate::query_response::QueryResponse::select_one(),
+            );
+            reg.close_connection_after("SELECT CLOSE_NOW");
+            reg.register(
+                "SELECT AFTER_CLOSE",
+                crate::query_response::QueryResponse::select_one(),
+            );
+        }
+        let addr = server.local_addr();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // PreLogin
+        client
+            .write_all(&[0x12, 0x01, 0x00, 0x09, 0, 0, 1, 0, 0xFF])
+            .await
+            .unwrap();
+        let mut hdr = [0u8; PACKET_HEADER_SIZE];
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+
+        // Login7 (minimal 94-byte body)
+        let login = packet(PacketType::Login7, 0x01, &[0u8; 94]);
+        client.write_all(&login).await.unwrap();
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        client
+            .read_exact(&mut vec![0u8; len - PACKET_HEADER_SIZE])
+            .await
+            .unwrap();
+
+        // Send closing batch and follow-up batch in ONE write so both land in one read_buf.
+        let both = [
+            packet(PacketType::SqlBatch, 0x01, &batch_body("SELECT CLOSE_NOW")),
+            packet(
+                PacketType::SqlBatch,
+                0x01,
+                &batch_body("SELECT AFTER_CLOSE"),
+            ),
+        ]
+        .concat();
+        client.write_all(&both).await.unwrap();
+
+        // Read the closing batch's response.
+        client.read_exact(&mut hdr).await.unwrap();
+        let len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        let mut body = vec![0u8; len - PACKET_HEADER_SIZE];
+        client.read_exact(&mut body).await.unwrap();
+        assert_eq!(body[0], 0x81);
+
+        // Next read must be immediate EOF — the coalesced follow-up batch must not be answered.
+        let mut extra = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), client.read(&mut extra))
+            .await
+            .expect("server must close immediately after closing batch")
+            .unwrap();
+        assert_eq!(n, 0, "coalesced follow-up batch must not be answered");
+
+        shutdown_tx.send(()).unwrap();
+        let _ = task.await;
     }
 }

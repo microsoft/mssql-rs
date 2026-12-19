@@ -89,6 +89,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the
   first attempt, between attempts or during the last one. Assert the error and admission count.
+  Non-blocking or inline fast paths that accept an `Option<Instant>` deadline only to forward it
+  on `Pending` must still reject an already-expired deadline (`Instant::now() >= deadline`) before
+  reserving credit, advancing sequence accounting, or writing to an immediately-ready stream.
+  *Audit question:* does every fast path accepting a deadline check expiration before mutating
+  state or emitting wire bytes when the stream completes synchronously? *Required test shape:* call
+  the fast path on an immediately-ready stream with an already-expired deadline, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify by deleting the deadline guard.
+- Serialize paired per-entity flags and shared aggregate counters. Updating a per-entity atomic
+  flag and a shared connection-wide counter (or packed count+epoch word) in separate unsynchronized
+  steps lets a concurrent clear or opposing toggle interleave between them, underflowing the count
+  or letting both callers miss a last-exit wake. Keep an `Acquire` atomic load fast path for
+  unchanged steady-state calls if needed, serialize actual transitions under a per-entity mutex,
+  and update the shared counter before publishing the flag (`Release`). *Audit question:* can a
+  concurrent clear or opposing toggle observe a flipped per-entity flag before its paired shared
+  counter update completes, leaving an idle final state with no caller observing the exit?
+  *Required test shape:* deterministically pause between transition steps while a second thread
+  clears or toggles, assert serialization, exact flag/count agreement, and that the exiting caller
+  reports the last-exit transition, and falsify by removing the lock. Whenever a lock-free
+  fast-path pre-check or try-lock is paired with an under-lock recheck or post-fence retry, also
+  test the pre-lock/pre-retry race window with a deterministic `#[cfg(test)]` hook that applies
+  the competing transition (clear, duplicate toggle, death, or unlock) before the lock or retry is
+  acquired, assert exact state/accounting/error outcomes, and falsify by deleting the under-lock
+  recheck or post-fence retry (and its flag reset).
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle or session captured before it. Install
@@ -108,6 +132,13 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
 
 ## Testing & Validation
 
+- For a stream wrapper used during TLS setup, which handshake entry points install it, and
+  which wrappers survive TLS removal? Probe the underlying I/O through each entry point rather
+  than testing only the wrapper in isolation. Add transparent wrappers to the write-boundary
+  test for both byte streams and message-delimited streams, and rerun it on the combined head
+  after merging a change to the stream trait.
+- For a buffering read wrapper, can an empty destination trigger a refill? Poll it with an idle,
+  open source and require immediate success for an empty destination and `Pending` for a nonempty one.
 - Put pure wire-logic unit tests in inline `#[cfg(test)]` modules with fixed-bytes oracles paired
   with round-trip and negative/boundary tests ([`protocol-to-tests`](../skills/protocol-to-tests/SKILL.md),
   [`tdd-protocol-slice`](../skills/tdd-protocol-slice/SKILL.md)).
@@ -121,6 +152,9 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   advancement before post-send error returns — and verify each with a targeted mutant.
 - Prefer `mssql-mock-tds` for protocol-interaction tests; place live SQL Server integration tests
   under `mssql-tds/tests/` (see `mssql-tds/tests/TRANSPORT_TESTS_README.md`).
+- When tightening a shared authentication fixture, enumerate its existing consumers, including
+  ignored end-to-end tests selected by CI. Verify positive explicit-target tests still name a
+  registered principal and retain wrong-target rejection; token-only tests do not cover login.
 - Validate with `.\scripts\bclippy.ps1` / `./scripts/bclippy.sh` (runs the production-config
   `cargo clippy --frozen -p mssql-tds --lib -- -D warnings` pass before workspace `cargo bclippy`),
   `cargo bfmt`, and `cargo nextest run -p mssql-tds` / `cargo btest` (never bare `cargo test`).
