@@ -28,7 +28,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   header format/version, required-zero field (such as TVP `DbName` and `ColName`), identifier length cap, max-length
   bound (such as 2 GB `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width and discrete value domain (such as `DECIMAL`/`NUMERIC` sign
-  `0x00`/`0x01` and `BIT` `0x00`/`0x01`) against the exact `[MS-TDS]` section
+  `0x00`/`0x01` and `BIT`/`BITN` `0x00`/`0x01` consistently across RPC, TVP, BulkLoad, and
+  `sql_variant`) against the exact `[MS-TDS]` section
   (and sibling `mssql-tds` encoder/decoder) rather than checking only outer byte bounds, validate
   its full metadata/value framing and the entire remaining message (all parameters, trailing
   commands, rows, and terminal tokens) before classifying valid unimplemented input as

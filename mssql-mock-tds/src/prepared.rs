@@ -581,6 +581,8 @@ fn read_long_lob(
 #[derive(Clone, Copy)]
 enum TdsTypeSpec {
     Fixed(usize),
+    Bit,
+    BitN,
     Int4,
     IntN4,
     ByteLenExact(u8),
@@ -1011,7 +1013,8 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
 fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), ProtocolError> {
     match type_id {
         NULLTYPE => Ok((TdsTypeSpec::Fixed(0), rest)),
-        INT1 | BIT => Ok((TdsTypeSpec::Fixed(1), rest)),
+        INT1 => Ok((TdsTypeSpec::Fixed(1), rest)),
+        BIT => Ok((TdsTypeSpec::Bit, rest)),
         INT2 => Ok((TdsTypeSpec::Fixed(2), rest)),
         INT4 => Ok((TdsTypeSpec::Int4, rest)),
         DATETIM4 | FLT4 | MONEY4 => Ok((TdsTypeSpec::Fixed(4), rest)),
@@ -1033,6 +1036,8 @@ fn parse_type_spec(type_id: u8, rest: &[u8]) -> Result<(TdsTypeSpec, &[u8]), Pro
             }
             let spec = if type_id == INTN && max_len == 4 {
                 TdsTypeSpec::IntN4
+            } else if type_id == BITN {
+                TdsTypeSpec::BitN
             } else {
                 TdsTypeSpec::ByteLenExact(max_len)
             };
@@ -1197,6 +1202,40 @@ fn read_typed_value(
             data.get(n..)
                 .ok_or_else(|| rpc_error("Truncated fixed-width value"))?,
         )),
+        TdsTypeSpec::Bit => {
+            let (&val, rest) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BIT value"))?;
+            if !matches!(val, 0x00 | 0x01) {
+                return Err(rpc_error(format!(
+                    "Invalid BIT value 0x{val:02x} (expected 0x00 or 0x01, MS-TDS 2.2.5.4.1)"
+                )));
+            }
+            Ok((RpcParamValue::Other, rest))
+        }
+        TdsTypeSpec::BitN => {
+            let (&len, val) = data
+                .split_first()
+                .ok_or_else(|| rpc_error("Truncated BITN value length"))?;
+            match len {
+                0 => Ok((RpcParamValue::Other, val)),
+                1 => {
+                    let (&byte, rest) = val
+                        .split_first()
+                        .ok_or_else(|| rpc_error("Truncated BITN value"))?;
+                    if !matches!(byte, 0x00 | 0x01) {
+                        return Err(rpc_error(format!(
+                            "Invalid BITN value 0x{byte:02x} (expected 0x00 or 0x01, \
+                             MS-TDS 2.2.5.4.2)"
+                        )));
+                    }
+                    Ok((RpcParamValue::Other, rest))
+                }
+                _ => Err(rpc_error(format!(
+                    "Invalid BITN value length {len} for declared width 1"
+                ))),
+            }
+        }
         TdsTypeSpec::Int4 => {
             let bytes: [u8; 4] = data
                 .get(..4)
@@ -2835,6 +2874,25 @@ mod tests {
                 vec![0, 0x04, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
             ),
             (
+                "TVP BITN column invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, BITN, 1, 0,    // col 1: BITN(1), ColName=""
+                    0x00, // end optional metadata
+                    0x01, 1, 0x02, // TVP_ROW: len=1, value=0x02 (invalid BIT)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "RPC BIT invalid boolean value 0x02 (MS-TDS 2.2.5.4.1)",
+                vec![0, 0, BIT, 0x02],
+            ),
+            (
+                "RPC BITN invalid boolean value 0x02 (MS-TDS 2.2.5.4.2)",
+                vec![0, 0, BITN, 1, 1, 0x02],
+            ),
+            (
                 "TVP forbidden legacy INT4 (0x38) column type (MS-TDS 2.2.5.5.3.3)",
                 vec![
                     0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x00, 0x38, 0, 0x00, 0x00,
@@ -2958,6 +3016,20 @@ mod tests {
                     0x00, // end optional metadata
                     0x01, 2, 0, b'a', 0, 4, 42, 0, 0,
                     0,    // TVP_ROW: NVARCHAR("a") then INTN(42)
+                    0x00, // end rows
+                ],
+            ),
+            (
+                "TVPTYPE (0xF3) BITN column with valid 0x00, 0x01, and NULL rows",
+                "0xf3",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, // TVP header
+                    1, 0, // col_count = 1
+                    0, 0, 0, 0, 0x01, 0x00, BITN, 1, 0,    // col 1: BITN(1)
+                    0x00, // end optional metadata
+                    0x01, 1, 0x00, // row 1: false
+                    0x01, 1, 0x01, // row 2: true
+                    0x01, 0,    // row 3: NULL
                     0x00, // end rows
                 ],
             ),
