@@ -112,7 +112,6 @@ def test_shutdown_during_timeout_conversion_reports_closed():
     {"column_encryption": "Enabled"},
     {"column_encryption_setting": "Enabled"},
     {"mars_enabled": True},
-    {"connect_retry_count": 1},
     {"packet_size": 1},
     {"packet_size": 32769},
     {"unknown": "secret-must-not-appear"},

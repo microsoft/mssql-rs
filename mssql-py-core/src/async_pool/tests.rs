@@ -1520,3 +1520,349 @@ asyncio.run(run())
     });
     assert_eq!(Arc::strong_count(&transport), 1);
 }
+
+fn opened(client: mssql_tds::connection::tds_client::TdsClient) -> OpenedConnection {
+    OpenedConnection::new(
+        client,
+        AuthMetadata {
+            binding: spec().expected_auth().clone(),
+            expiry: TokenExpiry::NonToken,
+        },
+    )
+}
+
+#[test]
+fn pooled_access_retires_dead_or_refused_recovery_but_direct_access_does_not() {
+    use crate::async_session::ClaimError;
+    use mssql_tds::error::Error;
+
+    let runtime = pyo3_async_runtimes::tokio::get_runtime();
+    runtime.block_on(async {
+        for (pooled, case) in [
+            (true, "dead"),
+            (true, "refused"),
+            (true, "other"),
+            (false, "dead"),
+            (false, "refused"),
+        ] {
+            let manager = manager();
+            let (client, _) = tds_client_from_tokens_capturing(vec![
+                done_no_more(),
+                env_change_reset_connection(),
+                done_no_more(),
+            ]);
+            let (replacement, _) = tds_client_from_tokens_capturing(vec![done_no_more()]);
+            let factory = Factory {
+                clients: Mutex::new(VecDeque::from([opened(client), opened(replacement)])),
+                calls: AtomicUsize::new(0),
+            };
+            let logical = Arc::new(if pooled {
+                let lease = acquire(&manager, &factory).await;
+                LogicalConnection::from_handle(ConnHandle::Pooled(Box::new(lease)), CLOSE_TIMEOUT)
+            } else {
+                LogicalConnection::new(tds_client_from_tokens_capturing(vec![]).0)
+            });
+            let claim = logical.state.claim_execute(1).unwrap();
+            {
+                let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                assert_eq!(access.is_pooled(), pooled);
+                match case {
+                    "dead" => access.mark_connection_dead(),
+                    "refused" => access.observe_error(&Error::ConnectionClosed(
+                        "session state does not allow recovery".into(),
+                    )),
+                    _ => access.observe_error(&Error::OperationCancelledError(
+                        "attention acknowledged".into(),
+                    )),
+                }
+            }
+            let retired = pooled && case != "other";
+            assert_eq!(logical.state.is_broken(), retired, "{pooled} {case}");
+            assert_eq!(logical.state.must_discard(), retired, "{pooled} {case}");
+            if retired {
+                assert!(matches!(
+                    logical.lock_operation(claim.operation_id).await,
+                    Err(ClaimError::Broken)
+                ));
+            }
+            logical.state.release_operation(claim.operation_id);
+            LogicalConnection::wait_closed(logical.start_close(
+                CloseMode::Rollback,
+                CLOSE_TIMEOUT,
+                None,
+            ))
+            .await
+            .unwrap();
+            if pooled {
+                // max_size=1: a retired session is destroyed and its slot reopened.
+                drop(acquire(&manager, &factory).await);
+                assert_eq!(
+                    factory.calls.load(Ordering::SeqCst),
+                    if retired { 2 } else { 1 }
+                );
+            }
+            manager.shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn pooled_entra_recovery_requires_the_operations_active_bound_scope() {
+    use crate::async_handle::{BindingReader, PooledEntraAuth, ScopeBuilder};
+    use crate::async_session::ClaimError;
+    use crate::pool::auth::RecoveryAuth;
+    use mssql_mock_tds::{MockTdsServer, QueryResponse};
+    use mssql_tds::connection::client_context::TdsAuthenticationMethod;
+    use mssql_tds::connection::tds_client::ExecuteOptions;
+    use mssql_tds::core::{EncryptionOptions, EncryptionSetting};
+    use pyo3::types::PyModule;
+
+    const CLOSING: &str = "SELECT 1 AS close_session";
+
+    Python::attach(|py| {
+        let event_loop = py
+            .import("asyncio")
+            .unwrap()
+            .call_method0("new_event_loop")
+            .unwrap();
+        let locals = pyo3_async_runtimes::TaskLocals::new(event_loop.clone())
+            .copy_context(py)
+            .unwrap();
+        let provider = PyModule::from_code(
+            py,
+            c"import time\nfrom types import SimpleNamespace\nclass Credential:\n    def __init__(self):\n        self.calls = 0\n        self.epoch = 1\n        self.switch_on = 0\n    async def get_token(self, scope):\n        self.calls += 1\n        if self.calls == self.switch_on:\n            self.epoch = 2\n        return SimpleNamespace(token='opaque', expires_on=int(time.time()) + 3600)\n",
+            c"pooled_scope_credential.py",
+            c"pooled_scope_credential",
+        )
+        .unwrap()
+        .getattr("Credential")
+        .unwrap()
+        .call0()
+        .unwrap()
+        .unbind();
+        let provider = Arc::new(provider);
+        let future =
+            pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, async move {
+                let server = MockTdsServer::new("127.0.0.1:0").await.unwrap();
+                let address = server.local_addr();
+                let connections = server.connection_store();
+                {
+                    let registry = server.query_registry();
+                    let mut registry = registry.lock().await;
+                    registry.set_session_recovery(true);
+                    registry.set_reset_connection_ack(true);
+                    registry.register("SELECT 1", QueryResponse::select_one());
+                    registry.register(CLOSING, QueryResponse::select_one());
+                    registry.close_connection_after(CLOSING);
+                }
+                let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+                let task = tokio::spawn(server.run_with_shutdown(shutdown_rx));
+
+                let get = |name: &'static str| {
+                    Python::attach(|py| {
+                        provider
+                            .getattr(py, name)
+                            .unwrap()
+                            .extract::<usize>(py)
+                            .unwrap()
+                    })
+                };
+                let set = |name: &'static str, value: usize| {
+                    Python::attach(|py| provider.setattr(py, name, value).unwrap())
+                };
+                let factory = {
+                    let provider = provider.clone();
+                    move || {
+                        Python::attach(|py| {
+                            crate::async_entra_token_factory::AsyncPythonEntraIdTokenFactory::new(
+                                py,
+                                provider.clone_ref(py),
+                            )
+                        })
+                    }
+                };
+                let reader: BindingReader = {
+                    let provider = provider.clone();
+                    Arc::new(move || {
+                        Python::attach(|py| {
+                            let epoch = provider
+                                .getattr(py, "epoch")
+                                .unwrap()
+                                .extract::<u8>(py)
+                                .unwrap();
+                            AuthBinding::new(vec![epoch].into_boxed_slice())
+                        })
+                    })
+                };
+                let binding = AuthBinding::new(vec![1].into_boxed_slice()).unwrap();
+                let mut context = ClientContext::with_data_source(&format!(
+                    "tcp:{},{}",
+                    address.ip(),
+                    address.port()
+                ));
+                context.tds_authentication_method =
+                    TdsAuthenticationMethod::ActiveDirectoryManagedIdentity;
+                context.user_name = "11111111-2222-3333-4444-555555555555".into();
+                context.connect_retry_count = 1;
+                context.connect_retry_interval = 1;
+                context.encryption_options = EncryptionOptions {
+                    mode: EncryptionSetting::PreferOff,
+                    trust_server_certificate: true,
+                    ..Default::default()
+                };
+                let spec = ConnectSpec::managed_identity(
+                    context,
+                    binding.clone(),
+                    "test-tenant".into(),
+                    None,
+                );
+                let manager = manager();
+                for mode in ["scoped", "inactive", "changed-before", "changed-during"] {
+                    set("epoch", 1);
+                    set("switch_on", 0);
+                    let login = RecoveryAuth::new(binding.clone(), "test-tenant".into())
+                        .unwrap()
+                        .activate(
+                            factory().unwrap(),
+                            {
+                                let reader = reader.clone();
+                                move || reader()
+                            },
+                            Duration::ZERO,
+                        )
+                        .unwrap();
+                    let lease = manager
+                        .acquire(
+                            PoolKey::new(Box::new([2])).unwrap(),
+                            &spec,
+                            &login,
+                            isolation(None).unwrap(),
+                            AcquireControl::from_timeout(
+                                Instant::now(),
+                                CLOSE_TIMEOUT,
+                                CancellationToken::new(),
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    // The login scope ends with connect; idle clients keep only the weak callback.
+                    drop(login);
+                    let builder: ScopeBuilder = {
+                        let factory = factory.clone();
+                        Arc::new(move |_| factory())
+                    };
+                    let logical = Arc::new(
+                        LogicalConnection::from_handle(
+                            ConnHandle::Pooled(Box::new(lease)),
+                            CLOSE_TIMEOUT,
+                        )
+                        .with_pooled_auth(PooledEntraAuth::new(
+                            builder,
+                            reader.clone(),
+                            Duration::ZERO,
+                        )),
+                    );
+
+                    let claim = logical.state.claim_execute(1).unwrap();
+                    {
+                        let mut access = logical.lock_operation(claim.operation_id).await.unwrap();
+                        access
+                            .execute(CLOSING.into(), ExecuteOptions::default())
+                            .await
+                            .unwrap();
+                        access.close_query().await.unwrap();
+                    }
+                    logical.state.release_operation(claim.operation_id);
+                    // The leased session is the newest login: wait until the server closed it.
+                    let session = *connections.lock().await.all().keys().max().unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !connections.lock().await.is_transport_closed(session) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+
+                    let calls = get("calls");
+                    let claim = logical.state.claim_execute(1).unwrap();
+                    if mode == "changed-before" {
+                        set("epoch", 2);
+                        let auth = Python::attach(|py| logical.operation_auth(py));
+                        assert!(auth.is_some());
+                        assert!(matches!(
+                            logical
+                                .lock_operation_with_auth(claim.operation_id, auth)
+                                .await,
+                            Err(ClaimError::Broken)
+                        ));
+                    } else {
+                        if mode == "changed-during" {
+                            set("switch_on", calls + 1);
+                        }
+                        let auth = if mode == "inactive" {
+                            None
+                        } else {
+                            Python::attach(|py| logical.operation_auth(py))
+                        };
+                        let mut access = logical
+                            .lock_operation_with_auth(claim.operation_id, auth)
+                            .await
+                            .unwrap();
+                        let result = access
+                            .execute("SELECT 1".into(), ExecuteOptions::default())
+                            .await;
+                        if mode == "scoped" {
+                            result.unwrap();
+                            access.close_query().await.unwrap();
+                            assert_eq!(access.connection_recovery_count(), 1);
+                        } else {
+                            assert!(result.is_err(), "{mode}");
+                            eprintln!("DEBUG {mode}: {:?}", result.err());
+                        }
+                    }
+                    logical.state.release_operation(claim.operation_id);
+                    assert_eq!(logical.state.is_broken(), mode != "scoped", "{mode}");
+                    let acquired = usize::from(matches!(mode, "scoped" | "changed-during"));
+                    assert_eq!(get("calls"), calls + acquired, "{mode}");
+                    LogicalConnection::wait_closed(logical.start_close(
+                        CloseMode::Rollback,
+                        CLOSE_TIMEOUT,
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                }
+                manager.shutdown().await.unwrap();
+                {
+                    let store = connections.lock().await;
+                    // Only the scoped recovery reached application work.
+                    let recovered_requests = store
+                        .all()
+                        .iter()
+                        .filter(|(id, info)| {
+                            store
+                                .login_details(**id)
+                                .is_some_and(|login| login.recovery_login)
+                                && !info.transaction_descriptor_headers.is_empty()
+                        })
+                        .count();
+                    assert_eq!(recovered_requests, 1);
+                }
+                shutdown.send(()).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        event_loop
+            .call_method1("run_until_complete", (future,))
+            .unwrap();
+        event_loop.call_method0("close").unwrap();
+    });
+}
