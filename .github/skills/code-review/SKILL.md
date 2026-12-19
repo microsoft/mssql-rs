@@ -414,32 +414,30 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   regime and leaves the risky one uncovered.
 - **Worked examples, commands, targets and anchors in docs and scripts are checkable
   claims, not commentary.** Execute or resolve, at that commit, every command, flag,
-  test target and link anchor a changed doc, README or script names: a command labeled
-  as one tool that runs another, a test target that a later change adds, and a link to
-  an entry that lands later have all passed review. When prose claims an alias or wrapper
-  script runs a sub-check, verify its definition (such as `.cargo/config.toml` or
-  `scripts/*`) actually executes it. When prose cites a ledger or
-  reference doc for a concrete rule or example, check that the cited entry exists in
-  that document at this commit, not only that the file path resolves. Feature-specific
-  crate instructions, known gaps, and review rules belong in the PR that introduces the
-  feature, not ahead of it on `main`. Prefer pointing at the manifest source of truth
-  (`rust-toolchain.toml`, `package.json`, `Cargo.toml`, pipeline variables) over copying
-  version literals into docs or instructions; if a literal copy is kept, pin it against
-  its manifest in a test. When a skill invokes a sub-agent or host-specific tool not
-  defined in `.github/agents/`, check that it names a fallback for hosts that lack it.
-  When a doc embeds a script or command targeting a broad runtime (such as Python 3),
-  check that it avoids newer-minor-only syntax (for example PEP 701 backslashes in
-  f-string expressions before Python 3.12) and that a test compiles or runs it on the
-  minimum supported version.
-  Run each command,
-  or its `list` or `--help` form when it needs a server; a check that only resolves
-  names passes one missing its subcommand. A count or measurement names the revision it
-  was measured at.
-  Byte counts, code points and expansion arithmetic in a design doc are load-bearing for
-  whoever picks up the deferred work, and cost seconds to verify. One revision called
-  `&#9749;` (U+2615) an "eight-byte numeric character reference" and totalled three of
-  them as 24 bytes offered to a `varchar(3)`; it is seven bytes, so 21. The 8 belonged
-  to the five-digit `&#26085;` (U+65E5) example nearby.
+  test target and link anchor a changed doc, README or script names (run each command,
+  or its `list` or `--help` form when it needs a server; resolving names alone passes
+  one missing its subcommand): a command labeled as one tool that runs another, a test
+  target that a later change adds, and a link to an entry that lands later have all
+  passed review. When prose claims an alias or wrapper script runs a sub-check, verify
+  its definition (such as `.cargo/config.toml` or `scripts/*`) actually executes it.
+  When prose cites a ledger or reference doc for a concrete rule or example, check that
+  the cited entry exists in that document at this commit, not only that the file path
+  resolves. Feature-specific crate instructions, known gaps, and review rules belong in
+  the PR that introduces the feature, not ahead of it on `main`. Prefer pointing at the
+  manifest source of truth (`rust-toolchain.toml`, `package.json`, `Cargo.toml`,
+  pipeline variables) over copying version literals into docs or instructions; if a
+  literal copy is kept, pin it against its manifest in a test. When a skill invokes a
+  sub-agent or host-specific tool not defined in `.github/agents/`, check that it names
+  a fallback for hosts that lack it. When a doc embeds a script or command targeting a
+  broad runtime (such as Python 3), check that it avoids newer-minor-only syntax (for
+  example PEP 701 backslashes in f-string expressions before Python 3.12) and that a
+  test compiles or runs it on the minimum supported version. A count or measurement
+  names the revision it was measured at. Byte counts, code points and expansion
+  arithmetic in a design doc are load-bearing for whoever picks up the deferred work,
+  and cost seconds to verify. One revision called `&#9749;` (U+2615) an "eight-byte
+  numeric character reference" and totalled three of them as 24 bytes offered to a
+  `varchar(3)`; it is seven bytes, so 21. The 8 belonged to the five-digit `&#26085;`
+  (U+65E5) example nearby.
 - **A parity claim can cover only some arms of the state it selects on.** For a
   state-dependent SQLSTATE in `mssql-odbc`, ask which arms the measurement exercised:
   each result shape (with columns, without columns, error), each way the statement got
@@ -455,78 +453,86 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   `Json_Catalog_PR_Validation` stage gated on its own PR number after five reviews
   passed over it.
 - **State an operation acquires must be restored on every exit, not only on success.**
-  For each session, token, lock, admission, spawned task or server-side transaction the
-  change acquires, list every exit of the enclosing operation — each `?`, early `return`,
-  `break`, drop or cancellation at an `.await`, and timeout — and find the one RAII guard
-  or release path that covers each. A server-side state change (BEGIN, SET, INSERT BULK)
-  needs a guard armed before the send and disarmed only when the server confirms;
-  per-request state is reset on entry, tested by crossing each way the previous request
-  ended with the next request's entry. Ask for an exit-kind matrix: success, a server
-  error after the final DONE, an early server error, a client failure after admission but
-  before the send, drop at each await, and timeout, each row showing the state free for
-  a sibling. A release guard that infers completion from held state reads a call dropped
-  while it legitimately holds the resource, such as an open result set or a parked write,
-  as a normal return. Ask whether each guard knows its call completed, or infers that
-  from state a normal return can also leave. Ask for a test that drops each call
-  continuing a held resource at an `.await` reached while the resource is held, and
-  asserts the resource is settled and the next call reports the interruption.
-  Similarly, when post-`.await` code reconciles a side effect an underlying callee may have
-  committed before yielding `Pending`, ask whether an external future drop (outer `select!` or
-  `timeout`) bypasses that reconciliation and leaves completion, sequence, or reset accounting
-  stale; require an RAII drop guard armed before `.await` and poll-then-drop tests both before
-  and after commit across every framing variant, including direct drop without detaching.
-- **A length-prefixed token parser must validate outer and inner `Length` prefixes before reading payloads.**
-  When a token or subtype header carries an outer byte length (`USHORT`/`DWORD`) or inner
-  length-prefixed fields (`B_VARBYTE`/`US_VARBYTE`), ask whether any branch discards the outer
-  length or calls an unbounded `read_*_varbyte` helper before checking the inner length prefix,
-  which lets a malformed outer or inner length consume the next token's bytes, leave trailing bytes
-  to be misinterpreted, or stall awaiting network I/O. Require validating both the outer length and
-  each fixed-size inner length prefix before consuming payload bytes, with tests that vary the
-  outer length independently of a valid inner body (plus a trailing sentinel byte), tests with
-  malformed inner lengths whose sum still equals the valid outer length, and tests with a valid
-  outer length plus an oversized inner length (`expected + 1` with trailing sentinel and `u8::MAX`
-  with no extra bytes) asserting the payload and sentinel remain unread.
-- **A request timeout must charge every wait to one deadline.** A budget applied per
-  phase — admission, a lock or barrier wait, the send, the response drain — with a fresh
-  allowance each time lets the total exceed what the caller asked for. Flag any
-  `timeout(budget, …)` whose budget is not derived from one absolute deadline taken at
-  entry. When an operation carries an absolute deadline, from the caller or an
-  operation-level timeout, every helper that waits on its behalf takes that deadline as a
-  parameter: a waiting helper whose signature accepts only a relative timeout cannot honor
-  it, so treat that signature as a red flag. Work budgets follow the same rule: poll,
-  frame and byte caps are one per operation, charged by every consumer, never reset per
-  call. Charge each wait once: a relative budget derived from a deadline already counts
-  every wait since the clock started, so charging it such a wait counts the wait twice.
-  For each per-command charge (admission, recovery, a lock wait), ask whether a request
-  that receives it can also take its budget from a deadline that started before the
-  charged wait. Ask for a delay injected at each wait before the response, waits inside
-  helpers included, asserting the total stays within the budget and the error is the
-  timeout, with rows inside the budget still succeeding. For each charge, ask for its
-  source crossed with each path that carries it, such as each kind of session a request
-  runs on, and with each clock start (before the wait, after it, none), asserting the
-  request ends at the one deadline; a double-charge mutant must fail.
-  Can a retry loop report exhaustion when a deadline stopped it instead? Compare the
-  exact diagnostics before, between and during attempts with a fully exhausted control.
-  Would the test fail if the same timeout came back after an over-budget retry delay?
-- **A test server must be a strict oracle by default in both directions.** A mock that
-  silently accepts a peer's protocol violation without recording it, or accidentally sends
-  what a real server never would — such as a packet longer than the negotiated size or an
-  out-of-order response — lets every client test above it pass against forbidden behavior.
-  Deliberately non-conformant or adversarial server responses are valid when testing that a
-  client rejects broken or malicious servers, provided they are explicitly opted into per
-  test or fault-injection knob rather than emitted by default. For each rule the spec puts
-  on the peer, check the mock checks it, records it in one place and, where the spec names
-  the server's reaction, follows it: it closes the connection or rejects the request as
-  required, and only a rule whose reaction is unverified is recorded and answered as
-  before. For each normal emitting site — timers and background tasks included — check it
-  stays conformant in every state and under every hold, stall and delay option unless an
-  explicit server-fault knob overrides it. Every check that expects a conformant client to
-  succeed asserts that no violation was recorded: tests, and also fuzz fixtures, smoke runs
-  and benchmark harnesses that read the mock's telemetry as evidence. A binding that
-  exposes that telemetry exposes the violation list with it. Read every parser the mock
-  applies to peer input: an error arm that only answers, or a fallback such as
-  `unwrap_or(default)` that reads a malformed field as a valid value, hides a malformed
-  message unless it records it. The message grammar is part of the rules.
+  For each acquired session, token, lock, admission, spawned task, or server-side
+  transaction (`BEGIN`, `SET`, `INSERT BULK`), check that one RAII guard or release path
+  covers every `?`, early `return`, `break`, drop/cancellation at an `.await`, and
+  timeout (arming server-side guards before send and disarming only on server
+  confirmation) and that per-request state resets on entry across every prior-request
+  exit (full `mssql-tds` rules in
+  [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Check
+  that each release guard knows its call completed rather than inferring normal
+  completion from held state (such as an open result set or parked write) that a normal
+  return can also leave, and that post-`.await`
+  reconciliation of side effects a callee may commit before yielding `Pending`
+  (completion, sequence, or reset accounting) uses an RAII drop guard armed before
+  `.await` so an external future drop (outer `select!` or `timeout`) cannot bypass it.
+  Require: an exit-kind matrix — success, server error after final DONE, early server
+  error, client failure after admission before send, drop at each `.await` (including
+  calls continuing a held resource while held, asserting it is settled and the next call
+  reports the interruption), and timeout — with each row leaving state free for a
+  sibling; before- and after-commit poll-then-drop tests across every framing variant,
+  including direct drop without detaching; and a reset-on-entry test crossing each way
+  the previous request ended with the next request's entry.
+- **Split per-entity atomic flags and shared aggregate counters can race into missed exits.**
+  When a helper updates a per-entity `AtomicBool` and a shared counter (or packed count+epoch
+  word) in separate unsynchronized steps, ask whether a concurrent clear or opposing toggle can
+  interleave between them, underflowing the counter or leaving the final state idle while neither
+  caller observes the last-exit transition; require per-entity lock serialization around the paired
+  transition and a deterministic interleaving test. When the helper (or any sibling state guard)
+  pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
+  retry, ask whether deleting the recheck or retry still leaves every test passing; require a
+  deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
+- **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
+  non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
+  immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=
+  deadline`; require checking expiration before mutating accounting or writing and a regression
+  pinning zero bytes written plus unskipped sequence on the next valid call.
+- **A length-prefixed token parser must validate outer and inner `Length` prefixes before
+  reading payloads.** When a token or subtype header carries an outer byte length
+  (`USHORT`/`DWORD`) or fixed-size inner length-prefixed fields
+  (`B_VARBYTE`/`US_VARBYTE`), check that every branch validates both the outer length
+  and each fixed-size inner length prefix before consuming payload bytes — never
+  discarding the outer length or calling an unbounded `read_*_varbyte` helper first
+  (avoiding over-read into the next token, misinterpreted trailing bytes, or network I/O
+  stalls). Require tests varying the outer length independently of a valid inner body
+  (with a trailing sentinel), malformed inner lengths summing to the valid outer length,
+  and a valid outer length paired with an oversized inner length (`expected + 1` with
+  trailing sentinel and `u8::MAX` with no extra bytes) asserting payload and sentinel
+  stay unread.
+- **A request timeout must charge every wait to one deadline.** Flag any
+  `timeout(budget, …)` on any wait (admission, lock/barrier wait, send, response drain) whose
+  budget is not derived from one absolute deadline taken at entry, any helper that waits
+  on behalf of an operation carrying a caller or operation-level absolute deadline but
+  whose signature takes only a relative timeout, and any work budget (poll, frame, or
+  byte cap) that is not a single operation-wide budget charged by every consumer and
+  never reset per call (full `mssql-tds` rules in
+  [`mssql-tds.instructions.md`](../../instructions/mssql-tds.instructions.md)). Check
+  that per-command waits (admission, recovery, lock wait) are never double-charged when
+  a request's relative budget was already derived from an earlier deadline. Require
+  delay-injection tests at every pre-response wait (including inside helpers) asserting
+  total time stays within budget with a timeout error while in-budget rows succeed, plus
+  a charge-source × carrying-path (e.g., session kind) × clock-start (before wait, after
+  wait, none) matrix asserting the request ends at the one deadline and failing under a
+  double-charge mutant. For retry loops, check that a
+  deadline stop is not reported as exhaustion — compare exact diagnostics before,
+  between, and during attempts against an exhausted control — and confirm the test fails
+  if the same timeout returns after an over-budget retry delay.
+- **A test server must be a strict oracle by default in both directions, and every
+  caller and exit must enforce it.** For each rule the spec puts on the peer (including
+  message grammar), check that the mock validates it without silent fallbacks
+  (`unwrap_or(default)`) or answer-only error arms, records violations in one place, and
+  applies the spec-named reaction (close or reject); a rule whose reaction is unverified
+  is recorded and answered as before. Check
+  that every normal emitting site — timers and background tasks
+  included — stays conformant (e.g., negotiated packet size, response ordering) in every
+  state and under holds, stalls, and delays unless an explicit per-test or
+  fault-injection knob opts out. Every conformant-client check (tests, fuzz fixtures,
+  smoke runs, and benchmarks reading mock telemetry) must assert zero recorded
+  violations, and bindings exposing telemetry must expose the violation list. When
+  `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or
+  exposes a carved knob, audit every connection loop, delayed exit, packet-type arm, and
+  handler against
+  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **Framed-stream split tests hide mid-frame EOF and overwrite bugs.** A two-chunk
   split passes `=` in place of `+=`, and closing only after complete frames hides
   clean-EOF truncation. Check that partial reads fail with `UnexpectedEof` mid-frame
@@ -577,13 +583,13 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   rollback errors with `|| true`. When a timeout or helper wrapper isolates a child in its
   own process group, ask whether it cleans up that process group on every cancellation
   signal the caller handles (`TERM`, `INT`, `HUP`) — preserving exit status and restoring
-  prior traps on return — rather than only `TERM`. Require unit tests for a failing or
-  malformed snapshot, failed secondary discovery with static config, a stalled
-  verification probe, each rollback branch returning non-zero, and signal interruption
-  during a bounded child asserting both rollback and child-group termination (plus pipe
-  EOF). Inject invalid configuration and an unexpected post-mutation abort: does the
-  former avoid mutation and the latter restore the exact snapshot, preserve failure
-  status, and fail closed if restoration fails?
+  prior traps on return — rather than only `TERM`. Require unit tests for invalid
+  configuration (confirming no mutation occurs), a failing or malformed snapshot, failed
+  secondary discovery with static config, a stalled verification probe, each rollback
+  branch returning non-zero, an unexpected post-mutation abort (restoring the exact
+  snapshot, preserving failure status, and failing closed if restoration fails), and
+  signal interruption during a bounded child asserting both rollback and child-group
+  termination (plus pipe EOF).
 - **Pipeline-wide wiring guards must discover targets dynamically, and reachability probes
   must stay evergreen.** When a setup step covers every job on a pool or image family, a
   hand-listed wiring test misses existing and future unwired jobs; scan `.pipeline/**/*.yml`
@@ -604,8 +610,8 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   template branch a step was added to (an `${{ if eq(parameters.osType, …) }}` arm no
   pipeline passes is dead), whether the pipeline's PR path exclusions skip PRs touching
   only the files the gate guards (such as `.github/**` or `**/*.md`), whether a CI
-  filter such as `-E 'test(…)'` covers every test
-  the target declares,   whether a test drives each gate to its failure, whether any custom heuristic gate is
+  filter such as `-E 'test(…)'` covers every test the target declares, whether a test
+  drives each gate to its failure, whether any custom heuristic gate is
   paired with valid edge-case controls so it cannot false-positive on inputs the real
   runtime accepts, and whether a recorded provenance field (toolchain, version, commit)
   is compared to its pin. A shell
@@ -651,10 +657,6 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **A package README's inventories follow the public surface.** No test reads a README's
   module table or its future-work list, so both drift silently. Compare the table with the
   crate's public modules, and the future work with what the change delivers.
-- **Mock parsers, encoders, split responses, and knobs must be checked at every caller and exit.**
-  When `mssql-mock-tds` tightens input parsing, bounds wire lengths, splits responses, or exposes a
-  carved knob, audit each connection loop, delayed exit, packet-type arm, and handler against
-  [`mssql-mock-tds.instructions.md`](../../instructions/mssql-mock-tds.instructions.md).
 - **A new skill or instruction rule can contradict sibling branches or `Validate`.** When a
   change adds a conditional rule to a multi-branch skill or instruction, ask which decision or
   mode branches it applies to and check every sibling branch and `Validate` bullet for
@@ -664,23 +666,27 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   single-purpose skills or instructions to satisfy unrelated clauses; test the wording against
   an existing single-purpose skill or instruction.
 - **An overlapped CI resource can be pruned by intervening housekeeping, and unbounded
-  CLI calls bypass scripted teardown.** When a pipeline change moves a pull or setup step
-  ahead of intervening wrapper steps (such as container runners that prune unused images
-  under disk pressure), ask whether the resource stays referenced until the consumer step
-  and is released on both success and early failure. In CI startup helpers, check that
-  preflight, launch, readiness, diagnostics, and cleanup are all bounded and share one
-  absolute deadline capped inside the outer step timeout, tested with a real pruning
-  trigger and delayed/stalled CLI calls whose injected delays alone exceed the budget
-  without relying on incidental polling overhead. Also audit the wall-clock cost of new
-  serial CI helper tests: mocked tests hitting production poll/kill-grace sleeps
-  (`sleep 2` / `sleep 5`) can add minutes to the job's critical path instead of using
-  validated fast overrides and minimal budget-exceeding delays. When testing timeouts on
-  whole-second clocks (`date +%s`), check that no `1s` budget can truncate to `0` before
-  the tested command starts or expire a nominally-succeeding call that shares a per-call
-  timeout with a hanging call (use `>= 2–3s`), that tests never assert a single branch
-  message or multi-iteration count against a live deadline shared by multiple bounded
-  calls (use a hang-then-succeed fixture or a deterministic fake clock instead), and that
-  elapsed ceilings still fail if a mutant substitutes a sibling timeout knob.
+  CLI calls bypass scripted teardown** (full pipeline rules in
+  [`pipelines.instructions.md`](../../instructions/pipelines.instructions.md); timing
+  test smells in [`audit-test-honesty`](../audit-test-honesty/SKILL.md) smell #12):
+  - *Overlapped resources:* when a pull or setup step moves ahead of intervening
+    wrappers (such as container runners pruning unused images under disk pressure),
+    check that the resource stays referenced until the consumer step, is released on
+    both success and early failure, and is tested against a real pruning trigger.
+  - *Bounded startup & fast helper tests:* in CI startup helpers, check that preflight,
+    launch, readiness, diagnostics, and cleanup are all bounded under one absolute
+    deadline capped inside the outer step timeout, tested with delayed/stalled CLI calls
+    whose injected delays alone exceed the budget without relying on incidental polling
+    overhead; check that serial helper tests use validated fast overrides and minimal
+    budget-exceeding delays rather than production poll/kill-grace sleeps (`sleep 2` /
+    `sleep 5`).
+  - *Whole-second clock tests (`date +%s`):* check that no `1s` budget can truncate to
+    `0` before the tested command starts or expire a nominally-succeeding call sharing a
+    per-call timeout with a hanging call (use `>= 2–3s`), that tests never assert a
+    single branch message or multi-iteration count against a live deadline shared by
+    multiple bounded calls (use a hang-then-succeed fixture or a deterministic fake
+    clock instead), and that elapsed ceilings still fail if a mutant substitutes a
+    sibling timeout knob.
 - **A skill can leave its edit boundaries, ownership rules, or verification workflows unnamed.**
   When a PR adds or revises a skill or instruction, ask what an unattended run would have to guess
   for each responsibility the file actually takes on: when it restricts editable paths, confirm

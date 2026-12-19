@@ -148,6 +148,35 @@ function Write-SqlKeyDiagnostics($cert, $label) {
     }
 }
 
+# Two Windows CI runs crashed SQL Server at boot ("misaligned log IOs", then "Hit Fatal
+# Error", #1133). That matches SQL Server's failure on disks reporting sectors over
+# 4 KB, but a healthy agent on the same image and SKU reported 512-byte logical and
+# 4 KB physical sectors with no stornvme override. Logged on every run to show whether
+# some agent deployments report a different sector size. See
+# https://learn.microsoft.com/troubleshoot/sql/database-engine/database-file-operations/troubleshoot-os-4kb-disk-sector-size
+function Get-DiskSectorReport {
+    try {
+        $instances = Get-SqlInstanceIds
+        $volumes = @('C:') + @($instances.Values | ForEach-Object {
+            $d = (Get-SqlStartupParameters $_)['d']
+            if ($d) { Split-Path -Qualifier $d }
+        }) | Sort-Object -Unique
+        foreach ($v in $volumes) {
+            "=== fsutil fsinfo sectorinfo $v"
+            & fsutil.exe fsinfo sectorinfo $v 2>&1 | Out-String -Width 400
+        }
+        Get-PhysicalDisk -ErrorAction Stop |
+            Format-Table FriendlyName, BusType, LogicalSectorSize, PhysicalSectorSize -AutoSize | Out-String -Width 400
+        $forced = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\stornvme\Parameters\Device' -ErrorAction SilentlyContinue).ForcedPhysicalSectorSizeInBytes
+        "=== stornvme ForcedPhysicalSectorSizeInBytes: $(if ($forced) { $forced -join ', ' } else { '(not set)' })"
+    } catch {
+        "Reading disk sector sizes failed: $($_.Exception.Message)"
+    } finally {
+        # PowerShell@2 exits with $LASTEXITCODE; a failed best-effort probe must not fail the step.
+        $global:LASTEXITCODE = 0
+    }
+}
+
 # Collects everything needed to explain why SQL Server will not start. Runs only on
 # failure; healthy runs never call it. Output goes to a pipeline artifact plus a
 # short console summary.
@@ -203,6 +232,7 @@ function Invoke-SqlStartupDiagnostics($reason) {
                 }
             }
             Get-PSDrive -PSProvider FileSystem | Format-Table Name, Root, Used, Free -AutoSize
+            Get-DiskSectorReport
             "=== Listeners on SQL ports"
             & netstat.exe -ano | Select-String -Pattern ':1433\s|:1434\s'
         }
@@ -261,6 +291,9 @@ function Invoke-SqlStartupDiagnostics($reason) {
         Write-Host "##[endgroup]"
     } catch {
         Write-Host "##[warning]Collecting SQL Server diagnostics failed: $($_.Exception.Message)"
+    } finally {
+        # sc.exe/netstat.exe exit codes must not fail a step whose restart later succeeds.
+        $global:LASTEXITCODE = 0
     }
 }
 
@@ -389,6 +422,9 @@ Get-WmiObject -Class Win32_Service
 (Get-WmiObject -Class Win32_Service | Where-Object { $_.Name -like "*MSSQLSERVER" }).StartName
 
 try {
+    Write-Host "##[group]Disk sector sizes"
+    Get-DiskSectorReport | Write-Host
+    Write-Host "##[endgroup]"
     Test-SqlServicesHealthyBeforeChanges
     New-And-Install-Certificates -instanceName $InstanceName
 } finally {

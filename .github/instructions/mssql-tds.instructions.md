@@ -89,6 +89,30 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the
   first attempt, between attempts or during the last one. Assert the error and admission count.
+  Non-blocking or inline fast paths that accept an `Option<Instant>` deadline only to forward it
+  on `Pending` must still reject an already-expired deadline (`Instant::now() >= deadline`) before
+  reserving credit, advancing sequence accounting, or writing to an immediately-ready stream.
+  *Audit question:* does every fast path accepting a deadline check expiration before mutating
+  state or emitting wire bytes when the stream completes synchronously? *Required test shape:* call
+  the fast path on an immediately-ready stream with an already-expired deadline, assert zero bytes
+  written and unchanged accounting (verified by a subsequent valid call emitting the unskipped
+  sequence), and falsify by deleting the deadline guard.
+- Serialize paired per-entity flags and shared aggregate counters. Updating a per-entity atomic
+  flag and a shared connection-wide counter (or packed count+epoch word) in separate unsynchronized
+  steps lets a concurrent clear or opposing toggle interleave between them, underflowing the count
+  or letting both callers miss a last-exit wake. Keep an `Acquire` atomic load fast path for
+  unchanged steady-state calls if needed, serialize actual transitions under a per-entity mutex,
+  and update the shared counter before publishing the flag (`Release`). *Audit question:* can a
+  concurrent clear or opposing toggle observe a flipped per-entity flag before its paired shared
+  counter update completes, leaving an idle final state with no caller observing the exit?
+  *Required test shape:* deterministically pause between transition steps while a second thread
+  clears or toggles, assert serialization, exact flag/count agreement, and that the exiting caller
+  reports the last-exit transition, and falsify by removing the lock. Whenever a lock-free
+  fast-path pre-check or try-lock is paired with an under-lock recheck or post-fence retry, also
+  test the pre-lock/pre-retry race window with a deterministic `#[cfg(test)]` hook that applies
+  the competing transition (clear, duplicate toggle, death, or unlock) before the lock or retry is
+  acquired, assert exact state/accounting/error outcomes, and falsify by deleting the under-lock
+  recheck or post-fence retry (and its flag reset).
 - Adopt the generation a request was admitted under. A path admitted with recovery allowed can
   return on a new connection generation, recovered by this call or by a sibling between the
   validity check and the admission; never reuse a handle or session captured before it. Install
