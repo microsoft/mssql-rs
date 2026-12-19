@@ -257,13 +257,14 @@ pub(crate) unsafe fn bound_param_to_rpc(
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
+    let name = name.into().map(Cow::Owned);
     unsafe { bound_param_to_rpc_encoded(name, param, udt_names, long_as_max, ClientEncoding::UTF8) }
 }
 
 /// # Safety
 /// Same buffer contract as [`bound_param_to_rpc`].
 pub(crate) unsafe fn bound_param_to_rpc_encoded(
-    name: impl Into<Option<String>>,
+    name: Option<Cow<'static, str>>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -275,7 +276,7 @@ pub(crate) unsafe fn bound_param_to_rpc_encoded(
 /// # Safety
 /// Same buffer contract as [`bound_param_to_rpc_encoded`].
 unsafe fn bound_param_to_rpc_inner(
-    name: impl Into<Option<String>>,
+    name: Option<Cow<'static, str>>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -304,7 +305,7 @@ unsafe fn bound_param_to_rpc_inner(
     } else {
         value
     };
-    let parameter = RpcParameter::new(name.into(), status, value);
+    let parameter = RpcParameter::new_with_name(name, status, value);
     let mut parameter = match type_metadata {
         Some(metadata) => parameter.with_type_metadata(metadata),
         None => parameter,
@@ -343,7 +344,7 @@ unsafe fn bound_param_to_rpc_inner(
 /// # Safety
 /// The binding's metadata must be valid; its value buffer is never accessed.
 pub(crate) unsafe fn buffered_dae_template(
-    name: impl Into<Option<String>>,
+    name: Option<Cow<'static, str>>,
     param: &BoundParam,
     udt_names: Option<&UdtNames>,
     long_as_max: bool,
@@ -994,7 +995,7 @@ pub(crate) fn buffered_dae_to_rpc(
     long_as_max: bool,
 ) -> Result<(RpcParameter, ConvOk), ParamBuildError> {
     buffered_dae_to_rpc_encoded(
-        name,
+        Some(Cow::Owned(name)),
         binding,
         udt_names,
         buffer,
@@ -1006,7 +1007,7 @@ pub(crate) fn buffered_dae_to_rpc(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buffered_dae_to_rpc_encoded(
-    name: String,
+    name: Option<Cow<'static, str>>,
     binding: &BoundParam,
     udt_names: Option<&UdtNames>,
     buffer: &[u8],
@@ -9244,7 +9245,8 @@ mod tests {
                 buffered_dae_to_rpc("@P1".into(), &binding, None, &[], true, false).unwrap();
             assert_eq!(rpc_parameter_declaration(&rpc).unwrap(), declaration);
             let template =
-                unsafe { buffered_dae_template("@P1".to_string(), &binding, None, false) }.unwrap();
+                unsafe { buffered_dae_template(Some("@P1".into()), &binding, None, false) }
+                    .unwrap();
             assert_eq!(rpc_parameter_declaration(&template).unwrap(), declaration);
         }
     }
@@ -9304,7 +9306,7 @@ mod tests {
             strlen_or_ind_ptr: &raw mut indicator,
             octet_length_ptr: &raw mut indicator,
         };
-        assert!(unsafe { buffered_dae_template("@P1".to_string(), &param, None, false) }.is_ok());
+        assert!(unsafe { buffered_dae_template(Some("@P1".into()), &param, None, false) }.is_ok());
     }
 
     /// msodbcsql declares a data-at-execution vector from `ColumnSize` and

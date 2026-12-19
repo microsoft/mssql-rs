@@ -1381,7 +1381,7 @@ mod value_binding {
             create_capturing_client(vec![output_token(3, 8), done_no_more()]);
         let mut streamed = streamed_varbinary("@P2");
         streamed = RpcParameter::data_at_exec(
-            streamed.name.take(),
+            streamed.name.take().map(std::borrow::Cow::into_owned),
             StatusFlags::BY_REF_VALUE,
             StreamedSqlType::VarBinaryMax,
         );

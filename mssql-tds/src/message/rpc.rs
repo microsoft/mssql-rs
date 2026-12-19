@@ -83,7 +83,7 @@ pub(crate) fn output_names_by_ordinal<'p>(
         .filter_map(|(index, value)| {
             Some((
                 u16::try_from(first_ordinal + index).ok()?,
-                value.name.clone()?,
+                value.name.as_deref()?.to_owned(),
             ))
         })
         .collect()
@@ -1740,7 +1740,7 @@ mod tests {
             }
             21 => {
                 let mut parameter = encrypted_param();
-                parameter.name = Some(format!("@P{index}"));
+                parameter.name = Some(format!("@P{index}").into());
                 return parameter;
             }
             22 => {

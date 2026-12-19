@@ -45,6 +45,7 @@ use crate::{
         ColMetadataToken, CurrentCommand, DoneStatus, DoneToken, EnvChangeTokenSubType, Tokens,
     },
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU32;
@@ -602,7 +603,7 @@ struct StreamedWriteContext {
 struct StreamedPreparedContext {
     issued_id: Option<StatementId>,
     /// Parameter names of the issued plan's declaration, in order.
-    declaration: Box<[String]>,
+    declaration: Box<[Cow<'static, str>]>,
     orphaned: Option<StatementId>,
 }
 
@@ -2036,7 +2037,7 @@ pub struct PreparedStatement {
     id: Option<StatementId>,
     /// Parameter names of the live plan's `@params` declaration, in order;
     /// `None` when unknown.
-    declaration: Option<Box<[String]>>,
+    declaration: Option<Box<[Cow<'static, str>]>>,
 }
 
 impl PreparedStatement {
@@ -2069,7 +2070,7 @@ impl PreparedStatement {
         &self.sql
     }
 
-    fn materialize(&mut self, id: StatementId, declaration: Box<[String]>) {
+    fn materialize(&mut self, id: StatementId, declaration: Box<[Cow<'static, str>]>) {
         self.id = Some(id);
         self.declaration = Some(declaration);
     }
@@ -2099,7 +2100,9 @@ impl PreparedStatement {
 
 /// Names of `values` in order: the declaration `build_parameter_list_string`
 /// produces from them.
-fn declared_names<'p>(values: impl IntoIterator<Item = &'p RpcParameter>) -> Box<[String]> {
+fn declared_names<'p>(
+    values: impl IntoIterator<Item = &'p RpcParameter>,
+) -> Box<[Cow<'static, str>]> {
     values
         .into_iter()
         .filter_map(|value| value.name.clone())

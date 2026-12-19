@@ -9,8 +9,9 @@
 
 use tracing::{debug, error, warn};
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::MutexGuard;
+use std::sync::{MutexGuard, OnceLock};
 use std::time::Duration;
 
 use mssql_tds::connection::tds_client::{ExecuteOptions, ResultSet, StatementId, TdsClient};
@@ -1555,17 +1556,24 @@ pub(super) unsafe fn build_named_params_for_row(
                 // A collected table keeps a placeholder until
                 // `rebuild_deferred_params` materializes it.
                 let param = match streamed {
-                    Some((type_name, definitions)) => {
-                        RpcParameter::data_at_exec_table(name, status, type_name, definitions)
-                    }
-                    None => RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax),
+                    Some((type_name, definitions)) => RpcParameter::data_at_exec_table(
+                        name.map(Cow::into_owned),
+                        status,
+                        type_name,
+                        definitions,
+                    ),
+                    None => RpcParameter::data_at_exec(
+                        name.map(Cow::into_owned),
+                        status,
+                        StreamedSqlType::VarBinaryMax,
+                    ),
                 };
                 params.push(param.with_odbc_ordinal(ordinal));
             } else {
                 let rpc = unsafe {
                     // The parent binding already includes the outer bind offset.
                     crate::conversion::param_convert::build_tvp_param(
-                        name,
+                        name.map(Cow::into_owned),
                         &tvp_binding,
                         snapshot.udt_names.as_deref(),
                         columns,
@@ -1644,7 +1652,8 @@ pub(super) unsafe fn build_named_params_for_row(
             };
             let rpc = match plan {
                 DaePlan::Stream(streamed) => {
-                    let param = RpcParameter::data_at_exec(name, status, streamed);
+                    let param =
+                        RpcParameter::data_at_exec(name.map(Cow::into_owned), status, streamed);
                     // The body is PLP whatever `ColumnSize` says, but the
                     // variable it lands in is declared from `ParameterType`,
                     // matching the materialized path and msodbcsql (AB#47590).
@@ -1684,9 +1693,11 @@ pub(super) unsafe fn build_named_params_for_row(
                         }
                     }
                 }
-                DaePlan::Buffer => {
-                    RpcParameter::data_at_exec(name, status, StreamedSqlType::VarBinaryMax)
-                }
+                DaePlan::Buffer => RpcParameter::data_at_exec(
+                    name.map(Cow::into_owned),
+                    status,
+                    StreamedSqlType::VarBinaryMax,
+                ),
             };
             params.push(rpc);
             let mut dae_param = DaeParam::new(
@@ -1934,9 +1945,57 @@ pub(super) fn build_tvp_dae_params(
     Ok(staged)
 }
 
-/// Built without `core::fmt`: execution names every bound parameter, and the
-/// formatter dominated profiles of wide parameter lists.
-pub(super) fn parameter_name(index: usize) -> String {
+/// SQL Server's limit on parameters per RPC. Names past it are still built,
+/// just not cached; the server rejects such requests anyway.
+const CACHED_PARAMETER_NAMES: usize = 2100;
+
+/// `@P1`..`@P2100` in one buffer: `bounds[i]..bounds[i + 1]` is parameter
+/// `i`'s name.
+struct ParameterNames {
+    text: String,
+    bounds: Box<[usize]>,
+}
+
+impl ParameterNames {
+    fn build() -> Self {
+        // 9 three-byte, 90 four-byte, 900 five-byte and 1,101 six-byte names.
+        let mut text = String::with_capacity(CACHED_PARAMETER_NAMES * 6);
+        let mut bounds = Vec::with_capacity(CACHED_PARAMETER_NAMES + 1);
+        bounds.push(0);
+        for index in 0..CACHED_PARAMETER_NAMES {
+            push_parameter_name(&mut text, index);
+            bounds.push(text.len());
+        }
+        Self {
+            text,
+            bounds: bounds.into_boxed_slice(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&str> {
+        let start = *self.bounds.get(index)?;
+        let end = *self.bounds.get(index.checked_add(1)?)?;
+        self.text.get(start..end)
+    }
+}
+
+/// Every execute names every bound parameter. The names never change, so
+/// they are lent from a process-wide table rather than allocated per
+/// parameter per execute.
+pub(super) fn parameter_name(index: usize) -> Cow<'static, str> {
+    static NAMES: OnceLock<ParameterNames> = OnceLock::new();
+    match NAMES.get_or_init(ParameterNames::build).get(index) {
+        Some(name) => Cow::Borrowed(name),
+        None => {
+            let mut name = String::new();
+            push_parameter_name(&mut name, index);
+            Cow::Owned(name)
+        }
+    }
+}
+
+/// Appends `@P{index + 1}` without `core::fmt`.
+fn push_parameter_name(out: &mut String, index: usize) {
     let mut ordinal = index + 1;
     let mut digits = [0u8; 20];
     let mut start = digits.len();
@@ -1948,10 +2007,9 @@ pub(super) fn parameter_name(index: usize) -> String {
             break;
         }
     }
-    let mut name = String::with_capacity(2 + digits.len() - start);
-    name.push_str("@P");
-    name.extend(digits[start..].iter().copied().map(char::from));
-    name
+    out.reserve(2 + digits.len() - start);
+    out.push_str("@P");
+    out.extend(digits[start..].iter().copied().map(char::from));
 }
 
 pub(super) fn finish_execute_with_param_warning(
@@ -2026,7 +2084,7 @@ pub(super) fn rebuild_deferred_params(
         };
         let name = parameter_name(*index);
         match crate::conversion::param_convert::buffered_dae_to_rpc_encoded(
-            name,
+            Some(name),
             &dae.binding,
             dae.udt_names.as_deref(),
             bytes,
@@ -2103,7 +2161,7 @@ pub(super) fn rebuild_deferred_params(
             return Err(SQL_ERROR);
         };
         match crate::conversion::param_convert::build_tvp_param_from_dae(
-            Some(name),
+            Some(name.into_owned()),
             dae.udt_names.as_deref(),
             &columns,
             tvp_index,
@@ -2387,8 +2445,14 @@ mod tests {
 
     #[test]
     fn parameter_name_matches_decimal_ordinal() {
-        for index in [0, 8, 9, 98, 99, 2099, usize::MAX - 1] {
-            assert_eq!(parameter_name(index), format!("@P{}", index + 1));
+        for index in (0..2100).chain([2100, 9_999, usize::MAX - 1]) {
+            let name = parameter_name(index);
+            assert_eq!(name, format!("@P{}", index + 1));
+            assert_eq!(
+                matches!(name, Cow::Borrowed(_)),
+                index < 2100,
+                "index {index} must be lent from the table only within SQL Server's limit"
+            );
         }
     }
 

@@ -231,7 +231,7 @@ impl TdsClient {
                     .cloned()
                     .enumerate()
                     .map(|(index, mut parameter)| {
-                        parameter.name = Some(format!("@P{}", index + 1));
+                        parameter.name = Some(format!("@P{}", index + 1).into());
                         parameter
                     })
                     .collect();
