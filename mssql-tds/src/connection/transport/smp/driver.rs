@@ -134,8 +134,9 @@ pub(crate) struct SmpDriver {
     cell: Arc<SmpReadCell>,
     shared: Arc<SmpShared>,
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
-    /// Best-effort FIN frames queued during graceful shutdown before `poll_shutdown`.
-    shutdown_fins: VecDeque<[u8; SMP_HEADER_SIZE]>,
+    /// Sessions snapshotted at graceful shutdown whose best-effort `FIN` frames
+    /// are stamped and emitted under the per-poll budget before `poll_shutdown`.
+    shutdown_sessions: VecDeque<Arc<SmpSessionEntry>>,
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
     stall_sleep: Pin<Box<Sleep>>,
     armed_deadline: Option<Instant>,
@@ -157,7 +158,7 @@ impl SmpDriver {
             cell: Arc::new(SmpReadCell::new(stream)),
             shared,
             cmd_rx,
-            shutdown_fins: VecDeque::new(),
+            shutdown_sessions: VecDeque::new(),
             pending_shutdown_done: None,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
             armed_deadline: None,
@@ -280,18 +281,46 @@ impl SmpDriver {
         loop {
             match &mut io.write {
                 WriteState::Idle => {
-                    if !self.shutdown_fins.is_empty() {
+                    if dequeued >= MAX_FRAMES_PER_POLL {
+                        return LoopStep::BudgetReached;
+                    }
+                    if !self.shutdown_sessions.is_empty() {
                         let mut buf = take_coalesce_buf(&mut io.coalesce_buf);
                         // MC-SMP 2.1: over TLS records and message-type named pipes
                         // (`delimits_writes`), each FIN must be written alone — see
-                        // docs/protocols/spec-ambiguities.md.
-                        let count = if self.cell.coalesce_writes() {
-                            self.shutdown_fins.len()
-                        } else {
-                            1
-                        };
-                        for raw in self.shutdown_fins.drain(..count) {
-                            buf.extend_from_slice(&raw);
+                        // docs/protocols/spec-ambiguities.md. On plaintext, at most
+                        // `MAX_FRAMES_PER_POLL` (8) 16-byte FINs (128 B << MAX_COALESCED_BYTES)
+                        // share one write per poll, bounding lock hold time and allowing
+                        // out-of-band abort/retire between polls.
+                        while dequeued < MAX_FRAMES_PER_POLL
+                            && (buf.is_empty() || self.cell.coalesce_writes())
+                        {
+                            let Some(entry) = self.shutdown_sessions.pop_front() else {
+                                break;
+                            };
+                            dequeued += 1;
+                            let stamped = {
+                                let mut core =
+                                    entry.core.lock().unwrap_or_else(PoisonError::into_inner);
+                                core.mark_closing();
+                                // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN
+                                // never reached the wire (e.g., opened behind Shutdown).
+                                if core.is_syn_stamped() {
+                                    core.stamp_fin()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((hdr, _)) = stamped {
+                                let mut raw = [0u8; SMP_HEADER_SIZE];
+                                hdr.encode(&mut raw);
+                                buf.extend_from_slice(&raw);
+                            }
+                        }
+                        debug_assert!(buf.len() <= MAX_COALESCED_BYTES);
+                        if buf.is_empty() {
+                            io.coalesce_buf = buf;
+                            continue;
                         }
                         io.write = WriteState::Writing {
                             buf,
@@ -306,9 +335,6 @@ impl SmpDriver {
                             done_tx: Some(done_tx),
                         };
                         continue;
-                    }
-                    if dequeued >= MAX_FRAMES_PER_POLL {
-                        return LoopStep::BudgetReached;
                     }
 
                     match self.cmd_rx.poll_recv(cx) {
@@ -470,17 +496,10 @@ impl SmpDriver {
                     );
                     return CmdOutcome::Exit;
                 }
-                // MC-SMP 3.1.1.2 / 3.1.4.5: emit best-effort FINs without blocking
+                // MC-SMP 3.1.1.2 / 3.1.4.5: snapshot sessions for best-effort FIN
+                // emission under `poll_writes`'s per-poll budget without blocking
                 // for peer FIN because the underlying transport is also closing.
-                for entry in self.shared.all_sessions() {
-                    let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.mark_closing();
-                    if let Some((hdr, _)) = core.stamp_fin() {
-                        let mut raw = [0u8; SMP_HEADER_SIZE];
-                        hdr.encode(&mut raw);
-                        self.shutdown_fins.push_back(raw);
-                    }
-                }
+                self.shutdown_sessions.extend(self.shared.all_sessions());
                 self.pending_shutdown_done = Some(done_tx);
                 CmdOutcome::Handled
             }
@@ -506,9 +525,18 @@ impl SmpDriver {
                     // success the only sender it can unblock is one waiting on a full
                     // local quota; an error frees the reservation without advancing seq.
                     let frees_quota = core.reserved_sends() >= MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
-                    // Disarm before stamp_data since stamp_data consumes the reservation.
+                    // Disarm before consuming the reservation so Drop cannot double-release.
                     credit.disarm();
-                    (core.stamp_data(payload_len), frees_quota)
+                    let stamped = if core.is_syn_stamped() {
+                        core.stamp_data(payload_len)
+                    } else {
+                        core.release_reserved_send();
+                        Err(Error::ProtocolError(format!(
+                            "Cannot send SMP DATA on session {} before SYN (MC-SMP 3.1.5.1)",
+                            entry.sid
+                        )))
+                    };
+                    (stamped, frees_quota)
                 };
                 if frees_quota || stamped.is_err() {
                     entry.send_window_notify.notify_waiters();
@@ -545,7 +573,11 @@ impl SmpDriver {
             SmpDriverCmd::Ack { entry } => {
                 let maybe_hdr = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.stamp_ack_if_needed()
+                    if core.is_syn_stamped() {
+                        core.stamp_ack_if_needed()
+                    } else {
+                        None
+                    }
                 };
                 match maybe_hdr {
                     Some(hdr) => {
@@ -561,10 +593,20 @@ impl SmpDriver {
                 }
             }
             SmpDriverCmd::Fin { entry, done_tx } => {
-                let stamped = {
+                let (stamped, drop_unstamped_sid) = {
                     let mut core = entry.core.lock().unwrap_or_else(PoisonError::into_inner);
-                    core.stamp_fin()
+                    core.mark_closing();
+                    // MC-SMP 3.1.5.1: never emit FIN for a session whose SYN never
+                    // reached the wire.
+                    if core.is_syn_stamped() {
+                        (core.stamp_fin(), false)
+                    } else {
+                        (None, true)
+                    }
                 };
+                if drop_unstamped_sid {
+                    self.shared.remove_sid(entry.sid);
+                }
                 match stamped {
                     Some((hdr, recycle_sid)) => {
                         trace!(
@@ -2917,5 +2959,267 @@ mod tests {
             assert_eq!(l.lock().unwrap().abort_calls, 1);
             assert!(matches!(sh.dead_error(), Error::ProtocolError(_)));
         }
+    }
+
+    /// Graceful shutdown charges FIN generation and emission to
+    /// `MAX_FRAMES_PER_POLL` on both delimited and plaintext streams, self-wakes
+    /// between polls, allows out-of-band abort preemption between polls, and
+    /// budgets skipped (unstamped) sessions without issuing empty writes.
+    #[tokio::test]
+    async fn graceful_shutdown_budgets_fin_generation_and_emission_and_allows_abort() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        for delimits in [true, false] {
+            let (stream, log) = ScriptedStream::new(delimits);
+            let shared = Arc::new(SmpShared::new());
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let mut driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+
+            // Open 20 sessions and drain all 20 SYNs first (3 polls of 8+8+4).
+            let _sessions: Vec<_> = (0..20)
+                .map(|_| open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW))
+                .collect();
+            for _ in 0..3 {
+                assert!(driver.poll_loop(&mut cx).is_pending());
+            }
+            assert_eq!(decode_all_frames(&log.lock().unwrap().written).len(), 20);
+            {
+                let mut guard = log.lock().unwrap();
+                guard.writes.clear();
+                guard.written.clear();
+                guard.flush_calls = 0;
+            }
+
+            let (shut_tx, shut_rx) = oneshot::channel();
+            assert!(send_cmd(
+                &shared,
+                &cmd_tx,
+                SmpDriverCmd::Shutdown {
+                    graceful: true,
+                    done_tx: shut_tx,
+                }
+            ));
+
+            // Poll 1: Shutdown cmd (1) + 7 FINs = 8 = MAX_FRAMES_PER_POLL -> Pending + self-wake.
+            counter.reset();
+            assert!(driver.poll_loop(&mut cx).is_pending());
+            assert!(
+                counter.count() >= 1,
+                "must self-wake when shutdown FINs remain"
+            );
+            {
+                let guard = log.lock().unwrap();
+                assert_eq!(guard.shutdown_calls, 0);
+                assert_eq!(decode_all_frames(&guard.written).len(), 7);
+                assert_eq!(guard.writes.len(), if delimits { 7 } else { 1 });
+                assert_eq!(guard.flush_calls, if delimits { 7 } else { 1 });
+            }
+
+            // Poll 2: next 8 FINs = MAX_FRAMES_PER_POLL -> Pending + self-wake.
+            counter.reset();
+            assert!(driver.poll_loop(&mut cx).is_pending());
+            assert!(counter.count() >= 1);
+            {
+                let guard = log.lock().unwrap();
+                assert_eq!(guard.shutdown_calls, 0);
+                assert_eq!(decode_all_frames(&guard.written).len(), 15);
+                assert_eq!(guard.writes.len(), if delimits { 15 } else { 2 });
+                assert_eq!(guard.flush_calls, if delimits { 15 } else { 2 });
+            }
+
+            // Poll 3: remaining 5 FINs + poll_shutdown -> Ready(()).
+            counter.reset();
+            assert!(driver.poll_loop(&mut cx).is_ready());
+            shut_rx.await.unwrap().unwrap();
+            let guard = log.lock().unwrap();
+            assert_eq!(guard.shutdown_calls, 1);
+            assert_eq!(guard.writes.len(), if delimits { 20 } else { 3 });
+            let mut fin_sids: Vec<u16> = decode_all_frames(&guard.written)
+                .into_iter()
+                .map(|(h, p)| {
+                    assert_eq!(h.flags, SmpFlags::Fin);
+                    assert!(p.is_empty());
+                    h.sid
+                })
+                .collect();
+            fin_sids.sort_unstable();
+            assert_eq!(fin_sids, (0..20u16).collect::<Vec<_>>());
+        }
+
+        // Out-of-band abort arriving between budgeted shutdown polls preempts
+        // remaining FINs and fails the shutdown waiter.
+        let (stream_abort, log_abort) = ScriptedStream::new(true);
+        let shared_abort = Arc::new(SmpShared::new());
+        let (cmd_tx_abort, cmd_rx_abort) = mpsc::unbounded_channel();
+        let mut driver_abort = SmpDriver::new(
+            Box::new(stream_abort),
+            Arc::clone(&shared_abort),
+            cmd_rx_abort,
+        );
+        let _sessions: Vec<_> = (0..12)
+            .map(|_| open_session(&shared_abort, &cmd_tx_abort, INITIAL_SMP_WINDOW))
+            .collect();
+        for _ in 0..2 {
+            assert!(driver_abort.poll_loop(&mut cx).is_pending());
+        }
+        log_abort.lock().unwrap().written.clear();
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared_abort,
+            &cmd_tx_abort,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut_tx,
+            }
+        ));
+        assert!(driver_abort.poll_loop(&mut cx).is_pending());
+        assert_eq!(
+            decode_all_frames(&log_abort.lock().unwrap().written).len(),
+            7
+        );
+
+        shared_abort.request_abort();
+        assert!(driver_abort.poll_loop(&mut cx).is_ready());
+        assert_eq!(log_abort.lock().unwrap().abort_calls, 1);
+        assert_eq!(log_abort.lock().unwrap().shutdown_calls, 0);
+        assert_eq!(
+            decode_all_frames(&log_abort.lock().unwrap().written).len(),
+            7,
+            "remaining 5 FINs must not run after out-of-band abort"
+        );
+        assert!(matches!(
+            shut_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP transport connection aborted"
+        ));
+
+        // 12 unstamped sessions in graceful shutdown still honor the per-poll
+        // budget and never emit empty writes.
+        let (stream_skip, log_skip) = ScriptedStream::new(true);
+        let shared_skip = Arc::new(SmpShared::new());
+        let (cmd_tx_skip, cmd_rx_skip) = mpsc::unbounded_channel();
+        let mut driver_skip =
+            SmpDriver::new(Box::new(stream_skip), Arc::clone(&shared_skip), cmd_rx_skip);
+        let (shut_skip_tx, shut_skip_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared_skip,
+            &cmd_tx_skip,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut_skip_tx,
+            }
+        ));
+        let _unstamped: Vec<_> = (0..12)
+            .map(|_| open_session(&shared_skip, &cmd_tx_skip, INITIAL_SMP_WINDOW))
+            .collect();
+        counter.reset();
+        assert!(driver_skip.poll_loop(&mut cx).is_pending());
+        assert!(counter.count() >= 1);
+        assert!(log_skip.lock().unwrap().writes.is_empty());
+        assert_eq!(log_skip.lock().unwrap().shutdown_calls, 0);
+
+        assert!(driver_skip.poll_loop(&mut cx).is_ready());
+        shut_skip_rx.await.unwrap().unwrap();
+        assert!(log_skip.lock().unwrap().writes.is_empty());
+        assert_eq!(log_skip.lock().unwrap().shutdown_calls, 1);
+    }
+
+    /// Graceful shutdown and direct `FIN`/`DATA`/`ACK` commands never emit wire
+    /// frames for a session whose `SYN` was never wire-stamped (`MC-SMP 3.1.5.1`).
+    #[tokio::test]
+    async fn shutdown_and_control_cmds_never_emit_frames_before_syn_is_stamped() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Concurrent open queues SYN behind graceful Shutdown: only SID 0
+        // (whose SYN reached the wire) gets a FIN; SID 1 gets neither SYN nor FIN.
+        let (stream, log) = ScriptedStream::new(false);
+        let shared = Arc::new(SmpShared::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+
+        let _e0 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        log.lock().unwrap().written.clear();
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut_tx,
+            }
+        ));
+        // Concurrent open inserts SID 1 into `shared` and queues SYN behind Shutdown.
+        let e1 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        assert!(!e1.core.lock().unwrap().is_syn_stamped());
+
+        assert!(driver.poll_loop(&mut cx).is_ready());
+        shut_rx.await.unwrap().unwrap();
+        assert!(!shared.has_queued_cmds());
+        let frames = decode_all_frames(&log.lock().unwrap().written);
+        assert_eq!(frames.len(), 1, "only SID 0 may receive a shutdown FIN");
+        assert_eq!((frames[0].0.flags, frames[0].0.sid), (SmpFlags::Fin, 0));
+
+        // 2. Direct DATA, ACK, and FIN on an unstamped session emit zero wire
+        // frames, release DATA credit with ProtocolError, and remove the SID on FIN.
+        let (stream2, log2) = ScriptedStream::new(true);
+        let shared2 = Arc::new(SmpShared::new());
+        let (cmd_tx2, cmd_rx2) = mpsc::unbounded_channel();
+        let mut driver2 = SmpDriver::new(Box::new(stream2), Arc::clone(&shared2), cmd_rx2);
+
+        // Register SID 0 in `shared2` without enqueuing SYN.
+        let unstamped = shared2
+            .open_session_entry(
+                SmpRecvWindow::from(INITIAL_SMP_WINDOW),
+                Arc::new(SmpRecvGrowthPool::new(0)),
+                |_| true,
+            )
+            .unwrap();
+        assert!(!unstamped.core.lock().unwrap().is_syn_stamped());
+
+        let rx_data = enqueue_data(&shared2, &cmd_tx2, &unstamped, b"no-syn", None, true).unwrap();
+        // Advance high_water_for_recv past last_high_water_for_recv so `stamp_ack_if_needed`
+        // would emit an ACK unless `is_syn_stamped()` guards the Ack arm.
+        for seq in 1..=2u32 {
+            let mut core = unstamped.core.lock().unwrap();
+            let hdr = SmpHeader::data(0, 1, seq, INITIAL_SMP_WINDOW).unwrap();
+            core.on_recv_data(&hdr, b"x").unwrap();
+            let _ = core.consume_recv_packet(Instant::now).unwrap();
+        }
+        assert!(send_cmd(
+            &shared2,
+            &cmd_tx2,
+            SmpDriverCmd::Ack {
+                entry: Arc::clone(&unstamped),
+            }
+        ));
+        let (fin_tx, fin_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared2,
+            &cmd_tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&unstamped),
+                done_tx: fin_tx,
+            }
+        ));
+
+        assert!(driver2.poll_loop(&mut cx).is_pending());
+        assert!(log2.lock().unwrap().writes.is_empty());
+        assert!(!shared2.is_dead());
+        assert_eq!(unstamped.core.lock().unwrap().reserved_sends(), 0);
+        assert!(matches!(
+            rx_data.await.unwrap(),
+            Err(Error::ProtocolError(msg)) if msg.contains("before SYN")
+        ));
+        fin_rx.await.unwrap().unwrap();
+        assert!(
+            shared2.get_session(0).is_none(),
+            "FIN on unstamped session removes SID without emitting wire FIN"
+        );
     }
 }

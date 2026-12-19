@@ -479,6 +479,18 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   pairs a lock-free fast-path pre-check or try-lock with an under-lock recheck or post-fence
   retry, ask whether deleting the recheck or retry still leaves every test passing; require a
   deterministic hook exercising the pre-lock/pre-retry race window and falsifying the recheck.
+- **Teardown fan-out loops inside a budgeted poll driver can bypass fairness and byte caps.**
+  When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
+  whether graceful shutdown or teardown fan-out checks and charges that same budget before
+  stamping and writing per-session teardown frames while holding the stream lock; require
+  multi-poll teardown tests (> 2× per-poll cap) on both delimited and coalesced streams asserting
+  exact per-poll frame counts, self-wake, and out-of-band abort preemption between polls.
+- **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
+  When sessions are registered in a shared table before their opening handshake frame reaches the
+  wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown
+  or follow-up frame for an entity whose opening frame is still queued behind shutdown or unsent;
+  require a test queuing shutdown before a concurrent open plus direct unstamped commands,
+  asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=

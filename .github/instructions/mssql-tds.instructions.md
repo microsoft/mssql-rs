@@ -48,6 +48,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   rate-accounting fields so a rejected call leaves the state machine intact. Test each error exit
   of a mutating transition by asserting that accounting state is unchanged and that the next valid
   transition emits the unskipped sequence and owed credit.
+- Gate every follow-up and teardown frame on wire-committed open state: when an entity is inserted
+  into a shared session table before its opening handshake frame is stamped to the wire, every
+  outbound emission path — including graceful-shutdown sweeps and direct control or data commands —
+  must check that the opening frame was wire-committed before emitting follow-up frames.
+  *Audit question:* can a concurrent open queued behind graceful shutdown, or a direct control/data
+  command on a newly registered entry, emit a follow-up frame for an entity whose opening frame
+  never reached the wire? *Required test shape:* queue graceful shutdown before registering a new
+  entity (placing its open command behind shutdown) and drive direct data/control/close commands on
+  an unstamped entry, asserting zero wire frames for the unstamped ID and clean table/credit
+  cleanup, and falsify by removing the open-committed guard at each site.
 - Preserve relational constructor invariants across asymmetric clamping: when a configuration type
   holds coupled bounds with different upper limits (such as a fixed `base == max` range where
   `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
@@ -84,7 +94,14 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   that waits on the operation's behalf takes that deadline as a parameter; a waiting helper whose
   signature accepts only a relative timeout cannot honor it, so treat that signature as a red
   flag. Work budgets follow the same rule: a poll, frame or byte cap is one per operation,
-  charged by every consumer and never reset per call. Test with a delay injected at each wait
+  charged by every consumer and never reset per call — including teardown and graceful-shutdown
+  fan-out loops inside a budgeted poll driver. *Audit question:* can a shutdown or teardown sweep
+  iterate all active sessions or queued frames in a single poll without checking and charging the
+  per-poll frame budget and batch-byte cap while holding the stream lock? *Required test shape:*
+  drive graceful teardown with more than twice the per-poll frame budget of active sessions across
+  both delimited and coalesced streams, assert exact per-poll frame counts, self-wake on budget
+  exhaustion, and out-of-band abort preemption between polls (plus skipped-entry budget accounting
+  with zero empty writes), and falsify by removing the teardown budget guard. Test with a delay injected at each wait
   before the response, waits inside helpers included: the total stays within the budget plus a
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the
