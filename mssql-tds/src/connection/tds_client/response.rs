@@ -812,7 +812,10 @@ impl TdsClient {
                     if continues {
                         return Err(self.statement_error_keeping_batch_open(all_errors));
                     }
-                    let drain_result = self.drain_stream().await;
+                    // Boxed: an aborting statement error is the only way here,
+                    // and this drain is larger than the token read every
+                    // result boundary waits on.
+                    let drain_result = Box::pin(self.drain_stream()).await;
                     // Reset batch state before propagating: the error terminates
                     // the batch regardless of whether the drain fully consumed
                     // it, so a subsequent `next_row` / `advance` must not pass
@@ -1224,7 +1227,7 @@ impl TdsClient {
                     self.parked_token = Some(Box::new(other));
                     return match processing_error {
                         None => Ok(()),
-                        Some(error) => Err(self.abandon_after_tail_failure(error).await),
+                        Some(error) => Err(Box::pin(self.abandon_after_tail_failure(error)).await),
                     };
                 }
             }
