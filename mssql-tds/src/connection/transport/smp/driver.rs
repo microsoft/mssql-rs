@@ -330,13 +330,15 @@ impl SmpDriver {
     }
 
     fn poll_writes(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
-        // Every command taken from `cmd_rx` counts, including those that write
-        // nothing, so a long queue cannot starve reads or the stall watchdog.
+        // Every command taken from `cmd_rx` and every partial `poll_write` call
+        // share one per-poll budget across all frames/batches in this turn, so a
+        // long queue or slow-drip stream cannot starve reads or the watchdog.
         let mut dequeued = 0usize;
+        let mut write_ops = 0usize;
         loop {
             match &mut io.write {
                 WriteState::Idle => {
-                    if dequeued >= MAX_FRAMES_PER_POLL {
+                    if dequeued >= MAX_FRAMES_PER_POLL || write_ops >= MAX_FRAMES_PER_POLL {
                         return LoopStep::BudgetReached;
                     }
                     if !self.shutdown_sessions.is_empty() {
@@ -425,7 +427,6 @@ impl SmpDriver {
                     deadline,
                     reusable,
                 } => {
-                    let mut write_ops = 0usize;
                     while *cursor < buf.len() {
                         if write_ops >= MAX_FRAMES_PER_POLL {
                             return LoopStep::BudgetReached;
@@ -4263,5 +4264,92 @@ mod tests {
         assert_eq!(g.writes.len(), 20);
         assert_eq!(g.flush_calls, 1);
         assert_eq!(decode_all_frames(&g.written)[0].1, b"drip");
+        drop(g);
+
+        // 3. Multiple consecutive frames share ONE per-poll `write_ops` budget
+        // (4 x 20-byte DATA frames accepting 4 bytes per write = 5 writes/frame;
+        // 20 total writes must span 3 polls of 8 + 8 + 4, never all 20 in one poll).
+        let (mut s_multi, l_multi) = ScriptedStream::new(true);
+        s_multi.writes.push_back(WriteAction::AcceptAll); // SYN
+        for _ in 0..20 {
+            s_multi.writes.push_back(WriteAction::Accept(4));
+        }
+        let sh_m = Arc::new(SmpShared::new());
+        let (tx_m, rx_m) = mpsc::unbounded_channel();
+        let mut drv_m = SmpDriver::new(Box::new(s_multi), Arc::clone(&sh_m), rx_m);
+        let e_m = open_session(&sh_m, &tx_m, INITIAL_SMP_WINDOW);
+        assert!(drv_m.poll_loop(&mut cx).is_pending());
+        {
+            let mut g = l_multi.lock().unwrap();
+            g.writes.clear();
+            g.written.clear();
+            g.flush_calls = 0;
+        }
+        let mut rxs: Vec<_> = (0..4u8)
+            .map(|i| enqueue_data(&sh_m, &tx_m, &e_m, &[0x30 + i; 4], None, true).unwrap())
+            .collect();
+
+        // Poll 1: Frame 1 (5 writes + flush) + 3 writes of Frame 2 = 8 writes total.
+        counter.reset();
+        assert!(drv_m.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_multi.lock().unwrap().writes.len(), MAX_FRAMES_PER_POLL);
+        assert_eq!(l_multi.lock().unwrap().flush_calls, 1);
+        assert!(counter.count() >= 1);
+        rxs[0].try_recv().unwrap().unwrap();
+        assert!(rxs[1].try_recv().is_err());
+
+        // Poll 2: Frame 2 tail (2 writes + flush) + Frame 3 (5 writes + flush) + 1 write of Frame 4 = 16 writes total.
+        counter.reset();
+        assert!(drv_m.poll_loop(&mut cx).is_pending());
+        assert_eq!(
+            l_multi.lock().unwrap().writes.len(),
+            2 * MAX_FRAMES_PER_POLL
+        );
+        assert_eq!(l_multi.lock().unwrap().flush_calls, 3);
+        assert!(counter.count() >= 1);
+        rxs[1].try_recv().unwrap().unwrap();
+        rxs[2].try_recv().unwrap().unwrap();
+        assert!(rxs[3].try_recv().is_err());
+
+        // Poll 3: Frame 4 tail (4 writes + flush) = 20 writes total.
+        counter.reset();
+        assert!(drv_m.poll_loop(&mut cx).is_pending());
+        assert_eq!(counter.count(), 0);
+        rxs[3].try_recv().unwrap().unwrap();
+        assert_eq!(l_multi.lock().unwrap().writes.len(), 20);
+        assert_eq!(l_multi.lock().unwrap().flush_calls, 4);
+
+        // 4. Exact-boundary Idle check: 2 x 20-byte frames accepting 5 bytes/write
+        // = 4 writes/frame (8 writes total) + Frame 3 queued -> Poll 1 yields at Idle
+        // without prematurely stamping Frame 3 (reserved_sends stays 1).
+        let (mut s_exact, l_exact) = ScriptedStream::new(true);
+        s_exact.writes.push_back(WriteAction::AcceptAll); // SYN
+        for _ in 0..12 {
+            s_exact.writes.push_back(WriteAction::Accept(5));
+        }
+        let sh_e = Arc::new(SmpShared::new());
+        let (tx_e, rx_e) = mpsc::unbounded_channel();
+        let mut drv_e = SmpDriver::new(Box::new(s_exact), Arc::clone(&sh_e), rx_e);
+        let e_e = open_session(&sh_e, &tx_e, INITIAL_SMP_WINDOW);
+        assert!(drv_e.poll_loop(&mut cx).is_pending());
+        l_exact.lock().unwrap().writes.clear();
+        let mut erxs: Vec<_> = (0..3u8)
+            .map(|i| enqueue_data(&sh_e, &tx_e, &e_e, &[0x40 + i; 4], None, true).unwrap())
+            .collect();
+
+        counter.reset();
+        assert!(drv_e.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_exact.lock().unwrap().writes.len(), MAX_FRAMES_PER_POLL);
+        assert!(counter.count() >= 1);
+        erxs[0].try_recv().unwrap().unwrap();
+        erxs[1].try_recv().unwrap().unwrap();
+        assert_eq!(
+            e_e.core.lock().unwrap().reserved_sends(),
+            1,
+            "Frame 3 must not be stamped until next poll once write_ops hits budget"
+        );
+        assert!(drv_e.poll_loop(&mut cx).is_pending());
+        erxs[2].try_recv().unwrap().unwrap();
+        assert_eq!(e_e.core.lock().unwrap().reserved_sends(), 0);
     }
 }

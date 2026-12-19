@@ -482,11 +482,12 @@ places a careful pass never examined. Each entry names the spot, not the PR.
 - **Teardown fan-out and partial-I/O loops inside a budgeted poll driver can bypass fairness, and
   peer EOF at a command-budget boundary can preempt a queued graceful shutdown.**
   When a driver enforces a per-poll frame budget and coalescing byte cap on normal commands, ask
-  whether graceful shutdown fan-out, 1-byte partial `poll_read`/`poll_write` loops, or repeated
-  `Interrupted` retries check and charge that same per-poll budget while holding the stream lock,
-  and whether peer EOF observed when `cmd_rx` still holds uninspected commands past the poll budget
-  can abort a queued graceful shutdown before it is reached; require multi-poll teardown tests
-  (> 2× cap), 1-byte partial-read/write + `Interrupted` budget tests, and a graceful-shutdown
+  whether graceful shutdown fan-out, partial `poll_read`/`poll_write` loops (with counters hoisted
+  outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
+  check and charge that same per-poll budget while holding the stream lock, and whether peer EOF
+  observed when `cmd_rx` still holds uninspected commands past the poll budget can abort a queued
+  graceful shutdown before it is reached; require multi-poll teardown tests (> 2× cap), single-
+  and multi-frame partial-read/write + `Interrupted` budget tests, and a graceful-shutdown
   past-budget + peer-EOF test (paired with a non-shutdown EOF control).
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
