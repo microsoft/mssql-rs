@@ -158,9 +158,11 @@ pub(crate) struct SmpDriver {
     /// are stamped and emitted under the per-poll budget before `poll_shutdown`.
     shutdown_sessions: VecDeque<Arc<SmpSessionEntry>>,
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
-    /// Peer half-closed its write side while we drain inbound bytes during
-    /// graceful shutdown; stop polling reads without aborting outbound teardown.
-    shutdown_read_eof: bool,
+    /// Peer sent read EOF (`Ok(0)`): treated as half-close during graceful
+    /// shutdown, and deferred across command-budget boundaries until `cmd_rx`
+    /// has been inspected so a queued graceful `Shutdown` past the per-poll
+    /// command cap can still finish outbound teardown.
+    peer_read_eof: bool,
     stall_sleep: Pin<Box<Sleep>>,
     armed_deadline: Option<Instant>,
     terminal: Option<Terminal>,
@@ -184,7 +186,7 @@ impl SmpDriver {
             staged_cmds: VecDeque::new(),
             shutdown_sessions: VecDeque::new(),
             pending_shutdown_done: None,
-            shutdown_read_eof: false,
+            peer_read_eof: false,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
             armed_deadline: None,
             terminal: None,
@@ -290,7 +292,7 @@ impl SmpDriver {
             || self.has_staged_graceful_shutdown()
         {
             io.stopped = true;
-            if !self.shutdown_read_eof && !matches!(io.write, WriteState::Idle) {
+            if !self.peer_read_eof && !matches!(io.write, WriteState::Idle) {
                 match self.poll_drain_shutdown_reads(cx, io) {
                     LoopStep::Done => return false,
                     LoopStep::Pending => {}
@@ -423,7 +425,11 @@ impl SmpDriver {
                     deadline,
                     reusable,
                 } => {
+                    let mut write_ops = 0usize;
                     while *cursor < buf.len() {
+                        if write_ops >= MAX_FRAMES_PER_POLL {
+                            return LoopStep::BudgetReached;
+                        }
                         match Pin::new(&mut *io.stream).poll_write(cx, &buf[*cursor..]) {
                             Poll::Ready(Ok(0)) => {
                                 self.fail_and_abort(FatalSmpError::Closed(
@@ -434,6 +440,7 @@ impl SmpDriver {
                             }
                             Poll::Ready(Ok(n)) => {
                                 *cursor += n;
+                                write_ops += 1;
                             }
                             Poll::Ready(Err(err)) => {
                                 self.fail_and_abort(FatalSmpError::io("SMP write failed", err));
@@ -780,20 +787,22 @@ impl SmpDriver {
         }
         let mut reads = 0usize;
         loop {
+            if reads >= MAX_FRAMES_PER_POLL {
+                return LoopStep::BudgetReached;
+            }
             reserve_rx(io, SMP_READ_CHUNK_SIZE);
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
-                    self.shutdown_read_eof = true;
+                    self.peer_read_eof = true;
                     return LoopStep::Pending;
                 }
                 Poll::Ready(Ok(_)) => {
                     io.advance_rx(io.rx().len());
                     reads += 1;
-                    if reads >= MAX_FRAMES_PER_POLL {
-                        return LoopStep::BudgetReached;
-                    }
                 }
-                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
+                    reads += 1;
+                }
                 Poll::Ready(Err(err)) => {
                     self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
                     return LoopStep::Done;
@@ -806,6 +815,7 @@ impl SmpDriver {
     fn poll_reads(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
         let epoch = self.shared.catch_up_epoch();
         let mut frames_completed = 0usize;
+        let mut read_ops = 0usize;
         loop {
             // Dispatch every complete buffered frame before reading again, so a
             // later EOF or read error never preempts frames that fully arrived.
@@ -837,21 +847,42 @@ impl SmpDriver {
                     return LoopStep::Done;
                 }
             };
+            if self.peer_read_eof {
+                // Defer EOF across command-budget boundaries while uninspected
+                // commands remain in `cmd_rx` so a queued graceful `Shutdown`
+                // past `MAX_FRAMES_PER_POLL` still treats peer EOF as half-close.
+                if !self.cmd_rx.is_empty() {
+                    return LoopStep::BudgetReached;
+                }
+                self.fail_and_abort(closed_while_reading(io.rx()));
+                return LoopStep::Done;
+            }
             if !self.should_read(&io.write) {
                 // Leaves the stream unpolled; on Windows its next data then wakes
                 // no thread.
                 return LoopStep::Pending;
+            }
+            if read_ops >= MAX_FRAMES_PER_POLL {
+                return LoopStep::BudgetReached;
             }
 
             // `needed` is bounded by MAX_SMP_FRAME_LENGTH once a header validated.
             reserve_rx(io, needed);
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
+                    self.peer_read_eof = true;
+                    if !self.cmd_rx.is_empty() {
+                        return LoopStep::BudgetReached;
+                    }
                     self.fail_and_abort(closed_while_reading(io.rx()));
                     return LoopStep::Done;
                 }
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+                Poll::Ready(Ok(_)) => {
+                    read_ops += 1;
+                }
+                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {
+                    read_ops += 1;
+                }
                 Poll::Ready(Err(err)) => {
                     self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
                     return LoopStep::Done;
@@ -3992,5 +4023,245 @@ mod tests {
                 "{res:?}"
             );
         }
+    }
+
+    /// Graceful `Shutdown` queued past `MAX_FRAMES_PER_POLL` (both behind
+    /// ready commands and behind a pending write) survives peer half-close EOF
+    /// across command-budget boundaries, while a >8-command queue *without*
+    /// graceful `Shutdown` still reports peer EOF once `cmd_rx` is inspected.
+    #[tokio::test]
+    async fn graceful_shutdown_past_command_budget_survives_peer_eof_and_non_shutdown_reports_eof()
+    {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. 9 SYNs + graceful Shutdown (cmd #10 > MAX_FRAMES_PER_POLL = 8) on a
+        // delimited stream where peer half-closes during Poll 1.
+        let (mut s1, l1) = ScriptedStream::new(true);
+        s1.reads.push_back(ReadAction::Eof);
+        let sh1 = Arc::new(SmpShared::new());
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        let mut drv1 = SmpDriver::new(Box::new(s1), Arc::clone(&sh1), rx1);
+        let _sids1: Vec<_> = (0..9)
+            .map(|_| open_session(&sh1, &tx1, INITIAL_SMP_WINDOW))
+            .collect();
+        let (shut1_tx, shut1_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh1,
+            &tx1,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut1_tx,
+            }
+        ));
+
+        // Poll 1: writes 8 SYNs (budget), poll_reads observes EOF while Shutdown is
+        // still in cmd_rx -> defers EOF and self-wakes without aborting.
+        counter.reset();
+        assert!(drv1.poll_loop(&mut cx).is_pending());
+        assert!(counter.count() >= 1);
+        assert_eq!(l1.lock().unwrap().abort_calls, 0);
+        assert!(!sh1.is_dead());
+
+        // Remaining polls finish SYN #9, emit all 9 FINs across budget polls, and
+        // complete poll_shutdown cleanly with Ok(()).
+        for _ in 0..4 {
+            if drv1.poll_loop(&mut cx).is_ready() {
+                break;
+            }
+        }
+        shut1_rx.await.unwrap().unwrap();
+        assert_eq!(l1.lock().unwrap().abort_calls, 0);
+        assert_eq!(l1.lock().unwrap().shutdown_calls, 1);
+        let frames1 = decode_all_frames(&l1.lock().unwrap().written);
+        assert_eq!(
+            frames1
+                .iter()
+                .filter(|(h, _)| h.flags == SmpFlags::Syn)
+                .count(),
+            9
+        );
+        assert_eq!(
+            frames1
+                .iter()
+                .filter(|(h, _)| h.flags == SmpFlags::Fin)
+                .count(),
+            9
+        );
+
+        // 2. Pending write + 9 trailing SYNs + graceful Shutdown (cmd #11) + peer EOF
+        // on Poll 1 (while Shutdown is still past poll_cmd_closure's 8-cmd budget).
+        let (mut s2, l2) = ScriptedStream::new(true);
+        s2.writes.extend([
+            WriteAction::Pending, // SYN 0 pending on poll 1
+            WriteAction::Pending, // SYN 0 pending on poll 2 (Shutdown stages here)
+            WriteAction::AcceptAll,
+        ]);
+        s2.reads.push_back(ReadAction::Eof);
+        let sh2 = Arc::new(SmpShared::new());
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let mut drv2 = SmpDriver::new(Box::new(s2), Arc::clone(&sh2), rx2);
+        let _sids2: Vec<_> = (0..10)
+            .map(|_| open_session(&sh2, &tx2, INITIAL_SMP_WINDOW))
+            .collect();
+        let (shut2_tx, shut2_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut2_tx,
+            }
+        ));
+
+        // Poll 1: SYN 0 pending, stages 8 SYNs, EOF deferred while Shutdown remains in cmd_rx.
+        assert!(drv2.poll_loop(&mut cx).is_pending());
+        assert_eq!(l2.lock().unwrap().abort_calls, 0);
+        // Poll 2: SYN 0 pending, stages SYN 9 + Shutdown -> teardown-read mode sees peer_read_eof.
+        assert!(drv2.poll_loop(&mut cx).is_pending());
+        assert_eq!(l2.lock().unwrap().abort_calls, 0);
+        // Finish all writes, FINs, and shutdown cleanly.
+        for _ in 0..8 {
+            if drv2.poll_loop(&mut cx).is_ready() {
+                break;
+            }
+        }
+        shut2_rx.await.unwrap().unwrap();
+        assert_eq!(l2.lock().unwrap().abort_calls, 0);
+        assert_eq!(l2.lock().unwrap().shutdown_calls, 1);
+
+        // 3. Control: >8 queued commands *without* graceful Shutdown still fail
+        // with ConnectionClosed once cmd_rx has been inspected.
+        let (mut s3, l3) = ScriptedStream::new(true);
+        s3.reads.push_back(ReadAction::Eof);
+        let sh3 = Arc::new(SmpShared::new());
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let mut drv3 = SmpDriver::new(Box::new(s3), Arc::clone(&sh3), rx3);
+        let _sids3: Vec<_> = (0..18)
+            .map(|_| open_session(&sh3, &tx3, INITIAL_SMP_WINDOW))
+            .collect();
+        // Poll 1 (8 SYNs, 10 left -> EOF deferred), Poll 2 (8 SYNs, 2 left -> still deferred),
+        // Poll 3 (last 2 SYNs, cmd_rx empty -> EOF fires!).
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+        assert!(drv3.poll_loop(&mut cx).is_ready());
+        assert_eq!(l3.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            sh3.dead_error(),
+            Error::ConnectionClosed(m) if m == "Connection closed by server while reading SMP header"
+        ));
+    }
+
+    /// Partial reads (1 byte per `poll_read`), repeated `Interrupted` errors, and
+    /// partial writes (1 byte per `poll_write`) each yield after
+    /// `MAX_FRAMES_PER_POLL` operations and self-wake rather than monopolizing
+    /// one poll while holding `SmpReadCell`.
+    #[tokio::test]
+    async fn partial_read_and_write_ops_yield_at_per_poll_budget_and_self_wake() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. 1-byte-at-a-time partial reads for a 20-byte DATA frame (header 16 + 4 payload)
+        // plus Interrupted: each poll executes at most MAX_FRAMES_PER_POLL (8) read ops.
+        let frame = raw_frame(SmpFlags::Data as u8, 0, 1, INITIAL_SMP_WINDOW, b"slow");
+        let (mut s_read, l_read) = ScriptedStream::new(false);
+        s_read.reads.push_back(ReadAction::Pending); // after SYN
+        for (idx, &byte) in frame.iter().enumerate() {
+            if idx == 2 {
+                s_read
+                    .reads
+                    .push_back(ReadAction::Err(ErrorKind::Interrupted));
+            }
+            s_read.reads.push_back(ReadAction::Bytes(vec![byte]));
+        }
+        s_read.reads.push_back(ReadAction::Pending);
+
+        let sh_r = Arc::new(SmpShared::new());
+        let (tx_r, rx_r) = mpsc::unbounded_channel();
+        let mut drv_r = SmpDriver::new(Box::new(s_read), Arc::clone(&sh_r), rx_r);
+        let e_r = open_session(&sh_r, &tx_r, INITIAL_SMP_WINDOW);
+        assert!(drv_r.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_read.lock().unwrap().read_polls, 1);
+
+        // Poll 1: exactly 8 read ops (7 bytes + 1 Interrupted), self-wakes, frame incomplete.
+        counter.reset();
+        assert!(drv_r.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_read.lock().unwrap().read_polls, 1 + MAX_FRAMES_PER_POLL);
+        assert!(counter.count() >= 1);
+        assert!(!e_r.core.lock().unwrap().has_recv_data());
+
+        // Poll 2: next 8 read ops (total 15 bytes), self-wakes, still incomplete.
+        counter.reset();
+        assert!(drv_r.poll_loop(&mut cx).is_pending());
+        assert_eq!(
+            l_read.lock().unwrap().read_polls,
+            1 + 2 * MAX_FRAMES_PER_POLL
+        );
+        assert!(counter.count() >= 1);
+        assert!(!e_r.core.lock().unwrap().has_recv_data());
+
+        // Poll 3: remaining 5 bytes complete the frame, dispatches it, then hits Pending.
+        counter.reset();
+        assert!(drv_r.poll_loop(&mut cx).is_pending());
+        assert_eq!(counter.count(), 0);
+        let (payload, _) = e_r
+            .core
+            .lock()
+            .unwrap()
+            .consume_recv_packet(Instant::now)
+            .expect("reassembled slow frame");
+        assert_eq!(payload.as_ref(), b"slow");
+
+        // 2. 1-byte-at-a-time partial writes for a 20-byte DATA frame: each poll
+        // executes at most MAX_FRAMES_PER_POLL (8) write ops without flushing early.
+        let (mut s_write, l_write) = ScriptedStream::new(true);
+        s_write.writes.push_back(WriteAction::AcceptAll); // SYN
+        for _ in 0..20 {
+            s_write.writes.push_back(WriteAction::Accept(1));
+        }
+        let sh_w = Arc::new(SmpShared::new());
+        let (tx_w, rx_w) = mpsc::unbounded_channel();
+        let mut drv_w = SmpDriver::new(Box::new(s_write), Arc::clone(&sh_w), rx_w);
+        let e_w = open_session(&sh_w, &tx_w, INITIAL_SMP_WINDOW);
+        assert!(drv_w.poll_loop(&mut cx).is_pending());
+        {
+            let mut g = l_write.lock().unwrap();
+            g.writes.clear();
+            g.written.clear();
+            g.flush_calls = 0;
+        }
+
+        let mut done_w = enqueue_data(&sh_w, &tx_w, &e_w, b"drip", None, true).unwrap();
+
+        // Poll 1: 8 x 1-byte writes, 0 flushes, self-wakes.
+        counter.reset();
+        assert!(drv_w.poll_loop(&mut cx).is_pending());
+        assert_eq!(l_write.lock().unwrap().writes.len(), MAX_FRAMES_PER_POLL);
+        assert_eq!(l_write.lock().unwrap().flush_calls, 0);
+        assert!(counter.count() >= 1);
+        assert!(done_w.try_recv().is_err());
+
+        // Poll 2: next 8 x 1-byte writes (16 total), 0 flushes, self-wakes.
+        counter.reset();
+        assert!(drv_w.poll_loop(&mut cx).is_pending());
+        assert_eq!(
+            l_write.lock().unwrap().writes.len(),
+            2 * MAX_FRAMES_PER_POLL
+        );
+        assert_eq!(l_write.lock().unwrap().flush_calls, 0);
+        assert!(counter.count() >= 1);
+
+        // Poll 3: final 4 x 1-byte writes + flush -> completes cleanly.
+        counter.reset();
+        assert!(drv_w.poll_loop(&mut cx).is_pending());
+        assert_eq!(counter.count(), 0);
+        done_w.try_recv().unwrap().unwrap();
+        let g = l_write.lock().unwrap();
+        assert!(!g.flushed_during_pending_write);
+        assert_eq!(g.writes.len(), 20);
+        assert_eq!(g.flush_calls, 1);
+        assert_eq!(decode_all_frames(&g.written)[0].1, b"drip");
     }
 }

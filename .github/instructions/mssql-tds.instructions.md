@@ -105,13 +105,17 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   signature accepts only a relative timeout cannot honor it, so treat that signature as a red
   flag. Work budgets follow the same rule: a poll, frame or byte cap is one per operation,
   charged by every consumer and never reset per call — including teardown and graceful-shutdown
-  fan-out loops inside a budgeted poll driver. *Audit question:* can a shutdown or teardown sweep
-  iterate all active sessions or queued frames in a single poll without checking and charging the
-  per-poll frame budget and batch-byte cap while holding the stream lock? *Required test shape:*
+  fan-out loops and partial-I/O (`Ok(small)` / `Interrupted`) read and write loops inside a
+  budgeted poll driver. *Audit question:* can a shutdown sweep, a 1-byte-per-call partial-read or
+  partial-write stream, or repeated `Interrupted` results spin unboundedly in a single poll while
+  holding the stream lock, or can a peer EOF observed on a poll that hit the command budget abort a
+  graceful shutdown still sitting past that budget in the command channel? *Required test shape:*
   drive graceful teardown with more than twice the per-poll frame budget of active sessions across
-  both delimited and coalesced streams, assert exact per-poll frame counts, self-wake on budget
-  exhaustion, and out-of-band abort preemption between polls (plus skipped-entry budget accounting
-  with zero empty writes), and falsify by removing the teardown budget guard. Keep full-duplex
+  both delimited and coalesced streams (asserting exact per-poll counts, self-wake, and mid-shutdown
+  abort preemption), drive 1-byte partial reads (plus `Interrupted`) and 1-byte partial writes
+  asserting per-poll operation caps and self-wake, and queue graceful shutdown past the command
+  budget with peer EOF on poll 1 (plus a non-shutdown control that still fails on EOF once the
+  channel drains), falsifying each guard independently. Keep full-duplex
   teardown draining physical reads while any outbound write, flush, or shutdown remains pending —
   including once a graceful teardown command is already *staged* behind an active write/flush —
   (treating peer EOF as half-close and budgeting reads per poll) so a backpressured or half-closing
