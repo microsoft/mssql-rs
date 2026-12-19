@@ -175,6 +175,8 @@ static OP_STATE: std::sync::Mutex<OpState> = std::sync::Mutex::new(OpState {
     fetch_calls: 0,
     binds: String::new(),
     log: String::new(),
+    proc_cycles: 0,
+    thr_cycles: 0,
 });
 
 struct OpState {
@@ -183,6 +185,8 @@ struct OpState {
     fetch_calls: u64,
     binds: String,
     log: String,
+    proc_cycles: u64,
+    thr_cycles: u64,
 }
 
 /// Records one `SQLBindCol` target, for the per-operation address log.
@@ -205,10 +209,13 @@ pub fn op_boundary() {
     let cycles = DRV_FETCH_CYCLES.load(Relaxed);
     let calls = DRV_FETCH_CALLS.load(Relaxed);
     let (dc, dn) = (cycles - state.fetch_cycles, calls - state.fetch_calls);
+    let (proc, thr) = (process_cycles(), thread_cycles());
     if dn > 0 {
         let line = format!(
-            "op={} fetch_cyc={dc} fetch_calls={dn} wr_tsc={} wr_calls={} row_tsc={} rows={} cpu={} cpu_switches={} sp={:x} rbuf={:x} enc={:x} plain={:x} binds={}\n",
+            "op={} fetch_cyc={dc} fetch_calls={dn} proc_cyc={} thr_cyc={} wr_tsc={} wr_calls={} row_tsc={} rows={} cpu={} cpu_switches={} sp={:x} rbuf={:x} enc={:x} plain={:x} binds={}\n",
             state.index,
+            proc - state.proc_cycles,
+            thr - state.thr_cycles,
             WR_TSC.swap(0, Relaxed),
             WR_CALLS.swap(0, Relaxed),
             ROW_TSC.swap(0, Relaxed),
@@ -224,6 +231,8 @@ pub fn op_boundary() {
         state.log.push_str(&line);
     }
     state.index += 1;
+    state.proc_cycles = proc;
+    state.thr_cycles = thr;
     state.fetch_cycles = cycles;
     state.fetch_calls = calls;
     state.binds.clear();
@@ -337,5 +346,27 @@ impl<W: crate::datatypes::row_writer::RowWriter + ?Sized> crate::datatypes::row_
         length: usize,
     ) -> Option<&'a mut [std::mem::MaybeUninit<u8>]> {
         self.0.value_destination(col, kind, length)
+    }
+}
+
+/// CPU cycles of every thread in this process.
+pub fn process_cycles() -> u64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+            fn GetCurrentProcess() -> isize;
+        }
+        let mut cycles = 0u64;
+        // SAFETY: the pseudo-handle is always valid and cycles outlives the call.
+        unsafe {
+            QueryProcessCycleTime(GetCurrentProcess(), &mut cycles);
+        }
+        cycles
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
