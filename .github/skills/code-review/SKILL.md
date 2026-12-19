@@ -486,11 +486,15 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   outside the outer poll loop rather than reset per frame/arm), or repeated `Interrupted` retries
   check and charge that same per-poll budget while holding the stream lock, and whether peer EOF
   observed when `cmd_rx` still holds uninspected commands past the poll budget can abort a queued
-  graceful shutdown before it is reached — and whether peer-EOF deferral is bounded to the
+  graceful shutdown before it is reached — whether recording deferred EOF also stops inline I/O so
+  an intervening inline read cannot turn persistent peer EOF into a fatal error before shutdown
+  runs, whether any staged-queue predicate queried per poll under the stream lock is `O(1)` via an
+  incremental counter rather than a linear scan, and whether peer-EOF deferral is bounded to the
   command-channel length snapshot at EOF so continuous post-EOF traffic cannot starve EOF; require
   multi-poll teardown tests (> 2× cap), single- and multi-frame partial-read/write + `Interrupted`
-  budget tests, and a graceful-shutdown past-budget + peer-EOF test paired with both a drained
-  non-shutdown control and a continuous-enqueue post-EOF control.
+  budget tests, and a graceful-shutdown past-budget + half-closed-peer EOF test (including an
+  intervening inline read) paired with both a drained non-shutdown control and a
+  continuous-enqueue post-EOF control.
 - **Teardown sweeps over a shared session table can emit follow-up frames before open commits.**
   When sessions are registered in a shared table before their opening handshake frame reaches the
   wire, ask whether a graceful-shutdown sweep or direct control/data command can emit a teardown

@@ -160,6 +160,9 @@ pub(crate) struct SmpDriver {
     /// Commands staged out of `cmd_rx` while polling for channel closure during
     /// an active `Writing`/`Flushing` state; replayed first in strict FIFO order.
     staged_cmds: VecDeque<SmpDriverCmd>,
+    /// Number of `Shutdown { graceful: true }` commands currently in `staged_cmds`,
+    /// keeping `has_staged_graceful_shutdown` strictly O(1) under the stream lock.
+    staged_graceful_shutdowns: usize,
     /// Sessions snapshotted at graceful shutdown whose best-effort `FIN` frames
     /// are stamped and emitted under the per-poll budget before `poll_shutdown`.
     shutdown_sessions: VecDeque<Arc<SmpSessionEntry>>,
@@ -192,6 +195,7 @@ impl SmpDriver {
             shared,
             cmd_rx,
             staged_cmds: VecDeque::new(),
+            staged_graceful_shutdowns: 0,
             shutdown_sessions: VecDeque::new(),
             pending_shutdown_done: None,
             peer_read_eof: false,
@@ -577,8 +581,24 @@ impl SmpDriver {
         false
     }
 
+    fn push_staged_cmd(&mut self, cmd: SmpDriverCmd) {
+        if matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }) {
+            self.staged_graceful_shutdowns += 1;
+        }
+        self.staged_cmds.push_back(cmd);
+    }
+
+    fn pop_staged_cmd(&mut self) -> Option<SmpDriverCmd> {
+        let cmd = self.staged_cmds.pop_front()?;
+        if matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }) {
+            debug_assert!(self.staged_graceful_shutdowns > 0);
+            self.staged_graceful_shutdowns -= 1;
+        }
+        Some(cmd)
+    }
+
     fn poll_next_cmd(&mut self, cx: &mut Context<'_>) -> Poll<Option<SmpDriverCmd>> {
-        if let Some(cmd) = self.staged_cmds.pop_front() {
+        if let Some(cmd) = self.pop_staged_cmd() {
             return Poll::Ready(Some(cmd));
         }
         let polled = self.cmd_rx.poll_recv(cx);
@@ -589,7 +609,7 @@ impl SmpDriver {
     }
 
     fn try_next_cmd(&mut self) -> Option<SmpDriverCmd> {
-        if let Some(cmd) = self.staged_cmds.pop_front() {
+        if let Some(cmd) = self.pop_staged_cmd() {
             return Some(cmd);
         }
         let cmd = self.cmd_rx.try_recv().ok()?;
@@ -598,9 +618,7 @@ impl SmpDriver {
     }
 
     fn has_staged_graceful_shutdown(&self) -> bool {
-        self.staged_cmds
-            .iter()
-            .any(|cmd| matches!(cmd, SmpDriverCmd::Shutdown { graceful: true, .. }))
+        self.staged_graceful_shutdowns > 0
     }
 
     /// Registers `cx.waker()` on `cmd_rx` during active writes/flushes by staging
@@ -625,7 +643,7 @@ impl SmpDriver {
                 }
                 Poll::Ready(Some(cmd)) => {
                     self.eof_grace_cmds = self.eof_grace_cmds.saturating_sub(1);
-                    self.staged_cmds.push_back(cmd);
+                    self.push_staged_cmd(cmd);
                     staged += 1;
                 }
                 Poll::Ready(None) => {
@@ -897,6 +915,9 @@ impl SmpDriver {
             match poll_read_rx(io, cx) {
                 Poll::Ready(Ok(0)) => {
                     self.peer_read_eof = true;
+                    // Stop inline readers/writers from observing persistent EOF and
+                    // setting `io.fatal` before a queued graceful `Shutdown` runs.
+                    io.stopped = true;
                     self.eof_grace_cmds = self.cmd_rx.len();
                     if self.eof_grace_cmds > 0 {
                         return LoopStep::BudgetReached;
@@ -1073,7 +1094,9 @@ mod tests {
     use crate::connection::transport::smp::header::{
         INITIAL_SMP_WINDOW, MAX_SMP_FRAME_LENGTH, SMP_ID, SmpFlags,
     };
-    use crate::connection::transport::smp::io::{InlineWrite, write_inline};
+    use crate::connection::transport::smp::io::{
+        InlineRead, InlineWrite, read_inline, write_inline,
+    };
     use crate::connection::transport::smp::session::{
         SmpRecvGrowthPool, SmpRecvWindow, SmpSessionState,
     };
@@ -4553,5 +4576,97 @@ mod tests {
             sh3.dead_error(),
             Error::ConnectionClosed(m) if m == "Connection closed by server while reading SMP header"
         ));
+
+        // 4. Intervening `read_inline` between driver polls on a half-closed
+        // duplex peer must see `InlineRead::Stopped` (without setting `io.fatal`)
+        // so graceful Shutdown queued past MAX_FRAMES_PER_POLL still completes.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (mut server_read, mut server_write) = tokio::io::split(server_io);
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
+        let (stream4, _) = CountingStream::new(client_io, true);
+        let sh4 = Arc::new(SmpShared::new());
+        let (tx4, rx4) = mpsc::unbounded_channel();
+        let mut drv4 = SmpDriver::new(Box::new(stream4), Arc::clone(&sh4), rx4);
+        let cell4 = drv4.read_cell();
+        let _sids4: Vec<_> = (0..9)
+            .map(|_| open_session(&sh4, &tx4, INITIAL_SMP_WINDOW))
+            .collect();
+        let (shut4_tx, shut4_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh4,
+            &tx4,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut4_tx,
+            }
+        ));
+
+        // Driver Poll 1: writes 8 SYNs, observes persistent duplex EOF, defers EOF
+        // and sets `io.stopped = true`.
+        assert!(drv4.poll_loop(&mut cx).is_pending());
+        assert!(!sh4.is_dead());
+
+        // Intervening inline read on the half-closed duplex must see Stopped and
+        // leave `io.fatal` None so Shutdown is not aborted on Poll 2.
+        let driver_waker4 = Waker::from(Arc::clone(&sh4));
+        let mut budget = MAX_FRAMES_PER_POLL;
+        assert_eq!(
+            read_inline(&cell4, &sh4, &driver_waker4, Some(0), &mut budget),
+            InlineRead::Stopped
+        );
+        assert!(drv4.cell.try_lock_io().unwrap().fatal.is_none());
+
+        // Remaining driver polls finish SYN #9, all 9 FINs, and poll_shutdown -> Ok(()).
+        for _ in 0..4 {
+            if drv4.poll_loop(&mut cx).is_ready() {
+                break;
+            }
+        }
+        shut4_rx.await.unwrap().unwrap();
+        let mut server_bytes = Vec::new();
+        server_read.read_to_end(&mut server_bytes).await.unwrap();
+        let server_frames = decode_all_frames(&server_bytes);
+        assert_eq!(
+            server_frames
+                .iter()
+                .filter(|(h, _)| h.flags == SmpFlags::Syn)
+                .count(),
+            9
+        );
+        assert_eq!(
+            server_frames
+                .iter()
+                .filter(|(h, _)| h.flags == SmpFlags::Fin)
+                .count(),
+            9
+        );
+
+        // 5. O(1) `staged_graceful_shutdowns` counter stays exact across multiple
+        // pushes and pops.
+        let (s5, _) = ScriptedStream::new(true);
+        let sh5 = Arc::new(SmpShared::new());
+        let (_tx5, rx5) = mpsc::unbounded_channel();
+        let mut drv5 = SmpDriver::new(Box::new(s5), Arc::clone(&sh5), rx5);
+        assert!(!drv5.has_staged_graceful_shutdown());
+        let (a_tx, _a_rx) = oneshot::channel();
+        let (b_tx, _b_rx) = oneshot::channel();
+        drv5.push_staged_cmd(SmpDriverCmd::Shutdown {
+            graceful: true,
+            done_tx: a_tx,
+        });
+        drv5.push_staged_cmd(SmpDriverCmd::Shutdown {
+            graceful: true,
+            done_tx: b_tx,
+        });
+        assert_eq!(drv5.staged_graceful_shutdowns, 2);
+        assert!(drv5.has_staged_graceful_shutdown());
+        assert!(drv5.pop_staged_cmd().is_some());
+        assert_eq!(drv5.staged_graceful_shutdowns, 1);
+        assert!(drv5.has_staged_graceful_shutdown());
+        assert!(drv5.pop_staged_cmd().is_some());
+        assert_eq!(drv5.staged_graceful_shutdowns, 0);
+        assert!(!drv5.has_staged_graceful_shutdown());
     }
 }

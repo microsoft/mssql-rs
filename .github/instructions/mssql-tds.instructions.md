@@ -121,9 +121,12 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   single-frame partial writes, and multi-frame partial writes (including an exact-boundary frame
   finish checking that the next queued frame is not prematurely stamped) asserting per-poll
   operation caps and self-wake, and queue graceful shutdown past the command budget with peer EOF
-  on poll 1 (plus a non-shutdown control and a continuous-enqueue post-EOF control proving EOF
-  deferral is bounded to the channel-length snapshot at EOF and cannot be starved by new traffic),
-  falsifying each guard independently. Keep full-duplex
+  on poll 1 (stopping inline I/O on deferred EOF so an intervening inline read on a half-closed
+  stream cannot record a fatal error before shutdown runs, plus both a non-shutdown control and a
+  continuous-enqueue post-EOF control proving EOF deferral is bounded to the channel-length
+  snapshot at EOF) — and keep any predicate queried under the stream lock over staged/queued
+  commands strictly `O(1)` via an incremental counter maintained on push/pop rather than rescanning
+  the queue every poll — falsifying each guard independently. Keep full-duplex
   teardown draining physical reads while any outbound write, flush, or shutdown remains pending —
   including once a graceful teardown command is already *staged* behind an active write/flush —
   (treating peer EOF as half-close and budgeting reads per poll) so a backpressured or half-closing
