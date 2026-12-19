@@ -1602,8 +1602,15 @@ pub fn build_procedure_results(
 
 /// The answer to a procedure that returns no rows, such as `sp_unprepare`.
 pub fn build_procedure_done_response() -> BytesMut {
+    build_procedure_prepare_response(None)
+}
+
+/// The answer to `sp_prepare` (MS-TDS 2.2.6.6, 2.2.7.18–2.2.7.19):
+/// `RETURNSTATUS 0`, `@handle` `RETURNVALUE` when `handle` is given, and
+/// `DONEPROC` with no result rows.
+pub fn build_procedure_prepare_response(handle: Option<i32>) -> BytesMut {
     let mut result = BytesMut::new();
-    append_procedure_end(&mut result, None, false);
+    append_procedure_end(&mut result, handle, false);
     frame_message(PacketType::TabularResult, result)
 }
 

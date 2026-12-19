@@ -35,8 +35,12 @@ integration tests guarded by env vars (such as `vector16` or `KERBEROS_TEST` in 
 ## The fourteen cheating-smell patterns
 
 1. **Tautological / self-referential oracle.** Expected values are produced by calling the same
-   function (or a copy of its logic) under test. *Fix:* assert against hand-computed literals, spec
-   bytes, or an independent external oracle.
+   function (or a copy of its logic) under test, or a unit test pins a mock's own fabricated
+   response shape (such as asserting that a prepare-only or unimplemented system procedure returns
+   result rows) instead of checking SQL Server's wire contract. *Audit question:* does the expected
+   token sequence match what SQL Server actually sends for this operation? *Fix:* assert against
+   hand-computed literals, spec bytes, or an independent external oracle, and verify prepare-only
+   or non-row-returning procedures emit zero row/metadata tokens and carry required output handles.
 2. **Round-trip with no fixed-bytes anchor.** `decode(encode(x)) == x` lets symmetric bugs cancel.
    *Fix:* pair with a fixed-bytes test pinning exact wire bytes
    ([`protocol-to-tests`](../protocol-to-tests/SKILL.md)).

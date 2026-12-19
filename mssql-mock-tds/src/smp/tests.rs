@@ -4371,7 +4371,7 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         body.extend_from_slice(&[0, 0]);
         body
     };
-    let cases: [(&str, Vec<u8>); 12] = [
+    let cases: [(&str, Vec<u8>); 13] = [
         ("truncated NameLenProcID", [&hdrs[..], &[0xFF]].concat()),
         (
             "undefined ProcID 0",
@@ -4430,6 +4430,10 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
                 ],
             ]
             .concat(),
+        ),
+        (
+            "malformed parameter on unsupported sp_cursorprepare (ProcID 3)",
+            [&hdrs[..], &[0xFF, 0xFF, 3, 0, 0, 0, 0]].concat(),
         ),
     ];
 
@@ -4532,6 +4536,44 @@ async fn malformed_rpc_requests_close_connection_without_lookup_miss_done() {
         assert!(
             details.protocol_violations.is_empty(),
             "{case}: spec-valid unimplemented RPC construct must not record client violation: {:?}",
+            details.protocol_violations
+        );
+        assert!(details.rpc_calls.is_empty(), "{case}");
+    }
+
+    // Spec-valid unimplemented system RPCs (sp_cursorprepare ProcID 3, sp_prepexecrpc ProcID 14)
+    // close with UnsupportedByMock and zero client protocol violations.
+    for (case, proc_id) in [
+        ("sp_cursorprepare (ProcID 3)", 3u16),
+        ("sp_prepexecrpc (ProcID 14)", 14u16),
+    ] {
+        let mut body = hdrs.clone();
+        body.extend_from_slice(&[0xFF, 0xFF]);
+        body.extend_from_slice(&proc_id.to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        let (mut client_io, server_task) = spawn_mock(SmpMockConfig::default());
+        write_frame(&mut client_io, SmpHeader::syn(0, 4), &[]).await;
+        let pkt = tds_packet(0x03, 0x01, &body);
+        write_frame(&mut client_io, SmpHeader::data(0, pkt.len(), 1, 4), &pkt).await;
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), try_read_frame(&mut client_io))
+                .await
+                .expect("unsupported system RPC must close promptly"),
+            None,
+            "{case}: expected immediate EOF"
+        );
+        let (result, details) = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server exits on UnsupportedByMock")
+            .unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::UnsupportedByMock(_))),
+            "{case}: expected UnsupportedByMock, got {result:?}"
+        );
+        assert!(
+            details.protocol_violations.is_empty(),
+            "{case}: must not record client violation: {:?}",
             details.protocol_violations
         );
         assert!(details.rpc_calls.is_empty(), "{case}");

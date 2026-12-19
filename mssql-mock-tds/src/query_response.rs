@@ -427,9 +427,9 @@ pub const ATTENTION_DELAY_KEY: &str = "__MOCK_TDS_ATTENTION_DELAY__";
 /// RPC request that matched no specific registration.
 ///
 /// Statement-carrying system RPCs (`sp_executesql`, `sp_prepare`,
-/// `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`, `sp_cursorprepexec`)
-/// parse their `@stmt` parameter and match it case-insensitively and exact;
-/// other RPCs fall back to [`QueryRegistry::find_by_contained_utf16_text`].
+/// `sp_prepexec`) parse their `@stmt` parameter and match it case-insensitively
+/// and exact; other named RPCs fall back to
+/// [`QueryRegistry::find_by_contained_utf16_text`].
 /// Calls whose procedure name no registration matches — such as a catalog
 /// procedure, `sp_datatype_info`, `sp_describe_undeclared_parameters`, or
 /// `sp_unprepare` — are delayed by this key instead, so a test can prove
@@ -810,11 +810,10 @@ impl QueryRegistry {
     /// UTF-16LE, matching the wire encoding of an RPC string parameter —
     /// anywhere inside `haystack`.
     ///
-    /// Used as a fallback for RPCs that do not carry a parsed `@stmt`
-    /// parameter (such as `sp_cursorexecute` or a substring-matched catalog
-    /// call); statement-carrying system procedures (`sp_executesql`,
-    /// `sp_prepare`, `sp_prepexec`, `sp_cursoropen`, `sp_cursorprepare`,
-    /// `sp_cursorprepexec`) parse `@stmt` and match it exact via [`get`](Self::get).
+    /// Used as a fallback for named RPCs that do not carry a parsed `@stmt`
+    /// parameter (such as a substring-matched catalog call); implemented
+    /// statement-carrying system procedures (`sp_executesql`, `sp_prepare`,
+    /// `sp_prepexec`) parse `@stmt` and match it exact via [`get`](Self::get).
     ///
     /// The comparison is byte-exact against the *uppercased* registered
     /// query (matching `register`'s case-insensitive key), so callers using

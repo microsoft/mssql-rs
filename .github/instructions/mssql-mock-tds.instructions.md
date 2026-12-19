@@ -16,13 +16,18 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 
 ## A strict oracle
 
-- **Validate peer input against the spec, and separate unsupported spec-valid features from client
-  violations.** When adding or changing request parsers or protocol checks, verify the rules
-  `[MS-TDS]` puts on the client and follow the server reaction the spec names (closing the
-  connection or rejecting the request as required) rather than silently falling back to defaults
-  (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets. Whenever the mock rejects
-  a spec-valid wire feature it does not execute (such as unimplemented TDS data types or
-  multi-command request batching), verify every token ID, parameter/column flag bit (including
+- **Validate peer input against the spec, match SQL Server's response shape per procedure, and
+  separate unsupported spec-valid features from client violations.** When adding or changing
+  request parsers or protocol checks, verify the rules `[MS-TDS]` puts on the client and follow the
+  server reaction the spec names (closing the connection or rejecting the request as required)
+  rather than silently falling back to defaults (`unwrap_or`, `.ok()`, or catch-all match arms) on
+  malformed packets. Never dispatch prepare-only or unimplemented system procedures (such as
+  `sp_prepare`, `sp_cursor*`, or `sp_prepexecrpc`) through a row-returning execution path that emits
+  results SQL Server never sends: either model their real response contract (e.g., `sp_prepare`
+  allocating a handle and returning `RETURNSTATUS` + optional `RETURNVALUE @handle` + `DONEPROC`
+  without rows) or classify unimplemented spec-valid procedures as `UnsupportedByMock`. Whenever
+  the mock rejects a spec-valid wire feature it does not execute (such as unimplemented TDS data
+  types, unimplemented system procedures, or multi-command request batching), verify every token ID, parameter/column flag bit (including
   `StatusFlags` zero requirements on TVP and unnegotiated `fEncrypted`), context-specific allowed
   type set (such as `MS-TDS 2.2.5.5.3.3` forbidding legacy fixed/non-nullable types in TVP columns),
   header format/version, required-zero field (such as TVP `DbName` and `ColName`), identifier length cap, max-length
