@@ -3807,6 +3807,13 @@ mod tests {
                     0x00, 0x00, 0x00, 0x00,
                 ],
             ),
+            (
+                "oversized ENCRYPTION (length 2) alongside MARS on",
+                &[
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x00, 0x01,
+                ],
+            ),
         ];
 
         // 1. Plain MockTdsServer

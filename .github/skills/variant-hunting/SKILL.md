@@ -48,7 +48,8 @@ the original instance; variant hunting proactively sweeps its neighbors before u
        count bounds (such as `0xFFFF`), verifying rejection leaves prior state unchanged.
      - *Option-directory handshakes, phase handoffs, and multi-packet reassemblers:* for option
        directories (such as `PRELOGIN`), cross missing or non-first required tokens, wrong fixed
-       token lengths, missing terminators, truncated entries, duplicate tokens, option ranges
+       token lengths across every spec-defined fixed-width option (not only the extracted option),
+       missing terminators, truncated entries, duplicate tokens of any kind, option ranges
        overlapping the directory, pairwise overlapping non-empty option payloads (including
        containment and partial tail overlap) alongside valid adjacent out-of-order ranges, ranges
        running past the body, and invalid option enum values across every transport listener

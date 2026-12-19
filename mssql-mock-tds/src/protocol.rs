@@ -513,12 +513,19 @@ pub(crate) fn parse_login7(packet_data: &[u8]) -> (Login7AuthInfo, SessionRecove
 /// was requested (`MS-TDS 2.2.6.5`).
 ///
 /// Enforces that `VERSION` (`0x00`, 6 bytes) is the first token, that the directory
-/// ends with `TERMINATOR` (`0xFF`), that every option payload lies after the
-/// directory within `packet_body`, and that any `MARS` option is 1 byte (`0x00` or
-/// `0x01`) and appears at most once.
+/// ends with `TERMINATOR` (`0xFF`), that no option token repeats, that all non-empty
+/// option payloads are pairwise non-overlapping and lie after the directory within
+/// `packet_body`, and that every spec-defined fixed-width option (`ENCRYPTION`,
+/// `THREADID`, `MARS`, `TRACEID`, `FEDAUTHREQUIRED`, `NONCEOPT`) matches its exact
+/// `MS-TDS 2.2.6.5` length and value domain.
 pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, ProtocolError> {
     const PL_VERSION: u8 = 0x00;
+    const PL_ENCRYPTION: u8 = 0x01;
+    const PL_THREADID: u8 = 0x03;
     const PL_MARS: u8 = 0x04;
+    const PL_TRACEID: u8 = 0x05;
+    const PL_FEDAUTHREQUIRED: u8 = 0x06;
+    const PL_NONCEOPT: u8 = 0x07;
     const PL_TERMINATOR: u8 = 0xFF;
 
     let mut pos = 0usize;
@@ -562,14 +569,16 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
         )));
     }
 
-    let mut mars_requested = None;
+    let mut seen = [false; 256];
+    let mut mars_requested = false;
     let mut non_empty_ranges: Vec<(usize, usize, u8)> = Vec::with_capacity(entries.len());
-    for (index, &(token, offset, length)) in entries.iter().enumerate() {
-        if index > 0 && token == PL_VERSION {
-            return Err(ProtocolError::Protocol(
-                "PRELOGIN contains duplicate VERSION token (MS-TDS 2.2.6.5)".into(),
-            ));
+    for &(token, offset, length) in &entries {
+        if seen[usize::from(token)] {
+            return Err(ProtocolError::Protocol(format!(
+                "PRELOGIN contains duplicate option token 0x{token:02x} (MS-TDS 2.2.6.5)"
+            )));
         }
+        seen[usize::from(token)] = true;
         let end = offset.checked_add(length).ok_or_else(|| {
             ProtocolError::Protocol("PRELOGIN option offset + length overflow".into())
         })?;
@@ -583,27 +592,68 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
         if length > 0 {
             non_empty_ranges.push((offset, end, token));
         }
-        if token == PL_MARS {
-            if mars_requested.is_some() {
-                return Err(ProtocolError::Protocol(
-                    "PRELOGIN contains duplicate MARS token (MS-TDS 2.2.6.5)".into(),
-                ));
+        match token {
+            PL_VERSION => {}
+            PL_ENCRYPTION => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN ENCRYPTION option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                let val = packet_body[offset];
+                if !matches!(val, 0x00..=0x03 | 0x80..=0x83) {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN ENCRYPTION option value 0x{val:02x} is undefined (MS-TDS 2.2.6.5)"
+                    )));
+                }
             }
-            if length != 1 {
+            PL_THREADID if length != 0 && length != 4 => {
                 return Err(ProtocolError::Protocol(format!(
-                    "PRELOGIN MARS option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    "PRELOGIN THREADID option length must be 0 or 4, got {length} (MS-TDS 2.2.6.5)"
                 )));
             }
-            mars_requested = Some(match packet_body[offset] {
-                0x00 => false,
-                0x01 => true,
-                other => {
+            PL_MARS => {
+                if length != 1 {
                     return Err(ProtocolError::Protocol(format!(
-                        "PRELOGIN MARS option value must be 0x00 or 0x01, got 0x{other:02x} \
+                        "PRELOGIN MARS option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                mars_requested = match packet_body[offset] {
+                    0x00 => false,
+                    0x01 => true,
+                    other => {
+                        return Err(ProtocolError::Protocol(format!(
+                            "PRELOGIN MARS option value must be 0x00 or 0x01, got 0x{other:02x} \
+                             (MS-TDS 2.2.6.5)"
+                        )));
+                    }
+                };
+            }
+            PL_TRACEID if length != 0 && length != 36 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN TRACEID option length must be 0 or 36, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            PL_FEDAUTHREQUIRED => {
+                if length != 1 {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN FEDAUTHREQUIRED option length must be 1, got {length} (MS-TDS 2.2.6.5)"
+                    )));
+                }
+                let val = packet_body[offset];
+                if !matches!(val, 0x00 | 0x01) {
+                    return Err(ProtocolError::Protocol(format!(
+                        "PRELOGIN FEDAUTHREQUIRED option value must be 0x00 or 0x01, got 0x{val:02x} \
                          (MS-TDS 2.2.6.5)"
                     )));
                 }
-            });
+            }
+            PL_NONCEOPT if length != 32 => {
+                return Err(ProtocolError::Protocol(format!(
+                    "PRELOGIN NONCEOPT option length must be 32, got {length} (MS-TDS 2.2.6.5)"
+                )));
+            }
+            _ => {}
         }
     }
 
@@ -621,7 +671,7 @@ pub fn parse_prelogin_mars_requested(packet_body: &[u8]) -> Result<bool, Protoco
         }
     }
 
-    Ok(mars_requested.unwrap_or(false))
+    Ok(mars_requested)
 }
 
 /// Build a PreLogin response packet
@@ -2598,6 +2648,77 @@ mod tests {
                     0x00, 0x00, 0x0B, 0x00, 0x06, 0x02, 0x00, 0x0B, 0x00, 0x06, 0xFF, 0x10, 0x00,
                     0x00, 0x00, 0x00, 0x00,
                 ],
+            ),
+            (
+                "oversized ENCRYPTION (length 2) alongside MARS on",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x02, 0x04, 0x00, 0x18,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x00, 0x01,
+                ],
+            ),
+            (
+                "zero-length ENCRYPTION",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x00, 0xFF, 16, 0, 0, 0,
+                    0, 0,
+                ],
+            ),
+            (
+                "invalid ENCRYPTION byte value 0x05",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x01, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x05,
+                ],
+            ),
+            (
+                "duplicate ENCRYPTION token",
+                vec![
+                    0x00, 0x00, 0x10, 0x00, 0x06, 0x01, 0x00, 0x16, 0x00, 0x01, 0x01, 0x00, 0x17,
+                    0x00, 0x01, 0xFF, 16, 0, 0, 0, 0, 0, 0x02, 0x02,
+                ],
+            ),
+            (
+                "THREADID length 3 (must be 0 or 4)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x03, 0x00, 0x11, 0x00, 0x03, 0xFF, 16, 0, 0, 0,
+                    0, 0, 1, 2, 3,
+                ],
+            ),
+            (
+                "TRACEID length 16 (must be 0 or 36)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x05, 0x00, 0x11, 0x00, 0x10, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 16],
+                ]
+                .concat(),
+            ),
+            (
+                "FEDAUTHREQUIRED length 2 (must be 1)",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x02, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x01, 0x00,
+                ],
+            ),
+            (
+                "FEDAUTHREQUIRED invalid value 2",
+                vec![
+                    0x00, 0x00, 0x0B, 0x00, 0x06, 0x06, 0x00, 0x11, 0x00, 0x01, 0xFF, 16, 0, 0, 0,
+                    0, 0, 0x02,
+                ],
+            ),
+            (
+                "NONCEOPT length 31 (must be 32)",
+                [
+                    &[
+                        0x00, 0x00, 0x0B, 0x00, 0x06, 0x07, 0x00, 0x11, 0x00, 0x1F, 0xFF, 16, 0, 0,
+                        0, 0, 0,
+                    ][..],
+                    &[0u8; 31],
+                ]
+                .concat(),
             ),
             (
                 "VERSION not first",

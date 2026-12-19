@@ -23,9 +23,11 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN option-directory (`MS-TDS 2.2.6.5`:
-  required first 6-byte `VERSION` token, `0xFF` `TERMINATOR`, pairwise non-overlapping in-bounds
-  non-empty option data ranges after the directory, and exact 1-byte `0x00`/`0x01` `MARS` option
-  without duplicates), or request-body/parameter parser rejects malformed peer input, every
+  required first 6-byte `VERSION` token, `0xFF` `TERMINATOR`, no duplicate option tokens, pairwise
+  non-overlapping in-bounds non-empty option data ranges after the directory, and exact lengths
+  and value domains for every spec-defined fixed-width option — `ENCRYPTION`, `THREADID`, `MARS`,
+  `TRACEID`, `FEDAUTHREQUIRED`, `NONCEOPT` — not only the option being extracted), or
+  request-body/parameter parser rejects malformed peer input, every
   connection loop, pre-handshake reader (plain, TDS-wrapped TLS, strict TLS, and legacy),
   mid-delay attention reader, and request dispatcher must return `Result` and propagate the error
   rather than collapsing malformed requests into `Ok(None)`, `false`, a lookup-miss `DONE`, or
