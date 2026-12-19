@@ -187,17 +187,20 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   validity check and the admission; never reuse a handle or session captured before it. Install
   hooks and callbacks before starting the work that can fire them. Test recovery triggered by the
   call, recovery by a sibling between check and admit, and a failure before the hook would exist.
-- Advance epoch barriers per wait rather than reading the current epoch. When an async catch-up or
-  drain barrier compares an acknowledged epoch against the current epoch without minting a fresh
-  generation on entry, an initial zero epoch, an unbumped demand/streaming transition, or an
-  already-completed prior catch-up lets the barrier return immediately while unread peer frames or
-  close notifications sit buffered, and lets an in-flight pass started earlier satisfy it. *Audit
-  question:* can a catch-up or drain barrier return `true` when `acknowledged == current` at epoch
-  0 or after a prior catch-up while an unread peer event waits on the stream? *Required test
-  shape:* invoke the barrier with an unread peer termination at initial epoch 0 (both active
-  demand/streaming and idle) and again after a completed catch-up, plus under a held stream where
-  an earlier pass acknowledges the prior epoch, and falsify by reading the epoch without advancing
-  it.
+- Advance epoch barriers per wait and drain synchronously before certifying reuse. When an async
+  catch-up barrier compares an acknowledged epoch against the current epoch without minting a fresh
+  generation on entry — or a synchronous reuse/certification predicate short-circuits on a cached
+  `acknowledged == current` / idle flag without checking liveness and draining inline — an initial
+  zero epoch, an unbumped demand/streaming transition, an already-completed prior catch-up, or a
+  newly arrived unread frame/EOF on an idle stream lets the check return `true` while unread peer
+  close notifications sit buffered or the transport is dead/busy (and lets an earlier in-flight
+  pass satisfy an async wait). *Audit question:* can an async catch-up barrier or synchronous reuse
+  predicate return `true` when `acknowledged == current` at epoch 0 or after a prior catch-up while
+  an unread peer event waits on an active or idle stream, or while the transport is dead or busy?
+  *Required test shape:* invoke both async barriers and synchronous reuse checks with an unread
+  peer termination at initial epoch 0 (streaming and idle) and after a completed catch-up, plus
+  under a dead transport, unread EOF, and held stream (with an earlier stale-epoch acknowledgment
+  for async waits), and falsify by short-circuiting on cached epoch/idle state.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak

@@ -143,13 +143,14 @@ impl SmpMultiplexer {
         self.shared.idle_catch_up_pending()
     }
 
-    /// Before a cached session is reused: when frames that arrived may be unread
-    /// ([`SmpShared::arrivals_unseen`]), dispatches them, so a `FIN` the server
-    /// sent for that session is seen, as the eager driver task would have seen it.
-    /// `false` when that could not finish now, and the cached sessions cannot be
-    /// trusted.
+    /// Before a cached session is reused: synchronously drains arrived frames
+    /// inline so any `FIN` the server sent for that session is dispatched before
+    /// reuse. Returns `true` only when the transport is alive and a synchronous
+    /// inline read pass drained the stream to `WouldBlock`; returns `false` when
+    /// the transport is dead, stopped, busy, or past one inline read budget so
+    /// cached sessions are not trusted.
     pub(crate) fn saw_arrived(&self) -> bool {
-        !self.shared.arrivals_unseen() || self.dispatch_arrived() == InlineRead::WouldBlock
+        !self.is_dead() && self.dispatch_arrived() == InlineRead::WouldBlock
     }
 
     /// Waits until a read pass that started after this call found the stream

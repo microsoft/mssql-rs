@@ -5673,3 +5673,97 @@ async fn inline_io_bounds_partial_reads_interrupted_and_partial_writes_for_fairn
     assert_eq!(body.as_slice(), &payload);
     assert!(!flushed_mid_write.load(Ordering::SeqCst));
 }
+
+/// `saw_arrived` synchronously drains arrived frames even on an idle
+/// connection (at epoch 0 and after a completed catch-up), never certifying
+/// cached-session reuse while an unread `FIN` sits buffered, and returns
+/// `false` on dead, EOF, or busy transports.
+#[tokio::test]
+async fn saw_arrived_drains_idle_unread_fin_and_rejects_dead_and_busy_transports() {
+    // Leg 1: idle connection at epoch 0 (`!arrivals_unseen()`) with an unread
+    // FIN written before the eager driver is scheduled to poll the stream.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let s0 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 0
+    assert!(!mux.shared.demand_mode());
+    assert!(!mux.shared.arrivals_unseen());
+    assert_eq!(mux.shared.catch_up_epoch(), 0);
+
+    write_smp_frame(&mut server_io, SmpHeader::fin(0, 0, 4), &[]).await;
+    assert_eq!(
+        s0.state(),
+        SmpSessionState::Established,
+        "driver has not run yet on this single-threaded turn"
+    );
+    assert!(mux.saw_arrived());
+    assert_eq!(
+        s0.state(),
+        SmpSessionState::FinReceived,
+        "saw_arrived must drain idle unread FIN synchronously before returning true"
+    );
+
+    // Leg 2: idle connection after an earlier completed catch-up (`caught_up == epoch > 0`).
+    let s1 = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN 1
+    s1.set_streaming(true);
+    s1.set_streaming(false);
+    assert!(mux.see_arrived().await);
+    assert!(!mux.shared.demand_mode());
+    assert!(!mux.shared.arrivals_unseen());
+    assert!(mux.shared.catch_up_epoch() > 0);
+
+    write_smp_frame(&mut server_io, SmpHeader::fin(1, 0, 4), &[]).await;
+    assert_eq!(s1.state(), SmpSessionState::Established);
+    assert!(mux.saw_arrived());
+    assert_eq!(
+        s1.state(),
+        SmpSessionState::FinReceived,
+        "saw_arrived must drain idle unread FIN after a prior catch-up too"
+    );
+
+    // Leg 3: idle busy stream (`!arrivals_unseen()`) returns false rather than
+    // certifying cached sessions while another holder owns the stream.
+    let cell = mux.read_cell().unwrap();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = cell.lock_io();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    assert!(!mux.shared.arrivals_unseen());
+    assert!(
+        !mux.saw_arrived(),
+        "busy idle stream must not certify cached sessions"
+    );
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    mux.shared.wake_driver();
+
+    // Leg 4: idle transport with unread EOF returns false, and already-dead
+    // idle transport returns false.
+    drop(server_io);
+    assert!(!mux.shared.arrivals_unseen());
+    assert!(
+        !mux.saw_arrived(),
+        "unread EOF on idle stream must return false"
+    );
+    driver_ended(&mux).await;
+    assert!(mux.is_dead());
+    assert!(!mux.shared.arrivals_unseen());
+    assert!(
+        !mux.saw_arrived(),
+        "dead idle transport must never return true"
+    );
+
+    // Explicit abort on idle transport also returns false immediately.
+    let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mux = SmpMultiplexer::start(Box::new(client_io), INITIAL_SMP_WINDOW);
+    let _s = mux.open_session().unwrap();
+    let _ = read_smp_frame(&mut server_io).await; // SYN
+    mux.abort();
+    assert!(!mux.shared.arrivals_unseen());
+    assert!(!mux.saw_arrived());
+}

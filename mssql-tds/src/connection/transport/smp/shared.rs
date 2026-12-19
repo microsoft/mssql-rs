@@ -540,6 +540,7 @@ impl SmpShared {
     /// Frames that arrived while a response streamed may still be unread: a
     /// response streams, or the last one ended and no read pass caught up since.
     /// A `FIN` among them is not yet known to its session.
+    #[cfg(test)]
     pub(crate) fn arrivals_unseen(&self) -> bool {
         let state = self.stream_state.load(Ordering::SeqCst);
         state & STREAMING_MASK > 0

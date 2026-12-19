@@ -764,14 +764,16 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   the guidance-home table in [`address-review-feedback`](../address-review-feedback/SKILL.md)
   step 5; when it gates delivery on checks defined in a CI workflow, confirm verification points to
   the authoritative CI workflow(s) rather than naming "relevant checks" or copying commands.
-- **A catch-up or drain barrier that reads the current epoch instead of advancing it can certify
-  unread events as seen.** When a barrier waits until an acknowledged generation reaches the
-  current epoch, ask whether initial epoch 0, entering demand/streaming mode without bumping the
-  epoch, or calling the barrier again after an earlier catch-up leaves `acknowledged == current`
-  and returns immediately while an unread peer frame or close sits buffered — or lets an in-flight
-  read pass that started earlier satisfy the wait; require minting a fresh generation per call and
-  tests covering unread peer termination at epoch 0 (streaming and idle), after a completed
-  catch-up, and under a held stream with a stale-epoch acknowledgment.
+- **Catch-up barriers and synchronous reuse predicates that trust a cached epoch or idle flag can
+  certify unread events or dead transports as safe.** When an async barrier waits until an
+  acknowledged generation reaches the current epoch without minting a fresh generation, or a
+  synchronous reuse check short-circuits on `acknowledged == current` / idle state instead of
+  checking liveness and draining inline, ask whether initial epoch 0, entering streaming mode, an
+  earlier catch-up, or a newly arrived frame/EOF on an idle stream lets the check return `true`
+  while an unread peer close sits buffered or the transport is dead/busy (or lets an earlier pass
+  satisfy an async wait); require minting a fresh generation per async wait, synchronous draining
+  plus liveness/busy rejection on reuse checks, and tests covering epoch 0 (streaming and idle),
+  post-catch-up, dead/EOF, and held-stream cases.
 
 ## Reviewing Alongside Other Reviewers
 
