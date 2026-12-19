@@ -90,11 +90,22 @@ on the `master` branch.
   columns, single-row and block fetches, empty and non-empty first and final
   row sets, and a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
   `SQL_ROWSET_SIZE`) set before or after execute, and before `SQLPrepare` for
-  a prepared statement. Cross the axes: measure every row-set shape under each
+  a prepared statement. Include the batch's earlier results: a row count
+  before or between row sets, and a message-only result (PRINT or
+  low-severity RAISERROR), at execute and when `SQLMoreResults` lands on it.
+  Cross the axes: measure every row-set shape under each
   cursor setting, since a shape can change which call reports only under one
-  setting. Pin each driver's reporting call in e2e. A test
+  setting. Every branch that opens a batch (row set first, count or message
+  first) must set the same reporting state. Pin each driver's reporting call in e2e. A test
   that accepts the diagnostic from whichever call happens to post it cannot
   fail when delivery moves.
+- Take any application setting an execute depends on (rowset size, bindings,
+  attributes) while staging that execute under its `EXEC_STARTED` claim, and
+  store it with the execute. Ask: can another thread change the setting
+  between staging and the code that reads it? Reading it after the wire I/O
+  lets a concurrent setter change the result of an execute already in
+  flight. Pin it with a test hook that runs the setter on another thread
+  after staging and asserts the staged value wins.
 - Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,
   the IRD) must read one description source. When a fix changes what one of
   them answers in a statement state, assert the others in that same state,
@@ -174,6 +185,10 @@ on the `master` branch.
 - Use `.unwrap_or()`, `.unwrap_or_else()`, `.unwrap_or_default()`, or
   pattern matching instead.
 - For `Mutex::lock()`, return `SQL_ERROR` on poison — use `let Ok(state) = handle.inner.lock() else { return SQL_ERROR; }`. Do **not** recover via `e.into_inner()`.
+  A helper that reads handle or descriptor state returns a `Result` rather
+  than a default value (`false`, `0`, empty) on poison or a failed descriptor
+  lookup, so its callers post `HY000` and fail. Test each caller with the
+  lock poisoned.
 - Never use `unreachable!()`, `todo!()`, or `unimplemented!()` in non-test code.
   Use explicit error returns instead.
 - Array/slice access: prefer `.get()` over indexing (`[]`), which panics on

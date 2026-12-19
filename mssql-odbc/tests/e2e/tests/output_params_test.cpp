@@ -335,7 +335,8 @@ ODBC_TEST_F(OutputParamsTest, FractionalTruncationIsNotStringTruncation) {
 // after a row left for SQLGetData, the execute when the row set is empty, or
 // the SQLMoreResults that reaches an empty final row set. The terminal
 // SQLMoreResults is then a clean SQL_NO_DATA. A block cursor requested before
-// execute moves the report to that terminal SQLMoreResults.
+// execute, or a DML count earlier in the batch, moves the report to that
+// terminal SQLMoreResults.
 ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndErrorsOnce) {
     struct Shape {
         const char* name;
@@ -469,6 +470,55 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
             ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
                                        reinterpret_cast<SQLPOINTER>(1), 0),
                           SQL_HANDLE_STMT, stmt_);
+        }
+    }
+
+    // A DML count earlier in the batch also defers the report to the terminal
+    // SQLMoreResults, whether it comes before the first row set or between two;
+    // PRINT and RAISERROR do not (msodbcsql 18.07.0001).
+    const char* counted[] = {
+        "INSERT @t VALUES (1); SELECT 1",
+        "INSERT @t VALUES (1); SELECT 1 WHERE 1 = 0",
+        "SELECT 1; INSERT @t VALUES (1); SELECT 2",
+    };
+    for (const char* rows : counted) {
+        const std::string name = "#outputs" + std::to_string(++proc);
+        ExecDirect("CREATE PROCEDURE " + name + " @v varchar(8) OUTPUT AS "
+                   "SET NOCOUNT OFF; DECLARE @t TABLE (a int); " + rows +
+                   "; SET @v='abcdefgh'");
+        for (bool invalid_conversion : {false, true}) {
+            SCOPED_TRACE(std::string("counted ") + rows +
+                         (invalid_conversion ? " 22018" : " 01004"));
+            std::array<char, 4> output = {};
+            SQLLEN length = -1;
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT,
+                                          invalid_conversion ? SQL_C_SLONG : SQL_C_CHAR,
+                                          SQL_VARCHAR, 8, 0, output.data(), output.size(),
+                                          &length),
+                          SQL_HANDLE_STMT, stmt_);
+            SQLRETURN rc = Direct("{call " + name + "(?)}");
+            int results = 0;
+            while (rc == SQL_SUCCESS && ++results < 6) {
+                EXPECT_EQ("", StmtDiagState());
+                SQLSMALLINT columns = 0;
+                ASSERT_SQL_OK(SQLNumResultCols(stmt_, &columns), SQL_HANDLE_STMT, stmt_);
+                if (columns > 0) {
+                    do {
+                        rc = SQLFetch(stmt_);
+                        EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_NO_DATA) << rc;
+                        EXPECT_EQ("", StmtDiagState());
+                    } while (rc == SQL_SUCCESS);
+                }
+                EXPECT_EQ(-1, length);
+                rc = SQLMoreResults(stmt_);
+            }
+            EXPECT_EQ(invalid_conversion ? SQL_ERROR : SQL_NO_DATA, rc);
+            if (invalid_conversion || kNoDataDiagnosticsVisible) {
+                EXPECT_EQ(invalid_conversion ? "22018" : "01004", StmtDiagState());
+            }
+            EXPECT_EQ(invalid_conversion ? 0 : 8, length);
+            EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
         }
     }
 }

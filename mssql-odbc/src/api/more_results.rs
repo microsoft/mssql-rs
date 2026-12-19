@@ -346,6 +346,12 @@ fn advance_results(statement_handle: SqlHandle, stmt: &StmtHandle) -> SqlReturn 
             // Surface this no-row statement's own affected-row count for
             // SQLRowCount now that we are positioned on it.
             stmt_state.row_count = row_count;
+            // As at execute (`finish_execute`): after a counted result,
+            // msodbcsql reports the outputs on the terminal SQLMoreResults, not
+            // on a later row set's last fetch.
+            if row_count >= 0 {
+                stmt_state.outputs_await_more_results = true;
+            }
             stmt_state.reset_row_stream();
             // A stale `true` here (inherited from a previous result set this
             // statement fetched to exhaustion) would make SQLFetch report
@@ -813,6 +819,8 @@ mod tests {
                 SQL_SUCCESS
             );
             assert_eq!(row_count(&handles), 2);
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(handles.stmt) };
+            assert!(stmt.inner.lock().unwrap().outputs_await_more_results);
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_ERROR);
             assert_eq!(row_count(&handles), -1, "later result: {later_result}");
             if later_result {
@@ -842,11 +850,12 @@ mod tests {
         use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
         use mssql_tds::query::result::ReturnValue;
         use mssql_tds::test_client_support::{
-            col_metadata, done_in_proc_more, done_proc_no_more, int_columns, return_value,
+            col_metadata, done_in_proc_more, done_more_with_count, done_proc_no_more, int_columns,
+            return_value,
         };
         use mssql_tds::token::tokenitems::ReturnValueStatus;
 
-        for final_row in [true, false] {
+        for (counted, final_row) in [(false, true), (false, false), (true, true), (true, false)] {
             let h = TestHandles::with_env_dbc_stmt();
             let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
             let mut buffer = [0xffu8; 4];
@@ -868,25 +877,31 @@ mod tests {
                 },
                 SQL_SUCCESS
             );
+            let mut tokens = vec![
+                col_metadata(int_columns(2)), // stmt1 row set
+                done_more(),                  // terminates stmt1, more to come
+            ];
+            if counted {
+                tokens.push(done_more_with_count(1));
+            }
+            tokens.extend([
+                col_metadata(int_columns(3)), // stmt2 row set
+                done_in_proc_more(),
+                return_value(ReturnValue {
+                    param_ordinal: 0,
+                    param_name: "@P1".to_owned(),
+                    value: ColumnValues::String(SqlString::new(
+                        b"abcdefgh".to_vec(),
+                        EncodingType::Utf8,
+                    )),
+                    column_metadata: Box::new(int_columns(1).remove(0)),
+                    status: ReturnValueStatus::OutputParam,
+                }),
+                done_proc_no_more(),
+            ]);
             let first = position_first_and_inject_rows(
                 &h,
-                vec![
-                    col_metadata(int_columns(2)), // stmt1 row set
-                    done_more(),                  // terminates stmt1, more to come
-                    col_metadata(int_columns(3)), // stmt2 row set
-                    done_in_proc_more(),
-                    return_value(ReturnValue {
-                        param_ordinal: 0,
-                        param_name: "@P1".to_owned(),
-                        value: ColumnValues::String(SqlString::new(
-                            b"abcdefgh".to_vec(),
-                            EncodingType::Utf8,
-                        )),
-                        column_metadata: Box::new(int_columns(1).remove(0)),
-                        status: ReturnValueStatus::OutputParam,
-                    }),
-                    done_proc_no_more(),
-                ],
+                tokens,
                 vec![
                     vec![],
                     if final_row {
@@ -906,8 +921,14 @@ mod tests {
             // msodbcsql 18.07 reports the outputs on the call that reads the
             // return tokens: the fetch that ends a set with a row, or the
             // SQLMoreResults that reaches an empty final set. The terminal
-            // SQLMoreResults is then clean.
-            let ret = unsafe { sql_more_results(h.stmt) };
+            // SQLMoreResults is then clean. After a DML count it reports them
+            // on that terminal SQLMoreResults instead.
+            let mut ret = unsafe { sql_more_results(h.stmt) };
+            if counted {
+                assert_eq!(ret, SQL_SUCCESS);
+                assert_eq!(stmt.inner.lock().unwrap().row_count, 1);
+                ret = unsafe { sql_more_results(h.stmt) };
+            }
             let dbc = unsafe { handle_from_raw::<DbcHandle>(h.dbc) };
             assert_eq!(stmt.inner.lock().unwrap().column_metadata.len(), 3);
             if final_row {
@@ -920,8 +941,23 @@ mod tests {
                 assert_eq!(length, -1);
                 assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
             } else {
-                assert_eq!(ret, SQL_SUCCESS_WITH_INFO);
+                assert_eq!(
+                    ret,
+                    if counted {
+                        SQL_SUCCESS
+                    } else {
+                        SQL_SUCCESS_WITH_INFO
+                    }
+                );
                 assert_eq!(dbc.inner.lock().unwrap().wire.statement_owner(), None);
+            }
+            if counted {
+                if !final_row {
+                    assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+                }
+                assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+                assert_eq!(length, -1);
+                assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
             }
             assert_eq!(&buffer, b"abc\0");
             assert_eq!(length, 8);
@@ -930,12 +966,14 @@ mod tests {
                 assert_eq!(state.diag_records.len(), 1);
                 assert_eq!(state.diag_records[0].sql_state, *b"01004");
             }
-            if !final_row {
-                assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+            if !counted {
+                if !final_row {
+                    assert_eq!(unsafe { sql_fetch(h.stmt) }, SQL_NO_DATA);
+                    assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
+                }
+                assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
                 assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
             }
-            assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
-            assert!(stmt.inner.lock().unwrap().diag_records.is_empty());
             let mut columns = -1;
             assert_eq!(
                 unsafe { sql_num_result_cols(h.stmt, &raw mut columns) },
@@ -1226,6 +1264,9 @@ mod tests {
         assert_eq!(ret, SQL_SUCCESS_WITH_INFO);
         let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         assert!(stmt.inner.lock().unwrap().column_metadata.is_empty());
+        // Unlike a DML count, a message-only result leaves outputs on the last
+        // fetch (msodbcsql 18.07.0001).
+        assert!(!stmt.inner.lock().unwrap().outputs_await_more_results);
 
         // Advance again: batch exhausted -> SQL_NO_DATA, cursor closed, released.
         let ret = unsafe { sql_more_results(h.stmt) };

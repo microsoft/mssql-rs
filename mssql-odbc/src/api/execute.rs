@@ -1308,6 +1308,7 @@ fn stage_execution_claimed(
     // SAFETY: execution requires the bound buffers to be readable.
     let mut sent_dimensions =
         unsafe { super::exec_common::sent_vector_dimensions(&bound_params, &header) };
+    let block_cursor = super::exec_common::snapshot_block_cursor(stmt, "SQLExecute")?;
 
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("SQLExecute: stmt mutex poisoned");
@@ -1576,6 +1577,7 @@ fn stage_execution_claimed(
     let query_timeout = stmt_state.query_timeout;
     stmt_state.clear_state(STMT_STATE_EXEC_CONTEXT);
     stmt_state.clear_result_metadata();
+    stmt_state.execute_block_cursor = block_cursor && stmt_state.prepared_block_cursor;
     stmt_state.reset_row_stream();
     stmt_state.row_count = SQL_NO_ROWCOUNT_TOTAL;
     stmt_state.pending_row_counts.clear();
@@ -3678,33 +3680,37 @@ mod tests {
         assert_return_status_binding_error(false, SQLSTATE_07002);
     }
 
-    /// A `snapshot_bound_params` failure (here, a poisoned APD) must still
-    /// post an HY000 diagnostic, and post it as record 1 — not leave
-    /// `SQLGetDiagRec` reporting `SQL_NO_DATA`, and not append after a stale
-    /// record a previous call left behind (`free_errors` must run first).
+    /// A staging snapshot failure (a poisoned APD, or a poisoned ARD read for
+    /// the block-cursor request) must still post an HY000 diagnostic, and post
+    /// it as record 1 — not leave `SQLGetDiagRec` reporting `SQL_NO_DATA`, and
+    /// not append after a stale record a previous call left behind
+    /// (`free_errors` must run first).
     #[test]
     fn snapshot_failure_posts_hy000_as_the_first_diagnostic_record() {
-        let h = TestHandles::with_env_dbc_stmt();
-        set_prepared(h.stmt, "SELECT 1");
-        let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
-        stmt.inner
-            .lock()
-            .unwrap()
-            .diag_records
-            .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
-        poison_apd(h.apd());
+        for poison_ard in [false, true] {
+            let h = TestHandles::with_env_dbc_stmt();
+            set_prepared(h.stmt, "SELECT 1");
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner
+                .lock()
+                .unwrap()
+                .diag_records
+                .push(crate::error::DiagRecord::new(SQLSTATE_07002, 0, "stale"));
+            poison_apd(if poison_ard { h.ard() } else { h.apd() });
 
-        let ret = unsafe { sql_execute(h.stmt) };
-        assert_eq!(ret, SQL_ERROR);
+            let ret = unsafe { sql_execute(h.stmt) };
+            assert_eq!(ret, SQL_ERROR);
 
-        let state = stmt.inner.lock().unwrap();
-        assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
-        assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
-        assert!(
-            state.diag_records[0]
-                .message
-                .contains("Internal error reading parameter bindings")
-        );
+            let state = stmt.inner.lock().unwrap();
+            assert_eq!(state.diag_records.len(), 1, "stale record must be cleared");
+            assert_eq!(state.diag_records[0].sql_state, SQLSTATE_HY000);
+            assert!(state.diag_records[0].message.contains(if poison_ard {
+                "Internal error reading the row descriptor"
+            } else {
+                "Internal error reading parameter bindings"
+            }));
+            assert!(!state.has_state(STMT_STATE_EXEC_STARTED));
+        }
     }
 
     #[test]
@@ -3793,6 +3799,53 @@ mod tests {
             assert_eq!(stmt.inner.lock().unwrap().column_metadata.len(), 1);
             assert_eq!(stmt.inner.lock().unwrap().row_count, -1);
             assert_eq!(unsafe { sql_more_results(h.stmt) }, SQL_NO_DATA);
+        }
+    }
+
+    /// The block cursor an execute requests is the one staged with it: an ARD
+    /// array size set by another thread while the execute runs does not change
+    /// where its outputs are reported.
+    #[test]
+    fn block_cursor_request_is_snapshotted_at_staging() {
+        use mssql_tds::test_client_support::{
+            col_metadata, done_no_more, int_columns, tds_client_from_tokens,
+        };
+
+        for (staged, concurrent) in [(2, 1), (1, 2)] {
+            let h = TestHandles::with_env_dbc_stmt();
+            h.mark_dbc_connected();
+            set_prepared(h.stmt, "SELECT 1 WHERE 1 = 0");
+            let dbc = unsafe { handle_from_raw::<crate::handles::DbcHandle>(h.dbc) };
+            let stmt = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt.inner.lock().unwrap().prepared_block_cursor = true;
+            dbc.inner
+                .lock()
+                .unwrap()
+                .wire
+                .put_client_for_test(tds_client_from_tokens(vec![
+                    col_metadata(int_columns(1)),
+                    done_no_more(),
+                ]));
+            set_array_size(h.ard(), staged);
+            let ard = h.ard().addr();
+            AFTER_EXECUTION_STAGING.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::thread::spawn(move || set_array_size(ard as SqlHandle, concurrent))
+                        .join()
+                        .unwrap();
+                }));
+            });
+            assert_eq!(unsafe { sql_execute(h.stmt) }, SQL_SUCCESS);
+            let ard = unsafe { handle_from_raw::<crate::handles::DescHandle>(h.ard()) };
+            assert_eq!(
+                ard.inner.lock().unwrap().header.array_size,
+                usize::try_from(concurrent).unwrap()
+            );
+            assert_eq!(
+                stmt.inner.lock().unwrap().outputs_await_more_results,
+                staged > 1,
+                "staged={staged}"
+            );
         }
     }
 

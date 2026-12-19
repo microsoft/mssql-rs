@@ -549,6 +549,10 @@ pub(crate) struct StmtState {
     /// closes it. `pending_output_params` then waits for `SQLMoreResults`
     /// instead of the fetch or execute that read them.
     pub(crate) outputs_await_more_results: bool,
+    /// The block cursor this execute requested, snapshotted while staging it so
+    /// a rowset size set during the execute cannot change it. Cleared with the
+    /// result metadata.
+    pub(crate) execute_block_cursor: bool,
     /// A block cursor was requested at `SQLPrepare`. msodbcsql opens a server
     /// cursor for a prepared statement only when one is requested at both the
     /// prepare and the execute (measured on 18.07.0001).
@@ -2092,6 +2096,7 @@ impl StmtState {
 
     /// Clears result metadata and every cache derived from it.
     pub(crate) fn clear_result_metadata(&mut self) {
+        self.execute_block_cursor = false;
         self.column_metadata.clear();
         self.result_generation = self.result_generation.wrapping_add(1);
         self.column_names_utf16.clear();
@@ -2369,19 +2374,21 @@ impl StmtHandle {
     /// Whether the ARD asks for more than one row per fetch, through either
     /// `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE`: msodbcsql opens a server
     /// cursor for either (measured on 18.07.0001). Takes no lock beneath STMT.
-    pub(crate) fn block_cursor_requested(&self) -> bool {
+    /// `Err` when the statement or its ARD cannot be read.
+    pub(crate) fn block_cursor_requested(&self) -> Result<bool, ()> {
         let ard = {
             let Ok(state) = self.inner.lock() else {
-                return false;
+                error!("reading the rowset size: stmt mutex poisoned");
+                return Err(());
             };
             state.effective_ard(self)
         };
-        let Ok(desc) = self.access_descriptor(StatementDescriptor::Ard, ard) else {
-            return false;
+        let desc = self.access_descriptor(StatementDescriptor::Ard, ard)?;
+        let Ok(desc) = desc.inner.lock() else {
+            error!("reading the rowset size: ard mutex poisoned");
+            return Err(());
         };
-        desc.inner
-            .lock()
-            .is_ok_and(|desc| desc.header.array_size > 1 || desc.header.rowset_size > 1)
+        Ok(desc.header.array_size > 1 || desc.header.rowset_size > 1)
     }
 
     /// Re-resolves an explicit association under DBC -> STMT, then retains
@@ -2639,6 +2646,7 @@ impl StmtHandle {
                 pending_fetch_error: None,
                 pending_output_params: None,
                 outputs_await_more_results: false,
+                execute_block_cursor: false,
                 prepared_block_cursor: false,
                 prepared: None,
                 parameter_definition_changed: None,

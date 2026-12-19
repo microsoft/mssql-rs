@@ -35,8 +35,7 @@ use crate::handles::dbc::{ConnectionState, DbcState};
 use crate::handles::desc::DescHeader;
 use crate::handles::stmt::{
     BufferedTvpCell, DaeParam, DaeState, DaeTarget, PreparedPlan, STMT_STATE_CURSOR_OPEN,
-    STMT_STATE_EXEC_CONTEXT, STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED, StatementOperation,
-    StmtState,
+    STMT_STATE_EXEC_CONTEXT, STMT_STATE_EXEC_STARTED, StatementOperation, StmtState,
 };
 use crate::handles::wire::{ClaimError, ClaimPolicy, LeaseReturn, WireLease, WireOwner};
 use crate::handles::{
@@ -2174,6 +2173,10 @@ pub(super) fn finish_execute(
         // surfaced as SQLMoreResults advances onto each in turn (not pre-queued).
         stmt_state.row_count = row_count;
         stmt_state.clear_exhaustion_state();
+        // A counted result defers the outputs to the terminal SQLMoreResults,
+        // as a block cursor does; PRINT and RAISERROR (no count) do not
+        // (msodbcsql 18.07.0001).
+        stmt_state.outputs_await_more_results = stmt_state.execute_block_cursor || row_count >= 0;
         stmt_state.set_state(STMT_STATE_EXEC_CONTEXT | STMT_STATE_CURSOR_OPEN);
         stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
         let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages)
@@ -2314,7 +2317,6 @@ pub(super) fn finish_execute(
     if !dbc.return_lease(client, lease_return) {
         return SQL_ERROR;
     }
-    let block_cursor = stmt.block_cursor_requested();
     let ird_ok = populate_ird(stmt, &metadata, data_classification).is_ok();
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("{op}: stmt mutex poisoned");
@@ -2327,8 +2329,7 @@ pub(super) fn finish_execute(
     stmt_state.result_set_exhausted = !has_row;
     stmt_state.batch_exhausted = batch_exhausted;
     stmt_state.pending_output_params = pending_output_params;
-    stmt_state.outputs_await_more_results = block_cursor
-        && (!stmt_state.has_state(STMT_STATE_PREPARED) || stmt_state.prepared_block_cursor);
+    stmt_state.outputs_await_more_results = stmt_state.execute_block_cursor;
     stmt_state.set_state(STMT_STATE_EXEC_CONTEXT | STMT_STATE_CURSOR_OPEN);
     stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
     let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages)
@@ -2364,6 +2365,24 @@ pub(super) fn finish_execute(
     } else {
         SQL_SUCCESS
     }
+}
+
+/// Reads whether the execute being staged requests a block cursor
+/// ([`StmtHandle::block_cursor_requested`]), with the `EXEC_STARTED` claim held
+/// and no STMT lock. Posts `HY000` when the ARD cannot be read.
+pub(super) fn snapshot_block_cursor(stmt: &StmtHandle, op: &str) -> Result<bool, SqlReturn> {
+    stmt.block_cursor_requested().map_err(|()| {
+        error!("{op}: failed to read the rowset size");
+        if let Ok(mut stmt_state) = stmt.inner.lock() {
+            post_sql_error(
+                &mut stmt_state,
+                SQLSTATE_HY000,
+                0,
+                "Internal error reading the row descriptor",
+            );
+        }
+        SQL_ERROR
+    })
 }
 
 /// Leaves the statement on a result without columns or a cursor after the
@@ -2724,7 +2743,6 @@ mod tests {
         use crate::api::more_results::sql_more_results;
         use crate::api::num_result_cols::sql_num_result_cols;
         use crate::api::odbc_types::{SQL_C_SLONG, SQL_DESC_COUNT, SQL_PARAM_OUTPUT};
-        use crate::handles::DescHandle;
         use crate::handles::stmt::STMT_STATE_PREPARED;
         use mssql_tds::datatypes::column_values::ColumnValues;
         use mssql_tds::datatypes::sql_string::{EncodingType, SqlString};
@@ -2735,8 +2753,8 @@ mod tests {
         // A prepared call whose empty row set reaches the return tokens; with an
         // unconvertible output, msodbcsql 18.07 fails the execute, presents a
         // result without columns, and describes the row set again once the
-        // terminal SQLMoreResults ends the batch. A block cursor requested at
-        // prepare and execute moves the outputs to that SQLMoreResults.
+        // terminal SQLMoreResults ends the batch. A block cursor staged for the
+        // execute moves the outputs to that SQLMoreResults.
         for (invalid_conversion, block_cursor) in
             [(false, false), (true, false), (false, true), (true, true)]
         {
@@ -2769,11 +2787,7 @@ mod tests {
                 let mut stmt_state = stmt.inner.lock().unwrap();
                 stmt_state.call_returns_status = true;
                 stmt_state.set_state(STMT_STATE_PREPARED);
-                stmt_state.prepared_block_cursor = block_cursor;
-            }
-            if block_cursor {
-                let ard = unsafe { handle_from_raw::<DescHandle>(handles.ard()) };
-                ard.inner.lock().unwrap().header.array_size = 2;
+                stmt_state.execute_block_cursor = block_cursor;
             }
             let value = if invalid_conversion {
                 ColumnValues::String(SqlString::new(b"abc".to_vec(), EncodingType::Utf8))
@@ -3238,6 +3252,7 @@ mod tests {
             {
                 let state = stmt.inner.lock().unwrap();
                 assert_eq!(state.row_count, 0);
+                assert!(state.outputs_await_more_results);
                 assert!(state.has_state(STMT_STATE_CURSOR_OPEN));
                 assert_eq!(state.diag_records.len(), usize::from(fractional_truncated));
                 if fractional_truncated {
