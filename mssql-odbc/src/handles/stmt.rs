@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+use tokio::io::ReadBuf;
 
 use tracing::error;
 
@@ -245,7 +246,7 @@ impl ActivePlpStream {
     /// `total_read` includes all wire payload consumed through this copy.
     pub(crate) fn read_prefetched_wire(
         &mut self,
-        out: &mut [u8],
+        out: &mut ReadBuf<'_>,
     ) -> Option<(usize, bool, Option<u64>, usize)> {
         let remaining = self
             .prefetched_wire
@@ -263,11 +264,10 @@ impl ActivePlpStream {
             ));
         }
 
-        let read = remaining.min(out.len());
+        let read = remaining.min(out.remaining());
         let end = self.prefetched_offset.saturating_add(read);
         let source = self.prefetched_wire.get(self.prefetched_offset..end)?;
-        let target = out.get_mut(..read)?;
-        target.copy_from_slice(source);
+        out.put_slice(source);
         self.prefetched_offset = end;
 
         let reached_end =
@@ -3506,23 +3506,26 @@ mod tests {
 
         let mut first = [0; 2];
         assert_eq!(
-            stream.read_prefetched_wire(&mut first),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut first)),
             Some((2, false, Some(14), 10))
         );
         assert_eq!(first, [1, 2]);
 
         let mut second = [0; 8];
         assert_eq!(
-            stream.read_prefetched_wire(&mut second),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(&second[..4], &[3, 4, 5, 6]);
         assert_eq!(
-            stream.read_prefetched_wire(&mut second),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
             Some((0, true, Some(14), 14))
         );
         stream.take_prefetch_buffer();
-        assert_eq!(stream.read_prefetched_wire(&mut second), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut second)),
+            None
+        );
     }
 
     #[test]
@@ -3536,13 +3539,13 @@ mod tests {
             true,
         );
         assert_eq!(
-            stream.read_prefetched_wire(&mut [0; 4]),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut [0; 4])),
             Some((4, false, Some(14), 12))
         );
         stream.restore_source_prefix(&[0x3d, 0xd8], 12, Some(14), false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((4, true, Some(14), 14))
         );
         assert_eq!(output, [0x3d, 0xd8, 0x00, 0xde]);
@@ -3558,11 +3561,14 @@ mod tests {
         stream.restore_source_prefix(&[0xf0], 2, None, false);
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((1, false, None, 2))
         );
         assert_eq!(output[0], 0xf0);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 
     #[test]
@@ -3572,16 +3578,19 @@ mod tests {
 
         let mut probe = [];
         assert_eq!(
-            stream.read_prefetched_wire(&mut probe),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut probe)),
             Some((0, false, None, 5))
         );
 
         let mut output = [0; 4];
         assert_eq!(
-            stream.read_prefetched_wire(&mut output),
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
             Some((2, false, None, 7))
         );
         assert_eq!(&output[..2], &[7, 8]);
-        assert_eq!(stream.read_prefetched_wire(&mut output), None);
+        assert_eq!(
+            stream.read_prefetched_wire(&mut ReadBuf::new(&mut output)),
+            None
+        );
     }
 }

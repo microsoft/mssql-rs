@@ -176,7 +176,8 @@ pub(crate) fn map_tds_error(
         | TdsError::Security(_)
         | TdsError::SessionRecoveryFailed { .. }
         | TdsError::SessionNotRecoverable(_)
-        | TdsError::ReconnectionValidationFailed(_) => OperationalError::new_err(message),
+        | TdsError::ReconnectionValidationFailed { .. }
+        | TdsError::SessionRecoveryDisabled => OperationalError::new_err(message),
     }
 }
 
@@ -405,12 +406,17 @@ mod tests {
             );
             assert!(protocol.is_instance_of::<InternalError>(py));
 
-            let connection = map_tds_error(
-                "operation failed",
+            for error in [
                 TdsError::ConnectionClosed("closed".into()),
-                Vec::new(),
-            );
-            assert!(connection.is_instance_of::<OperationalError>(py));
+                TdsError::ReconnectionValidationFailed {
+                    kind: mssql_tds::error::ReconnectionValidationKind::ServerMajorVersion,
+                    message: "server major version changed".into(),
+                },
+                TdsError::SessionRecoveryDisabled,
+            ] {
+                let connection = map_tds_error("operation failed", error, Vec::new());
+                assert!(connection.is_instance_of::<OperationalError>(py));
+            }
         });
     }
 

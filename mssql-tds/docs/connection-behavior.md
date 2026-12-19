@@ -156,6 +156,21 @@ every form of DNS outage can be recovered within the login timeout.
 The deliberate differences from msodbcsql's eager cache are recorded in the
 [ODBC parity registry](https://github.com/microsoft/mssql-rs/blob/main/mssql-odbc/docs/parity-deviations.md).
 
+## TLS read buffering
+
+TLS over TCP, named pipes, or shared memory allocates an 18 KiB read-ahead
+buffer per connection, except for macOS Strict TCP using Network.framework.
+On the OpenSSL path, one socket read can supply a TLS record's header and
+body, at the cost of copying buffered bytes into the TLS engine. Reads of
+18 KiB or more bypass an empty buffer; Schannel-direct takes that path
+after the handshake once any prefetched bytes are drained.
+
+Login-only encryption keeps the buffer when it removes TLS, so unread
+bytes stay with the connection and small plaintext reads still use it.
+Connections that never enable TLS do not allocate this buffer. LocalDB
+resolves to a named pipe but uses `PreferOff` and typically does not
+negotiate TLS.
+
 ## TLS on macOS
 
 SQL Server negotiates TLS 1.3 only for TDS 8.0 (`Encrypt=Strict`), where the
@@ -263,7 +278,22 @@ recovery and one permits one attempt. `connect_retry_interval` applies between
 attempts, not before the first. Recovery is a pre-send check on an eligible idle
 session; it never replays an interrupted statement, result fetch or commit.
 Recovery and the subsequent request share the command timeout. Without one,
-recovery uses the connection timeout.
+recovery uses the connection timeout. If that budget expires before or during
+an attempt, or the next retry interval cannot fit, recovery returns
+`Error::TimeoutError` rather than `Error::SessionRecoveryFailed`.
+
+By default the pre-send check polls the socket before every request. A nonzero
+`ClientContext::liveness_check_interval` skips the poll while the last complete
+server response (or login, or recovery) is newer than the interval, as SqlClient
+does; mssql-odbc sets 1 s. A response's age counts from when the client
+finished reading it, not from when its bytes arrived. Back-to-back requests
+therefore never poll, and a connection idle for longer than the interval always
+does. Inside that window an unobserved
+server close is not detected first: the request fails with a connection error
+instead of reconnecting, and the connection is marked dead. The next request on
+it recovers if the session is still recoverable, so set an interval only when
+the caller keeps using a connection after such a failure instead of discarding
+it. A session already known to be dead is always recovered or rejected.
 
 The dead local transport is synchronously aborted before opening a replacement.
 Failed recovery logins also abort their replacement transport without awaiting
@@ -273,6 +303,18 @@ Recovery uses the same transient-error classification as initial connection
 opening. Cancellation and permanent login, TLS or configuration errors propagate
 without further retries or retry-exhaustion wrapping. Successful recovery invalidates
 session-bound prepared handles and restores only protocol-supported state.
+
+Exhausting transient retries returns `Error::SessionRecoveryFailed`. A later
+command can try again. In contrast, if a replacement login does not acknowledge
+recovery or changes the TDS version, server major version, encryption level or
+MARS setting, the client rejects it permanently. `is_session_recovery_enabled()`
+then returns `false`. Subsequent commands that would attempt recovery return
+`Error::SessionRecoveryDisabled` without another login. Open a new connection.
+
+Code matching `Error::ReconnectionValidationFailed(message)` must now match
+`Error::ReconnectionValidationFailed { kind, message }` and handle the new
+`Error::SessionRecoveryDisabled` variant. Use `mssql_tds::error::ReconnectionValidationKind`
+to identify the first failed check without parsing the message.
 
 Pool-owned initialization, reset and return cleanup do not reconnect instead of
 validating the existing session. A dead session or missing reset acknowledgement

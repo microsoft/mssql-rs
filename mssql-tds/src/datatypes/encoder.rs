@@ -6,27 +6,14 @@ use crate::{
     message::parameters::rpc_parameters::RpcTypeMetadata, token::tokens::SqlCollation,
 };
 
-pub(crate) trait SqlValueEncoder {
-    async fn encode_sqlvalue(
-        &self,
-        packet_writer: &mut PacketWriter<'_>,
-        sql_value: &SqlType,
-        db_collation: &SqlCollation,
-        type_metadata: Option<RpcTypeMetadata>,
-        narrow_string_byte_limit: Option<usize>,
-    ) -> TdsResult<()>;
-}
-
 pub struct GenericEncoder {}
 
 impl GenericEncoder {
     pub fn new() -> Self {
         Self {}
     }
-}
 
-impl SqlValueEncoder for GenericEncoder {
-    async fn encode_sqlvalue(
+    pub(crate) async fn encode_sqlvalue(
         &self,
         packet_writer: &mut PacketWriter<'_>,
         sql_value: &SqlType,

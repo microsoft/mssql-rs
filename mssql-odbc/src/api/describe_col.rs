@@ -16,8 +16,7 @@ use crate::api::odbc_types::{
     SqlSmallInt, SqlUSmallInt, SqlWChar,
 };
 use crate::api::sqlstate::{
-    ERR_FUNCTION_SEQUENCE, ERR_INVALID_DESCRIPTOR_INDEX, ERR_NOT_CURSOR_SPECIFICATION,
-    WARN_STRING_TRUNCATION, post_diag,
+    ERR_INVALID_DESCRIPTOR_INDEX, ERR_NOT_CURSOR_SPECIFICATION, WARN_STRING_TRUNCATION, post_diag,
 };
 use crate::api::util::{copy_utf16_with_nul, copy_with_nul, write_if_some};
 use crate::error::free_errors;
@@ -143,10 +142,15 @@ fn sql_describe_col_w_safe(
     free_errors(&mut stmt_state);
 
     if !stmt_state.has_state(STMT_STATE_EXEC_CONTEXT) {
-        post_diag(&mut stmt_state, ERR_FUNCTION_SEQUENCE);
+        let diag = super::ird::missing_result_diag(&stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
+        post_diag(&mut stmt_state, diag);
         return SQL_ERROR;
     }
-    if stmt_state.error_result {
+    // A result without columns is not a cursor specification for any column
+    // number: msodbcsql's `GetIRDRec` finds no selection and `SQLDescribeColW`
+    // posts 07005 (`sqlcdesc.cpp:7661-7665`, `5526-5531`; measured directly on
+    // 18.6.2.1 for columns 0, 1 and 2 after an INSERT).
+    if stmt_state.error_result || stmt_state.column_metadata.is_empty() {
         post_diag(&mut stmt_state, ERR_NOT_CURSOR_SPECIFICATION);
         return SQL_ERROR;
     }
@@ -487,69 +491,77 @@ mod tests {
     }
 
     #[test]
-    fn fresh_stmt_returns_sequence_error() {
-        let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
+    fn stmt_without_result_reports_not_cursor_specification_unless_prepared_or_executing() {
+        use crate::api::sqlstate::ERR_FUNCTION_SEQUENCE;
+        use crate::handles::stmt::{STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED};
+        for (flags, expected) in [
+            (0, ERR_NOT_CURSOR_SPECIFICATION),
+            (STMT_STATE_PREPARED, ERR_FUNCTION_SEQUENCE),
+            (STMT_STATE_EXEC_STARTED, ERR_FUNCTION_SEQUENCE),
+        ] {
+            let h = TestHandles::with_env_dbc_stmt();
+            let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+            stmt_handle.inner.lock().unwrap().set_state(flags);
 
-        let rc = unsafe { describe(stmt, 1) };
-        assert_eq!(rc, SQL_ERROR);
+            for column_number in [0, 1] {
+                let rc = unsafe { describe(h.stmt, column_number) };
+                assert_eq!(rc, SQL_ERROR, "flags {flags:#x} column {column_number}");
 
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_FUNCTION_SEQUENCE.state
-        );
+                let stmt_state = stmt_handle.inner.lock().unwrap();
+                let [record] = stmt_state.diag_records.as_slice() else {
+                    panic!("flags {flags:#x}: expected one record");
+                };
+                assert_eq!(record.sql_state, expected.state, "flags {flags:#x}");
+            }
+        }
     }
 
     #[test]
-    fn column_number_zero_returns_invalid_descriptor_index() {
+    fn result_without_columns_is_not_a_cursor_specification() {
         let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
-
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
+        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
         stmt_handle
             .inner
             .lock()
             .unwrap()
             .set_state(STMT_STATE_EXEC_CONTEXT);
 
-        let rc = unsafe { describe(stmt, 0) };
-        assert_eq!(rc, SQL_ERROR);
-
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_INVALID_DESCRIPTOR_INDEX.state
-        );
+        for column_number in [0, 1, 2] {
+            let rc = unsafe { describe(h.stmt, column_number) };
+            assert_eq!(rc, SQL_ERROR, "column {column_number}");
+            let stmt_state = stmt_handle.inner.lock().unwrap();
+            let [record] = stmt_state.diag_records.as_slice() else {
+                panic!("column {column_number}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_NOT_CURSOR_SPECIFICATION.state,
+                "column {column_number}"
+            );
+        }
     }
 
     #[test]
-    fn column_number_past_end_returns_invalid_descriptor_index() {
+    fn column_out_of_range_is_invalid_descriptor_index() {
         let h = TestHandles::with_env_dbc_stmt();
-        let stmt = h.stmt;
+        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(h.stmt) };
+        {
+            let mut state = stmt_handle.inner.lock().unwrap();
+            state.set_state(STMT_STATE_EXEC_CONTEXT);
+            state.column_metadata = int_columns(1);
+        }
 
-        // EXEC_CONTEXT is set but column_metadata is empty (e.g., the prior
-        // statement was DML/DDL with zero result columns). Any column_number
-        // >= 1 must yield 07009.
-        let stmt_handle = unsafe { handle_from_raw::<StmtHandle>(stmt) };
-        stmt_handle
-            .inner
-            .lock()
-            .unwrap()
-            .set_state(STMT_STATE_EXEC_CONTEXT);
-
-        let rc = unsafe { describe(stmt, 1) };
-        assert_eq!(rc, SQL_ERROR);
-
-        let stmt_state = stmt_handle.inner.lock().unwrap();
-        assert_eq!(stmt_state.diag_records.len(), 1);
-        assert_eq!(
-            stmt_state.diag_records[0].sql_state,
-            ERR_INVALID_DESCRIPTOR_INDEX.state
-        );
+        for column_number in [0, 2] {
+            let rc = unsafe { describe(h.stmt, column_number) };
+            assert_eq!(rc, SQL_ERROR, "column {column_number}");
+            let stmt_state = stmt_handle.inner.lock().unwrap();
+            let [record] = stmt_state.diag_records.as_slice() else {
+                panic!("column {column_number}: expected one record");
+            };
+            assert_eq!(
+                record.sql_state, ERR_INVALID_DESCRIPTOR_INDEX.state,
+                "column {column_number}"
+            );
+        }
     }
 
     #[test]

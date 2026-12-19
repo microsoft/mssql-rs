@@ -114,8 +114,7 @@ jobs:
       pr_number: ${{ needs.authorize.outputs.pr_number }}
       head_sha: ${{ steps.build.outputs.head_sha }}
       report: ${{ steps.report.outputs.report }}
-    # Outlast ADO's 120m macOS job plus scheduling and coverage aggregation.
-    # Leave reporting time after the artifact wait's 150m deadline.
+    # Leave time to render the report after the 150m wait for ADO's merged coverage artifact.
     timeout-minutes: 180
     steps:
       - name: Checkout trusted reporting tools

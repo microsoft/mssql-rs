@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- `mssql-tds`: `TdsClient::try_close_query`, the no-I/O form of `close_query`
+  (AB#52153).
+
+- `mssql-tds`: `ClientContext::liveness_check_interval`, zero by default
+  (probe the socket before every request, unchanged). A nonzero interval
+  skips the probe while the last complete server response is newer than the
+  interval, as SqlClient does; a server close inside it fails that request,
+  and the next request recovers. `mssql-odbc` uses 1 s (AB#51038).
+
 - `mssql-odbc`: native FLOAT32 and FLOAT16 `vector` support, consistent with
   Microsoft ODBC Driver 18.7.1.1. Negotiation is off by default; enable it with
   `VectorTypeSupport=v1|v2` or `SQL_COPT_SS_VECTOR_TYPE_SUPPORT` (1405). Covers
@@ -422,6 +431,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   rather than replacing the old one.
 
 ### Removed
+
+- `mssql-py-core`: CPython 3.10 support. New `mssql-python-rs` wheels are tagged
+  `cp311-abi3` and require CPython 3.11 or later.
 
 - `mssql-tds`: the public `connection::odbc_authentication_transformer`,
   `connection::odbc_authentication_validator`, and
