@@ -125,6 +125,10 @@ steps:
     displayName: 'Use Python ${{ parameters.pythonVersions[0] }} to build abi3 wheel'
     inputs:
       versionSpec: '${{ parameters.pythonVersions[0] }}'
+      # The task defaults to x64, which an Apple silicon agent cannot run
+      # without Rosetta. universal2 callers run on Intel and keep that default.
+      ${{ if in(parameters.architecture, 'x64', 'arm64') }}:
+        architecture: '${{ parameters.architecture }}'
       addToPath: true
 
 - ${{ if eq(parameters.osType, 'MacOS') }}:
