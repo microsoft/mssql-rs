@@ -50,6 +50,55 @@ impl RowSchema {
     }
 }
 
+/// UTF-8 text of a row's string-like columns in one buffer, so a row costs two
+/// allocations however many string columns it has.
+#[derive(Debug, Clone)]
+struct DecodedText {
+    text: String,
+    /// Per column: byte range into `text`, or `NO_TEXT` for non-string columns.
+    ranges: Vec<(usize, usize)>,
+}
+
+const NO_TEXT: (usize, usize) = (usize::MAX, usize::MAX);
+
+impl DecodedText {
+    fn decode(values: &[ColumnValues]) -> Self {
+        let hint: usize = values
+            .iter()
+            .map(|v| match v {
+                ColumnValues::String(s) => s.bytes.len() + s.bytes.len() / 2,
+                _ => 0,
+            })
+            .sum();
+        let mut text = String::with_capacity(hint);
+        let ranges = values
+            .iter()
+            .map(|v| {
+                let start = text.len();
+                match v {
+                    ColumnValues::String(s) => {
+                        SqlString::decode_into(&s.bytes, *s.encoding_type(), &mut text)
+                    }
+                    ColumnValues::Xml(x) => text.push_str(&x.as_string()),
+                    ColumnValues::Json(j) => text.push_str(&j.as_string()),
+                    _ => return NO_TEXT,
+                }
+                (start, text.len())
+            })
+            .collect();
+        text.shrink_to_fit();
+        Self { text, ranges }
+    }
+
+    fn get(&self, idx: usize) -> Option<&str> {
+        let &(start, end) = self.ranges.get(idx)?;
+        if (start, end) == NO_TEXT {
+            return None;
+        }
+        self.text.get(start..end)
+    }
+}
+
 /// A single result row with tiberius-style typed column access.
 ///
 /// String values are kept as received from the wire and decoded to UTF-8 the
@@ -61,7 +110,7 @@ pub struct Row {
     values: Vec<ColumnValues>,
     result_index: usize,
     /// UTF-8 text backing `&str` borrows, populated on first string read.
-    decoded_strings: OnceLock<Vec<Option<String>>>,
+    decoded_strings: OnceLock<DecodedText>,
     compat_values: OnceLock<Vec<crate::ColumnData<'static>>>,
 }
 
@@ -79,18 +128,9 @@ impl Row {
     /// UTF-8 text of the string-like column at `idx`. The first read decodes
     /// every string-like column of the row in one pass.
     fn str_at(&self, idx: usize) -> Option<&str> {
-        let cache = self.decoded_strings.get_or_init(|| {
-            self.values
-                .iter()
-                .map(|v| match v {
-                    ColumnValues::String(s) => Some(s.to_utf8_string()),
-                    ColumnValues::Xml(x) => Some(x.as_string()),
-                    ColumnValues::Json(j) => Some(j.as_string()),
-                    _ => None,
-                })
-                .collect()
-        });
-        cache.get(idx)?.as_deref()
+        self.decoded_strings
+            .get_or_init(|| DecodedText::decode(&self.values))
+            .get(idx)
     }
 
     fn compat_values(&self) -> &[crate::ColumnData<'static>] {

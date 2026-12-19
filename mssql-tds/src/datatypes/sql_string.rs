@@ -416,6 +416,35 @@ impl SqlString {
         }
     }
 
+    /// Decodes wire bytes in `encoding_type` and appends the text to `out`, with
+    /// the same semantics as [`Self::decode`] but without a temporary `String` for
+    /// UTF-8 and UTF-16 input.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`EncodingType::DelayedSet`], which names no encoding.
+    pub fn decode_into(bytes: &[u8], encoding_type: EncodingType, out: &mut String) {
+        match encoding_type {
+            EncodingType::Utf8 => match String::from_utf8_lossy(bytes) {
+                Cow::Borrowed(text) => out.push_str(text),
+                Cow::Owned(text) => {
+                    warn!("Invalid UTF-8 in a value declared as UTF-8; replaced with U+FFFD.");
+                    out.push_str(&text);
+                }
+            },
+            EncodingType::Utf16 => {
+                let mut decoder = encoding_rs::UTF_16LE.new_decoder_without_bom_handling();
+                out.reserve(
+                    decoder
+                        .max_utf8_buffer_length(bytes.len())
+                        .unwrap_or(bytes.len().saturating_mul(3)),
+                );
+                let (_result, _read, _had_errors) = decoder.decode_to_string(bytes, out, true);
+            }
+            other => out.push_str(&Self::decode(bytes, other)),
+        }
+    }
+
     /// Returns true if this SqlString is already encoded as UTF-16
     #[inline]
     pub fn is_utf16(&self) -> bool {
@@ -491,6 +520,27 @@ pub fn get_encoding_type(metadata: &ColumnMetadata) -> EncodingType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_into_matches_decode_and_appends() {
+        let mut lone_surrogate: Vec<u8> =
+            "a😀é".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        lone_surrogate.extend_from_slice(&0xD800u16.to_le_bytes());
+        let cases: [(&[u8], EncodingType); 4] = [
+            (&lone_surrogate, EncodingType::Utf16),
+            (&[0x68, 0x00, 0x69], EncodingType::Utf16),
+            ("héllo".as_bytes(), EncodingType::Utf8),
+            (&[0x61, 0xFF, 0x62], EncodingType::Utf8),
+        ];
+        for (bytes, encoding) in cases {
+            let mut out = String::from("prefix:");
+            SqlString::decode_into(bytes, encoding, &mut out);
+            assert_eq!(
+                out,
+                format!("prefix:{}", SqlString::decode(bytes, encoding))
+            );
+        }
+    }
 
     #[test]
     fn test_sql_string_new() {
