@@ -491,6 +491,19 @@ places a careful pass never examined. Each entry names the spot, not the PR.
   or follow-up frame for an entity whose opening frame is still queued behind shutdown or unsent;
   require a test queuing shutdown before a concurrent open plus direct unstamped commands,
   asserting zero wire frames for the unstamped ID and falsifying each open-committed guard.
+- **Full-duplex graceful shutdown deadlocks backpressured peers if physical reads stop early, and
+  active-write states leak streams when channel closure is polled only in `Idle`.** When a
+  background I/O driver stops reading on graceful shutdown or polls `cmd_rx` only when `Idle`, ask
+  whether a peer blocked writing its response before reading client teardown frames deadlocks
+  shutdown, and whether dropping the last command sender during a pending no-deadline write or
+  flush leaves the driver task wedged forever; require a small-duplex backpressured-peer shutdown
+  test (plus budgeted drain and half-close EOF) and last-sender-drop tests during wedged `Writing`
+  and `Flushing`.
+- **Coalesced duplicate close commands can report success before the batch flushes.** When a
+  batching driver treats a second close command for the same entity as a no-op returning `Ok(())`,
+  ask whether that duplicate can be coalesced in the same unflushed batch as the first close frame
+  and resolve before the write/flush completes or fails; require coalesced duplicate-close tests
+  across pending write/flush and write/flush errors plus a post-flush immediate-success control.
 - **Inline fast paths that forward a deadline only on `Pending` still run past expiry.** When a
   non-blocking fast path accepts an `Option<Instant>` deadline to attach on handoff, ask whether an
   immediately-ready stream stamps sequence state and emits wire bytes after `Instant::now() >=

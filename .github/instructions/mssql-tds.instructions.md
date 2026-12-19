@@ -58,6 +58,16 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   entity (placing its open command behind shutdown) and drive direct data/control/close commands on
   an unstamped entry, asserting zero wire frames for the unstamped ID and clean table/credit
   cleanup, and falsify by removing the open-committed guard at each site.
+- Attach coalesced duplicate control-frame waiters to the active batch flush: when a batching
+  driver dequeues a duplicate idempotent close/control command in the same unflushed batch as the
+  first command for that entity, completing the duplicate immediately with `Ok(())` reports success
+  before the wire write/flush finishes (even if the batch later fails). *Audit question:* can a
+  coalesced duplicate close waiter resolve `Ok(())` while its entity's first close frame is still
+  pending or later fails on write/flush? *Required test shape:* coalesce two close commands for the
+  same session across pending write/flush and write/flush error streams (both as first and
+  subsequent frames in a batch), asserting the duplicate waiter stays pending until flush succeeds
+  and receives the exact error on failure while a post-flush duplicate still succeeds immediately,
+  and falsify by resolving the duplicate waiter before flush.
 - Preserve relational constructor invariants across asymmetric clamping: when a configuration type
   holds coupled bounds with different upper limits (such as a fixed `base == max` range where
   `max`'s ceiling exceeds `base`'s), clamping each field independently can turn a fixed setting
@@ -101,7 +111,18 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   drive graceful teardown with more than twice the per-poll frame budget of active sessions across
   both delimited and coalesced streams, assert exact per-poll frame counts, self-wake on budget
   exhaustion, and out-of-band abort preemption between polls (plus skipped-entry budget accounting
-  with zero empty writes), and falsify by removing the teardown budget guard. Test with a delay injected at each wait
+  with zero empty writes), and falsify by removing the teardown budget guard. Keep full-duplex
+  teardown draining physical reads while any outbound write, flush, or shutdown remains pending
+  (treating peer EOF as half-close and budgeting reads per poll) so a backpressured peer cannot
+  deadlock graceful shutdown, and observe command-channel closure during active `Writing`/`Flushing`
+  states — not only `Idle` — so dropping the last sender never wedges the driver task and retains
+  the stream indefinitely. *Audit question:* can a backpressured peer filling the receive buffer
+  deadlock graceful shutdown, or can dropping the last command sender during a no-deadline pending
+  write/flush leave the driver task pending forever? *Required test shape:* run graceful shutdown
+  over a small-capacity duplex against a peer writing more than the buffer capacity before reading
+  client frames (plus budgeted drain, half-close EOF, and read-error legs), and drop the last
+  command sender during both wedged `Writing` and wedged `Flushing` (with empty and non-empty
+  trailing queues plus a staged graceful-shutdown control), falsifying both guards independently. Test with a delay injected at each wait
   before the response, waits inside helpers included: the total stays within the budget plus a
   small margin and fails with the timeout error, while rows that fit the budget still succeed.
   For retries, distinguish hitting the attempt limit from running out of time before the

@@ -35,9 +35,9 @@ use tracing::{debug, trace, warn};
 use crate::connection::transport::network_transport::Stream;
 use crate::connection::transport::smp::header::{SMP_HEADER_SIZE, SmpHeader};
 use crate::connection::transport::smp::io::{
-    BufferedFrame, FramePayload, MAX_COALESCED_BYTES, MAX_FRAMES_PER_POLL, SmpIo, SmpReadCell,
-    WriteState, closed_while_reading, dispatch_frame, next_buffered_frame, poll_read_rx,
-    read_would_block, reserve_rx, take_coalesce_buf,
+    BufferedFrame, FramePayload, MAX_COALESCED_BYTES, MAX_FRAMES_PER_POLL, SMP_READ_CHUNK_SIZE,
+    SmpIo, SmpReadCell, WriteState, closed_while_reading, dispatch_frame, next_buffered_frame,
+    poll_read_rx, read_would_block, reserve_rx, take_coalesce_buf,
 };
 use crate::connection::transport::smp::session::MAX_LOCAL_INFLIGHT_SENDS_PER_SID;
 use crate::connection::transport::smp::shared::{
@@ -78,6 +78,9 @@ struct OutFrame {
     bytes: FrameBytes,
     done_tx: Option<oneshot::Sender<TdsResult<()>>>,
     deadline: Option<Instant>,
+    /// `Some(sid)` when this frame is a `FIN` stamped for `sid`, so any duplicate
+    /// `FIN` coalesced into the same batch waits on this batch's flush result.
+    fin_sid: Option<u16>,
 }
 
 impl OutFrame {
@@ -88,7 +91,14 @@ impl OutFrame {
             bytes: FrameBytes::Header(raw),
             done_tx,
             deadline: None,
+            fin_sid: None,
         }
+    }
+
+    fn fin(hdr: SmpHeader, done_tx: oneshot::Sender<TdsResult<()>>) -> Self {
+        let mut frame = Self::header(hdr, Some(done_tx));
+        frame.fin_sid = Some(hdr.sid);
+        frame
     }
 }
 
@@ -110,6 +120,13 @@ impl FrameBytes {
 
 enum CmdOutcome {
     Frame(OutFrame),
+    /// Duplicate `FIN` for `sid` (already `FinSent`/`Closed`): attached to
+    /// `io.batch_done` if `sid`'s `FIN` is still unflushed in the current
+    /// coalesced batch, or completed with `Ok(())` immediately otherwise.
+    DuplicateFin {
+        sid: u16,
+        done_tx: oneshot::Sender<TdsResult<()>>,
+    },
     /// Handled without a frame: an elided `ACK`, a failed stamp, or graceful shutdown.
     Handled,
     /// The driver must exit.
@@ -134,10 +151,16 @@ pub(crate) struct SmpDriver {
     cell: Arc<SmpReadCell>,
     shared: Arc<SmpShared>,
     cmd_rx: mpsc::UnboundedReceiver<SmpDriverCmd>,
+    /// Commands staged out of `cmd_rx` while polling for channel closure during
+    /// an active `Writing`/`Flushing` state; replayed first in strict FIFO order.
+    staged_cmds: VecDeque<SmpDriverCmd>,
     /// Sessions snapshotted at graceful shutdown whose best-effort `FIN` frames
     /// are stamped and emitted under the per-poll budget before `poll_shutdown`.
     shutdown_sessions: VecDeque<Arc<SmpSessionEntry>>,
     pending_shutdown_done: Option<oneshot::Sender<TdsResult<()>>>,
+    /// Peer half-closed its write side while we drain inbound bytes during
+    /// graceful shutdown; stop polling reads without aborting outbound teardown.
+    shutdown_read_eof: bool,
     stall_sleep: Pin<Box<Sleep>>,
     armed_deadline: Option<Instant>,
     terminal: Option<Terminal>,
@@ -158,8 +181,10 @@ impl SmpDriver {
             cell: Arc::new(SmpReadCell::new(stream)),
             shared,
             cmd_rx,
+            staged_cmds: VecDeque::new(),
             shutdown_sessions: VecDeque::new(),
             pending_shutdown_done: None,
+            shutdown_read_eof: false,
             stall_sleep: Box::pin(tokio::time::sleep(std::time::Duration::from_secs(3600))),
             armed_deadline: None,
             terminal: None,
@@ -238,12 +263,37 @@ impl SmpDriver {
             LoopStep::BudgetReached => need_self_wake = true,
         }
 
-        // 2. Progress inbound reads (up to MAX_FRAMES_PER_POLL). Nobody reads
-        // once a graceful shutdown started.
+        // Observe command-channel closure (and immediate ungraceful shutdown)
+        // even while a write or flush is pending, so dropping the last sender
+        // cannot wedge the driver task and retain the stream indefinitely.
+        if matches!(
+            io.write,
+            WriteState::Writing { .. } | WriteState::Flushing { .. }
+        ) && self.pending_shutdown_done.is_none()
+            && self.shutdown_sessions.is_empty()
+        {
+            match self.poll_cmd_closure(cx) {
+                LoopStep::Done => return false,
+                LoopStep::Pending => {}
+                LoopStep::BudgetReached => need_self_wake = true,
+            }
+        }
+
+        // 2. Progress inbound reads (up to MAX_FRAMES_PER_POLL). Once a graceful
+        // shutdown starts, inline I/O stays stopped (`io.stopped = true`), while
+        // any pending outbound write/flush/shutdown continues budgeted physical
+        // read draining so a backpressured peer cannot deadlock teardown.
         if matches!(io.write, WriteState::ShuttingDown { .. })
             || self.pending_shutdown_done.is_some()
         {
             io.stopped = true;
+            if !self.shutdown_read_eof && !matches!(io.write, WriteState::Idle) {
+                match self.poll_drain_shutdown_reads(cx, io) {
+                    LoopStep::Done => return false,
+                    LoopStep::Pending => {}
+                    LoopStep::BudgetReached => need_self_wake = true,
+                }
+            }
         } else {
             match self.poll_reads(cx, io) {
                 LoopStep::Done => return false,
@@ -337,7 +387,7 @@ impl SmpDriver {
                         continue;
                     }
 
-                    match self.cmd_rx.poll_recv(cx) {
+                    match self.poll_next_cmd(cx) {
                         Poll::Ready(Some(cmd)) => {
                             dequeued += 1;
                             match self.stamp_cmd(cmd) {
@@ -345,6 +395,9 @@ impl SmpDriver {
                                     if self.start_batch(io, frame, &mut dequeued) {
                                         return LoopStep::Done;
                                     }
+                                }
+                                CmdOutcome::DuplicateFin { done_tx, .. } => {
+                                    let _ = done_tx.send(Ok(()));
                                 }
                                 CmdOutcome::Handled => {}
                                 CmdOutcome::Exit => return LoopStep::Done,
@@ -431,6 +484,12 @@ impl SmpDriver {
     /// `true` if the driver must exit.
     fn start_batch(&mut self, io: &mut SmpIo, first: OutFrame, dequeued: &mut usize) -> bool {
         let mut deadline = first.deadline;
+        let mut batch_fin_sids = [0u16; MAX_FRAMES_PER_POLL];
+        let mut batch_fin_count = 0usize;
+        if let Some(sid) = first.fin_sid {
+            batch_fin_sids[batch_fin_count] = sid;
+            batch_fin_count += 1;
+        }
         io.batch_done.extend(first.done_tx);
         // A lone DATA frame is written from its sender's buffer without a copy.
         let (mut buf, mut reusable) = match first.bytes {
@@ -445,7 +504,7 @@ impl SmpDriver {
             && *dequeued < MAX_FRAMES_PER_POLL
             && buf.len() < MAX_COALESCED_BYTES
         {
-            let Ok(cmd) = self.cmd_rx.try_recv() else {
+            let Some(cmd) = self.try_next_cmd() else {
                 break;
             };
             *dequeued += 1;
@@ -453,6 +512,10 @@ impl SmpDriver {
             let ends_batch = matches!(cmd, SmpDriverCmd::Shutdown { .. });
             match self.stamp_cmd(cmd) {
                 CmdOutcome::Frame(next) => {
+                    if let Some(sid) = next.fin_sid {
+                        batch_fin_sids[batch_fin_count] = sid;
+                        batch_fin_count += 1;
+                    }
                     if !reusable {
                         let mut joined = take_coalesce_buf(&mut io.coalesce_buf);
                         joined.extend_from_slice(&buf);
@@ -466,6 +529,16 @@ impl SmpDriver {
                     }
                     io.batch_done.extend(next.done_tx);
                     deadline = earliest(deadline, next.deadline);
+                }
+                CmdOutcome::DuplicateFin { sid, done_tx } => {
+                    // If this session's first FIN is still unflushed in this batch,
+                    // tie the duplicate waiter to the batch flush outcome instead of
+                    // reporting success prematurely.
+                    if batch_fin_sids[..batch_fin_count].contains(&sid) {
+                        io.batch_done.push(done_tx);
+                    } else {
+                        let _ = done_tx.send(Ok(()));
+                    }
                 }
                 CmdOutcome::Handled => {}
                 CmdOutcome::Exit => return true,
@@ -481,6 +554,64 @@ impl SmpDriver {
             reusable,
         };
         false
+    }
+
+    fn poll_next_cmd(&mut self, cx: &mut Context<'_>) -> Poll<Option<SmpDriverCmd>> {
+        if let Some(cmd) = self.staged_cmds.pop_front() {
+            return Poll::Ready(Some(cmd));
+        }
+        self.cmd_rx.poll_recv(cx)
+    }
+
+    fn try_next_cmd(&mut self) -> Option<SmpDriverCmd> {
+        self.staged_cmds
+            .pop_front()
+            .or_else(|| self.cmd_rx.try_recv().ok())
+    }
+
+    /// Registers `cx.waker()` on `cmd_rx` during active writes/flushes by staging
+    /// up to `MAX_FRAMES_PER_POLL` queued commands per poll until `Pending` or
+    /// closure, aborting immediately if all senders drop (unless a graceful
+    /// `Shutdown` is already staged) or if an ungraceful `Shutdown` arrives.
+    fn poll_cmd_closure(&mut self, cx: &mut Context<'_>) -> LoopStep {
+        let mut staged = 0usize;
+        while staged < MAX_FRAMES_PER_POLL {
+            match self.cmd_rx.poll_recv(cx) {
+                Poll::Ready(Some(SmpDriverCmd::Shutdown {
+                    graceful: false,
+                    done_tx,
+                })) => {
+                    self.shared.cmd_taken();
+                    self.fail_and_abort_with_tx(
+                        FatalSmpError::Closed("SMP connection shut down".to_string()),
+                        Some(done_tx),
+                    );
+                    return LoopStep::Done;
+                }
+                Poll::Ready(Some(cmd)) => {
+                    self.staged_cmds.push_back(cmd);
+                    staged += 1;
+                }
+                Poll::Ready(None) => {
+                    if self
+                        .staged_cmds
+                        .iter()
+                        .any(|c| matches!(c, SmpDriverCmd::Shutdown { graceful: true, .. }))
+                    {
+                        return LoopStep::Pending;
+                    }
+                    debug!(
+                        "SMP command channel closed during active write; aborting physical stream"
+                    );
+                    self.fail_and_abort(FatalSmpError::Closed(
+                        "SMP connection dropped".to_string(),
+                    ));
+                    return LoopStep::Done;
+                }
+                Poll::Pending => return LoopStep::Pending,
+            }
+        }
+        LoopStep::BudgetReached
     }
 
     /// Stamps one command's frame at wire-commit time (`MC-SMP 3.1.5.2.1`), so
@@ -560,6 +691,7 @@ impl SmpDriver {
                             bytes: FrameBytes::Data(frame),
                             done_tx,
                             deadline,
+                            fin_sid: None,
                         })
                     }
                     Err(err) => {
@@ -619,13 +751,49 @@ impl SmpDriver {
                         if recycle_sid {
                             self.shared.remove_sid(hdr.sid);
                         }
-                        CmdOutcome::Frame(OutFrame::header(hdr, Some(done_tx)))
+                        CmdOutcome::Frame(OutFrame::fin(hdr, done_tx))
                     }
-                    None => {
+                    None if drop_unstamped_sid => {
                         let _ = done_tx.send(Ok(()));
                         CmdOutcome::Handled
                     }
+                    None => CmdOutcome::DuplicateFin {
+                        sid: entry.sid,
+                        done_tx,
+                    },
                 }
+            }
+        }
+    }
+
+    /// Drains and discards inbound physical bytes during graceful shutdown while
+    /// outbound writes, flushes, or stream shutdown remain pending, so a peer
+    /// blocked sending its response before reading ours cannot deadlock teardown.
+    fn poll_drain_shutdown_reads(&mut self, cx: &mut Context<'_>, io: &mut SmpIo) -> LoopStep {
+        if !io.rx().is_empty() {
+            io.advance_rx(io.rx().len());
+        }
+        let mut reads = 0usize;
+        loop {
+            reserve_rx(io, SMP_READ_CHUNK_SIZE);
+            match poll_read_rx(io, cx) {
+                Poll::Ready(Ok(0)) => {
+                    self.shutdown_read_eof = true;
+                    return LoopStep::Pending;
+                }
+                Poll::Ready(Ok(_)) => {
+                    io.advance_rx(io.rx().len());
+                    reads += 1;
+                    if reads >= MAX_FRAMES_PER_POLL {
+                        return LoopStep::BudgetReached;
+                    }
+                }
+                Poll::Ready(Err(err)) if err.kind() == ErrorKind::Interrupted => {}
+                Poll::Ready(Err(err)) => {
+                    self.fail_and_abort(FatalSmpError::io("SMP read failed", err));
+                    return LoopStep::Done;
+                }
+                Poll::Pending => return LoopStep::Pending,
             }
         }
     }
@@ -759,7 +927,7 @@ impl SmpDriver {
     /// Drains any remaining queued commands so their [`SendCreditGuard`]s and
     /// waiters fail cleanly immediately rather than lingering until receiver drop.
     fn drain_remaining_cmds(&mut self) {
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
+        while let Some(cmd) = self.try_next_cmd() {
             self.shared.cmd_taken();
             match cmd {
                 SmpDriverCmd::Data {
@@ -3221,5 +3389,514 @@ mod tests {
             shared2.get_session(0).is_none(),
             "FIN on unstamped session removes SID without emitting wire FIN"
         );
+    }
+
+    /// Graceful shutdown drains inbound bytes from a backpressured peer while
+    /// outbound writes/flushes/shutdown remain pending, honors the per-poll
+    /// drain budget, treats peer EOF as half-close, and aborts on read error.
+    #[tokio::test]
+    async fn graceful_shutdown_drains_backpressured_peer_without_deadlock() {
+        // 1. Real backpressured duplex peer: peer writes 2 KiB into a 64-byte
+        // duplex before reading client's 512-byte DATA + FIN + EOF.
+        let (client_io, mut server_io) = tokio::io::duplex(64);
+        let shared = Arc::new(SmpShared::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let driver = SmpDriver::new(Box::new(client_io), Arc::clone(&shared), cmd_rx);
+        let handle = tokio::spawn(driver.run());
+
+        let e0 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        let (syn, _) = read_smp_frame(&mut server_io).await;
+        assert_eq!((syn.flags, syn.sid), (SmpFlags::Syn, 0));
+
+        let payload = vec![0x5Au8; 512];
+        let server_task = tokio::spawn({
+            let expected = payload.clone();
+            async move {
+                use tokio::io::AsyncWriteExt;
+                // Fill the client<-server buffer completely before reading client frames.
+                server_io.write_all(&[0xCCu8; 2048]).await.unwrap();
+                server_io.flush().await.unwrap();
+                let (data, got) = read_smp_frame(&mut server_io).await;
+                assert_eq!((data.flags, data.sid, data.seqnum), (SmpFlags::Data, 0, 1));
+                assert_eq!(got, expected);
+                let (fin, fin_payload) = read_smp_frame(&mut server_io).await;
+                assert_eq!((fin.flags, fin.sid, fin.seqnum), (SmpFlags::Fin, 0, 1));
+                assert!(fin_payload.is_empty());
+            }
+        });
+
+        let data_rx = enqueue_data(&shared, &cmd_tx, &e0, &payload, None, true).unwrap();
+        let (shut_tx, shut_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut_tx,
+            }
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            data_rx.await.unwrap().unwrap();
+            shut_rx.await.unwrap().unwrap();
+            handle.await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .expect("backpressured graceful shutdown must not deadlock");
+
+        // 2. Budgeted shutdown drain (> MAX_FRAMES_PER_POLL reads), Interrupted
+        // retry, and peer half-close EOF (does not abort outbound FIN/shutdown).
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let (mut stream, log) = ScriptedStream::new(true);
+        stream.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // FIN pending on poll 1
+            WriteAction::Pending,   // FIN pending on poll 2
+            WriteAction::AcceptAll, // FIN completes on poll 3
+        ]);
+        stream.reads.push_back(ReadAction::Pending); // after SYN
+        for i in 0..10u8 {
+            if i == 3 {
+                stream
+                    .reads
+                    .push_back(ReadAction::Err(ErrorKind::Interrupted));
+            }
+            stream.reads.push_back(ReadAction::Bytes(vec![i; 4]));
+        }
+        stream.reads.push_back(ReadAction::Eof);
+
+        let shared2 = Arc::new(SmpShared::new());
+        let (cmd_tx2, cmd_rx2) = mpsc::unbounded_channel();
+        let mut driver2 = SmpDriver::new(Box::new(stream), Arc::clone(&shared2), cmd_rx2);
+        let _e2 = open_session(&shared2, &cmd_tx2, INITIAL_SMP_WINDOW);
+        assert!(driver2.poll_loop(&mut cx).is_pending());
+
+        // Pre-fill rx with unread bytes to confirm shutdown drain discards them too.
+        {
+            let mut io = driver2.cell.try_lock_io().unwrap();
+            reserve_rx(&mut io, 4);
+        }
+
+        let (shut2_tx, shut2_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared2,
+            &cmd_tx2,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut2_tx,
+            }
+        ));
+
+        // Poll 1: FIN pending, drains MAX_FRAMES_PER_POLL (8) chunks + 1 Interrupted -> self-wake.
+        counter.reset();
+        assert!(driver2.poll_loop(&mut cx).is_pending());
+        assert!(
+            counter.count() >= 1,
+            "shutdown read drain must self-wake on budget"
+        );
+        assert_eq!(log.lock().unwrap().abort_calls, 0);
+
+        // Poll 2: FIN still pending, drains last 2 chunks + peer EOF (half-close, no abort).
+        counter.reset();
+        assert!(driver2.poll_loop(&mut cx).is_pending());
+        assert_eq!(log.lock().unwrap().abort_calls, 0);
+
+        // Poll 3: FIN + poll_shutdown finish cleanly with Ok(()).
+        assert!(driver2.poll_loop(&mut cx).is_ready());
+        shut2_rx.await.unwrap().unwrap();
+        assert_eq!(log.lock().unwrap().shutdown_calls, 1);
+        assert_eq!(log.lock().unwrap().abort_calls, 0);
+
+        // 3. Read I/O error during shutdown drain fails and aborts shutdown.
+        let (mut stream3, log3) = ScriptedStream::new(true);
+        stream3.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // FIN pending
+        ]);
+        stream3.reads.extend([
+            ReadAction::Pending, // after SYN
+            ReadAction::Err(ErrorKind::ConnectionReset),
+        ]);
+        let shared3 = Arc::new(SmpShared::new());
+        let (cmd_tx3, cmd_rx3) = mpsc::unbounded_channel();
+        let mut driver3 = SmpDriver::new(Box::new(stream3), Arc::clone(&shared3), cmd_rx3);
+        let _e3 = open_session(&shared3, &cmd_tx3, INITIAL_SMP_WINDOW);
+        assert!(driver3.poll_loop(&mut cx).is_pending());
+
+        let (shut3_tx, shut3_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared3,
+            &cmd_tx3,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut3_tx,
+            }
+        ));
+        assert!(driver3.poll_loop(&mut cx).is_ready());
+        assert_eq!(log3.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            shut3_rx.await.unwrap(),
+            Err(Error::Io(e)) if e.kind() == ErrorKind::ConnectionReset
+        ));
+    }
+
+    /// Dropping the last command sender during a wedged `Writing` or `Flushing`
+    /// state (with empty or non-empty trailing queue) wakes and aborts the driver,
+    /// while a staged graceful `Shutdown` still completes and an ungraceful
+    /// `Shutdown` preempts immediately.
+    #[tokio::test]
+    async fn last_sender_drop_during_wedged_write_or_flush_aborts_driver() {
+        // 1. Last sender drops during wedged Writing (deadline: None).
+        let (mut s1, l1) = ScriptedStream::new(true);
+        s1.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // DATA wedged
+            WriteAction::Pending,
+        ]);
+        let sh1 = Arc::new(SmpShared::new());
+        let (tx1, rx1) = mpsc::unbounded_channel();
+        let drv1 = SmpDriver::new(Box::new(s1), Arc::clone(&sh1), rx1);
+        let e1 = open_session(&sh1, &tx1, INITIAL_SMP_WINDOW);
+        let done1 = enqueue_data(&sh1, &tx1, &e1, b"wedged-write", None, true).unwrap();
+        let h1 = tokio::spawn(drv1.run());
+        tokio::task::yield_now().await;
+        assert!(!sh1.is_dead());
+
+        drop(tx1);
+        tokio::time::timeout(Duration::from_secs(2), h1)
+            .await
+            .expect("driver must exit when last sender drops during wedged Writing")
+            .unwrap();
+        assert_eq!(l1.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            done1.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection dropped"
+        ));
+
+        // 2. Last sender drops during wedged Flushing (deadline: None).
+        let (mut s2, l2) = ScriptedStream::new(true);
+        s2.flushes.extend([
+            FlushAction::Ok,      // SYN flush
+            FlushAction::Pending, // DATA flush wedged
+            FlushAction::Pending,
+        ]);
+        let sh2 = Arc::new(SmpShared::new());
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let drv2 = SmpDriver::new(Box::new(s2), Arc::clone(&sh2), rx2);
+        let e2 = open_session(&sh2, &tx2, INITIAL_SMP_WINDOW);
+        let done2 = enqueue_data(&sh2, &tx2, &e2, b"wedged-flush", None, true).unwrap();
+        let h2 = tokio::spawn(drv2.run());
+        tokio::task::yield_now().await;
+        assert!(!sh2.is_dead());
+
+        drop(tx2);
+        tokio::time::timeout(Duration::from_secs(2), h2)
+            .await
+            .expect("driver must exit when last sender drops during wedged Flushing")
+            .unwrap();
+        assert_eq!(l2.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            done2.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection dropped"
+        ));
+
+        // 3. Trailing DATA queued while Writing is wedged, then last sender drops:
+        // staged command is drained, its SendCreditGuard released, both waiters fail.
+        let (mut s3, l3) = ScriptedStream::new(true);
+        s3.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // DATA 1 wedged
+            WriteAction::Pending,
+        ]);
+        let sh3 = Arc::new(SmpShared::new());
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let drv3 = SmpDriver::new(Box::new(s3), Arc::clone(&sh3), rx3);
+        let e3 = open_session(&sh3, &tx3, INITIAL_SMP_WINDOW);
+        let done3a = enqueue_data(&sh3, &tx3, &e3, b"first", None, true).unwrap();
+        let done3b = enqueue_data(&sh3, &tx3, &e3, b"second-staged", None, true).unwrap();
+        let h3 = tokio::spawn(drv3.run());
+        tokio::task::yield_now().await;
+
+        drop(tx3);
+        tokio::time::timeout(Duration::from_secs(2), h3)
+            .await
+            .expect("driver must exit when last sender drops with staged commands")
+            .unwrap();
+        assert_eq!(l3.lock().unwrap().abort_calls, 1);
+        assert_eq!(e3.core.lock().unwrap().reserved_sends(), 0);
+        assert!(!sh3.has_queued_cmds());
+        for res in [done3a.await.unwrap(), done3b.await.unwrap()] {
+            assert!(
+                matches!(&res, Err(Error::ConnectionClosed(m)) if m == "SMP connection dropped"),
+                "{res:?}"
+            );
+        }
+
+        // 4. Staged graceful Shutdown + immediate sender drop completes gracefully;
+        // ungraceful Shutdown preempts a wedged write; >8 staged commands preserve FIFO order.
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let (mut s4, l4) = ScriptedStream::new(true);
+        s4.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // DATA pending on poll 1
+            WriteAction::AcceptAll, // DATA finishes on poll 2
+            WriteAction::AcceptAll, // shutdown FIN
+        ]);
+        let sh4 = Arc::new(SmpShared::new());
+        let (tx4, rx4) = mpsc::unbounded_channel();
+        let mut drv4 = SmpDriver::new(Box::new(s4), Arc::clone(&sh4), rx4);
+        let e4 = open_session(&sh4, &tx4, INITIAL_SMP_WINDOW);
+        let done4 = enqueue_data(&sh4, &tx4, &e4, b"finish-me", None, true).unwrap();
+        let (shut4_tx, shut4_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh4,
+            &tx4,
+            SmpDriverCmd::Shutdown {
+                graceful: true,
+                done_tx: shut4_tx,
+            }
+        ));
+        drop(tx4);
+        // Poll 1: DATA pending, graceful Shutdown staged, cmd_rx closed -> stays Pending.
+        assert!(drv4.poll_loop(&mut cx).is_pending());
+        assert_eq!(l4.lock().unwrap().abort_calls, 0);
+        // Poll 2: DATA finishes, staged graceful Shutdown runs and succeeds.
+        assert!(drv4.poll_loop(&mut cx).is_ready());
+        done4.await.unwrap().unwrap();
+        shut4_rx.await.unwrap().unwrap();
+        assert_eq!(l4.lock().unwrap().shutdown_calls, 1);
+
+        // 5. Ungraceful Shutdown preempts a wedged write immediately.
+        let (mut s5, l5) = ScriptedStream::new(true);
+        s5.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Pending,   // DATA wedged
+        ]);
+        let sh5 = Arc::new(SmpShared::new());
+        let (tx5, rx5) = mpsc::unbounded_channel();
+        let mut drv5 = SmpDriver::new(Box::new(s5), Arc::clone(&sh5), rx5);
+        let e5 = open_session(&sh5, &tx5, INITIAL_SMP_WINDOW);
+        let done5 = enqueue_data(&sh5, &tx5, &e5, b"wedged", None, true).unwrap();
+        let (shut5_tx, shut5_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh5,
+            &tx5,
+            SmpDriverCmd::Shutdown {
+                graceful: false,
+                done_tx: shut5_tx,
+            }
+        ));
+        assert!(drv5.poll_loop(&mut cx).is_ready());
+        assert_eq!(l5.lock().unwrap().abort_calls, 1);
+        assert!(matches!(
+            done5.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+        ));
+        assert!(matches!(
+            shut5_rx.await.unwrap(),
+            Err(Error::ConnectionClosed(m)) if m == "SMP connection shut down"
+        ));
+
+        // 6. Staging > MAX_FRAMES_PER_POLL commands during a pending write self-wakes
+        // and replays all commands in exact FIFO SID order once the write finishes.
+        let (mut s6, l6) = ScriptedStream::new(true);
+        s6.writes.extend([
+            WriteAction::Pending, // SYN 0 pending on poll 1
+            WriteAction::Pending, // SYN 0 pending on poll 2
+        ]);
+        let sh6 = Arc::new(SmpShared::new());
+        let (tx6, rx6) = mpsc::unbounded_channel();
+        let mut drv6 = SmpDriver::new(Box::new(s6), Arc::clone(&sh6), rx6);
+        let _sids: Vec<_> = (0..11)
+            .map(|_| open_session(&sh6, &tx6, INITIAL_SMP_WINDOW))
+            .collect();
+        counter.reset();
+        assert!(drv6.poll_loop(&mut cx).is_pending());
+        assert!(counter.count() >= 1, "staging >8 commands must self-wake");
+        assert!(drv6.poll_loop(&mut cx).is_pending());
+        // Poll 3 & 4 drain SYN 0 + all 10 staged SYNs in strict FIFO order.
+        assert!(drv6.poll_loop(&mut cx).is_pending());
+        assert!(drv6.poll_loop(&mut cx).is_pending());
+        let syn_sids: Vec<u16> = decode_all_frames(&l6.lock().unwrap().written)
+            .into_iter()
+            .map(|(h, _)| h.sid)
+            .collect();
+        assert_eq!(syn_sids, (0..11u16).collect::<Vec<_>>());
+    }
+
+    /// A duplicate `FIN` coalesced in the same plaintext batch as the first `FIN`
+    /// waits for that batch's flush (never succeeding prematurely while `Pending`)
+    /// and receives the exact write/flush error on failure, while a post-flush
+    /// duplicate `FIN` still resolves `Ok(())` immediately.
+    #[tokio::test]
+    async fn coalesced_duplicate_fin_waits_for_batch_flush_and_propagates_errors() {
+        let counter = WakeCounter::new();
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Coalesced duplicate FIN waits across Pending write & Pending flush,
+        // then succeeds on flush; a later duplicate FIN behind a Pending DATA for
+        // a sibling session succeeds immediately.
+        let (mut stream, log) = ScriptedStream::new(false);
+        stream.writes.extend([
+            WriteAction::AcceptAll, // SYN 0 + SYN 1
+            WriteAction::Pending,   // coalesced FIN batch pending write
+            WriteAction::AcceptAll, // coalesced FIN batch writes
+            WriteAction::Pending,   // later DATA for SID 1 pending write
+        ]);
+        stream.flushes.extend([
+            FlushAction::Ok,      // SYN batch flush
+            FlushAction::Pending, // coalesced FIN batch pending flush
+            FlushAction::Ok,      // coalesced FIN batch flushes
+        ]);
+        let shared = Arc::new(SmpShared::new());
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let mut driver = SmpDriver::new(Box::new(stream), Arc::clone(&shared), cmd_rx);
+        let e0 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        let e1 = open_session(&shared, &cmd_tx, INITIAL_SMP_WINDOW);
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        log.lock().unwrap().written.clear();
+
+        let (fin1_tx, mut fin1_rx) = oneshot::channel();
+        let (fin2_tx, mut fin2_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e0),
+                done_tx: fin1_tx,
+            }
+        ));
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e0),
+                done_tx: fin2_tx,
+            }
+        ));
+
+        // Poll 1: Writing Pending -> neither FIN waiter may resolve yet.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(fin1_rx.try_recv().is_err());
+        assert!(fin2_rx.try_recv().is_err());
+
+        // Poll 2: Writing done, Flushing Pending -> still neither waiter resolves.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(fin1_rx.try_recv().is_err());
+        assert!(fin2_rx.try_recv().is_err());
+
+        // Poll 3: Flush Ok -> both FIN waiters resolve Ok(()), only 1 FIN written.
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        fin1_rx.try_recv().unwrap().unwrap();
+        fin2_rx.try_recv().unwrap().unwrap();
+        let frames = decode_all_frames(&log.lock().unwrap().written);
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].0.flags, frames[0].0.sid), (SmpFlags::Fin, 0));
+
+        // Post-flush duplicate FIN coalesced behind a Pending DATA for SID 1
+        // resolves Ok(()) immediately (no FIN for SID 0 is outstanding).
+        let mut data1_rx = enqueue_data(&shared, &cmd_tx, &e1, b"pending", None, true).unwrap();
+        let (fin3_tx, mut fin3_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &shared,
+            &cmd_tx,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e0),
+                done_tx: fin3_tx,
+            }
+        ));
+        assert!(driver.poll_loop(&mut cx).is_pending());
+        assert!(data1_rx.try_recv().is_err());
+        fin3_rx.try_recv().unwrap().unwrap();
+
+        // 2. Write error on coalesced duplicate FIN fails BOTH waiters.
+        let (mut s2, _) = ScriptedStream::new(false);
+        s2.writes.extend([
+            WriteAction::AcceptAll, // SYN
+            WriteAction::Err(ErrorKind::BrokenPipe),
+        ]);
+        let sh2 = Arc::new(SmpShared::new());
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let mut drv2 = SmpDriver::new(Box::new(s2), Arc::clone(&sh2), rx2);
+        let e2 = open_session(&sh2, &tx2, INITIAL_SMP_WINDOW);
+        assert!(drv2.poll_loop(&mut cx).is_pending());
+
+        let (f2a_tx, f2a_rx) = oneshot::channel();
+        let (f2b_tx, f2b_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e2),
+                done_tx: f2a_tx,
+            }
+        ));
+        assert!(send_cmd(
+            &sh2,
+            &tx2,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e2),
+                done_tx: f2b_tx,
+            }
+        ));
+        assert!(drv2.poll_loop(&mut cx).is_ready());
+        for res in [f2a_rx.await.unwrap(), f2b_rx.await.unwrap()] {
+            assert!(
+                matches!(&res, Err(Error::Io(e)) if e.kind() == ErrorKind::BrokenPipe),
+                "{res:?}"
+            );
+        }
+
+        // 3. Flush error on coalesced duplicate FIN fails BOTH waiters (also
+        // testing FIN as a non-first frame in a batch behind DATA).
+        let (mut s3, _) = ScriptedStream::new(false);
+        s3.flushes.extend([
+            FlushAction::Ok, // SYN flush
+            FlushAction::Err(ErrorKind::ConnectionReset),
+        ]);
+        let sh3 = Arc::new(SmpShared::new());
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let mut drv3 = SmpDriver::new(Box::new(s3), Arc::clone(&sh3), rx3);
+        let e3 = open_session(&sh3, &tx3, INITIAL_SMP_WINDOW);
+        assert!(drv3.poll_loop(&mut cx).is_pending());
+
+        let d3_rx = enqueue_data(&sh3, &tx3, &e3, b"tail", None, true).unwrap();
+        let (f3a_tx, f3a_rx) = oneshot::channel();
+        let (f3b_tx, f3b_rx) = oneshot::channel();
+        assert!(send_cmd(
+            &sh3,
+            &tx3,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e3),
+                done_tx: f3a_tx,
+            }
+        ));
+        assert!(send_cmd(
+            &sh3,
+            &tx3,
+            SmpDriverCmd::Fin {
+                entry: Arc::clone(&e3),
+                done_tx: f3b_tx,
+            }
+        ));
+        assert!(drv3.poll_loop(&mut cx).is_ready());
+        for res in [
+            d3_rx.await.unwrap(),
+            f3a_rx.await.unwrap(),
+            f3b_rx.await.unwrap(),
+        ] {
+            assert!(
+                matches!(&res, Err(Error::Io(e)) if e.kind() == ErrorKind::ConnectionReset),
+                "{res:?}"
+            );
+        }
     }
 }
