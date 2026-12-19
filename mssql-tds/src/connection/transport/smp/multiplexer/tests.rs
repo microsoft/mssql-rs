@@ -5888,9 +5888,11 @@ fn current_thread_loopback_tcp_see_arrived_observes_fin_and_eof_and_saw_arrived_
         .unwrap();
 
     // Case 1: Peer sends SMP FIN while the current_thread runtime is idle outside
-    // block_on (both eager and streaming modes); a second block_on calling
-    // see_arrived() must turn the I/O driver and observe the FIN before returning true.
-    for streaming in [false, true] {
+    // block_on (eager and streaming modes, both with driver idle and with an
+    // already-runnable driver via wake_driver()); a second block_on calling
+    // see_arrived() must turn the I/O driver before minting the catch-up epoch
+    // and observe the FIN before returning true.
+    for (streaming, wake_before) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mux1, s0, s1, mut server1) = setup_loopback_mux(&rt);
         if streaming {
             rt.block_on(async {
@@ -5904,12 +5906,15 @@ fn current_thread_loopback_tcp_see_arrived_observes_fin_and_eof_and_saw_arrived_
         server1.flush().unwrap();
         std::thread::sleep(Duration::from_millis(25));
 
+        if wake_before {
+            mux1.shared.wake_driver();
+        }
         let seen = rt.block_on(mux1.see_arrived());
-        assert!(seen, "streaming={streaming}");
+        assert!(seen, "streaming={streaming} wake_before={wake_before}");
         assert_eq!(
             s1.state(),
             SmpSessionState::FinReceived,
-            "streaming={streaming}: see_arrived() on current_thread must observe loopback TCP FIN sent outside block_on"
+            "streaming={streaming} wake_before={wake_before}: see_arrived() on current_thread must observe loopback TCP FIN sent outside block_on"
         );
         drop(server1);
         drop(mux1);

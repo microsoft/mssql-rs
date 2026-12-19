@@ -182,15 +182,20 @@ impl SmpMultiplexer {
         if self.shared.is_dead() {
             return false;
         }
-        // Advance the catch-up epoch so neither an initially zero epoch nor an
-        // earlier catch-up (nor an in-flight read pass that started before this
-        // call) can certify unread frames or FINs as already seen.
+        // Yield once through Tokio's deferred queue BEFORE minting the catch-up
+        // epoch or raising `ReadDemand` so a `current_thread` runtime drains any
+        // already-runnable tasks and runs `park_yield` (refreshing OS socket
+        // readiness) first; otherwise an already-runnable driver task polling
+        // ahead of `park_yield` could observe stale `WouldBlock` and falsely
+        // acknowledge the newly minted epoch.
+        tokio::task::yield_now().await;
+        if self.shared.is_dead() {
+            return false;
+        }
+        // Advance the catch-up epoch only after readiness is refreshed so neither
+        // an earlier pass nor an initial/prior catch-up can satisfy this wait.
         let epoch = self.shared.request_catch_up();
         let _demand = ReadDemand::new(&self.shared);
-        // Yield once through Tokio's deferred queue so a `current_thread`
-        // runtime runs `park_yield` and refreshes OS socket readiness before
-        // `read_inline` polls `AsyncRead`.
-        tokio::task::yield_now().await;
         loop {
             let caught_up = self.shared.caught_up_notified();
             tokio::pin!(caught_up);

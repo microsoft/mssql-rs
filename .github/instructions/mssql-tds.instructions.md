@@ -204,9 +204,10 @@ Crate-specific rules for `mssql-tds/`. Follow repository-wide conventions in
   earlier stale-epoch acknowledgment for async waits), and split across two reads (partial header
   buffered on `Poll::Pending`), plus a real loopback `TcpStream` `current_thread` runtime test
   where peer close/EOF arrives outside `block_on` (verifying async catch-up yields via
-  `tokio::task::yield_now` so `park_yield` refreshes OS socket readiness before polling, and
-  synchronous reuse checks probe OS-level EOF via `is_connection_dead`), falsifying each guard
-  independently.
+  `tokio::task::yield_now` *before* minting the catch-up epoch so an already-runnable driver cannot
+  acknowledge it with stale readiness before `park_yield` refreshes OS socket readiness, including
+  an already-runnable driver leg, and synchronous reuse checks probe OS-level EOF via
+  `is_connection_dead`), falsifying each guard independently.
 - Keep async futures compact: box large non-primitive fields in long-lived client-context structs
   and respect workspace `large_futures` / `await_holding_lock` lints.
 - Keep `test-util` helpers gated behind `#[cfg(any(test, feature = "test-util"))]` — never leak
