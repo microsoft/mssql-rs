@@ -324,6 +324,9 @@ the rule exists and do not need re-deriving. Last reviewed 2026-08.
 The counterpart to the list above: not findings that were raised and were wrong, but
 places a careful pass never examined. Each entry names the spot, not the PR.
 
+- **A TLS wrapper can be missing on a sibling handshake path.** Which paths install it, and
+  which wrappers survive TLS removal? Check real entry points and verify that transparent
+  wrappers preserve both kinds of write-boundary behavior.
 - **Does a base image upgrade still provide every prerequisite on each architecture?**
   Build the real prerequisite layers without private credentials and run the installed tools;
   a Dockerfile syntax check cannot catch a missing package.
