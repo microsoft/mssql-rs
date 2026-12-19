@@ -70,6 +70,14 @@ parameters:
   type: string
   default: RUST-UTIL-WUS3
 
+# Post the merged PR coverage as a sticky comment on the GitHub PR.
+# validation-pipeline.yml sets this only when it builds the GitHub repo; the ADO
+# mirror has no GitHub PR to comment on.
+- name: postCoverageComment
+  displayName: Post a coverage comment on the GitHub PR
+  type: boolean
+  default: false
+
 # Run the macOS jobs on ACES agents (AcesShared) against a SQL container on an
 # x64 agent, reached through the Azure P2S VPN, instead of hosted Apple silicon
 # agents that only build (no SQL Server).
@@ -1429,9 +1437,10 @@ stages:
 # (Build_Windows, Build_Linux; macOS PRs only build), the ODBC C++ e2e coverage
 # (Build_Linux x64 and Build_Windows), and the mssql-py-core coverage from the
 # Python tests (Build_Linux) into one Cobertura report. ADO does not merge
-# coverage across stages/jobs, so it is combined here and published as
-# CoberturaCoverage_<stage attempt>_<job attempt> for GitHub diff-cover and
-# to the ADO coverage tab.
+# coverage across stages/jobs, so it is combined here, published as the
+# CoberturaCoverage_<stage attempt>_<job attempt> artifact and to the ADO
+# coverage tab. When postCoverageComment is set, Coverage_Comment then posts it
+# to the GitHub PR. Runs on PR builds only.
 - stage: Coverage
   displayName: Merge Coverage
   dependsOn:
@@ -1531,8 +1540,8 @@ stages:
           echo "##vso[task.setvariable variable=coverageMerged]true"
         displayName: Merge Cobertura reports
       # An agent that ends the merge step early still reports it as succeeded, which
-      # skips every publish step and leaves the GitHub coverage report waiting for an
-      # artifact that never arrives. Fail here instead.
+      # skips every publish and upload step and leaves the build green with no
+      # coverage report. Fail here instead.
       - bash: |
           echo "##vso[task.logissue type=error]Coverage inputs were found but the merge step did not complete"
           exit 1
@@ -1560,6 +1569,166 @@ stages:
         inputs:
           summaryFileLocation: '$(Build.SourcesDirectory)/target/cobertura.xml'
           pathToSources: '$(Build.SourcesDirectory)'
+
+  # Only this job persists the GitHub checkout credential. It does not build
+  # or test PR code, and does not run for fork PRs.
+  - ${{ if eq(parameters.postCoverageComment, true) }}:
+    - job: Coverage_Comment
+      displayName: Post coverage comment on the PR
+      dependsOn: Merge_Coverage
+      condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), ne(variables['System.PullRequest.IsFork'], 'True'))
+      continueOnError: true
+      timeoutInMinutes: 20
+      workspace:
+        clean: all
+      variables:
+        mergedCoverageAttempt: $[ dependencies.Merge_Coverage.outputs['coverageAttempt.value'] ]
+      pool:
+        name: ${{ parameters.utilPoolName }}
+        demands:
+          - imageOverride -equals ${{ parameters.linuxImage }}
+      steps:
+        # coverage-comment-requirements.txt pins CPython 3.13 x64 wheel hashes.
+        # The version must be in the util image's tool cache (3.13–3.15 on
+        # RUST-AZL3); otherwise `python` is missing and every step skips.
+        - task: UsePythonVersion@0
+          displayName: Use Python 3.13
+          continueOnError: true
+          inputs:
+            versionSpec: '3.13'
+            addToPath: true
+        # HEAD is the PR merge commit, so its first parent is the target branch
+        # tip that diff-cover compares against.
+        - checkout: self
+          fetchDepth: 2
+          fetchTags: false
+          persistCredentials: true
+        - bash: |
+            set -euo pipefail
+            python -I - "$(Agent.TempDirectory)/coverage-comment/token" <<'PY'
+            import base64
+            import os
+            from pathlib import Path
+            import re
+            import subprocess
+            import sys
+
+            key = "http.https://github.com/microsoft/mssql-rs.extraheader"
+            path = Path(sys.argv[1])
+            headers = subprocess.run(
+                ["git", "config", "--local", "--get-all", key],
+                capture_output=True, check=False,
+            )
+            removed = subprocess.run(
+                ["git", "config", "--local", "--unset-all", key],
+                capture_output=True, check=False,
+            )
+            if removed.returncode not in (0, 5):
+                sys.exit("Could not remove the GitHub checkout header from Git config")
+
+            path.unlink(missing_ok=True)
+            for header in headers.stdout.splitlines():
+                match = re.fullmatch(rb"authorization:\s*basic\s+(\S+)", header, re.I)
+                if not match:
+                    continue
+                try:
+                    credential = base64.b64decode(match[1], validate=True)
+                except ValueError:
+                    continue
+                username, _, token = credential.partition(b":")
+                if username == b"x-access-token" and re.fullmatch(rb"[\x21-\x7e]+", token):
+                    path.parent.mkdir(mode=0o700, exist_ok=True)
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(token)
+                    break
+            PY
+          displayName: Isolate GitHub checkout token
+          target:
+            commands: restricted
+            settableVariables: none
+          continueOnError: true
+          timeoutInMinutes: 1
+        - task: DownloadPipelineArtifact@2
+          displayName: Download merged Cobertura coverage
+          continueOnError: true
+          inputs:
+            buildType: 'current'
+            artifactName: 'CoberturaCoverage_$(mergedCoverageAttempt)'
+            targetPath: '$(Pipeline.Workspace)/coverage'
+        # The comment script and its requirements come from the target branch
+        # (HEAD^1), not the PR. Until the target branch has them, they come
+        # from the PR head (HEAD^2) so the PR that adds them still gets a
+        # comment; fork builds only get a read-only token. Python runs
+        # isolated (-I) so it cannot load modules planted in the checkout.
+        - bash: |
+            set -euo pipefail
+            config_status=0
+            git config --local --get-all http.https://github.com/microsoft/mssql-rs.extraheader \
+              >/dev/null 2>&1 || config_status=$?
+            if [ "$config_status" -ne 1 ]; then
+              echo "##vso[task.logissue type=warning]Git checkout credentials were not cleared; skipping the coverage comment"
+              exit 0
+            fi
+            tools="$(Agent.TempDirectory)/coverage-comment"
+            mkdir -p "$tools"
+            files="coverage-comment.py coverage-comment-requirements.txt"
+            source=HEAD^1
+            for file in $files; do
+              if ! git cat-file -e "HEAD^1:.pipeline/scripts/$file" 2>/dev/null; then
+                source=HEAD^2
+              fi
+            done
+            if [ "$source" = HEAD^2 ]; then
+              echo "##vso[task.logissue type=warning]The target branch has no coverage comment script; using the PR's own copy"
+            fi
+            for file in $files; do
+              if ! git show "$source:.pipeline/scripts/$file" > "$tools/$file"; then
+                echo "##vso[task.logissue type=warning]$source has no .pipeline/scripts/$file; skipping the coverage comment"
+                exit 0
+              fi
+            done
+            python -I -m venv "$tools/venv"
+            "$tools/venv/bin/python" -I -m pip install --quiet --disable-pip-version-check \
+              --timeout 30 --retries 3 --require-hashes --only-binary :all: \
+              -r "$tools/coverage-comment-requirements.txt"
+            "$tools/venv/bin/python" -I "$tools/coverage-comment.py" render \
+              --coverage "$(Pipeline.Workspace)/coverage/cobertura.xml" \
+              --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)" \
+              --build-id "$(Build.BuildId)" \
+              --head-sha "$(System.PullRequest.SourceCommitId)" \
+              --body-out "$tools/body.md"
+          displayName: Render coverage comment
+          # The Cobertura file and the diff come from the PR. Restrict agent
+          # logging commands so nothing printed here (task.prependpath,
+          # task.setvariable) can change what the post step runs.
+          target:
+            commands: restricted
+            settableVariables: none
+          continueOnError: true
+          timeoutInMinutes: 10
+        - bash: |
+            set -euo pipefail
+            tools="$(Agent.TempDirectory)/coverage-comment"
+            trap 'rm -f -- "$tools/token"' EXIT
+            if [ ! -s "$tools/body.md" ] || [ ! -f "$tools/coverage-comment.py" ]; then
+              echo "No rendered coverage comment; skipping"
+              exit 0
+            fi
+            python -I "$tools/coverage-comment.py" post \
+              --body "$tools/body.md" \
+              --token-file "$tools/token" \
+              --repo "$(Build.Repository.Name)" \
+              --pr "$(System.PullRequest.PullRequestNumber)" \
+              --build-id "$(Build.BuildId)" \
+              --head-sha "$(System.PullRequest.SourceCommitId)"
+          displayName: Post coverage comment
+          condition: not(canceled())
+          target:
+            commands: restricted
+            settableVariables: none
+          continueOnError: true
+          timeoutInMinutes: 5
 
 - ${{ if eq(parameters.includeInfraStages, true) }}:
   # Long-haul BCP test stage (30 minutes)
