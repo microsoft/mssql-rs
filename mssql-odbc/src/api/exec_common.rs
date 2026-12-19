@@ -2355,9 +2355,12 @@ pub(super) fn finish_execute(
         // (`SQLNumResultCols` 0, `SQLDescribeCol` `07005`), and the terminal
         // `SQLMoreResults` describes a prepared statement's row set again
         // (measured on 18.07.0001). `begin_result_set` keeps that row set as
-        // the prepared first row set, and the batch stays exhausted.
+        // the prepared first row set, and the batch stays exhausted. The command
+        // ordinal is unchanged: it is still the first result (1 in msodbcsql).
         if let Ok(mut stmt_state) = stmt.inner.lock() {
+            let current_command = stmt_state.current_command;
             stmt_state.begin_result_set(Vec::new());
+            stmt_state.current_command = current_command;
             stmt_state.reset_row_stream();
             stmt_state.clear_state(STMT_STATE_CURSOR_OPEN);
         }
@@ -2863,12 +2866,14 @@ mod tests {
                 assert_eq!(ird.inner.lock().unwrap().records.len(), expected);
             };
             describe(usize::from(!invalid_conversion));
+            assert_eq!(stmt.inner.lock().unwrap().current_command, 1);
             buffers.fill(-2);
             lengths.fill(-2);
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
             assert_eq!(buffers, [-2, -2]);
             assert_eq!(lengths, [-2, -2]);
             describe(1);
+            assert_eq!(stmt.inner.lock().unwrap().current_command, 1);
         }
     }
     #[test]
