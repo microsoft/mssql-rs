@@ -1558,9 +1558,9 @@ async fn handle_connection_with_tls(
 }
 
 /// Upper bound for a reassembled client `PRELOGIN` body: `PL_OFFSET` and
-/// `PL_OPTION_LENGTH` are big-endian `u16` (`MS-TDS 2.2.6.5`), so a valid
-/// non-overlapping contiguous `PRELOGIN` body cannot exceed `u16::MAX` bytes.
-const MAX_PRELOGIN_BODY_SIZE: usize = u16::MAX as usize;
+/// `PL_OPTION_LENGTH` are big-endian `u16` (`MS-TDS 2.2.6.5`), so the farthest
+/// reachable option byte is `u16::MAX + u16::MAX` (131,070 bytes).
+const MAX_PRELOGIN_BODY_SIZE: usize = (u16::MAX as usize) + (u16::MAX as usize);
 
 /// Validates a `PRELOGIN` packet header (`MS-TDS 2.2.3.1.2` / `2.2.6.5`),
 /// returning `Ok(true)` on `EOM` (`0x01`), `Ok(false)` on a multi-packet
@@ -4040,6 +4040,40 @@ mod tests {
                 hdr[0],
                 PacketType::TabularResult as u8,
                 "multi-packet PreLogin must receive TabularResult reply"
+            );
+        }
+        // Valid multi-packet PRELOGIN exceeding u16::MAX (65,535) bytes:
+        // VERSION (6B) + MARS=1 (1B) + max-u16 INSTOPT (65,535B) = 65,558B body.
+        {
+            let mut large_body = Vec::with_capacity(16 + 6 + 1 + usize::from(u16::MAX));
+            // Directory: VERSION(0x00)@16 len=6, MARS(0x04)@22 len=1, INSTOPT(0x02)@23 len=65535, 0xFF
+            large_body.extend_from_slice(&[
+                0x00, 0x00, 16, 0x00, 6, 0x04, 0x00, 22, 0x00, 1, 0x02, 0x00, 23, 0xFF, 0xFF, 0xFF,
+            ]);
+            large_body.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0x01]);
+            large_body.resize(large_body.len() + usize::from(u16::MAX) - 1, b'a');
+            large_body.push(0x00);
+            assert!(large_body.len() > usize::from(u16::MAX));
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let chunk_cap = crate::protocol::MAX_PACKET_SIZE - PACKET_HEADER_SIZE;
+            let chunks: Vec<&[u8]> = large_body.chunks(chunk_cap).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let status = if idx + 1 == chunks.len() { 0x01 } else { 0x00 };
+                client
+                    .write_all(&packet(PacketType::PreLogin, status, chunk))
+                    .await
+                    .unwrap();
+            }
+            let mut hdr = [0u8; 8];
+            tokio::time::timeout(Duration::from_millis(500), client.read_exact(&mut hdr))
+                .await
+                .expect("plain >64KiB multi-packet PreLogin stalled")
+                .unwrap();
+            assert_eq!(
+                hdr[0],
+                PacketType::TabularResult as u8,
+                ">64KiB valid multi-packet PreLogin must succeed"
             );
         }
         shutdown_tx.send(()).unwrap();

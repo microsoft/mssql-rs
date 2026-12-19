@@ -830,6 +830,11 @@ fn skip_tvp_rpc_param(rest: &[u8]) -> Result<&[u8], ProtocolError> {
             .get(..7)
             .ok_or_else(|| rpc_error("Truncated TVP column descriptor"))?;
         let flags = u16::from_le_bytes([head[4], head[5]]);
+        if flags & 0x0800 != 0 {
+            return Err(rpc_error(
+                "Encrypted TVP columns require negotiated column encryption (MS-TDS 2.2.7.4)",
+            ));
+        }
         let col_type = head[6];
         if matches!(col_type, NULLTYPE | IMAGE | TEXT | NTEXT | TVP | UDT) {
             return Err(rpc_error(format!(
@@ -1302,10 +1307,13 @@ fn read_rpc_param(params: &[u8], decode_text: bool) -> Result<ParsedParam<'_>, P
             (RpcParamValue::Other, rest)
         }
         TVP => {
-            if is_by_ref {
-                return Err(rpc_error(
-                    "Output TVP parameters (fByRefValue) are not supported (MS-TDS 2.2.5.5.3.1)",
-                ));
+            // MS-TDS 2.2.6.6 / 2.2.5.5.3.1: fByRefValue and fDefaultValue MUST be 0
+            // for TVP_TYPE_INFO (and fEncrypted / reserved bits are also disallowed).
+            if status != 0 {
+                return Err(rpc_error(format!(
+                    "TVP parameter StatusFlags must be 0x00, got 0x{status:02x} \
+                     (MS-TDS 2.2.6.6 / 2.2.5.5.3.1)"
+                )));
             }
             let rest = skip_tvp_rpc_param(after_type)?;
             unsupported = Some("RPC parameter TDS type 0xf3 is not supported by the mock".into());
@@ -2765,6 +2773,20 @@ mod tests {
             (
                 "TVP output parameter (fByRefValue = 0x01)",
                 vec![0, 0x01, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP default parameter (fDefaultValue = 0x02, MS-TDS 2.2.6.6)",
+                vec![0, 0x02, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP reserved StatusFlags bit (0x04)",
+                vec![0, 0x04, 0xF3, 0, 0, 0, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (
+                "TVP encrypted column flag (fEncrypted = 0x0800)",
+                vec![
+                    0, 0, 0xF3, 0, 0, 1, b't', 0, 1, 0, 0, 0, 0, 0, 0x01, 0x08, 0x38, 0, 0x00, 0x00,
+                ],
             ),
             (
                 "TVP undefined optional metadata token 0x12",

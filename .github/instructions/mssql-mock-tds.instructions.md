@@ -22,7 +22,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
   connection or rejecting the request as required) rather than silently falling back to defaults
   (`unwrap_or`, `.ok()`, or catch-all match arms) on malformed packets. Whenever the mock rejects
   a spec-valid wire feature it does not execute (such as unimplemented TDS data types or
-  multi-command request batching), verify every token ID, column flag bit, header format/version,
+  multi-command request batching), verify every token ID, parameter/column flag bit (including
+  `StatusFlags` zero requirements on TVP and unnegotiated `fEncrypted`), header format/version,
   required-zero field (such as TVP `DbName` and `ColName`), identifier length cap, max-length
   bound (such as 2 GB `MAX_LONG_LOB_BYTES` and 8,009-byte `sql_variant`), optional-name rule, and
   per-base-type property/value width against the exact `[MS-TDS]` section
@@ -37,7 +38,8 @@ welcome, but must be explicit opt-in fault-injection knobs rather than default b
 - **Propagate framing, header, and request-body parse errors on every connection and dispatch
   path, preserve buffered bytes across protocol-phase handoffs, and never silently ignore accepted
   packet types.** Whenever a packet-header, frame, PRELOGIN packet framing (`MS-TDS 2.2.3.1.2`:
-  status `0x00` multi-packet continuation up to `u16::MAX` or `0x01` `EOM` only, rejecting
+  status `0x00` multi-packet continuation up to `u16::MAX + u16::MAX` = 131,070 bytes — matching the
+  farthest reachable `u16 PL_OFFSET + u16 PL_OPTION_LENGTH` — or `0x01` `EOM` only, rejecting
   `IGNORE`, `RESETCONNECTION`, undefined status bits, any EOF before PRELOGIN completes — guarded
   on the phase-completion boolean rather than accumulator emptiness so 0-byte EOF, truncated
   headers, truncated payloads, and empty continuation packets all fail — and mid-PRELOGIN
