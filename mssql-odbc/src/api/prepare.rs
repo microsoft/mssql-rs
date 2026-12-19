@@ -151,6 +151,10 @@ fn sql_prepare_w_safe(stmt: &StmtHandle, sql: String) -> SqlReturn {
     stmt_state.set_state(STMT_STATE_PREPARED);
     drop(stmt_state);
     drop(dbc_state);
+    let block_cursor = stmt.block_cursor_requested();
+    if let Ok(mut stmt_state) = stmt.inner.lock() {
+        stmt_state.prepared_block_cursor = block_cursor;
+    }
     super::ird::clear_ird_classification(stmt);
 
     // These names describe the text this prepare just replaced, and a later

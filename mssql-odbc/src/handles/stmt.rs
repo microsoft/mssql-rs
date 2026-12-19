@@ -544,6 +544,15 @@ pub(crate) struct StmtState {
     /// Owned before the drained client can be reused by another statement.
     /// Delivered once by SQLMoreResults using the bindings current at that call.
     pub(crate) pending_output_params: Option<(Vec<ReturnValue>, Option<i32>)>,
+    /// The execute requested a rowset above one row, for which msodbcsql opens
+    /// a server cursor and reads the return tokens only when `SQLMoreResults`
+    /// closes it. `pending_output_params` then waits for `SQLMoreResults`
+    /// instead of the fetch or execute that read them.
+    pub(crate) outputs_await_more_results: bool,
+    /// A block cursor was requested at `SQLPrepare`. msodbcsql opens a server
+    /// cursor for a prepared statement only when one is requested at both the
+    /// prepare and the execute (measured on 18.07.0001).
+    pub(crate) prepared_block_cursor: bool,
     /// The prepared statement (rewritten SQL + server handle once materialized)
     /// stored by `SQLPrepare`, bundled with its `@P1..@Pn` marker count so the
     /// two can only be set together. The server-side prepare is deferred to
@@ -2027,6 +2036,7 @@ impl StmtState {
         self.batch_exhausted = false;
         self.pending_fetch_error = None;
         self.pending_output_params = None;
+        self.outputs_await_more_results = false;
         self.deferred_array_update = None;
         self.error_result = false;
     }
@@ -2356,6 +2366,24 @@ impl Drop for StatementCancel<'_> {
 }
 
 impl StmtHandle {
+    /// Whether the ARD asks for more than one row per fetch, through either
+    /// `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE`: msodbcsql opens a server
+    /// cursor for either (measured on 18.07.0001). Takes no lock beneath STMT.
+    pub(crate) fn block_cursor_requested(&self) -> bool {
+        let ard = {
+            let Ok(state) = self.inner.lock() else {
+                return false;
+            };
+            state.effective_ard(self)
+        };
+        let Ok(desc) = self.access_descriptor(StatementDescriptor::Ard, ard) else {
+            return false;
+        };
+        desc.inner
+            .lock()
+            .is_ok_and(|desc| desc.header.array_size > 1 || desc.header.rowset_size > 1)
+    }
+
     /// Re-resolves an explicit association under DBC -> STMT, then retains
     /// only DBC while the caller accesses DESC. Never retain across I/O.
     pub(crate) fn access_descriptor(
@@ -2610,6 +2638,8 @@ impl StmtHandle {
                 batch_exhausted: false,
                 pending_fetch_error: None,
                 pending_output_params: None,
+                outputs_await_more_results: false,
+                prepared_block_cursor: false,
                 prepared: None,
                 parameter_definition_changed: None,
                 direct_marker_count: None,

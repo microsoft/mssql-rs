@@ -1944,18 +1944,18 @@ msodbcsql build is measured.
     in `src/api/catalog_procedure/tests.rs`. Existing policy retained for
     [AB#50295](https://sqlclientdrivers.visualstudio.com/mssql-rs/_workitems/edit/50295).
 
-57. **A block cursor requested before execute does not move a row-returning
-    procedure's output diagnostics to `SQLMoreResults`.** With
-    `SQL_ATTR_ROW_ARRAY_SIZE` above 1 before execute, msodbcsql opens a server
-    cursor (`01000` at execute) and reads the return tokens only when
-    `SQLMoreResults` closes it, so a truncated or unconvertible output is
-    reported there: `SQL_NO_DATA` with `01004`, or `SQL_ERROR` with `22018`.
-    This driver has no server cursors: as with msodbcsql's default
-    forward-only cursor, the fetch that reads the return tokens reports them
-    (`SQL_SUCCESS_WITH_INFO` with `01004` or `22018` for the short final
-    rowset) and `SQLMoreResults` returns `SQL_NO_DATA` with no records. Output
-    buffers and indicators match msodbcsql once the batch ends. Measured with
-    `SQL_DRIVER_VER` 18.07.0001 against SQL Server 17.00.4025 LocalDB. Pinned by
+57. **A block cursor requested before execute is not a server cursor.** With
+    `SQL_ATTR_ROW_ARRAY_SIZE` or `SQL_ROWSET_SIZE` above 1 before a direct
+    execute, or before both `SQLPrepare` and `SQLExecute`, msodbcsql asks for a
+    server cursor. SQL Server declines one for a procedure call, and msodbcsql
+    returns `SQL_SUCCESS_WITH_INFO` from the execute with `01000` (native 16954,
+    "Executing SQL directly; no cursor."). This driver has no server cursors and
+    returns `SQL_SUCCESS`. Both drivers then read the procedure's return tokens
+    only when `SQLMoreResults` ends the batch, so a truncated or unconvertible
+    output is reported there (`SQL_NO_DATA` with `01004`, or `SQL_ERROR` with
+    `22018`), whether or not the row set is empty, and the fetches report
+    nothing. Measured with `SQL_DRIVER_VER` 18.07.0001 against SQL Server
+    17.00.4025 LocalDB. Pinned by
     `ExhaustedFastPathReportsConversionWarningsAndErrorsOnce` in
     `tests/e2e/tests/output_params_test.cpp`; see
     [PR #1128](https://github.com/microsoft/mssql-rs/pull/1128).

@@ -84,10 +84,15 @@ on the `master` branch.
   routing path and its delivery path.
 - Parity covers which call reports a diagnostic, not only its SQLSTATE. Ask
   which API call reads the tokens that produce it (the fetch that reads past a
-  row set's DONE, the execute that finds an empty row set, or
+  row set's DONE, the execute that finds an empty row set, the
+  `SQLMoreResults` that reaches an empty final row set, or the terminal
   `SQLMoreResults`). Measure each call shape that can do so: bound and unbound
-  columns, single-row and block fetches, empty row sets, and array size set
-  before or after execute. Pin each driver's reporting call in e2e. A test
+  columns, single-row and block fetches, empty and non-empty first and final
+  row sets, and a rowset above one row (`SQL_ATTR_ROW_ARRAY_SIZE` or
+  `SQL_ROWSET_SIZE`) set before or after execute, and before `SQLPrepare` for
+  a prepared statement. Cross the axes: measure every row-set shape under each
+  cursor setting, since a shape can change which call reports only under one
+  setting. Pin each driver's reporting call in e2e. A test
   that accepts the diagnostic from whichever call happens to post it cannot
   fail when delivery moves.
 - Every describe call (`SQLNumResultCols`, `SQLColAttribute`, `SQLDescribeCol`,

@@ -35,7 +35,8 @@ use crate::handles::dbc::{ConnectionState, DbcState};
 use crate::handles::desc::DescHeader;
 use crate::handles::stmt::{
     BufferedTvpCell, DaeParam, DaeState, DaeTarget, PreparedPlan, STMT_STATE_CURSOR_OPEN,
-    STMT_STATE_EXEC_CONTEXT, STMT_STATE_EXEC_STARTED, StatementOperation, StmtState,
+    STMT_STATE_EXEC_CONTEXT, STMT_STATE_EXEC_STARTED, STMT_STATE_PREPARED, StatementOperation,
+    StmtState,
 };
 use crate::handles::wire::{ClaimError, ClaimPolicy, LeaseReturn, WireLease, WireOwner};
 use crate::handles::{
@@ -2313,6 +2314,7 @@ pub(super) fn finish_execute(
     if !dbc.return_lease(client, lease_return) {
         return SQL_ERROR;
     }
+    let block_cursor = stmt.block_cursor_requested();
     let ird_ok = populate_ird(stmt, &metadata, data_classification).is_ok();
     let Ok(mut stmt_state) = stmt.inner.lock() else {
         error!("{op}: stmt mutex poisoned");
@@ -2325,6 +2327,8 @@ pub(super) fn finish_execute(
     stmt_state.result_set_exhausted = !has_row;
     stmt_state.batch_exhausted = batch_exhausted;
     stmt_state.pending_output_params = pending_output_params;
+    stmt_state.outputs_await_more_results = block_cursor
+        && (!stmt_state.has_state(STMT_STATE_PREPARED) || stmt_state.prepared_block_cursor);
     stmt_state.set_state(STMT_STATE_EXEC_CONTEXT | STMT_STATE_CURSOR_OPEN);
     stmt_state.clear_state(STMT_STATE_EXEC_STARTED);
     let has_server_info = post_tds_info_messages(&mut stmt_state, &info_messages)
@@ -2344,42 +2348,48 @@ pub(super) fn finish_execute(
     // An empty final row set read the return tokens with its DONE, so
     // msodbcsql reports the outputs from this call: `01004` with
     // SQL_SUCCESS_WITH_INFO, `22018` with SQL_ERROR and no cursor to fetch
-    // (measured on 18.07.0001).
+    // (measured on 18.07.0001). Under a block cursor they wait for
+    // `SQLMoreResults` instead (`outputs_await_more_results`).
     let output_rc = if batch_exhausted {
         crate::api::output_params::deliver_pending_output_params(stmt)
     } else {
         SQL_SUCCESS
     };
     if output_rc == SQL_ERROR {
-        // msodbcsql then presents a result without columns and no cursor
-        // (`SQLNumResultCols` 0, `SQLDescribeCol` `07005`), and the terminal
-        // `SQLMoreResults` describes a prepared statement's row set again
-        // (measured on 18.07.0001). `begin_result_set` keeps that row set as
-        // the prepared first row set, and the batch stays exhausted. The command
-        // ordinal is unchanged: it is still the first result (1 in msodbcsql).
-        if let Ok(mut stmt_state) = stmt.inner.lock() {
-            let current_command = stmt_state.current_command;
-            stmt_state.begin_result_set(Vec::new());
-            stmt_state.current_command = current_command;
-            stmt_state.reset_row_stream();
-            stmt_state.clear_state(STMT_STATE_CURSOR_OPEN);
-        }
-        if populate_ird(stmt, &[], None).is_err()
-            && let Ok(mut stmt_state) = stmt.inner.lock()
-        {
-            post_sql_error(
-                &mut stmt_state,
-                SQLSTATE_HY000,
-                0,
-                "Internal error refreshing result-set metadata",
-            );
-        }
+        present_failed_outputs(stmt);
         return SQL_ERROR;
     }
     if has_server_info || output_rc != SQL_SUCCESS {
         SQL_SUCCESS_WITH_INFO
     } else {
         SQL_SUCCESS
+    }
+}
+
+/// Leaves the statement on a result without columns or a cursor after the
+/// outputs read with an empty final row set failed to convert. msodbcsql then
+/// reports `SQLNumResultCols` 0 and `SQLDescribeCol` `07005`, and the terminal
+/// `SQLMoreResults` describes a prepared statement's row set again (measured on
+/// 18.07.0001). `begin_result_set` keeps that row set as the prepared first row
+/// set, and the batch stays exhausted. The command ordinal is unchanged: it is
+/// still the result that read the outputs.
+pub(super) fn present_failed_outputs(stmt: &StmtHandle) {
+    if let Ok(mut stmt_state) = stmt.inner.lock() {
+        let current_command = stmt_state.current_command;
+        stmt_state.begin_result_set(Vec::new());
+        stmt_state.current_command = current_command;
+        stmt_state.reset_row_stream();
+        stmt_state.clear_state(STMT_STATE_CURSOR_OPEN);
+    }
+    if populate_ird(stmt, &[], None).is_err()
+        && let Ok(mut stmt_state) = stmt.inner.lock()
+    {
+        post_sql_error(
+            &mut stmt_state,
+            SQLSTATE_HY000,
+            0,
+            "Internal error refreshing result-set metadata",
+        );
     }
 }
 
@@ -2725,8 +2735,11 @@ mod tests {
         // A prepared call whose empty row set reaches the return tokens; with an
         // unconvertible output, msodbcsql 18.07 fails the execute, presents a
         // result without columns, and describes the row set again once the
-        // terminal SQLMoreResults ends the batch.
-        for invalid_conversion in [false, true] {
+        // terminal SQLMoreResults ends the batch. A block cursor requested at
+        // prepare and execute moves the outputs to that SQLMoreResults.
+        for (invalid_conversion, block_cursor) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let handles = TestHandles::with_env_dbc_stmt();
             handles.mark_dbc_connected();
             let dbc = unsafe { handle_from_raw::<DbcHandle>(handles.dbc) };
@@ -2756,6 +2769,11 @@ mod tests {
                 let mut stmt_state = stmt.inner.lock().unwrap();
                 stmt_state.call_returns_status = true;
                 stmt_state.set_state(STMT_STATE_PREPARED);
+                stmt_state.prepared_block_cursor = block_cursor;
+            }
+            if block_cursor {
+                let ard = unsafe { handle_from_raw::<DescHandle>(handles.ard()) };
+                ard.inner.lock().unwrap().header.array_size = 2;
             }
             let value = if invalid_conversion {
                 ColumnValues::String(SqlString::new(b"abc".to_vec(), EncodingType::Utf8))
@@ -2783,7 +2801,7 @@ mod tests {
 
             assert_eq!(
                 finish_execute(dbc, stmt, handles.stmt, client, "SQLExecute"),
-                if invalid_conversion {
+                if invalid_conversion && !block_cursor {
                     SQL_ERROR
                 } else {
                     SQL_SUCCESS_WITH_INFO
@@ -2795,7 +2813,7 @@ mod tests {
                 let stmt_state = stmt.inner.lock().unwrap();
                 assert!(stmt_state.batch_exhausted);
                 // msodbcsql 18.07 delivers outputs at execute when the row set is empty.
-                assert!(stmt_state.pending_output_params.is_none());
+                assert_eq!(stmt_state.pending_output_params.is_some(), block_cursor);
                 assert!(
                     stmt_state
                         .diag_records
@@ -2807,15 +2825,22 @@ mod tests {
                         .diag_records
                         .iter()
                         .any(|record| record.sql_state == *b"22018"),
-                    invalid_conversion
+                    invalid_conversion && !block_cursor
                 );
             }
-            if invalid_conversion {
-                assert_eq!(buffers[0], 17);
-                assert_eq!(lengths[1], 0);
+            let delivered = |buffers: [i32; 2], lengths: [SqlLen; 2]| {
+                if invalid_conversion {
+                    assert_eq!(buffers[0], 17);
+                    assert_eq!(lengths[1], 0);
+                } else {
+                    assert_eq!(buffers, [17, 73]);
+                    assert_eq!(lengths, [4, 4]);
+                }
+            };
+            if block_cursor {
+                assert_eq!(buffers, [-1, -1]);
             } else {
-                assert_eq!(buffers, [17, 73]);
-                assert_eq!(lengths, [4, 4]);
+                delivered(buffers, lengths);
             }
             let ird = unsafe { handle_from_raw::<DescHandle>(handles.ird()) };
             let describe = |expected: usize| {
@@ -2865,13 +2890,34 @@ mod tests {
                 );
                 assert_eq!(ird.inner.lock().unwrap().records.len(), expected);
             };
-            describe(usize::from(!invalid_conversion));
+            describe(usize::from(!invalid_conversion || block_cursor));
             assert_eq!(stmt.inner.lock().unwrap().current_command, 1);
-            buffers.fill(-2);
-            lengths.fill(-2);
-            assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
-            assert_eq!(buffers, [-2, -2]);
-            assert_eq!(lengths, [-2, -2]);
+            if block_cursor {
+                assert_eq!(
+                    unsafe { sql_more_results(handles.stmt) },
+                    if invalid_conversion {
+                        SQL_ERROR
+                    } else {
+                        SQL_NO_DATA
+                    }
+                );
+                delivered(buffers, lengths);
+                assert_eq!(
+                    stmt.inner
+                        .lock()
+                        .unwrap()
+                        .diag_records
+                        .iter()
+                        .any(|record| record.sql_state == *b"22018"),
+                    invalid_conversion
+                );
+            } else {
+                buffers.fill(-2);
+                lengths.fill(-2);
+                assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
+                assert_eq!(buffers, [-2, -2]);
+                assert_eq!(lengths, [-2, -2]);
+            }
             describe(1);
             assert_eq!(stmt.inner.lock().unwrap().current_command, 1);
         }
@@ -2962,7 +3008,12 @@ mod tests {
                 assert!(stmt_state.pending_output_params.is_none());
             }
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_SUCCESS);
-            assert!(!stmt.inner.lock().unwrap().result_set_exhausted);
+            {
+                // Reaching the empty final set reads through its DONE.
+                let stmt_state = stmt.inner.lock().unwrap();
+                assert!(stmt_state.result_set_exhausted);
+                assert!(stmt_state.batch_exhausted);
+            }
             assert_eq!(unsafe { sql_more_results(handles.stmt) }, SQL_NO_DATA);
         }
     }

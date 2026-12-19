@@ -127,11 +127,19 @@ pub(crate) unsafe fn write_back_output_params(
 /// Writes back the outputs a read past the batch's final DONE parked on the
 /// statement, from the call that msodbcsql reports them on: it reads them when
 /// it reads that DONE (measured on 18.07.0001), which is the fetch that read
-/// every bound column of the last row, or the `SQL_NO_DATA` fetch after a row
-/// left for `SQLGetData`. Returns `SQL_SUCCESS` when nothing is parked.
+/// every bound column of the last row, the `SQL_NO_DATA` fetch after a row
+/// left for `SQLGetData`, or the execute or `SQLMoreResults` that reaches an
+/// empty final row set. Under a block cursor the outputs stay parked for the
+/// terminal `SQLMoreResults` (`outputs_await_more_results`). Returns
+/// `SQL_SUCCESS` when nothing is delivered.
 pub(crate) fn deliver_pending_output_params(stmt: &StmtHandle) -> SqlReturn {
     match stmt.inner.lock() {
-        Ok(stmt_state) if stmt_state.pending_output_params.is_none() => return SQL_SUCCESS,
+        Ok(stmt_state)
+            if stmt_state.pending_output_params.is_none()
+                || stmt_state.outputs_await_more_results =>
+        {
+            return SQL_SUCCESS;
+        }
         Ok(_) => {}
         Err(_) => return SQL_ERROR,
     }

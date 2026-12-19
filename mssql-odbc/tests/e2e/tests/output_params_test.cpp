@@ -332,17 +332,17 @@ ODBC_TEST_F(OutputParamsTest, FractionalTruncationIsNotStringTruncation) {
 // Both drivers report an output conversion on the call that reads the
 // procedure's return tokens (msodbcsql 18.07.0001): the fetch that reads every
 // bound column of the last row or ends a short rowset, the SQL_NO_DATA fetch
-// after a row left for SQLGetData, or the execute when the row set is empty.
-// The terminal SQLMoreResults is then a clean SQL_NO_DATA. A block cursor
-// requested before execute moves the report to SQLMoreResults in msodbcsql
-// only (parity deviation 57).
+// after a row left for SQLGetData, the execute when the row set is empty, or
+// the SQLMoreResults that reaches an empty final row set. The terminal
+// SQLMoreResults is then a clean SQL_NO_DATA. A block cursor requested before
+// execute moves the report to that terminal SQLMoreResults.
 ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndErrorsOnce) {
     struct Shape {
         const char* name;
         const char* rows;
         bool bind_column;
         SQLULEN rowset;
-        int reporting_call;  // 0 is the execute, n the nth fetch
+        int reporting_call;  // 0 is the execute, n the nth fetch, -1 SQLMoreResults
         SQLRETURN warning_rc;
         SQLRETURN error_rc;
     };
@@ -351,6 +351,8 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         {"row left for SQLGetData", "SELECT 1", false, 1, 2, SQL_NO_DATA, SQL_ERROR},
         {"short rowset", "SELECT 1", false, 2, 1, SQL_SUCCESS_WITH_INFO, SQL_SUCCESS_WITH_INFO},
         {"empty row set", "SELECT 1 WHERE 1 = 0", true, 1, 0, SQL_SUCCESS_WITH_INFO, SQL_ERROR},
+        {"empty final row set", "SELECT 1; SELECT 1 WHERE 1 = 0", true, 1, -1,
+         SQL_SUCCESS_WITH_INFO, SQL_ERROR},
     };
     int proc = 0;
     for (const auto& shape : shapes) {
@@ -398,7 +400,15 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
                     rc = SQLFetch(stmt_);
                     observe(++call, rc);
                 } while (SQL_SUCCEEDED(rc) && call < 4);
-                EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+                rc = SQLMoreResults(stmt_);
+                if (shape.reporting_call == -1) {
+                    observe(-1, rc);
+                    if (rc == SQL_SUCCESS_WITH_INFO) {
+                        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
+                    }
+                    rc = SQLMoreResults(stmt_);
+                }
+                EXPECT_EQ(SQL_NO_DATA, rc);
                 EXPECT_EQ("", StmtDiagState());
             }
             if (invalid_conversion) {
@@ -417,46 +427,49 @@ ODBC_TEST_F(OutputParamsTest, ExhaustedFastPathReportsConversionWarningsAndError
         }
     }
 
-    // Parity deviation 57: a block cursor requested before execute.
+    // A block cursor requested before execute. msodbcsql asks for a server
+    // cursor, which SQL Server declines for the call with 01000 (parity
+    // deviation 57), and still reads the return tokens only when SQLMoreResults
+    // ends the batch, whether or not the row set is empty.
     const char* target = std::getenv("ODBC_TEST_TARGET");
     const bool msodbcsql = target && std::string(target) == "msodbcsql";
-    for (bool invalid_conversion : {false, true}) {
-        SCOPED_TRACE(std::string("block cursor") + (invalid_conversion ? " 22018" : " 01004"));
-        const std::string expected_state = invalid_conversion ? "22018" : "01004";
-        std::array<char, 4> output = {};
-        SQLLEN length = -1;
-        ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT,
-                                      invalid_conversion ? SQL_C_SLONG : SQL_C_CHAR,
-                                      SQL_VARCHAR, 8, 0, output.data(), output.size(), &length),
-                      SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
-                                   reinterpret_cast<SQLPOINTER>(2), 0), SQL_HANDLE_STMT, stmt_);
-        // msodbcsql opens a server cursor and reports the change with 01000.
-        const SQLRETURN exec_rc = Direct("{call #outputs1(?)}");
-        EXPECT_EQ(msodbcsql ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS, exec_rc);
-        const SQLRETURN fetch_rc = SQLFetch(stmt_);
-        if (msodbcsql) {
-            EXPECT_EQ(SQL_SUCCESS, fetch_rc);
-        } else {
-            EXPECT_EQ(SQL_SUCCESS_WITH_INFO, fetch_rc);
-            EXPECT_EQ(expected_state, StmtDiagState());
-        }
-        EXPECT_EQ(SQL_NO_DATA, SQLFetch(stmt_));
-        const SQLRETURN more_rc = SQLMoreResults(stmt_);
-        if (msodbcsql) {
+    for (const char* proc : {"#outputs1", "#outputs4"}) {
+        for (bool invalid_conversion : {false, true}) {
+            SCOPED_TRACE(std::string("block cursor ") + proc +
+                         (invalid_conversion ? " 22018" : " 01004"));
+            const std::string expected_state = invalid_conversion ? "22018" : "01004";
+            std::array<char, 4> output = {};
+            SQLLEN length = -1;
+            ASSERT_SQL_OK(SQLBindParameter(stmt_, 1, SQL_PARAM_OUTPUT,
+                                          invalid_conversion ? SQL_C_SLONG : SQL_C_CHAR,
+                                          SQL_VARCHAR, 8, 0, output.data(), output.size(),
+                                          &length),
+                          SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                       reinterpret_cast<SQLPOINTER>(2), 0),
+                          SQL_HANDLE_STMT, stmt_);
+            EXPECT_EQ(msodbcsql ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS,
+                      Direct(std::string("{call ") + proc + "(?)}"));
+            SQLRETURN rc;
+            int fetches = 0;
+            do {
+                rc = SQLFetch(stmt_);
+                EXPECT_TRUE(rc == SQL_SUCCESS || rc == SQL_NO_DATA) << rc;
+                EXPECT_EQ("", StmtDiagState());
+            } while (rc == SQL_SUCCESS && ++fetches < 4);
+            EXPECT_EQ(-1, length);
+            const SQLRETURN more_rc = SQLMoreResults(stmt_);
             EXPECT_EQ(invalid_conversion ? SQL_ERROR : SQL_NO_DATA, more_rc);
             if (invalid_conversion || kNoDataDiagnosticsVisible) {
                 EXPECT_EQ(expected_state, StmtDiagState());
             }
-        } else {
-            EXPECT_EQ(SQL_NO_DATA, more_rc);
-            EXPECT_EQ("", StmtDiagState());
+            EXPECT_EQ(invalid_conversion ? 0 : 8, length);
+            EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
+            ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
+            ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
+                                       reinterpret_cast<SQLPOINTER>(1), 0),
+                          SQL_HANDLE_STMT, stmt_);
         }
-        EXPECT_EQ(invalid_conversion ? 0 : 8, length);
-        EXPECT_EQ(SQL_NO_DATA, SQLMoreResults(stmt_));
-        ASSERT_SQL_OK(SQLFreeStmt(stmt_, SQL_CLOSE), SQL_HANDLE_STMT, stmt_);
-        ASSERT_SQL_OK(SQLSetStmtAttr(stmt_, SQL_ATTR_ROW_ARRAY_SIZE,
-                                   reinterpret_cast<SQLPOINTER>(1), 0), SQL_HANDLE_STMT, stmt_);
     }
 }
 // Run-unique inputs, outputs, an input/output value and a return status through
